@@ -8,6 +8,8 @@
 #include <QStringList>
 #include <QVariantMap>
 
+#include <optional>
+
 // Proof: what an agent shows to say its work works, and how loudly Cortland
 // shows it. docs/protocol.md, "proof".
 //
@@ -15,7 +17,8 @@
 //   {
 //     "summary": "Fixed the RSS dates",
 //     "parts": [
-//       {"asked": "dates in RFC 822", "proof": "test feed_dates passes", "kind": "test"},
+//       {"asked": "dates in RFC 822", "kind": "command", "run": "./feed show 1",
+//        "expect": {"contains": ["Tue, 01 Dec 2026"]}},
 //       {"asked": "keep old links working", "proof": "", "kind": "note"}
 //     ],
 //     "want": "card"
@@ -26,18 +29,26 @@
 // "screenshot" ("note" when left out).
 // A "command" part may carry `"run": "<shell command>"`: Cortland runs it
 // itself in the agent's checkout, as the checks run (VerifyModel::
-// runProofCommands), and the part is proved only when it exits 0. Its
-// output goes on the card under the part; a `result` the agent sends is
-// ignored. A command part without `run` is the agent's word, as any other
-// part. A "screenshot" part may carry `"steps"`, a short list of what to do
-// in a browser: [{"open": "/settings"}, {"click": "text=Save"},
-// {"type": "Ada", "into": "#name"}, {"wait": "text=Saved"}, {"shot": "Saved"}]
-// (parseSteps). Cortland starts the site (`[proof] serve`, answering at
-// `[proof] url`), drives a headless Chromium-family browser through them
-// (proofsite.h) and puts the screenshots on the card; the part is proved
-// only when every step worked. Without `steps` it is the agent's word.
+// runProofCommands), and puts its output on the card; a `result` the agent
+// sends is ignored. With `"expect": {"exit": 0, "contains": [...], "lacks":
+// [...]}` Cortland also judges what came out (parseExpect). A "screenshot"
+// part may carry `"steps"`, a short list of what to do in a browser:
+// [{"open": "/settings"}, {"click": "text=Save"}, {"type": "Ada", "into":
+// "#name"}, {"wait": "text=Saved"}, {"reload": true},
+// {"expect": "#name", "value": "Ada"}, {"shot": "Saved"}] (parseSteps).
+// Cortland starts the site (`[proof] serve`, answering at `[proof] url`),
+// drives a headless Chromium-family browser through them (proofsite.h) and
+// puts the screenshots on the card.
 // `want` is optional and only "card": the agent asks for a full card.
 // Other keys are ignored, so later versions can add some.
+//
+// Three things are kept apart: where a part's proof comes from (the agent's
+// words, or what Cortland ran), what came of running it (Ran), and the
+// judgment (evidence()): only an expected result Cortland checked itself and
+// that held makes a part "verified". A note, a command that merely exited 0,
+// screenshots without an `expect`, or a part left out of the request's
+// checklist never do, and the card's verdict (proofcard::verdict) says
+// "Works." only when every part is verified and nothing asked for is missing.
 //
 // Cortland, not the agent, decides the level: nothing (no files changed), an
 // inbox line (the default), or a full card when an interface file changed,
@@ -48,13 +59,19 @@ namespace proof {
 
 // One step of a screenshot part (parseSteps).
 struct Step {
-    QString action;  // open, click, type, wait, shot
-    QString value;   // open: a path on the site; click, wait: a selector;
-                     // type: the text; shot: the caption
+    QString action;  // open, click, type, wait, shot, reload, expect, gone
+    QString value;   // open: a path on the site; click, wait, expect, gone: a
+                     // selector; type: the text; shot: the caption
     QString into;    // type: the field's selector (empty: where the focus is)
     int ms = -1;     // wait: milliseconds, when it's a number rather than a selector
+    // expect: what the match must show, beyond being visible: its text
+    // contains `text`; a form field's value is exactly `field` (JSON "value").
+    std::optional<QString> text;
+    std::optional<QString> field;
     bool operator==(const Step&) const = default;
 };
+// A step that checks the page rather than drives it: "expect" and "gone".
+bool checks(const Step& step);
 
 // A screenshot Cortland took, saved as a PNG.
 struct Shot {
@@ -77,21 +94,65 @@ struct Ran {
     QString note;    // why it didn't run, or ran only partly; a failed step's error
     QList<Shot> shots;    // screenshot parts: what was taken, in order
     int failedStep = -1;  // screenshot parts: the step that failed, from 0
+    bool cut = false;     // command parts: `output` lost some of the middle (capOutput)
     bool operator==(const Ran&) const = default;
+};
+
+// A command part's expected result (`expect`): its exit code, text its
+// output must contain, text it must not. Judged by Cortland on the output it
+// kept (assertions()).
+struct Expect {
+    bool set = false;
+    int exit = 0;
+    QStringList contains;
+    QStringList lacks;
+    bool operator==(const Expect&) const = default;
 };
 
 struct Part {
     QString asked;
-    QString proof;  // empty: not proved
+    QString proof;  // the agent's own words; empty: it claims none
     QString kind;   // test, command, note, screenshot
     QString run;    // kind "command": what Cortland runs; empty for the rest
     QList<Step> steps;  // kind "screenshot": what Cortland does in the browser
     Ran ran;
+    Expect expect;  // kind "command" with `run`: what it must show
     bool operator==(const Part&) const = default;
 };
-// Whether a part is proved: a command Cortland ran that passed, or any
-// other part with proof.
+
+// The judgment on a part, from where its proof came from and what came of
+// running it (evidence()):
+//   Verified   - Cortland ran it, and an expected result it checked held
+//   Observed   - Cortland ran it or took screenshots and nothing failed, but
+//                nothing was checked: the person has to look
+//   Reported   - the agent's word only (a note, a test it says passes, a
+//                command it didn't give Cortland to run)
+//   Unverified - no proof at all
+//   Failed     - Cortland ran it and it failed, or what it expected didn't hold
+//   Blocked    - Cortland couldn't run it (no site, no browser, over the limit,
+//                not allowed, restarted)
+//   Pending    - running, or waiting for the checks
+enum class Evidence { Verified, Observed, Reported, Unverified, Failed, Blocked, Pending };
+QString evidenceName(Evidence e);  // "verified", "observed", …
+Evidence evidence(const Part& part);
+// Whether a part is proved: verified, and nothing less.
 bool proved(const Part& part);
+
+// One expected result of a part, for the card: what was expected and how it
+// went. `state` "held", "failed", "unknown" (the output it would be in was
+// cut), "notRun" or "pending". `counts` is false for one that only repeats
+// what the agent put there itself (text that's in the command, a value read
+// back where it was typed with no reload or open between): it's shown, but
+// it doesn't verify the part. `why` says what was seen instead, or why it
+// doesn't count.
+struct Assertion {
+    QString what;
+    QString state;
+    bool counts = true;
+    QString why;
+    bool operator==(const Assertion&) const = default;
+};
+QList<Assertion> assertions(const Part& part);
 // A command part Cortland runs.
 inline bool runs(const Part& part) { return !part.run.isEmpty(); }
 // A screenshot part whose steps Cortland runs.
@@ -106,6 +167,12 @@ struct Proof {
     // got it: its url, for Try it on the card. Set by Cortland, never read
     // from the agent.
     QString site;
+    // What the person asked for, from the task's request or the worker's part
+    // when Cortland got it (requirementsIn): kept apart from the agent's
+    // `parts`, so the card can say what's missing. Set by Cortland, never
+    // read from the agent.
+    QStringList asked;
+    QString askedFrom;  // "request", "part", or "" (no checklist: coverage unknown)
     bool operator==(const Proof&) const = default;
 };
 
@@ -128,6 +195,8 @@ constexpr int kMaxStepText = 500;
 constexpr int kDefaultServeTimeout = 60;
 constexpr int kStepTimeoutMs = 10000;
 constexpr int kMaxWaitMs = 10000;
+// A command part's expect: texts in `contains` and `lacks`, each.
+constexpr int kMaxExpectTexts = 10;
 
 // A screenshot part's `steps`: a list of objects, each with one of
 //   {"open": "/path"}            a path on the site (never another site or a file)
@@ -135,14 +204,24 @@ constexpr int kMaxWaitMs = 10000;
 //   {"type": "text", "into": "<selector>"}  types into the field (or where the focus is)
 //   {"wait": "<selector>"}       until a match is visible; or {"wait": 500}, milliseconds
 //   {"shot": "caption"}          a screenshot, captioned
+//   {"reload": true}             reloads the page and waits for it to load
+//   {"expect": "<selector>"}     checks a match is visible; with "text": "…" that
+//                                its text contains it, with "value": "…" that the
+//                                field's value is exactly it (polls up to the step's time)
+//   {"gone": "<selector>"}       checks nothing visible matches (polls likewise)
 // A selector is CSS ("#save", "button.primary") or "text=Save" (the
 // smallest visible element whose text is, or else contains, "Save").
 // False with `error` saying what's wrong (for the agent to fix).
 bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error);
 // The same list back, as the agent wrote it.
 QJsonArray stepsToJson(const QList<Step>& steps);
-// One step for a line: "open /settings", "click text=Save", "type \"Ada\" into #name".
+// One step for a line: "open /settings", "click text=Save", "type \"Ada\" into #name",
+// "expect #name value \"Ada\"".
 QString stepText(const Step& step);
+// A command part's `expect`: {"exit": 0..255, "contains": "…" or ["…"],
+// "lacks": "…" or ["…"]}, at least one of them. False with `error`.
+bool parseExpect(const QJsonValue& value, Expect* out, QString* error);
+QJsonObject expectToJson(const Expect& e);
 // A command's output for the card: all of it within `cap` bytes, else its
 // head and tail (cut at line ends) and a line saying how much was cut.
 // `dropped` is what was discarded before (the runner keeps only so much).
@@ -222,16 +301,34 @@ struct Decision {
 };
 Decision decide(const Signals& s);
 
+// What the person asked for, as a checklist: the top-level items of the one
+// list (- item, * item, 1. item, - [ ] item) in `text`, outside code blocks.
+// Reliable only when there's exactly one such list, of 1 to kMaxParts items;
+// prose, or several lists, give none (coverage unknown).
+QStringList requirementsIn(const QString& text);
+// Whether an agent's `asked` is about `requirement`: it contains the
+// requirement, or a phrase of it of two words or more (ignoring case,
+// punctuation and spacing), or most of the requirement's words (3 letters
+// or more, not "the", "and", …) are in it.
+bool covers(const QString& asked, const QString& requirement);
+// For each item of `asked`, the parts that cover it.
+QList<QList<int>> coverage(const QStringList& asked, const QList<Part>& parts);
+
 // The inbox line: the proof's summary, else the report's first line, then the
 // checks ("Fixed RSS dates · checks passed").
 QString line(const Proof& p, const QString& report, const QString& checks);
 // The card's title: "Proof ready", or with none sent "Proof ready — no proof
 // sent" (skipping proof never lowers the level).
 QString cardTitle(bool proofSent);
-// The card for now: the summary, then a line per part ("✓ asked: proof
-// (kind)", "✗ asked: not proved"); a command part Cortland ran shows
-// "$ command → exit 0" (or what came of it).
+// The card for now: the summary, then a line per part with its judgment
+// ("✓ asked: proof (test) — verified", "✗ asked: not proved"); a command
+// part Cortland ran shows "$ command → exit 0" (or what came of it); then
+// what was asked for and is covered by no part.
 QString cardText(const Proof& p);
+// A judgment for a line: "verified", "seen, not checked", "the agent's word", …
+QString evidenceText(Evidence e);
+// Its mark on a line: ✓ verified, ~ observed or reported, … pending, ✗ the rest.
+QString markOf(Evidence e);
 
 // What came of a command part, for a line: "passed", "exit 2", "timed out
 // after 60 s", "not run: …", "waiting for the checks", "running".
@@ -282,6 +379,12 @@ void applyShots(Proof* p, const QList<Ran>& results);
 QString shotLog(const Proof& p);
 // Where screenshots go: $XDG_CACHE_HOME/cortland/proof-shots (~/.cache when unset).
 QString shotsDirectory();
+
+// For the agent as it sends proof (cortland-ctl prints them): each part
+// that can't be verified however it runs, and why ("a note is your word
+// only", "no expect", "no expect or gone step", …). Empty when every part
+// that has proof could be.
+QStringList hints(const Proof& p);
 
 // The mail that asks a worker once for proof.
 QString askText();

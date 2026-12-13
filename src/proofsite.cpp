@@ -682,6 +682,58 @@ QString findScript(const QString& selector, int mode) {
         .arg(mode);
 }
 
+// What an "expect" or "gone" step finds on the page: {ok, seen} (`seen`: the
+// first visible match's text or value, or how many matched), or {error}.
+QString checkScript(const proof::Step& step) {
+    QJsonObject want{{QStringLiteral("sel"), step.value}, {QStringLiteral("gone"), step.action == QLatin1String("gone")}};
+    if (step.text) want[QStringLiteral("text")] = *step.text;
+    if (step.field) want[QStringLiteral("value")] = *step.field;
+    const QByteArray arg = QJsonDocument(QJsonArray{want}).toJson(QJsonDocument::Compact);
+    return QStringLiteral(R"JS((function(w) {
+  function visible(e) {
+    if (!e.getBoundingClientRect) return false;
+    const r = e.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(e);
+    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  }
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const sel = w.sel;
+  let found = [];
+  if (sel.startsWith('text=')) {
+    let t = norm(sel.slice(5));
+    if (t.length > 1 && /^(".*"|'.*')$/.test(t)) t = t.slice(1, -1);
+    const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : e.innerText);
+    const all = Array.from(document.querySelectorAll('body, body *')).filter(visible);
+    let c = all.filter(e => textOf(e) === t);
+    if (!c.length) c = all.filter(e => textOf(e).includes(t));
+    found = c.filter(e => !c.some(o => o !== e && e.contains(o)));
+  } else {
+    let list;
+    try { list = document.querySelectorAll(sel); } catch (err) { return {error: 'not a valid CSS selector'}; }
+    found = Array.from(list).filter(visible);
+  }
+  if (w.gone) return {ok: found.length === 0, seen: String(found.length)};
+  if (!found.length) return {ok: false, none: true};
+  if ('value' in w) {
+    const v = found.map(e => 'value' in e ? String(e.value) : null);
+    if (v.every(x => x === null)) return {ok: false, seen: '', notField: true};
+    return {ok: v.some(x => x === w.value), seen: v.find(x => x !== null)};
+  }
+  if ('text' in w) {
+    const t = found.map(e => norm('value' in e && e.tagName !== 'BUTTON' ? e.value : e.innerText));
+    return {ok: t.some(x => x.includes(norm(w.text))), seen: t[0]};
+  }
+  return {ok: true};
+})(%1[0]))JS")
+        .arg(QString::fromUtf8(arg));
+}
+
+QString clipped(const QString& s) {
+    const QString one = s.simplified();
+    return one.size() > 120 ? one.left(119) + QStringLiteral("…") : one;
+}
+
 }  // namespace
 
 Capture::Capture(Browser* browser, const QUrl& base, const QString& outDir, QObject* parent)
@@ -802,6 +854,8 @@ void Capture::nextStep() {
     else if (step.action == QLatin1String("click")) click(step);
     else if (step.action == QLatin1String("type")) type(step);
     else if (step.action == QLatin1String("wait")) wait(step);
+    else if (step.action == QLatin1String("reload")) reload();
+    else if (proof::checks(step)) check(step);
     else if (step.action == QLatin1String("shot")) shot(step.value, false, [this, gen](const QString& error) {
         if (gen == m_generation) stepDone(error);
     });
@@ -973,6 +1027,77 @@ void Capture::wait(const proof::Step& step) {
     }
     locate(step.value, false, [this, gen](double, double, const QString& error) {
         if (gen == m_generation) stepDone(error);
+    });
+}
+
+void Capture::reload() {
+    const quint64 gen = m_generation;
+    if (!m_browser) return stepDone(tr("the browser has stopped"));
+    // A mark on the old page: the new one has loaded once it's gone and the
+    // document is complete.
+    m_browser->evaluate(QStringLiteral("window.__cortlandReload = 1"), [this, gen](const QJsonValue&, const QString& error) {
+        if (gen != m_generation) return;
+        if (!error.isEmpty() && browserGone()) return stepDone(error);
+        m_browser->call(QStringLiteral("Page.reload"), {}, [this, gen](const QJsonObject&, const QString& error) {
+            if (gen != m_generation) return;
+            if (!error.isEmpty()) return stepDone(error);
+            auto poll = std::make_shared<std::function<void()>>();
+            *poll = [this, gen, poll] {
+                if (gen != m_generation || !m_browser) return;
+                m_browser->evaluate(
+                    QStringLiteral("!window.__cortlandReload && document.readyState === 'complete'"),
+                    [this, gen, poll](const QJsonValue& v, const QString& error) {
+                        if (gen != m_generation) return;
+                        if (!error.isEmpty() && browserGone()) return stepDone(error);
+                        if (error.isEmpty() && v.toBool()) {
+                            // A moment for scripts to draw what they draw on load.
+                            QTimer::singleShot(200, this, [this, gen] {
+                                if (gen == m_generation) stepDone({});
+                            });
+                            return;
+                        }
+                        if (m_stepClock.elapsed() > stepTimeoutMs)
+                            return stepDone(tr("the page didn't load again within %n s", nullptr, stepTimeoutMs / 1000));
+                        QTimer::singleShot(100, this, [gen, poll, this] {
+                            if (gen == m_generation) (*poll)();
+                        });
+                    });
+            };
+            (*poll)();
+        });
+    });
+}
+
+void Capture::check(const proof::Step& step) {
+    const quint64 gen = m_generation;
+    if (!m_browser) return stepDone(tr("the browser has stopped"));
+    m_browser->evaluate(checkScript(step), [this, gen, step](const QJsonValue& v, const QString& error) {
+        if (gen != m_generation) return;
+        if (!error.isEmpty() && browserGone()) return stepDone(error);
+        const QJsonObject o = v.toObject();
+        if (o.contains(QStringLiteral("error")))
+            return stepDone(tr("%1 is %2").arg(step.value, o.value(QStringLiteral("error")).toString()));
+        if (error.isEmpty() && o.value(QStringLiteral("ok")).toBool()) return stepDone({});
+        if (m_stepClock.elapsed() > stepTimeoutMs) {
+            const QString seen = clipped(o.value(QStringLiteral("seen")).toString());
+            const int waited = stepTimeoutMs / 1000;
+            QString why;
+            if (step.action == QLatin1String("gone"))
+                why = tr("%1 is still on the page (waited %n s)", nullptr, waited).arg(step.value);
+            else if (o.value(QStringLiteral("none")).toBool() || !error.isEmpty())
+                why = tr("nothing on the page matches %1 (waited %n s)", nullptr, waited).arg(step.value);
+            else if (o.value(QStringLiteral("notField")).toBool())
+                why = tr("%1 isn't a form field, so it has no value").arg(step.value);
+            else if (step.field)
+                why = tr("expected %1 to have the value \"%2\"; it has \"%3\"").arg(step.value, *step.field, seen);
+            else
+                why = tr("expected %1 to show \"%2\"; it shows \"%3\"").arg(step.value, step.text.value_or(QString()), seen);
+            if (!error.isEmpty()) why += QStringLiteral(" (") + error + QLatin1Char(')');
+            return stepDone(why);
+        }
+        QTimer::singleShot(150, this, [this, gen, step] {
+            if (gen == m_generation) check(step);
+        });
     });
 }
 

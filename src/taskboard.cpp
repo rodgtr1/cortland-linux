@@ -192,10 +192,13 @@ QString brief(const Task& t, const Worker& w) {
                "sentence>\", \"parts\": [{\"asked\": \"<a part of the request, in the person's words>\", "
                "\"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
                "\"test|command|note|screenshot\"}]}. List every part of the request, including ones you couldn't "
-               "prove; nothing more. For a command part, add \"run\": \"<shell command>\": Cortland runs it in your "
-               "checkout and shows its real output. For a screenshot of a website, add \"steps\": [{\"open\": \"/\"}, "
-               "{\"click\": \"text=Save\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, {\"wait\": \"text=Saved\"}, "
-               "{\"shot\": \"Saved\"}]: Cortland starts the site and takes them.\n");
+               "prove; nothing more. For a command part, add \"run\": \"<shell command>\" and \"expect\": "
+               "{\"exit\": 0, \"contains\": [\"<text the output must show>\"]}: Cortland runs it in your checkout, "
+               "shows its real output and checks it. For a website, add \"steps\": [{\"open\": \"/\"}, "
+               "{\"type\": \"Ada\", \"into\": \"#name\"}, {\"click\": \"text=Save\"}, {\"reload\": true}, "
+               "{\"expect\": \"#name\", \"value\": \"Ada\"}, {\"shot\": \"Saved\"}]: Cortland starts the site, "
+               "runs them and checks each expect. Only a part whose expected result Cortland checked counts as "
+               "verified: a note, or a command or screenshots without expect, is shown but not trusted.\n");
     out += QStringLiteral(
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
                "person.\n");

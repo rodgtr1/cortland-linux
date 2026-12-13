@@ -833,6 +833,8 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     proof::Proof sent;
     QString report;
     proof::Signals sig;
+    QStringList asked;
+    QString askedFrom;
     // The queue's workers and reviewers: no proof line or card. The queue
     // panel is where their work is checked, reviewed, accepted or sent back.
     if (task && taskboard::isQueueTask(*task)) return;
@@ -842,6 +844,15 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
         sent = proof::stored(w->proof);
         sig.changed = w->changed;
         sig.requestAsks = proof::asksForProof(task->request) || proof::asksForProof(w->part);
+        // What the person asked for, kept apart from what the agent lists:
+        // the worker's part, else (a task with one worker) the request.
+        asked = proof::requirementsIn(w->part);
+        askedFrom = QStringLiteral("part");
+        if (asked.isEmpty() && task->workers.size() == 1) {
+            asked = proof::requirementsIn(task->request);
+            askedFrom = QStringLiteral("request");
+        }
+        if (asked.isEmpty()) askedFrom.clear();
         const QString label = taskboard::label(*w);
         for (auto it = task->log.crbegin(); it != task->log.crend(); ++it)
             if (it->from == label && it->kind == "report") {
@@ -857,6 +868,8 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     }
     sig.hasProof = !sent.summary.isEmpty();
     sig.agentWantsCard = sent.wantCard;
+    sent.asked = asked;
+    sent.askedFrom = askedFrom;
     sig.risky = !risk.isEmpty();
     sig.config = proofConfig(root);
     const proof::Decision d = proof::decide(sig);
@@ -867,6 +880,8 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     // For the proof card (proofcard.h): what was sent, and the checkout.
     row["proof"] = proof::toJson(sent).toVariantMap();
     row["proofRoot"] = root;
+    row["proofAsked"] = asked;
+    row["proofAskedFrom"] = askedFrom;
     if (d.level == proof::Level::Card) {
         // Skipping proof doesn't lower the level: the card says none came,
         // over what the report and checks say.

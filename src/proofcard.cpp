@@ -20,15 +20,42 @@ QString capitalized(QString s) {
 }
 }  // namespace
 
-Verdict verdict(const Checks& c, const Risk& risk, int unproven, bool proofSent) {
+Tally tally(const proof::Proof& p) {
+    Tally t;
+    for (const proof::Part& part : p.parts) {
+        ++t.total;
+        switch (proof::evidence(part)) {
+        case proof::Evidence::Verified: ++t.verified; break;
+        case proof::Evidence::Observed: ++t.observed; break;
+        case proof::Evidence::Reported: ++t.reported; break;
+        case proof::Evidence::Unverified: ++t.unverified; break;
+        case proof::Evidence::Failed: ++t.failed; break;
+        case proof::Evidence::Blocked: ++t.blocked; break;
+        case proof::Evidence::Pending: ++t.pending; break;
+        }
+    }
+    return t;
+}
+
+Coverage coverage(const proof::Proof& p) {
+    Coverage c;
+    if (p.asked.isEmpty()) return c;
+    c.known = true;
+    c.asked = int(p.asked.size());
+    for (const QList<int>& by : proof::coverage(p.asked, p.parts))
+        if (by.isEmpty()) ++c.missing;
+    return c;
+}
+
+Verdict verdict(const Checks& c, const Risk& risk, const Tally& t, const Coverage& cover, bool proofSent) {
     QStringList clauses;
     const QString& s = c.state;
-    const bool failed = s == QLatin1String("failed") || s == QLatin1String("fixing");
+    const bool checksFailed = s == QLatin1String("failed") || s == QLatin1String("fixing");
     if (s == QLatin1String("passed")) {
         clauses << (c.total > 1    ? tr("all %1 checks passed").arg(c.total)
                     : c.total == 1 ? tr("the check passed")
                                    : tr("checks passed"));
-    } else if (failed) {
+    } else if (checksFailed) {
         clauses << (c.total > 0 && c.failed > 0 ? tr("%1 of %2 checks failed").arg(c.failed).arg(c.total)
                                                 : tr("checks failed"));
     } else if (s == QLatin1String("running")) {
@@ -45,24 +72,49 @@ Verdict verdict(const Checks& c, const Risk& risk, int unproven, bool proofSent)
     clauses << (risk.count == 0   ? tr("no risky changes found")
                 : risk.count == 1 ? tr("1 risky change found")
                                   : tr("%1 risky changes found").arg(risk.count));
-    if (!proofSent) clauses << tr("no proof sent");
-    else if (unproven == 1) clauses << tr("1 part has no proof");
-    else if (unproven > 1) clauses << tr("%1 parts have no proof").arg(unproven);
+    // How the parts were judged: the verified ones, then each kind of short.
+    if (!proofSent) {
+        clauses << tr("no proof sent");
+    } else if (t.total > 0) {
+        if (t.verified == t.total) clauses << (t.total == 1 ? tr("the part verified") : t.total == 2 ? tr("both parts verified") : tr("all %1 parts verified").arg(t.total));
+        else if (t.total == 1) clauses << tr("the part isn't verified");
+        else clauses << tr("%1 of %2 parts verified").arg(t.verified).arg(t.total);
+        auto add = [&](int n, const char* one, const char* many) {
+            if (n == 1) clauses << tr(one);
+            else if (n > 1) clauses << tr(many).arg(n);
+        };
+        add(t.failed, "1 failed", "%1 failed");
+        add(t.blocked, "1 couldn't run", "%1 couldn't run");
+        add(t.pending, "1 still running", "%1 still running");
+        add(t.observed, "1 seen but not checked", "%1 seen but not checked");
+        add(t.reported, "1 only the agent's word", "%1 only the agent's word");
+        add(t.unverified, "1 with no proof", "%1 with no proof");
+    } else {
+        clauses << tr("no parts listed");
+    }
+    if (cover.known && cover.missing == 1) clauses << tr("1 of %1 things asked for has no part").arg(cover.asked);
+    else if (cover.known && cover.missing > 1) clauses << tr("%1 of %2 things asked for have no part").arg(cover.missing).arg(cover.asked);
+    else if (!cover.known) clauses << tr("coverage unknown: the request has no checklist");
 
     Verdict v;
     QString lead;
-    if (failed || s == QLatin1String("error")) {
+    const bool allVerified = proofSent && t.total > 0 && t.verified == t.total;
+    if (checksFailed || s == QLatin1String("error") || t.failed > 0) {
         lead = tr("Doesn't work.");
         v.tone = QStringLiteral("bad");
-    } else if (s == QLatin1String("running") || s == QLatin1String("approval")) {
+    } else if (s == QLatin1String("running") || s == QLatin1String("approval") || t.pending > 0) {
         lead = tr("Not checked yet.");
         v.tone = QStringLiteral("warn");
-    } else if (risk.count > 0 || unproven > 0 || !proofSent) {
+    } else if (risk.count > 0 || !allVerified || cover.missing > 0) {
         lead = tr("Needs a look.");
         v.tone = risk.counts ? QStringLiteral("bad") : QStringLiteral("warn");
-    } else if (s == QLatin1String("passed")) {
+    } else if (s == QLatin1String("passed") && cover.known) {
         lead = tr("Works.");
         v.tone = QStringLiteral("good");
+    } else if (s == QLatin1String("passed")) {
+        // Everything shown holds, but nothing says it's everything asked.
+        lead = tr("Works as far as shown.");
+        v.tone = QStringLiteral("neutral");
     } else {
         lead = tr("Looks done.");
         v.tone = QStringLiteral("neutral");
@@ -73,11 +125,33 @@ Verdict verdict(const Checks& c, const Risk& risk, int unproven, bool proofSent)
 
 QVariantList checklist(const proof::Proof& p) {
     QVariantList out;
-    for (const proof::Part& part : p.parts) {
+    QList<QList<int>> coverBy;  // per part: the checklist items it covers
+    for (qsizetype i = 0; i < p.parts.size(); ++i) coverBy << QList<int>();
+    const QList<QList<int>> cover = proof::coverage(p.asked, p.parts);
+    for (qsizetype r = 0; r < cover.size(); ++r)
+        for (int i : cover[r]) coverBy[i] << int(r);
+    for (qsizetype i = 0; i < p.parts.size(); ++i) {
+        const proof::Part& part = p.parts[i];
         const QString text = part.proof.trimmed();
+        const proof::Evidence e = proof::evidence(part);
+        const bool cortland = proof::runs(part) || proof::shoots(part);
+        QVariantList assertions;
+        for (const proof::Assertion& a : proof::assertions(part))
+            assertions << QVariantMap{{QStringLiteral("what"), a.what},
+                                      {QStringLiteral("state"), a.state},
+                                      {QStringLiteral("counts"), a.counts},
+                                      {QStringLiteral("why"), a.why}};
+        QVariantList covers;
+        for (int r : coverBy[i]) covers << r;
         QVariantMap m{{QStringLiteral("asked"), part.asked.trimmed()},
                       {QStringLiteral("kind"), part.kind.isEmpty() ? QStringLiteral("note") : part.kind},
-                      {QStringLiteral("proved"), proof::proved(part)}};
+                      {QStringLiteral("proved"), e == proof::Evidence::Verified},
+                      {QStringLiteral("evidence"), proof::evidenceName(e)},
+                      {QStringLiteral("evidenceText"), proof::evidenceText(e)},
+                      {QStringLiteral("source"), cortland ? QStringLiteral("cortland") : QStringLiteral("agent")},
+                      {QStringLiteral("claim"), text},
+                      {QStringLiteral("assertions"), assertions},
+                      {QStringLiteral("covers"), covers}};
         if (proof::shoots(part)) {
             // The steps Cortland ran in a browser, and the screenshots.
             m[QStringLiteral("proof")] = text;
@@ -113,11 +187,29 @@ QVariantList checklist(const proof::Proof& p) {
             m[QStringLiteral("output")] = part.ran.output;
             m[QStringLiteral("outputLines")] =
                 part.ran.output.isEmpty() ? 0 : int(part.ran.output.count(QLatin1Char('\n'))) + 1;
+            m[QStringLiteral("cut")] = part.ran.cut;
         } else {
             m[QStringLiteral("proof")] = text.isEmpty() ? tr("No proof") : text;
             m[QStringLiteral("run")] = QString();
         }
         out << m;
+    }
+    return out;
+}
+
+QVariantList askedList(const proof::Proof& p) {
+    QVariantList out;
+    const QList<QList<int>> cover = proof::coverage(p.asked, p.parts);
+    for (qsizetype r = 0; r < p.asked.size(); ++r) {
+        QString state = QStringLiteral("missing");
+        QVariantList parts;
+        for (int i : cover[r]) {
+            parts << i;
+            if (proof::proved(p.parts[i])) state = QStringLiteral("verified");
+            else if (state == QLatin1String("missing")) state = QStringLiteral("weak");
+        }
+        out << QVariantMap{{QStringLiteral("asked"), p.asked[r]}, {QStringLiteral("state"), state},
+                           {QStringLiteral("parts"), parts}};
     }
     return out;
 }
@@ -130,15 +222,27 @@ int unproven(const proof::Proof& p) {
 QString sendBackText(const QString& note, const proof::Proof& p) {
     QStringList lines{tr("Sent back from the proof card:"), note.trimmed()};
     QStringList missing;
-    for (const proof::Part& part : p.parts)
-        if (proof::shoots(part) && !proof::proved(part))
-            missing << QStringLiteral("- %1 (screenshots: %2)").arg(part.asked.simplified(), proof::ranText(part));
-        else if (proof::runs(part) && !proof::proved(part))
-            missing << QStringLiteral("- %1 ($ %2: %3)").arg(part.asked.simplified(), part.run.simplified(),
-                                                            proof::ranText(part));
-        else if (!proof::proved(part)) missing << QStringLiteral("- ") + part.asked.simplified();
-    if (!missing.isEmpty()) lines << QString() << tr("No proof yet for:") << missing;
-    lines << QString() << tr("Fix it, then send proof again with cortland-ctl proof.");
+    for (const proof::Part& part : p.parts) {
+        const proof::Evidence e = proof::evidence(part);
+        if (e == proof::Evidence::Verified) continue;
+        const QString what = proof::evidenceText(e);
+        if (proof::shoots(part))
+            missing << QStringLiteral("- %1 (screenshots: %2; %3)").arg(part.asked.simplified(), proof::ranText(part), what);
+        else if (proof::runs(part))
+            missing << QStringLiteral("- %1 ($ %2: %3; %4)").arg(part.asked.simplified(), part.run.simplified(),
+                                                                proof::ranText(part), what);
+        else if (e == proof::Evidence::Unverified) missing << QStringLiteral("- ") + part.asked.simplified();
+        else missing << QStringLiteral("- %1 (%2)").arg(part.asked.simplified(), what);
+    }
+    if (!missing.isEmpty()) lines << QString() << tr("Not verified yet:") << missing;
+    QStringList left;
+    const QList<QList<int>> cover = proof::coverage(p.asked, p.parts);
+    for (qsizetype r = 0; r < cover.size(); ++r)
+        if (cover[r].isEmpty()) left << QStringLiteral("- ") + p.asked[r].simplified();
+    if (!left.isEmpty()) lines << QString() << tr("Asked for, and no part shows it:") << left;
+    lines << QString()
+          << tr("Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and each "
+                "screenshot part an \"expect\" step, so Cortland can check them.");
     return lines.join(QLatin1Char('\n'));
 }
 
@@ -212,6 +316,10 @@ void ProofCard::load(const QVariantMap& row) {
         return;
     }
     m_proof = proof::stored(QJsonObject::fromVariantMap(row.value(QStringLiteral("proof")).toMap()));
+    // What the person asked for comes with the row, from the task, whatever
+    // the agent sent (Automation::addProof).
+    m_proof.asked = row.value(QStringLiteral("proofAsked")).toStringList();
+    m_proof.askedFrom = m_proof.asked.isEmpty() ? QString() : row.value(QStringLiteral("proofAskedFrom")).toString();
     m_title = row.value(QStringLiteral("proofTitle")).toString();
     if (m_title.isEmpty()) m_title = proof::cardTitle(!m_proof.summary.isEmpty());
     m_agent = row.value(QStringLiteral("title")).toString();
@@ -228,7 +336,8 @@ void ProofCard::load(const QVariantMap& row) {
         risk.counts = row.value(QStringLiteral("riskCounts")).toBool();
     }
     m_risk = row.value(QStringLiteral("risk")).toString();
-    m_verdict = proofcard::verdict(checks, risk, proofcard::unproven(m_proof), !m_proof.summary.isEmpty());
+    m_verdict = proofcard::verdict(checks, risk, proofcard::tally(m_proof), proofcard::coverage(m_proof),
+                                   !m_proof.summary.isEmpty());
 
     bool linked = false;
     m_branch.clear();

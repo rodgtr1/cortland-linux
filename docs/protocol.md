@@ -1968,7 +1968,7 @@ any pane that isn't some task's worker (the person).
 | `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
 | `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. A report also looks at the files the worker changed (see "Proof"). |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
-| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, steps?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, and a part's `result`, are ignored. Bad input fails with what's wrong. From a queue task's worker or reviewer it fails (see "Proof" below). From any other task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
+| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, expect?, steps?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself, and `expect` (only with `run`) what its exit code and output must show (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does and checks in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, a part's `result`, and `asked`/`askedFrom` at the top (Cortland sets those) are ignored. Bad input fails with what's wrong. From a queue task's worker or reviewer it fails (see "Proof" below). From any other task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
 | `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). A worker alone in its tab closes with its tab. |
@@ -2005,8 +2005,54 @@ file name anywhere.
 When a worker reports with files changed and no proof, Cortland asks it once,
 as mail `<cortland kind="proof">…</cortland>`, and sets `proofAsked` on the
 worker; it never asks again. Inbox rows carry `proofLevel` (`line`/`card`),
-`proofLine`, `proofWhy`, and for a card `proofTitle` ("Proof ready") and
-`proofText` (the summary, then `✓ asked: proof (kind)` / `✗ asked: not proved`).
+`proofLine`, `proofWhy`, `proof` (the stored proof), `proofAsked` and
+`proofAskedFrom` (below), and for a card `proofTitle` ("Proof ready") and
+`proofText`: the summary, then a line per part, `<mark> asked: <what> —
+<judgment>` (`~ dates: test feed_dates (test) — the agent's word`, `✓ dates:
+$ ./feed show 1 → exit 0 — verified`, `✗ links: not proved`), then `✗ item:
+asked for, no part shows it` for each checklist item no part covers. Marks:
+`✓` verified, `~` seen or the agent's word, `…` still running, `✗` the rest.
+
+**Judging the parts** (`proof::evidence`). Each part's source (the agent's
+`proof` text, or what Cortland ran: `run`, `steps`), its execution (`result`)
+and the judgment are kept apart; the judgment is computed from the other two
+whenever it's shown, never stored, so proofs stored before it (no `expect`, no
+assertion steps) load as they were and are judged the same way:
+
+| judgment | `evidenceName` | when |
+|---|---|---|
+| verified | `verified` | `run` with `expect`: every expected result held and a `contains` text that isn't in the command was found; `steps` that all worked, with an `expect` or `gone` step that counts |
+| seen, not checked | `observed` | it ran (or the steps worked) but nothing that counts was checked: no `expect`, `exit` only, a `contains` text from the command itself, an `expect` reading back what was typed with no `reload`/`open` between, or one that can't be judged because the output's middle was cut |
+| the agent's word | `reported` | no `run` or `steps`, and `proof` isn't empty |
+| not proved | `unverified` | no `run` or `steps`, and `proof` is empty |
+| failed | `failed` | `failed`, `timedOut`, a different exit code, a missing or forbidden text, a step or check that didn't hold |
+| couldn't run | `blocked` | `error` or `skipped` |
+| still running | `pending` | `""`, `running` or `waiting` |
+
+`proof::proved` is "verified". `proof::assertions` lists each expected result
+(`{what, state: held|failed|unknown|notRun|pending, counts, why}`) for the card.
+
+**What was asked** (`proof::requirementsIn`). The row's `proofAsked` is the
+person's checklist, from the task, never from the agent: the top-level items
+of the one list (`- `, `* `, `+ `, `1.`, `1)`, `- [ ] `; outside code fences) in
+the worker's `part`, else, for a task with one worker, in its `request`;
+`proofAskedFrom` is `part` or `request`. Text with no list or more than one has
+no reliable checklist: both are empty, and the card says coverage is unknown.
+A plain pane has none. A part covers an item (`proof::covers`) when its
+`asked` contains the item, or a phrase of it of two or more words (ignoring
+case and punctuation), or most of the item's words of 3 letters or more.
+
+**The verdict** (`proofcard::verdict`): `Doesn't work.` when the checks failed
+or can't run, or a part failed; `Not checked yet.` while the checks or a part
+run; `Needs a look.` for a risky change, no proof, a part that isn't verified,
+or a checklist item no part covers; `Works.` only when the checks passed and
+every part is verified and every item covered; with no checklist, `Works as
+far as shown.`; with no checks, `Looks done.`. The text goes on to say the
+checks, the risky changes, how many parts are verified and what each kind of
+short is (`1 of 3 parts verified, 1 seen but not checked, 1 only the agent's
+word`), and `N of M things asked for have no part` or `coverage unknown: the
+request has no checklist`. After "Proof saved.", `cortland-ctl proof` lists
+each part that can't be verified as sent (`proof::hints`); it's sent anyway.
 
 The queue's tasks (`taskboard::isQueueTask`: `leadPane` is `queue:<root>`, or
 the task has a `queueItem`; never read from the title) are left out of all of
@@ -2024,8 +2070,13 @@ handles `task_proof` (cortlandd, or a window with none), through
 sandboxed pane works in that checkout; never outside it, and not at all
 without bubblewrap). The first `[proof] max_commands` (default 5) run one after
 another, each stopped after `[proof] command_timeout` seconds (default 60); the
-rest are `skipped`. Stored, each such part has `run` and `result: {state,
-exitCode?, durationMs?, timeoutSeconds?, output?, note?}`; `state` is `waiting`,
+rest are `skipped`. Stored, each such part has `run`, `expect?: {exit, contains?,
+lacks?}` and `result: {state, exitCode?, durationMs?, timeoutSeconds?, output?,
+note?, cut?}`; `cut` is true when the middle of the output was dropped. `expect`
+is `{"exit": 0–255 (default 0), "contains": text or [text…], "lacks": text or
+[text…]}`, at least one key, at most 10 texts each; it's judged on the output
+kept, so a `contains` text missing from a `cut` output is `unknown`, not
+failed. `state` is `waiting`,
 `running`, `passed`, `failed`, `timedOut`, `skipped` or `error` (couldn't run:
 `note`). A proof run and the checks never run at once in one checkout: a run
 that comes while that checkout's checks run is `waiting` ("Waiting for the
@@ -2042,19 +2093,27 @@ running it closed before it finished". Parts still `running` or `waiting`
 in a task cortlandd loads when it starts again (it restarted mid-run) become
 `error`, "Cortland restarted before it finished".
 `output` is at most 16 KB: its head and tail at line ends, with a
-`[… N KB cut …]` line between. A part with `run` is proved only when `state` is
-`passed`. Results land on the proof they were started for (matched by `atMs`;
-a newer proof from the pane replaces the run), the worker's task log gets
-"Ran the proof's commands:" with a `✓`/`✗ $ command → exit N` line each, and a
-plain pane's `proof` StateEvent is pushed again. `proofText` shows such a part
-as `✓ asked: $ command → exit 0`.
+`[… N KB cut …]` line between. `state` is what came of running it (`passed` is
+exit 0); whether the part is verified is the judgment's (above). Results land
+on the proof they were started for (matched by `atMs`; a newer proof from the
+pane replaces the run), the worker's task log gets "Ran the proof's commands:"
+with a `<mark> $ command → exit N (judgment)` line each, and a plain pane's
+`proof` StateEvent is pushed again. `proofText` shows such a part as
+`✓ asked: $ command → exit 0 — verified`.
 
 **Screenshot proof.** A part with `kind: "screenshot"` and `steps` is run by
 whoever handles `task_proof`, through `VerifyModel::runProofShots` and
 `src/proofsite.h`. `steps` is 1–30 objects, each one of `{"open": "/path"}`
 (a path on the site: no scheme, host or `//`), `{"click": sel}`, `{"type":
 text, "into"?: sel}`, `{"wait": sel}` or `{"wait": ms}` (0–10000), `{"shot":
-caption}`; a selector is CSS or `text=…`. With `[proof] serve` and `url` set,
+caption}`, `{"reload": true}` (reloads and waits for the new page to load), or
+one of the checks: `{"expect": sel}` (a visible match), `{"expect": sel,
+"text": t}` (a visible match whose text contains `t`), `{"expect": sel,
+"value": v}` (a visible form field whose value is exactly `v`), `{"gone": sel}`
+(no visible match); a selector is CSS or `text=…`. A check is retried until it
+holds or the step's time is up, then fails the part with what the page had
+(`expected #name to have the value "Ada"; it has ""`, `#x is still on the
+page`). With `[proof] serve` and `url` set,
 the first 5 such parts run (the rest `skipped`), only once that checkout's
 verify.toml may run, as the checks decide (`VerifyModel::siteRefusal`: a
 fetched file not yet allowed, or declined, is refused with "Approve this
@@ -2091,7 +2150,7 @@ the page then), `error` (no serve/url, no browser, the site didn't start:
 Screenshots are PNGs under `$XDG_CACHE_HOME/cortland/proof-shots/` (removed
 after 14 days). The stored proof gets `site` (the `[proof] url`, when `serve`
 and `url` are set), for Try it. The task log gets "Took the proof's
-screenshots:" with a `✓`/`✗ asked → result` line each.
+screenshots:" with a `<mark> asked → result (judgment)` line each.
 
 `task_proof_try` (`pane_id`, `stop?`; not from a sandboxed pane) is the proof
 card's **Try it**: it starts that pane's site the same way (refused the same way until allowed) and replies `{url}`

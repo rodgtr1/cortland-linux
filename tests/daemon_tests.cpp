@@ -3687,7 +3687,7 @@ private slots:
             const proof::Proof p = proof::stored(stored);
             QCOMPARE(p.parts.size(), 3);
             QCOMPARE(p.parts[0].ran.state, QStringLiteral("passed"));
-            QVERIFY(proof::proved(p.parts[0]));
+            QCOMPARE(proof::evidence(p.parts[0]), proof::Evidence::Observed);  // nothing expected
             for (int i : {1, 2}) {
                 QCOMPARE(p.parts[i].ran.state, QStringLiteral("error"));
                 QCOMPARE(p.parts[i].ran.note, QStringLiteral("Cortland restarted before it finished"));
@@ -10209,7 +10209,7 @@ private slots:
                  QStringLiteral("Moved the button"));
         QCOMPARE(w1.value(QStringLiteral("proof")).toObject().value(QStringLiteral("parts")).toArray().size(), 2);
         QVERIFY(!w1.value(QStringLiteral("proofAsked")).toBool());
-        QVERIFY(rig.read(file).contains("✓ button left: tst passes (test)"));
+        QVERIFY(rig.read(file).contains("~ button left: tst passes (test) — the agent's word"));
         QTest::qWait(500);
         QCOMPARE(proofMails(), 0);
 
@@ -10242,7 +10242,9 @@ private slots:
         };
         rig.pane = rig.leadPane;
         rig.report("busy");
-        QCOMPARE(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed(), QByteArray("Proof saved."));
+        // Saved, then what can't be verified as sent.
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed().startsWith(
+            "Proof saved.\nNot verifiable as sent"));
         rig.report("done");
         QJsonObject seen = proofs();
         QCOMPARE(seen.value(rig.leadPane).toObject().value(QStringLiteral("summary")).toString(),
@@ -10295,7 +10297,9 @@ private slots:
         };
 
         osc("busy");
-        QCOMPARE(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed(), QByteArray("Proof saved."));
+        // Saved, then what can't be verified as sent.
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed().startsWith(
+            "Proof saved.\nNot verifiable as sent"));
         QVERIFY(kept());
         // Mid-turn: it stops for input and goes on. Same turn, proof kept.
         osc("ready");
@@ -10309,7 +10313,9 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!proofs().contains(rig.leadPane), 5000);
         QVERIFY(!proofs().contains(QStringLiteral("attach")));
         // Proof sent in turn 2 is kept through the rest of turn 2.
-        QCOMPARE(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed(), QByteArray("Proof saved."));
+        // Saved, then what can't be verified as sent.
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed().startsWith(
+            "Proof saved.\nNot verifiable as sent"));
         osc("done");
         QVERIFY(kept());
     }
@@ -10449,13 +10455,17 @@ private slots:
         QCOMPARE(result(1).value(QStringLiteral("output")).toString(), QStringLiteral("nope"));
         QCOMPARE(result(2).value(QStringLiteral("state")).toString(), QStringLiteral("skipped"));
         QVERIFY(!QFileInfo::exists(rig.dir.filePath(QStringLiteral("third-ran"))));
-        // The verdict counts the failed and skipped ones as unproven.
+        // The verdict counts the failed and skipped ones as unproven, and the
+        // one that passed with nothing expected isn't verified either.
         const proof::Proof kept = proof::stored(worker().value(QStringLiteral("proof")).toObject());
         QCOMPARE(int(std::count_if(kept.parts.cbegin(), kept.parts.cend(), [](const proof::Part& p) { return !proof::proved(p); })),
-                 2);
+                 3);
+        QCOMPARE(proof::evidence(kept.parts[0]), proof::Evidence::Observed);
+        QCOMPARE(proof::evidence(kept.parts[1]), proof::Evidence::Failed);
+        QCOMPARE(proof::evidence(kept.parts[2]), proof::Evidence::Blocked);
         // The lead's log says what came of them.
         QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("✗ $ echo nope >&2; exit 4 → exit 4"), 5000);
-        QVERIFY(rig.read(file).contains("✓ $ pwd; echo hello from proof → exit 0"));
+        QVERIFY(rig.read(file).contains("~ $ pwd; echo hello from proof → exit 0 (seen, not checked)"));
     }
 
     // A worker's screenshot part: cortlandd starts the project's site from
@@ -10512,7 +10522,7 @@ private slots:
         QCOMPARE(shots[0].toObject().value(QStringLiteral("label")).toString(), QStringLiteral("Home"));
         const QString png = shots[0].toObject().value(QStringLiteral("path")).toString();
         QVERIFY2(png.startsWith(cache.path()) && QFileInfo(png).size() > 1000, qPrintable(png));
-        QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("✓ says hello → 1 screenshot"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("~ says hello → 1 screenshot (seen, not checked)"), 5000);
         // The site is stopped once they're taken.
         QTRY_VERIFY_WITH_TIMEOUT(
             [&] {

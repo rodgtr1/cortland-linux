@@ -5,6 +5,7 @@
 #include <QUrl>
 #include <algorithm>
 #include <QHash>
+#include <QSet>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
@@ -85,6 +86,14 @@ bool fromJson(const QJsonObject& o, Proof* out, QString* error) {
         if (!stringField(po, QStringLiteral("run"), where, &part.run, error, kMaxField)) return false;
         if (!part.run.isEmpty() && part.kind != QLatin1String("command"))
             return fail(error, where + QStringLiteral("\"run\" goes only with \"kind\": \"command\""));
+        const QJsonValue expect = po.value(QStringLiteral("expect"));
+        if (!expect.isUndefined() && !expect.isNull()) {
+            if (part.run.isEmpty())
+                return fail(error, where + QStringLiteral("\"expect\" goes only with \"run\": it's what Cortland "
+                                                          "checks in the command's output"));
+            QString why;
+            if (!parseExpect(expect, &part.expect, &why)) return fail(error, where + why);
+        }
         const QJsonValue steps = po.value(QStringLiteral("steps"));
         if (!steps.isUndefined() && !steps.isNull()) {
             if (part.kind != QLatin1String("screenshot"))
@@ -122,6 +131,7 @@ QJsonObject ranToJson(const Ran& r) {
         ran[QStringLiteral("shots")] = shots;
     }
     if (r.failedStep >= 0) ran[QStringLiteral("failedStep")] = r.failedStep;
+    if (r.cut) ran[QStringLiteral("cut")] = true;
     return ran;
 }
 
@@ -139,6 +149,7 @@ Ran ranFromJson(const QJsonObject& ran) {
                         so.value(QStringLiteral("failure")).toBool()};
     }
     r.failedStep = ran.value(QStringLiteral("failedStep")).toInt(-1);
+    r.cut = ran.value(QStringLiteral("cut")).toBool();
     return r;
 }
 
@@ -149,8 +160,12 @@ QJsonObject toJson(const Proof& p) {
                        {QStringLiteral("proof"), part.proof},
                        {QStringLiteral("kind"), part.kind}};
         if (runs(part) || shoots(part)) {
-            if (runs(part)) po[QStringLiteral("run")] = part.run;
-            else po[QStringLiteral("steps")] = stepsToJson(part.steps);
+            if (runs(part)) {
+                po[QStringLiteral("run")] = part.run;
+                if (part.expect.set) po[QStringLiteral("expect")] = expectToJson(part.expect);
+            } else {
+                po[QStringLiteral("steps")] = stepsToJson(part.steps);
+            }
             po[QStringLiteral("result")] = ranToJson(part.ran);
         }
         parts.append(po);
@@ -159,6 +174,8 @@ QJsonObject toJson(const Proof& p) {
     if (p.wantCard) o[QStringLiteral("want")] = QStringLiteral("card");
     if (p.at.isValid()) o[QStringLiteral("atMs")] = p.at.toMSecsSinceEpoch();
     if (!p.site.isEmpty()) o[QStringLiteral("site")] = p.site;
+    if (!p.asked.isEmpty()) o[QStringLiteral("asked")] = QJsonArray::fromStringList(p.asked);
+    if (!p.askedFrom.isEmpty()) o[QStringLiteral("askedFrom")] = p.askedFrom;
     return o;
 }
 
@@ -173,6 +190,8 @@ Proof stored(const QJsonObject& o) {
         part.proof = po.value(QStringLiteral("proof")).toString();
         part.kind = po.value(QStringLiteral("kind")).toString();
         part.run = po.value(QStringLiteral("run")).toString();
+        if (runs(part) && po.contains(QStringLiteral("expect")))
+            parseExpect(po.value(QStringLiteral("expect")), &part.expect, nullptr);
         if (part.kind == QLatin1String("screenshot")) parseSteps(po.value(QStringLiteral("steps")), &part.steps, nullptr);
         if (runs(part) || shoots(part)) {
             part.ran = ranFromJson(po.value(QStringLiteral("result")).toObject());
@@ -183,6 +202,9 @@ Proof stored(const QJsonObject& o) {
     const qint64 ms = qint64(o.value(QStringLiteral("atMs")).toInteger(0));
     if (ms > 0) p.at = QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::utc());
     p.site = o.value(QStringLiteral("site")).toString();
+    for (const QJsonValue& v : o.value(QStringLiteral("asked")).toArray())
+        if (v.isString()) p.asked << v.toString();
+    p.askedFrom = o.value(QStringLiteral("askedFrom")).toString();
     return p;
 }
 
@@ -356,9 +378,319 @@ bool startsTurn(const QString& previous, const QString& next, bool hookAuthorita
 
 QString cardTitle(bool proofSent) { return proofSent ? tr("Proof ready") : tr("Proof ready — no proof sent"); }
 
-bool proved(const Part& part) {
-    if (runs(part) || shoots(part)) return part.ran.state == QLatin1String("passed");
-    return !part.proof.trimmed().isEmpty();
+bool checks(const Step& step) {
+    return step.action == QLatin1String("expect") || step.action == QLatin1String("gone");
+}
+
+QString evidenceName(Evidence e) {
+    switch (e) {
+    case Evidence::Verified: return QStringLiteral("verified");
+    case Evidence::Observed: return QStringLiteral("observed");
+    case Evidence::Reported: return QStringLiteral("reported");
+    case Evidence::Unverified: return QStringLiteral("unverified");
+    case Evidence::Failed: return QStringLiteral("failed");
+    case Evidence::Blocked: return QStringLiteral("blocked");
+    case Evidence::Pending: return QStringLiteral("pending");
+    }
+    return {};
+}
+
+QString evidenceText(Evidence e) {
+    switch (e) {
+    case Evidence::Verified: return tr("verified");
+    case Evidence::Observed: return tr("seen, not checked");
+    case Evidence::Reported: return tr("the agent's word");
+    case Evidence::Unverified: return tr("not proved");
+    case Evidence::Failed: return tr("failed");
+    case Evidence::Blocked: return tr("couldn't run");
+    case Evidence::Pending: return tr("still running");
+    }
+    return {};
+}
+
+namespace {
+QString quoted(const QString& s) { return QLatin1Char('"') + s + QLatin1Char('"'); }
+
+bool isPending(const QString& state) {
+    return state.isEmpty() || state == QLatin1String("running") || state == QLatin1String("waiting");
+}
+bool isBlocked(const QString& state) {
+    return state == QLatin1String("error") || state == QLatin1String("skipped");
+}
+
+// What a screenshot step expects, for a line.
+QString expectText(const Step& s) {
+    if (s.action == QLatin1String("gone")) return tr("%1 is gone").arg(s.value);
+    if (s.field) return tr("%1 has the value %2").arg(s.value, quoted(*s.field));
+    if (s.text) return tr("%1 shows %2").arg(s.value, quoted(*s.text));
+    return tr("%1 is visible").arg(s.value);
+}
+
+// Why a step's check only repeats what the steps typed: the text it expects
+// was typed earlier with no reload or open since (the page itself still
+// holds it, saved or not).
+QString echoOfTyping(const QList<Step>& steps, int at) {
+    const Step& s = steps[at];
+    if (s.action != QLatin1String("expect") || (!s.field && !s.text)) return {};
+    const QString want = s.field ? *s.field : *s.text;
+    if (want.isEmpty()) return {};
+    for (int i = at - 1; i >= 0; --i) {
+        const Step& before = steps[i];
+        if (before.action == QLatin1String("reload") || before.action == QLatin1String("open")) return {};
+        if (before.action != QLatin1String("type") || before.value.isEmpty()) continue;
+        const bool sameField = s.field && (before.into.isEmpty() || before.into == s.value);
+        if (sameField || want.contains(before.value))
+            return tr("it reads back what step %1 typed, with no reload or open between: it shows the page, "
+                      "not that anything was kept")
+                .arg(i + 1);
+    }
+    return {};
+}
+}  // namespace
+
+QList<Assertion> assertions(const Part& part) {
+    QList<Assertion> out;
+    const Ran& r = part.ran;
+    if (shoots(part)) {
+        for (int i = 0; i < part.steps.size(); ++i) {
+            const Step& step = part.steps[i];
+            if (!checks(step)) continue;
+            Assertion a{expectText(step), {}, true, {}};
+            if (isPending(r.state)) a.state = QStringLiteral("pending");
+            else if (r.state == QLatin1String("passed")) a.state = QStringLiteral("held");
+            else if (r.state == QLatin1String("failed") && r.failedStep >= 0) {
+                a.state = i < r.failedStep    ? QStringLiteral("held")
+                          : i == r.failedStep ? QStringLiteral("failed")
+                                              : QStringLiteral("notRun");
+                if (i == r.failedStep) a.why = r.note;
+            } else a.state = QStringLiteral("notRun");
+            if (const QString echo = echoOfTyping(part.steps, i); !echo.isEmpty()) {
+                a.counts = false;
+                if (a.why.isEmpty()) a.why = echo;
+            }
+            out << a;
+        }
+        return out;
+    }
+    if (!runs(part) || !part.expect.set) return out;
+    const Expect& e = part.expect;
+    const bool ran = r.state == QLatin1String("passed") || r.state == QLatin1String("failed");
+    const bool exited = ran && r.exitCode >= 0;
+    auto state = [&](bool held) {
+        if (isPending(r.state)) return QStringLiteral("pending");
+        if (!exited) return r.state == QLatin1String("timedOut") || r.state == QLatin1String("failed")
+                                ? QStringLiteral("failed")
+                                : QStringLiteral("notRun");
+        return held ? QStringLiteral("held") : QStringLiteral("failed");
+    };
+    Assertion exit{tr("exit %1").arg(e.exit), state(r.exitCode == e.exit), true, {}};
+    if (exit.state == QLatin1String("failed"))
+        exit.why = exited ? tr("it exited %1").arg(r.exitCode) : ranText(part);
+    out << exit;
+    for (const QString& text : e.contains) {
+        Assertion a{tr("output has %1").arg(quoted(text)), {}, true, {}};
+        const bool found = r.output.contains(text);
+        if (!exited) a.state = state(false) == QLatin1String("pending") ? QStringLiteral("pending") : QStringLiteral("notRun");
+        else if (found) a.state = QStringLiteral("held");
+        else if (r.cut) {
+            a.state = QStringLiteral("unknown");
+            a.why = tr("not in the output Cortland kept; the middle was cut, so it may be there");
+        } else {
+            a.state = QStringLiteral("failed");
+            a.why = tr("not in the output");
+        }
+        if (part.run.contains(text)) {
+            a.counts = false;
+            if (a.why.isEmpty()) a.why = tr("the command itself has this text, so its output proves nothing");
+        }
+        out << a;
+    }
+    for (const QString& text : e.lacks) {
+        Assertion a{tr("output lacks %1").arg(quoted(text)), {}, true, {}};
+        const bool found = r.output.contains(text);
+        if (!exited) a.state = state(false) == QLatin1String("pending") ? QStringLiteral("pending") : QStringLiteral("notRun");
+        else if (found) {
+            a.state = QStringLiteral("failed");
+            a.why = tr("it's in the output");
+        } else if (r.cut) {
+            a.state = QStringLiteral("unknown");
+            a.why = tr("the middle of the output was cut, so it may be there");
+        } else a.state = QStringLiteral("held");
+        out << a;
+    }
+    return out;
+}
+
+Evidence evidence(const Part& part) {
+    if (!runs(part) && !shoots(part))
+        return part.proof.trimmed().isEmpty() ? Evidence::Unverified : Evidence::Reported;
+    const QString& st = part.ran.state;
+    if (isPending(st)) return Evidence::Pending;
+    if (isBlocked(st)) return Evidence::Blocked;
+    const QList<Assertion> list = assertions(part);
+    bool anyFailed = false, anyUnknown = false, verifies = false;
+    for (const Assertion& a : list) {
+        if (a.state == QLatin1String("failed")) anyFailed = true;
+        if (a.state == QLatin1String("unknown")) anyUnknown = true;
+    }
+    if (shoots(part)) {
+        if (st != QLatin1String("passed") || anyFailed) return Evidence::Failed;
+        for (const Assertion& a : list)
+            if (a.counts && a.state == QLatin1String("held")) verifies = true;
+        return verifies ? Evidence::Verified : Evidence::Observed;
+    }
+    // A command.
+    if (st == QLatin1String("timedOut")) return Evidence::Failed;
+    if (!part.expect.set) return st == QLatin1String("passed") ? Evidence::Observed : Evidence::Failed;
+    if (anyFailed) return Evidence::Failed;
+    if (anyUnknown) return Evidence::Observed;
+    // The exit code alone shows only that something ran: the output has to
+    // show what was asked.
+    for (qsizetype i = 1; i <= part.expect.contains.size() && i < list.size(); ++i)
+        if (list[i].counts && list[i].state == QLatin1String("held")) verifies = true;
+    return verifies ? Evidence::Verified : Evidence::Observed;
+}
+
+bool proved(const Part& part) { return evidence(part) == Evidence::Verified; }
+
+bool parseExpect(const QJsonValue& value, Expect* out, QString* error) {
+    if (!value.isObject())
+        return fail(error, QStringLiteral("\"expect\" must be an object such as {\"exit\": 0, \"contains\": [\"Saved\"]}"));
+    const QJsonObject o = value.toObject();
+    Expect e;
+    e.set = true;
+    for (auto it = o.begin(); it != o.end(); ++it)
+        if (it.key() != QLatin1String("exit") && it.key() != QLatin1String("contains") && it.key() != QLatin1String("lacks"))
+            return fail(error, QStringLiteral("\"expect\": \"%1\" isn't known; use exit, contains or lacks").arg(it.key()));
+    if (o.isEmpty()) return fail(error, QStringLiteral("\"expect\" is empty: give exit, contains or lacks"));
+    const QJsonValue exit = o.value(QStringLiteral("exit"));
+    if (!exit.isUndefined() && !exit.isNull()) {
+        const double n = exit.toDouble(-1);
+        if (!exit.isDouble() || n < 0 || n > 255 || n != double(int(n)))
+            return fail(error, QStringLiteral("\"expect\": \"exit\" is a number from 0 to 255"));
+        e.exit = int(n);
+    }
+    auto texts = [&](const char* key, QStringList* list) {
+        const QJsonValue v = o.value(QLatin1String(key));
+        if (v.isUndefined() || v.isNull()) return true;
+        QJsonArray a;
+        if (v.isString()) a.append(v);
+        else if (v.isArray()) a = v.toArray();
+        else return fail(error, QStringLiteral("\"expect\": \"%1\" is text or a list of texts").arg(QLatin1String(key)));
+        if (a.size() > kMaxExpectTexts)
+            return fail(error, QStringLiteral("\"expect\": at most %1 texts in \"%2\"").arg(kMaxExpectTexts).arg(QLatin1String(key)));
+        for (const QJsonValue& t : a) {
+            if (!t.isString() || t.toString().isEmpty())
+                return fail(error, QStringLiteral("\"expect\": \"%1\" has an empty or non-text entry").arg(QLatin1String(key)));
+            if (t.toString().size() > kMaxStepText)
+                return fail(error, QStringLiteral("\"expect\": an entry in \"%1\" is too long: keep it under %2 characters")
+                                       .arg(QLatin1String(key)).arg(kMaxStepText));
+            *list << t.toString();
+        }
+        return true;
+    };
+    if (!texts("contains", &e.contains) || !texts("lacks", &e.lacks)) return false;
+    if (out) *out = e;
+    return true;
+}
+
+QJsonObject expectToJson(const Expect& e) {
+    QJsonObject o{{QStringLiteral("exit"), e.exit}};
+    if (!e.contains.isEmpty()) o[QStringLiteral("contains")] = QJsonArray::fromStringList(e.contains);
+    if (!e.lacks.isEmpty()) o[QStringLiteral("lacks")] = QJsonArray::fromStringList(e.lacks);
+    return o;
+}
+
+namespace {
+// Lower case, letters and digits, single spaces.
+QString plain(const QString& s) {
+    QString out;
+    out.reserve(s.size());
+    bool space = false;
+    for (const QChar c : s) {
+        if (c.isLetterOrNumber()) {
+            if (space && !out.isEmpty()) out += QLatin1Char(' ');
+            space = false;
+            out += c.toLower();
+        } else {
+            space = true;
+        }
+    }
+    return out;
+}
+const QSet<QString>& stopWords() {
+    static const QSet<QString> words = {
+        QStringLiteral("the"),  QStringLiteral("and"),  QStringLiteral("for"),  QStringLiteral("with"),
+        QStringLiteral("that"), QStringLiteral("this"), QStringLiteral("from"), QStringLiteral("into"),
+        QStringLiteral("its"),  QStringLiteral("are"),  QStringLiteral("was"),  QStringLiteral("not"),
+        QStringLiteral("but"),  QStringLiteral("all"),  QStringLiteral("any"),  QStringLiteral("can"),
+        QStringLiteral("when"), QStringLiteral("then"), QStringLiteral("make"), QStringLiteral("should"),
+        QStringLiteral("have"), QStringLiteral("has"),  QStringLiteral("they"), QStringLiteral("them"),
+        QStringLiteral("you"),  QStringLiteral("your"), QStringLiteral("our"),  QStringLiteral("each")};
+    return words;
+}
+QStringList words(const QString& plainText) {
+    QStringList out;
+    for (const QString& w : plainText.split(QLatin1Char(' '), Qt::SkipEmptyParts))
+        if (w.size() >= 3 && !stopWords().contains(w) && !out.contains(w)) out << w;
+    return out;
+}
+}  // namespace
+
+QStringList requirementsIn(const QString& text) {
+    static const QRegularExpression item(
+        QStringLiteral("^ {0,3}(?:[-*+]|\\d{1,3}[.)])\\s+(?:\\[[ xX]\\]\\s+)?(\\S.*)$"));
+    static const QRegularExpression fence(QStringLiteral("^\\s*(```|~~~)"));
+    QList<QStringList> lists;
+    bool inList = false, inFence = false;
+    for (const QString& raw : text.split(QLatin1Char('\n'))) {
+        const QString line = QString(raw).remove(QLatin1Char('\r'));
+        if (fence.match(line).hasMatch()) {
+            inFence = !inFence;
+            inList = false;
+            continue;
+        }
+        if (inFence) continue;
+        const QRegularExpressionMatch m = item.match(line);
+        if (m.hasMatch()) {
+            if (!inList) lists << QStringList();
+            inList = true;
+            const QString what = m.captured(1).simplified();
+            if (!what.isEmpty()) lists.last() << what;
+            continue;
+        }
+        // Blank lines and an item's indented lines stay in the list.
+        if (line.trimmed().isEmpty() || (inList && line.startsWith(QStringLiteral("  ")))) continue;
+        inList = false;
+    }
+    if (lists.size() != 1 || lists.first().isEmpty() || lists.first().size() > kMaxParts) return {};
+    return lists.first();
+}
+
+bool covers(const QString& asked, const QString& requirement) {
+    const QString a = plain(asked), r = plain(requirement);
+    if (a.isEmpty() || r.isEmpty()) return false;
+    const QStringList need = words(r);
+    // The whole requirement, or a phrase of it that isn't a lone word.
+    if (a.contains(r) || (r.contains(a) && words(a).size() >= std::min<qsizetype>(2, need.size()))) return true;
+    if (need.isEmpty()) return false;
+    const QStringList have = words(a);
+    int shared = 0;
+    for (const QString& w : need)
+        if (have.contains(w)) ++shared;
+    // Most of the requirement's words, and at least two when it has two.
+    return shared * 10 >= need.size() * 6 && shared >= std::min<qsizetype>(2, need.size());
+}
+
+QList<QList<int>> coverage(const QStringList& asked, const QList<Part>& parts) {
+    QList<QList<int>> out;
+    for (const QString& r : asked) {
+        QList<int> by;
+        for (int i = 0; i < parts.size(); ++i)
+            if (covers(parts[i].asked, r)) by << i;
+        out << by;
+    }
+    return out;
 }
 
 namespace {
@@ -501,9 +833,9 @@ QString ranLog(const Proof& p) {
     QStringList lines;
     for (const Part& part : p.parts)
         if (runs(part))
-            lines << QStringLiteral("%1 $ %2 → %3")
-                         .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), part.run.simplified(),
-                              ranText(part));
+            lines << QStringLiteral("%1 $ %2 → %3 (%4)")
+                         .arg(markOf(evidence(part)), part.run.simplified(), ranText(part),
+                              evidenceText(evidence(part)));
     if (lines.isEmpty()) return {};
     return tr("Ran the proof's commands:") + QLatin1Char('\n') + lines.join(QLatin1Char('\n'));
 }
@@ -560,9 +892,9 @@ QString shotLog(const Proof& p) {
     QStringList lines;
     for (const Part& part : p.parts)
         if (shoots(part))
-            lines << QStringLiteral("%1 %2 → %3")
-                         .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), part.asked.simplified(),
-                              ranText(part));
+            lines << QStringLiteral("%1 %2 → %3 (%4)")
+                         .arg(markOf(evidence(part)), part.asked.simplified(), ranText(part),
+                              evidenceText(evidence(part)));
     if (lines.isEmpty()) return {};
     return tr("Took the proof's screenshots:") + QLatin1Char('\n') + lines.join(QLatin1Char('\n'));
 }
@@ -574,8 +906,13 @@ QString shotsDirectory() {
 }
 
 namespace {
-const QStringList kActions = {QStringLiteral("open"), QStringLiteral("click"), QStringLiteral("type"),
-                              QStringLiteral("wait"), QStringLiteral("shot")};
+const QStringList kActions = {QStringLiteral("open"),   QStringLiteral("click"),  QStringLiteral("type"),
+                              QStringLiteral("wait"),   QStringLiteral("shot"),   QStringLiteral("reload"),
+                              QStringLiteral("expect"), QStringLiteral("gone")};
+// Keys that go with a step rather than name one, and the step they go with.
+const QHash<QString, QString> kExtras = {{QStringLiteral("into"), QStringLiteral("type")},
+                                         {QStringLiteral("text"), QStringLiteral("expect")},
+                                         {QStringLiteral("value"), QStringLiteral("expect")}};
 }  // namespace
 
 bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
@@ -592,7 +929,7 @@ bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
         const QJsonObject o = list[i].toObject();
         Step step;
         for (auto it = o.begin(); it != o.end(); ++it) {
-            if (it.key() == QLatin1String("into")) continue;
+            if (kExtras.contains(it.key())) continue;
             if (!kActions.contains(it.key()))
                 return fail(error, where + QStringLiteral("\"%1\" isn't a step; use one of %2")
                                                .arg(it.key(), kActions.join(QStringLiteral(", "))));
@@ -602,10 +939,14 @@ bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
         }
         if (step.action.isEmpty())
             return fail(error, where + QStringLiteral("names no step; use one of %1").arg(kActions.join(QStringLiteral(", "))));
-        if (o.contains(QStringLiteral("into")) && step.action != QLatin1String("type"))
-            return fail(error, where + QStringLiteral("\"into\" goes only with \"type\""));
+        for (auto it = kExtras.cbegin(); it != kExtras.cend(); ++it)
+            if (o.contains(it.key()) && step.action != it.value())
+                return fail(error, where + QStringLiteral("\"%1\" goes only with \"%2\"").arg(it.key(), it.value()));
         const QJsonValue v = o.value(step.action);
-        if (step.action == QLatin1String("wait") && v.isDouble()) {
+        if (step.action == QLatin1String("reload")) {
+            if (!(v.isBool() && v.toBool()) && !(v.isString() && v.toString().isEmpty()))
+                return fail(error, where + QStringLiteral("\"reload\" takes true: {\"reload\": true}"));
+        } else if (step.action == QLatin1String("wait") && v.isDouble()) {
             const double ms = v.toDouble();
             if (ms < 0 || ms > kMaxWaitMs)
                 return fail(error, where + QStringLiteral("\"wait\" in milliseconds is 0 to %1").arg(kMaxWaitMs));
@@ -628,6 +969,21 @@ bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
                 return fail(error, where + QStringLiteral("\"open\" takes a path on the site, such as \"/settings\", "
                                                           "not \"%1\"").arg(step.value));
         }
+        if (step.action == QLatin1String("expect")) {
+            if (o.contains(QStringLiteral("text")) && o.contains(QStringLiteral("value")))
+                return fail(error, where + QStringLiteral("\"expect\" takes \"text\" or \"value\", not both"));
+            for (const char* key : {"text", "value"}) {
+                const QJsonValue want = o.value(QLatin1String(key));
+                if (want.isUndefined() || want.isNull()) continue;
+                if (!want.isString()) return fail(error, where + QStringLiteral("\"%1\" must be a string").arg(QLatin1String(key)));
+                if (want.toString().size() > kMaxStepText)
+                    return fail(error, where + QStringLiteral("\"%1\" is too long").arg(QLatin1String(key)));
+                if (qstrcmp(key, "text") == 0) step.text = want.toString();
+                else step.field = want.toString();
+            }
+            if (step.text && step.text->isEmpty())
+                return fail(error, where + QStringLiteral("\"text\" is empty; leave it out to expect only that it's visible"));
+        }
         if (step.action == QLatin1String("type")) {
             const QJsonValue into = o.value(QStringLiteral("into"));
             if (!into.isUndefined() && !into.isNull()) {
@@ -648,8 +1004,11 @@ QJsonArray stepsToJson(const QList<Step>& steps) {
     for (const Step& s : steps) {
         QJsonObject o;
         if (s.action == QLatin1String("wait") && s.ms >= 0) o[s.action] = s.ms;
+        else if (s.action == QLatin1String("reload")) o[s.action] = true;
         else o[s.action] = s.value;
         if (!s.into.isEmpty()) o[QStringLiteral("into")] = s.into;
+        if (s.text) o[QStringLiteral("text")] = *s.text;
+        if (s.field) o[QStringLiteral("value")] = *s.field;
         out.append(o);
     }
     return out;
@@ -662,28 +1021,93 @@ QString stepText(const Step& s) {
                                 : QStringLiteral("type \"%1\" into %2").arg(s.value, s.into);
     if (s.action == QLatin1String("shot")) return s.value.isEmpty() ? QStringLiteral("shot") : QStringLiteral("shot \"%1\"").arg(s.value);
     if (s.action == QLatin1String("open") && s.value.isEmpty()) return QStringLiteral("open /");
+    if (s.action == QLatin1String("reload")) return QStringLiteral("reload");
+    if (s.action == QLatin1String("expect") && s.field)
+        return QStringLiteral("expect %1 value \"%2\"").arg(s.value, *s.field);
+    if (s.action == QLatin1String("expect") && s.text)
+        return QStringLiteral("expect %1 text \"%2\"").arg(s.value, *s.text);
     return s.action + QLatin1Char(' ') + s.value;
+}
+
+QString markOf(Evidence e) {
+    switch (e) {
+    case Evidence::Verified: return QStringLiteral("✓");
+    case Evidence::Observed:
+    case Evidence::Reported: return QStringLiteral("~");
+    case Evidence::Pending: return QStringLiteral("…");
+    case Evidence::Unverified:
+    case Evidence::Failed:
+    case Evidence::Blocked: break;
+    }
+    return QStringLiteral("✗");
 }
 
 QString cardText(const Proof& p) {
     QStringList lines{p.summary.simplified()};
     for (const Part& part : p.parts) {
         const QString asked = part.asked.simplified();
+        const Evidence e = evidence(part);
+        const QString mark = markOf(e);
+        QString detail;
         if (shoots(part)) {
-            lines << QStringLiteral("%1 %2: %3 → %4")
-                         .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), asked,
-                              part.steps.size() == 1 ? tr("1 step in a browser") : tr("%1 steps in a browser").arg(part.steps.size()), ranText(part));
+            detail = (part.steps.size() == 1 ? tr("1 step in a browser") : tr("%1 steps in a browser").arg(part.steps.size())) +
+                     QStringLiteral(" → ") + ranText(part);
         } else if (runs(part)) {
-            lines << QStringLiteral("%1 %2: $ %3 → %4")
-                         .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), asked, part.run.simplified(),
-                              ranText(part));
-        } else if (part.proof.trimmed().isEmpty()) {
-            lines << QStringLiteral("✗ %1: %2").arg(asked, tr("not proved"));
+            detail = QStringLiteral("$ %1 → %2").arg(part.run.simplified(), ranText(part));
+        } else if (e == Evidence::Unverified) {
+            lines << QStringLiteral("%1 %2: %3").arg(mark, asked, tr("not proved"));
+            continue;
         } else {
-            lines << QStringLiteral("✓ %1: %2 (%3)").arg(asked, part.proof.simplified(), part.kind);
+            detail = QStringLiteral("%1 (%2)").arg(part.proof.simplified(), part.kind);
+        }
+        lines << QStringLiteral("%1 %2: %3 — %4").arg(mark, asked, detail, evidenceText(e));
+    }
+    const QList<QList<int>> cover = coverage(p.asked, p.parts);
+    for (qsizetype i = 0; i < cover.size(); ++i)
+        if (cover[i].isEmpty()) lines << QStringLiteral("✗ %1: %2").arg(p.asked[i].simplified(), tr("asked for, no part shows it"));
+    return lines.join(QLatin1Char('\n'));
+}
+
+QStringList hints(const Proof& p) {
+    QStringList out;
+    for (const Part& part : p.parts) {
+        const QString asked = QLatin1Char('"') + part.asked.simplified() + QLatin1Char('"');
+        if (runs(part)) {
+            if (!part.expect.set || part.expect.contains.isEmpty()) {
+                out << tr("%1: Cortland runs it but has nothing to check the output against; add \"expect\": "
+                          "{\"contains\": [\"<text it must print>\"]} to make it verified")
+                           .arg(asked);
+                continue;
+            }
+            bool counts = false;
+            for (const QString& text : part.expect.contains)
+                if (!part.run.contains(text)) counts = true;
+            if (!counts)
+                out << tr("%1: every text in \"contains\" is in the command itself, so its output can't verify it")
+                           .arg(asked);
+        } else if (shoots(part)) {
+            // As if every step worked: does any check count?
+            Part as = part;
+            as.ran = Ran{};
+            as.ran.state = QStringLiteral("passed");
+            bool counts = false;
+            QString why;
+            for (const Assertion& a : assertions(as)) {
+                if (a.counts) counts = true;
+                else if (why.isEmpty()) why = a.why;
+            }
+            if (!counts)
+                out << (why.isEmpty() ? tr("%1: no \"expect\" or \"gone\" step, so the screenshots are shown, not "
+                                           "checked")
+                                            .arg(asked)
+                                      : tr("%1: its expect doesn't count: %2").arg(asked, why));
+        } else if (!part.proof.trimmed().isEmpty()) {
+            out << tr("%1: a %2 part is your word only; give a command to run with \"expect\", or steps with "
+                      "\"expect\", to make it verified")
+                       .arg(asked, part.kind);
         }
     }
-    return lines.join(QLatin1Char('\n'));
+    return out;
 }
 
 QString askText() {
@@ -691,11 +1115,14 @@ QString askText() {
         "You changed files and sent no proof. Run cortland-ctl proof once, with JSON on stdin: "
         "{\"summary\": \"<one sentence: what you did>\", \"parts\": [{\"asked\": \"<a part of the request, in the "
         "person's words>\", \"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
-        "\"test|command|note|screenshot\"}]}. For a command, add \"run\": \"<shell command>\" and Cortland runs it "
-        "in your checkout and shows its real output. For a screenshot of a website, add \"steps\": [{\"open\": \"/\"}, "
-        "{\"click\": \"text=Save\"}, {\"wait\": \"text=Saved\"}, {\"shot\": \"Saved\"}] and Cortland starts the site "
-        "and takes them. List every part of the request, including ones you couldn't prove. "
-        "This is the only time Cortland asks.");
+        "\"test|command|note|screenshot\"}]}. For a command, add \"run\": \"<shell command>\" and \"expect\": "
+        "{\"exit\": 0, \"contains\": [\"<text the output must show>\"]}: Cortland runs it in your checkout and checks "
+        "it. For a website, add \"steps\": [{\"open\": \"/\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, "
+        "{\"click\": \"text=Save\"}, {\"reload\": true}, {\"expect\": \"#name\", \"value\": \"Ada\"}, "
+        "{\"shot\": \"Saved\"}] and Cortland starts the site, runs them and checks each expect. Only a part whose "
+        "expected result Cortland checked counts as verified; a note, a command without expect or a screenshot "
+        "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
+        "prove. This is the only time Cortland asks.");
 }
 
 QString queueRefusalText() {

@@ -1377,6 +1377,9 @@ void VerifyModel::startProofCommand(const QString& paneId) {
         ran.timeoutSeconds = run->timeoutSeconds;
         // Capped first, so tidying never reads more than the card keeps.
         ran.output = tidyOutput(proof::capOutput(job->head, job->tail, job->dropped).toUtf8(), 0);
+        // Some of the middle is gone: an expected text missing from what's
+        // kept may have been there (proof::assertions says "unknown").
+        ran.cut = job->dropped > 0 || job->head.size() + job->tail.size() > proof::kMaxCommandOutput;
         job->deleteLater();
         run->results << ran;
         QTimer::singleShot(0, this, [this, paneId] { startProofCommand(paneId); });

@@ -52,6 +52,7 @@
 #include "config.h"
 #include "verify.h"
 #include "proofsite.h"
+#include "proofcard.h"
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <csignal>
@@ -6492,7 +6493,29 @@ max_auto_rounds = 3
         QVERIFY(got[3].output.endsWith("19999\n20000"));
         QVERIFY(got[3].output.contains(" KB cut …]"));
         QVERIFY(got[3].output.toUtf8().size() <= proof::kMaxCommandOutput + 100);
+        QVERIFY(!got[0].cut);
+        QVERIFY(got[3].cut);
         QVERIFY(!rig.model->runningProof("p1"));
+
+        // What the agent expected, judged on what came out (proof::assertions).
+        auto judged = [](const QString& run, const proof::Ran& ran, const proof::Expect& expect) {
+            proof::Part part{"a", {}, "command", run, {}, ran};
+            part.expect = expect;
+            return proof::evidence(part);
+        };
+        const QString repoPath = QFileInfo(rig.repo.path).canonicalFilePath();
+        using E = proof::Evidence;
+        // The checkout's path isn't in the command: its output shows it ran there.
+        QCOMPARE(judged("pwd", got[0], proof::Expect{true, 0, {repoPath}, {}}), E::Verified);
+        QCOMPARE(judged("pwd", got[0], proof::Expect{true, 0, {"/nowhere"}, {}}), E::Failed);
+        // An expected failure, and its message.
+        QCOMPARE(judged("x", got[1], proof::Expect{true, 3, {"boom"}, {}}), E::Verified);
+        QCOMPARE(judged("x", got[1], proof::Expect{true, 0, {"boom"}, {}}), E::Failed);
+        QCOMPARE(judged("x", got[2], proof::Expect{true, 0, {"started"}, {}}), E::Failed);  // timed out
+        // The end of a long output was kept; its middle wasn't, so a line
+        // from there can't be judged either way.
+        QCOMPARE(judged("seq 1 20000", got[3], proof::Expect{true, 0, {"19999"}, {}}), E::Verified);
+        QCOMPARE(judged("seq 1 20000", got[3], proof::Expect{true, 0, {"\n10000\n"}, {}}), E::Observed);
 
         // A newer proof replaces the run in progress; the old one says nothing.
         int oldCalls = 0;
@@ -7541,6 +7564,147 @@ max_auto_rounds = 3
         QTRY_COMPARE_WITH_TIMEOUT(browsers(), 0, 5000);
         QVERIFY(!fakesite::answers(QUrl(c.url)));
         QCOMPARE(QDir(registry.path()).entryList(QDir::Files).size(), 0);
+    }
+
+    // Expected results in a real browser: a settings page that keeps the
+    // name across a reload is verified; one that shows "Saved" and loses the
+    // name fails at the expect after the reload, saying what the page had;
+    // the same toast with no expect is only seen; a value read back where it
+    // was typed, with no reload, doesn't count; and "gone" checks something
+    // left the page.
+    void proofExpectationsOfARealSite() {
+        const QString browser = proofsite::findBrowser(QProcessEnvironment::systemEnvironment());
+        if (browser.isEmpty()) QSKIP("no Chromium-family browser (Chrome, Chromium, Brave or Edge) is installed");
+        VerifyRig rig;
+        // A page that keeps the name in localStorage, or only says it did.
+        auto page = [&](const QByteArray& name, bool keeps) {
+            QFile f(rig.repo.file(QString::fromUtf8(name)));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QByteArray html =
+                "<!doctype html><title>Settings</title><h1>Settings</h1>\n"
+                "<p class=error id=error>Not saved yet</p>\n"
+                "<label>Name <input id=name></label>\n"
+                "<button onclick=save()>Save</button>\n"
+                "<p id=toast></p>\n"
+                "<script>\n"
+                "const key = 'name-NAME';\n"
+                "document.getElementById('name').value = localStorage.getItem(key) || '';\n"
+                "function save() {\n"
+                "  if (KEEPS) localStorage.setItem(key, document.getElementById('name').value);\n"
+                "  document.getElementById('error').remove();\n"
+                "  setTimeout(() => { document.getElementById('toast').textContent = 'Saved'; }, 200);\n"
+                "}\n"
+                "</script>\n";
+            html.replace("NAME", name).replace("KEEPS", keeps ? "true" : "false");
+            f.write(html);
+        };
+        page("good.html", true);
+        page("lost.html", false);
+        QTemporaryDir cache;
+        qputenv("XDG_CACHE_HOME", cache.path().toLocal8Bit());
+        auto unset = qScopeGuard([] { qunsetenv("XDG_CACHE_HOME"); });
+        const quint16 port = fakesite::freePort();
+        proof::Config c;
+        c.serve = fakesite::command(port, rig.repo.path);
+        c.url = QStringLiteral("http://127.0.0.1:%1").arg(port);
+        c.serveTimeout = 15;
+        rig.writeProof(c);
+
+        auto parsed = [](const QByteArray& steps) {
+            proof::Proof p;
+            QString error;
+            const QByteArray json = "{\"summary\": \"s\", \"parts\": [{\"asked\": \"a\", \"kind\": \"screenshot\", "
+                                    "\"steps\": " + steps + "}]}";
+            [&] { QVERIFY2(proof::parse(json, &p, &error), qPrintable(error)); }();
+            return p.parts.value(0);
+        };
+        const QByteArray saveAndReload =
+            "[{\"open\": \"/%1\"}, {\"gone\": \"text=Saved\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, "
+            "{\"click\": \"text=Save\"}, {\"wait\": \"text=Saved\"}, {\"gone\": \".error\"}, {\"reload\": true}, "
+            "{\"expect\": \"#name\", \"value\": \"Ada\"}, {\"expect\": \"h1\", \"text\": \"Settings\"}, "
+            "{\"shot\": \"After the reload\"}]";
+        QList<proof::Part> parts{
+            parsed(QByteArray(saveAndReload).replace("%1", "good.html")),
+            parsed(QByteArray(saveAndReload).replace("%1", "lost.html")),
+            // The toast only.
+            parsed("[{\"open\": \"/lost.html\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, "
+                   "{\"click\": \"text=Save\"}, {\"wait\": \"text=Saved\"}, {\"shot\": \"Saved\"}]"),
+            // The value read back where it was typed, with no reload.
+            parsed("[{\"open\": \"/lost.html\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, "
+                   "{\"click\": \"text=Save\"}, {\"expect\": \"#name\", \"value\": \"Ada\"}]"),
+        };
+        QList<QList<proof::Step>> steps;
+        for (const proof::Part& part : parts) steps << part.steps;
+        QList<proof::Ran> got;
+        bool done = false;
+        rig.model->runProofShots("p1", rig.repo.path, steps, c, [&](const QList<proof::Ran>& r) {
+            got = r;
+            done = true;
+        });
+        QVERIFY(QTest::qWaitFor([&] { return done; }, 120000));
+        QCOMPARE(got.size(), 4);
+        for (int i = 0; i < 4; ++i) parts[i].ran = got[i];
+        using E = proof::Evidence;
+
+        // Kept across the reload: every expect held.
+        QVERIFY2(got[0].state == "passed", qPrintable(got[0].note));
+        QCOMPARE(proof::evidence(parts[0]), E::Verified);
+        for (const proof::Assertion& a : proof::assertions(parts[0])) {
+            QCOMPARE(a.state, QStringLiteral("held"));
+            QVERIFY(a.counts);
+        }
+        QCOMPARE(got[0].shots.last().label, QStringLiteral("After the reload"));
+
+        // "Saved", then the name is gone after the reload: it fails there.
+        QCOMPARE(got[1].state, QStringLiteral("failed"));
+        QCOMPARE(got[1].failedStep, 7);
+        QVERIFY2(got[1].note.contains("expected #name to have the value \"Ada\"; it has \"\""), qPrintable(got[1].note));
+        QCOMPARE(proof::evidence(parts[1]), E::Failed);
+        const QList<proof::Assertion> lost = proof::assertions(parts[1]);
+        QCOMPARE(lost.size(), 4);
+        QCOMPARE(lost[0].state, QStringLiteral("held"));    // no toast before Save
+        QCOMPARE(lost[1].state, QStringLiteral("held"));    // the error went
+        QCOMPARE(lost[2].state, QStringLiteral("failed"));  // the name, after the reload
+        QCOMPARE(lost[2].why, got[1].note);
+        QCOMPARE(lost[3].state, QStringLiteral("notRun"));    // the heading, after it
+        QVERIFY(got[1].shots.last().failure);
+
+        // The toast alone passes, but nothing was checked.
+        QVERIFY2(got[2].state == "passed", qPrintable(got[2].note));
+        QCOMPARE(proof::evidence(parts[2]), E::Observed);
+
+        // Read back where it was typed: held, but it doesn't count.
+        QVERIFY2(got[3].state == "passed", qPrintable(got[3].note));
+        const QList<proof::Assertion> echo = proof::assertions(parts[3]);
+        QCOMPARE(echo.size(), 1);
+        QCOMPARE(echo[0].state, QStringLiteral("held"));
+        QVERIFY(!echo[0].counts);
+        QVERIFY(echo[0].why.contains("no reload or open between"));
+        QCOMPARE(proof::evidence(parts[3]), E::Observed);
+
+        // The card's verdict for the three that ran without failing, and with the lost one.
+        proof::Proof p;
+        p.summary = "Settings keep the name";
+        // The real screenshots, as evidence when asked for.
+        if (const QString keep = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR"); !keep.isEmpty()) {
+            QDir().mkpath(keep);
+            const QStringList names{"kept", "lost", "toast", "read-back"};
+            for (int i = 0; i < 4; ++i) {
+                const QString to = QDir(keep).filePath(QStringLiteral("browser-%1.png").arg(names[i]));
+                QFile::remove(to);
+                if (!got[i].shots.isEmpty()) QFile::copy(got[i].shots.last().path, to);
+            }
+        }
+        for (proof::Part& part : parts) part.asked = "the name is kept after saving";
+        p.parts = {parts[0]};
+        p.asked = {"the name is kept after saving"};
+        QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.section(' ', 0, 0),
+                 QStringLiteral("Works."));
+        p.parts = {parts[1]};
+        QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Doesn't work."));
+        p.parts = {parts[2]};
+        QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Needs a look."));
+        QTRY_VERIFY_WITH_TIMEOUT(!fakesite::answers(QUrl(c.url)), 5000);
     }
 
     // A sandboxed agent's proof command runs in its sandbox with the pane's

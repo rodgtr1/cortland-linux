@@ -239,8 +239,9 @@ constexpr int kShotTimeoutMs = 15000;
 
 // Runs each part's steps on an open browser, saving screenshots under
 // `outDir`. finished gives one Ran per part: "passed" with its shots;
-// "failed" at the first step that didn't work (failedStep, note), with a
-// screenshot of the page as it was then.
+// "failed" at the first step that didn't work or whose expected result
+// didn't hold (failedStep, note), with a screenshot of the page as it was
+// then. Whether a passed part is verified is proof::evidence's to say.
 class Capture : public QObject {
     Q_OBJECT
 public:
@@ -268,6 +269,11 @@ private:
     void click(const proof::Step& step);
     void type(const proof::Step& step);
     void wait(const proof::Step& step);
+    // Reloads the page and waits until the new one has loaded.
+    void reload();
+    // "expect" and "gone": polls the page until what the step expects holds,
+    // or its time is up (then it fails, saying what the page showed).
+    void check(const proof::Step& step);
     void shot(const QString& label, bool failure, std::function<void(const QString& error)> done);
     // Polls for a visible match of `selector` until the step's time is up:
     // its centre, or an error.

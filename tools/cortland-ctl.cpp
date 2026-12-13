@@ -26,6 +26,13 @@ namespace {
 
 void warn(const QString& message) { fprintf(stderr, "%s\n", message.toLocal8Bit().constData()); }
 
+// `proof`: the parts that can't be verified as sent (proof::hints), said
+// after "Proof saved.".
+QStringList& proofHints() {
+    static QStringList hints;
+    return hints;
+}
+
 void printLine(const QString& s) {
     fputs(s.toUtf8().constData(), stdout);
     fputc('\n', stdout);
@@ -696,6 +703,8 @@ QJsonObject makeRequest(const QStringList& args) {
         proof::Proof p;
         QString error;
         if (!proof::parse(json, &p, &error)) throw CliError{"proof: " + error};
+        // What can't be verified as sent: said once it's saved (it's still sent).
+        proofHints() = proof::hints(p);
         QJsonObject body = proof::toJson(p);
         body.remove("atMs");
         return {{"action", "task_proof"}, {"proof", body}};
@@ -795,18 +804,26 @@ QJsonObject makeRequest(const QStringList& args) {
                                   "proof": "<how it is shown to work; "" if not proved>",
                                   "kind": "test|command|note|screenshot",
                                   "run": "<shell command>",       (run: only with kind command)
-                                  "steps": [{"open": "/settings"}, {"click": "text=Save"},
-                                            {"type": "Ada", "into": "#name"}, {"wait": "text=Saved"},
+                                  "expect": {"exit": 0, "contains": ["<text>"], "lacks": ["<text>"]},
+                                                                  (expect: only with run)
+                                  "steps": [{"open": "/settings"}, {"type": "Ada", "into": "#name"},
+                                            {"click": "text=Save"}, {"wait": "text=Saved"},
+                                            {"reload": true}, {"expect": "#name", "value": "Ada"},
+                                            {"expect": "#status", "text": "Saved"}, {"gone": ".error"},
                                             {"shot": "Settings saved"}]}],  (steps: only with kind screenshot)
                        "want": "card"}                 (want is optional: ask for a full card)
-                      list every part of the request, including ones you couldn't prove;
+                      list every part of the request, including ones you couldn't prove.
                       Cortland runs each "run" itself in your checkout (as the checks run, and
-                      in your sandbox if you have one) and puts its real output on the card;
-                      the part counts as proved only if it exits 0; for "steps", Cortland starts
-                      the site ([proof] serve and url in .cortland/verify.toml), runs them in a
-                      headless Chrome/Chromium/Brave/Edge and puts the screenshots on the card
-                      (a selector is CSS or text=…; wait also takes milliseconds); the part
-                      counts as proved only if every step worked
+                      in your sandbox if you have one), puts its real output on the card and
+                      checks "expect" against it; for "steps", Cortland starts the site
+                      ([proof] serve and url in .cortland/verify.toml), runs them in a headless
+                      Chrome/Chromium/Brave/Edge, checks each expect/gone (a selector is CSS or
+                      text=…; wait also takes milliseconds) and puts the screenshots on the card.
+                      Each part is judged: verified (an expected result Cortland checked held),
+                      seen but not checked (ran, nothing to check it against), the agent's word,
+                      not proved, failed, or couldn't run. Only verified parts count: the card
+                      says Works only when every part is, the checks passed and nothing in the
+                      request's checklist is left out.
                       kept with the task's worker (or the pane), and Cortland decides how
                       loudly to show it: nothing, an inbox line, or a card
   pane list | current
@@ -1063,6 +1080,10 @@ int main(int argc, char** argv) {
             warn(QStringLiteral("%1 command(s) over the limit of %2 won't run, and their parts count as unproven")
                      .arg(skipped)
                      .arg(result.value("maxCommands").toInt()));
+        if (!proofHints().isEmpty()) {
+            printLine(QStringLiteral("Not verifiable as sent (shown on the card, but not counted as verified):"));
+            for (const QString& h : proofHints()) printLine(QStringLiteral("  - ") + h);
+        }
     } else if (a0 == "ask" || a0 == "report") {
         // Say it went, so a worker doesn't send its report again.
         const bool delivered = result.value("delivered").toBool();

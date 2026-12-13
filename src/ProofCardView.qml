@@ -3,13 +3,17 @@ import QtQuick.Controls
 
 // The proof card (proofcard.h), over the tabs in the main area. A "Proof
 // ready" row in the Agents panel opens it, and so does a proof line. Top to
-// bottom: the summary, the verdict (checks and the risky change alarm), each
-// part asked for beside its proof ("No proof" when there is none; a command
-// Cortland ran with its exit status and output; screenshots Cortland took
-// of the site, to flip through, captioned), then Merge it, Send it back
-// with a note, and Try it (the site, started in
-// the agent's checkout, in the person's browser; it stops when the card
-// closes). Escape or ✕ closes it.
+// bottom: the summary, the verdict (checks, the risky change alarm, how each
+// part was judged), what the person asked for when the request had a
+// checklist (each item verified, shown only weakly, or missing) or a note
+// that coverage is unknown, then each part the agent listed: its judgment
+// as a chip (verified, seen not checked, the agent's word, not proved,
+// failed, couldn't run), the agent's own words, what Cortland ran (a command
+// with its exit status and output; screenshots of the site, to flip
+// through, captioned) and each expected result it checked. Then Merge it,
+// Send it back with a note, and Try it (the site, started in the agent's
+// checkout, in the person's browser; it stops when the card closes). Escape
+// or ✕ closes it.
 Rectangle {
     id: view
     color: appTheme.background
@@ -21,6 +25,22 @@ Rectangle {
     readonly property color warn: appTheme.dark ? appTheme.warning : Qt.darker(appTheme.warning, 1.45)
     function toneColor(tone) {
         return tone === "good" ? good : tone === "bad" ? bad : tone === "warn" ? warn : appTheme.subtext0
+    }
+    // A part's judgment (proof::Evidence): its colour and mark.
+    function evidenceColor(e) {
+        return e === "verified" ? good : e === "failed" || e === "unverified" || e === "blocked" ? bad
+             : e === "pending" ? appTheme.subtext0 : warn
+    }
+    function evidenceMark(e) {
+        return e === "verified" ? "✓" : e === "pending" ? "…" : e === "observed" || e === "reported" ? "~" : "✗"
+    }
+    function assertionMark(state, counts) {
+        return state === "held" ? (counts ? "✓" : "~") : state === "failed" ? "✗"
+             : state === "pending" ? "…" : state === "unknown" ? "?" : "–"
+    }
+    function assertionColor(state, counts) {
+        return state === "held" ? (counts ? good : warn) : state === "failed" ? bad
+             : state === "unknown" ? warn : appTheme.subtext0
     }
 
     function close() {
@@ -175,9 +195,72 @@ Rectangle {
 
             Rectangle { width: page.width; height: 1; color: appTheme.surface0 }
 
-            // The checklist: each part asked for, beside its proof.
+            // What the person asked for, from the request (not the agent's
+            // list): each item, and whether a verified part shows it.
             Text {
                 text: qsTr("What was asked").toLocaleUpperCase(Qt.locale())
+                color: appTheme.overlay0
+                font.pixelSize: 11
+                font.weight: Font.DemiBold
+            }
+            Text {
+                objectName: "proofCoverageUnknown"
+                visible: proofCard.asked.length === 0
+                width: page.width
+                text: qsTr("Coverage unknown: the request has no checklist, so Cortland can't tell whether a part was left out. Compare the parts below with what you asked.")
+                color: view.warn
+                font.pixelSize: 13
+                wrapMode: Text.Wrap
+            }
+            Text {
+                visible: proofCard.asked.length > 0
+                width: page.width
+                text: proofCard.askedFrom === "part" ? qsTr("From the worker's part of the task.")
+                                                     : qsTr("From your request.")
+                color: appTheme.overlay0
+                font.pixelSize: 12
+            }
+            Column {
+                visible: proofCard.asked.length > 0
+                width: page.width
+                spacing: 4
+                Repeater {
+                    model: proofCard.asked
+                    delegate: Item {
+                        required property var modelData
+                        objectName: "proofAsked"
+                        width: page.width
+                        height: Math.max(askedMark.implicitHeight, askedText.implicitHeight)
+                        readonly property color tint: modelData.state === "verified" ? view.good
+                                                    : modelData.state === "missing" ? view.bad : view.warn
+                        Text {
+                            id: askedMark
+                            text: modelData.state === "verified" ? "✓" : modelData.state === "missing" ? "✗" : "~"
+                            color: parent.tint
+                            font.pixelSize: 14
+                            font.weight: Font.Bold
+                        }
+                        Text {
+                            id: askedText
+                            objectName: "proofAskedText"
+                            x: 24
+                            width: parent.width - x
+                            text: modelData.asked + "  ·  " + (modelData.state === "verified" ? qsTr("verified")
+                                                            : modelData.state === "missing" ? qsTr("no part shows it")
+                                                            : qsTr("shown, not verified"))
+                            textFormat: Text.PlainText
+                            color: modelData.state === "missing" ? view.bad : appTheme.foreground
+                            font.pixelSize: 13
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+            }
+
+            // The checklist: each part the agent listed, with where its
+            // proof comes from, what Cortland ran, and the judgment.
+            Text {
+                text: qsTr("What the agent showed").toLocaleUpperCase(Qt.locale())
                 color: appTheme.overlay0
                 font.pixelSize: 11
                 font.weight: Font.DemiBold
@@ -205,7 +288,9 @@ Rectangle {
                         radius: Math.min(6, appTheme.radius)
                         color: appTheme.mantle
                         border.width: 1
-                        border.color: modelData.proved || pending ? appTheme.surface0 : Qt.alpha(appTheme.error, 0.6)
+                        border.color: modelData.proved || pending ? appTheme.surface0
+                                    : modelData.evidence === "observed" || modelData.evidence === "reported" ? Qt.alpha(appTheme.warning, 0.6)
+                                    : Qt.alpha(appTheme.error, 0.6)
                         readonly property bool command: (modelData.run || "").length > 0
                         readonly property bool shooting: (modelData.steps || []).length > 0
                         readonly property bool pending: (command || shooting) && (modelData.ranState === "running" || modelData.ranState === "waiting")
@@ -213,8 +298,8 @@ Rectangle {
                             id: mark
                             x: 12
                             y: 9
-                            text: partRow.modelData.proved ? "✓" : partRow.pending ? "…" : "✗"
-                            color: partRow.modelData.proved ? view.good : partRow.pending ? appTheme.subtext0 : view.bad
+                            text: view.evidenceMark(partRow.modelData.evidence)
+                            color: view.evidenceColor(partRow.modelData.evidence)
                             font.pixelSize: 15
                             font.weight: Font.Bold
                         }
@@ -237,35 +322,69 @@ Rectangle {
                                     font.weight: Font.Medium
                                     wrapMode: Text.Wrap
                                 }
-                                // Its kind, as a quiet chip.
+                                // The judgment, as a chip: its kind and how it was judged.
                                 Rectangle {
                                     id: kind
-                                    visible: partRow.modelData.proved
+                                    objectName: "proofEvidence"
                                     anchors.right: parent.right
-                                    width: visible ? kindText.implicitWidth + 14 : 0
+                                    width: kindText.implicitWidth + 14
                                     height: kindText.implicitHeight + 4
                                     radius: height / 2
-                                    color: appTheme.surface0
+                                    color: Qt.alpha(view.evidenceColor(partRow.modelData.evidence), 0.16)
                                     Text {
                                         id: kindText
                                         anchors.centerIn: parent
-                                        text: partRow.modelData.kind
-                                        color: appTheme.subtext0
+                                        text: qsTr("%1 · %2").arg(partRow.modelData.kind).arg(partRow.modelData.evidenceText)
+                                        color: view.evidenceColor(partRow.modelData.evidence)
                                         font.pixelSize: 11
+                                        font.weight: Font.Medium
                                     }
                                 }
                             }
+                            // Where it comes from: the agent's own words.
                             Text {
                                 objectName: partRow.command || partRow.shooting ? "commandNote"
-                                                            : partRow.modelData.proved ? "proofText" : "noProof"
-                                visible: !(partRow.command || partRow.shooting) || text.length > 0
+                                                            : partRow.modelData.evidence === "unverified" ? "noProof" : "proofText"
+                                visible: !(partRow.command || partRow.shooting) || (partRow.modelData.claim || "").length > 0
                                 width: partColumn.width
-                                text: partRow.modelData.proof
+                                text: partRow.modelData.evidence === "unverified" ? partRow.modelData.proof
+                                                                                  : qsTr("The agent says: %1").arg(partRow.modelData.proof)
                                 textFormat: Text.PlainText
-                                color: partRow.modelData.proved || partRow.command || partRow.shooting ? appTheme.subtext0 : view.bad
+                                color: partRow.modelData.evidence === "unverified" ? view.bad : appTheme.subtext0
                                 font.pixelSize: 13
-                                font.weight: partRow.modelData.proved || partRow.command || partRow.shooting ? Font.Normal : Font.DemiBold
-                                font.family: partRow.modelData.proved && partRow.modelData.kind === "command" ? "monospace" : Qt.application.font.family
+                                font.weight: partRow.modelData.evidence === "unverified" ? Font.DemiBold : Font.Normal
+                                wrapMode: Text.Wrap
+                            }
+                            // What Cortland checked: each expected result and how it went.
+                            Column {
+                                objectName: "proofAssertions"
+                                visible: (partRow.modelData.assertions || []).length > 0
+                                width: partColumn.width
+                                spacing: 2
+                                Repeater {
+                                    model: partRow.modelData.assertions || []
+                                    delegate: Text {
+                                        required property var modelData
+                                        objectName: "proofAssertion"
+                                        width: partColumn.width
+                                        text: view.assertionMark(modelData.state, modelData.counts) + " " + qsTr("Expected: %1").arg(modelData.what)
+                                              + ((modelData.why || "").length > 0 ? " — " + modelData.why : "")
+                                        textFormat: Text.PlainText
+                                        color: view.assertionColor(modelData.state, modelData.counts)
+                                        font.pixelSize: 12
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+                            // Ran, but nothing to check it against.
+                            Text {
+                                objectName: "proofNotChecked"
+                                visible: partRow.modelData.evidence === "observed" && (partRow.modelData.assertions || []).length === 0
+                                width: partColumn.width
+                                text: partRow.shooting ? qsTr("No expect step: the screenshots show the page, but nothing on it was checked.")
+                                                       : qsTr("No expect: it ran, but its output wasn't checked against anything.")
+                                color: view.warn
+                                font.pixelSize: 12
                                 wrapMode: Text.Wrap
                             }
                             // A command Cortland ran: the command, how it
@@ -304,14 +423,14 @@ Rectangle {
                                 Text {
                                     objectName: "commandStatus"
                                     width: parent.width
-                                    text: partRow.modelData.ranState === "passed" ? qsTr("Passed · %1").arg(partRow.modelData.status)
+                                    text: partRow.modelData.ranState === "passed" ? qsTr("Ran · %1").arg(partRow.modelData.status)
                                         : partRow.modelData.ranState === "waiting" ? qsTr("Waiting for the checks")
                                         : partRow.pending ? qsTr("Running…")
                                         : partRow.modelData.ranState === "failed" || partRow.modelData.ranState === "timedOut"
-                                          ? qsTr("Failed · %1").arg(partRow.modelData.status)
+                                          ? qsTr("Ran · %1").arg(partRow.modelData.status)
                                           : (partRow.modelData.status || "").charAt(0).toUpperCase() + (partRow.modelData.status || "").slice(1)
                                     textFormat: Text.PlainText
-                                    color: partRow.modelData.proved ? view.good : partRow.pending ? appTheme.subtext0 : view.bad
+                                    color: view.evidenceColor(partRow.modelData.evidence)
                                     font.pixelSize: 12
                                     font.weight: Font.Medium
                                     wrapMode: Text.Wrap
@@ -371,21 +490,23 @@ Rectangle {
                                 Text {
                                     objectName: "shotStatus"
                                     width: parent.width
-                                    text: partRow.modelData.proved ? qsTr("Passed · %1").arg(partRow.modelData.status)
+                                    text: partRow.modelData.ranState === "passed" ? qsTr("Every step ran · %1").arg(partRow.modelData.status)
                                         : partRow.pending ? qsTr("Taking screenshots…")
                                         // No step failed: opening the site or the final screenshot did.
                                         : partRow.modelData.ranState === "failed" ? (!(partRow.modelData.failedStep >= 0 && partRow.modelData.failedStep < (partRow.modelData.steps || []).length) ? qsTr("Failed")
                                             : qsTr("Failed · step %1").arg(partRow.modelData.failedStep + 1))
                                         : qsTr("No screenshots")
                                     textFormat: Text.PlainText
-                                    color: partRow.modelData.proved ? view.good : partRow.pending ? appTheme.subtext0 : view.bad
+                                    color: view.evidenceColor(partRow.modelData.evidence)
                                     font.pixelSize: 12
                                     font.weight: Font.Medium
                                     wrapMode: Text.Wrap
                                 }
                                 Text {
                                     objectName: "shotError"
+                                    // A failed expect above already says it.
                                     visible: (partRow.modelData.error || "").length > 0
+                                             && !(partRow.modelData.assertions || []).some(function(a) { return a.state === "failed" })
                                     width: parent.width
                                     text: (partRow.modelData.error || "").charAt(0).toUpperCase() + (partRow.modelData.error || "").slice(1)
                                     textFormat: Text.PlainText
@@ -571,7 +692,7 @@ Rectangle {
                     width: page.width
                     implicitHeight: 110
                     placeholderText: proofCard.unproven > 0
-                                     ? qsTr("What to fix. The parts with no proof go with your note.")
+                                     ? qsTr("What to fix. The parts that aren't verified, and anything asked for and left out, go with your note.")
                                      : qsTr("What to fix.")
                 }
                 Row {

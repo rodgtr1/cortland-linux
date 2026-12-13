@@ -38,6 +38,7 @@ HEADERS += \
     ../src/config.h \
     ../src/proof.h \
     ../src/proofsite.h \
+    ../src/proofcard.h \
     ../src/verify.h \
     ../src/sandbox.h \
     ../src/worktrees.h
@@ -72,6 +73,7 @@ SOURCES += \
     ../src/config.cpp \
     ../src/proof.cpp \
     ../src/proofsite.cpp \
+    ../src/proofcard.cpp \
     ../src/verify.cpp \
     ../src/sandbox.cpp \
     ../src/worktrees.cpp

@@ -13,9 +13,10 @@
 
 // The proof card (README, "Proof"): the screen a "Proof ready" inbox row, or
 // a plain proof line, opens in the main area. Top to bottom: the summary,
-// a verdict line from the checks and the risky change alarm, each part asked
-// for beside its proof ("No proof" when there is none), then Merge it and
-// Send it back. The pure parts are in `proofcard`, for tests; ProofCard is
+// a verdict line from the checks, the risky change alarm and how each part
+// was judged, what the person asked for (when the request had a checklist),
+// each part the agent listed with its source, what Cortland ran and the
+// judgment, then Merge it and Send it back. The pure parts are in `proofcard`, for tests; ProofCard is
 // what the QML shows.
 namespace proofcard {
 
@@ -36,26 +37,63 @@ struct Risk {
     bool counts = false;
 };
 
+// How the parts were judged (proof::evidence), counted.
+struct Tally {
+    int total = 0;
+    int verified = 0;
+    int observed = 0;
+    int reported = 0;
+    int unverified = 0;
+    int failed = 0;
+    int blocked = 0;
+    int pending = 0;
+};
+Tally tally(const proof::Proof& p);
+
+// What the person asked for against the parts: `known` when the request
+// had a checklist (proof::requirementsIn), with how many items and how many
+// no part covers. Unknown, Cortland can't tell what may have been left out.
+struct Coverage {
+    bool known = false;
+    int asked = 0;
+    int missing = 0;
+};
+Coverage coverage(const proof::Proof& p);
+
 struct Verdict {
-    QString text;  // "Works. All 3 checks passed, no risky changes found."
+    QString text;  // "Works. All 3 checks passed, no risky changes found, both parts verified."
     QString tone;  // "good", "warn", "bad" or "neutral"
 };
-// `unproven`: parts with no proof, or whose command didn't pass;
-// `proofSent`: the agent sent any.
-Verdict verdict(const Checks& checks, const Risk& risk, int unproven, bool proofSent);
+// "Works." only when the checks passed, nothing risky was found, every part
+// is verified (an expected result Cortland checked held), and the request's
+// checklist is covered; with no checklist it's "Works as far as shown.". A
+// failed part or check is "Doesn't work."; anything still running "Not
+// checked yet."; anything else — a note, a command or screenshots nothing
+// was checked against, a part that couldn't run, one asked for and left out
+// — "Needs a look.".
+Verdict verdict(const Checks& checks, const Risk& risk, const Tally& tally, const Coverage& coverage, bool proofSent);
 
-// Each part asked for, beside its proof: [{asked, proof, kind, proved, run}],
+// Each part the agent listed, with where its proof comes from, what Cortland
+// ran, and the judgment: [{asked, kind, proof (the agent's words, "No proof"
+// when it has none and nothing ran), claim (the agent's words, possibly
+// empty), source ("agent" or "cortland"), evidence (proof::evidenceName),
+// evidenceText, proved (verified), run, assertions [{what, state, counts,
+// why}], covers [indices into the request's checklist]}].
 // A screenshot part Cortland ran also has {ranState, status, steps (as
 // text), shots [{label, source (a file URL), failure}], error, failedStep,
 // output (errors on the page)}.
-// `proof` "No proof" for a part with none (proved false). A command part
-// Cortland ran also has {ranState, status ("exit 0", "timed out after 60 s",
-// …), exitCode, output, outputLines}, and its `proof` is the agent's own
-// words, possibly empty; it's proved only when the command passed.
+// A command part Cortland ran also has {ranState, status ("exit 0", "timed
+// out after 60 s", …), exitCode, output, outputLines, cut}.
 QVariantList checklist(const proof::Proof& p);
+// The request's checklist (proof::Proof::asked): [{asked, state ("verified":
+// a verified part covers it; "weak": only parts that aren't verified;
+// "missing": none), parts [indices]}].
+QVariantList askedList(const proof::Proof& p);
+// Parts that aren't verified.
 int unproven(const proof::Proof& p);
 
-// What Send it back gives the agent: the note, then the parts with no proof.
+// What Send it back gives the agent: the note, then each part that isn't
+// verified with what it lacks, then what was asked for and left out.
 QString sendBackText(const QString& note, const proof::Proof& p);
 
 // How Merge it finishes the work, from the row and its checkout:
@@ -88,6 +126,10 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString risk READ risk NOTIFY changed)
     Q_PROPERTY(QVariantList parts READ parts NOTIFY changed)
     Q_PROPERTY(int unproven READ unproven NOTIFY changed)
+    // The request's checklist, when it had one (proofcard::askedList), and
+    // where it came from: "request", "part", or "" (coverage unknown).
+    Q_PROPERTY(QVariantList asked READ asked NOTIFY changed)
+    Q_PROPERTY(QString askedFrom READ askedFrom NOTIFY changed)
     Q_PROPERTY(bool proofSent READ proofSent NOTIFY changed)
     Q_PROPERTY(QString mergeWay READ mergeWayName NOTIFY changed)
     Q_PROPERTY(QString mergeLabel READ mergeLabel NOTIFY changed)
@@ -140,6 +182,8 @@ public:
     QString risk() const { return m_risk; }
     QVariantList parts() const { return proofcard::checklist(m_proof); }
     int unproven() const { return proofcard::unproven(m_proof); }
+    QVariantList asked() const { return proofcard::askedList(m_proof); }
+    QString askedFrom() const { return m_proof.askedFrom; }
     bool proofSent() const { return !m_proof.summary.isEmpty(); }
     QString mergeWayName() const { return proofcard::mergeWayName(m_way); }
     proofcard::MergeWay mergeWayValue() const { return m_way; }

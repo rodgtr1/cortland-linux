@@ -1,5 +1,6 @@
 #include <functional>
 #include <QDir>
+#include <QPainter>
 #include <QFile>
 #include <QQuickWindow>
 #include <QQuickItem>
@@ -1173,9 +1174,11 @@ private slots:
         QVERIFY(p.parts[0].ran.state.isEmpty());
         QVERIFY(p.parts[0].ran.output.isEmpty());
         QVERIFY(!proof::proved(p.parts[0]));
-        // Without `run`, a command part is the agent's word, as before.
+        // Without `run`, a command part is the agent's word: reported, never verified.
         QVERIFY(!proof::runs(p.parts[1]));
-        QVERIFY(proof::proved(p.parts[1]));
+        QCOMPARE(proof::evidence(p.parts[1]), proof::Evidence::Reported);
+        QVERIFY(!proof::proved(p.parts[1]));
+        QCOMPARE(proof::evidence(p.parts[0]), proof::Evidence::Pending);
         QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "test", "run": "x"}]})", &p, &error));
         QVERIFY(error.contains("\"run\" goes only with \"kind\": \"command\""));
         QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "command", "run": 3}]})", &p, &error));
@@ -1210,12 +1213,15 @@ private slots:
         QCOMPARE(p.parts[2].ran.state, QStringLiteral("skipped"));
         QVERIFY(p.parts[2].ran.note.contains("at most 2 commands"));
         QCOMPARE(proof::skippedCommands(p), 1);
-        QCOMPARE(proofcard::unproven(p), 3);  // two running, one skipped
+        QCOMPARE(proofcard::unproven(p), 4);  // two running, one skipped, one the agent's word
+        QCOMPARE(proof::evidence(p.parts[2]), proof::Evidence::Blocked);
         proof::applyRan(&p, {proof::Ran{"passed", 0, 12, 9, "hello", {}}, proof::Ran{"failed", 3, 5, 9, "boom", {}}});
-        QVERIFY(proof::proved(p.parts[0]));
-        QVERIFY(!proof::proved(p.parts[1]));
+        // Exit 0 with nothing expected: it ran, but nothing was checked.
+        QCOMPARE(proof::evidence(p.parts[0]), proof::Evidence::Observed);
+        QVERIFY(!proof::proved(p.parts[0]));
+        QCOMPARE(proof::evidence(p.parts[1]), proof::Evidence::Failed);
         QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("exit 3"));
-        QCOMPARE(proofcard::unproven(p), 2);
+        QCOMPARE(proofcard::unproven(p), 4);
         p.parts[1].ran = proof::Ran{"timedOut", -1, 9000, 9, "slow", {}};
         QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("timed out after 9 s"));
         QCOMPARE(proof::ranText(p.parts[2]), QStringLiteral("not run: ") + p.parts[2].ran.note);
@@ -1223,10 +1229,11 @@ private slots:
         // Stored with the worker, and read back whole.
         const proof::Proof back = proof::stored(proof::toJson(p));
         QCOMPARE(back.parts, p.parts);
-        QCOMPARE(proof::cardText(back).section('\n', 1, 3),
-                 QStringLiteral("✓ a: $ one → exit 0\n✗ b: $ two → timed out after 9 s\n✗ c: $ three → not run: ") +
-                     p.parts[2].ran.note);
-        QVERIFY(proof::ranLog(back).startsWith("Ran the proof's commands:\n✓ $ one → exit 0"));
+        QCOMPARE(proof::cardText(back).section('\n', 1, 4),
+                 QStringLiteral("~ a: $ one → exit 0 — seen, not checked\n✗ b: $ two → timed out after 9 s — failed\n"
+                                "✗ c: $ three → not run: ") +
+                     p.parts[2].ran.note + QStringLiteral(" — couldn't run\n~ d: words (note) — the agent's word"));
+        QVERIFY(proof::ranLog(back).startsWith("Ran the proof's commands:\n~ $ one → exit 0 (seen, not checked)"));
 
         // On the card: the command, its status and output; unproven when it failed.
         const QVariantList parts = proofcard::checklist(back);
@@ -1234,13 +1241,18 @@ private slots:
         QCOMPARE(parts[0].toMap().value("ranState").toString(), QStringLiteral("passed"));
         QCOMPARE(parts[0].toMap().value("output").toString(), QStringLiteral("hello"));
         QCOMPARE(parts[0].toMap().value("outputLines").toInt(), 1);
-        QVERIFY(parts[0].toMap().value("proved").toBool());
+        QVERIFY(!parts[0].toMap().value("proved").toBool());
+        QCOMPARE(parts[0].toMap().value("evidence").toString(), QStringLiteral("observed"));
+        QCOMPARE(parts[0].toMap().value("source").toString(), QStringLiteral("cortland"));
         QVERIFY(!parts[1].toMap().value("proved").toBool());
         QCOMPARE(parts[1].toMap().value("status").toString(), QStringLiteral("timed out after 9 s"));
         QCOMPARE(parts[3].toMap().value("run").toString(), QString());
-        QVERIFY(proofcard::sendBackText("fix it", back).contains("- b ($ two: timed out after 9 s)"));
-        QCOMPARE(proofcard::verdict({}, {}, proofcard::unproven(back), true).text,
-                 QStringLiteral("Needs a look. No checks ran, no risky changes found, 2 parts have no proof."));
+        QCOMPARE(parts[3].toMap().value("source").toString(), QStringLiteral("agent"));
+        QVERIFY(proofcard::sendBackText("fix it", back).contains("- b ($ two: timed out after 9 s; failed)"));
+        QCOMPARE(proofcard::verdict({}, {}, proofcard::tally(back), proofcard::coverage(back), true).text,
+                 QStringLiteral("Doesn't work. No checks ran, no risky changes found, 0 of 4 parts verified, 1 failed, "
+                                "1 couldn't run, 1 seen but not checked, 1 only the agent's word, coverage unknown: "
+                                "the request has no checklist."));
     }
 
     // Commands that wait for the checkout's checks say so, and go back to
@@ -1287,15 +1299,15 @@ private slots:
         QVERIFY(proof::abandonRuns(&p));
         QVERIFY(!proof::abandonRuns(&p));
         QCOMPARE(p.parts[0].ran.state, QStringLiteral("passed"));
-        QVERIFY(proof::proved(p.parts[0]));
+        QCOMPARE(proof::evidence(p.parts[0]), proof::Evidence::Observed);  // nothing expected
         for (int i : {1, 3}) {
             QCOMPARE(p.parts[i].ran.state, QStringLiteral("error"));
             QCOMPARE(p.parts[i].ran.note, QStringLiteral("Cortland restarted before it finished"));
-            QVERIFY(!proof::proved(p.parts[i]));
+            QCOMPARE(proof::evidence(p.parts[i]), proof::Evidence::Blocked);
         }
         QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("not run: Cortland restarted before it finished"));
         QCOMPARE(proof::ranText(p.parts[3]), QStringLiteral("no screenshots: Cortland restarted before it finished"));
-        QVERIFY(proof::proved(p.parts[2]));
+        QCOMPARE(proof::evidence(p.parts[2]), proof::Evidence::Reported);
         // Another reason, when given.
         proof::Proof gone;
         gone.parts << proof::Part{"x", {}, "command", "true", {}, proof::Ran{"waiting", -1, 0, 60, {}, {}}};
@@ -1449,9 +1461,9 @@ private slots:
         QVERIFY(p.parts[0].ran.shots.isEmpty());
         QVERIFY(proof::shoots(p.parts[0]));
         QVERIFY(!proof::proved(p.parts[0]));
-        // Without steps, a screenshot part is the agent's word, as before.
+        // Without steps, a screenshot part is the agent's word.
         QVERIFY(!proof::shoots(p.parts[1]));
-        QVERIFY(proof::proved(p.parts[1]));
+        QCOMPARE(proof::evidence(p.parts[1]), proof::Evidence::Reported);
         // Round trip, as stored with the task.
         QCOMPARE(proof::stored(proof::toJson(p)).parts[0].steps, steps);
         // Where the site is, Cortland says, not the agent.
@@ -1582,7 +1594,9 @@ private slots:
         failed.shots = {{"When step 1 failed", "/tmp/s/2-1.png", true}};
         failed.output = "Errors on the page:\nTypeError: x is undefined";
         proof::applyShots(&p, {passed, failed});
-        QVERIFY(proof::proved(p.parts[0]));
+        // Every step worked, but none checked anything: seen, not verified.
+        QCOMPARE(proof::evidence(p.parts[0]), proof::Evidence::Observed);
+        QCOMPARE(proof::evidence(p.parts[1]), proof::Evidence::Failed);
         QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("2 screenshots"));
         QVERIFY(!proof::proved(p.parts[1]));
         QCOMPARE(proof::ranText(p.parts[1]),
@@ -1591,7 +1605,7 @@ private slots:
         const proof::Proof back = proof::stored(proof::toJson(p));
         QCOMPARE(back.parts[0].ran, passed);
         QCOMPARE(back.parts[1].ran, failed);
-        QVERIFY(proof::shotLog(p).contains("✓ page 0 → 2 screenshots"));
+        QVERIFY(proof::shotLog(p).contains("~ page 0 → 2 screenshots (seen, not checked)"));
         QVERIFY(proof::cardText(p).contains("✗ page 1: 1 step in a browser → step 1 failed"));
 
         // On the card: the steps, the shots as files, the error.
@@ -1601,7 +1615,8 @@ private slots:
         QCOMPARE(ok.value("shots").toList().size(), 2);
         QCOMPARE(ok.value("shots").toList()[1].toMap().value("label").toString(), QStringLiteral("After"));
         QCOMPARE(ok.value("shots").toList()[1].toMap().value("source").toString(), QStringLiteral("file:///tmp/s/1-2.png"));
-        QVERIFY(ok.value("proved").toBool());
+        QVERIFY(!ok.value("proved").toBool());
+        QCOMPARE(ok.value("evidence").toString(), QStringLiteral("observed"));
         QVERIFY(ok.value("error").toString().isEmpty());
         const QVariantMap bad = parts[1].toMap();
         QVERIFY(!bad.value("proved").toBool());
@@ -1609,7 +1624,7 @@ private slots:
         QCOMPARE(bad.value("failedStep").toInt(), 0);
         QVERIFY(bad.value("shots").toList()[0].toMap().value("failure").toBool());
         QVERIFY(bad.value("output").toString().contains("TypeError"));
-        QCOMPARE(proofcard::unproven(back), 1);
+        QCOMPARE(proofcard::unproven(back), 3);  // seen, failed, and the agent's word
         QVERIFY(proofcard::sendBackText("Fix it", back).contains("- page 1 (screenshots: step 1 failed (open /p1)"));
     }
 
@@ -1867,7 +1882,7 @@ private slots:
         QCOMPARE(proof::line({}, "Done: all green.\nDetails", "checks failed"),
                  QStringLiteral("Done: all green. · checks failed"));
         QCOMPARE(proof::line({}, "", ""), QStringLiteral("Finished"));
-        QCOMPARE(proof::cardText(p), QStringLiteral("Fixed RSS dates\n✓ dates in RFC 822: test feed_dates (test)\n"
+        QCOMPARE(proof::cardText(p), QStringLiteral("Fixed RSS dates\n~ dates in RFC 822: test feed_dates (test) — the agent's word\n"
                                                     "✗ old links: not proved"));
         QVERIFY(proof::askText().contains("cortland-ctl proof"));
     }
@@ -2077,7 +2092,8 @@ private slots:
         QCOMPARE(r["w-ui"].value("proofLevel").toString(), QStringLiteral("card"));
         QCOMPARE(r["w-ui"].value("proofTitle").toString(), QStringLiteral("Proof ready"));
         QCOMPARE(r["w-ui"].value("proofText").toString(),
-                 QStringLiteral("Moved the button\n✓ button on the left: tst_main passes (test)\n✗ same colour: not proved"));
+                 QStringLiteral("Moved the button\n~ button on the left: tst_main passes (test) — the agent's word\n"
+                                "✗ same colour: not proved"));
         QCOMPARE(r["w-docs"].value("proofLevel").toString(), QStringLiteral("line"));
         QCOMPARE(r["w-docs"].value("proofLine").toString(), QStringLiteral("Moved the button"));
         QVERIFY(!r["w-docs"].contains("proofTitle"));
@@ -2140,30 +2156,68 @@ private slots:
 
     void proofCardVerdictAndChecklist() {
         using proofcard::Checks;
+        using proofcard::Coverage;
         using proofcard::Risk;
-        auto v = [](Checks c, Risk r, int unproven, bool sent = true) { return proofcard::verdict(c, r, unproven, sent); };
-        QCOMPARE(v({"passed", 3, 0, 3}, {}, 0).text, QStringLiteral("Works. All 3 checks passed, no risky changes found."));
-        QCOMPARE(v({"passed", 3, 0, 3}, {}, 0).tone, QStringLiteral("good"));
-        QCOMPARE(v({"passed", 1, 0, 1}, {}, 0).text, QStringLiteral("Works. The check passed, no risky changes found."));
+        using proofcard::Tally;
+        // `n` parts, all verified; a checklist of `n` items, all covered.
+        auto all = [](int n) { return Tally{n, n}; };
+        const Coverage covered{true, 2, 0};
+        auto v = [](Checks c, Risk r, Tally t, Coverage k, bool sent = true) { return proofcard::verdict(c, r, t, k, sent); };
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, all(2), covered).text,
+                 QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, all(2), covered).tone, QStringLiteral("good"));
+        QCOMPARE(v({"passed", 1, 0, 1}, {}, all(1), covered).text,
+                 QStringLiteral("Works. The check passed, no risky changes found, the part verified."));
         // A headless worker's checks: no counts, just the state.
-        QCOMPARE(v({"passed"}, {}, 0).text, QStringLiteral("Works. Checks passed, no risky changes found."));
-        QCOMPARE(v({"failed", 2, 1, 3}, {}, 0).text, QStringLiteral("Doesn't work. 1 of 3 checks failed, no risky changes found."));
-        QCOMPARE(v({"failed", 2, 1, 3}, {}, 0).tone, QStringLiteral("bad"));
-        QCOMPARE(v({"fixing"}, {}, 0).text, QStringLiteral("Doesn't work. Checks failed, no risky changes found."));
-        // What the alarm found.
-        QCOMPARE(v({"passed", 3, 0, 3}, {2, false}, 0).text,
-                 QStringLiteral("Needs a look. All 3 checks passed, 2 risky changes found."));
-        QCOMPARE(v({"passed", 3, 0, 3}, {2, false}, 0).tone, QStringLiteral("warn"));
-        QCOMPARE(v({"passed", 3, 0, 3}, {1, true}, 0).tone, QStringLiteral("bad"));
-        QCOMPARE(v({"passed", 3, 0, 3}, {1, true}, 0).text,
-                 QStringLiteral("Needs a look. All 3 checks passed, 1 risky change found."));
-        // Unproven parts, and no proof at all.
-        QCOMPARE(v({"passed", 3, 0, 3}, {}, 1).text,
-                 QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, 1 part has no proof."));
-        QCOMPARE(v({}, {}, 2).text, QStringLiteral("Needs a look. No checks ran, no risky changes found, 2 parts have no proof."));
-        QCOMPARE(v({}, {}, 0, false).text, QStringLiteral("Needs a look. No checks ran, no risky changes found, no proof sent."));
-        QCOMPARE(v({}, {}, 0).text, QStringLiteral("Looks done. No checks ran, no risky changes found."));
-        QCOMPARE(v({"running"}, {}, 0).text, QStringLiteral("Not checked yet. Checks are still running, no risky changes found."));
+        QCOMPARE(v({"passed"}, {}, all(3), covered).text,
+                 QStringLiteral("Works. Checks passed, no risky changes found, all 3 parts verified."));
+        QCOMPARE(v({"failed", 2, 1, 3}, {}, all(1), covered).text,
+                 QStringLiteral("Doesn't work. 1 of 3 checks failed, no risky changes found, the part verified."));
+        QCOMPARE(v({"failed", 2, 1, 3}, {}, all(1), covered).tone, QStringLiteral("bad"));
+        QCOMPARE(v({"fixing"}, {}, all(1), covered).text,
+                 QStringLiteral("Doesn't work. Checks failed, no risky changes found, the part verified."));
+        // What the alarm found: the risk warning stays, whatever the parts say.
+        QCOMPARE(v({"passed", 3, 0, 3}, {2, false}, all(1), covered).text,
+                 QStringLiteral("Needs a look. All 3 checks passed, 2 risky changes found, the part verified."));
+        QCOMPARE(v({"passed", 3, 0, 3}, {2, false}, all(1), covered).tone, QStringLiteral("warn"));
+        QCOMPARE(v({"passed", 3, 0, 3}, {1, true}, all(1), covered).tone, QStringLiteral("bad"));
+        // A failed part is a failure, even with the checks green.
+        Tally t{2, 1};
+        t.failed = 1;
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, t, covered).text,
+                 QStringLiteral("Doesn't work. All 3 checks passed, no risky changes found, 1 of 2 parts verified, 1 failed."));
+        // Each kind of short: none of them earns Works.
+        auto only = [](int Tally::*field) {
+            Tally t{1, 0};
+            t.*field = 1;
+            return t;
+        };
+        QCOMPARE(v({"passed"}, {}, only(&Tally::observed), covered).text,
+                 QStringLiteral("Needs a look. Checks passed, no risky changes found, the part isn't verified, 1 seen but not checked."));
+        QCOMPARE(v({"passed"}, {}, only(&Tally::reported), covered).text,
+                 QStringLiteral("Needs a look. Checks passed, no risky changes found, the part isn't verified, 1 only the agent's word."));
+        QCOMPARE(v({"passed"}, {}, only(&Tally::unverified), covered).text,
+                 QStringLiteral("Needs a look. Checks passed, no risky changes found, the part isn't verified, 1 with no proof."));
+        QCOMPARE(v({"passed"}, {}, only(&Tally::blocked), covered).text,
+                 QStringLiteral("Needs a look. Checks passed, no risky changes found, the part isn't verified, 1 couldn't run."));
+        QCOMPARE(v({"passed"}, {}, only(&Tally::pending), covered).text,
+                 QStringLiteral("Not checked yet. Checks passed, no risky changes found, the part isn't verified, 1 still running."));
+        // Something asked for that no part shows: not Works.
+        QCOMPARE(v({"passed"}, {}, all(2), Coverage{true, 3, 1}).text,
+                 QStringLiteral("Needs a look. Checks passed, no risky changes found, both parts verified, 1 of 3 things "
+                                "asked for has no part."));
+        // No checklist in the request: everything shown holds, but not Works.
+        QCOMPARE(v({"passed"}, {}, all(2), Coverage{}).text,
+                 QStringLiteral("Works as far as shown. Checks passed, no risky changes found, both parts verified, "
+                                "coverage unknown: the request has no checklist."));
+        QCOMPARE(v({"passed"}, {}, all(2), Coverage{}).tone, QStringLiteral("neutral"));
+        // No proof at all, or no checks.
+        QCOMPARE(v({}, {}, {}, covered, false).text,
+                 QStringLiteral("Needs a look. No checks ran, no risky changes found, no proof sent."));
+        QCOMPARE(v({}, {}, all(1), covered).text,
+                 QStringLiteral("Looks done. No checks ran, no risky changes found, the part verified."));
+        QCOMPARE(v({"running"}, {}, all(1), covered).text,
+                 QStringLiteral("Not checked yet. Checks are still running, no risky changes found, the part verified."));
 
         proof::Proof p;
         QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
@@ -2174,22 +2228,466 @@ private slots:
         const QVariantList parts = proofcard::checklist(p);
         QCOMPARE(parts.size(), 3);
         QCOMPARE(parts[0].toMap().value("proof").toString(), QStringLiteral("tst_main passes"));
-        QVERIFY(parts[0].toMap().value("proved").toBool());
+        // A test the agent says passes is its word: shown, not verified.
+        QVERIFY(!parts[0].toMap().value("proved").toBool());
+        QCOMPARE(parts[0].toMap().value("evidence").toString(), QStringLiteral("reported"));
+        QCOMPARE(parts[0].toMap().value("source").toString(), QStringLiteral("agent"));
+        QCOMPARE(parts[0].toMap().value("claim").toString(), QStringLiteral("tst_main passes"));
         // A part with no proof is marked plainly.
         QCOMPARE(parts[1].toMap().value("asked").toString(), QStringLiteral("same colour"));
         QCOMPARE(parts[1].toMap().value("proof").toString(), QStringLiteral("No proof"));
+        QCOMPARE(parts[1].toMap().value("evidence").toString(), QStringLiteral("unverified"));
         QVERIFY(!parts[1].toMap().value("proved").toBool());
         QCOMPARE(parts[2].toMap().value("kind").toString(), QStringLiteral("command"));
-        QCOMPARE(proofcard::unproven(p), 1);
+        QCOMPARE(parts[2].toMap().value("evidence").toString(), QStringLiteral("reported"));
+        QCOMPARE(proofcard::unproven(p), 3);
         const QString back = proofcard::sendBackText("Make it blue", p);
         QVERIFY(back.contains("Make it blue"));
-        QVERIFY(back.contains("No proof yet for:\n- same colour"));
+        QVERIFY2(back.contains("Not verified yet:\n- button on the left (the agent's word)\n- same colour\n"
+                               "- run it (the agent's word)"),
+                 qPrintable(back));
 
         using W = proofcard::MergeWay;
         QCOMPARE(proofcard::mergeWay(true, true, "b"), W::Worktree);
         QCOMPARE(proofcard::mergeWay(false, true, "b"), W::Worktree);
         QCOMPARE(proofcard::mergeWay(true, false, "main"), W::Accept);
         QCOMPARE(proofcard::mergeWay(false, false, "main"), W::None);
+    }
+
+    // Source, execution and judgment kept apart: what the agent says, what
+    // Cortland ran, and whether an expected result Cortland checked held.
+    // Only that last one verifies a part; a note, a command that merely
+    // exited 0, screenshots with no expect, or a part left out never do.
+    void proofVerdictsMatchTheEvidence() {
+        using E = proof::Evidence;
+        proof::Proof p;
+        QString error;
+
+        // A command's expect: parsed, kept, and refused when it's wrong.
+        QVERIFY2(proof::parse(R"({"summary": "s", "parts": [
+                                    {"asked": "lists feeds", "kind": "command", "run": "./feed list",
+                                     "expect": {"exit": 0, "contains": "Hacker News", "lacks": ["Traceback"]}}]})",
+                              &p, &error),
+                 qPrintable(error));
+        QCOMPARE(p.parts[0].expect, (proof::Expect{true, 0, {"Hacker News"}, {"Traceback"}}));
+        QCOMPARE(proof::stored(proof::toJson(p)).parts[0].expect, p.parts[0].expect);
+        auto refused = [&](const QByteArray& part, const char* why) {
+            QVERIFY2(!proof::parse(R"({"summary": "s", "parts": [)" + part + "]}", &p, &error), part.constData());
+            QVERIFY2(error.contains(QLatin1String(why)), qPrintable(error));
+        };
+        refused(R"({"asked": "a", "kind": "command", "expect": {"exit": 0}})", "\"expect\" goes only with \"run\"");
+        refused(R"({"asked": "a", "kind": "command", "run": "x", "expect": {"exits": 0}})", "\"exits\" isn't known");
+        refused(R"({"asked": "a", "kind": "command", "run": "x", "expect": {"exit": 256}})", "0 to 255");
+        refused(R"({"asked": "a", "kind": "command", "run": "x", "expect": {}})", "\"expect\" is empty");
+        refused(R"({"asked": "a", "kind": "command", "run": "x", "expect": {"contains": [""]}})", "empty or non-text");
+        refused(R"({"asked": "a", "kind": "command", "run": "x", "expect": "ok"})", "must be an object");
+
+        // Browser steps that check: reload, expect (visible, text, value), gone.
+        QVERIFY2(proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "screenshot", "steps": [
+                                    {"open": "/settings"}, {"reload": true}, {"expect": "#name", "value": ""},
+                                    {"expect": "#toast", "text": "Saved"}, {"expect": "h1"}, {"gone": ".error"}]}]})",
+                              &p, &error),
+                 qPrintable(error));
+        const QList<proof::Step> steps = p.parts[0].steps;
+        QCOMPARE(steps[1].action, QStringLiteral("reload"));
+        QCOMPARE(steps[2].field, std::optional<QString>(QString()));
+        QCOMPARE(steps[3].text, std::optional<QString>("Saved"));
+        QVERIFY(!steps[4].text && !steps[4].field);
+        QVERIFY(proof::checks(steps[5]) && !proof::checks(steps[1]));
+        QCOMPARE(proof::stepText(steps[2]), QStringLiteral("expect #name value \"\""));
+        QCOMPARE(proof::stepText(steps[3]), QStringLiteral("expect #toast text \"Saved\""));
+        QCOMPARE(proof::stepText(steps[1]), QStringLiteral("reload"));
+        QCOMPARE(proof::stored(proof::toJson(p)).parts[0].steps, steps);
+        refused(R"({"asked": "a", "kind": "screenshot", "steps": [{"click": "#a", "text": "x"}]})",
+                "\"text\" goes only with \"expect\"");
+        refused(R"({"asked": "a", "kind": "screenshot", "steps": [{"expect": "#a", "text": "x", "value": "y"}]})",
+                "not both");
+        refused(R"({"asked": "a", "kind": "screenshot", "steps": [{"reload": false}]})", "takes true");
+
+        // A command part's judgment, from what Cortland ran.
+        auto command = [](const QString& run, proof::Ran ran, proof::Expect expect = {}) {
+            proof::Part part{"a", {}, "command", run, {}, ran};
+            part.expect = expect;
+            return part;
+        };
+        const proof::Ran ok{"passed", 0, 5, 60, "Hacker News\nLobsters", {}};
+        const proof::Expect showsHn{true, 0, {"Hacker News"}, {}};
+        QCOMPARE(proof::evidence(command("./feed list", ok, showsHn)), E::Verified);
+        QVERIFY(proof::proved(command("./feed list", ok, showsHn)));
+        // An arbitrary command that exited 0: seen, not checked.
+        QCOMPARE(proof::evidence(command("true", ok)), E::Observed);
+        QCOMPARE(proof::evidence(command("true", ok, proof::Expect{true, 0, {}, {}})), E::Observed);
+        // Text the command itself prints doesn't count.
+        const proof::Part echoes = command("echo Hacker News", ok, showsHn);
+        QCOMPARE(proof::evidence(echoes), E::Observed);
+        QVERIFY(!proof::assertions(echoes)[1].counts);
+        QVERIFY(proof::assertions(echoes)[1].why.contains("the command itself"));
+        // What it expected didn't hold.
+        QCOMPARE(proof::evidence(command("./feed list", ok, proof::Expect{true, 0, {"Reddit"}, {}})), E::Failed);
+        QCOMPARE(proof::evidence(command("./feed list", ok, proof::Expect{true, 0, {"Hacker News"}, {"Lobsters"}})), E::Failed);
+        QCOMPARE(proof::evidence(command("./feed list", ok, proof::Expect{true, 2, {"Hacker News"}, {}})), E::Failed);
+        const QList<proof::Assertion> exit2 = proof::assertions(command("./feed list", ok, proof::Expect{true, 2, {"Hacker News"}, {}}));
+        QCOMPARE(exit2[0].what, QStringLiteral("exit 2"));
+        QCOMPARE(exit2[0].state, QStringLiteral("failed"));
+        QCOMPARE(exit2[0].why, QStringLiteral("it exited 0"));
+        // An expected failure that happened is verified.
+        QCOMPARE(proof::evidence(command("./feed bad", proof::Ran{"failed", 2, 5, 60, "usage: feed", {}},
+                                         proof::Expect{true, 2, {"usage:"}, {}})),
+                 E::Verified);
+        QCOMPARE(proof::evidence(command("./feed bad", proof::Ran{"failed", 2, 5, 60, "usage: feed", {}})), E::Failed);
+        // Output cut in the middle: a text not in what's kept can't be judged.
+        proof::Ran cut = ok;
+        cut.cut = true;
+        const proof::Part unknown = command("./feed list", cut, proof::Expect{true, 0, {"Reddit"}, {}});
+        QCOMPARE(proof::evidence(unknown), E::Observed);
+        QCOMPARE(proof::assertions(unknown)[1].state, QStringLiteral("unknown"));
+        QCOMPARE(proof::evidence(command("./feed list", cut, showsHn)), E::Verified);
+        // Blocked and timed-out runs, and ones still going.
+        QCOMPARE(proof::evidence(command("x", proof::Ran{"error", -1, 0, 0, {}, "no bubblewrap"}, showsHn)), E::Blocked);
+        QCOMPARE(proof::evidence(command("x", proof::Ran{"skipped", -1, 0, 0, {}, "over the limit"}, showsHn)), E::Blocked);
+        QCOMPARE(proof::evidence(command("x", proof::Ran{"timedOut", -1, 60000, 60, "Hacker News", {}}, showsHn)), E::Failed);
+        QCOMPARE(proof::evidence(command("x", proof::Ran{"waiting", -1, 0, 60, {}, {}}, showsHn)), E::Pending);
+        QCOMPARE(proof::assertions(command("x", proof::Ran{"error", -1, 0, 0, {}, "no"}, showsHn))[1].state,
+                 QStringLiteral("notRun"));
+
+        // A screenshot part's judgment: passed with a check that counts.
+        auto shot = [](const QList<proof::Step>& steps, proof::Ran ran) { return proof::Part{"a", {}, "screenshot", {}, steps, ran}; };
+        using S = proof::Step;
+        S expectAda{"expect", "#name", {}, -1, std::nullopt, QStringLiteral("Ada")};
+        const QList<S> keeps{S{"open", "/", {}, -1}, S{"type", "Ada", "#name", -1}, S{"click", "text=Save", {}, -1},
+                             S{"reload", {}, {}, -1}, expectAda};
+        proof::Ran passed;
+        passed.state = "passed";
+        QCOMPARE(proof::evidence(shot(keeps, passed)), E::Verified);
+        // The value was lost on reload: the expect failed.
+        proof::Ran lost;
+        lost.state = "failed";
+        lost.failedStep = 4;
+        lost.note = "expected #name to have the value \"Ada\"; it has \"\"";
+        QCOMPARE(proof::evidence(shot(keeps, lost)), E::Failed);
+        QCOMPARE(proof::assertions(shot(keeps, lost))[0].why, lost.note);
+        // A success toast, and nothing checked: seen only.
+        const QList<S> toast{S{"open", "/", {}, -1}, S{"type", "Ada", "#name", -1}, S{"click", "text=Save", {}, -1},
+                             S{"wait", "text=Saved", {}, -1}, S{"shot", "Saved", {}, -1}};
+        QCOMPARE(proof::evidence(shot(toast, passed)), E::Observed);
+        // The value read back where it was typed, no reload: doesn't count.
+        const QList<S> readBack{S{"open", "/", {}, -1}, S{"type", "Ada", "#name", -1}, S{"click", "text=Save", {}, -1}, expectAda};
+        QCOMPARE(proof::evidence(shot(readBack, passed)), E::Observed);
+        QVERIFY(!proof::assertions(shot(readBack, passed))[0].counts);
+        // Nor the typed text shown back in a toast.
+        const QList<S> toastEcho{S{"open", "/", {}, -1}, S{"type", "Ada", "#name", -1}, S{"click", "text=Save", {}, -1},
+                                 S{"expect", "#toast", {}, -1, QStringLiteral("Saved Ada"), std::nullopt}};
+        QCOMPARE(proof::evidence(shot(toastEcho, passed)), E::Observed);
+        // Couldn't start the site: blocked, every check not run.
+        proof::Ran noSite;
+        noSite.state = "error";
+        noSite.note = "no [proof] serve";
+        QCOMPARE(proof::evidence(shot(keeps, noSite)), E::Blocked);
+        QCOMPARE(proof::assertions(shot(keeps, noSite))[0].state, QStringLiteral("notRun"));
+
+        // Text-only evidence: the agent's word for each part, never Works.
+        QVERIFY(proof::parse(R"({"summary": "Fixed it", "parts": [
+                                   {"asked": "dates in RFC 822", "proof": "test feed_dates passes", "kind": "test"},
+                                   {"asked": "old links work", "proof": "checked by hand"},
+                                   {"asked": "--json", "proof": "./feed --json prints JSON", "kind": "command"},
+                                   {"asked": "looks right", "proof": "took a screenshot", "kind": "screenshot"}]})",
+                             &p, &error));
+        for (const proof::Part& part : p.parts) QCOMPARE(proof::evidence(part), E::Reported);
+        proofcard::Tally t = proofcard::tally(p);
+        QCOMPARE(t.reported, 4);
+        QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, t, proofcard::coverage(p), true).text,
+                 QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, 0 of 4 parts verified, "
+                                "4 only the agent's word, coverage unknown: the request has no checklist."));
+        // What cortland-ctl tells the agent as it sends it.
+        const QStringList hints = proof::hints(p);
+        QCOMPARE(hints.size(), 4);
+        QVERIFY(hints[0].startsWith("\"dates in RFC 822\": a test part is your word only"));
+
+        // What the person asked for, kept apart from the agent's list.
+        QCOMPARE(proof::requirementsIn("Fix the feed:\n- dates in RFC 822\n- old links keep working\n\n"
+                                       "* a --json flag\n  (for scripts)\n\nThanks."),
+                 (QStringList{"dates in RFC 822", "old links keep working", "a --json flag"}));
+        QCOMPARE(proof::requirementsIn("1. one\n2) two\n- [ ] three\n- [x] four"), (QStringList{"one", "two", "three", "four"}));
+        // Prose, or two lists, or a list only in code: no reliable checklist.
+        QVERIFY(proof::requirementsIn("Make the dates RFC 822 and keep old links working.").isEmpty());
+        QVERIFY(proof::requirementsIn("Do:\n- a\n- b\n\nThen something else.\n\n- c").isEmpty());
+        QVERIFY(proof::requirementsIn("Like this:\n```\n- not a requirement\n```\n").isEmpty());
+        QCOMPARE(proof::requirementsIn("```\n- in code\n```\n- real"), QStringList{"real"});
+        QVERIFY(proof::covers("Dates in RFC-822 format", "dates in RFC 822"));
+        QVERIFY(proof::covers("old links", "old links keep working"));
+        QVERIFY(proof::covers("keep the old feed links working", "old links keep working"));
+        QVERIFY(!proof::covers("a --json flag", "old links keep working"));
+        QVERIFY(!proof::covers("links", "old links keep working"));
+
+        // Missing parts: one asked for, no part shows it.
+        QVERIFY(proof::parse(R"({"summary": "Fixed the feed", "parts": [
+                                   {"asked": "dates in RFC 822", "kind": "command", "run": "./feed show 1",
+                                    "expect": {"contains": ["Tue, 01 Dec 2026"]}}]})",
+                             &p, &error));
+        p.parts[0].ran = proof::Ran{"passed", 0, 5, 60, "date: Tue, 01 Dec 2026 10:00:00 +0000", {}};
+        p.asked = {"dates in RFC 822", "old links keep working", "a --json flag"};
+        p.askedFrom = "request";
+        const proofcard::Coverage cover = proofcard::coverage(p);
+        QVERIFY(cover.known);
+        QCOMPARE(cover.missing, 2);
+        QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(p), cover, true).text,
+                 QStringLiteral("Needs a look. Checks passed, no risky changes found, the part verified, "
+                                "2 of 3 things asked for have no part."));
+        const QVariantList asked = proofcard::askedList(p);
+        QCOMPARE(asked[0].toMap().value("state").toString(), QStringLiteral("verified"));
+        QCOMPARE(asked[1].toMap().value("state").toString(), QStringLiteral("missing"));
+        QVERIFY(proof::cardText(p).endsWith("✗ old links keep working: asked for, no part shows it\n"
+                                            "✗ a --json flag: asked for, no part shows it"));
+        QVERIFY(proofcard::sendBackText("More", p).contains("Asked for, and no part shows it:\n- old links keep working\n- a --json flag"));
+        QCOMPARE(proofcard::checklist(p)[0].toMap().value("covers").toList(), QVariantList{0});
+        // Covered, but only by the agent's word: weak, and still not Works.
+        p.parts << proof::Part{"old links keep working", "I clicked a few", "note"};
+        p.parts << proof::Part{"a --json flag", {}, "command", "./feed --json", {}, proof::Ran{"passed", 0, 5, 60, "{}", {}}};
+        QCOMPARE(proofcard::askedList(p)[1].toMap().value("state").toString(), QStringLiteral("weak"));
+        QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text,
+                 QStringLiteral("Needs a look. Checks passed, no risky changes found, 1 of 3 parts verified, "
+                                "1 seen but not checked, 1 only the agent's word."));
+        // All of it verified: Works.
+        p.parts[1] = proof::Part{"old links keep working", {}, "command", "curl -s localhost/old/1", {},
+                                 proof::Ran{"passed", 0, 5, 60, "HTTP/1.1 301\nLocation: /feed/1", {}}};
+        p.parts[1].expect = proof::Expect{true, 0, {"Location: /feed/1"}, {}};
+        p.parts[2].expect = proof::Expect{true, 0, {"{}"}, {}};
+        QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text,
+                 QStringLiteral("Works. Checks passed, no risky changes found, all 3 parts verified."));
+        // The checks and risk warnings still decide over verified parts.
+        QVERIFY(proofcard::verdict({"failed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Doesn't work."));
+        QVERIFY(proofcard::verdict({"passed"}, {1, true}, proofcard::tally(p), proofcard::coverage(p), true)
+                    .text.startsWith("Needs a look. Checks passed, 1 risky change found"));
+        // The agent can't send its own checklist: Cortland sets it.
+        QVERIFY(proof::parse(R"({"summary": "s", "asked": ["anything"], "askedFrom": "request", "parts": [{"asked": "a"}]})", &p, &error));
+        QVERIFY(p.asked.isEmpty());
+        QVERIFY(p.askedFrom.isEmpty());
+
+        // Legacy payloads, as stored before expect: they load, and what they
+        // said passed is now only seen.
+        const QJsonObject legacy = QJsonDocument::fromJson(R"({"summary": "Old proof", "atMs": 1790000000000,
+            "parts": [{"asked": "runs", "proof": "", "kind": "command", "run": "make test",
+                       "result": {"state": "passed", "exitCode": 0, "output": "ok"}},
+                      {"asked": "page", "proof": "", "kind": "screenshot", "steps": [{"open": "/"}, {"shot": "Home"}],
+                       "result": {"state": "passed", "shots": [{"label": "Home", "path": "/tmp/1-1.png"}]}},
+                      {"asked": "note", "proof": "trust me", "kind": "note"},
+                      {"asked": "blocked", "proof": "", "kind": "command", "run": "make e2e",
+                       "result": {"state": "skipped", "note": "Cortland runs at most 1 command per proof"}}]})")
+                                       .object();
+        const proof::Proof old = proof::stored(legacy);
+        QCOMPARE(old.parts.size(), 4);
+        QVERIFY(!old.parts[0].expect.set);
+        QCOMPARE(proof::evidence(old.parts[0]), E::Observed);
+        QCOMPARE(proof::evidence(old.parts[1]), E::Observed);
+        QCOMPARE(proof::evidence(old.parts[2]), E::Reported);
+        QCOMPARE(proof::evidence(old.parts[3]), E::Blocked);
+        QVERIFY(old.asked.isEmpty());
+        QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(old), proofcard::coverage(old), true).text,
+                 QStringLiteral("Needs a look. Checks passed, no risky changes found, 0 of 4 parts verified, 1 couldn't run, "
+                                "2 seen but not checked, 1 only the agent's word, coverage unknown: the request has no checklist."));
+        QCOMPARE(proof::stored(proof::toJson(old)).parts, old.parts);
+    }
+
+    // The inbox row carries what the person asked for, from the task (the
+    // worker's part, else the request of a task with one worker), whatever
+    // the agent sent; the card shows it, and what no part covers.
+    void proofCardTakesTheChecklistFromTheTask() {
+        Automation automation;
+        QTemporaryDir repo;
+        const QString pane = "7f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e5f";
+        taskboard::Task task;
+        task.id = "tlist";
+        task.title = "feed";
+        task.leadPane = "lead-pane";
+        task.request = "Fix the feed, and show me it works:\n- dates in RFC 822\n- old links keep working\n";
+        taskboard::Worker w{"tlist.1", pane, "impl", "Do the whole request.", {}, "claude", "reported"};
+        w.changed = {"src/feed.cpp"};
+        w.changedKnown = true;
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Fixed the dates", "parts": [
+                                   {"asked": "dates in RFC 822", "proof": "test feed_dates passes", "kind": "test"}]})",
+                             &p, nullptr));
+        w.proof = proof::toJson(p);
+        task.workers << w;
+        task.nextWorker = 2;
+        task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), taskboard::label(w), "lead", "report", "Done."};
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const QJsonObject sessions{{"sid1", QJsonObject{{"paneId", pane}, {"state", "done"}, {"changedAtMs", nowMs}, {"headless", true},
+                                                       {"meta", QJsonObject{{"paneId", pane}, {"cwd", repo.path()}, {"repoRoot", repo.path()},
+                                                                            {"argv", QJsonArray{"claude"}}, {"startedAtMs", nowMs - 60000}}}}}};
+        auto load = [&] {
+            automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        };
+        load();
+        auto row = [&] {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId").toString() == pane) return v.toMap();
+            return QVariantMap();
+        };
+        QVariantMap r = row();
+        QCOMPARE(r.value("proofLevel").toString(), QStringLiteral("card"));  // the request asked for proof
+        QCOMPARE(r.value("proofAsked").toStringList(), (QStringList{"dates in RFC 822", "old links keep working"}));
+        QCOMPARE(r.value("proofAskedFrom").toString(), QStringLiteral("request"));
+        QVERIFY2(r.value("proofText").toString().endsWith("✗ old links keep working: asked for, no part shows it"),
+                 qPrintable(r.value("proofText").toString()));
+        ProofCard card;
+        card.setEnvironment({[&](const QString&) { return row(); },
+                             [](const QString&, const QVariantMap&) { return proofcard::Checks{"passed"}; }});
+        card.show(pane);
+        QCOMPARE(card.askedFrom(), QStringLiteral("request"));
+        QCOMPARE(card.asked().size(), 2);
+        QCOMPARE(card.asked()[1].toMap().value("state").toString(), QStringLiteral("missing"));
+        QCOMPARE(card.verdict(), QStringLiteral("Needs a look. Checks passed, no risky changes found, the part isn't verified, "
+                                                "1 only the agent's word, 1 of 2 things asked for has no part."));
+        // No proof sent: the checklist is still there, all of it missing.
+        task.workers[0].proof = QJsonObject();
+        task.workers[0].proofAsked = true;
+        load();
+        card.refresh();
+        QCOMPARE(card.asked().size(), 2);
+        QCOMPARE(card.asked()[0].toMap().value("state").toString(), QStringLiteral("missing"));
+        // A worker's part with its own list wins over the request.
+        task.workers[0].part = "Your part:\n- old links keep working";
+        load();
+        r = row();
+        QCOMPARE(r.value("proofAsked").toStringList(), QStringList{"old links keep working"});
+        QCOMPARE(r.value("proofAskedFrom").toString(), QStringLiteral("part"));
+        // Prose only, with two workers: coverage unknown.
+        task.workers[0].part = "The dates.";
+        taskboard::Worker other = task.workers[0];
+        other.id = "tlist.2";
+        other.paneId = "other-pane";
+        task.workers << other;
+        load();
+        r = row();
+        QVERIFY(r.value("proofAsked").toStringList().isEmpty());
+        QVERIFY(r.value("proofAskedFrom").toString().isEmpty());
+        card.refresh();
+        QVERIFY(card.asked().isEmpty());
+        QVERIFY(card.verdict().endsWith("coverage unknown: the request has no checklist."));
+    }
+
+    // The card as people see it, for each kind of evidence (screenshots in
+    // CORTLAND_PROOF_SHOT_DIR when it's set).
+    void proofCardViewShowsTheJudgments() {
+        QTemporaryDir dir;
+        QImage fake(640, 400, QImage::Format_RGB32);
+        fake.fill(QColor("#f4f4f4"));
+        {
+            QPainter painter(&fake);
+            painter.setPen(Qt::black);
+            painter.setFont(QFont("sans", 22));
+            painter.drawText(QRect(0, 0, 640, 400), Qt::AlignCenter, "Settings\nName: [ Ada ]");
+        }
+        const QString png = dir.filePath("1-1.png");
+        QVERIFY(fake.save(png));
+
+        auto ran = [](const char* state, int exit, const char* output) { return proof::Ran{state, exit, 40, 60, output, {}}; };
+        using S = proof::Step;
+        const QList<S> keeps{S{"open", "/settings", {}, -1}, S{"type", "Ada", "#name", -1}, S{"click", "text=Save", {}, -1},
+                             S{"wait", "text=Saved", {}, -1}, S{"reload", {}, {}, -1},
+                             S{"expect", "#name", {}, -1, std::nullopt, QStringLiteral("Ada")}, S{"shot", "After the reload", {}, -1}};
+        proof::Ran shotPassed;
+        shotPassed.state = "passed";
+        shotPassed.shots = {{"After the reload", png, false}};
+        proof::Ran shotLost;
+        shotLost.state = "failed";
+        shotLost.failedStep = 5;
+        shotLost.note = "expected #name to have the value \"Ada\"; it has \"\"";
+        shotLost.shots = {{"When step 6 failed", png, true}};
+        proof::Ran shotToast;
+        shotToast.state = "passed";
+        shotToast.shots = {{"Saved", png, false}};
+        const QList<S> toast{S{"open", "/settings", {}, -1}, S{"type", "Ada", "#name", -1}, S{"click", "text=Save", {}, -1},
+                             S{"wait", "text=Saved", {}, -1}, S{"shot", "Saved", {}, -1}};
+        proof::Part cmd{"dates in RFC 822", {}, "command", "./feed show 1", {}, ran("passed", 0, "date: Tue, 01 Dec 2026 10:00:00 +0000")};
+        cmd.expect = proof::Expect{true, 0, {"Tue, 01 Dec 2026"}, {}};
+        const proof::Part kept{"the name is kept after saving", {}, "screenshot", {}, keeps, shotPassed};
+        const proof::Part lost{"the name is kept after saving", {}, "screenshot", {}, keeps, shotLost};
+        const proof::Part toastOnly{"the name is kept after saving", "Saved shows up", "screenshot", {}, toast, shotToast};
+        const proof::Part note{"old links keep working", "I checked a few by hand", "note"};
+        const proof::Part bare{"--json works", {}, "command", "./feed --json", {}, ran("passed", 0, "[]")};
+        const proof::Part blocked{"the page looks right", {}, "screenshot", {}, toast,
+                                  proof::Ran{"error", -1, 0, 0, {}, "no [proof] serve in .cortland/verify.toml, so Cortland can't start the site"}};
+        const QStringList askedTwo{"dates in RFC 822", "the name is kept after saving"};
+        const QStringList askedThree{"dates in RFC 822", "the name is kept after saving", "old links keep working"};
+
+        struct Scenario {
+            const char* name;
+            QList<proof::Part> parts;
+            QStringList asked;
+            QString lead;
+        };
+        const QList<Scenario> scenarios{
+            {"works", {cmd, kept}, askedTwo, "Works."},
+            {"lost-value", {cmd, lost}, askedTwo, "Doesn't work."},
+            {"text-and-missing", {cmd, toastOnly, bare}, askedThree, "Needs a look."},
+            {"unknown-coverage", {cmd, note, blocked}, {}, "Needs a look."},
+        };
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QVariantMap row;
+        ProofCard card;
+        card.setEnvironment({[&](const QString&) { return row; },
+                             [](const QString&, const QVariantMap&) { return proofcard::Checks{"passed", 3, 0, 3}; }});
+        QQuickView window;
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("proofCard", &card);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(900, 1250);
+        window.setSource(QUrl("qrc:/ProofCardView.qml"));
+        QVERIFY2(window.rootObject(), qPrintable(window.errors().isEmpty() ? QString() : window.errors().first().toString()));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        std::function<QQuickItem*(const QString&, QQuickItem*)> find = [&](const QString& name, QQuickItem* in) -> QQuickItem* {
+            if (in->objectName() == name && in->isVisible()) return in;
+            for (QQuickItem* c : in->childItems())
+                if (QQuickItem* hit = find(name, c)) return hit;
+            return nullptr;
+        };
+        std::function<void(const QString&, QQuickItem*, QList<QQuickItem*>*)> all = [&](const QString& name, QQuickItem* in,
+                                                                                         QList<QQuickItem*>* out) {
+            if (in->objectName() == name && in->isVisible()) *out << in;
+            for (QQuickItem* c : in->childItems()) all(name, c, out);
+        };
+        const QString shots = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+        for (const Scenario& sc : scenarios) {
+            proof::Proof p;
+            p.summary = "Settings keep the name, and the feed's dates are RFC 822";
+            p.parts = sc.parts;
+            row = QVariantMap{{"paneId", "p1"}, {"title", "feed worker"}, {"proofLevel", "card"},
+                              {"proof", proof::toJson(p).toVariantMap()}, {"proofAsked", sc.asked},
+                              {"proofAskedFrom", sc.asked.isEmpty() ? QString() : QStringLiteral("request")}};
+            card.show("p1");
+            QTRY_VERIFY(find("proofVerdict", window.rootObject()));
+            const QString verdict = find("proofVerdict", window.rootObject())->property("text").toString();
+            QVERIFY2(verdict.startsWith(sc.lead), qPrintable(QString(sc.name) + ": " + verdict));
+            QList<QQuickItem*> chips;
+            all("proofEvidence", window.rootObject(), &chips);
+            QCOMPARE(chips.size(), sc.parts.size());
+            QList<QQuickItem*> askedRows;
+            all("proofAsked", window.rootObject(), &askedRows);
+            QCOMPARE(askedRows.size(), sc.asked.size());
+            QCOMPARE(find("proofCoverageUnknown", window.rootObject()) != nullptr, sc.asked.isEmpty());
+            QTest::qWait(150);  // the screenshots load
+            if (!shots.isEmpty()) {
+                QDir().mkpath(shots);
+                QVERIFY(window.grabWindow().save(QDir(shots).filePath(QStringLiteral("proof-card-%1.png").arg(sc.name))));
+            }
+        }
+        // The lost value: the failed expect says what the page had.
+        row["proof"] = [&] {
+            proof::Proof p;
+            p.summary = "s";
+            p.parts = {lost};
+            return proof::toJson(p).toVariantMap();
+        }();
+        card.show("p1");
+        QList<QQuickItem*> checks;
+        QTRY_VERIFY((checks.clear(), all("proofAssertion", window.rootObject(), &checks), checks.size() == 1));
+        QVERIFY2(checks[0]->property("text").toString().contains("Expected: #name has the value \"Ada\" — expected #name to have the value \"Ada\"; it has \"\""),
+                 qPrintable(checks[0]->property("text").toString()));
     }
 
     void proofCardMergesAndSendsBackThroughTheExistingPaths() {
@@ -2258,7 +2756,9 @@ private slots:
         QVERIFY(!card.stale());
         QCOMPARE(card.title(), QStringLiteral("Proof ready"));
         QCOMPARE(card.summary(), QStringLiteral("Moved the button"));
-        QCOMPARE(card.verdict(), QStringLiteral("Needs a look. Checks passed, no risky changes found, 1 part has no proof."));
+        QCOMPARE(card.verdict(), QStringLiteral("Needs a look. Checks passed, no risky changes found, 0 of 2 parts verified, "
+                                                "1 only the agent's word, 1 with no proof, coverage unknown: the request "
+                                                "has no checklist."));
         QCOMPARE(card.parts().size(), 2);
         QCOMPARE(card.parts()[1].toMap().value("proof").toString(), QStringLiteral("No proof"));
         // A worker in the main checkout: Merge it accepts it (task_accept).
