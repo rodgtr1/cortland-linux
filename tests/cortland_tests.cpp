@@ -9988,15 +9988,22 @@ private slots:
     // one in review at 240, 320 and 560, blocked at 320), so the second tap
     // hit the drawer's empty space and nothing happened.
     void queueDrawerDropTakesTwoTaps() {
-        struct Case { const char* state; int width; bool waitOut; };
-        for (const Case& c : {Case{"running", 260, true}, Case{"running", 400, false}, Case{"running", 1000, false},
-                              Case{"review", 240, false}, Case{"review", 320, false}, Case{"review", 560, false},
-                              Case{"blocked", 320, false}}) {
-            const QString what = QStringLiteral("%1 at %2").arg(c.state).arg(c.width);
+        // waitOut: left alone, it goes back to Drop. refused: cortlandd
+        // refuses the drop. timedOut: q3 stopped at its time limit, with
+        // Resume, Accept and Drop on the same row.
+        struct Case { const char* state; int width; bool waitOut; bool refused; bool timedOut; };
+        for (const Case& c : {Case{"running", 260, true, false, false}, Case{"running", 400, false, false, false},
+                              Case{"running", 1000, false, true, false},
+                              Case{"review", 240, false, false, false}, Case{"review", 320, false, true, false},
+                              Case{"review", 560, false, false, false}, Case{"review", 560, false, false, true},
+                              Case{"review", 320, false, true, true}, Case{"blocked", 320, false, false, false}}) {
+            const QString what = QStringLiteral("%1 at %2%3%4")
+                                     .arg(c.state).arg(c.width)
+                                     .arg(c.refused ? " refused" : "", c.timedOut ? " timed out" : "");
             QueueHarness h(c.width);
             QVERIFY(h.view);
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-            FakeQueueModel::s_requestOk = true;
+            FakeQueueModel::s_requestOk = !c.refused;
             // q3 as it is while it runs: a worker's pane and worktree, so
             // Open diff and Go to pane share Drop's line.
             QVariantMap v = FakeQueueModel::s_view;
@@ -10007,6 +10014,11 @@ private slots:
             q3["state"] = c.state;
             q3["worktree"] = "/tmp/fake-queue-repo.worktrees/q3";
             q3["pane"] = "p3";
+            if (c.timedOut) {
+                q3["timed_out"] = "3h";
+                q3["resumable"] = true;
+                q3["worker_conversation"] = "claude:0f6c1a52-1b5e-4f0e-9d1c-2b6f5c7e8a90";
+            }
             stations[2] = q3;
             track["stations"] = stations;
             tracks[0] = track;
@@ -10016,31 +10028,62 @@ private slots:
             QTRY_VERIFY2(h.view->property("drawerOpen").toBool(), qPrintable(what));
             QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
             QCOMPARE(h.find("queueDrawer")->property("state_").toString(), QString(c.state));
+            if (c.timedOut) QVERIFY2(h.find("queueDrawerResume")->isVisible(), qPrintable(what));
             QQuickItem* drop = h.find("queueDrawerDrop");
             QVERIFY2(drop && drop->isVisible(), qPrintable(what));
+            QObject* dropTimer = h.find("queueDrawer")->findChild<QObject*>("queueDrawerDropTimer");
+            QVERIFY(dropTimer);
+            QCOMPARE(dropTimer->property("interval").toInt(), 5000);
+            const QColor danger = h.view->property("cDanger").value<QColor>();
             auto label = [&] { return drop->property("text").toString(); };
-            QCOMPARE(label(), QString("Drop"));
+            // Armed: the new label, filled red (not outlined, no red text on it).
+            auto armed = [&] {
+                return label() == "Click again to drop" && drop->property("primary").toBool()
+                       && drop->property("color").value<QColor>() == danger;
+            };
+            auto idle = [&] { return label() == "Drop" && !drop->property("primary").toBool(); };
+            QVERIFY2(idle(), qPrintable(what + ": " + label()));
             // Where the person clicks, both times.
             const QPoint at = drop->mapToScene(QPointF(drop->width() / 2, drop->height() / 2)).toPoint();
             auto click = [&] { QTest::mouseClick(&h.window, Qt::LeftButton, {}, at); };
             FakeQueueModel::s_actions.clear();
+            const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+            auto save = [&](const char* name) {
+                if (shot.isEmpty() || (c.width != 560 && c.width != 260 && !c.refused)) return;
+                QTest::qWait(250);
+                h.window.grabWindow().save(QString(shot).replace(
+                    ".png", QStringLiteral("-drop-%1-%2%3-%4.png").arg(c.state).arg(c.width).arg(c.timedOut ? "-timed-out" : "", name)));
+            };
+            save("idle");
 
             if (c.waitOut) {
-                // Left alone, "Drop it" goes back to Drop and drops nothing.
+                // Left alone, it stays armed past the old 3 s, even with the
+                // pointer gone off it; at 5 s it says "Not dropped", then
+                // reads Drop again, and drops nothing.
+                QElapsedTimer t;
+                t.start();
                 click();
-                QTRY_COMPARE(label(), QString("Drop it"));
-                QTRY_COMPARE_WITH_TIMEOUT(label(), QString("Drop"), 5000);
+                QTRY_VERIFY2(armed(), qPrintable(what + ": " + label()));
+                QTest::mouseMove(&h.window, QPoint(2, 2));
+                QTest::qWait(3600);
+                QVERIFY2(armed(), qPrintable(what + ": " + label()));
+                QTRY_COMPARE_WITH_TIMEOUT(label(), QString("Not dropped"), 3000);
+                QVERIFY2(t.elapsed() >= 4900, qPrintable(QString::number(t.elapsed())));
+                QVERIFY(!drop->property("primary").toBool());
+                save("lapsed");
+                QTRY_COMPARE_WITH_TIMEOUT(label(), QString("Drop"), 3000);
                 QVERIFY2(!FakeQueueModel::s_actions.contains("queue_drop"),
                          qPrintable(FakeQueueModel::s_actions.join(",")));
                 QVERIFY(h.view->property("drawerOpen").toBool());
             }
 
             click();
-            QTRY_COMPARE(label(), QString("Drop it"));
+            QTRY_VERIFY2(armed(), qPrintable(what + ": " + label()));
             QTest::qWait(50);  // laid out again with the new label
             QVERIFY2(!FakeQueueModel::s_actions.contains("queue_drop"), qPrintable(FakeQueueModel::s_actions.join(",")));
             // Still under the pointer: the wider label didn't move it.
             QVERIFY2(drop->contains(drop->mapFromScene(QPointF(at))), qPrintable(what));
+            save("armed");
             click();
             QTRY_VERIFY2(FakeQueueModel::s_actions.contains("queue_drop"),
                          qPrintable(what + ": " + FakeQueueModel::s_actions.join(",")));
@@ -10049,6 +10092,19 @@ private slots:
             for (const QVariant& r : FakeQueueModel::s_requests)
                 if (r.toMap().value("action") == "queue_drop") sent = r.toMap();
             QCOMPARE(sent.value("id").toString(), QString("q3"));
+            if (c.refused) {
+                // Refused: the drawer stays, says why in red, and Drop is
+                // back to its first tap.
+                QQuickItem* notice = h.find("queueDrawerNotice");
+                QTRY_VERIFY2(notice && notice->isVisible(), qPrintable(what));
+                QCOMPARE(notice->property("text").toString(), QString("Couldn't drop q3: fake"));
+                QVERIFY(h.view->property("noticeIsError").toBool());
+                QCOMPARE(notice->property("color").value<QColor>(), danger);
+                QVERIFY2(idle(), qPrintable(what + ": " + label()));
+                QVERIFY(h.view->property("drawerOpen").toBool());
+                save("refused");
+                continue;
+            }
             QTRY_VERIFY2(!h.view->property("drawerOpen").toBool(), qPrintable(what));
         }
     }

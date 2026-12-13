@@ -261,11 +261,17 @@ Rectangle {
     }
 
     function say(text, isError) { notice = text; noticeIsError = !!isError }
-    // A queue action as you; `then` runs when it worked.
-    function act(action, id, extra, then) {
+    // A queue action as you; `then` runs when it worked, `failed` (with the
+    // error) when it didn't, in place of saying the error as it is.
+    function act(action, id, extra, then, failed) {
         const req = Object.assign({ action: action, id: id }, extra || {})
         qm.request(req, (ok, res) => {
-            if (!ok) { view.say(String(res), true); return }
+            if (!ok) {
+                const err = res === undefined || res === null ? "" : String(res)
+                if (failed) failed(err)
+                else view.say(err || qsTr("That didn't work."), true)
+                return
+            }
             view.say("", false)
             if (then) then(res)
         })
