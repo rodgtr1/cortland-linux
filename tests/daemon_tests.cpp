@@ -5697,6 +5697,175 @@ private slots:
         QCOMPARE(e.value(QStringLiteral("size")).toInt(), 4);
     }
 
+    // Where Open PR aims (docs/queue.md): a loose item after a phase whose
+    // stack has no PR yet builds on a branch only this checkout has. Its
+    // card waits ("Waits for <stack> to have a PR") and Open PR neither
+    // pushes nor calls gh; once that branch is on origin, the PR goes onto
+    // it; once it's merged into main, onto main (rebase first when its
+    // commits aren't main's ancestors). gh's failure: its first meaningful line.
+    void queueOpenPrAimsAtABaseOriginHas() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto ipc = [&](const char* action, const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("id"), id},
+                              {QStringLiteral("cwd"), q.root}});
+        };
+        auto cardOf = [&]() {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == QLatin1String("qbzuv"))
+                    return v.toObject().value(QStringLiteral("ready")).toObject();
+            return QJsonObject();
+        };
+        auto commitOn = [&](const QString& parent, const QString& file) {
+            // A commit adding `file` (empty) on top of parent.
+            const QString idx = q.rig.dir.filePath(QStringLiteral("idx-") + file);
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("GIT_INDEX_FILE"), idx);
+            auto run = [&](const QStringList& args) {
+                QProcess p;
+                p.setWorkingDirectory(q.root);
+                p.setProcessEnvironment(env);
+                p.start(QStringLiteral("git"), args);
+                p.waitForFinished(10000);
+                return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+            };
+            run({QStringLiteral("read-tree"), parent});
+            const QString empty = run({QStringLiteral("hash-object"), QStringLiteral("-w"), QStringLiteral("/dev/null")});
+            run({QStringLiteral("update-index"), QStringLiteral("--add"), QStringLiteral("--cacheinfo"),
+                 QStringLiteral("100644,%1,%2").arg(empty, file)});
+            const QString tree = run({QStringLiteral("write-tree")});
+            return run({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), parent, QStringLiteral("-m"), file});
+        };
+        // Stack saa3m: phase qq67d accepted, phase qq67e still running.
+        q.rig.git({QStringLiteral("branch"), QStringLiteral("queue/qq67d-a"), commitOn(QStringLiteral("main"), QStringLiteral("a.txt"))});
+        q.rig.git({QStringLiteral("branch"), QStringLiteral("queue/qbzuv-b"),
+                   commitOn(QStringLiteral("queue/qq67d-a"), QStringLiteral("b.txt"))});
+        queue::Stack st;
+        st.id = QStringLiteral("saa3m");
+        st.title = QStringLiteral("Parser rework");
+        st.items = {QStringLiteral("qq67d"), QStringLiteral("qq67e")};
+        QVERIFY(queue::createStack(q.qdir, st));
+        queue::Item p1;
+        p1.id = QStringLiteral("qq67d");
+        p1.title = QStringLiteral("Phase 1: tokens");
+        p1.state = queue::State::Done;
+        p1.stack = st.id;
+        p1.branch = QStringLiteral("queue/qq67d-a");
+        p1.base = QStringLiteral("main");
+        QVERIFY(queue::saveItem(q.qdir, p1));
+        queue::Item p2 = p1;
+        p2.id = QStringLiteral("qq67e");
+        p2.title = QStringLiteral("Phase 2: grammar");
+        p2.state = queue::State::Draft;
+        p2.branch.clear();
+        p2.base = p1.branch;
+        QVERIFY(queue::saveItem(q.qdir, p2));
+        queue::Item it;
+        it.id = QStringLiteral("qbzuv");
+        it.title = QStringLiteral("Error messages");
+        it.state = queue::State::Done;
+        it.after = {QStringLiteral("qq67d")};
+        it.branch = QStringLiteral("queue/qbzuv-b");
+        it.base = QStringLiteral("queue/qq67d-a");
+        it.acceptedBy = QStringLiteral("you");
+        QVERIFY(queue::saveItem(q.qdir, it));
+
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  'pr create') if [ -e \"$d/gh-fails\" ]; then printf '\\nCreating pull request for x into y in o/r\\n\\n"
+                    "pull request create failed: GraphQL: Head sha can'\"'\"'t be blank, Base sha can'\"'\"'t be blank, "
+                    "No commits between main and queue/qbzuv-b, Base ref must be a branch (createPullRequest)\\n' >&2; exit 1; fi; "
+                    "echo 'https://github.com/o/r/pull/9';;\n"
+                    "  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        QVERIFY(q.status().value(QStringLiteral("gh")).toBool());
+        auto onOrigin = [&](const QString& b) {
+            QProcess p;
+            p.start(QStringLiteral("git"), {QStringLiteral("--git-dir"), origin, QStringLiteral("rev-parse"), QStringLiteral("--verify"),
+                                            QStringLiteral("--quiet"), QStringLiteral("refs/heads/") + b});
+            p.waitForFinished(5000);
+            return p.exitCode() == 0;
+        };
+
+        // The base is only here: the card waits, and Open PR pushes nothing and calls no gh.
+        QJsonObject card = cardOf();
+        QCOMPARE(card.value(QStringLiteral("base")).toString(), QStringLiteral("queue/qq67d-a"));
+        QCOMPARE(card.value(QStringLiteral("pr_waits")).toString(),
+                 QStringLiteral("Waits for Parser rework to have a PR: this builds on it"));
+        QVERIFY(!card.contains(QStringLiteral("pr_base")));
+        QJsonObject pr = ipc("queue_stack_pr", QStringLiteral("qbzuv"));
+        QVERIFY(!pr.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(pr.value(QStringLiteral("error")).toString(), QStringLiteral("Waits for Parser rework to have a PR: this builds on it"));
+        QVERIFY(!QFileInfo::exists(bin + QStringLiteral("/gh.log")));
+        QVERIFY(!onOrigin(QStringLiteral("queue/qbzuv-b")));
+
+        // Git's own record says origin has it while origin doesn't (deleted
+        // there since): Open PR asks origin itself, and still waits.
+        q.rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/remotes/origin/queue/qq67d-a"), QStringLiteral("queue/qq67d-a")});
+        QCOMPARE(cardOf().value(QStringLiteral("pr_base")).toString(), QStringLiteral("queue/qq67d-a"));
+        pr = ipc("queue_stack_pr", QStringLiteral("qbzuv"));
+        QCOMPARE(pr.value(QStringLiteral("error")).toString(), QStringLiteral("Waits for Parser rework to have a PR: this builds on it"));
+        QVERIFY(!QFileInfo::exists(bin + QStringLiteral("/gh.log")));
+
+        // The stack's PR is opened (its branch pushed): onto that branch.
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("queue/qq67d-a")});
+        card = cardOf();
+        QCOMPARE(card.value(QStringLiteral("pr_base")).toString(), QStringLiteral("queue/qq67d-a"));
+        QVERIFY(!card.contains(QStringLiteral("pr_waits")));
+        pr = ipc("queue_stack_pr", QStringLiteral("qbzuv"));
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("base")).toString(), QStringLiteral("queue/qq67d-a"));
+        {
+            const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
+            QVERIFY2(log.contains("pr create --base queue/qq67d-a --head queue/qbzuv-b "), log.constData());
+        }
+
+        // gh still fails: its first meaningful line, not the GraphQL list.
+        q.rig.write(QStringLiteral("bin/gh-fails"), "");
+        pr = ipc("queue_stack_pr", QStringLiteral("qbzuv"));
+        QCOMPARE(pr.value(QStringLiteral("error")).toString(),
+                 QStringLiteral("gh couldn't create the pull request: No commits between main and queue/qbzuv-b"));
+        QFile::remove(bin + QStringLiteral("/gh-fails"));
+
+        // The phase merged into main: onto main, no rebase needed.
+        q.rig.git({QStringLiteral("merge"), QStringLiteral("-q"), QStringLiteral("--ff-only"), QStringLiteral("queue/qq67d-a")});
+        card = cardOf();
+        QCOMPARE(card.value(QStringLiteral("pr_base")).toString(), QStringLiteral("main"));
+        QCOMPARE(card.value(QStringLiteral("pr_note")).toString(),
+                 QStringLiteral("Parser rework has merged into main: the PR goes onto main"));
+        QVERIFY(!card.contains(QStringLiteral("pr_rebase")));
+        QFile::remove(bin + QStringLiteral("/gh.log"));
+        pr = ipc("queue_stack_pr", QStringLiteral("qbzuv"));
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("base")).toString(), QStringLiteral("main"));
+        QVERIFY(q.rig.read(QStringLiteral("bin/gh.log")).contains("pr create --base main --head queue/qbzuv-b "));
+
+        // Merged as a copy (rebased or squashed in): onto main, rebase first.
+        q.rig.git({QStringLiteral("reset"), QStringLiteral("-q"), QStringLiteral("--hard"), QStringLiteral("main~1")});
+        // -x: a copy with its own id (the same second would make the same commit).
+        q.rig.git({QStringLiteral("cherry-pick"), QStringLiteral("-x"), QStringLiteral("queue/qq67d-a")});
+        QVERIFY(!QString::fromUtf8(q.rig.git({QStringLiteral("cherry"), QStringLiteral("main"), QStringLiteral("queue/qq67d-a")}))
+                     .trimmed().isEmpty());
+        card = cardOf();
+        QCOMPARE(card.value(QStringLiteral("pr_base")).toString(), QStringLiteral("main"));
+        QVERIFY(card.value(QStringLiteral("pr_rebase")).toBool());
+        QVERIFY2(card.value(QStringLiteral("pr_note")).toString().contains(QStringLiteral("Rebase this branch onto main first")),
+                 qPrintable(card.value(QStringLiteral("pr_note")).toString()));
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
     // Stack ready (docs/queue.md): accepting a stack's last phase raises one
     // stack_ready needs event and queue_list's stacks[].ready (each phase's
     // sign-off and who accepted it, the fix items, the branch for one PR);

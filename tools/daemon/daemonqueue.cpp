@@ -190,6 +190,41 @@ Git gh(const QString& dir, const QStringList& args) {
             QString::fromUtf8(p.readAllStandardError())};
 }
 
+queue::BaseFacts baseFacts(const QString& root, const QString& branch, const QString& base, const QString& def, const queue::BaseOwner& owner,
+                           const Refs* refs, QString* error) {
+    queue::BaseFacts f;
+    if (base.isEmpty() || base == def) return f;
+    auto onOrigin = [&](const QString& b) {
+        if (b.isEmpty()) return false;
+        if (refs) return refs->onOrigin(b);
+        const Git g = git(root, {QStringLiteral("ls-remote"), QStringLiteral("--heads"), QStringLiteral("origin"),
+                                 QStringLiteral("refs/heads/") + b});
+        if (!g.ok && error && error->isEmpty()) {
+            const QString why = g.err.trimmed().split(QLatin1Char('\n')).last();
+            *error = QStringLiteral("Couldn't ask origin for %1: %2").arg(b, why.isEmpty() ? QStringLiteral("git ls-remote failed") : why);
+        }
+        return g.ok && !g.out.trimmed().isEmpty();
+    };
+    if (refs ? refs->local(base) : branchExists(root, base)) {
+        f.inDefault = git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, def}).ok;
+        f.merged = f.inDefault;
+        if (!f.merged) {
+            // Rebased or cherry-picked in: every commit has its copy ("-").
+            const Git c = git(root, {QStringLiteral("cherry"), def, base});
+            const QStringList lines = c.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            f.merged = c.ok && !lines.isEmpty() &&
+                       std::all_of(lines.cbegin(), lines.cend(), [](const QString& l) { return l.startsWith(QLatin1Char('-')); });
+            // Its commits still on the card's branch (not rebased off them yet).
+            if (f.merged)
+                f.onBranch = git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, branch}).ok;
+        }
+    }
+    if (f.merged) return f;
+    f.onOrigin = onOrigin(base);
+    if (!f.onOrigin && owner.prBranch != base) f.prBranchOnOrigin = onOrigin(owner.prBranch);
+    return f;
+}
+
 // "+12 −3" for base...branch, or empty.
 QString shortDiff(const QString& root, const QString& base, const QString& branch) {
     const Git g = git(root, {QStringLiteral("diff"), QStringLiteral("--shortstat"), base + QStringLiteral("...") + branch});

@@ -3149,6 +3149,72 @@ private slots:
         QVERIFY(!looseReady(nb, {nb}, "main").ready);  // no branch
     }
 
+    // Where Open PR aims: the default branch always; a base on origin, else
+    // the owner's pushed PR branch; else it waits, never onto main instead;
+    // merged into main, onto main, rebase first when its commits are copies.
+    void openPrBase() {
+        Item p = make(QStringLiteral("qp"), State::Done, {}, QStringLiteral("queue/qp"));
+        p.stack = QStringLiteral("sstk1");
+        p.title = QStringLiteral("Phase 1: tokens");
+        Item l = make(QStringLiteral("ql"), State::Done, {}, QStringLiteral("queue/ql"));
+        l.title = QStringLiteral("Loose one");
+        l.prBranch = QStringLiteral("queue/qlf");
+        Item lf = make(QStringLiteral("qlf"), State::Done, {}, QStringLiteral("queue/qlf"));
+        lf.fixOf = QStringLiteral("ql");
+        lf.title = QStringLiteral("Fix it");
+        const QList<Item> items{p, l, lf};
+        Stack st;
+        st.id = QStringLiteral("sstk1");
+        st.title = QStringLiteral("Parser rework");
+        auto stacks = [&](const QString& id) { return id == st.id ? std::optional<Stack>(st) : std::nullopt; };
+
+        BaseOwner o = baseOwner(QStringLiteral("queue/qp"), items, stacks);
+        QCOMPARE(o.id, QStringLiteral("qp"));
+        QCOMPARE(o.title, QStringLiteral("Parser rework"));
+        QVERIFY(o.prBranch.isEmpty());
+        QCOMPARE(baseOwner(QStringLiteral("queue/qlf"), items, stacks).title, QStringLiteral("Loose one"));
+        QCOMPARE(baseOwner(QStringLiteral("queue/qlf"), items, stacks).prBranch, QStringLiteral("queue/qlf"));
+        QVERIFY(baseOwner(QStringLiteral("feature"), items, stacks).id.isEmpty());
+
+        BaseFacts f;
+        QCOMPARE(prOnto(QStringLiteral("main"), "main", {}, f).onto, QStringLiteral("main"));  // always counts
+        QCOMPARE(prOnto(QString(), "main", {}, f).onto, QStringLiteral("main"));
+        PrOnto r = prOnto(QStringLiteral("queue/qp"), "main", o, f);
+        QVERIFY(r.onto.isEmpty());
+        QCOMPARE(r.waits, QStringLiteral("Waits for Parser rework to have a PR: this builds on it"));
+        QCOMPARE(prOnto(QStringLiteral("feature"), "main", {}, f).waits,
+                 QStringLiteral("Waits for feature to be on origin: this builds on it"));
+        f.onOrigin = true;
+        QCOMPARE(prOnto(QStringLiteral("queue/qp"), "main", o, f).onto, QStringLiteral("queue/qp"));
+        // A middle phase never pushed itself: its stack's PR branch.
+        f.onOrigin = false;
+        f.prBranchOnOrigin = true;
+        o.prBranch = QStringLiteral("queue/qq");
+        QCOMPARE(prOnto(QStringLiteral("queue/qp"), "main", o, f).onto, QStringLiteral("queue/qq"));
+        f.merged = f.inDefault = true;
+        r = prOnto(QStringLiteral("queue/qp"), "main", o, f);
+        QCOMPARE(r.onto, QStringLiteral("main"));
+        QCOMPARE(r.note, QStringLiteral("Parser rework has merged into main: the PR goes onto main"));
+        QVERIFY(!r.rebase);
+        f.inDefault = false;
+        r = prOnto(QStringLiteral("queue/qp"), "main", o, f);
+        QVERIFY(r.rebase);
+        QVERIFY2(r.note.endsWith(QStringLiteral(". Rebase this branch onto main first: Parser rework's commits would show up in it again")),
+                 qPrintable(r.note));
+        f.onBranch = false;  // rebased already
+        QVERIFY(!prOnto(QStringLiteral("queue/qp"), "main", o, f).rebase);
+    }
+
+    void ghFailureFirstLine() {
+        QCOMPARE(ghFailure(QStringLiteral("\nCreating pull request for x into y in o/r\n\npull request create failed: GraphQL: "
+                                          "Head sha can't be blank, Base sha can't be blank, No commits between main and x, "
+                                          "Base ref must be a branch (createPullRequest)\n")),
+                 QStringLiteral("No commits between main and x"));
+        QCOMPARE(ghFailure(QStringLiteral("Warning: 2 uncommitted changes\nHTTP 401: Bad credentials\nmore\n")),
+                 QStringLiteral("HTTP 401: Bad credentials"));
+        QVERIFY(ghFailure(QStringLiteral("\n\n")).isEmpty());
+    }
+
     void looseReadyCardInThePanel() {
         const QJsonObject ready{{QStringLiteral("branch"), QStringLiteral("queue/qa")}, {QStringLiteral("base"), QStringLiteral("main")},
                                 {QStringLiteral("phases"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("qa")}}}}};

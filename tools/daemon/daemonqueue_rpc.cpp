@@ -315,6 +315,17 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     }
                     if (exists && !rd.base.isEmpty())
                         if (const QString d = shortDiff(root, rd.base, rd.branch); !d.isEmpty()) ro[QStringLiteral("diff")] = d;
+                    // Where Open PR aims: the base if origin has it, else
+                    // what it waits for; onto the default branch once the
+                    // base has merged there (queue::prOnto).
+                    const queue::BaseOwner owner = queue::baseOwner(
+                        rd.base, items, [&](const QString& s) { return queue::loadStack(qdir, s); });
+                    const queue::PrOnto onto =
+                        queue::prOnto(rd.base, def, owner, baseFacts(root, rd.branch, rd.base, def, owner, &*refs));
+                    if (!onto.onto.isEmpty()) ro[QStringLiteral("pr_base")] = onto.onto;
+                    if (!onto.waits.isEmpty()) ro[QStringLiteral("pr_waits")] = onto.waits;
+                    if (!onto.note.isEmpty()) ro[QStringLiteral("pr_note")] = onto.note;
+                    if (onto.rebase) ro[QStringLiteral("pr_rebase")] = true;
                     QJsonArray phases;
                     int evidence = 0;
                     for (const QJsonValue& p : ro.value(QStringLiteral("phases")).toArray()) {
@@ -558,9 +569,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             const bool pr = action == QLatin1String("queue_stack_pr");
             const QString branch = rd.branch, base = rd.base;
             const QString title = queue::stackPrTitle(*st), body = queue::stackPrBody(*st, rd, all);
+            const queue::BaseOwner owner =
+                queue::baseOwner(base, all, [&qdir](const QString& s) { return queue::loadStack(qdir, s); });
             inBackground(
                 this,
-                [root, branch, base, pr, title, body]() -> QJsonObject {
+                [root, branch, base, def, owner, pr, title, body]() -> QJsonObject {
                     if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                     if (!pr) {
                         // Its worktree if it's still there, else one made for it.
@@ -571,7 +584,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     }
                     if (QStandardPaths::findExecutable(QStringLiteral("gh")).isEmpty())
                         return {{QStringLiteral("error"), QStringLiteral("Open PR needs the GitHub CLI (gh)")}};
-                    QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), base}};
+                    // Where it goes, asking origin itself: never a base GitHub
+                    // doesn't have, and never the default branch in place of
+                    // one that's waiting (that would duplicate its PR).
+                    QString asked;
+                    const queue::PrOnto onto =
+                        queue::prOnto(base, def, owner, baseFacts(root, branch, base, def, owner, nullptr, &asked));
+                    if (onto.onto.isEmpty())
+                        return {{QStringLiteral("error"), asked.isEmpty() ? onto.waits : asked}};
+                    QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), onto.onto}};
+                    if (!onto.note.isEmpty()) out[QStringLiteral("note")] = onto.note;
                     // Pushed first, every time: the PR shows what the branch
                     // holds now (a fix accepted since the last push included).
                     // Both ends named, so push.default can't send it elsewhere.
@@ -593,14 +615,14 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         return out;
                     }
                     // Else it's created, from the stack's title and sign-offs.
-                    const Git create = gh(root, {QStringLiteral("pr"), QStringLiteral("create"), QStringLiteral("--base"), base,
+                    const Git create = gh(root, {QStringLiteral("pr"), QStringLiteral("create"), QStringLiteral("--base"), onto.onto,
                                                  QStringLiteral("--head"), branch, QStringLiteral("--title"), title,
                                                  QStringLiteral("--body"), body});
                     QString url;
                     for (const QString& line : create.out.split(QLatin1Char('\n')))
                         if (line.trimmed().startsWith(QLatin1String("https://"))) url = line.trimmed();
                     if (!create.ok || url.isEmpty()) {
-                        const QString why = (create.err.trimmed().isEmpty() ? create.out : create.err).trimmed();
+                        const QString why = queue::ghFailure(create.err.trimmed().isEmpty() ? create.out : create.err);
                         return {{QStringLiteral("error"), QStringLiteral("gh couldn't create the pull request: %1")
                                                               .arg(why.isEmpty() ? QStringLiteral("no URL") : why)}};
                     }

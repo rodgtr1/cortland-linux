@@ -1867,6 +1867,86 @@ StackReady looseReady(const Item& item, const QList<Item>& items, const QString&
     return r;
 }
 
+// ---- Open PR's base ----
+
+BaseOwner baseOwner(const QString& base, const QList<Item>& items, const StackLookup& stack) {
+    BaseOwner o;
+    if (base.isEmpty()) return o;
+    const Item* owner = nullptr;
+    for (const Item& it : items)
+        if (it.branch == base && (!owner || owner->state == State::Dropped)) owner = &it;
+    if (!owner) return o;
+    o.id = owner->id;
+    o.title = owner->title;
+    if (!owner->stack.isEmpty()) {
+        if (const std::optional<Stack> st = stack ? stack(owner->stack) : std::nullopt) {
+            if (!st->title.trimmed().isEmpty()) o.title = st->title.trimmed();
+            o.prBranch = st->prBranch;
+        }
+        return o;
+    }
+    // A loose item, or a loose item's fix: the loose item's card and PR.
+    const Item* root = owner;
+    if (!owner->fixOf.isEmpty())
+        for (const Item& it : items)
+            if (it.id == owner->fixOf && it.stack.isEmpty()) root = &it;
+    o.title = root->title;
+    o.prBranch = root->prBranch;
+    return o;
+}
+
+PrOnto prOnto(const QString& base, const QString& defaultBranch, const BaseOwner& owner, const BaseFacts& f) {
+    PrOnto r;
+    if (base.isEmpty() || base == defaultBranch) {
+        r.onto = defaultBranch;
+        return r;
+    }
+    const QString who = owner.title.isEmpty() ? base : owner.title;
+    if (f.merged) {
+        r.onto = defaultBranch;
+        r.rebase = !f.inDefault && f.onBranch;
+        r.note = QStringLiteral("%1 has merged into %2: the PR goes onto %2").arg(who, defaultBranch);
+        if (r.rebase)
+            r.note += QStringLiteral(". Rebase this branch onto %1 first: %2's commits would show up in it again")
+                          .arg(defaultBranch, who);
+        return r;
+    }
+    if (f.onOrigin) {
+        r.onto = base;
+        return r;
+    }
+    if (!owner.prBranch.isEmpty() && f.prBranchOnOrigin) {
+        r.onto = owner.prBranch;
+        return r;
+    }
+    r.waits = owner.id.isEmpty() ? QStringLiteral("Waits for %1 to be on origin: this builds on it").arg(base)
+                                 : QStringLiteral("Waits for %1 to have a PR: this builds on it").arg(who);
+    return r;
+}
+
+QString ghFailure(const QString& output) {
+    QString line;
+    for (const QString& raw : output.split(QLatin1Char('\n'))) {
+        const QString l = raw.trimmed();
+        if (l.isEmpty() || l.startsWith(QLatin1String("Creating pull request for"), Qt::CaseInsensitive) ||
+            l.startsWith(QLatin1String("Warning:"), Qt::CaseInsensitive))
+            continue;
+        line = l;
+        break;
+    }
+    for (const char* prefix : {"pull request create failed:", "GraphQL:"})
+        if (line.startsWith(QLatin1String(prefix), Qt::CaseInsensitive)) line = line.mid(int(qstrlen(prefix))).trimmed();
+    static const QRegularExpression op(QStringLiteral("\\s*\\(\\w+\\)$"));
+    line.remove(op);
+    const QStringList errors = line.split(QStringLiteral(", "));
+    if (errors.size() > 1) {
+        static const QRegularExpression blank(QStringLiteral("sha can't be blank$"), QRegularExpression::CaseInsensitiveOption);
+        for (const QString& e : errors)
+            if (!blank.match(e).hasMatch()) return e.trimmed();
+    }
+    return line;
+}
+
 int prNumber(const QString& url) {
     static const QRegularExpression re(QStringLiteral("/pull/(\\d+)/?$"));
     const QRegularExpressionMatch m = re.match(url.trimmed());

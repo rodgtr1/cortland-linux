@@ -70,6 +70,12 @@ struct Refs {
 };
 Refs loadRefs(const QString& root);
 
+// What git says about a ready card's base (queue::prOnto): from `refs`
+// (git's record of origin, for queue_list), or, without them, origin itself
+// (git ls-remote, for Open PR); `error` set when origin can't be asked.
+queue::BaseFacts baseFacts(const QString& root, const QString& branch, const QString& base, const QString& def, const queue::BaseOwner& owner,
+                           const Refs* refs, QString* error = nullptr);
+
 QString shortDiff(const QString& root, const QString& base, const QString& branch);
 QString readText(const QString& path);
 bool writeText(const QString& path, const QString& text);

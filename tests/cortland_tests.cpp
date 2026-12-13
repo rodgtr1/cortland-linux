@@ -11433,6 +11433,48 @@ private slots:
         QCOMPARE(open->property("text").toString(), QString("Open PR"));
     }
 
+    // Ready for PR whose base isn't on GitHub yet (ready.pr_waits): what it
+    // waits for, in the warning colour, and no Open PR; once the base merged
+    // into main (pr_base main, pr_note), "onto main" and why, Open PR back.
+    void queueReadyCardWaitsForItsBase() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false; });
+        FakeQueueModel::s_gh = true;
+        const QVariantList phases{QVariantMap{{"id", "qbzuv"}, {"label", "Error messages"}, {"accepted_by", "you"}}};
+        auto cardWith = [&](const QVariantMap& more) {
+            QVariantMap ready{{"branch", "queue/qbzuv-b"}, {"base", "queue/qq67d-a"}, {"exists", true},
+                              {"pushed", false}, {"phases", phases}, {"fixes", QVariantList{}}};
+            ready.insert(more);
+            return QVariantMap{{"id", "qbzuv"}, {"stack", "qbzuv"}, {"title", "Error messages"}, {"role", "stack_ready"},
+                               {"kind", "Ready for PR"}, {"where", "one PR"}, {"loose", true}, {"ready", ready}};
+        };
+        const QString waits = "Waits for Parser rework to have a PR: this builds on it";
+        FakeQueueModel::s_needs = {cardWith({{"pr_waits", waits}})};
+        {
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QQuickItem* line = h.find("queueStackPrBase:qbzuv");
+            QVERIFY(line && line->isVisible());
+            QCOMPARE(line->property("text").toString(), waits);
+            QCOMPARE(line->property("color").value<QColor>(), h.view->property("cBlocked").value<QColor>());
+            QCOMPARE(h.find("queueStackBase:qbzuv")->property("text").toString(), QString("onto queue/qq67d-a"));
+            QVERIFY(!h.find("queueStackPr:qbzuv")->isVisible());
+            if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+                h.window.grabWindow().save(QString(shot).replace(".png", "-waits.png"));
+        }
+        const QString note = "Parser rework has merged into main: the PR goes onto main. Rebase this branch onto main "
+                             "first: Parser rework's commits would show up in it again";
+        FakeQueueModel::s_needs = {cardWith({{"pr_base", "main"}, {"pr_note", note}, {"pr_rebase", true}})};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QCOMPARE(h.find("queueStackBase:qbzuv")->property("text").toString(), QString("onto main"));
+        QCOMPARE(h.find("queueStackPrBase:qbzuv")->property("text").toString(), note);
+        QVERIFY(h.find("queueStackPr:qbzuv")->isVisible());
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-merged.png"));
+    }
+
     // Stack ready with items accepted while their worktrees had uncommitted
     // changes (ready.uncommitted): a warning-coloured line for each, and a
     // tap opens that item's drawer, found through the card's items (a
