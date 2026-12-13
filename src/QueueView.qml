@@ -1316,9 +1316,21 @@ Rectangle {
                                         objectName: "queueStackBase:" + card.n.id
                                         width: parent.width
                                         wrapMode: Text.WordWrap
-                                        text: [qsTr("onto %1").arg(parent.r.base || qm.defaultBranch), parent.r.behind_text || "",
+                                        text: [qsTr("onto %1").arg(parent.r.pr_base || parent.r.base || qm.defaultBranch), parent.r.behind_text || "",
                                                parent.r.diff || ""].filter(x => x).join(" · ")
                                         color: view.cSub
+                                        font.pixelSize: view.px(12)
+                                    }
+                                    // Where Open PR can't aim yet (the base isn't on
+                                    // origin: what it waits for), or why it goes onto
+                                    // the default branch (the base merged there).
+                                    Text {
+                                        objectName: "queueStackPrBase:" + card.n.id
+                                        width: parent.width
+                                        visible: text.length > 0
+                                        text: parent.r.pr_waits || parent.r.pr_note || ""
+                                        color: parent.r.pr_waits || parent.r.pr_rebase ? view.cBlocked : view.cSub
+                                        wrapMode: Text.WordWrap
                                         font.pixelSize: view.px(12)
                                     }
                                     // Open PR used already: its PR, a tap opens it.
@@ -1425,7 +1437,8 @@ Rectangle {
                                         // open one), and opens it.
                                         // Once it has, View PR just opens it; after a
                                         // fix moved the branch, Push to PR updates it.
-                                        visible: card.n.role === "stack_ready" && (!!view.status.gh || opened)
+                                        // Not while its base waits for a PR of its own.
+                                        visible: card.n.role === "stack_ready" && (opened || (!!view.status.gh && !r.pr_waits))
                                         readonly property var r: card.n.ready || ({})
                                         readonly property bool opened: !!r.pr_url && !!r.pr_current
                                         readonly property bool busy: view.openingPr === card.n.id

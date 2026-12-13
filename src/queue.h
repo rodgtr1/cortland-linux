@@ -520,6 +520,46 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
 // of one. Its branch is the newest done one of it and its fixes; dismissed
 // by its pr_dismissed. Not ready for an item in a stack or a fix.
 StackReady looseReady(const Item& item, const QList<Item>& items, const QString& defaultBranch);
+// ---- Open PR's base (docs/queue.md, "Where Open PR aims") ----
+
+// The queue item whose branch a ready card's base is: a card built on
+// another item's work (after: […]) goes onto that work's branch, which only
+// reaches origin once its own PR is opened.
+struct BaseOwner {
+    QString id;        // that item (empty: the base is no queue item's branch)
+    QString title;     // its stack's title, else its own (a fix: what it fixes)
+    QString prBranch;  // the branch its stack's (or its own) Open PR pushed, if any
+};
+using StackLookup = std::function<std::optional<Stack>(const QString& id)>;
+BaseOwner baseOwner(const QString& base, const QList<Item>& items, const StackLookup& stack);
+// What git (and origin) say about that base: whether origin has it, and the
+// owner's PR branch; whether it's in the default branch (an ancestor), or
+// its work is there by other means (rebased or cherry-picked).
+struct BaseFacts {
+    bool onOrigin = false;
+    bool prBranchOnOrigin = false;
+    bool inDefault = false;
+    bool merged = false;  // inDefault, or every commit of it has its copy there
+    bool onBranch = true; // the card's branch still holds the base's commits
+};
+// Where the PR goes. The default branch always counts. A base merged into
+// it: the default branch, with `rebase` when the base's commits aren't its
+// ancestors and the card's branch still holds them (they'd show up again). A base on origin: it; else the owner's
+// pushed PR branch. Else it waits (`onto` empty): never the default branch
+// in its place, which would duplicate the owner's PR.
+struct PrOnto {
+    QString onto;    // the PR's base; empty while it waits
+    QString waits;   // "Waits for <title> to have a PR: this builds on it"
+    QString note;    // why it goes onto the default branch, when it's merged
+    bool rebase = false;
+};
+PrOnto prOnto(const QString& base, const QString& defaultBranch, const BaseOwner& owner, const BaseFacts& facts);
+// gh's failure, shortened to its first meaningful line: no "Creating pull
+// request for …" or warnings, no "pull request create failed: GraphQL: "
+// prefix, and of a GraphQL list the first error that isn't a "sha can't be
+// blank" consequence.
+QString ghFailure(const QString& output);
+
 // queue_list's stacks[].ready: {branch, base, dismissed, open_fixes,
 // phases: [{id, title, label ("1 · title"), branch, verdict, verdict_label,
 // verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,

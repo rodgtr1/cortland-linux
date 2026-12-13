@@ -366,11 +366,32 @@ branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main
 the card goes by itself.
 
+**Where Open PR aims.** The card's "onto" is where its PR goes, and
+Cortland never aims at a base GitHub doesn't have. The default branch
+always counts. Any other base (work started on top of another item's, with
+`after:`) must be on `origin` first: the card goes by git's record of it,
+and Open PR asks origin itself (`git ls-remote`) before pushing anything.
+Another queue item's branch reaches origin only when its own PR is opened
+(a stack pushes only its last branch), so until then the card doesn't offer
+Open PR and says what it waits for: "Waits for <stack or item title> to
+have a PR: this builds on it". Once that PR is open, this one goes onto that
+branch (onto the stack's PR branch when the base is a phase before its
+last). Once the base has merged into the default branch, the PR goes onto
+the default branch and the card says so, adding "Rebase this branch onto
+main first" when the base came in as copies (rebased in, not merged), whose
+commits would otherwise show up again in this PR. It never falls back to
+the default branch on its own: a PR onto main from a branch that carries an
+unmerged stack's work would duplicate that stack's PR. When `gh` still
+fails, the card shows its first meaningful line, not GraphQL's whole list.
+
 **A loose item gets one too.** An item in no stack, once accepted with a
 branch, gets the same card as a stack of one, **Ready for PR**: its title,
 branch and base, its verdict and sign-off, its fix items (a fix of it in
 line holds the card back; a done fix moves the branch), and the same Copy
-branch, Open diff, Open PR and Dismiss. Dismiss records `pr_dismissed:
+branch, Open diff, Open PR and Dismiss. A loose item added `after:` an
+item that's still in an unfinished stack builds on that item's branch, so
+its card waits for that stack's PR (see "Where Open PR aims" above).
+Dismiss records `pr_dismissed:
 <branch>` on the item. The card goes once the branch is merged into the
 default branch.
 
