@@ -483,7 +483,8 @@ What this can't tell: Cortland checks what the agent's `expect` says to
 check, not whether that is the right thing to check (a toast still proves only
 a toast), and it matches parts to your checklist by their words: a part covers an item
 when it is the item, or has every one of its words, however short, and says
-"not" or "never" alike; "+" and "#" count, so "Support C" isn't "Support C++". A part that is one item never covers another it contains or shares
+"not" or "never" alike; "+" and "#" count, so "Support C" isn't "Support C++",
+and a flag keeps its case, so "-v" isn't "-V". A part that is one item never covers another it contains or shares
 words with ("Cancel must not save settings" doesn't cover "Save settings",
 "Export invoices as CSV" doesn't cover "… as PDF"), and one that fits several
 items, or two items that read the same, covers none. So a part worded very differently from your item

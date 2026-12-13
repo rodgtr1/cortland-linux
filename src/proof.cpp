@@ -511,7 +511,11 @@ QList<Assertion> assertions(const Part& part) {
             a.state = QStringLiteral("failed");
             a.why = tr("not in the output");
         }
-        if (part.run.contains(text)) {
+        if (text.trimmed().isEmpty()) {
+            // Stored before blank texts were refused: spaces prove nothing.
+            a.counts = false;
+            if (a.why.isEmpty()) a.why = tr("blank text is in almost any output, so it proves nothing");
+        } else if (part.run.contains(text)) {
             a.counts = false;
             if (a.why.isEmpty()) a.why = tr("the command itself has this text, so its output proves nothing");
         }
@@ -594,6 +598,10 @@ bool parseExpect(const QJsonValue& value, Expect* out, QString* error) {
         for (const QJsonValue& t : a) {
             if (!t.isString() || t.toString().isEmpty())
                 return fail(error, QStringLiteral("\"expect\": \"%1\" has an empty or non-text entry").arg(QLatin1String(key)));
+            // Spaces alone are in almost any output: they prove nothing.
+            if (qstrcmp(key, "contains") == 0 && t.toString().trimmed().isEmpty())
+                return fail(error, QStringLiteral("\"expect\": \"contains\" has a blank entry; expect text the "
+                                                  "command prints"));
             if (t.toString().size() > kMaxStepText)
                 return fail(error, QStringLiteral("\"expect\": an entry in \"%1\" is too long: keep it under %2 characters")
                                        .arg(QLatin1String(key)).arg(kMaxStepText));
@@ -616,20 +624,39 @@ QJsonObject expectToJson(const Expect& e) {
 namespace {
 // Lower case, letters and digits, single spaces. "+" and "#" right after a
 // letter, digit or another of them stay in the word, so "C", "C++" and "C#"
-// are three different words.
+// are three different words. A word that starts with "-" or "--" is a flag:
+// its dashes stay and its case is kept, so "-v" and "-V" differ.
 QString plain(const QString& s) {
     QString out;
     out.reserve(s.size());
     bool space = false;
-    for (const QChar c : s) {
+    bool flag = false;  // in a word that started with "-"
+    for (qsizetype i = 0; i < s.size(); ++i) {
+        const QChar c = s[i];
         // "don't" is one word: "dont".
         if (c == QLatin1Char('\'') || c == QChar(0x2019)) continue;
+        const bool wordStart = out.isEmpty() || space;
+        if (c == QLatin1Char('-') && wordStart) {
+            qsizetype j = i;
+            while (j < s.size() && s[j] == QLatin1Char('-')) ++j;
+            if (j - i <= 2 && j < s.size() && s[j].isLetterOrNumber()) {
+                if (!out.isEmpty()) out += QLatin1Char(' ');
+                out += s.mid(i, j - i);
+                space = false;
+                flag = true;
+                i = j - 1;
+                continue;
+            }
+        }
         if (c.isLetterOrNumber()) {
             if (space && !out.isEmpty()) out += QLatin1Char(' ');
+            if (space || out.isEmpty()) flag = false;
             space = false;
-            out += c.toLower();
+            out += flag ? c : c.toLower();
         } else if ((c == QLatin1Char('+') || c == QLatin1Char('#')) && !space && !out.isEmpty()) {
             out += c;
+        } else if (flag && c == QLatin1Char('-') && !space && i + 1 < s.size() && s[i + 1].isLetterOrNumber()) {
+            out += c;  // "--dry-run" is one flag
         } else {
             space = true;
         }
@@ -665,9 +692,13 @@ QStringList askedFor(const QString& request, const QString& part, bool soleWorke
     const QStringList own = requirementsIn(part);
     const bool fromRequest = !out.isEmpty();
     bool added = false;
+    // Only an item the request already has is left out; the part's own
+    // items are all kept, even two that read the same (they're ambiguous
+    // then, and cover nothing).
+    const QStringList requested = out;
     for (const QString& item : own) {
         bool same = false;
-        for (const QString& had : out)
+        for (const QString& had : requested)
             if (plain(had) == plain(item)) same = true;
         if (!same) {
             out << item;

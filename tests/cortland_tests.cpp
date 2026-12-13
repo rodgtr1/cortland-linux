@@ -2547,6 +2547,89 @@ private slots:
             QCOMPARE(proof::coverage({"Support C", "support C."}, {c}), (QList<QList<int>>{{}, {}}));
         }
 
+        // Flags keep their case: "-v" isn't "-V". A checklist from the
+        // worker's part alone (the request is prose), and one that adds a
+        // flag to the request's: one verified -v part never earns Works.
+        {
+            auto flagPart = [](const QString& flag, const QString& says) {
+                proof::Part p{"Support " + flag, {}, "command", "./tool " + flag, {}, proof::Ran{"passed", 0, 5, 60, says, {}}};
+                p.expect = proof::Expect{true, 0, {says}, {}};
+                return p;
+            };
+            const proof::Part v = flagPart("-v", "tool 1.2.0"), V = flagPart("-V", "verbose: on");
+            QCOMPARE(proof::evidence(v), proof::Evidence::Verified);
+            QVERIFY(!proof::covers("Support -v", "Support -V"));
+            QVERIFY(!proof::covers("Support -V", "Support -v"));
+            QVERIFY(proof::covers("support -v", "Support -v"));
+            QVERIFY(!proof::covers("Support --dry-run", "Support --dry"));
+            QVERIFY(proof::covers("Built-in themes", "built in themes"));  // a dash inside a word isn't a flag
+            auto judge = [](const QStringList& asked, const QList<proof::Part>& parts) {
+                proof::Proof p;
+                p.summary = "Flags";
+                p.asked = asked;
+                p.askedFrom = "part";
+                p.parts = parts;
+                return proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(p), proofcard::coverage(p), true).text;
+            };
+            QString from;
+            const QStringList partOnly = proof::askedFor("Add the version and verbose flags.", "- Support -v\n- Support -V\n", true, &from);
+            QCOMPARE(partOnly, (QStringList{"Support -v", "Support -V"}));
+            QCOMPARE(from, QStringLiteral("part"));
+            QCOMPARE(proof::coverage(partOnly, {v}), (QList<QList<int>>{{0}, {}}));
+            QCOMPARE(judge(partOnly, {v}), QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, the part "
+                                                          "verified, 1 of 2 things asked for has no part."));
+            QCOMPARE(judge(partOnly, {v, V}),
+                     QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
+            const QStringList both = proof::askedFor("Flags:\n- Support -v\n", "- Support -V\n", true, &from);
+            QCOMPARE(both, (QStringList{"Support -v", "Support -V"}));
+            QCOMPARE(from, QStringLiteral("both"));
+            QVERIFY(judge(both, {v}).startsWith("Needs a look."));
+            QVERIFY(judge(both, {v, V}).startsWith("Works."));
+            // Two items in one list that read the same are both kept, and
+            // ambiguous: a part that is them covers neither.
+            const QStringList twice = proof::askedFor("Prose.", "- Support -v\n- support -v.\n", true, &from);
+            QCOMPARE(twice.size(), 2);
+            QCOMPARE(proof::coverage(twice, {v}), (QList<QList<int>>{{}, {}}));
+            QVERIFY(judge(twice, {v}).startsWith("Needs a look."));
+        }
+
+        // Blank "contains" text is in nearly any output: refused when sent,
+        // and never counted from a stored proof. `date` prints spaces, and
+        // its name has none, yet that proves nothing.
+        {
+            proof::Proof sent;
+            QString error;
+            QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "show the date", "kind": "command", "run": "date",
+                                      "expect": {"contains": " "}}]})", &sent, &error));
+            QVERIFY2(error.contains("\"contains\" has a blank entry"), qPrintable(error));
+            QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "show the date", "kind": "command", "run": "date",
+                                      "expect": {"contains": ["2026", "\t "]}}]})", &sent, &error));
+            QVERIFY(proof::parse(R"({"summary": "s", "parts": [{"asked": "show the date", "kind": "command", "run": "date",
+                                     "expect": {"lacks": " "}}]})", &sent, &error));
+            proof::Part date{"show the date", {}, "command", "date", {}, proof::Ran{"passed", 0, 5, 60, "Sat Dec 12 22:41:07 UTC 2026", {}}};
+            date.expect = proof::Expect{true, 0, {" "}, {}};
+            proof::Proof old;
+            old.summary = "The date";
+            old.asked = {"show the date"};
+            old.askedFrom = "request";
+            old.parts = {date};
+            const proof::Proof stored = proof::stored(proof::toJson(old));
+            QCOMPARE(stored.parts.size(), 1);
+            QCOMPARE(proof::evidence(stored.parts[0]), proof::Evidence::Observed);
+            const proof::Assertion blank = proof::assertions(date).value(1);
+            QCOMPARE(blank.state, QStringLiteral("held"));
+            QVERIFY(!blank.counts);
+            QVERIFY(blank.why.contains("blank text"));
+            QCOMPARE(proof::evidence(date), proof::Evidence::Observed);
+            QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(old), proofcard::coverage(old), true).text,
+                     QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, the part isn't verified, "
+                                    "1 seen but not checked."));
+            // A real text in the same output counts.
+            old.parts[0].expect = proof::Expect{true, 0, {"2026"}, {}};
+            QVERIFY(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(old), proofcard::coverage(old), true)
+                        .text.startsWith("Works."));
+        }
+
         // A cut output is judged on what the process printed, never on
         // Cortland's "[… cut …]" mark: `yes x | head -c 1000000` printed only
         // x's, so expecting "cut" can't be judged, and doesn't earn Works.

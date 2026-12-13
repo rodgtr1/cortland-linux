@@ -2036,13 +2036,15 @@ assertion steps) load as they were and are judged the same way:
 person's checklist, from the task, never from the agent: the top-level items
 of the one list (`- `, `* `, `+ `, `1.`, `1)`, `- [ ] `; outside code fences)
 (`proof::askedFor`). A task's sole worker answers for the whole `request`: its
-items, then any in the worker's `part` that aren't already there, so a part
+items, then every item of the worker's `part` the request doesn't already
+have (two of the part's own that read the same are both kept, and ambiguous), so a part
 listing less never drops the rest; another worker gets its `part`'s.
 `proofAskedFrom` is `request`, `part` or `both`. Text with no list or more than one has
 no reliable checklist: both are empty, and the card says coverage is unknown.
 A plain pane has none. A part covers an item (`proof::covers`) when its
 `asked` is the item (ignoring case and punctuation, except `+` and `#` in a
-word: `C`, `C++` and `C#` differ), or has every one of the item's words but
+word, and a word's leading `-` or `--` with the flag's case: `C`, `C++` and
+`C#` differ, and so do `-v` and `-V`), or has every one of the item's words but
 short common ones (`the`, `a`, `to`, …), however short, and the same
 negations (`not`, `no`, `never`, `don't`, …). `proof::coverage` is conservative: a part that is an
 item covers only that item, never another it contains or shares words with
@@ -2085,7 +2087,9 @@ note?, cut?, kept?}`; `cut` is true when the middle of the output was dropped,
 and `kept` then holds what the command printed that was kept, `[head, tail]`,
 without the `[… cut …]` line `output` shows between them. `expect`
 is `{"exit": 0–255 (default 0), "contains": text or [text…], "lacks": text or
-[text…]}`, at least one key, at most 10 texts each; it's judged on what the
+[text…]}`, at least one key, at most 10 texts each, a `contains` text never
+blank (spaces alone are in almost any output; one stored before this was
+refused doesn't count); it's judged on what the
 command printed: `output` when nothing was cut, else each of `kept` on its own
 (never the mark, nor a text across the two), so a `contains` text missing from
 a `cut` output is `unknown`, not failed, and a cut proof stored with no `kept`
