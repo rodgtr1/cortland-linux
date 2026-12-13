@@ -631,6 +631,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return;
     }
 
+    // Change lead (docs/queue.md, "Change the lead"): yours, so never from an
+    // agent's pane (queue::agentMay). The panes it may go to, and the move.
+    if (action == QLatin1String("queue_lead_panes")) return reply(qOk({{QStringLiteral("panes"), queueLeadCandidates()}}));
+    if (action == QLatin1String("queue_set_lead")) {
+        QString to;
+        if (const QString e = queueLeadPaneError(r.value(QStringLiteral("pane")).toString(), &to); !e.isEmpty())
+            return fail(e);
+        return reply(queueSetLead(root, r.value(QStringLiteral("id")).toString().trimmed().toLower(), to));
+    }
+
     // The rest name an item (or, for ready and drop, a stack).
     const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
     QList<queue::Item> targets;

@@ -748,8 +748,10 @@ QString resumeBlocker(const Item& item, bool worktreeExists);
 // the path, so it records a lead's conversation (the lead is who it says),
 // but never makes another pane the lead.
 QString transcriptConversation(const QString& path);
-// The note logged when the lead follows its conversation into a new pane.
-QString leadMovedText(const QString& from, const QString& to);
+// The note logged when the lead moves to another pane:
+// "lead moved from pane <from> to pane <to>: <why>" ("same conversation" when
+// the question followed it, "set by you" for queue_set_lead).
+QString leadMovedText(const QString& from, const QString& to, const QString& why = QStringLiteral("same conversation"));
 // Why the lead's turn is over: blocked on a question it was asked more than
 // `timeout` ("10m"; a bad value means 10m) ago. Empty while it may still answer.
 QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString& timeout);

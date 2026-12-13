@@ -705,6 +705,17 @@ private:
     void queueRecordLeadConversation(const QString& leadPane, QString& conversation, QString& workspace) const;
     QStringList queueSameConversation(const queue::Item& item, const QString& workerPane) const;
     void queueMoveLead(const QString& root, queue::Item& item, const QString& to, const QString& question);
+    // Change lead (docs/queue.md, "Change the lead"): yours, never an agent's.
+    // `want` is anything pane commands take, or "none". The pane must be live,
+    // run an agent, and not be a worker's or reviewer's of any task; sets *pane
+    // (kNoLead for none) or returns why not.
+    QString queueLeadPaneError(const QString& want, QString* pane) const;
+    // Moves lead: on the stack and its unfinished items (a loose item: itself)
+    // to `to`, with its conversation; a question waiting on the old lead is
+    // asked of the new one (none: it's yours). queue_set_lead's reply.
+    QJsonObject queueSetLead(const QString& root, const QString& id, const QString& to);
+    // The panes that may lead (queue_lead_panes): live, an agent, no task's worker or reviewer.
+    QJsonArray queueLeadCandidates() const;
     // Ask an agent (docs/queue.md, "Ask an agent"): a draft of your answer to
     // a question that's yours, from the lead's pane (or the one its
     // conversation moved to) or a pane opened for it. queue_ask_agent is

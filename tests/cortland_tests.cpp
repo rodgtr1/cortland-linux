@@ -282,6 +282,14 @@ struct QueueHarness {
             if (QQuickItem* hit = find(name, c)) return hit;
         return nullptr;
     }
+    // Every item named `name`, in tree order.
+    QList<QQuickItem*> findAll(const QString& name, QQuickItem* in = nullptr) {
+        if (!in) in = qobject_cast<QQuickItem*>(view);
+        QList<QQuickItem*> out;
+        if (in->objectName() == name) out << in;
+        for (QQuickItem* c : in->childItems()) out << findAll(name, c);
+        return out;
+    }
     void tap(QQuickItem* item) {
         const QPointF c = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
         QTest::mouseClick(&window, Qt::LeftButton, {}, c.toPoint());
@@ -8464,6 +8472,8 @@ private slots:
         h.tap(h.find("queueDrawerReviewMore"));
         QQuickItem* decide = nullptr;
         QTRY_VERIFY((decide = h.find("queueDrawerDecide", h.window.contentItem())) && decide->isVisible());
+        QQuickItem* changeLead = h.find("queueDrawerChangeLeadReviewing", h.window.contentItem());
+        QVERIFY(changeLead && changeLead->isVisible());
         FakeQueueModel::s_requests.clear();
         h.tap(decide);
         QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
@@ -8480,12 +8490,92 @@ private slots:
         h.setView(v);
         QTRY_VERIFY(h.find("queueDrawerAccept")->isVisible());
         QVERIFY(h.find("queueDrawerSendBack")->isVisible());
-        QVERIFY(!h.find("queueDrawerReviewMore")->isVisible());
+        // ⋯ stays for Change lead…, now without Decide without the reviewer.
+        QVERIFY(h.find("queueDrawerReviewMore")->isVisible());
+        QVERIFY(!h.find("queueDrawer")->property("agentReviewing").toBool());
         QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(),
                  QString("Checks passed · reviewed by agent (gemini-4-neon-medium): approved"));
         QTRY_COMPARE(h.find("queueDrawerVerdictBanner")->property("headline").toString(), QString("Agent approved it"));
         QVERIFY(h.find("queueDrawerAccept")->property("primary").toBool());
         QVERIFY(!h.find("queueDrawerSendBack")->property("primary").toBool());
+    }
+
+    // Change lead… (docs/queue.md, "Change the lead"): behind the drawer's ⋯
+    // while anything of the item is left to lead. It lists the agent panes
+    // cortlandd offers (queue_lead_panes) and None, the current lead checked;
+    // a choice sends queue_set_lead with that pane. Not for a done item.
+    void queueDrawerChangesTheLead() {
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        FakeQueueModel::s_requestOk = true;
+        auto reset = qScopeGuard([] { FakeQueueModel::s_requestOk = false; FakeQueueModel::s_result.clear(); });
+        FakeQueueModel::s_result = {{"panes", QVariantList{QVariantMap{{"pane", "lead-1"}, {"label", "planner"}, {"tab", "Plan"}},
+                                                           QVariantMap{{"pane", "lead-2"}, {"label", "#482"}, {"tab", "claude"}}}},
+                                    {"stack", "s1"}};
+        QVariantMap v = FakeQueueModel::s_view;
+        QVariantList tracks = v["tracks"].toList();
+        QVariantMap track = tracks[0].toMap();
+        QVariantList stations = track["stations"].toList();
+        QVariantMap q3 = stations[2].toMap();
+        q3["state"] = "blocked";
+        q3["stack"] = "s1";
+        q3["lead"] = "lead-1";
+        stations[2] = q3;
+        track["stations"] = stations;
+        tracks[0] = track;
+        v["tracks"] = tracks;
+        h.setView(v);
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QTRY_VERIFY(h.find("queueDrawerReviewMore") && h.find("queueDrawerReviewMore")->isVisible());
+        h.tap(h.find("queueDrawerReviewMore"));
+        QQuickItem* change = nullptr;
+        QTRY_VERIFY((change = h.find("queueDrawerChangeLead", h.window.contentItem())) && change->isVisible());
+        QVERIFY(!h.find("queueDrawerDecide", h.window.contentItem()));  // not while it's yours
+        QTest::qWait(300);  // the menu opened
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-lead-menu.png"));
+        FakeQueueModel::s_requests.clear();
+        h.tap(change);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("action").toString(), QString("queue_lead_panes"));
+        QList<QQuickItem*> choices;
+        QTRY_VERIFY((choices = h.findAll("queueLeadChoice", h.window.contentItem())).size() == 3);
+        QVERIFY(choices[0]->property("current").toBool());  // lead-1 leads it now
+        QVERIFY(!choices[1]->property("current").toBool());
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty()) {
+            QTest::qWait(300);
+            h.window.grabWindow().save(QString(shot).replace(".png", "-change-lead.png"));
+        }
+        FakeQueueModel::s_requests.clear();
+        h.tap(choices[1]);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QVariantMap req = FakeQueueModel::s_requests.first().toMap();
+        QCOMPARE(req.value("action").toString(), QString("queue_set_lead"));
+        QCOMPARE(req.value("id").toString(), QString("q3"));
+        QCOMPARE(req.value("pane").toString(), QString("lead-2"));
+        QTRY_COMPARE(h.view->property("notice").toString(), QString("#482 now leads s1."));
+        // None: its questions are yours.
+        h.tap(h.find("queueDrawerReviewMore"));
+        QTRY_VERIFY((change = h.find("queueDrawerChangeLead", h.window.contentItem())) && change->isVisible());
+        QTest::qWait(300);
+        h.tap(change);
+        QTRY_VERIFY((choices = h.findAll("queueLeadChoice", h.window.contentItem())).size() == 3);
+        FakeQueueModel::s_requests.clear();
+        h.tap(choices[2]);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("pane").toString(), QString("none"));
+
+        // Done: nothing left to lead, no ⋯.
+        q3["state"] = "done";
+        stations[2] = q3;
+        track["stations"] = stations;
+        tracks[0] = track;
+        v["tracks"] = tracks;
+        h.setView(v);
+        QTRY_VERIFY(!h.find("queueDrawerReviewMore")->isVisible());
     }
 
     // Stack ready: one card for the stack's PR, first in Needs you, listing

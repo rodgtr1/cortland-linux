@@ -498,6 +498,14 @@ QJsonObject queueRequest(QStringList args) {
         r["text"] = textArg(args.mid(2));
         return r;
     }
+    if (sub == "set-lead") {
+        // Yours: hand the stack (and its unfinished items) to another agent's pane, or none.
+        r["action"] = "queue_set_lead";
+        needId("an item or stack id and a pane (or none)");
+        if (args.size() != 3) throw CliError{"queue set-lead takes an item or stack id and one pane (or none)"};
+        r["pane"] = args[2];
+        return r;
+    }
     if (sub == "drop") {
         r["action"] = "queue_drop";
         needId("an item or stack id");
@@ -527,7 +535,8 @@ QJsonObject queueRequest(QStringList args) {
         return r;
     }
     throw CliError{"queue requires a subcommand: add | propose | proposal | list | show | ready | accept | send-back | decide | retry | "
-                   "resume | drop | order | new | start | stop | status | verdict | answer | escalate | overrule | draft"};
+                   "resume | drop | order | new | start | stop | status | verdict | answer | escalate | overrule | draft | "
+                   "set-lead"};
 }
 
 QJsonObject waitRequest(const QStringList& args) {
@@ -767,6 +776,9 @@ QJsonObject makeRequest(const QStringList& args) {
                           person's answer box, not the worker; --yours: it's theirs to decide, and why
   queue overrule <id> <correction | ->
                           yours: correct the lead's answer; the worker gets it as a correction
+  queue set-lead <id|stack> <pane | none>
+                          yours: the stack's lead (its unfinished items too) is now that agent's pane
+                          (not a task's worker or reviewer); none: its questions are yours
   queue drop <id|stack> [--remove-worktree] | queue start | stop | status
   queue order <id> <id>…  the panel order (what starts first), as drag to reorder writes it
   queue new               write a new spec from the template into the queue folder and print its

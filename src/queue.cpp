@@ -2809,8 +2809,8 @@ QString transcriptConversation(const QString& path) {
     return {};
 }
 
-QString leadMovedText(const QString& from, const QString& to) {
-    return QStringLiteral("lead moved from pane %1 to pane %2: same conversation").arg(from, to);
+QString leadMovedText(const QString& from, const QString& to, const QString& why) {
+    return QStringLiteral("lead moved from pane %1 to pane %2: %3").arg(from, to, why);
 }
 
 QString leadTimeoutReason(const Item& it, const QDateTime& now, const QString& timeout) {

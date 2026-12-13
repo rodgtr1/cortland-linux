@@ -7847,6 +7847,195 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(r.item(ids[0])->state, queue::State::Running, 5000);
     }
 
+    // Change the lead (docs/queue.md, "Change the lead"): the panes it may go
+    // to, and set-lead, as you. Helpers for the tests below.
+    static QJsonObject setLead(LeadRig& r, const QString& id, const QString& pane) {
+        return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_set_lead")}, {QStringLiteral("id"), id},
+                            {QStringLiteral("pane"), pane}, {QStringLiteral("cwd"), r.q.root}});
+    }
+    // Once cortlandd sees `pane` as an agent's that may lead.
+    static bool mayLead(LeadRig& r, const QString& pane) {
+        return QTest::qWaitFor([&] {
+            const QJsonArray panes = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_lead_panes")},
+                                                  {QStringLiteral("cwd"), r.q.root}})
+                                         .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray();
+            for (const QJsonValue& v : panes)
+                if (v.toObject().value(QStringLiteral("pane")).toString() == pane) return true;
+            return false;
+        }, 10000);
+    }
+
+    // set-lead, named by a phase: lead: moves to the new pane on the stack
+    // and its unfinished phases, not a done one, with the new pane's
+    // conversation, logged in the answers ("set by you"). Refused from an
+    // agent's pane, for a pane with no agent, and for one that isn't there.
+    void queueSetLeadMovesTheStackNotDoneItems() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QStringList ids = r.startStackLead({QStringLiteral("claude"), QStringLiteral("--resume"), conv});
+        QVERIFY2(ids.size() == 2 && !ids[0].isEmpty() && !ids[1].isEmpty(), r.q.rig.read(QStringLiteral("add.out")).constData());
+        queue::Item done = *r.item(ids[0]);
+        done.state = queue::State::Done;
+        QVERIFY(queue::saveItem(r.q.qdir, done));
+        const QString sid = r.item(ids[1])->stack;
+        QVERIFY(!sid.isEmpty());
+
+        const QString conv2 = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString fresh = r.agentPane({QStringLiteral("claude"), QStringLiteral("--resume"), conv2}, QStringLiteral("fresh"));
+        QVERIFY(!fresh.isEmpty());
+        QVERIFY(mayLead(r, fresh));
+
+        // Refused: a pane with no agent, a pane that isn't there, and from an agent's pane.
+        const QString plain = r.pane(QStringLiteral("sleep 60"));
+        QTest::qWait(500);
+        const QJsonObject noAgent = setLead(r, ids[1], plain);
+        QVERIFY(!noAgent.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(noAgent.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("No agent runs in pane")),
+                 qPrintable(noAgent.value(QStringLiteral("error")).toString()));
+        const QJsonObject nowhere = setLead(r, ids[1], QStringLiteral("no-such-pane"));
+        QVERIFY2(nowhere.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("No pane no-such-pane")),
+                 qPrintable(nowhere.value(QStringLiteral("error")).toString()));
+        r.pane(QStringLiteral("d=%1; printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 1; "
+                              "\"$CTL\" queue set-lead %2 %3 >$d/agent-set.out 2>&1; sleep 60")
+                   .arg(r.q.rig.dir.path(), ids[1], fresh));
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("agent-set.out")).contains("Not from an agent's pane"),
+                                  r.q.rig.read(QStringLiteral("agent-set.out")).constData(), 10000);
+        QCOMPARE(r.item(ids[1])->lead, r.leadPane);
+        QCOMPARE(r.stack(ids[1])->lead, r.leadPane);
+
+        const QJsonObject set = setLead(r, ids[1], fresh);
+        QVERIFY2(set.value(QStringLiteral("ok")).toBool(), qPrintable(set.value(QStringLiteral("error")).toString()));
+        const QJsonObject res = set.value(QStringLiteral("result")).toObject();
+        QCOMPARE(res.value(QStringLiteral("lead")).toString(), fresh);
+        QCOMPARE(res.value(QStringLiteral("stack")).toString(), sid);
+        QCOMPARE(res.value(QStringLiteral("moved")).toArray(), QJsonArray{ids[1]});
+        QCOMPARE(r.stack(ids[1])->lead, fresh);
+        QCOMPARE(r.stack(ids[1])->leadConversation, QStringLiteral("claude:") + conv2);
+        QCOMPARE(r.item(ids[1])->lead, fresh);
+        QCOMPARE(r.item(ids[1])->leadConversation, QStringLiteral("claude:") + conv2);
+        // The done phase keeps its lead.
+        QCOMPARE(r.item(ids[0])->lead, r.leadPane);
+        QCOMPARE(r.item(ids[0])->leadConversation, QStringLiteral("claude:") + conv);
+        const QJsonArray answers = r.show(ids[1]).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        const QJsonObject note = answers.first().toObject();
+        QCOMPARE(note.value(QStringLiteral("kind")).toString(), QStringLiteral("lead_moved"));
+        QCOMPARE(note.value(QStringLiteral("by")).toString(), QStringLiteral("you"));
+        QCOMPARE(note.value(QStringLiteral("from")).toString(), r.leadPane);
+        QCOMPARE(note.value(QStringLiteral("to")).toString(), fresh);
+        QVERIFY2(note.value(QStringLiteral("text")).toString().startsWith(QStringLiteral("lead moved from pane ")) &&
+                     note.value(QStringLiteral("text")).toString().endsWith(QStringLiteral(": set by you")),
+                 qPrintable(note.value(QStringLiteral("text")).toString()));
+        QVERIFY(r.show(ids[0]).value(QStringLiteral("answers")).toArray().isEmpty());
+
+        // By the stack's id, to none: no lead, no conversation.
+        const QJsonObject none = setLead(r, sid, QStringLiteral("none"));
+        QVERIFY2(none.value(QStringLiteral("ok")).toBool(), qPrintable(none.value(QStringLiteral("error")).toString()));
+        QVERIFY(queue::leadOf(*r.item(ids[1])).isEmpty());
+        QVERIFY(r.item(ids[1])->leadConversation.isEmpty());
+        QCOMPARE(r.stack(ids[1])->lead, QStringLiteral("none"));
+        QCOMPARE(r.item(ids[0])->lead, r.leadPane);
+        QVERIFY(!r.show(ids[1]).contains(QStringLiteral("lead")));
+    }
+
+    // A question waiting on the old lead (lead_asked) whose pane is gone goes
+    // to the new lead, which answers it; the move is in the task file. A
+    // worker's pane can't lead.
+    void queueSetLeadAsksTheNewLeadAWaitingQuestion() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString id = r.startLead();
+        QVERIFY2(!id.isEmpty(), r.q.rig.read(QStringLiteral("add.out")).constData());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
+        const QString worker = r.show(id).value(QStringLiteral("pane")).toString();
+        QVERIFY(!worker.isEmpty());
+        const QJsonObject byWorker = setLead(r, id, worker);
+        QVERIFY(!byWorker.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(byWorker.value(QStringLiteral("error")).toString().contains(QStringLiteral("can't lead")),
+                 qPrintable(byWorker.value(QStringLiteral("error")).toString()));
+
+        const QString conv2 = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString fresh = r.agentPane({QStringLiteral("claude"), QStringLiteral("--resume"), conv2}, QStringLiteral("fresh"));
+        QVERIFY(mayLead(r, fresh));
+        // The old lead's pane gone, its question still waiting on it (as until
+        // the queue's clock next sees it).
+        queue::Item asked = *r.item(id);
+        const QString gone = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        asked.lead = gone;
+        QVERIFY(queue::saveItem(r.q.qdir, asked));
+        const QJsonObject set = setLead(r, id, fresh);
+        QVERIFY2(set.value(QStringLiteral("ok")).toBool(), qPrintable(set.value(QStringLiteral("error")).toString()));
+        QCOMPARE(set.value(QStringLiteral("result")).toObject().value(QStringLiteral("asked")).toArray(), QJsonArray{id});
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("fresh-got")).contains("merge phase 1 from the card?"),
+                                  r.q.rig.read(QStringLiteral("fresh-got")).constData(), 10000);
+        QVERIFY(r.q.rig.read(QStringLiteral("fresh-got")).contains("kind=\"question\""));
+        QCOMPARE(r.item(id)->lead, fresh);
+        QVERIFY(!r.item(id)->leadAsked.isEmpty());
+        QVERIFY(!r.needsYou(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral(": set by you")), 5000);
+        QVERIFY(r.taskFile(id).contains(QStringLiteral("lead moved from pane ")));
+
+        r.q.rig.write(QStringLiteral("fresh-reply"), "No: the queue never merges.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("the queue never merges"),
+                                  r.q.rig.read(QStringLiteral("fresh.out")).constData(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Running, 5000);
+    }
+
+    // A question that fell back to you stays yours when the lead changes.
+    void queueSetLeadLeavesYourQuestionYours() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-die"), "");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        QCOMPARE(r.item(id)->leadNote, QStringLiteral("Not asked the lead: its pane is closed"));
+        const QString fresh = r.agentPane({QStringLiteral("claude"), QStringLiteral("--resume"),
+                                           QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                                          QStringLiteral("fresh"));
+        QVERIFY(mayLead(r, fresh));
+        const QJsonObject set = setLead(r, id, fresh);
+        QVERIFY2(set.value(QStringLiteral("ok")).toBool(), qPrintable(set.value(QStringLiteral("error")).toString()));
+        QVERIFY(!set.value(QStringLiteral("result")).toObject().contains(QStringLiteral("asked")));
+        QCOMPARE(r.item(id)->lead, fresh);
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QTest::qWait(500);
+        QVERIFY(!r.q.rig.read(QStringLiteral("fresh-got")).contains("kind=\"question\""));
+    }
+
+    // none: a question waiting on the lead is yours now, saying so.
+    void queueSetLeadNoneMakesQuestionsYours() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
+        QVERIFY(!r.needsYou(id));
+        const QJsonObject set = setLead(r, id, QStringLiteral("NONE"));
+        QVERIFY2(set.value(QStringLiteral("ok")).toBool(), qPrintable(set.value(QStringLiteral("error")).toString()));
+        QCOMPARE(set.value(QStringLiteral("result")).toObject().value(QStringLiteral("yours")).toArray(), QJsonArray{id});
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 5000);
+        QVERIFY(queue::leadOf(*r.item(id)).isEmpty());
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+        QCOMPARE(r.item(id)->leadNote, QStringLiteral("Not asked the lead: you set the lead to none"));
+        // Too late for the old lead.
+        r.q.rig.write(QStringLiteral("lead-reply"), "answer\nLate.");
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead.out")).contains("Only " + id.toUtf8() + "'s lead"), 5000);
+    }
+
     // Ask an agent (docs/queue.md, "Ask an agent"), the lead's way: the lead
     // escalated, so the question is yours; asked for a draft, the lead's
     // live pane gets it (kind="draft"). queue draft is refused from any other

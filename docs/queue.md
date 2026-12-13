@@ -845,6 +845,27 @@ questions; the reviewer checks the work.
   correction, and the drawer hides Overrule. The item keeps `lead` and `lead_conversation`, and while it's blocked
   `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
 
+### Change the lead
+
+The lead is yours to hand on: **Change lead…** in the drawer's ⋯ menu, or
+`cortland-ctl queue set-lead <item-or-stack-id> <pane>`, never from an agent's
+pane. The pane is anything `pane` commands take (an id, a short id, a name),
+or `none`. It must be open, run an agent, and not be a worker's or reviewer's
+pane of any task (the drawer lists only those that may lead, and None).
+
+- **What moves:** `lead:` on the stack and each of its unfinished items (an
+  item names its stack; a loose item, itself), with the new pane's
+  `lead_conversation` (and `lead_workspace`), as when the lead follows its
+  conversation. Done and dropped items keep theirs.
+- **Logged:** "lead moved from pane <old> to pane <new>: set by you" in each
+  moved item's task file and answers (`kind: lead_moved`, `by: you`, with
+  `from` and `to`).
+- **Questions:** one already waiting on the old lead (`lead_asked`) is asked
+  of the new lead, since the old one can't answer it any more; with `none`
+  it's yours ("Not asked the lead: you set the lead to none"). One that had
+  already come to you (it fell back, or the lead escalated) stays yours.
+  From then on, with `none`, every question is yours.
+
 ### Ask an agent
 
 A question that's yours (no lead, the lead escalated, or it fell back to you)
