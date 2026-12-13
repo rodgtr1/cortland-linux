@@ -1712,6 +1712,22 @@ private slots:
         QCOMPARE(requests.size(), before + 1);
         QVERIFY(requests.last().value("stop").toBool());
         QCOMPARE(requests.last().value("pane_id").toString(), QStringLiteral("pane-2"));
+        // Its proof goes out of date (sent back, a new turn): the site stops,
+        // so the agent's next proof can start its own at the same url.
+        card.tryIt();
+        QCOMPARE(card.tryState(), QStringLiteral("running"));
+        const int live = int(requests.size());
+        row.remove("proofLevel");
+        card.refresh();
+        QVERIFY(card.stale());
+        QCOMPARE(requests.size(), live + 1);
+        QVERIFY(requests.last().value("stop").toBool());
+        QCOMPARE(card.tryState(), QString());
+        card.refresh();  // still stale: nothing more to stop
+        QCOMPARE(requests.size(), live + 1);
+        row["proofLevel"] = "card";
+        card.refresh();
+        QVERIFY(!card.stale());
         // A site that doesn't start: said on the card, nothing to stop.
         answer = false;
         card.tryIt();

@@ -430,8 +430,9 @@ listed under it. Up to 5 screenshot parts run per proof.
 
 **Try it.** When the project has `serve` and `url`, the card has a **Try it**
 button. It starts the site in the agent's checkout the same way and opens
-`url` in your own browser. The site keeps running until you close the card
-(or open another one).
+`url` in your own browser. The site keeps running until you close the card,
+open another one, or its proof goes out of date (Send it back, or the agent's
+next turn), so the agent's next proof can start the site again.
 
 Pages behind a login need a test account the steps can log in with (`type`
 into the login form, `click` its button). Cortland has no login handling of
@@ -471,7 +472,7 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   checkout that isn't a worker has nothing to merge.
 - **Try it**, when the project sets `[proof] serve` and `url`: the site,
   started in the agent's checkout, opens in your browser, and stops when the
-  card closes.
+  card closes or its proof goes out of date.
 - **Send it back**, with your note. It's typed into the agent's pane the way
   review comments and failed checks are, with the parts that aren't verified
   (and why) and what you asked for that no part shows listed under it.

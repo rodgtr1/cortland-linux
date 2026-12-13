@@ -2257,8 +2257,10 @@ screenshots:" with a `<mark> asked → result (judgment)` line each.
 `task_proof_try` (`pane_id`, `stop?`; not from a sandboxed pane) is the proof
 card's **Try it**: it starts that pane's site the same way (refused the same way until allowed) and replies `{url}`
 once it answers (or fails with why); with `stop` it stops it and replies
-`{stopped}`. A site left running is stopped after two hours, or when its pane
-closes or Cortland quits.
+`{stopped}`. The card stops it when it closes, shows another pane's proof, or
+its proof goes out of date (sent back, or a new turn), so the agent's next
+proof can start the site at the same `url`. A site left running is stopped
+after two hours, or when its pane closes or Cortland quits.
 
 A pane that isn't a task's worker keeps only its latest proof, for the turn it
 was sent in: when its next turn starts (working from done or idle, by hooks)

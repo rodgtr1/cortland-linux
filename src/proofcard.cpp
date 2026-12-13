@@ -298,10 +298,12 @@ void ProofCard::refresh() {
     if (m_paneId.isEmpty()) return;
     const QVariantMap row = m_env.row ? m_env.row(m_paneId) : QVariantMap();
     if (row.value(QStringLiteral("proofLevel")).toString().isEmpty()) {
-        // The proof went (a new turn began, or the row closed): keep what was
-        // shown, and say so.
+        // The proof went (a new turn began, it was sent back, or the row
+        // closed): keep what was shown, and say so. Its site stops, so the
+        // agent's next proof can start its own at the same url.
         if (!m_stale) {
             m_stale = true;
+            stopTry();
             emit changed();
         }
         return;
