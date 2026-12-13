@@ -146,8 +146,10 @@ bool proved(const Part& part);
 // One expected result of a part, for the card: what was expected and how it
 // went. `state` "held", "failed", "unknown" (the output it would be in was
 // cut), "notRun" or "pending". `counts` is false for one that only repeats
-// what the agent put there itself (text that's in the command, a value read
-// back where it was typed with no reload or open between): it's shown, but
+// what the agent put there itself (text that's in the command; a field's
+// value or text read back after typing into it, or text that is part of what
+// was typed, with no fresh document between: a "reload", or an "open" of
+// another page, not just another #fragment): it's shown, but
 // it doesn't verify the part. `why` says what was seen instead, or why it
 // doesn't count.
 struct Assertion {

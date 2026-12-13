@@ -7654,7 +7654,14 @@ max_auto_rounds = 3
         parts << handMade(proof::Step{"expect", "#status", {}, -1, QStringLiteral("   "), std::nullopt})
               << handMade(proof::Step{"expect", "text=   ", {}, -1, std::nullopt, std::nullopt})
               << handMade(proof::Step{"gone", "text=\" \"", {}, -1, std::nullopt, std::nullopt})
-              << parsed("[{\"open\": \"/lost.html\"}, {\"expect\": \"#name\", \"value\": \"\"}]");
+              << parsed("[{\"open\": \"/lost.html\"}, {\"expect\": \"#name\", \"value\": \"\"}]")
+              // Typing read back as text, part of it, with no reload.
+              << parsed("[{\"open\": \"/lost.html\"}, {\"type\": \"Ada Lovelace\", \"into\": \"#name\"}, "
+                        "{\"click\": \"text=Save\"}, {\"expect\": \"#name\", \"text\": \"Ada\"}]")
+              // An open of the same page's #fragment: the typing is still there.
+              << parsed("[{\"open\": \"/lost.html\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, "
+                        "{\"click\": \"text=Save\"}, {\"open\": \"/lost.html#details\"}, "
+                        "{\"expect\": \"#name\", \"value\": \"Ada\"}]");
         QList<QList<proof::Step>> steps;
         for (const proof::Part& part : parts) steps << part.steps;
         QList<proof::Ran> got;
@@ -7664,8 +7671,8 @@ max_auto_rounds = 3
             done = true;
         });
         QVERIFY(QTest::qWaitFor([&] { return done; }, 120000));
-        QCOMPARE(got.size(), 8);
-        for (int i = 0; i < 8; ++i) parts[i].ran = got[i];
+        QCOMPARE(got.size(), 10);
+        for (int i = 0; i < 10; ++i) parts[i].ran = got[i];
         using E = proof::Evidence;
 
         // Kept across the reload: every expect held.
@@ -7701,7 +7708,7 @@ max_auto_rounds = 3
         QCOMPARE(echo.size(), 1);
         QCOMPARE(echo[0].state, QStringLiteral("held"));
         QVERIFY(!echo[0].counts);
-        QVERIFY(echo[0].why.contains("no reload or open between"));
+        QVERIFY(echo[0].why.contains("no reload or new page between"));
         QCOMPARE(proof::evidence(parts[3]), E::Observed);
 
         // Blank text and an empty "text=" fail, never verify.
@@ -7716,6 +7723,16 @@ max_auto_rounds = 3
         // An empty field, expected empty: verified.
         QVERIFY2(got[7].state == "passed", qPrintable(got[7].note));
         QCOMPARE(proof::evidence(parts[7]), E::Verified);
+        // The lost page, read back with no fresh document: both pass in the
+        // browser (the field still shows it), and neither counts.
+        for (int i : {8, 9}) {
+            QVERIFY2(got[i].state == "passed", qPrintable(got[i].note));
+            const QList<proof::Assertion> back = proof::assertions(parts[i]);
+            QCOMPARE(back.size(), 1);
+            QCOMPARE(back[0].state, QStringLiteral("held"));
+            QVERIFY(!back[0].counts);
+            QCOMPARE(proof::evidence(parts[i]), E::Observed);
+        }
 
         // The card's verdict for the three that ran without failing, and with the lost one.
         proof::Proof p;
@@ -7739,6 +7756,12 @@ max_auto_rounds = 3
         QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Doesn't work."));
         p.parts = {parts[2]};
         QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Needs a look."));
+        // Typing read back, as text or across a #fragment: never Works.
+        for (int i : {8, 9}) {
+            p.parts = {parts[i]};
+            const QString v = proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text;
+            QVERIFY2(v.startsWith("Needs a look."), qPrintable(v));
+        }
         QTRY_VERIFY_WITH_TIMEOUT(!fakesite::answers(QUrl(c.url)), 5000);
     }
 

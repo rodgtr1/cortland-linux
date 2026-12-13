@@ -2022,7 +2022,7 @@ assertion steps) load as they were and are judged the same way:
 | judgment | `evidenceName` | when |
 |---|---|---|
 | verified | `verified` | `run` with `expect`: every expected result held and a `contains` text that isn't in the command was found; `steps` that all worked, with an `expect` or `gone` step that counts |
-| seen, not checked | `observed` | it ran (or the steps worked) but nothing that counts was checked: no `expect`, `exit` only, a `contains` text from the command itself, an `expect` reading back what was typed with no `reload`/`open` between, or one that can't be judged because the output's middle was cut |
+| seen, not checked | `observed` | it ran (or the steps worked) but nothing that counts was checked: no `expect`, `exit` only, a `contains` text from the command itself, an `expect` reading back what was typed (the typed-into field's value or text, any part of it, or text that is part of what was typed or holds it, whitespace and case aside) with no fresh document between (a `reload`, or an `open` of another page: an `open` that only changes the `#fragment` of the page that's open keeps the typing), or one that can't be judged because the output's middle was cut |
 | the agent's word | `reported` | no `run` or `steps`, and `proof` isn't empty |
 | not proved | `unverified` | no `run` or `steps`, and `proof` is empty |
 | failed | `failed` | `failed`, `timedOut`, a different exit code, a missing or forbidden text, a step or check that didn't hold |

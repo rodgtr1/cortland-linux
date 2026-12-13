@@ -430,21 +430,48 @@ QString expectText(const Step& s) {
     return tr("%1 is visible").arg(s.value);
 }
 
-// Why a step's check only repeats what the steps typed: the text it expects
-// was typed earlier with no reload or open since (the page itself still
-// holds it, saved or not).
+// Where an "open" goes, for telling whether it loads a fresh document: the
+// site-relative URL it names.
+QUrl openTarget(const QString& path) {
+    return QUrl(QStringLiteral("http://site/")).resolved(QUrl(path.isEmpty() ? QStringLiteral("/") : path));
+}
+
+// Why a step's check only repeats what the steps typed: something was typed
+// earlier and no fresh document has loaded since (the page still holds it,
+// saved or not). A fresh document is a "reload", or an "open" of another
+// page; an "open" that only changes the #fragment of the page that's open
+// keeps it. It repeats the typing when it reads the field typed into (its
+// value or its text, any part of it), or expects text that is part of what
+// was typed, or holds it (whitespace and case aside).
 QString echoOfTyping(const QList<Step>& steps, int at) {
     const Step& s = steps[at];
     if (s.action != QLatin1String("expect") || (!s.field && !s.text)) return {};
-    const QString want = s.field ? *s.field : *s.text;
-    if (want.isEmpty()) return {};
-    for (int i = at - 1; i >= 0; --i) {
+    const QString want = (s.field ? *s.field : *s.text).simplified().toLower();
+    // The document each step runs in: a part starts on its first "open",
+    // else at the site's root.
+    QUrl page = openTarget(QStringLiteral("/"));
+    int fresh = -1;  // the last step that loaded a fresh document before `at`
+    for (int i = 0; i < at; ++i) {
+        const Step& step = steps[i];
+        if (step.action == QLatin1String("reload")) {
+            fresh = i;
+        } else if (step.action == QLatin1String("open")) {
+            const QUrl to = openTarget(step.value);
+            const bool sameDocument = to.hasFragment() && i > 0 &&
+                                      to.adjusted(QUrl::RemoveFragment) == page.adjusted(QUrl::RemoveFragment);
+            if (!sameDocument) fresh = i;
+            page = to;
+        }
+    }
+    for (int i = at - 1; i > fresh; --i) {
         const Step& before = steps[i];
-        if (before.action == QLatin1String("reload") || before.action == QLatin1String("open")) return {};
         if (before.action != QLatin1String("type") || before.value.isEmpty()) continue;
-        const bool sameField = s.field && (before.into.isEmpty() || before.into == s.value);
-        if (sameField || want.contains(before.value))
-            return tr("it reads back what step %1 typed, with no reload or open between: it shows the page, "
+        const QString typed = before.value.simplified().toLower();
+        const bool sameField = before.into.isEmpty() || before.into == s.value;
+        const bool partOfIt = !want.isEmpty() && typed.contains(want);
+        const bool holdsIt = typed.size() >= 3 && want.contains(typed);
+        if (sameField || partOfIt || holdsIt)
+            return tr("it reads back what step %1 typed, with no reload or new page between: it shows the page, "
                       "not that anything was kept")
                 .arg(i + 1);
     }

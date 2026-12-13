@@ -2593,6 +2593,45 @@ private slots:
             QVERIFY(judge(twice, {v}).startsWith("Needs a look."));
         }
 
+        // Reading back what was typed counts only after a fresh document:
+        // any part of the field's text or value, whitespace and case aside,
+        // and not across an open that only changes the #fragment.
+        {
+            using S = proof::Step;
+            auto judged = [](const QList<proof::Step>& steps) {
+                proof::Part p{"the name is kept", {}, "screenshot", {}, steps, {}};
+                p.ran.state = "passed";
+                return proof::evidence(p);
+            };
+            const S open{"open", "/lost.html", {}, -1}, type{"type", "Ada Lovelace", "#name", -1},
+                save{"click", "text=Save", {}, -1};
+            auto text = [](const QString& sel, const QString& t) { return S{"expect", sel, {}, -1, t, std::nullopt}; };
+            auto value = [](const QString& sel, const QString& v) { return S{"expect", sel, {}, -1, std::nullopt, v}; };
+            using E = proof::Evidence;
+            QCOMPARE(judged({open, type, save, text("#name", "Ada")}), E::Observed);
+            QCOMPARE(judged({open, type, save, text("#name", "  ada   LOVELACE ")}), E::Observed);
+            QCOMPARE(judged({open, type, save, value("#name", "Ada Lovelace")}), E::Observed);
+            QCOMPARE(judged({open, type, save, text("#greeting", "Lovelace")}), E::Observed);  // part of the typing
+            QCOMPARE(judged({open, type, save, text("#greeting", "Hello, Ada Lovelace!")}), E::Observed);
+            QCOMPARE(judged({open, type, save, S{"open", "/lost.html#details", {}, -1}, value("#name", "Ada Lovelace")}),
+                     E::Observed);
+            // "#details" is on the site's root, as every "open" is resolved:
+            // the same document only when the root is what's open.
+            QCOMPARE(judged({S{"open", "/", {}, -1}, type, save, S{"open", "#details", {}, -1}, value("#name", "Ada Lovelace")}),
+                     E::Observed);
+            QCOMPARE(judged({open, type, save, S{"open", "#details", {}, -1}, value("#name", "Ada Lovelace")}), E::Verified);
+            // Something else on the page counts; so does any check after a
+            // fresh document: a reload, or another page.
+            QCOMPARE(judged({open, type, save, text("#toast", "Saved")}), E::Verified);
+            QCOMPARE(judged({open, type, save, S{"reload", {}, {}, -1}, value("#name", "Ada Lovelace")}), E::Verified);
+            QCOMPARE(judged({open, type, save, S{"open", "/lost.html", {}, -1}, text("#name", "Ada")}), E::Verified);
+            QCOMPARE(judged({open, type, save, S{"open", "/lost.html?x=1#details", {}, -1}, text("#name", "Ada")}),
+                     E::Verified);
+            QCOMPARE(judged({S{"open", "/lost.html#details", {}, -1}, type, save, S{"open", "/other", {}, -1},
+                             text("#name", "Ada")}),
+                     E::Verified);
+        }
+
         // Blank "contains" text is in nearly any output: refused when sent,
         // and never counted from a stored proof. `date` prints spaces, and
         // its name has none, yet that proves nothing.
