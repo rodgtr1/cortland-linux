@@ -1901,6 +1901,120 @@ private slots:
         QVERIFY(b.contains("including ones you couldn't prove"));
     }
 
+    // Queue tasks are told apart by their fields (the queue lead "queue:<root>",
+    // or the item they carry), never their title: a renamed queue task is
+    // still one, and an ordinary task titled like one isn't. Its workers'
+    // and reviewers' briefs leave proof out; everyone else's keep it.
+    void queueTasksAreKnownByTheirFieldsAndSkipProof() {
+        taskboard::Task t;
+        t.id = "tq1";
+        t.file = "/repo/.cortland/tasks/tq1.md";
+        t.created = QDateTime::currentDateTimeUtc();
+        t.leadPane = "queue:/repo";
+        t.queueItem = "q1a2b";
+        t.title = "Renamed by the person";
+        t.workers << taskboard::Worker{"tq1.1", "p1", "q1a2b", "Do queue item q1a2b", "verify", "claude", "working"}
+                  << taskboard::Worker{"tq1.2", "p2", "reviewer", "Review queue item q1a2b", "a verdict", "codex", "working"};
+        QVERIFY(taskboard::isQueueTask(t));
+        for (const taskboard::Worker& w : t.workers) {
+            const QString b = taskboard::brief(t, w);
+            QVERIFY2(!b.contains("cortland-ctl proof"), qPrintable(w.id));
+            QVERIFY(b.contains("cortland-ctl report"));
+            QVERIFY(b.contains("Messages in <cortland from="));
+        }
+        // From before the item field: the queue lead alone says so.
+        taskboard::Task legacy = t;
+        legacy.queueItem.clear();
+        legacy.title = "Queue q1a2b: old";
+        QVERIFY(taskboard::isQueueTask(legacy));
+        QVERIFY(!taskboard::brief(legacy, legacy.workers[0]).contains("cortland-ctl proof"));
+        // An item with no queue lead is the queue's too.
+        taskboard::Task itemOnly = t;
+        itemOnly.leadPane = "71717171-7171-4717-8717-717171717001";
+        QVERIFY(taskboard::isQueueTask(itemOnly));
+        // An ordinary task whose title looks like a queue task's.
+        taskboard::Task plain = t;
+        plain.leadPane = "71717171-7171-4717-8717-717171717001";
+        plain.queueItem.clear();
+        plain.title = "Queue q1a2b: Phase 1";
+        QVERIFY(!taskboard::isQueueTask(plain));
+        const QString b = taskboard::brief(plain, plain.workers[0]);
+        QVERIFY(b.contains("cortland-ctl proof"));
+        QVERIFY(b.indexOf("cortland-ctl proof") < b.indexOf("Messages in <cortland from="));
+        // Read back from its file: the same answer.
+        const auto back = taskboard::parse(taskboard::render(t));
+        QVERIFY(back);
+        QVERIFY(taskboard::isQueueTask(*back));
+        const auto plainBack = taskboard::parse(taskboard::render(plain));
+        QVERIFY(plainBack);
+        QVERIFY(!taskboard::isQueueTask(*plainBack));
+    }
+
+    // A queue item's worker and reviewer get no proof row (no line, no card),
+    // whether or not they sent proof and whatever the task is called; a
+    // delegated worker beside them, in an ordinary task titled like a queue
+    // task, keeps its card. A window reconnecting (a new snapshot) sees the same.
+    void inboxLeavesQueueWorkersWithoutProof() {
+        Automation automation;
+        QTemporaryDir repo;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [{"asked": "left", "proof": "tst", "kind": "test"}]})",
+                             &p, nullptr));
+        auto worker = [&](const char* id, const char* pane, const char* role, bool withProof) {
+            taskboard::Worker w{id, pane, role, "part", {}, "claude", "reported"};
+            w.changed = {"src/Main.qml"};
+            w.changedKnown = true;
+            if (withProof) w.proof = proof::toJson(p);
+            return w;
+        };
+        taskboard::Task queued;
+        queued.id = "tq2";
+        queued.title = "Renamed: not like a queue title";
+        queued.leadPane = "queue:" + repo.path();
+        queued.queueItem = "q9z8y";
+        queued.request = "Move the button, show me it works";
+        queued.workers << worker("tq2.1", "q-worker", "q9z8y", true) << worker("tq2.2", "q-reviewer", "reviewer", false)
+                       << worker("tq2.3", "q-nothing", "q9z8y", false);
+        taskboard::Task lookalike;
+        lookalike.id = "tq3";
+        lookalike.title = "Queue q9z8y: Phase 1";
+        lookalike.leadPane = "lead-pane";
+        lookalike.request = "Move the button";
+        lookalike.workers << worker("tq3.1", "d-worker", "impl", true) << worker("tq3.2", "d-none", "impl", false);
+        QJsonObject sessions;
+        int n = 0;
+        for (const char* pane : {"q-worker", "q-reviewer", "q-nothing", "d-worker", "d-none"})
+            sessions[QStringLiteral("sid%1").arg(n++)] = QJsonObject{
+                {"paneId", pane}, {"state", "done"}, {"changedAtMs", nowMs - 1000}, {"headless", true},
+                {"meta", QJsonObject{{"paneId", pane}, {"cwd", repo.path()}, {"repoRoot", repo.path()},
+                                     {"argv", QJsonArray{"claude"}}, {"startedAtMs", nowMs - 60000}}}};
+        // cortlandd never stores a queue worker's proof as a pane's, but a
+        // snapshot that did still shows none.
+        const QJsonObject snap{{"sessions", sessions},
+                               {"tasks", QJsonArray{taskboard::toJson(queued), taskboard::toJson(lookalike)}},
+                               {"parentOf", QJsonObject{}},
+                               {"proofs", QJsonObject{{"q-nothing", proof::toJson(p)}}}};
+        auto rows = [&] {
+            QHash<QString, QVariantMap> out;
+            for (const QVariant& v : automation.agentInbox()) out.insert(v.toMap().value("paneId").toString(), v.toMap());
+            return out;
+        };
+        for (int round = 0; round < 2; ++round) {  // the second: a reconnect's snapshot
+            automation.applyDaemonSnapshot(snap);
+            const QHash<QString, QVariantMap> r = rows();
+            for (const char* pane : {"q-worker", "q-reviewer", "q-nothing"}) {
+                QVERIFY2(r.contains(pane), pane);
+                QVERIFY2(!r[pane].contains("proofLevel"), pane);
+                QVERIFY2(!r[pane].contains("proof"), pane);
+            }
+            QCOMPARE(r["d-worker"].value("proofLevel").toString(), QStringLiteral("card"));
+            QCOMPARE(r["d-worker"].value("proofTitle").toString(), QStringLiteral("Proof ready"));
+            // Missing proof on an ordinary worker: still a card, saying none came.
+            QCOMPARE(r["d-none"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
+        }
+    }
+
     // The inbox row's proof: a card ("Proof ready") for an interface change
     // with proof, a line for a docs-only change, the line from the report for
     // a worker that sent none, and nothing when nothing changed.
@@ -2071,16 +2185,11 @@ private slots:
         QVERIFY(back.contains("Make it blue"));
         QVERIFY(back.contains("No proof yet for:\n- same colour"));
 
-        QCOMPARE(proofcard::queueItemOf("Queue qjnch: Phase 2: the proof card"), QStringLiteral("qjnch"));
-        QCOMPARE(proofcard::queueItemOf("Fix the feed"), QString());
-        QCOMPARE(proofcard::queueRootOf("queue:/home/me/repo"), QStringLiteral("/home/me/repo"));
-        QCOMPARE(proofcard::queueRootOf("lead-pane"), QString());
         using W = proofcard::MergeWay;
-        QCOMPARE(proofcard::mergeWay(true, true, true, "b"), W::Queue);
-        QCOMPARE(proofcard::mergeWay(false, true, true, "b"), W::Worktree);
-        QCOMPARE(proofcard::mergeWay(false, false, true, "b"), W::Worktree);
-        QCOMPARE(proofcard::mergeWay(false, true, false, "main"), W::Accept);
-        QCOMPARE(proofcard::mergeWay(false, false, false, "main"), W::None);
+        QCOMPARE(proofcard::mergeWay(true, true, "b"), W::Worktree);
+        QCOMPARE(proofcard::mergeWay(false, true, "b"), W::Worktree);
+        QCOMPARE(proofcard::mergeWay(true, false, "main"), W::Accept);
+        QCOMPARE(proofcard::mergeWay(false, false, "main"), W::None);
     }
 
     void proofCardMergesAndSendsBackThroughTheExistingPaths() {
@@ -2193,26 +2302,33 @@ private slots:
         QCOMPARE(requests.last().value("action").toString(), QStringLiteral("task_accept"));
         QTRY_VERIFY(!card.busy());
 
-        // A queue item's worker: the queue's Accept and send-back, never a merge.
-        task.leadPane = "queue:" + repo.path();
+        // An ordinary task whose title looks like a queue task's is still an
+        // ordinary task: its card and Merge it stay.
         task.title = "Queue qcard: Move the button";
         automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
         card.refresh();
-        QCOMPARE(card.mergeWayName(), QStringLiteral("queue"));
-        QCOMPARE(card.mergeLabel(), QStringLiteral("Accept"));
+        QVERIFY(!card.stale());
+        QCOMPARE(card.mergeWayName(), QStringLiteral("worktree"));
+
+        // The queue's worker: no card row, so the card goes stale and offers
+        // nothing; the queue panel accepts and sends back its items.
+        task.leadPane = "queue:" + repo.path();
+        task.queueItem = "qcard";
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        QVERIFY(rowFor(pane).value("proofLevel").toString().isEmpty());
+        card.refresh();
+        QVERIFY(card.stale());
+        const int sent = int(requests.size());
         card.merge();
+        QVERIFY(!card.sendBack("Make it blue"));
+        QCOMPARE(requests.size(), sent);
         QCOMPARE(wantsMerge.size(), 1);
-        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("queue_accept"));
-        QCOMPARE(requests.last().value("id").toString(), QStringLiteral("qcard"));
-        QCOMPARE(requests.last().value("cwd").toString(), repo.path());
-        QTRY_VERIFY(!card.busy());  // this Automation has no queue: it fails, and says so
-        QCOMPARE(card.messageKind(), QStringLiteral("error"));
-        QVERIFY(card.sendBack("Make it blue"));
-        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("queue_send_back"));
-        QCOMPARE(requests.last().value("id").toString(), QStringLiteral("qcard"));
-        QVERIFY(requests.last().value("text").toString().contains("Make it blue"));
         QCOMPARE(pasted.size(), 1);
-        QTRY_VERIFY(!card.busy());
+        task.leadPane = "lead-pane";
+        task.queueItem.clear();
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        card.refresh();
+        QVERIFY(!card.stale());
 
         // A new turn drops the proof: the card stays, out of date, its actions off.
         task.workers[0].status = "working";

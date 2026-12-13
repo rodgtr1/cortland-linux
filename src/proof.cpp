@@ -698,4 +698,10 @@ QString askText() {
         "This is the only time Cortland asks.");
 }
 
+QString queueRefusalText() {
+    return QStringLiteral(
+        "proof isn't for queue items: the queue runs the repository's checks when you report, and its reviewer and "
+        "the person review the result. Save evidence in the item's evidence folder and cite it in cortland-ctl report.");
+}
+
 }  // namespace proof

@@ -6,8 +6,8 @@ import QtQuick.Controls
 // bottom: the summary, the verdict (checks and the risky change alarm), each
 // part asked for beside its proof ("No proof" when there is none; a command
 // Cortland ran with its exit status and output; screenshots Cortland took
-// of the site, to flip through, captioned), then Merge it (Accept for a
-// queue item), Send it back with a note, and Try it (the site, started in
+// of the site, to flip through, captioned), then Merge it, Send it back
+// with a note, and Try it (the site, started in
 // the agent's checkout, in the person's browser; it stops when the card
 // closes). Escape or ✕ closes it.
 Rectangle {

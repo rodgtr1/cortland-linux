@@ -59,20 +59,15 @@ int unproven(const proof::Proof& p);
 QString sendBackText(const QString& note, const proof::Proof& p);
 
 // How Merge it finishes the work, from the row and its checkout:
-//   Queue    - a queue item's worker: the queue's Accept (queue_accept); it
-//              never merges.
 //   Worktree - a linked worktree with a branch: the Changes panel's Merge
 //              dialog for it; a task's worker is then accepted (task_accept).
 //   Accept   - a task's worker in the main checkout: task_accept.
 //   None     - a plain pane in the main checkout: nothing to merge.
-enum class MergeWay { None, Accept, Worktree, Queue };
+// The queue's workers and reviewers never get a card (taskboard::isQueueTask):
+// the queue panel accepts and sends back its items.
+enum class MergeWay { None, Accept, Worktree };
 QString mergeWayName(MergeWay way);
-MergeWay mergeWay(bool queueItem, bool worker, bool linkedWorktree, const QString& branch);
-
-// The queue item a queue task is for, from its title ("Queue q1a2b: …"), or
-// empty; and the repository a queue task's lead ("queue:<root>") names.
-QString queueItemOf(const QString& taskTitle);
-QString queueRootOf(const QString& leadPane);
+MergeWay mergeWay(bool worker, bool linkedWorktree, const QString& branch);
 
 }  // namespace proofcard
 
@@ -167,7 +162,7 @@ public:
     Q_INVOKABLE void close();
     // The inbox changed: the row is read again.
     Q_INVOKABLE void refresh();
-    // Merge it (Accept for a queue item): see proofcard::MergeWay. For a
+    // Merge it: see proofcard::MergeWay. For a
     // worktree it emits mergeWorktree and waits for worktreeMerged.
     Q_INVOKABLE void merge();
     // The Changes panel's merge of `path` landed (WorktreeModel::mergeSucceeded).
@@ -205,8 +200,6 @@ private:
     QString m_root;
     QString m_branch;
     QString m_worker;      // the task's worker id, empty for a plain pane
-    QString m_queueItem;   // the queue item, for a queue worker
-    QString m_queueRoot;
     proofcard::MergeWay m_way = proofcard::MergeWay::None;
     bool m_busy = false;
     bool m_awaitingMerge = false;

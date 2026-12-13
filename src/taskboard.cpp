@@ -182,7 +182,12 @@ QString brief(const Task& t, const Worker& w) {
                "arrives in your input).\n"
                "When you finish, report against \"done when\", each point met or not with evidence, plus anything you "
                "did differently from this brief: cortland-ctl report \"<report>\". The lead reviews your work and may "
-               "send feedback; keep going until it accepts.\n"
+               "send feedback; keep going until it accepts.\n")
+               .arg(t.file);
+    // The queue's workers and reviewers show their work through the queue
+    // (checks, the reviewer, the person's review), not proof.
+    if (!isQueueTask(t))
+        out += QStringLiteral(
                "Before you report, show it works: cortland-ctl proof, with JSON on stdin: {\"summary\": \"<one "
                "sentence>\", \"parts\": [{\"asked\": \"<a part of the request, in the person's words>\", "
                "\"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
@@ -190,10 +195,10 @@ QString brief(const Task& t, const Worker& w) {
                "prove; nothing more. For a command part, add \"run\": \"<shell command>\": Cortland runs it in your "
                "checkout and shows its real output. For a screenshot of a website, add \"steps\": [{\"open\": \"/\"}, "
                "{\"click\": \"text=Save\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, {\"wait\": \"text=Saved\"}, "
-               "{\"shot\": \"Saved\"}]: Cortland starts the site and takes them.\n"
+               "{\"shot\": \"Saved\"}]: Cortland starts the site and takes them.\n");
+    out += QStringLiteral(
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
-               "person.\n")
-               .arg(t.file);
+               "person.\n");
     return out;
 }
 
@@ -201,6 +206,8 @@ QString queueRoot(const Task& task) {
     static const QString prefix = QStringLiteral("queue:");
     return task.leadPane.startsWith(prefix) ? task.leadPane.mid(prefix.size()) : QString();
 }
+
+bool isQueueTask(const Task& task) { return !queueRoot(task).isEmpty() || !task.queueItem.isEmpty(); }
 
 QJsonObject toJson(const Task& task) {
     QJsonArray workers;

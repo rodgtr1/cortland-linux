@@ -270,6 +270,11 @@ JSON
 `kind` is `test`, `command`, `note` or `screenshot`; `"proof": ""` marks a part
 it couldn't prove, and `"want": "card"` asks for the full card. It works from a
 task's worker (kept with the worker, in the task file) and from any other pane.
+The queue's workers and reviewers are left out: their briefs don't mention
+proof, they're never asked for it, `cortland-ctl proof` from one is refused,
+and their rows get no proof line or card. The queue panel is where their work
+is checked, reviewed, accepted and sent back. A task counts as the queue's by
+its fields (led by the queue, or carrying a queue item), not its title.
 
 ### Command proof
 
@@ -396,15 +401,14 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
 - **Merge it**, by the path that already finishes that agent's work: a linked
   worktree opens the Changes panel's Merge dialog for its branch (and a task's
   worker is accepted once the merge lands); a task's worker in the main
-  checkout is accepted (`cortland-ctl task accept`). A queue item's worker shows
-  **Accept** instead, the queue's own Accept, which never merges. An agent in the
-  main checkout that isn't a worker has nothing to merge.
+  checkout is accepted (`cortland-ctl task accept`). An agent in the main
+  checkout that isn't a worker has nothing to merge.
 - **Try it**, when the project sets `[proof] serve` and `url`: the site,
   started in the agent's checkout, opens in your browser, and stops when the
   card closes.
 - **Send it back**, with your note. It's typed into the agent's pane the way
   review comments and failed checks are, with the parts that have no proof
-  listed under it. A queue item's goes through the queue's send-back.
+  listed under it.
 
 Once the agent starts its next turn the card says its proof is out of date, and
 both actions are off.

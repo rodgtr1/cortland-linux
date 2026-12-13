@@ -4,7 +4,6 @@
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <QPointer>
-#include <QRegularExpression>
 #include <QTimer>
 #include <QUrl>
 
@@ -147,26 +146,14 @@ QString mergeWayName(MergeWay way) {
     switch (way) {
     case MergeWay::Accept: return QStringLiteral("accept");
     case MergeWay::Worktree: return QStringLiteral("worktree");
-    case MergeWay::Queue: return QStringLiteral("queue");
     case MergeWay::None: break;
     }
     return QStringLiteral("none");
 }
 
-MergeWay mergeWay(bool queueItem, bool worker, bool linkedWorktree, const QString& branch) {
-    if (queueItem) return MergeWay::Queue;
+MergeWay mergeWay(bool worker, bool linkedWorktree, const QString& branch) {
     if (linkedWorktree && !branch.isEmpty()) return MergeWay::Worktree;
     return worker ? MergeWay::Accept : MergeWay::None;
-}
-
-QString queueItemOf(const QString& taskTitle) {
-    static const QRegularExpression re(QStringLiteral("^Queue (q[0-9a-z]+):"));
-    const auto m = re.match(taskTitle);
-    return m.hasMatch() ? m.captured(1) : QString();
-}
-
-QString queueRootOf(const QString& leadPane) {
-    return leadPane.startsWith(QLatin1String("queue:")) ? leadPane.mid(6) : QString();
 }
 
 }  // namespace proofcard
@@ -231,9 +218,6 @@ void ProofCard::load(const QVariantMap& row) {
     m_why = row.value(QStringLiteral("proofWhy")).toString();
     m_root = row.value(QStringLiteral("proofRoot")).toString();
     m_worker = row.value(QStringLiteral("worker")).toString();
-    const QString lead = row.value(QStringLiteral("parentPane")).toString();
-    m_queueRoot = queueRootOf(lead);
-    m_queueItem = m_queueRoot.isEmpty() ? QString() : queueItemOf(row.value(QStringLiteral("taskTitle")).toString());
 
     Checks checks = m_env.checks ? m_env.checks(m_paneId, row) : Checks{};
     if (checks.state.isEmpty()) checks.state = row.value(QStringLiteral("checks")).toString();
@@ -248,17 +232,14 @@ void ProofCard::load(const QVariantMap& row) {
 
     bool linked = false;
     m_branch.clear();
-    if (m_queueItem.isEmpty() && m_env.head && !m_root.isEmpty()) m_env.head(m_root, &linked, &m_branch);
-    m_way = proofcard::mergeWay(!m_queueItem.isEmpty(), !m_worker.isEmpty(), linked, m_branch);
+    if (m_env.head && !m_root.isEmpty()) m_env.head(m_root, &linked, &m_branch);
+    m_way = proofcard::mergeWay(!m_worker.isEmpty(), linked, m_branch);
 }
 
-QString ProofCard::mergeLabel() const {
-    return m_way == MergeWay::Queue ? tr("Accept") : tr("Merge it");
-}
+QString ProofCard::mergeLabel() const { return tr("Merge it"); }
 
 QString ProofCard::mergeHint() const {
     switch (m_way) {
-    case MergeWay::Queue: return tr("Accepts queue item %1. The queue never merges; its branch stays.").arg(m_queueItem);
     case MergeWay::Worktree:
         return m_worker.isEmpty() ? tr("Merges '%1' into the main checkout's branch.").arg(m_branch)
                                   : tr("Merges '%1' into the main checkout's branch, then accepts %2.")
@@ -345,8 +326,7 @@ void ProofCard::merge() {
         m_awaitingMerge = true;
         emit mergeWorktree(m_root, m_branch);
         return;
-    case MergeWay::Accept:
-    case MergeWay::Queue: accept(QString()); return;
+    case MergeWay::Accept: accept(QString()); return;
     }
 }
 
@@ -359,23 +339,16 @@ void ProofCard::worktreeMerged(const QString& path) {
 
 void ProofCard::accept(const QString& note) {
     if (!m_env.request) return;
-    QJsonObject r;
-    if (m_way == MergeWay::Queue)
-        r = {{"action", "queue_accept"}, {"id", m_queueItem}, {"cwd", m_queueRoot}};
-    else
-        r = {{"action", "task_accept"}, {"pane_id", m_paneId}, {"text", note}};
+    const QJsonObject r{{"action", "task_accept"}, {"pane_id", m_paneId}, {"text", note}};
     m_busy = true;
     emit changed();
-    const QString pane = m_paneId;
-    const bool queue = m_way == MergeWay::Queue;
-    const QString item = m_queueItem, worker = m_worker, branch = m_branch;
+    const QString pane = m_paneId, worker = m_worker, branch = m_branch;
     const bool merged = !note.isEmpty();
     QPointer<ProofCard> self(this);
-    m_env.request(r, [self, pane, queue, item, worker, branch, merged](bool ok, const QJsonObject&, const QString& error) {
+    m_env.request(r, [self, pane, worker, branch, merged](bool ok, const QJsonObject&, const QString& error) {
         if (!self || self->m_paneId != pane) return;
         self->m_busy = false;
         if (!ok) self->say(tr("Couldn't accept it: %1").arg(error), QStringLiteral("error"));
-        else if (queue) self->say(tr("Accepted %1.").arg(item), QStringLiteral("ok"));
         else if (merged) self->say(tr("Merged '%1' and accepted %2.").arg(branch, worker), QStringLiteral("ok"));
         else self->say(tr("Accepted %1.").arg(worker), QStringLiteral("ok"));
     });
@@ -384,23 +357,6 @@ void ProofCard::accept(const QString& note) {
 bool ProofCard::sendBack(const QString& note) {
     if (m_paneId.isEmpty() || m_stale || m_busy || note.trimmed().isEmpty()) return false;
     const QString text = sendBackText(note, m_proof);
-    if (m_way == MergeWay::Queue) {
-        // The queue's own send-back, so its state stays right: it types the
-        // feedback into the worker and logs it.
-        if (!m_env.request) return false;
-        m_busy = true;
-        emit changed();
-        const QString pane = m_paneId, item = m_queueItem;
-        QPointer<ProofCard> self(this);
-        m_env.request({{"action", "queue_send_back"}, {"id", m_queueItem}, {"text", text}, {"cwd", m_queueRoot}},
-                      [self, pane, item](bool ok, const QJsonObject&, const QString& error) {
-                          if (!self || self->m_paneId != pane) return;
-                          self->m_busy = false;
-                          if (ok) self->say(tr("Sent %1 back.").arg(item), QStringLiteral("ok"));
-                          else self->say(tr("Couldn't send it back: %1").arg(error), QStringLiteral("error"));
-                      });
-        return true;
-    }
     // As review comments and check failures go: pasted to the agent's pane.
     if (m_env.sendToAgent && m_env.sendToAgent(m_paneId, text)) {
         say(tr("Sent back to %1.").arg(m_agent.isEmpty() ? tr("the agent") : m_agent), QStringLiteral("ok"));

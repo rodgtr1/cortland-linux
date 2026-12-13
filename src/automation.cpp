@@ -651,6 +651,8 @@ QVariantList Automation::agentTabs() const {
 // --- the Agents inbox -------------------------------------------------------------------
 
 void Automation::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
+    // The queue's workers and reviewers aren't asked for proof (DaemonServer's).
+    if (const taskboard::Task* t = taskOfWorker(paneId); t && taskboard::isQueueTask(*t)) return;
     TerminalView* v = pane(paneId);
     // git isn't run for a sandboxed pane here (cortlandd checks its config is safe).
     if (!v || !v->running() || v->sandboxed() || v->repoRoot().isEmpty()) return;
@@ -831,6 +833,9 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     proof::Proof sent;
     QString report;
     proof::Signals sig;
+    // The queue's workers and reviewers: no proof line or card. The queue
+    // panel is where their work is checked, reviewed, accepted or sent back.
+    if (task && taskboard::isQueueTask(*task)) return;
     if (w && task) {
         // A worker's part is finished once it has reported.
         if (taskboard::atWork(*w) || !w->changedKnown) return;
@@ -1774,6 +1779,8 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         QString error;
         if (!proof::fromJson(r.value("proof").toObject(), &p, &error)) return c->reply(fail(error));
         if (caller.isEmpty()) return c->reply(fail("proof works only from a pane Cortland runs"));
+        if (const taskboard::Task* t = taskOfWorker(caller); t && taskboard::isQueueTask(*t))
+            return c->reply(fail(proof::queueRefusalText()));
         return c->reply(ok(takeProof(caller, std::move(p))));
     }
 

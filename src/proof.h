@@ -285,5 +285,8 @@ QString shotsDirectory();
 
 // The mail that asks a worker once for proof.
 QString askText();
+// Why `cortland-ctl proof` is refused from a queue item's worker or reviewer
+// (taskboard::isQueueTask): the queue shows their work, not proof.
+QString queueRefusalText();
 
 }  // namespace proof

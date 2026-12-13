@@ -100,6 +100,13 @@ QString label(const Worker& worker);
 // empty.
 QString queueRoot(const Task& task);
 
+// A task the queue runs (its worker and reviewer are the queue's): its lead is
+// the queue ("queue:<root>") or it carries its queue item. Read from these
+// fields, never the title, which the person may rename and an ordinary task
+// may happen to share ("Queue q1a2b: …"). Proof (proof.h) leaves these out:
+// the queue has its own checks, review, Accept and Send back.
+bool isQueueTask(const Task& task);
+
 // Serialization for daemon/window sync, task file persistence, and live takeover handoff.
 QJsonObject toJson(const Task& task);
 Task fromJson(const QJsonObject& obj);

@@ -285,6 +285,9 @@ void DaemonServer::forgetPaneTaskState(const QString& paneId) {
 }
 
 void DaemonServer::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
+    // The queue's workers and reviewers aren't asked for proof, and no card
+    // reads what they changed.
+    if (const taskboard::Task* t = taskOfWorkerConst(paneId); t && taskboard::isQueueTask(*t)) return;
     const DaemonSession* s = findSessionByPaneId(paneId);
     if (!s || s->exited) return;
     QString root = s->repoRoot();
@@ -861,6 +864,10 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         if (caller.isEmpty()) {
             conn->reply(ipcFail(QStringLiteral("proof works only from a pane Cortland runs")));
+            return;
+        }
+        if (const taskboard::Task* t = taskOfWorkerConst(caller); t && taskboard::isQueueTask(*t)) {
+            conn->reply(ipcFail(proof::queueRefusalText()));
             return;
         }
         conn->reply(ipcOk(takeProof(caller, std::move(p))));

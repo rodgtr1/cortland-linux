@@ -5455,6 +5455,66 @@ private slots:
         QCOMPARE(parsed->queueItem, it.id);
     }
 
+    // Proof isn't for the queue (taskboard::isQueueTask): a queue item's worker
+    // and reviewer get no proof paragraph in their briefs, `cortland-ctl proof`
+    // from either is refused and stores nothing, and the worker that reports
+    // having changed files isn't asked for it.
+    void queueWorkersAndReviewersSkipProof() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("accept", "Fine.");
+        r.q.rig.write(QStringLiteral("proof.json"), R"({"summary": "s", "parts": [{"asked": "a", "proof": "b", "kind": "test"}]})");
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "printf '%s' \"$brief\" >\"$d/worker-brief-$id.txt\"\n" +
+                          ReviewRig::inWorktree() +
+                          "echo changed > changed.txt\n"
+                          "\"$CTL\" proof < \"$d/proof.json\" >\"$d/worker-proof.out\" 2>&1; echo \"exit=$?\" >>\"$d/worker-proof.out\"\n"
+                          "git add changed.txt && git -c user.name=t -c user.email=t@t commit -qm changed\n"
+                          "\"$CTL\" report done >/dev/null 2>&1\nsleep 60\n");
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "printf '%s' \"$brief\" >\"$d/brief-$id.txt\"\n"
+                      "\"$CTL\" proof < \"$d/proof.json\" >\"$d/reviewer-proof.out\" 2>&1; echo \"exit=$?\" >>\"$d/reviewer-proof.out\"\n"
+                      "\"$CTL\" queue verdict \"$id\" accept Fine. >>\"$d/verdict.out\" 2>&1\nsleep 60\n");
+        r.add(QStringLiteral("qprfa"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY2_WITH_TIMEOUT(!r.item(QStringLiteral("qprfa"))->verdict.isEmpty(),
+                                  qPrintable(QStringLiteral("state %1, checks %2; worker: %3; reviewer: %4; verdict: %5")
+                                                 .arg(queue::stateName(r.item(QStringLiteral("qprfa"))->state),
+                                                      r.item(QStringLiteral("qprfa"))->checks,
+                                                      QString::fromUtf8(r.q.rig.read(QStringLiteral("worker-proof.out"))),
+                                                      QString::fromUtf8(r.q.rig.read(QStringLiteral("reviewer-proof.out"))),
+                                                      QString::fromUtf8(r.q.rig.read(QStringLiteral("verdict.out"))))),
+                                  30000);
+
+        const QByteArray workerOut = r.q.rig.read(QStringLiteral("worker-proof.out"));
+        QVERIFY2(workerOut.contains("proof isn't for queue items") && workerOut.contains("exit=1"), workerOut.constData());
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("reviewer-proof.out")).contains("exit="), 5000);
+        const QByteArray reviewerOut = r.q.rig.read(QStringLiteral("reviewer-proof.out"));
+        QVERIFY2(reviewerOut.contains("proof isn't for queue items") && reviewerOut.contains("exit=1"), reviewerOut.constData());
+
+        const QString workerBrief = QString::fromUtf8(r.q.rig.read(QStringLiteral("worker-brief-qprfa.txt")));
+        QVERIFY2(workerBrief.contains(QStringLiteral("Do queue item qprfa")), qPrintable(workerBrief.left(400)));
+        QVERIFY(!workerBrief.contains(QStringLiteral("cortland-ctl proof")));
+        const QString reviewerBrief = QString::fromUtf8(r.q.rig.read(QStringLiteral("brief-qprfa.txt")));
+        QVERIFY(reviewerBrief.contains(QStringLiteral("Review queue item qprfa")));
+        QVERIFY(!reviewerBrief.contains(QStringLiteral("cortland-ctl proof")));
+
+        // Nothing stored, logged or asked for on the task.
+        QTest::qWait(1000);
+        const QString file = r.taskFile(QStringLiteral("qprfa"));
+        QVERIFY(!file.isEmpty());
+        QVERIFY(!file.contains(QStringLiteral("Asked once for proof")));
+        QVERIFY(!file.contains(QStringLiteral("\"proof\":")));
+        QVERIFY(!file.contains(QStringLiteral("\"proofAsked\"")));
+        QVERIFY(!file.contains(QStringLiteral("(proof)")));
+    }
+
     // --- the reviewer (docs/queue.md, "The reviewer") ----------------------------------
 
     // Checks pass: a reviewer starts below the item's worker with its brief.
