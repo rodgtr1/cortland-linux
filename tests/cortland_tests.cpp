@@ -10271,6 +10271,33 @@ private slots:
         QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("0 of 1 phase done"));
     }
 
+    // A wide track with more phases than fit across wraps them onto more
+    // rows: every phase stays inside the window, none hidden off the edge.
+    void queueWideTrackWrapsPhases() {
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QVariantList stations;
+        for (int i = 1; i <= 8; ++i)
+            stations << QVariantMap{{"id", QString("w%1").arg(i)}, {"role", "done"}, {"state", "done"},
+                                    {"dot", "filled"}, {"label", QString("Phase %1").arg(i)}, {"status", "Done"}};
+        h.setView({{"needs", QVariantList{}}, {"loose", QVariantList{}}, {"counts", QVariantMap{}},
+                   {"units", QVariantList{QVariantMap{{"stack", "w"}, {"items", QStringList{}}}}},
+                   {"tracks", QVariantList{QVariantMap{{"stack", "w"}, {"title", "Long"}, {"done", 8}, {"total", 8},
+                                                       {"progress", 1.0}, {"stations", stations}}}}});
+        QQuickItem* last = nullptr;
+        QTRY_VERIFY((last = h.find("queueStation:w8")) && last->isVisible() && last->width() > 0);
+        QQuickItem* first = h.find("queueStation:w1");
+        QVERIFY(first);
+        for (int i = 1; i <= 8; ++i) {
+            QQuickItem* st = h.find(QString("queueStation:w%1").arg(i));
+            QVERIFY(st);
+            const qreal right = st->mapToScene(QPointF(st->width(), 0)).x();
+            QVERIFY2(right <= 1000.5, qPrintable(QString("phase %1 ends at %2").arg(i).arg(right)));
+        }
+        QVERIFY(last->mapToScene(QPointF(0, 0)).y() > first->mapToScene(QPointF(0, 0)).y());
+    }
+
     // A compact track's chevron shows each phase, its fixes under it, and
     // hides them again; it doesn't open a phase, and a row does.
     void queueCompactTrackExpands() {

@@ -1609,26 +1609,21 @@ Rectangle {
                                         }
                                     }
                                 }
-                                Flickable {
+                                // Phases wrap onto more rows rather than run off the edge.
+                                Flow {
+                                    id: stationRow
                                     width: Math.max(view.px(400), trackFlow.width - trackHead.width - trackFlow.spacing)
-                                    height: stationRow.implicitHeight + 8
-                                    contentWidth: stationRow.implicitWidth
-                                    flickableDirection: Flickable.HorizontalFlick
-                                    boundsBehavior: Flickable.StopAtBounds
-                                    clip: true
-                                    interactive: contentWidth > width
-                                    Row {
-                                        id: stationRow
-                                        y: 2
-                                        Repeater {
-                                            model: track.t.stations
-                                            delegate: StationColumn {
-                                                required property var modelData
-                                                required property int index
-                                                item: modelData
-                                                last: index === track.t.stations.length - 1
-                                                colWidth: view.px(230)
-                                            }
+                                    topPadding: 2
+                                    bottomPadding: 6
+                                    spacing: view.px(14)
+                                    Repeater {
+                                        model: track.t.stations
+                                        delegate: StationColumn {
+                                            required property var modelData
+                                            required property int index
+                                            item: modelData
+                                            last: index === track.t.stations.length - 1
+                                            colWidth: view.px(230)
                                         }
                                     }
                                 }
@@ -1668,54 +1663,56 @@ Rectangle {
                                 }
                                 Rectangle { width: view.px(120); height: 3; radius: 2; color: view.cLine }
                             }
-                            Flickable {
+                            // Loose items wrap onto more rows rather than run off the edge.
+                            Flow {
+                                id: looseRow
                                 width: Math.max(view.px(400), looseFlow.width - looseHead.width - looseFlow.spacing)
-                                height: looseRow.implicitHeight + 8
-                                contentWidth: looseRow.implicitWidth
-                                flickableDirection: Flickable.HorizontalFlick
-                                boundsBehavior: Flickable.StopAtBounds
-                                clip: true
-                                interactive: contentWidth > width
-                                Row {
-                                    id: looseRow
-                                    y: 2
-                                    property int dragIndex: -1
-                                    property int dropIndex: -1
-                                    Repeater {
-                                        id: looseRepeater
-                                        model: view.narrow ? [] : view.loose
-                                        delegate: StationColumn {
-                                            id: looseStation
-                                            required property var modelData
-                                            required property int index
-                                            item: modelData
-                                            last: true
-                                            colWidth: view.px(200)
-                                            z: looseDrag.active ? 10 : 0
-                                            transform: Translate { x: looseDrag.active ? looseDrag.translation.x : 0 }
-                                            showDrop: looseRow.dropIndex === index && looseRow.dragIndex !== index
-                                            DragHandler {
-                                                id: looseDrag
-                                                target: null
-                                                yAxis.enabled: false
-                                                onActiveChanged: {
-                                                    if (active) { looseRow.dragIndex = looseStation.index; return }
-                                                    const before = looseRow.dropIndex
-                                                    looseRow.dragIndex = -1
-                                                    looseRow.dropIndex = -1
-                                                    if (before === looseStation.index || before === looseStation.index + 1) return
-                                                    const target = before >= 0 && before < view.loose.length ? "q:" + view.loose[before].id : ""
-                                                    view.moveUnit("q:" + looseStation.item.id, target)
+                                topPadding: 2
+                                bottomPadding: 6
+                                spacing: view.px(14)
+                                property int dragIndex: -1
+                                property int dropIndex: -1
+                                Repeater {
+                                    id: looseRepeater
+                                    model: view.narrow ? [] : view.loose
+                                    delegate: StationColumn {
+                                        id: looseStation
+                                        required property var modelData
+                                        required property int index
+                                        item: modelData
+                                        last: true
+                                        colWidth: view.px(200)
+                                        z: looseDrag.active ? 10 : 0
+                                        transform: Translate {
+                                            x: looseDrag.active ? looseDrag.translation.x : 0
+                                            y: looseDrag.active ? looseDrag.translation.y : 0
+                                        }
+                                        showDrop: looseRow.dropIndex === index && looseRow.dragIndex !== index
+                                        DragHandler {
+                                            id: looseDrag
+                                            target: null
+                                            onActiveChanged: {
+                                                if (active) { looseRow.dragIndex = looseStation.index; return }
+                                                const before = looseRow.dropIndex
+                                                looseRow.dragIndex = -1
+                                                looseRow.dropIndex = -1
+                                                if (before === looseStation.index || before === looseStation.index + 1) return
+                                                const target = before >= 0 && before < view.loose.length ? "q:" + view.loose[before].id : ""
+                                                view.moveUnit("q:" + looseStation.item.id, target)
+                                            }
+                                            onTranslationChanged: if (active) {
+                                                // Rows wrap: the first item on a later row, or left
+                                                // of the pointer's middle on its row, is where it lands.
+                                                const xMid = looseStation.x + looseStation.width / 2 + translation.x
+                                                const yMid = looseStation.y + looseStation.height / 2 + translation.y
+                                                let to = looseRepeater.count
+                                                for (let i = 0; i < looseRepeater.count; ++i) {
+                                                    const it = looseRepeater.itemAt(i)
+                                                    if (!it) continue
+                                                    if (yMid < it.y
+                                                        || (yMid < it.y + it.height && xMid < it.x + it.width / 2)) { to = i; break }
                                                 }
-                                                onTranslationChanged: if (active) {
-                                                    const xMid = looseStation.x + looseStation.width / 2 + translation.x
-                                                    let to = looseRepeater.count
-                                                    for (let i = 0; i < looseRepeater.count; ++i) {
-                                                        const it = looseRepeater.itemAt(i)
-                                                        if (it && xMid < it.x + it.width / 2) { to = i; break }
-                                                    }
-                                                    looseRow.dropIndex = to
-                                                }
+                                                looseRow.dropIndex = to
                                             }
                                         }
                                     }
@@ -2557,6 +2554,7 @@ Rectangle {
     // and its fix items on spurs below.
     component StationColumn: Item {
         id: station
+        objectName: "queueStation:" + (item.id || "")
         property var item: ({})
         property bool last: true
         property real colWidth: 230
