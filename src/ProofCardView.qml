@@ -207,7 +207,7 @@ Rectangle {
                 objectName: "proofCoverageUnknown"
                 visible: proofCard.asked.length === 0
                 width: page.width
-                text: qsTr("Coverage unknown: the request has no checklist, so Cortland can't tell whether a part was left out. Compare the parts below with what you asked.")
+                text: qsTr("Coverage unknown: the request has no single checklist, so Cortland can't tell whether a part was left out. Compare the parts below with what you asked.")
                 color: view.warn
                 font.pixelSize: 13
                 wrapMode: Text.Wrap

@@ -2039,7 +2039,13 @@ of the one list (`- `, `* `, `+ `, `1.`, `1)`, `- [ ] `; outside code fences)
 items, then every item of the worker's `part` the request doesn't already
 have (two of the part's own that read the same are both kept, and ambiguous), so a part
 listing less never drops the rest; another worker gets its `part`'s.
-`proofAskedFrom` is `request`, `part` or `both`. Text with no list or more than one has
+`proofAskedFrom` is `request`, `part` or `both`. An item keeps its indented
+wrapped lines and nested items (`- Export CSV` over `  and PDF` is `Export CSV
+and PDF`); a line that isn't indented straight after an item may or may not
+be part of it, so that text has no reliable checklist. A sole worker's request
+with lists but no reliable checklist (two lists, such a line, or too many
+items) leaves coverage unknown: the worker's own list, perhaps a piece of it,
+doesn't stand in for it. Text with no list or more than one has
 no reliable checklist: both are empty, and the card says coverage is unknown.
 A plain pane has none. A part covers an item (`proof::covers`) when its
 `asked` is the item (ignoring case and punctuation, except `+` and `#` in a
@@ -2062,7 +2068,7 @@ far as shown.`; with no checks, `Looks done.`. The text goes on to say the
 checks, the risky changes, how many parts are verified and what each kind of
 short is (`1 of 3 parts verified, 1 seen but not checked, 1 only the agent's
 word`), and `N of M things asked for have no part` or `coverage unknown: the
-request has no checklist`. After "Proof saved.", `cortland-ctl proof` lists
+request has no single checklist`. After "Proof saved.", `cortland-ctl proof` lists
 each part that can't be verified as sent (`proof::hints`); it's sent anyway.
 
 The queue's tasks (`taskboard::isQueueTask`: `leadPane` is `queue:<root>`, or

@@ -1252,7 +1252,7 @@ private slots:
         QCOMPARE(proofcard::verdict({}, {}, proofcard::tally(back), proofcard::coverage(back), true).text,
                  QStringLiteral("Doesn't work. No checks ran, no risky changes found, 0 of 4 parts verified, 1 failed, "
                                 "1 couldn't run, 1 seen but not checked, 1 only the agent's word, coverage unknown: "
-                                "the request has no checklist."));
+                                "the request has no single checklist."));
     }
 
     // Commands that wait for the checkout's checks say so, and go back to
@@ -2225,7 +2225,7 @@ private slots:
         // No checklist in the request: everything shown holds, but not Works.
         QCOMPARE(v({"passed"}, {}, all(2), Coverage{}).text,
                  QStringLiteral("Works as far as shown. Checks passed, no risky changes found, both parts verified, "
-                                "coverage unknown: the request has no checklist."));
+                                "coverage unknown: the request has no single checklist."));
         QCOMPARE(v({"passed"}, {}, all(2), Coverage{}).tone, QStringLiteral("neutral"));
         // No proof at all, or no checks.
         QCOMPARE(v({}, {}, {}, covered, false).text,
@@ -2414,7 +2414,7 @@ private slots:
         QCOMPARE(t.reported, 4);
         QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, t, proofcard::coverage(p), true).text,
                  QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, 0 of 4 parts verified, "
-                                "4 only the agent's word, coverage unknown: the request has no checklist."));
+                                "4 only the agent's word, coverage unknown: the request has no single checklist."));
         // What cortland-ctl tells the agent as it sends it.
         const QStringList hints = proof::hints(p);
         QCOMPARE(hints.size(), 4);
@@ -2423,9 +2423,21 @@ private slots:
         // What the person asked for, kept apart from the agent's list.
         QCOMPARE(proof::requirementsIn("Fix the feed:\n- dates in RFC 822\n- old links keep working\n\n"
                                        "* a --json flag\n  (for scripts)\n\nThanks."),
-                 (QStringList{"dates in RFC 822", "old links keep working", "a --json flag"}));
+                 (QStringList{"dates in RFC 822", "old links keep working", "a --json flag (for scripts)"}));
+        // An item keeps its wrapped lines and nested items.
+        QCOMPARE(proof::requirementsIn("- Export CSV\n  and PDF\n- Import JSON"), (QStringList{"Export CSV and PDF", "Import JSON"}));
+        QCOMPARE(proof::requirementsIn("- Export CSV\n    and PDF\n- Import JSON"), (QStringList{"Export CSV and PDF", "Import JSON"}));
+        // A line straight after an item, not indented: on the item, or
+        // something new? Unclear, so no checklist (and a sole worker's own
+        // list doesn't stand in for it).
+        QVERIFY(proof::requirementsIn("- Export CSV\nand PDF").isEmpty());
+        QVERIFY(proof::askedFor("- Export CSV\nand PDF", "- Export CSV", true).isEmpty());
+        QVERIFY(proof::askedFor("Exports:\n- CSV\n\nImports:\n- JSON", "- CSV", true).isEmpty());
+        QCOMPARE(proof::askedFor("Export the invoices.", "- CSV", true), QStringList{"CSV"});  // prose: the part's list
+        QCOMPARE(proof::requirementsIn("- Exports\n  - CSV\n  - PDF\n- Imports"), (QStringList{"Exports; CSV; PDF", "Imports"}));
         QCOMPARE(proof::requirementsIn("1. one\n2) two\n- [ ] three\n- [x] four"), (QStringList{"one", "two", "three", "four"}));
         // Prose, or two lists, or a list only in code: no reliable checklist.
+        QVERIFY(proof::requirementsIn("Exports:\n- CSV\nImports:\n- JSON\n").isEmpty());
         QVERIFY(proof::requirementsIn("Make the dates RFC 822 and keep old links working.").isEmpty());
         QVERIFY(proof::requirementsIn("Do:\n- a\n- b\n\nThen something else.\n\n- c").isEmpty());
         QVERIFY(proof::requirementsIn("Like this:\n```\n- not a requirement\n```\n").isEmpty());
@@ -2784,7 +2796,7 @@ private slots:
         QVERIFY(old.asked.isEmpty());
         QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(old), proofcard::coverage(old), true).text,
                  QStringLiteral("Needs a look. Checks passed, no risky changes found, 0 of 4 parts verified, 1 couldn't run, "
-                                "2 seen but not checked, 1 only the agent's word, coverage unknown: the request has no checklist."));
+                                "2 seen but not checked, 1 only the agent's word, coverage unknown: the request has no single checklist."));
         QCOMPARE(proof::stored(proof::toJson(old)).parts, old.parts);
     }
 
@@ -2884,7 +2896,7 @@ private slots:
         QVERIFY(r.value("proofAskedFrom").toString().isEmpty());
         card.refresh();
         QVERIFY(card.asked().isEmpty());
-        QVERIFY(card.verdict().endsWith("coverage unknown: the request has no checklist."));
+        QVERIFY(card.verdict().endsWith("coverage unknown: the request has no single checklist."));
     }
 
     // From the inbox to the verdict: a sole worker assigned "- Export CSV" of
@@ -2950,6 +2962,46 @@ private slots:
         card.refresh();
         QCOMPARE(card.asked()[1].toMap().value("state").toString(), QStringLiteral("verified"));
         QCOMPARE(card.verdict(), QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
+
+        // An item wrapped onto a second line keeps it: "Export CSV and PDF"
+        // is asked for, and a verified CSV part doesn't cover it.
+        p.parts = {exportPart("Export CSV", "--csv", "csv: wrote 3 invoices")};
+        task.workers[0].proof = proof::toJson(p);
+        task.request = "Add invoice exports, and show me they work:\n- Export CSV\n  and PDF\n";
+        task.workers[0].part = "Do the whole request.";
+        load();
+        r = row();
+        QCOMPARE(r.value("proofAsked").toStringList(), QStringList{"Export CSV and PDF"});
+        QVERIFY2(r.value("proofText").toString().contains("✗ Export CSV and PDF: asked for, no part shows it"),
+                 qPrintable(r.value("proofText").toString()));
+        card.refresh();
+        QCOMPARE(card.asked()[0].toMap().value("state").toString(), QStringLiteral("missing"));
+        QCOMPARE(card.verdict(), QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, the part verified, "
+                                                "the one thing asked for has no part."));
+        // The same with the worker assigned "- Export CSV": still missing.
+        task.workers[0].part = "Start with this:\n- Export CSV\n";
+        load();
+        card.refresh();
+        QCOMPARE(card.askedFrom(), QStringLiteral("both"));
+        QVERIFY(card.verdict().startsWith("Needs a look."));
+        QVERIFY(card.verdict().contains("1 of 2 things asked for has no part"));
+
+        // Two lists in the request: what it asks for is unclear, and the
+        // worker's "- CSV" mustn't stand in for it. Coverage unknown, so at
+        // best "Works as far as shown.", never an unqualified Works.
+        task.request = "Exports:\n- CSV\nImports:\n- JSON\n";
+        task.workers[0].part = "Your part:\n- CSV\n";
+        p.parts = {exportPart("CSV", "--csv", "csv: wrote 3 invoices")};
+        task.workers[0].proof = proof::toJson(p);
+        load();
+        r = row();
+        QVERIFY(r.value("proofAsked").toStringList().isEmpty());
+        QVERIFY(r.value("proofAskedFrom").toString().isEmpty());
+        card.refresh();
+        QVERIFY(card.asked().isEmpty());
+        QCOMPARE(card.verdict(), QStringLiteral("Works as far as shown. All 3 checks passed, no risky changes found, the part "
+                                                "verified, coverage unknown: the request has no single checklist."));
+        QVERIFY(!card.verdict().startsWith("Works."));
     }
 
     // The card as people see it, for each kind of evidence (screenshots in
@@ -3143,7 +3195,7 @@ private slots:
         QCOMPARE(card.summary(), QStringLiteral("Moved the button"));
         QCOMPARE(card.verdict(), QStringLiteral("Needs a look. Checks passed, no risky changes found, 0 of 2 parts verified, "
                                                 "1 only the agent's word, 1 with no proof, coverage unknown: the request "
-                                                "has no checklist."));
+                                                "has no single checklist."));
         QCOMPARE(card.parts().size(), 2);
         QCOMPARE(card.parts()[1].toMap().value("proof").toString(), QStringLiteral("No proof"));
         // A worker in the main checkout: Merge it accepts it (task_accept).

@@ -714,8 +714,86 @@ QStringList words(const QString& plainText) {
 }
 }  // namespace
 
+
+namespace {
+// The text's markdown lists (outside code fences), each the top-level
+// items' text. An item keeps everything that belongs to it: its indented
+// wrapped lines, and its nested items ("; " between), so "- Export CSV" over
+// "  and PDF" is "Export CSV and PDF". A line that isn't indented straight
+// after an item ("- CSV" then "Imports:") may go on the item or start
+// something new: `unclear` is set, and the text has no reliable checklist.
+QList<QStringList> listsIn(const QString& text, bool* unclear) {
+    static const QRegularExpression item(
+        QStringLiteral("^( *)(?:[-*+]|\\d{1,3}[.)])\\s+(?:\\[[ xX]\\]\\s+)?(\\S.*)$"));
+    static const QRegularExpression fence(QStringLiteral("^\\s*(```|~~~)"));
+    QList<QStringList> lists;
+    bool inList = false, inFence = false;
+    bool afterItem = false;  // the line before was the item's, not blank
+    qsizetype top = 0;       // the indent of the list's items
+    *unclear = false;
+    auto add = [&](const QString& more, const QString& joint) {
+        const QString what = more.simplified();
+        if (!what.isEmpty() && !lists.last().isEmpty()) lists.last().last() += joint + what;
+    };
+    for (const QString& raw : text.split(QLatin1Char('\n'))) {
+        const QString line = QString(raw).remove(QLatin1Char('\r')).replace(QLatin1Char('\t'), QStringLiteral("    "));
+        if (fence.match(line).hasMatch()) {
+            inFence = !inFence;
+            inList = afterItem = false;
+            continue;
+        }
+        if (inFence) continue;
+        if (line.trimmed().isEmpty()) {
+            afterItem = false;  // a blank line: the list may go on
+            continue;
+        }
+        const QRegularExpressionMatch m = item.match(line);
+        const qsizetype indent = line.size() - QString(line).remove(QRegularExpression(QStringLiteral("^ +"))).size();
+        if (inList && indent > top) {
+            // The item's own: a nested item, or a wrapped line.
+            if (m.hasMatch()) add(m.captured(2), QStringLiteral("; "));
+            else add(line, QStringLiteral(" "));
+            afterItem = true;
+            continue;
+        }
+        if (m.hasMatch() && indent <= 3) {
+            if (!inList) {
+                lists << QStringList();
+                top = indent;
+            }
+            inList = afterItem = true;
+            lists.last() << m.captured(2).simplified();
+            continue;
+        }
+        if (inList && afterItem) *unclear = true;
+        inList = afterItem = false;
+    }
+    for (QStringList& list : lists) list.removeAll(QString());
+    return lists;
+}
+}  // namespace
+
+QStringList requirementsIn(const QString& text) {
+    bool unclear = false;
+    const QList<QStringList> lists = listsIn(text, &unclear);
+    if (unclear || lists.size() != 1 || lists.first().isEmpty() || lists.first().size() > kMaxParts) return {};
+    return lists.first();
+}
+
 QStringList askedFor(const QString& request, const QString& part, bool soleWorker, QString* from) {
     QStringList out = soleWorker ? requirementsIn(request) : QStringList();
+    // A sole worker's request with lists, but no one checklist (two lists,
+    // or too long): what it asks for is unclear, and the part's list, a
+    // piece of it, mustn't stand in for it. Coverage stays unknown.
+    if (soleWorker && out.isEmpty()) {
+        bool listed = false;
+        for (const QStringList& list : listsIn(request, &listed))
+            if (!list.isEmpty()) listed = true;
+        if (listed) {
+            if (from) from->clear();
+            return {};
+        }
+    }
     const QStringList own = requirementsIn(part);
     const bool fromRequest = !out.isEmpty();
     bool added = false;
@@ -738,36 +816,6 @@ QStringList askedFor(const QString& request, const QString& part, bool soleWorke
                 : added         ? QStringLiteral("both")
                                 : QStringLiteral("request");
     return out;
-}
-
-QStringList requirementsIn(const QString& text) {
-    static const QRegularExpression item(
-        QStringLiteral("^ {0,3}(?:[-*+]|\\d{1,3}[.)])\\s+(?:\\[[ xX]\\]\\s+)?(\\S.*)$"));
-    static const QRegularExpression fence(QStringLiteral("^\\s*(```|~~~)"));
-    QList<QStringList> lists;
-    bool inList = false, inFence = false;
-    for (const QString& raw : text.split(QLatin1Char('\n'))) {
-        const QString line = QString(raw).remove(QLatin1Char('\r'));
-        if (fence.match(line).hasMatch()) {
-            inFence = !inFence;
-            inList = false;
-            continue;
-        }
-        if (inFence) continue;
-        const QRegularExpressionMatch m = item.match(line);
-        if (m.hasMatch()) {
-            if (!inList) lists << QStringList();
-            inList = true;
-            const QString what = m.captured(1).simplified();
-            if (!what.isEmpty()) lists.last() << what;
-            continue;
-        }
-        // Blank lines and an item's indented lines stay in the list.
-        if (line.trimmed().isEmpty() || (inList && line.startsWith(QStringLiteral("  ")))) continue;
-        inList = false;
-    }
-    if (lists.size() != 1 || lists.first().isEmpty() || lists.first().size() > kMaxParts) return {};
-    return lists.first();
 }
 
 namespace {

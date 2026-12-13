@@ -92,9 +92,10 @@ Verdict verdict(const Checks& c, const Risk& risk, const Tally& t, const Coverag
     } else {
         clauses << tr("no parts listed");
     }
-    if (cover.known && cover.missing == 1) clauses << tr("1 of %1 things asked for has no part").arg(cover.asked);
+    if (cover.known && cover.missing == 1 && cover.asked == 1) clauses << tr("the one thing asked for has no part");
+    else if (cover.known && cover.missing == 1) clauses << tr("1 of %1 things asked for has no part").arg(cover.asked);
     else if (cover.known && cover.missing > 1) clauses << tr("%1 of %2 things asked for have no part").arg(cover.missing).arg(cover.asked);
-    else if (!cover.known) clauses << tr("coverage unknown: the request has no checklist");
+    else if (!cover.known) clauses << tr("coverage unknown: the request has no single checklist");
 
     Verdict v;
     QString lead;
