@@ -16,6 +16,7 @@ HEADERS += \
     ../../src/streamscanner.h \
     daemonbridge.h \
     daemonserver.h \
+    daemonqueue_p.h \
     headlessvt.h \
     ../../src/remotemux.h \
     ../../src/agenthooks.h \
@@ -57,6 +58,9 @@ SOURCES += \
     daemoncontrol.cpp \
     daemontasks.cpp \
     daemonqueue.cpp \
+    daemonqueue_rpc.cpp \
+    daemonqueue_runner.cpp \
+    daemonqueue_review.cpp \
     daemonchecks.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
