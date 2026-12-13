@@ -40,6 +40,7 @@ enum class Event {
     Timeout,            // running → review (times out)
     DependencyChanged,  // started → stale (a dependency was retried or dropped)
     Drop,               // any → dropped
+    Resume,             // review | blocked → running (its gone worker resumed in its conversation)
 };
 
 QString eventName(Event e);
@@ -151,6 +152,20 @@ struct Item {
     // lead wasn't asked or didn't answer).
     QString leadAsked;  // lead_asked
     QString leadNote;   // lead_note
+    // Added by Cortland once it knows them (docs/queue.md, "Resume"): the
+    // worker's agent conversation ("claude:<session id>", "codex:<id>",
+    // "agy:<id>", as lead_conversation) and, sandboxed, its workspace; the
+    // same for this run's reviewer.
+    QString workerConversation;    // worker_conversation
+    QString workerWorkspace;       // worker_workspace
+    QString reviewerConversation;  // reviewer_conversation
+    QString reviewerWorkspace;     // reviewer_workspace
+    // Added by Cortland (docs/queue.md, "Resume"): times this run's gone
+    // worker was resumed automatically ([queue] auto_resume caps it; Retry
+    // clears it), and whether this review's gone reviewer was replaced
+    // already (once a review; cleared when another review starts).
+    int autoResumes = 0;           // auto_resumes
+    bool reviewRestarted = false;  // review_restarted
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -708,14 +723,35 @@ LeadRoute routeQuestion(const Item& item, const LeadPane& lead);
 // "agy:<id>" for `agy --conversation <id>`. Empty for anything else (a bare
 // `claude` starts a conversation whose id Cortland doesn't choose).
 QString launchConversation(const QStringList& argv);
+// The argv that resumes a gone worker in `conversation` (as launchConversation
+// gives it), typing `prompt` to it first: the worker's own command
+// (`workerArgv`, its brief not included) when it runs that agent, without a
+// conversation it named, else the bare agent; then `--resume <id>` (claude),
+// `resume <id>` (codex) or `--conversation <id>` (agy), then the prompt.
+// Empty for a conversation that isn't one of those.
+QStringList resumeArgv(const QStringList& workerArgv, const QString& conversation, const QString& prompt);
+// What's typed to a resumed worker first.
+QString resumePrompt(const Item& item);
+// What's typed to a worker Cortland resumed by itself, its session having
+// ended for `why` ("the worker's pane closed before it reported").
+QString autoResumePrompt(const Item& item, const QString& why);
+// A gone worker's reason for review: `why`, plus "; resumed N times already"
+// when it was resumed automatically this run.
+QString goneReason(const QString& why, int autoResumes);
+// Why `item`'s gone worker can't be resumed, as far as the item says
+// (`worktreeExists`: its worktree folder is there); empty when it can.
+// Whether its session is gone, and its task, are cortlandd's to check.
+QString resumeBlocker(const Item& item, bool worktreeExists);
 // The conversation an agent's transcript file belongs to: "claude:<uuid>"
 // for ~/.claude/projects/<dir>/<uuid>.jsonl, "codex:<uuid>" for a Codex
 // rollout-…-<uuid>.jsonl; empty otherwise. The pane's own telemetry reports
 // the path, so it records a lead's conversation (the lead is who it says),
 // but never makes another pane the lead.
 QString transcriptConversation(const QString& path);
-// The note logged when the lead follows its conversation into a new pane.
-QString leadMovedText(const QString& from, const QString& to);
+// The note logged when the lead moves to another pane:
+// "lead moved from pane <from> to pane <to>: <why>" ("same conversation" when
+// the question followed it, "set by you" for queue_set_lead).
+QString leadMovedText(const QString& from, const QString& to, const QString& why = QStringLiteral("same conversation"));
 // Why the lead's turn is over: blocked on a question it was asked more than
 // `timeout` ("10m"; a bad value means 10m) ago. Empty while it may still answer.
 QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString& timeout);

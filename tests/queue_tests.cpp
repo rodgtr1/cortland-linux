@@ -1819,7 +1819,7 @@ private slots:
         for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
                               "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
                               "queue_escalate", "queue_overrule", "queue_proposal_add", "queue_proposal_change",
-                              "queue_proposal_discard"})
+                              "queue_proposal_discard", "queue_set_lead", "queue_lead_panes"})
             QVERIFY(!agentMay(QLatin1String(a)));
     }
 
@@ -2753,6 +2753,160 @@ private slots:
         QVERIFY(transcriptConversation("/home/me/.claude/projects/x/agent-" + id + ".jsonl").isEmpty());
         QVERIFY(transcriptConversation({}).isEmpty());
         QCOMPARE(leadMovedText("b38", "536"), QStringLiteral("lead moved from pane b38 to pane 536: same conversation"));
+    }
+
+    // Resume (docs/queue.md, "Resume"): the worker's and reviewer's
+    // conversations kept on the item, and the argv that resumes a worker.
+    void resume_conversationsAndArgv() {
+        const QString id = QStringLiteral("0f6c1a52-1b5e-4f0e-9d1c-2b6f5c7e8a90");
+        Item it = make(QStringLiteral("qrs01"), State::Review, {}, QStringLiteral("queue/qrs01-x"));
+        it.title = QStringLiteral("Sort results");
+        it.task = QStringLiteral("t1234");
+        it.workerId = QStringLiteral("t1234.1");
+        it.worktree = QStringLiteral("/r.worktrees/queue-qrs01-x");
+        it.workerConversation = QStringLiteral("claude:") + id;
+        it.workerWorkspace = it.worktree;
+        it.reviewer = QStringLiteral("t1234.2");
+        it.reviewerConversation = QStringLiteral("codex:") + id;
+        it.reviewerWorkspace = it.worktree;
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->workerConversation, it.workerConversation);
+        QCOMPARE(back->workerWorkspace, it.workerWorkspace);
+        QCOMPARE(back->reviewerConversation, it.reviewerConversation);
+        QCOMPARE(back->reviewerWorkspace, it.reviewerWorkspace);
+        const QJsonObject j = toJson(it);
+        QCOMPARE(j["worker_conversation"].toString(), it.workerConversation);
+        QCOMPARE(j["worker_workspace"].toString(), it.workerWorkspace);
+        QCOMPARE(j["reviewer_conversation"].toString(), it.reviewerConversation);
+        QCOMPARE(j["reviewer_workspace"].toString(), it.reviewerWorkspace);
+        // An agent's own file can't set them.
+        Item agent = it;
+        QVERIFY(limitAgentItem(agent).contains(QStringLiteral("Cortland's run fields")));
+
+        // The argv: the worker's own command, then its agent's resume, then the prompt.
+        const QString p = resumePrompt(it);
+        QCOMPARE(p, QStringLiteral("Cortland restarted and your session ended. Carry on where you left off: queue item "
+                                   "qrs01, \"Sort results\". Report with cortland-ctl report when done."));
+        QCOMPARE(resumeArgv({"claude", "--model", "opus"}, "claude:" + id, p),
+                 QStringList({"claude", "--model", "opus", "--resume", id, p}));
+        QCOMPARE(resumeArgv({"/usr/bin/codex", "-m", "gpt-5"}, "codex:" + id, p),
+                 QStringList({"/usr/bin/codex", "-m", "gpt-5", "resume", id, p}));
+        QCOMPARE(resumeArgv({"agy"}, "agy:" + id, p), QStringList({"agy", "--conversation", id, p}));
+        // A conversation its command named goes; another agent's command isn't used.
+        QCOMPARE(resumeArgv({"claude", "--session-id", "old", "--fork-session"}, "claude:" + id, p),
+                 QStringList({"claude", "--resume", id, p}));
+        QCOMPARE(resumeArgv({"agy", "--conversation=old"}, "agy:" + id, {}), QStringList({"agy", "--conversation", id}));
+        QCOMPARE(resumeArgv({"codex", "resume", "old"}, "codex:" + id, {}), QStringList({"codex", "resume", id}));
+        QCOMPARE(resumeArgv({"bash", "worker.sh"}, "claude:" + id, p), QStringList({"claude", "--resume", id, p}));
+        // Each resumes the conversation it was recorded from.
+        for (const QString& c : {"claude:" + id, "codex:" + id, "agy:" + id})
+            QCOMPARE(launchConversation(resumeArgv({}, c, p)), c);
+        QVERIFY(resumeArgv({"claude"}, "pi:" + id, p).isEmpty());
+        QVERIFY(resumeArgv({"claude"}, "claude:--model", p).isEmpty());
+        QVERIFY(resumeArgv({"claude"}, {}, p).isEmpty());
+
+        // What stands in the way, as the item says.
+        QVERIFY(resumeBlocker(it, true).isEmpty());
+        Item blocked = it;
+        blocked.state = State::Blocked;
+        QVERIFY(resumeBlocker(blocked, true).isEmpty());
+        Item running = it;
+        running.state = State::Running;
+        QVERIFY(resumeBlocker(running, true).contains(QStringLiteral("resume is for an item in review or blocked")));
+        Item unknown = it;
+        unknown.workerConversation.clear();
+        QCOMPARE(resumeBlocker(unknown, true),
+                 QStringLiteral("Cortland doesn't know qrs01's worker's conversation, so it can't resume it: retry it instead"));
+        QCOMPARE(resumeBlocker(it, false),
+                 QStringLiteral("qrs01's worktree is gone, so its worker can't carry on there: retry it instead"));
+        Item elsewhere = it;
+        elsewhere.workerWorkspace = QStringLiteral("/somewhere/else");
+        QVERIFY(resumeBlocker(elsewhere, true).contains(QStringLiteral("can't be given that workspace again")));
+        elsewhere.sandbox = false;
+        QVERIFY(resumeBlocker(elsewhere, true).isEmpty());
+        Item reviewing = it;
+        reviewing.reviewStarted = QStringLiteral("2026-12-12T10:00:00Z");
+        QVERIFY(resumeBlocker(reviewing, true).contains(QStringLiteral("still reviewing")));
+
+        // Back to running: the review and the question it was blocked on are over.
+        Item r = it;
+        r.verdict = QStringLiteral("send_back");
+        r.checks = QStringLiteral("pass");
+        QVERIFY(apply(r, Event::Resume));
+        QCOMPARE(r.state, State::Running);
+        QVERIFY(r.verdict.isEmpty() && r.checks.isEmpty() && r.reviewer.isEmpty() && r.reviewerConversation.isEmpty());
+        QCOMPARE(r.workerConversation, it.workerConversation);
+        Item b = blocked;
+        b.reason = QStringLiteral("Which way?");
+        b.leadAsked = QStringLiteral("2026-12-12T10:00:00Z");
+        QVERIFY(apply(b, Event::Resume));
+        QCOMPARE(b.state, State::Running);
+        QVERIFY(b.reason.isEmpty() && b.leadAsked.isEmpty());
+        QVERIFY(!apply(running, Event::Resume));
+        QVERIFY(!next(State::Done, Event::Resume).ok());
+        // A retry is a new run: the old conversations go.
+        Item again = it;
+        QVERIFY(apply(again, Event::Retry));
+        QVERIFY(again.workerConversation.isEmpty() && again.workerWorkspace.isEmpty() &&
+                again.reviewerConversation.isEmpty() && again.reviewerWorkspace.isEmpty());
+    }
+
+    // Phase 2 (docs/queue.md, "Resume"): the automatic resumes of a run and
+    // whether its review's reviewer was replaced, kept on the item; what a
+    // resumed worker is told and the reason once it goes to review.
+    void resume_automaticCountsAndReasons() {
+        Item it = make(QStringLiteral("qrs02"), State::Running, {}, QStringLiteral("queue/qrs02-x"));
+        it.title = QStringLiteral("Sort results");
+        it.task = QStringLiteral("t1234");
+        it.autoResumes = 2;
+        it.reviewRestarted = true;
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->autoResumes, 2);
+        QVERIFY(back->reviewRestarted);
+        QVERIFY(renderItem(it).contains(QStringLiteral("auto_resumes: 2")));
+        QVERIFY(renderItem(it).contains(QStringLiteral("review_restarted: true")));
+        const QJsonObject j = toJson(it);
+        QCOMPARE(j["auto_resumes"].toInt(), 2);
+        QVERIFY(j["review_restarted"].toBool());
+        // Absent when unset.
+        Item fresh = make(QStringLiteral("qrs03"), State::Running);
+        QVERIFY(!renderItem(fresh).contains(QStringLiteral("auto_resumes")));
+        QVERIFY(!toJson(fresh).contains(QStringLiteral("review_restarted")));
+        // An agent's own file can't set them.
+        Item agent = make(QStringLiteral("qrs04"), State::Draft);
+        agent.autoResumes = 1;
+        QVERIFY(limitAgentItem(agent).contains(QStringLiteral("Cortland's run fields")));
+        QCOMPARE(agent.autoResumes, 0);
+
+        // The count is the run's: a send back keeps it, a retry clears it.
+        Item review = it;
+        review.state = State::Review;
+        QVERIFY(apply(review, Event::SendBack));
+        QCOMPARE(review.autoResumes, 2);
+        QVERIFY(!review.reviewRestarted);  // that review is over
+        Item retried = it;
+        retried.state = State::Review;
+        QVERIFY(apply(retried, Event::Retry));
+        QCOMPARE(retried.autoResumes, 0);
+        QVERIFY(!retried.reviewRestarted);
+        // A new review may replace its reviewer once again.
+        Item checked = it;
+        checked.state = State::Checking;
+        QVERIFY(apply(checked, Event::ChecksPass));
+        QVERIFY(!checked.reviewRestarted);
+
+        // Its reason for review, with the resumes it had.
+        const QString why = QStringLiteral("the worker's pane closed before it reported");
+        QCOMPARE(goneReason(why, 0), why);
+        QCOMPARE(goneReason(why, 1), why + QStringLiteral("; resumed 1 time already"));
+        QCOMPARE(goneReason(why, 2), why + QStringLiteral("; resumed 2 times already"));
+        // What the resumed worker is told first.
+        QCOMPARE(autoResumePrompt(it, why),
+                 QStringLiteral("Your session ended before you reported (the worker's pane closed before it reported), "
+                                "and Cortland resumed it. Carry on where you left off: queue item qrs02, \"Sort results\". "
+                                "Report with cortland-ctl report when done."));
     }
 
     void lead_timeoutAndBrief() {

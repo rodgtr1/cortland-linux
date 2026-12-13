@@ -688,6 +688,9 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         applyHandoffState(initState, true);
     }
     reloadOpenTasksFromSessions();
+    // Queue work that waits on a window (a gone worker's resume, a gone
+    // reviewer's replacement) goes on once this one's settled in.
+    QTimer::singleShot(1000, this, [this] { queueWindowAttached(); });
 
     QJsonObject ack{
         {QStringLiteral("ok"), true},
@@ -1606,6 +1609,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (s) {
             if (!logPath.isEmpty() && logPath.size() <= 4096) s->logPath = logPath;
             else if (action == QLatin1String("reset_telemetry")) s->logPath.clear();
+            // A queue worker's or reviewer's conversation, once its transcript says (docs/queue.md, "Resume").
+            if (!s->logPath.isEmpty() && isQueueLead(m_parentOf.value(paneId))) queueRecordConversation(paneId);
         }
         QJsonObject ev{{QStringLiteral("type"), QStringLiteral("telemetry")},
                        {QStringLiteral("pane_id"), paneId},
@@ -1784,7 +1789,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_stack_dismiss"), QStringLiteral("queue_stack_diff"), QStringLiteral("queue_stack_pr"),
         QStringLiteral("queue_decide"), QStringLiteral("queue_propose"), QStringLiteral("queue_proposal_add"),
         QStringLiteral("queue_proposal_change"), QStringLiteral("queue_proposal_discard"),
-        QStringLiteral("queue_ask_agent"), QStringLiteral("queue_draft"),
+        QStringLiteral("queue_ask_agent"), QStringLiteral("queue_draft"), QStringLiteral("queue_resume"),
+        QStringLiteral("queue_set_lead"), QStringLiteral("queue_lead_panes"),
     };
     if (kQueueActions.contains(action)) {
         handleQueue(conn, action, req, callerPaneId, callerSession);

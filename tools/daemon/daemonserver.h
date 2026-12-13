@@ -456,6 +456,10 @@ private:
         qint64 prunedMs = 0;  // when [queue] retain_days last pruned its finished runs (queuePrune)
         QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
         QSet<QString> workerGoing;  // items whose gone worker is being sent to review (queueWorkerGone)
+        QSet<QString> resuming;     // items whose gone worker is being resumed (queueResumeItem)
+        // Running items whose gone worker resumes by itself once a window is
+        // open to show its pane ([queue] auto_resume), with why it's gone.
+        QHash<QString, QString> resumeWaiting;
         // Workers whose turn ended without a report, by worker id: their idle
         // clock and whether they've been nudged ([queue] idle_timeout). In
         // memory only: a restart starts each clock over at the next turn.
@@ -538,10 +542,30 @@ private:
     void queueCheckLimits();
     // A running item whose worker's pane or session is gone
     // without the worker reporting (a closed pane or tab, task close, a
-    // cortlandd restart) goes to review with `why`, as an exit does. Its
-    // worktree is left as it is; uncommitted changes there are named in the
-    // reason.
+    // cortlandd restart) is resumed in its conversation by itself, up to
+    // [queue] auto_resume times a run, once a window is open to show it.
+    // Past that, without a conversation, or if the resume fails, it goes to
+    // review with `why`, as an exit does. Its worktree is left as it is;
+    // uncommitted changes there are named in the reason.
     void queueWorkerGone(const QString& root, const QString& id, const QString& why);
+    // queueWorkerGone's end: the item to review with `reason`.
+    void queueWorkerToReview(const QString& root, const QString& id, const QString& reason);
+    // A window can show panes: localWindowClient or activeWindowClient.
+    bool queueHasWindow() const;
+    // A window attached: items waiting on one (a resume, a gone reviewer)
+    // go on, as the runner's starts do.
+    void queueWindowAttached();
+    // A reviewing item whose reviewer is gone before its verdict (it exited,
+    // its pane closed, Cortland restarted): a fresh reviewer on the same
+    // review, once a review and once a window is open; else (its replacement
+    // gone too, or no reviewer can start) it's yours, with `verdictText`
+    // and `forYou` as queueApplyVerdict takes them.
+    // `yours` (what you can do about it) ends the text only when it's yours.
+    void queueReviewerGone(const QString& root, queue::Item& item, const QString& verdictText, const QString& forYou,
+                           const QString& yours = {});
+    // The sweep for reviewers: reviewing items whose reviewer's session is
+    // gone (or from before this cortlandd and not live).
+    void queueSweepGoneReviewers(const QString& root);
     // The sweep: items in `root` whose worker this cortlandd saw live and is
     // gone now, started before this cortlandd (a restart), or never seen
     // within a minute of starting.
@@ -587,8 +611,35 @@ private:
     // when done, else why not (the item is left as it was).
     QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
     // Why send back can't go now (not in review, or its worker has ended), if it can't.
-    QString queueSendBackError(const queue::Item& item) const;
-    QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    QString queueSendBackError(const QString& root, const queue::Item& item) const;
+    // `done`, when given, hears how it went once it has: at once, or once a
+    // gone worker is resumed to take the feedback (empty: sent).
+    QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text,
+                              std::function<void(const QString&)> done = {});
+    // Resume (docs/queue.md, "Resume"): why `item`'s worker can't be resumed
+    // now (it's live, its conversation is unknown, its worktree or task is
+    // gone), else empty; and the resume itself: a new worker of its task, in
+    // its role, launched with its agent's resume command in its worktree and
+    // branch with the same sandbox, in the queue's tab. The item runs again
+    // once its pane is open; then `feedback` (a send back's), if any, is
+    // delivered from `by`. `done` hears the error, or empty once it runs.
+    // `automatic` (queueWorkerGone's): a running item whose worker is gone,
+    // resumed without leaving running; `gone` says why, for its prompt.
+    QString queueResumeError(const QString& root, const queue::Item& item, bool automatic = false) const;
+    // An item's task, as the queue left it: this cortlandd's, else read back
+    // from its task file in `root`'s tasks folder (it started before a
+    // restart) and taken in. Null when the file's missing, not that task's,
+    // done, or not the queue's; `file` says where it looked.
+    taskboard::Task* queueTaskOf(const QString& root, const QString& taskId, QString* file = nullptr);
+    void queueResumeItem(const QString& root, const QString& id, const QString& by, const QString& feedback,
+                         std::function<void(const QString&)> done, const QString& gone = {});
+    // A queue worker's or reviewer's pane: its agent conversation (as the
+    // lead's, from its launch argv, else its transcript) and, sandboxed, its
+    // workspace, recorded on its item once known.
+    void queueRecordConversation(const QString& paneId);
+    // The spawn request for an item's worker in its task (queueStart, resume).
+    QJsonObject queueWorkerSpawn(const QString& root, const queue::Item& item, const QString& taskId,
+                                 const QStringList& argv, bool brief, const QStringList& identity) const;
     // Closes a queue pane (a worker's or reviewer's) in its window, its tab
     // too when it's the last there.
     void queueClosePane(const QString& paneId);
@@ -654,6 +705,17 @@ private:
     void queueRecordLeadConversation(const QString& leadPane, QString& conversation, QString& workspace) const;
     QStringList queueSameConversation(const queue::Item& item, const QString& workerPane) const;
     void queueMoveLead(const QString& root, queue::Item& item, const QString& to, const QString& question);
+    // Change lead (docs/queue.md, "Change the lead"): yours, never an agent's.
+    // `want` is anything pane commands take, or "none". The pane must be live,
+    // run an agent, and not be a worker's or reviewer's of any task; sets *pane
+    // (kNoLead for none) or returns why not.
+    QString queueLeadPaneError(const QString& want, QString* pane) const;
+    // Moves lead: on the stack and its unfinished items (a loose item: itself)
+    // to `to`, with its conversation; a question waiting on the old lead is
+    // asked of the new one (none: it's yours). queue_set_lead's reply.
+    QJsonObject queueSetLead(const QString& root, const QString& id, const QString& to);
+    // The panes that may lead (queue_lead_panes): live, an agent, no task's worker or reviewer.
+    QJsonArray queueLeadCandidates() const;
     // Ask an agent (docs/queue.md, "Ask an agent"): a draft of your answer to
     // a question that's yours, from the lead's pane (or the one its
     // conversation moved to) or a pane opened for it. queue_ask_agent is

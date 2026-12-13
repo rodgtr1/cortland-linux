@@ -227,6 +227,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                 fresh->reviewer = workerId;
                 queue::saveItem(qdir, *fresh);
             }
+            queueRecordConversation(pane.value(QStringLiteral("pane_id")).toString());
             queueChanged(root);
         },
         this);
@@ -413,7 +414,19 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
                                                : queue::ReviewDecision{queue::ReviewAction::ForYou, forYou};
     QString acted = QStringLiteral("for_you");
     if (d.action == queue::ReviewAction::SendBack) {
-        if (const QString e = queueSendBackItem(root, item, by, text); e.isEmpty()) acted = QStringLiteral("sent_back");
+        // A gone worker is resumed for it; if that fails later, it's yours.
+        const QString iid = item.id;
+        auto resumed = [this, root, iid](const QString& e) {
+            if (e.isEmpty()) return;
+            const auto x = queue::loadItem(queue::queueDir(root), iid);
+            if (!x || x->state != queue::State::Review) return;
+            if (m_tasks.contains(x->task))
+                logToTask(m_tasks[x->task], QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
+                          QStringLiteral("The reviewer sent it back, but its worker couldn't be resumed: %1").arg(e));
+            queueNeedsYou(root, *x, {}, QStringLiteral("review"),
+                          QStringLiteral("Sent back by the reviewer, but its worker couldn't be resumed: %1").arg(e));
+        };
+        if (const QString e = queueSendBackItem(root, item, by, text, resumed); e.isEmpty()) acted = QStringLiteral("sent_back");
         else d = {queue::ReviewAction::ForYou, e};
     } else if (d.action == queue::ReviewAction::Accept) {
         if (const QString e = queueAcceptItem(root, item, by, text); e.isEmpty()) acted = QStringLiteral("accepted");
@@ -512,6 +525,9 @@ void DaemonServer::queueReviewNotStarting(const QString& root, queue::Item& item
 
 void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, taskboard::Worker& w,
                                       const QJsonObject& event) {
+    // A reviewer found gone and replaced already (queueReviewerGone): its
+    // late exit isn't its replacement's.
+    if (w.status == QLatin1String("gone")) return;
     const QString qdir = queue::queueDir(root);
     auto item = queue::loadItem(qdir, t.queueItem);
     // Only the current review's reviewer counts; an earlier one's exit
@@ -553,10 +569,10 @@ void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, t
     }
     if (type == QLatin1String("exit")) {
         const int code = event.value(QStringLiteral("exit_code")).toInt();
-        queueApplyVerdict(root, *item, queue::Verdict::NeedsYou,
+        queueReviewerGone(root, *item,
                           code < 0 ? QStringLiteral("The reviewer ended without a verdict.")
                                    : QStringLiteral("The reviewer exited (code %1) without a verdict.").arg(code),
-                          QStringLiteral("Cortland"));
+                          QString());
         return;
     }
     if (type == QLatin1String("agent_state")) {
@@ -580,6 +596,79 @@ void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, t
                               .arg(shortIdOf(w.paneId)));
         }
     }
+}
+
+void DaemonServer::queueSweepGoneReviewers(const QString& root) {
+    QueueRunner& run = m_queues[root];
+    for (queue::Item& it : queue::loadItems(queue::queueDir(root))) {
+        if (!queue::reviewerStarted(it)) continue;
+        // Its verdict's being checked, or its review's starting: not gone.
+        if (run.verdicts.contains(it.id) || run.reviewStarting.contains(it.id)) continue;
+        const QDateTime started = QDateTime::fromString(it.reviewStarted, Qt::ISODateWithMs);
+        const bool before = !started.isValid() || started.toMSecsSinceEpoch() < m_queueSinceMs;
+        // Spawned by this cortlandd and its pane not open yet: the spawn's
+        // reply records it, or says why it couldn't start.
+        if (!before && it.reviewer.isEmpty()) continue;
+        const taskboard::Worker* rw = nullptr;
+        if (m_tasks.contains(it.task))
+            rw = it.reviewer.isEmpty() ? latestReviewer(m_tasks[it.task]) : m_tasks[it.task].worker(it.reviewer);
+        // Started by this cortlandd, its reviewer unknown here: nothing to tell it by.
+        if (!before && !rw) continue;
+        const DaemonSession* s = rw ? findSessionByPaneId(rw->paneId) : nullptr;
+        if (s && !s->exited) continue;
+        if (before)
+            queueReviewerGone(root, it, QStringLiteral("The reviewer stopped: Cortland restarted before its verdict."),
+                              QStringLiteral("the reviewer stopped: Cortland restarted"),
+                              QStringLiteral(" Review it yourself, or send it back for a fresh review."));
+        else
+            queueReviewerGone(root, it, QStringLiteral("The reviewer's pane closed before its verdict."),
+                              QStringLiteral("the reviewer's pane closed"));
+    }
+}
+
+void DaemonServer::queueReviewerGone(const QString& root, queue::Item& item, const QString& verdictText,
+                                     const QString& forYou, const QString& yours) {
+    // Review starts from the diff, so a fresh reviewer needs no resume: once a
+    // review, and only one that can start (what you approved, its task here,
+    // review not off). Its task is read back from its task file after a
+    // restart: this cortlandd loads only tasks with a live session.
+    taskboard::Task* t = nullptr;
+    const bool replace = !item.reviewRestarted && queue::privilegedTrusted(queue::TrustStore(), root, item, nullptr) &&
+                         (t = queueTaskOf(root, item.task)) && queueCanReview(item);
+    if (!replace) {
+        const QString text = item.reviewRestarted
+                                 ? verdictText + QStringLiteral(" It was the fresh reviewer, started once already "
+                                                                "after the first one was gone.")
+                                 : verdictText;
+        queueApplyVerdict(root, item, queue::Verdict::NeedsYou, text + yours, QStringLiteral("Cortland"), forYou);
+        return;
+    }
+    // Nothing can show its pane: it waits for a window (the sweep, queueWindowAttached).
+    if (!queueHasWindow()) return;
+    if (taskboard::Worker* rw = item.reviewer.isEmpty() ? latestReviewer(*t) : t->worker(item.reviewer)) {
+        m_queues[root].reviewNudged.remove(rw->id);
+        rw->status = QStringLiteral("gone");
+        logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*rw), QStringLiteral("review"),
+                  QStringLiteral("%1 A fresh reviewer starts on review %2 of %3.")
+                      .arg(verdictText)
+                      .arg(qMax(1, item.reviewRound))
+                      .arg(item.id));
+    }
+    item.reviewRestarted = true;
+    item.reviewStarted.clear();
+    item.reviewer.clear();
+    item.reviewModel.clear();
+    item.reviewerConversation.clear();
+    item.reviewerWorkspace.clear();
+    // The same review, not another round: queueSpawnReviewer counts it again.
+    item.reviewRound = qMax(0, item.reviewRound - 1);
+    item.reviewPending = now(true);
+    queue::saveItem(queue::queueDir(root), item);
+    saveTask(*t);
+    queueChanged(root);
+    // From the snapshot its review started with: the fresh reviewer must
+    // leave the branch and worktree as they were then, too.
+    queueSpawnReviewer(root, item.id, item.reviewHead, item.reviewTree);
 }
 
 // --- The lead (docs/queue.md, "The lead") -------------------------------------------
@@ -702,6 +791,135 @@ void DaemonServer::queueMoveLead(const QString& root, queue::Item& item, const Q
     if (m_tasks.contains(item.task))
         logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QStringLiteral("lead"), QStringLiteral("note"),
                   text);
+}
+
+QString DaemonServer::queueLeadPaneError(const QString& want, QString* pane) const {
+    const QString w = want.trimmed();
+    if (w.isEmpty()) return QStringLiteral("set-lead needs a pane (anything pane commands take), or none");
+    if (w.compare(QLatin1String(queue::kNoLead), Qt::CaseInsensitive) == 0) {
+        *pane = QLatin1String(queue::kNoLead);
+        return {};
+    }
+    QString err;
+    const QString id = panenames::resolve(w, paneDirectory(nullptr, nullptr), &err);
+    if (id.isEmpty()) return QStringLiteral("No pane %1: %2").arg(w, err);
+    const DaemonSession* s = findSessionByPaneId(id);
+    if (!s || s->exited) return QStringLiteral("Pane %1 is closed").arg(w);
+    // A worker's or reviewer's pane (of any task) never leads, as for a
+    // conversation's new pane (queueSameConversation).
+    const taskboard::Worker* tw = nullptr;
+    if (const taskboard::Task* t = taskOfWorkerConst(id, &tw))
+        return QStringLiteral("Pane %1 is %2 of task %3: a task's worker or reviewer can't lead")
+            .arg(w, tw ? taskboard::label(*tw) : QStringLiteral("a worker"), t->id);
+    if (!s->runsAgent()) return QStringLiteral("No agent runs in pane %1: the lead is an agent's pane").arg(w);
+    *pane = id;
+    return {};
+}
+
+QJsonArray DaemonServer::queueLeadCandidates() const {
+    QJsonArray out;
+    for (const DaemonSession* s : orderedSessions()) {
+        if (!s || s->exited || !s->runsAgent()) continue;
+        const QString pane = s->paneId();
+        if (pane.isEmpty() || taskOfWorkerConst(pane)) continue;
+        QString tab = s->tabTitle();
+        if (tab.isEmpty() && !s->tabId().isEmpty()) tab = m_tabTitles.value(s->tabId());
+        QJsonObject o{{QStringLiteral("pane"), pane}, {QStringLiteral("label"), senderLabel(pane)},
+                      {QStringLiteral("short_id"), shortIdOf(pane)}};
+        if (!tab.isEmpty()) o[QStringLiteral("tab")] = tab;
+        out << o;
+    }
+    return out;
+}
+
+QJsonObject DaemonServer::queueSetLead(const QString& root, const QString& id, const QString& to) {
+    const QString qdir = queue::queueDir(root);
+    QString why;
+    std::optional<queue::Stack> st;
+    QList<queue::Item> items;
+    auto unfinished = [](const queue::Item& x) {
+        return x.state != queue::State::Done && x.state != queue::State::Dropped;
+    };
+    if (queue::isStackId(id)) {
+        st = queue::loadStack(qdir, id, &why);
+        if (!st) return qFail(why.isEmpty() ? QStringLiteral("No queue stack %1").arg(id) : why);
+    } else if (queue::isItemId(id)) {
+        auto it = queue::loadItem(qdir, id, &why);
+        if (!it) return qFail(why.isEmpty() ? QStringLiteral("No queue item %1").arg(id) : why);
+        if (!it->stack.isEmpty()) {
+            st = queue::loadStack(qdir, it->stack, &why);
+            if (!st) return qFail(why.isEmpty() ? QStringLiteral("No queue stack %1").arg(it->stack) : why);
+        } else {
+            if (!unfinished(*it))
+                return qFail(QStringLiteral("%1 is %2: nothing of it is left to lead").arg(id, queue::stateName(it->state)));
+            items << *it;
+        }
+    } else {
+        return qFail(QStringLiteral("queue set-lead needs an item id (q…) or a stack id (s…)"));
+    }
+    if (st)
+        for (const queue::Item& x : queue::loadItems(qdir))
+            if (x.stack == st->id && unfinished(x)) items << x;
+
+    QString conversation, workspace;
+    queueRecordLeadConversation(to, conversation, workspace);
+    const bool none = to == QLatin1String(queue::kNoLead);
+    auto paneText = [this](const QString& p) {
+        return p.isEmpty() || p == QLatin1String(queue::kNoLead) ? QStringLiteral("none") : shortIdOf(p);
+    };
+    QString error;
+    if (st) {
+        st->lead = to;
+        st->leadConversation = conversation;
+        st->leadWorkspace = workspace;
+        if (!queue::saveStack(qdir, *st, &error)) return qFail(error);
+    }
+    QJsonArray moved, asked, yours;
+    QList<queue::Item> reask;
+    for (queue::Item& x : items) {
+        const QString from = queue::leadOf(x);
+        const QString was = from.isEmpty() ? QStringLiteral("none") : from;
+        x.lead = to;
+        x.leadConversation = conversation;
+        x.leadWorkspace = workspace;
+        if (!queue::saveItem(qdir, x, &error)) return qFail(error);
+        if (was == to) continue;
+        moved << x.id;
+        const QString text = queue::leadMovedText(paneText(from), paneText(to), QStringLiteral("set by you"));
+        appendAnswer(qdir, x.id,
+                     {{QStringLiteral("by"), QStringLiteral("you")}, {QStringLiteral("kind"), QStringLiteral("lead_moved")},
+                      {QStringLiteral("text"), text}, {QStringLiteral("from"), was}, {QStringLiteral("to"), to}});
+        if (taskboard::Task* t = queueTaskOf(root, x.task))
+            logToTask(*t, QStringLiteral("you"), QStringLiteral("lead"), QStringLiteral("note"), text);
+        // A question the old lead has (lead_asked): it can't answer it any
+        // more, so it goes to the new lead, or to you. One that's already
+        // yours (it fell back, or there was no lead) stays yours.
+        if (x.state == queue::State::Blocked && queue::blockedKind(x) == QLatin1String("question") &&
+            !x.leadAsked.isEmpty())
+            reask << x;
+    }
+    for (queue::Item& x : reask) {
+        if (none) {
+            queueLeadFallback(root, x, QStringLiteral("Not asked the lead: you set the lead to none"),
+                              QStringLiteral("fallback"), QStringLiteral("Cortland"));
+            yours << x.id;
+            continue;
+        }
+        const QString question = [&] {
+            const QString q = queueOpenQuestion(x).first;
+            return q.isEmpty() ? x.reason : q;
+        }();
+        x.leadAsked.clear();
+        queueRouteQuestion(root, x, queueWorkerPane(x), question);
+        (x.leadAsked.isEmpty() ? yours : asked) << x.id;
+    }
+    queueChanged(root);
+    QJsonObject out{{QStringLiteral("id"), id}, {QStringLiteral("lead"), to}, {QStringLiteral("moved"), moved}};
+    if (st) out[QStringLiteral("stack")] = st->id;
+    if (!conversation.isEmpty()) out[QStringLiteral("lead_conversation")] = conversation;
+    if (!asked.isEmpty()) out[QStringLiteral("asked")] = asked;
+    if (!yours.isEmpty()) out[QStringLiteral("yours")] = yours;
+    return qOk(out);
 }
 
 void DaemonServer::queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,

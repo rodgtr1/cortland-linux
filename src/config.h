@@ -163,6 +163,10 @@ public:
     // every item of it finished more than this many days ago, with its
     // reports and evidence; never a branch. 0 keeps them forever.
     int queueRetainDays() const { return qBound(0, int(num("queue", "retain_days", 90)), 36500); }
+    // [queue] auto_resume: times a running item's gone worker (its pane
+    // closed, Cortland restarted) is resumed in its conversation by itself
+    // each run before the item goes to review instead; 0 turns it off.
+    int queueAutoResume() const { return qBound(0, int(num("queue", "auto_resume", 2)), 20); }
     int queueMaxReviewRounds() const { return qBound(0, int(num("queue", "max_review_rounds", 2)), 20); }
     bool queueFollowupsReady() const {
         return str("queue", "followups", QStringLiteral("draft")).trimmed().toLower() == QLatin1String("ready");

@@ -722,11 +722,21 @@ reviewer can't start, the item is yours as soon as its checks pass.
   on.", followed by what it said, and the task file says "For you: the
   reviewer changed the worktree (…)". Files git ignores (build output) don't
   count; anything else it leaves does.
-- **After a restart:** the first queue action for a repository after
+- **A reviewer gone before its verdict** (it exited, its pane closed, or
+  Cortland restarted: the first queue action for a repository after
   `cortlandd` starts finds reviews started before it whose reviewer's pane
-  is gone and makes them yours: "The reviewer stopped: Cortland restarted
-  before its verdict." Send it back for a fresh review, or review it
-  yourself.
+  is gone) gets a fresh reviewer on the same review: the same round, from
+  the diff and the snapshot the review started with, so nothing is resumed.
+  It's logged in the task file ("The reviewer exited (code 3) without a
+  verdict. A fresh reviewer starts on review 1 of <id>.") and recorded as
+  `review_restarted: true`. Once a review: if that one goes too, or no
+  reviewer can start (its task isn't loaded, review is off, its reviewer
+  isn't approved), it's yours as before ("The reviewer stopped: Cortland
+  restarted before its verdict.", "The reviewer's pane closed before its
+  verdict.", "The reviewer exited (code N) without a verdict."; the
+  replacement's adds "It was the fresh reviewer, …"). A reviewer you stop
+  with Decide without the reviewer is never replaced. With no window open
+  it waits for one, as a worker's resume does.
 - **After the verdict** the reviewer's pane closes. A send back (yours or
   its) starts the worker's next round, and its next report gets checks and
   a fresh review (`review_round` counts on). Accepting or sending back
@@ -835,6 +845,27 @@ questions; the reviewer checks the work.
   correction, and the drawer hides Overrule. The item keeps `lead` and `lead_conversation`, and while it's blocked
   `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
 
+### Change the lead
+
+The lead is yours to hand on: **Change lead…** in the drawer's ⋯ menu, or
+`cortland-ctl queue set-lead <item-or-stack-id> <pane>`, never from an agent's
+pane. The pane is anything `pane` commands take (an id, a short id, a name),
+or `none`. It must be open, run an agent, and not be a worker's or reviewer's
+pane of any task (the drawer lists only those that may lead, and None).
+
+- **What moves:** `lead:` on the stack and each of its unfinished items (an
+  item names its stack; a loose item, itself), with the new pane's
+  `lead_conversation` (and `lead_workspace`), as when the lead follows its
+  conversation. Done and dropped items keep theirs.
+- **Logged:** "lead moved from pane <old> to pane <new>: set by you" in each
+  moved item's task file and answers (`kind: lead_moved`, `by: you`, with
+  `from` and `to`).
+- **Questions:** one already waiting on the old lead (`lead_asked`) is asked
+  of the new lead, since the old one can't answer it any more; with `none`
+  it's yours ("Not asked the lead: you set the lead to none"). One that had
+  already come to you (it fell back, or the lead escalated) stays yours.
+  From then on, with `none`, every question is yours.
+
 ### Ask an agent
 
 A question that's yours (no lead, the lead escalated, or it fell back to you)
@@ -876,6 +907,56 @@ Send answer as usual. Nothing reaches the worker until you do.
   overruled. Once the item runs again (answered, or the worker reports), the
   request ends and a pane Cortland opened for it closes.
 
+## Resume
+
+A worker's session can end before it reports: Cortland restarted, its pane
+closed. When Cortland knows the worker's conversation it resumes it by itself
+(below); otherwise, or past `auto_resume`, its item goes to review ("the
+worker's session is gone: …"), and Retry starts over on a fresh branch, or
+**Resume** brings the same worker back where it left off.
+
+- **By itself** (`[queue] auto_resume`, default `2`; `0` turns it off): a
+  running item whose worker is gone (its pane or tab closed, `task close`,
+  a restart: every way the runner notices one) is resumed as Resume does
+  below, without going to review, up to `auto_resume` times a run
+  (`auto_resumes` on the item; a retry starts it over, a send back doesn't).
+  The resumed worker first reads "Your session ended before you reported
+  (<why>), and Cortland resumed it. Carry on where you left off: queue item
+  <id>, "<title>". Report with cortland-ctl report when done." The task file
+  says "Resumed <id>'s worker (was <worker>) automatically, 1 of 2 this run,
+  …" and the answers have it (`kind: resume`, `by: Cortland`, `automatic:
+  true`). Past the cap, with no conversation (or none Cortland can resume),
+  with its worktree gone, or if the resume fails, it goes to review as
+  before with the reason, plus "; resumed N times already" when it was (or
+  "; resuming it failed: …"). With no Cortland window open nothing could
+  show its pane, so it waits, still running, and resumes once a window
+  attaches (the task file says "it resumes once a Cortland window is
+  open"), as the runner's starts wait for one.
+
+- **Recorded:** each run's worker conversation, `worker_conversation:
+  claude:<id>` (`codex:<id>`, `agy:<id>`), as the lead's is: from what Cortland
+  launched its pane with, else from the transcript its own telemetry reports
+  (so a bare `claude` worker has one once it has run a turn; a bare `agy`
+  hasn't). Sandboxed, its workspace too (`worker_workspace`). The reviewer's
+  likewise (`reviewer_conversation`, `reviewer_workspace`). `queue show` shows
+  them; a retry clears them.
+- **Resume** (the drawer's button beside Retry and Drop, or `cortland-ctl queue
+  resume <id>`, never from an agent's pane): for an item in review or blocked
+  whose worker's session is gone. A new worker of the same task and role, in
+  the queue's tab, launched with its worker command's resume (`claude … --resume
+  <id>`, `codex … resume <id>`, `agy … --conversation <id>`) in the item's
+  worktree and branch, sandboxed as before. The first thing it reads:
+  "Cortland restarted and your session ended. Carry on where you left off:
+  queue item <id>, "<title>". Report with cortland-ctl report when done." The
+  item runs again (its timeout clock starts over), and the resume goes in the
+  task file and the answers (`kind: resume`).
+- **Send back** to an item whose worker is gone resumes it as above, then types
+  your feedback into it, rather than refusing; a reviewer's send back too.
+- **Not offered** when its conversation is unknown, its worktree or task is
+  gone, or a sandboxed worker's recorded workspace isn't its worktree: the
+  drawer hides Resume, `queue resume` and Send back say why, and Retry and Drop
+  work as before.
+
 ## cortland-ctl
 
 ```
@@ -891,6 +972,7 @@ cortland-ctl queue ready <id|stack>        # draft → ready      (not from agen
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)
 cortland-ctl queue send-back <id> "<feedback>"                  (not from agent panes)
 cortland-ctl queue decide <id>             # stop the agent reviewing it: it's yours (not from agent panes)
+cortland-ctl queue resume <id>             # review|blocked → running: its gone worker, in its conversation (not from agent panes)
 cortland-ctl queue retry <id> [--unsandboxed]  # review|blocked|stale → ready
 cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again
 cortland-ctl queue drop <id|stack> [--remove-worktree]

@@ -31,6 +31,33 @@ Rectangle {
     }
     property bool showOutput: false
     property bool confirmDrop: false
+    // The agent reviews it: Decide without the reviewer, behind ⋯.
+    readonly property bool agentReviewing: !readOnly && state_ === "review" && !deciding
+    // Change lead…: while anything of it is left to lead.
+    readonly property bool canChangeLead: !readOnly && state_ !== "" && state_ !== "done" && state_ !== "dropped"
+    property var leadPanes: []
+    property bool leadPanesLoaded: false
+    function openLeadPicker() {
+        leadPanes = []
+        leadPanesLoaded = false
+        leadPicker.open()
+        v.model.request({ action: "queue_lead_panes", id: it.id }, (ok, res) => {
+            leadPanesLoaded = true
+            if (!ok) { v.say(String(res), true); return }
+            leadPanes = res.panes || []
+        })
+    }
+    function setLead(pane, label) {
+        leadPicker.close()
+        const id = it.id
+        v.act("queue_set_lead", id, { pane: pane }, (res) => {
+            const asked = (res.asked || []).length
+            v.say(pane === "none"
+                  ? qsTr("%1 has no lead now: its questions come to you.").arg(res.stack || id)
+                  : asked > 0 ? qsTr("%1 now leads %2, and has its waiting question.").arg(label).arg(res.stack || id)
+                              : qsTr("%1 now leads %2.").arg(label).arg(res.stack || id), false)
+        })
+    }
 
     color: v.narrow ? appTheme.mantle : appTheme.mantle
     Rectangle { width: 1; height: parent.height; color: v.cLine; visible: !v.narrow }
@@ -150,6 +177,28 @@ Rectangle {
     }
     readonly property var checks: d.checks_results || []
 
+    // Change lead… (docs/queue.md, "Change the lead"), in the ⋯ menus.
+    component ChangeLeadItem: MenuItem {
+        id: changeLeadItem
+        text: qsTr("Change lead\u2026")
+        implicitHeight: drawer.v.px(32)
+        contentItem: Text {
+            leftPadding: drawer.v.px(4)
+            text: changeLeadItem.text
+            color: drawer.v.cText
+            font.pixelSize: drawer.v.px(13)
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            color: changeLeadItem.highlighted ? drawer.v.cLine : "transparent"
+            radius: Math.min(4, appTheme.radius)
+        }
+        ToolTip.visible: hovered
+        ToolTip.delay: 600
+        ToolTip.text: drawer.it.stack ? qsTr("Hand its stack's questions to another agent's pane, or to you")
+                                      : qsTr("Hand its questions to another agent's pane, or to you")
+        onTriggered: drawer.openLeadPicker()
+    }
     component Heading: Text {
         color: drawer.v.cSub
         font.pixelSize: drawer.v.px(12)
@@ -500,7 +549,7 @@ Rectangle {
                         primary: true
                         fill: drawer.v.cBlocked
                         onClicked: {
-                            if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
+                            if (!drawer.it.pane) { drawer.v.say(drawer.it.resumable ? qsTr("The worker's pane is gone: resume or retry it instead.") : qsTr("The worker's pane is gone: retry instead."), true); return }
                             drawer.v.goToPane(drawer.it.pane)
                         }
                     }
@@ -626,7 +675,7 @@ Rectangle {
                                              || (drawer.blockedKind === "limit" || drawer.blockedKind === "idle"
                                                  ? answer.placeholderText : "")
                                 if (!text) { answer.forceActiveFocus(); return }
-                                if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
+                                if (!drawer.it.pane) { drawer.v.say(drawer.it.resumable ? qsTr("The worker's pane is gone: resume or retry it instead.") : qsTr("The worker's pane is gone: retry instead."), true); return }
                                 const id = drawer.it.id
                                 // With the draft in the box: logged as drafted by its agent.
                                 const drafted = drawer.draftInBox ? id : ""
@@ -981,12 +1030,14 @@ Rectangle {
                         onClicked: drawer.v.sendBack(drawer.it.id, feedback) }
                     // While the agent reviews: the escape, behind a menu, as
                     // deciding early races its verdict unless it's stopped first.
+                    // Change lead… too, while anything of it is left to lead.
                     QueueButton { id: reviewMore; objectName: "queueDrawerReviewMore"; qv: drawer.v; text: "\u22ef"
-                        shown: !drawer.readOnly && drawer.state_ === "review" && !drawer.deciding
-                        onClicked: reviewMenu.popup(reviewMore, 0, reviewMore.height)
+                        shown: drawer.agentReviewing || drawer.canChangeLead
+                        onClicked: (drawer.agentReviewing ? reviewMenu : leadMenu).popup(reviewMore, 0, reviewMore.height)
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
-                        ToolTip.text: qsTr("The agent is reviewing it: its verdict comes first") }
+                        ToolTip.text: drawer.agentReviewing ? qsTr("The agent is reviewing it: its verdict comes first")
+                                                            : qsTr("More") }
                     QueueButton { qv: drawer.v; shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "done"); text: qsTr("Add fix")
                         onClicked: drawer.v.addFix(drawer.it) }
                     // draft and ready
@@ -1008,6 +1059,19 @@ Rectangle {
                     QueueButton { qv: drawer.v; text: qsTr("Go to pane")
                         shown: !!drawer.it.pane
                         onClicked: drawer.v.goToPane(drawer.it.pane) }
+                    // Its worker's session is gone, but its conversation is
+                    // known: the same worker again, where it left off.
+                    QueueButton { objectName: "queueDrawerResume"; qv: drawer.v; text: qsTr("Resume")
+                        shown: !drawer.readOnly && !!drawer.it.resumable && !drawer.it.pane
+                               && (drawer.state_ === "review" || drawer.state_ === "blocked")
+                        onClicked: {
+                            const id = drawer.it.id
+                            drawer.v.say(qsTr("Resuming %1's worker\u2026").arg(id), false)
+                            drawer.v.act("queue_resume", id, {}, () => drawer.v.say(qsTr("Resumed %1's worker in its conversation.").arg(id), false))
+                        }
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Its worker's session ended: start it again in its own conversation, worktree and sandbox") }
                     QueueButton { qv: drawer.v; text: qsTr("Retry")
                         shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "blocked")
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }
@@ -1023,6 +1087,7 @@ Rectangle {
                             drawer.v.act("queue_drop", id, {}, () => { if (drawer.v.selected === id) drawer.v.closeDrawer() })
                         } }
                 }
+                // While the agent reviews: Decide without the reviewer, and Change lead….
                 Menu {
                     id: reviewMenu
                     objectName: "queueDrawerReviewMenu"
@@ -1052,6 +1117,89 @@ Rectangle {
                         ToolTip.delay: 600
                         ToolTip.text: qsTr("Stops the reviewer (its pane closes), then Accept and Send back are yours")
                         onTriggered: drawer.v.decideWithoutReviewer(drawer.it.id)
+                    }
+                    ChangeLeadItem { objectName: "queueDrawerChangeLeadReviewing" }
+                }
+                // Otherwise: Change lead… alone.
+                Menu {
+                    id: leadMenu
+                    objectName: "queueDrawerLeadMenu"
+                    background: Rectangle {
+                        implicitWidth: drawer.v.px(220)
+                        color: appTheme.surface
+                        radius: Math.min(6, appTheme.radius)
+                        border.color: appTheme.surface0
+                    }
+                    ChangeLeadItem { objectName: "queueDrawerChangeLead" }
+                }
+                // Change lead: the agent panes that may lead (not a task's
+                // worker or reviewer), and None (questions are yours).
+                Popup {
+                    id: leadPicker
+                    objectName: "queueLeadPicker"
+                    x: reviewMore.mapToItem(parent, 0, 0).x
+                    y: reviewMore.mapToItem(parent, 0, 0).y + reviewMore.height
+                    width: Math.min(drawer.width - drawer.v.px(32), drawer.v.px(320))
+                    padding: drawer.v.px(8)
+                    modal: false
+                    focus: true
+                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                    background: Rectangle {
+                        color: appTheme.surface
+                        radius: Math.min(6, appTheme.radius)
+                        border.color: appTheme.surface0
+                    }
+                    contentItem: Column {
+                        spacing: drawer.v.px(2)
+                        Text {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: drawer.it.stack ? qsTr("Lead of its stack: its unfinished items' questions go to it first")
+                                                  : qsTr("Lead: its worker's questions go to it first")
+                            color: drawer.v.cSub
+                            font.pixelSize: drawer.v.px(12)
+                            bottomPadding: drawer.v.px(4)
+                        }
+                        Text {
+                            visible: drawer.leadPanes.length === 0
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: drawer.leadPanesLoaded ? qsTr("No other agent's pane is open.") : qsTr("Looking for agent panes\u2026")
+                            color: drawer.v.cMuted
+                            font.pixelSize: drawer.v.px(12)
+                        }
+                        Repeater {
+                            model: drawer.leadPanes.concat([{ pane: "none", label: qsTr("None"), tab: qsTr("its questions come to you") }])
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property bool current: (drawer.it.lead || "none") === modelData.pane
+                                objectName: "queueLeadChoice"
+                                width: parent.width
+                                height: drawer.v.px(30)
+                                radius: Math.min(4, appTheme.radius)
+                                color: choiceArea.containsMouse ? drawer.v.cLine : "transparent"
+                                Text {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: drawer.v.px(6)
+                                    anchors.rightMargin: drawer.v.px(6)
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                    text: (parent.current ? "\u2713 " : "") + modelData.label
+                                          + (modelData.tab ? " \u00b7 " + modelData.tab : "")
+                                    color: parent.current ? drawer.v.cSub : drawer.v.cText
+                                    font.pixelSize: drawer.v.px(13)
+                                }
+                                MouseArea {
+                                    id: choiceArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    enabled: !parent.current
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: drawer.setLead(modelData.pane, modelData.label)
+                                }
+                            }
+                        }
                     }
                 }
                 Text {
