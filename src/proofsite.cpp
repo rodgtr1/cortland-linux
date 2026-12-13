@@ -663,7 +663,10 @@ QString findScript(const QString& selector, int mode) {
   const norm = s => (s || '').replace(/\s+/g, ' ').trim();
   // An element's text without its hidden parts: innerText keeps a
   // transparent child's text, so a shown parent would "show" it.
+  // A select shows only its chosen options' labels, never the rest.
   function shownText(e) {
+    if (e.tagName === 'SELECT')
+      return Array.from(e.selectedOptions || []).map(o => o.label || o.text).join(', ');
     let out = '';
     for (const n of e.childNodes) {
       if (n.nodeType === Node.TEXT_NODE) out += n.data;
@@ -683,7 +686,9 @@ QString findScript(const QString& selector, int mode) {
     // Nothing to find: every element "includes" "" (parseSteps refuses it).
     if (!t) return {error: 'an empty "text=", with no text to find'};
     const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : shownText(e));
-    const all = Array.from(document.querySelectorAll('body, body *')).filter(visible);
+    // A select's options are found through the select, by its chosen labels.
+    const all = Array.from(document.querySelectorAll('body, body *'))
+      .filter(e => visible(e) && !(e.parentElement && e.parentElement.closest('select')));
     let c = all.filter(e => textOf(e) === t);
     if (!c.length) c = all.filter(e => textOf(e).includes(t));
     el = c.find(e => !c.some(o => o !== e && e.contains(o))) || null;
@@ -723,7 +728,10 @@ QString checkScript(const proof::Step& step) {
   const norm = s => (s || '').replace(/\s+/g, ' ').trim();
   // An element's text without its hidden parts: innerText keeps a
   // transparent child's text, so a shown parent would "show" it.
+  // A select shows only its chosen options' labels, never the rest.
   function shownText(e) {
+    if (e.tagName === 'SELECT')
+      return Array.from(e.selectedOptions || []).map(o => o.label || o.text).join(', ');
     let out = '';
     for (const n of e.childNodes) {
       if (n.nodeType === Node.TEXT_NODE) out += n.data;
@@ -744,7 +752,9 @@ QString checkScript(const proof::Step& step) {
     // Nothing to find: every element "includes" "" (parseSteps refuses it).
     if (!t) return {error: 'an empty "text=", with no text to find'};
     const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : shownText(e));
-    const all = Array.from(document.querySelectorAll('body, body *')).filter(visible);
+    // A select's options are found through the select, by its chosen labels.
+    const all = Array.from(document.querySelectorAll('body, body *'))
+      .filter(e => visible(e) && !(e.parentElement && e.parentElement.closest('select')));
     let c = all.filter(e => textOf(e) === t);
     if (!c.length) c = all.filter(e => textOf(e).includes(t));
     found = c.filter(e => !c.some(o => o !== e && e.contains(o)));

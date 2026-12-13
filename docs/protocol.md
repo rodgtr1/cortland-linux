@@ -2151,7 +2151,9 @@ select (its chosen option's value), whose value is exactly `v`, which may be
 means a box of some size, with neither the element nor an ancestor hidden,
 undisplayed or at opacity 0 (`checkVisibility`), and rendered text leaves out
 hidden descendants: a "Saved" toast in a transparent wrapper isn't shown, by
-`#toast` or by `text=Saved`. A check is retried until it
+`#toast` or by `text=Saved`. A select's rendered text is its chosen
+option labels only, so `text=Draft` doesn't find a select (or a label around
+it) where Draft is an option not chosen. A check is retried until it
 holds or the step's time is up, then fails the part with what the page had
 (`expected #name to have the value "Ada"; it has ""`, `#x is still on the
 page`). An `open` or `reload` whose document answers an HTTP error (400 or

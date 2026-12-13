@@ -7636,6 +7636,14 @@ max_auto_rounds = 3
                         "<div id=wrap style=\"opacity:0\"><span id=\"toast\">Saved</span></div>\n"
                         "<button onclick=\"document.getElementById('wrap').style.opacity = 1\">Reveal</button>\n");
         }
+        {
+            // A select inside a label, "Draft" an option not chosen.
+            QFile status(rig.repo.file("status.html"));
+            QVERIFY(status.open(QIODevice::WriteOnly));
+            status.write("<!doctype html><title>Status</title><h1>Status</h1>\n"
+                         "<label>State <select><option>Draft</option>"
+                         "<option selected>Unsaved changes</option></select></label>\n");
+        }
         QTemporaryDir cache;
         qputenv("XDG_CACHE_HOME", cache.path().toLocal8Bit());
         auto unset = qScopeGuard([] { qunsetenv("XDG_CACHE_HOME"); });
@@ -7707,7 +7715,13 @@ max_auto_rounds = 3
               // Revealed, it is.
               << parsed("[{\"open\": \"/toast.html\"}, {\"click\": \"text=Reveal\"}, "
                         "{\"expect\": \"#toast\", \"text\": \"Saved\"}]")
-              << parsed("[{\"open\": \"/toast.html\"}, {\"click\": \"text=Reveal\"}, {\"expect\": \"text=Saved\"}]");
+              << parsed("[{\"open\": \"/toast.html\"}, {\"click\": \"text=Reveal\"}, {\"expect\": \"text=Saved\"}]")
+              // text= finds a select by its chosen option's label only, not
+              // by one it could have chosen, nor through a label around it.
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"text=Draft\"}]")
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"text=Unsaved changes\"}]")
+              << parsed("[{\"open\": \"/status.html\"}, {\"expect\": \"text=Draft\"}]")
+              << parsed("[{\"open\": \"/status.html\"}, {\"expect\": \"text=Unsaved changes\"}]");
         QList<QList<proof::Step>> steps;
         for (const proof::Part& part : parts) steps << part.steps;
         QList<proof::Ran> got;
@@ -7717,8 +7731,8 @@ max_auto_rounds = 3
             done = true;
         });
         QVERIFY(QTest::qWaitFor([&] { return done; }, 120000));
-        QCOMPARE(got.size(), 22);
-        for (int i = 0; i < 22; ++i) parts[i].ran = got[i];
+        QCOMPARE(got.size(), 26);
+        for (int i = 0; i < 26; ++i) parts[i].ran = got[i];
         using E = proof::Evidence;
 
         // Kept across the reload: every expect held.
@@ -7850,6 +7864,19 @@ max_auto_rounds = 3
         QVERIFY2(got[19].note.contains("text=Saved"), qPrintable(got[19].note));
         // Revealed: both pass and verify.
         for (int i : {20, 21}) {
+            QVERIFY2(got[i].state == "passed", qPrintable(got[i].note));
+            QCOMPARE(proof::evidence(parts[i]), E::Verified);
+        }
+        // An unchosen option's label isn't shown: text=Draft finds nothing,
+        // and the card says it doesn't work. The chosen one's is, and verifies.
+        for (int i : {22, 24}) {
+            QCOMPARE(got[i].state, QStringLiteral("failed"));
+            QVERIFY2(got[i].note.contains("nothing on the page matches text=Draft"), qPrintable(got[i].note));
+            QCOMPARE(proof::evidence(parts[i]), E::Failed);
+            p.parts = {parts[i]};
+            QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Doesn't work."));
+        }
+        for (int i : {23, 25}) {
             QVERIFY2(got[i].state == "passed", qPrintable(got[i].note));
             QCOMPARE(proof::evidence(parts[i]), E::Verified);
         }
