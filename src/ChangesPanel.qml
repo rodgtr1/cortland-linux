@@ -79,10 +79,14 @@ Item {
                            || a.branch.localeCompare(b.branch, undefined, { sensitivity: "base" }))
         return out
     }
-    readonly property var mainRow: rows.find(r => r.primary) || null
+    readonly property var mainRow: mainOf(rows)
     // The selected one; null until the list has it.
     readonly property var row: rows.find(r => r.path === root) || null
-    readonly property string target: mainRow && mainRow.branch.length > 0 ? mainRow.branch : "HEAD"
+    readonly property string target: targetOf(mainRow)
+    // From a given list, for a handler that runs as `rows` changes, before
+    // mainRow and target have caught up with it.
+    function mainOf(list) { return list.find(r => r.primary) || null }
+    function targetOf(main) { return main && main.branch.length > 0 ? main.branch : "HEAD" }
     // Merging and removing need a branch of its own.
     function canFinish(r) { return !!r && !r.primary && r.branch.length > 0 }
     // The proof card's Merge it: this panel's Merge dialog for the worktree
@@ -1588,6 +1592,7 @@ Item {
     // one step, or go to its files to stage selectively.
     ThemedDialog {
         id: mergeDialog
+        objectName: "mergeDialog"
         property var row: null
         property string branch: ""
         property string message: ""
@@ -1602,11 +1607,15 @@ Item {
         property string target: ""
         // Opens at once and fills in when the status read (off the GUI
         // thread) comes back.
+        // The main checkout comes from the rows themselves: opened from
+        // onRowsChanged (the proof card's Merge it, before the list had
+        // loaded), panel.mainRow may not have caught up yet.
         function ask(r) {
+            const main = panel.mainOf(panel.rows)
             row = r
             branch = r.branch
-            primary = panel.mainRow ? panel.mainRow.path : ""
-            target = panel.target
+            primary = main ? main.path : ""
+            target = panel.targetOf(main)
             checking = true
             message = qsTr("Checking '%1'…").arg(r.branch)
             canMerge = false

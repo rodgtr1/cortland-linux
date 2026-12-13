@@ -6,6 +6,7 @@
 #include <QQuickItem>
 #include <QQmlComponent>
 #include <QQmlContext>
+#include <QQmlExpression>
 #include <QQmlEngine>
 #include <QAbstractItemModelTester>
 #include <QSignalSpy>
@@ -3339,6 +3340,94 @@ private slots:
     // it (proof::results): its own task's only, never a queue task's, and the
     // same after the window reattaches. A message from the lead, or from the
     // person, sets it aside; another worker's, or an accepted worker's, doesn't.
+    // The proof card's Merge it (Sidebar.askMerge) before the Changes panel
+    // has loaded its worktree list: the Merge dialog still targets the main
+    // checkout's branch, with the branch's commits ahead and Merge enabled
+    // (it used to read panel.mainRow before it had caught up: "into 'HEAD'").
+    void proofCardMergeItTargetsTheMainBranchBeforeTheListLoads() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            // The stubs leave the panel's other bindings undefined.
+            if (t == QtDebugMsg || t == QtInfoMsg || !msg.contains(QLatin1String(".qml:"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString repo = base + "/proj", wt = base + "/proj.worktrees/proof-fixture";
+        auto git = [&](const QString& in, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(in);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        QVERIFY(QDir().mkpath(repo));
+        QVERIFY(git(repo, {"init", "-q", "-b", "main"}));
+        QVERIFY(git(repo, {"commit", "-q", "--allow-empty", "-m", "start"}));
+        QVERIFY(git(repo, {"worktree", "add", "-q", "-b", "proof-fixture", wt}));
+        QVERIFY(git(wt, {"commit", "-q", "--allow-empty", "-m", "one"}));
+        QVERIFY(git(wt, {"commit", "-q", "--allow-empty", "-m", "two"}));
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQmlPropertyMap config, remote, stub;
+        config.insert("fontFamily", QString());
+        config.insert("sidebarTextScale", 1.0);
+        config.insert("padding", 8);
+        remote.insert("isRemote", false);
+        remote.insert("fsSupported", true);
+        WorktreeModel worktrees;
+        QQuickView window;
+        for (const char* name : {"automation", "approvals", "gitModel", "fileTree", "searchModel", "changesSelection",
+                                 "prModel", "verifyModel", "paletteHelper", "queueEvents"})
+            window.rootContext()->setContextProperty(name, &stub);
+        window.rootContext()->setContextProperty("worktreeModel", &worktrees);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("remoteHelper", &remote);
+        const QUrl url("qrc:/ChangesPanelHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\n"
+                   "Item { id: win; width: 600; height: 600\n"
+                   "  function paneStatesInside(path) { return [] }\n"
+                   "  function showPanel(id) {}\n"
+                   "  ChangesPanel { id: panel; objectName: \"panel\"; anchors.fill: parent }\n"
+                   "}",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(600, 600);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QObject* panel = root->findChild<QObject*>("panel");
+        QObject* dialog = root->findChild<QObject*>("mergeDialog");
+        QVERIFY(panel && dialog);
+        // Never shown, so the list hasn't loaded.
+        QVERIFY(worktrees.worktrees().isEmpty());
+        QCOMPARE(panel->property("rows").toList().size(), 0);
+
+        QSignalSpy checked(&worktrees, &WorktreeModel::mergeChecked);
+        QVERIFY(QMetaObject::invokeMethod(panel, "askMerge", Q_ARG(QVariant, wt)));
+        QTRY_VERIFY_WITH_TIMEOUT(dialog->property("visible").toBool(), 10000);
+        QCOMPARE(dialog->property("branch").toString(), QStringLiteral("proof-fixture"));
+        QCOMPARE(dialog->property("target").toString(), QStringLiteral("main"));
+        QCOMPARE(dialog->property("primary").toString(), repo);
+        QCOMPARE(dialog->property("title").toString(), QStringLiteral("Merge 'proof-fixture' into 'main'?"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("checking").toBool(), 10000);
+        QCOMPARE(checked.size(), 1);
+        QCOMPARE(checked.first().first().toMap().value("ahead").toInt(), 2);
+        QVERIFY2(dialog->property("message").toString().contains(QStringLiteral("(2 commits)")),
+                 qPrintable(dialog->property("message").toString()));
+        QVERIFY(dialog->property("canMerge").toBool());
+        // Merge (Dialog.Ok) is enabled.
+        QQmlExpression okEnabled(qmlContext(dialog), dialog, "standardButton(0x00000400).enabled");
+        QCOMPARE(okEnabled.evaluate().toBool(), true);
+        QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+    }
+
     void taskStatusCarriesEachWorkersProof() {
         QTemporaryDir dir;
         IpcServer server(dir.path() + "/cortland.sock");
