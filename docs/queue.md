@@ -600,12 +600,27 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   pane's current folder: a sandboxed worker could move into a folder holding
   a repository of its own, whose hooks `git worktree add` would run outside
   the sandbox.
-- **Limits:** `timeout` stops the worker (its process; the pane stays) and
-  puts the item in review with the reason; `budget_usd` does the same once
-  the worker's cost, priced from its telemetry with the rate card, crosses
-  it. Blocked items don't time out: they wait on you. An item whose file
-  sets no `timeout:` gets `[queue] timeout` (default `3h`; `0` or `off`:
-  none); its own `timeout:` always wins.
+- **Limits:** `timeout` is how long each run may spend running. It counts
+  only the worker's own time: the clock runs while the item is running, and
+  stops in checks, in review, and while blocked (waiting on the lead or on
+  you). Each new run starts it at 0: a start, a send back, a resume (yours or
+  an automatic one) and a retry. An automatic round after failed checks, or an
+  answer to a question, carries the same run on. Cortland keeps the clock on
+  the item (`ran_secs`, what this run ran before now, and `running_since`,
+  when its current stretch began), and the panel's "Running · 25m" is that
+  time. An item whose file sets no `timeout:` gets `[queue] timeout` (default
+  `3h`; `0` or `off`: none); its own `timeout:` always wins.
+- **A timeout is a pause:** past its limit, the worker's process is stopped
+  (its pane stays, to read) and the item goes to review with "timed out after
+  3h: the worker was stopped" and `timed_out: 3h`. Its conversation, worktree,
+  branch and sandbox are kept. The drawer says "Timed out after 3h" and offers
+  **Resume** (below), Accept and Drop (Send back and Retry too). Resume carries
+  on in the same conversation, the worker first reading that it was stopped at
+  the time limit and should carry on; Send back resumes it the same way and
+  then delivers your feedback. Either is a new run, with a full new limit.
+- **Budget:** `budget_usd` stops the worker the same way once its cost,
+  priced from its telemetry with the rate card, crosses it, and puts the item
+  in review with the reason.
 - **Idle without reporting:** a running item's worker whose turn ended
   without a report (and no usage limit or sandbox denial) starts an idle
   clock. Working again (`busy`/`working`), a report, a question or its exit
@@ -910,7 +925,7 @@ Send answer as usual. Nothing reaches the worker until you do.
 ## Resume
 
 A worker's session can end before it reports: Cortland restarted, its pane
-closed. When Cortland knows the worker's conversation it resumes it by itself
+closed, or it was stopped at its time limit ("Limits" above). When Cortland knows the worker's conversation it resumes it by itself
 (below); otherwise, or past `auto_resume`, its item goes to review ("the
 worker's session is gone: …"), and Retry starts over on a fresh branch, or
 **Resume** brings the same worker back where it left off.
@@ -942,14 +957,18 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   them; a retry clears them.
 - **Resume** (the drawer's button beside Retry and Drop, or `cortland-ctl queue
   resume <id>`, never from an agent's pane): for an item in review or blocked
-  whose worker's session is gone. A new worker of the same task and role, in
+  whose worker's session is gone, or that timed out (its ended pane may still
+  be on screen). A new worker of the same task and role, in
   the queue's tab, launched with its worker command's resume (`claude … --resume
   <id>`, `codex … resume <id>`, `agy … --conversation <id>`) in the item's
   worktree and branch, sandboxed as before. The first thing it reads:
   "Cortland restarted and your session ended. Carry on where you left off:
-  queue item <id>, "<title>". Report with cortland-ctl report when done." The
-  item runs again (its timeout clock starts over), and the resume goes in the
-  task file and the answers (`kind: resume`).
+  queue item <id>, "<title>". Report with cortland-ctl report when done."
+  After a timeout it reads instead "You were stopped at the queue's time limit
+  (3h for a run), and the person resumed you. Your worktree and conversation
+  are as you left them: carry on where you left off: …". The item runs again
+  (a new run: its timeout clock starts at 0), and the resume goes in the task
+  file and the answers (`kind: resume`).
 - **Its name:** the resumed worker's pane is named for the item (`q7k2m`), as
   the first one was. The previous worker's pane may still be on screen after
   its process ended; it gives the name up to the new pane (cleared there),
@@ -959,8 +978,9 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   replaces (the resume's `replaces`, the item's previous worker; never from a
   sandboxed pane). A name an unrelated live pane holds still refuses, with
   that pane's short id: "Another pane is already named "q7k2m" (#482)".
-- **Send back** to an item whose worker is gone resumes it as above, then types
-  your feedback into it, rather than refusing; a reviewer's send back too.
+- **Send back** to an item whose worker is gone, or that timed out, resumes it
+  as above, then types your feedback into it, rather than refusing; a
+  reviewer's send back too.
 - **Feedback that can't be delivered** (no worker running, and none could be
   resumed: refused up front, or the resume failed) is never dropped. Send back
   fails with why, plus "Your feedback wasn't delivered: it's kept on <id>, and

@@ -51,6 +51,7 @@ const QStringList kItemKeys = {
     QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
+    QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"),
@@ -297,6 +298,9 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("reviewer_workspace")) it.reviewerWorkspace = v;
     else if (key == QLatin1String("auto_resumes")) it.autoResumes = qMax(0, v.toInt());
     else if (key == QLatin1String("review_restarted")) it.reviewRestarted = v == QLatin1String("true");
+    else if (key == QLatin1String("running_since")) it.runningSince = v;
+    else if (key == QLatin1String("ran_secs")) it.ranSecs = qMax<qint64>(0, v.toLongLong());
+    else if (key == QLatin1String("timed_out")) it.timedOut = v;
     return true;
 }
 
@@ -361,6 +365,9 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("reviewer_workspace")) return formatString(it.reviewerWorkspace);
     if (key == QLatin1String("auto_resumes")) return it.autoResumes ? QString::number(it.autoResumes) : QString();
     if (key == QLatin1String("review_restarted")) return it.reviewRestarted ? QStringLiteral("true") : QString();
+    if (key == QLatin1String("running_since")) return formatString(it.runningSince);
+    if (key == QLatin1String("ran_secs")) return it.ranSecs ? QString::number(it.ranSecs) : QString();
+    if (key == QLatin1String("timed_out")) return formatString(it.timedOut);
     return {};
 }
 
@@ -509,7 +516,8 @@ QStringList limitAgentItem(Item& it) {
                          !it.acceptedBy.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
                          !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
-                         !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted;
+                         !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted ||
+                         !it.runningSince.isEmpty() || it.ranSecs != 0 || !it.timedOut.isEmpty();
     if (runtime) dropped << QStringLiteral("Cortland's run fields");
     const State state = it.state;
     it.state = State::Review;  // any state Retry leaves from
@@ -608,13 +616,54 @@ bool privilegedTrusted(const TrustStore& store, const QString& root, const Item&
     return false;
 }
 
-bool apply(Item& it, Event e, QString* error, const QString& reason) {
+namespace {
+QString clockText(const QDateTime& t) { return t.toUTC().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'")); }
+QDateTime clockTime(const QString& s) {
+    QDateTime t = QDateTime::fromString(s, Qt::ISODateWithMs);
+    if (!t.isValid()) t = QDateTime::fromString(s, Qt::ISODate);
+    return t;
+}
+}  // namespace
+
+qint64 runSeconds(const Item& it, const QDateTime& now) {
+    qint64 secs = it.ranSecs;
+    QDateTime since = clockTime(it.runningSince);
+    // From before the run clock: its first start is all it has.
+    if (!since.isValid() && it.runningSince.isEmpty() && it.ranSecs == 0 && it.state == State::Running)
+        since = clockTime(it.started);
+    if (since.isValid() && it.state == State::Running) secs += qMax<qint64>(0, since.secsTo(now));
+    return secs;
+}
+
+void restartRun(Item& it, const QDateTime& now) {
+    it.ranSecs = 0;
+    it.runningSince = it.state == State::Running ? clockText(now.isValid() ? now : QDateTime::currentDateTimeUtc())
+                                                 : QString();
+    it.timedOut.clear();
+}
+
+bool apply(Item& it, Event e, QString* error, const QString& reason, const QDateTime& when) {
     const Transition t = next(it.state, e, it.autoRounds);
     if (!t.ok()) {
         if (error) *error = t.error;
         return false;
     }
+    const QDateTime now = when.isValid() ? when : QDateTime::currentDateTimeUtc();
+    const State from = it.state;
+    // The run's clock: stopped as it leaves running (what it ran is kept)…
+    if (from == State::Running && *t.state != State::Running) {
+        it.ranSecs = runSeconds(it, now);
+        it.runningSince.clear();
+    }
     it.state = *t.state;
+    // …back at 0 for a new run…
+    if (e == Event::Start || e == Event::SendBack || e == Event::Resume || e == Event::Retry) {
+        it.ranSecs = 0;
+        it.runningSince.clear();
+        it.timedOut.clear();
+    }
+    // …and going again as it comes back to running.
+    if (it.state == State::Running && from != State::Running) it.runningSince = clockText(now);
     switch (e) {
     case Event::ChecksPass:
         it.checks = QStringLiteral("pass");
@@ -1426,6 +1475,9 @@ QJsonObject toJson(const Item& it, bool body) {
     put("reviewer_workspace", it.reviewerWorkspace);
     if (it.autoResumes) o[QStringLiteral("auto_resumes")] = it.autoResumes;
     if (it.reviewRestarted) o[QStringLiteral("review_restarted")] = true;
+    put("running_since", it.runningSince);
+    if (it.ranSecs) o[QStringLiteral("ran_secs")] = it.ranSecs;
+    put("timed_out", it.timedOut);
     if (reviewing(it)) o[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
     if (body) o[QStringLiteral("spec")] = it.body;
     return o;
@@ -1709,6 +1761,14 @@ QString shortWorker(const QString& command) {
         if (w.startsWith(QLatin1String("--model="))) return w.mid(8);
     return words.isEmpty() ? QString() : words.first().section(QLatin1Char('/'), -1);
 }
+
+namespace {
+QString minutesText(qint64 secs) {
+    const qint64 mins = qMax<qint64>(0, secs / 60);
+    if (mins < 60) return QStringLiteral("%1m").arg(mins);
+    return QStringLiteral("%1h %2m").arg(mins / 60).arg(mins % 60, 2, 10, QLatin1Char('0'));
+}
+}  // namespace
 
 QString elapsedText(const QString& isoStart, qint64 nowMs) {
     QDateTime start = QDateTime::fromString(isoStart, Qt::ISODateWithMs);
@@ -2004,7 +2064,14 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         const QString st = str(o, "state");
         const QString fixOf = str(o, "fix_of");
         if (st == QLatin1String("running")) {
-            const QString e = elapsedText(str(o, "started"), nowMs);
+            // This run's running time (not checks, review or waiting): its
+            // clock, else (an item from before it) since it started.
+            QString e;
+            const QDateTime since = QDateTime::fromString(str(o, "running_since"), Qt::ISODate);
+            const qint64 ran = qint64(o.value(QStringLiteral("ran_secs")).toDouble());
+            if (since.isValid() || ran > 0)
+                e = minutesText(ran + (since.isValid() ? qMax<qint64>(0, (nowMs - since.toMSecsSinceEpoch()) / 1000) : 0));
+            if (e.isEmpty()) e = elapsedText(str(o, "started"), nowMs);
             QString out = e.isEmpty() ? QStringLiteral("Running") : QStringLiteral("Running · %1").arg(e);
             // Its turn ended with background shells still running (cortlandd's "shells").
             if (const int n = o.value(QStringLiteral("shells")).toInt(); n > 0)
@@ -2018,6 +2085,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             // The agent review, once checks passed: running, or its verdict.
             // Not yours yet: no decision until its verdict lands.
             if (str(o, "agent_review") == QLatin1String("reviewing")) return QStringLiteral("Agent reviewing\u2026");
+            // Paused at its time limit: Resume carries it on.
+            if (const QString limit = str(o, "timed_out"); !limit.isEmpty())
+                return QStringLiteral("Timed out after %1").arg(limit);
             if (const QString v = verdictLabel(str(o, "verdict")); !v.isEmpty())
                 return QStringLiteral("Review · agent: %1").arg(v);
             if (checks == QLatin1String("pass")) return QStringLiteral("Review · checks pass");
@@ -2522,14 +2592,19 @@ std::optional<double> budgetUsd(const Item& it) {
     return v;
 }
 
-QString timeoutReason(const Item& it, const QDateTime& now, const QString& defaultTimeout) {
-    if (it.state != State::Running) return {};
+QString timeoutLimit(const Item& it, const QString& defaultTimeout) {
     // The item's own timeout: wins; none, [queue] timeout.
     const QString timeout = (it.timeout.trimmed().isEmpty() ? defaultTimeout : it.timeout).trimmed();
-    const auto limit = durationSeconds(timeout);
-    if (!limit) return {};
-    const QDateTime started = QDateTime::fromString(it.started, Qt::ISODate);
-    if (!started.isValid() || started.secsTo(now) < *limit) return {};
+    return durationSeconds(timeout) ? timeout : QString();
+}
+
+QString timeoutReason(const Item& it, const QDateTime& now, const QString& defaultTimeout) {
+    if (it.state != State::Running) return {};
+    const QString timeout = timeoutLimit(it, defaultTimeout);
+    if (timeout.isEmpty()) return {};
+    // Only this run's running time: not checks, review or waiting on anyone.
+    if (it.runningSince.isEmpty() && it.ranSecs == 0 && !clockTime(it.started).isValid()) return {};
+    if (runSeconds(it, now) < *durationSeconds(timeout)) return {};
     return QStringLiteral("timed out after %1: the worker was stopped").arg(timeout);
 }
 
@@ -2750,6 +2825,11 @@ QStringList resumeArgv(const QStringList& workerArgv, const QString& conversatio
 }
 
 QString resumePrompt(const Item& it) {
+    if (!it.timedOut.isEmpty())
+        return QStringLiteral("You were stopped at the queue's time limit (%1 for a run), and the person resumed you. "
+                              "Your worktree and conversation are as you left them: carry on where you left off: queue "
+                              "item %2, \"%3\". Report with cortland-ctl report when done.")
+            .arg(it.timedOut, it.id, it.title);
     return QStringLiteral("Cortland restarted and your session ended. Carry on where you left off: queue item %1, "
                           "\"%2\". Report with cortland-ctl report when done.")
         .arg(it.id, it.title);

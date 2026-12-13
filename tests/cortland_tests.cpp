@@ -7416,12 +7416,16 @@ private slots:
     // Resume beside Retry and Drop, which sends queue_resume; not resumable
     // (unknown conversation, worktree gone) or with its pane open, it's
     // hidden, and Retry and Drop are there as before.
+    // Timed out (docs/queue.md, "Limits"), its ended pane still there, it's
+    // offered too: a timeout is a pause.
     void queueDrawerResumeWhenTheWorkerIsGone() {
-        struct Case { const char* state; bool resumable; bool pane; bool shown; };
+        struct Case { const char* state; bool resumable; bool pane; bool shown; bool timedOut = false; };
         for (const Case& c : {Case{"review", true, false, true}, Case{"blocked", true, false, true},
                               Case{"review", false, false, false}, Case{"review", true, true, false},
-                              Case{"running", true, false, false}}) {
-            const QString what = QStringLiteral("%1 resumable=%2 pane=%3").arg(c.state).arg(c.resumable).arg(c.pane);
+                              Case{"running", true, false, false}, Case{"review", true, true, true, true},
+                              Case{"review", false, true, false, true}}) {
+            const QString what = QStringLiteral("%1 resumable=%2 pane=%3 timed_out=%4")
+                                     .arg(c.state).arg(c.resumable).arg(c.pane).arg(c.timedOut);
             QueueHarness h(560);
             QVERIFY(h.view);
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
@@ -7438,6 +7442,12 @@ private slots:
             if (c.resumable) q3["resumable"] = true;
             else q3["resume_note"] = "Cortland doesn't know q3's worker's conversation, so it can't resume it: retry it instead";
             if (c.pane) q3["pane"] = "p3";
+            if (c.timedOut) {
+                q3["timed_out"] = "3h";
+                q3["reason"] = "timed out after 3h: the worker was stopped";
+                q3["status"] = "Timed out after 3h";
+                q3["role"] = "review";
+            }
             stations[2] = q3;
             track["stations"] = stations;
             tracks[0] = track;
@@ -7453,7 +7463,8 @@ private slots:
             if (!c.shown) continue;
             if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty()) {
                 QTest::qWait(300);
-                h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-resume-%1.png").arg(c.state)));
+                h.window.grabWindow().save(QString(shot).replace(
+                    ".png", QStringLiteral("-resume-%1%2.png").arg(c.state, c.timedOut ? "-timed-out" : "")));
             }
             FakeQueueModel::s_actions.clear();
             h.tap(resume);

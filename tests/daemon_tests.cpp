@@ -8594,11 +8594,12 @@ private slots:
         return path;
     }
     // An item whose worker is `worker`, approved as your Mark ready does, started.
-    static bool startResumable(QueueTabRig& q, const QString& id, const QString& worker) {
+    static bool startResumable(QueueTabRig& q, const QString& id, const QString& worker, const QString& timeout = {}) {
         q.add(id);
         auto it = queue::loadItem(q.qdir, id);
         if (!it) return false;
         it->worker = worker;
+        it->timeout = timeout;
         queue::saveItem(q.qdir, *it);
         if (!queue::TrustStore().trust(q.root, *it)) return false;
         const QJsonObject started = q.start();
@@ -8657,6 +8658,70 @@ private slots:
     static bool workerGone(QueueTabRig& q, const QString& id, const QString& pane) {
         if (DaemonPty* p = q.window->byPane.value(pane)) p->closeSession();
         return QTest::qWaitFor([&] { return queue::loadItem(q.qdir, id)->state == queue::State::Review; }, 10000);
+    }
+
+    // A run that really goes past its limit is stopped, and it's a pause
+    // (docs/queue.md, "Limits"): in review, timed_out set, its conversation
+    // and worktree kept, and resumable though its ended pane is still on
+    // screen. Resume carries on in the same conversation, told it was
+    // stopped at the time limit, with a new run's clock.
+    void queueTimeoutPausesAndResumesInItsConversation() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("auto_resume = 0\n"));
+        const QString bin = fakeAgentCli(q, QStringLiteral("agy"));
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString id = QStringLiteral("qtmoa");
+        QVERIFY(startResumable(q, id, bin + QStringLiteral(" --conversation ") + conv, QStringLiteral("2s")));
+        const QString pane = q.window->byPane.keys().first();
+        const QString want = QStringLiteral("agy:") + conv;
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->workerConversation, want, 10000);
+        const QString worktree = makeWorktree(q, id);
+        QVERIFY(QTest::qWaitFor([&] { return queue::loadItem(q.qdir, id)->state == queue::State::Review; }, 20000));
+        const queue::Item stopped = *queue::loadItem(q.qdir, id);
+        QCOMPARE(stopped.timedOut, QStringLiteral("2s"));
+        QCOMPARE(stopped.reason, QStringLiteral("timed out after 2s: the worker was stopped"));
+        QCOMPARE(stopped.workerConversation, want);
+        QVERIFY(QFileInfo(worktree).isDir());
+        QVERIFY(stopped.ranSecs >= 2);
+        // Its ended pane stays on screen; it's resumable all the same.
+        QVERIFY(q.window->byPane.contains(pane));
+        if (!QTest::qWaitFor([&] { return listed(q, id).value(QStringLiteral("resumable")).toBool(); }, 10000)) {
+            const QJsonObject r = ipcWhileWindowWorks(q, {{QStringLiteral("action"), QStringLiteral("queue_resume")},
+                                                          {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+            QFAIL(QJsonDocument(r).toJson().constData());
+        }
+        QCOMPARE(listed(q, id).value(QStringLiteral("timed_out")).toString(), QStringLiteral("2s"));
+
+        const QJsonObject resumed = ipcWhileWindowWorks(q, {{QStringLiteral("action"), QStringLiteral("queue_resume")},
+                                                            {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(resumed.value(QStringLiteral("ok")).toBool(), qPrintable(resumed.value(QStringLiteral("error")).toString()));
+        const queue::Item after = *queue::loadItem(q.qdir, id);
+        QCOMPARE(after.state, queue::State::Running);
+        QVERIFY(after.timedOut.isEmpty());
+        QCOMPARE(after.ranSecs, qint64(0));
+        QVERIFY(!after.runningSince.isEmpty());
+        QCOMPARE(after.branch, stopped.branch);
+        QCOMPARE(after.worktree, stopped.worktree);
+        // The same conversation, told why it stopped.
+        const QString prompt = queue::resumePrompt(stopped);
+        QVERIFY(prompt.contains(QStringLiteral("stopped at the queue's time limit (2s for a run)")));
+        QStringList argv;
+        for (const QJsonValue& v : q.splits().last().value(QStringLiteral("command")).toArray()) argv << v.toString();
+        QCOMPARE(argv, QStringList({bin, QStringLiteral("--conversation"), conv, prompt}));
+        QTRY_VERIFY_WITH_TIMEOUT(q.rig.read(QStringLiteral("agy-args-2")).contains(prompt.toUtf8()), 10000);
+
+        // Its new run past the limit too: Send back resumes it and delivers the feedback.
+        QVERIFY(QTest::qWaitFor([&] { return queue::loadItem(q.qdir, id)->timedOut == QLatin1String("2s"); }, 20000));
+        QVERIFY(QTest::qWaitFor([&] { return listed(q, id).value(QStringLiteral("resumable")).toBool(); }, 10000));
+        const QJsonObject sent = ipcWhileWindowWorks(q, {{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                                         {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root},
+                                                         {QStringLiteral("text"), QStringLiteral("Add the empty case.")}});
+        QVERIFY2(sent.value(QStringLiteral("ok")).toBool(), qPrintable(sent.value(QStringLiteral("error")).toString()));
+        QVERIFY(sent.value(QStringLiteral("result")).toObject().value(QStringLiteral("resumed")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(q.rig.read(QStringLiteral("agy-args-3")).contains(conv.toUtf8()), 10000);
+        QTRY_VERIFY2_WITH_TIMEOUT(q.rig.read(QStringLiteral("agy-got")).contains("Add the empty case."),
+                                  q.rig.read(QStringLiteral("agy-got")).constData(), 10000);
     }
 
     // A worker's conversation is recorded once known (claude's and codex's

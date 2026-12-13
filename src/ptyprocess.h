@@ -32,6 +32,9 @@ public:
     // Terminates the child and its process group cleanly (SIGHUP, then SIGKILL
     // if still alive after a short grace). Used when closing a daemon session.
     void terminate();
+    // Whether the child has ended. terminate() reaps it itself when it goes
+    // within its grace, and then no finished() follows.
+    bool hasExited() const { return m_exited; }
     // Detaches ownership of the PTY master fd, pidfd, and child without sending
     // any signal. Used during live daemon upgrade handoff after fds have been
     // transferred over SCM_RIGHTS.

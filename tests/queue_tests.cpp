@@ -1,6 +1,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -2191,6 +2192,135 @@ private slots:
         it.timeout.clear();
         it.state = State::Blocked;  // still never while blocked
         QCOMPARE(timeoutReason(it, at.addSecs(86400), QStringLiteral("3h")), QString());
+    }
+
+    // The limit is each run's running time (qq67d: started 02:54, sent back
+    // hours later, stopped at once): past it since its first start but sent
+    // back now, it gets a full new limit.
+    void timeout_sendBackStartsAFullNewLimit() {
+        const QDateTime t0 = QDateTime::fromString(QStringLiteral("2026-12-13T02:54:00Z"), Qt::ISODate);
+        Item it = make(QStringLiteral("qq67a"), State::Ready);
+        QVERIFY(apply(it, Event::Start, nullptr, {}, t0));
+        it.started = QStringLiteral("2026-12-13T02:54:00Z");  // as the runner sets it
+        QCOMPARE(it.runningSince, QStringLiteral("2026-12-13T02:54:00Z"));
+        QVERIFY(apply(it, Event::Report, nullptr, {}, t0.addSecs(1800)));
+        QVERIFY(apply(it, Event::ChecksPass, nullptr, {}, t0.addSecs(1900)));
+        QCOMPARE(it.ranSecs, qint64(1800));
+        QVERIFY(it.runningSince.isEmpty());
+        // In review for hours: never past the limit there (it isn't running).
+        const QDateTime back = t0.addSecs(5 * 3600);
+        QVERIFY(apply(it, Event::SendBack, nullptr, {}, back));
+        QCOMPARE(it.ranSecs, qint64(0));
+        QCOMPARE(runSeconds(it, back), qint64(0));
+        QCOMPARE(timeoutReason(it, back, QStringLiteral("3h")), QString());
+        QCOMPARE(timeoutReason(it, back.addSecs(3 * 3600 - 1), QStringLiteral("3h")), QString());
+        QCOMPARE(timeoutReason(it, back.addSecs(3 * 3600), QStringLiteral("3h")),
+                 QStringLiteral("timed out after 3h: the worker was stopped"));
+        // Resume and Retry start it again too.
+        Item r = it;
+        QVERIFY(apply(r, Event::Timeout, nullptr, {}, back.addSecs(3 * 3600)));
+        QCOMPARE(r.ranSecs, qint64(3 * 3600));
+        QVERIFY(apply(r, Event::Resume, nullptr, {}, back.addSecs(4 * 3600)));
+        QCOMPARE(runSeconds(r, back.addSecs(4 * 3600 + 60)), qint64(60));
+        QVERIFY(apply(r, Event::Ask, nullptr, QStringLiteral("which?"), back.addSecs(5 * 3600)));
+        QVERIFY(apply(r, Event::Retry, nullptr, {}, back.addSecs(6 * 3600)));
+        QCOMPARE(r.ranSecs, qint64(0));
+        QVERIFY(r.runningSince.isEmpty());
+        // An automatic resume (it never leaves running) starts it again as well.
+        Item a = it;
+        restartRun(a, back.addSecs(3 * 3600 - 10));
+        QCOMPARE(timeoutReason(a, back.addSecs(3 * 3600), QStringLiteral("3h")), QString());
+        // The item's own timeout still wins over [queue] timeout.
+        it.timeout = QStringLiteral("30m");
+        QVERIFY(timeoutReason(it, back.addSecs(1800), QStringLiteral("3h")).startsWith(QStringLiteral("timed out after 30m")));
+        QCOMPARE(timeoutLimit(it, QStringLiteral("3h")), QStringLiteral("30m"));
+        it.timeout.clear();
+        QCOMPARE(timeoutLimit(it, QStringLiteral("3h")), QStringLiteral("3h"));
+        QCOMPARE(timeoutLimit(it, QStringLiteral("off")), QString());
+    }
+
+    // Time in checks, in review, or blocked (waiting on the lead or you)
+    // doesn't count; an automatic round after failed checks carries the run on.
+    void timeout_onlyRunningTimeCounts() {
+        const QDateTime t0 = QDateTime::fromString(QStringLiteral("2026-12-13T10:00:00Z"), Qt::ISODate);
+        Item it = make(QStringLiteral("qq67b"), State::Ready);
+        it.timeout = QStringLiteral("1h");
+        QVERIFY(apply(it, Event::Start, nullptr, {}, t0));
+        QVERIFY(apply(it, Event::Ask, nullptr, QStringLiteral("which API?"), t0.addSecs(600)));  // 10m run
+        QCOMPARE(runSeconds(it, t0.addSecs(9 * 3600)), qint64(600));  // blocked all night
+        QVERIFY(apply(it, Event::Answer, nullptr, {}, t0.addSecs(9 * 3600)));
+        const QDateTime a = t0.addSecs(9 * 3600);
+        QCOMPARE(runSeconds(it, a.addSecs(600)), qint64(1200));
+        QVERIFY(apply(it, Event::Report, nullptr, {}, a.addSecs(600)));            // 20m run
+        QVERIFY(apply(it, Event::ChecksFail, nullptr, {}, a.addSecs(2 * 3600)));    // checks: 2h
+        QCOMPARE(it.state, State::Running);
+        QCOMPARE(runSeconds(it, a.addSecs(2 * 3600)), qint64(1200));
+        QCOMPARE(timeoutReason(it, a.addSecs(2 * 3600 + 2399)), QString());
+        QVERIFY(!timeoutReason(it, a.addSecs(2 * 3600 + 2400)).isEmpty());  // 20m + 40m: 1h of running
+        // Written and read back.
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->runningSince, it.runningSince);
+        QCOMPARE(back->ranSecs, it.ranSecs);
+        QCOMPARE(toJson(it)["ran_secs"].toInteger(), it.ranSecs);
+        // An item from before the clock counts from its start, as before.
+        Item old = make(QStringLiteral("qq67c"), State::Running);
+        old.started = QStringLiteral("2026-12-13T10:00:00Z");
+        QCOMPARE(runSeconds(old, t0.addSecs(90)), qint64(90));
+    }
+
+    // A run that really goes past the limit is stopped, and it's a pause:
+    // its conversation, worktree and branch stay, Resume carries it on in the
+    // same conversation with a note about the limit, and a new run gets a
+    // new limit.
+    void timeout_isAPauseResumedInTheSameConversation() {
+        const QDateTime t0 = QDateTime::fromString(QStringLiteral("2026-12-13T10:00:00Z"), Qt::ISODate);
+        Item it = make(QStringLiteral("qq67d"), State::Ready, {}, QStringLiteral("queue/qq67d-x"));
+        it.title = QStringLiteral("Sort results");
+        QVERIFY(apply(it, Event::Start, nullptr, {}, t0));
+        it.task = QStringLiteral("tabcd");
+        it.workerId = QStringLiteral("tabcd.1");
+        it.worktree = QStringLiteral("/wt/qq67d");
+        it.workerConversation = QStringLiteral("claude:0f6c1a52-1b5e-4f0e-9d1c-2b6f5c7e8a90");
+        const QDateTime over = t0.addSecs(3 * 3600 + 5);
+        const QString why = timeoutReason(it, over, QStringLiteral("3h"));
+        QCOMPARE(why, QStringLiteral("timed out after 3h: the worker was stopped"));
+        QVERIFY(apply(it, Event::Timeout, nullptr, why, over));
+        it.timedOut = timeoutLimit(it, QStringLiteral("3h"));  // as cortlandd's queueStopWorker does
+        QCOMPARE(it.state, State::Review);
+        QCOMPARE(it.timedOut, QStringLiteral("3h"));
+        QCOMPARE(it.worktree, QStringLiteral("/wt/qq67d"));
+        QCOMPARE(it.workerConversation, QStringLiteral("claude:0f6c1a52-1b5e-4f0e-9d1c-2b6f5c7e8a90"));
+        QVERIFY(resumeBlocker(it, true).isEmpty());
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->timedOut, QStringLiteral("3h"));
+        QCOMPARE(toJson(it)["timed_out"].toString(), QStringLiteral("3h"));
+        // Its prompt says it was stopped at the limit; the argv resumes the same conversation.
+        const QString p = resumePrompt(it);
+        QVERIFY2(p.contains(QStringLiteral("stopped at the queue's time limit (3h for a run)")), qPrintable(p));
+        QVERIFY(p.contains(QStringLiteral("carry on where you left off: queue item qq67d, \"Sort results\"")));
+        const QStringList argv = resumeArgv({"claude"}, it.workerConversation, p);
+        QCOMPARE(launchConversation(argv), it.workerConversation);
+        // Resumed: running, a full new limit, no longer timed out.
+        const QDateTime later = over.addSecs(3600);
+        QVERIFY(apply(it, Event::Resume, nullptr, {}, later));
+        QCOMPARE(it.state, State::Running);
+        QVERIFY(it.timedOut.isEmpty());
+        QCOMPARE(it.workerConversation, QStringLiteral("claude:0f6c1a52-1b5e-4f0e-9d1c-2b6f5c7e8a90"));
+        QCOMPARE(timeoutReason(it, later.addSecs(3 * 3600 - 1), QStringLiteral("3h")), QString());
+        QVERIFY(resumePrompt(it).startsWith(QStringLiteral("Cortland restarted")));
+        // The panel says so.
+        Item shown = it;
+        QVERIFY(apply(shown, Event::Timeout, nullptr, why, later.addSecs(3 * 3600)));
+        shown.timedOut = QStringLiteral("3h");
+        const QByteArray view =
+            QJsonDocument(panelView(QJsonArray{toJson(shown)}, {}, later.addSecs(4 * 3600).toMSecsSinceEpoch())).toJson();
+        QVERIFY2(view.contains("\"status\": \"Timed out after 3h\""), view.constData());
+        // While it runs, the panel's time is this run's, not since its first start.
+        const QByteArray running =
+            QJsonDocument(panelView(QJsonArray{toJson(it)}, {}, later.addSecs(125).toMSecsSinceEpoch())).toJson();
+        QVERIFY2(running.contains("\"status\": \"Running · 2m\""), running.constData());
     }
 
     // Claude Code's footer: its background shells, or 0.

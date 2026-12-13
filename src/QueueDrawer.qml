@@ -1066,11 +1066,13 @@ Rectangle {
                     QueueButton { qv: drawer.v; text: qsTr("Go to pane")
                         shown: !!drawer.it.pane
                         onClicked: drawer.v.goToPane(drawer.it.pane) }
-                    // Its worker's session is gone, but its conversation is
-                    // known: the same worker again, where it left off.
+                    // Its worker's session is gone, or stopped at its time
+                    // limit (its ended pane still shown), but its conversation
+                    // is known: the same worker again, where it left off.
                     QueueButton { objectName: "queueDrawerResume"; qv: drawer.v; text: qsTr("Resume")
-                        shown: !drawer.readOnly && !!drawer.it.resumable && !drawer.it.pane
+                        shown: !drawer.readOnly && !!drawer.it.resumable && (!drawer.it.pane || !!drawer.it.timed_out)
                                && (drawer.state_ === "review" || drawer.state_ === "blocked")
+                        primary: !!drawer.it.timed_out
                         onClicked: {
                             const id = drawer.it.id
                             drawer.v.say(qsTr("Resuming %1's worker\u2026").arg(id), false)
@@ -1078,7 +1080,9 @@ Rectangle {
                         }
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
-                        ToolTip.text: qsTr("Its worker's session ended: start it again in its own conversation, worktree and sandbox") }
+                        ToolTip.text: drawer.it.timed_out
+                                      ? qsTr("Stopped at its time limit: carry on in its own conversation, worktree and sandbox, with a new limit")
+                                      : qsTr("Its worker's session ended: start it again in its own conversation, worktree and sandbox") }
                     QueueButton { qv: drawer.v; text: qsTr("Retry")
                         shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "blocked")
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }

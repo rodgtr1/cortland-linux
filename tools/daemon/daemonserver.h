@@ -538,7 +538,8 @@ private:
     void queueCheckIdle(const QString& root, queue::Item& item, qint64 nowMs);
     // Stops a running item's worker (its process; the pane stays to read)
     // and sends the item to review with `reason`: timeout and budget_usd.
-    void queueStopWorker(const QString& root, queue::Item& item, const QString& reason);
+    // `timedOutAfter`: the limit a timeout stopped it at (a pause Resume carries on).
+    void queueStopWorker(const QString& root, queue::Item& item, const QString& reason, const QString& timedOutAfter = {});
     // Every few seconds while items run: their timeouts, idle workers
     // (queueCheckIdle), and workers whose session is gone without an exit
     // (queueSweepGoneWorkers).

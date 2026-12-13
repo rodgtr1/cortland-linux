@@ -926,10 +926,13 @@ void DaemonServer::queueCheckIdle(const QString& root, queue::Item& item, qint64
     queueNeedsYou(root, item, pane);
 }
 
-void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const QString& reason) {
+void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const QString& reason,
+                                   const QString& timedOutAfter) {
     const QString qdir = queue::queueDir(root);
     if (item.state == queue::State::Blocked) queue::apply(item, queue::Event::Answer);
     if (!queue::apply(item, queue::Event::Timeout, nullptr, reason)) return;
+    // A timeout is a pause: its conversation, worktree and sandbox stay for Resume.
+    item.timedOut = timedOutAfter;
     queue::saveItem(qdir, item);
     QString pane;
     if (m_tasks.contains(item.task)) {
@@ -942,8 +945,22 @@ void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const
         }
     }
     // Its process ends; the pane stays, so you can read what it did.
-    if (DaemonSession* s = pane.isEmpty() ? nullptr : findSessionByPaneId(pane); s && !s->exited && s->pty)
+    if (DaemonSession* s = pane.isEmpty() ? nullptr : findSessionByPaneId(pane); s && !s->exited && s->pty) {
         s->pty->terminate();
+        // Reaped by terminate() itself, its pty sends no exit: it's told here,
+        // as its own exit would be, so its worker reads as ended and Resume or
+        // Send back can carry it on. Next turn: that may end the session.
+        if (s->pty->hasExited()) {
+            const QString sid = s->id, task = item.task, workerId = item.workerId;
+            QTimer::singleShot(0, this, [this, sid, task, workerId] {
+                const DaemonSession* x = m_sessions.value(sid, nullptr);
+                if (!x || x->exited) return;
+                onSessionExited(sid, -1);
+                if (taskboard::Worker* w = m_tasks.contains(task) ? m_tasks[task].worker(workerId) : nullptr)
+                    w->status = QStringLiteral("stopped");
+            });
+        }
+    }
     queueNeedsYou(root, item, pane);
     queueTick(root);
 }
@@ -1095,9 +1112,9 @@ void DaemonServer::queueCheckLimits() {
             if (queue::reviewerStarted(it)) anyRunning = true;  // its reviewer may go (queueSweepGoneReviewers)
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;
-            if (const QString why = queue::timeoutReason(it, nowUtc, m_config ? m_config->queueTimeout() : QString());
-                !why.isEmpty())
-                queueStopWorker(root, it, why);
+            const QString defaultTimeout = m_config ? m_config->queueTimeout() : QString();
+            if (const QString why = queue::timeoutReason(it, nowUtc, defaultTimeout); !why.isEmpty())
+                queueStopWorker(root, it, why, queue::timeoutLimit(it, defaultTimeout));
             if (it.state == queue::State::Running) queueCheckIdle(root, it, nowUtc.toMSecsSinceEpoch());
             // A question the lead has: past lead_timeout, or its pane gone, it's yours.
             if (it.state != queue::State::Blocked || it.leadAsked.isEmpty()) continue;
@@ -1542,7 +1559,11 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                 }
                 it->workerId = workerId;
                 it->started = now();
-                if (automatic) ++it->autoResumes;
+                // A new run: its time limit starts again (Resume did so already).
+                if (automatic) {
+                    queue::restartRun(*it, QDateTime::currentDateTimeUtc());
+                    ++it->autoResumes;
+                }
                 queue::saveItem(qdir, *it);
                 taskboard::Worker* w = t ? t->worker(workerId) : nullptr;
                 const QString who = w ? taskboard::label(*w) : QStringLiteral("worker");
@@ -1555,7 +1576,7 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                                     .arg(cap)
                                     .arg(it->workerConversation, argv.last())
                               : QStringLiteral("Resumed %1's worker (was %2) in its conversation %3: %4")
-                                    .arg(id, oldWorker, it->workerConversation, queue::resumePrompt(*it));
+                                    .arg(id, oldWorker, it->workerConversation, argv.last());
                 if (t) {
                     if (taskboard::Worker* old = t->worker(oldWorker); old && old->id != workerId)
                         old->status = QStringLiteral("resumed as %1").arg(workerId);

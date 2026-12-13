@@ -166,6 +166,16 @@ struct Item {
     // already (once a review; cleared when another review starts).
     int autoResumes = 0;           // auto_resumes
     bool reviewRestarted = false;  // review_restarted
+    // Added by Cortland (docs/queue.md, "Limits"): this run's clock, which
+    // only runs while the item is running. ran_secs is what it ran before
+    // its current stretch; running_since is when that stretch began (empty
+    // while it isn't running). A new run (start, send back, resume, retry)
+    // starts it at 0; time in checks, review or blocked never counts.
+    QString runningSince;  // running_since
+    qint64 ranSecs = 0;    // ran_secs
+    // The limit it was stopped at ("3h") when its run timed out: a pause,
+    // so Resume carries it on in the same conversation (cleared by a new run).
+    QString timedOut;  // timed_out
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -227,8 +237,19 @@ std::optional<ParsedStack> parseStackPlan(const QString& text, const std::functi
 // Moves the item along `event`, keeping its fields in step: ChecksPass/Fail
 // record `checks` and count the automatic round, Retry clears what the last
 // run left (branch, worktree, task, …), and Ask/Exit/Timeout/
-// DependencyChanged record `reason` (Ask: the question).
-bool apply(Item& item, Event event, QString* error = nullptr, const QString& reason = {});
+// DependencyChanged record `reason` (Ask: the question). It also keeps the
+// run's clock (runSeconds) at `now` (invalid: the current time): stopped
+// when the item leaves running, going again when it comes back, and back
+// at 0 for a new run (Start, SendBack, Resume, Retry).
+bool apply(Item& item, Event event, QString* error = nullptr, const QString& reason = {}, const QDateTime& now = {});
+
+// How long this run has been running at `now`: ran_secs plus the current
+// stretch. An item from before the clock (no running_since, ran_secs 0)
+// counts from `started`.
+qint64 runSeconds(const Item& item, const QDateTime& now);
+// A new run of an item that stays running (its gone worker resumed by
+// itself): the clock back at 0 from `now`, and no longer timed out.
+void restartRun(Item& item, const QDateTime& now);
 
 // An item an agent's pane adds (docs/queue.md, "Adding items"): the person
 // runs it, so nothing in its front matter may widen what runs. Its sandbox
@@ -644,11 +665,15 @@ QString shortReason(const QString& text, int max = 500);
 std::optional<qint64> durationSeconds(const QString& text);
 // budget_usd as a number ("10", "$7.50"); nullopt when unset or not positive.
 std::optional<double> budgetUsd(const Item& item);
-// Why a running item must stop now: past its timeout since `started`, or its
+// Why a running item must stop now: past its timeout in this run's running
+// time (runSeconds: not checks, review or blocked), or its
 // worker's cost at or over budget_usd. Empty when it may go on. An item
 // whose file sets no `timeout:` gets `defaultTimeout` ([queue] timeout;
 // empty, "0" or "off": none).
 QString timeoutReason(const Item& item, const QDateTime& now, const QString& defaultTimeout = {});
+// The limit timeoutReason applies ("3h"): the item's own, else
+// `defaultTimeout`; empty when there's none.
+QString timeoutLimit(const Item& item, const QString& defaultTimeout = {});
 QString overBudgetReason(const Item& item, double costUsd);
 // The line on a worker's screen saying it hit a usage or rate limit, or that
 // the sandbox denied something; empty when there's none. Read when its turn
