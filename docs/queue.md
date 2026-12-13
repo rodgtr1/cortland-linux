@@ -360,7 +360,17 @@ the card shows "PR #12 opened" (a tap opens it), its line says it too, Open
 PR becomes **View PR** (opens it, no push) and Dismiss becomes **Close**,
 the filled button: nothing's left to do here. If a fix accepted later moves
 the branch, it says "the branch changed since" and the button is **Push to
-PR**, which pushes and opens the same PR.
+PR**, which updates the same PR and opens it. The PR keeps its own head
+branch: Cortland looks the PR up by that branch (`gh pr view`) and checks
+it's the recorded PR, open, from origin itself (not a fork) and still onto
+the card's base, and that origin's copy of the branch is an ancestor of the
+fix; then it fast-forwards that one branch to the fix's commit, with no
+force (`pr_pushed:` records the fix's branch, and the card says the PR is
+current again). It never pushes the fix under its own name, retargets the
+PR or creates another. A failed lookup, a closed or merged PR, another PR
+on that branch, a changed base, or commits on origin the fix doesn't have
+say why and leave origin as it was. Clicking it again once the PR has the
+fix pushes nothing.
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main
