@@ -345,6 +345,7 @@ QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSess
             if (!exited && pid > 0) {
                 QFile comm(QStringLiteral("/proc/%1/comm").arg(pid));
                 if (comm.open(QIODevice::ReadOnly) && comm.readAll().trimmed() == "bwrap") isBwrap = true;
+                else if (ptyutil::isSandboxParent(pid)) isBwrap = true;
             }
             sandbox[QStringLiteral("sandbox")] = isBwrap;
         }

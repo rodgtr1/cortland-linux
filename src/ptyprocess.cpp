@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <chrono>
+#include <iterator>
 #include <thread>
 #include <poll.h>
 #include <fcntl.h>
@@ -128,6 +129,84 @@ QStringList Pty::buildEnvironment(const QStringList& base, const QStringList& ex
     return out;
 }
 
+namespace {
+
+QString g_sandboxParent;
+
+// The sandbox parent's SIGHUP/SIGTERM: the pty hung up (no daemon holds the
+// master any more) or the pane is closing. The sandbox's foreground got the
+// hangup too; give it a second to end on its own, then SIGALRM ends this
+// process and bwrap's --die-with-parent ends the whole sandbox.
+volatile sig_atomic_t g_hangupArmed = 0;
+void onSandboxParentHangup(int) {
+    if (g_hangupArmed) return;
+    g_hangupArmed = 1;
+    alarm(1);
+}
+
+} // namespace
+
+void Pty::setSandboxParent(const QString& executable) { g_sandboxParent = executable; }
+
+void Pty::runSandboxParent(char** argv) {
+    if (!argv || !argv[0]) _exit(127);
+    prctl(PR_SET_NAME, "sandbox-parent", 0, 0, 0);
+
+    // What bwrap gets is what the pane would have had without this process:
+    // the mask and dispositions as they came in.
+    sigset_t inherited;
+    sigprocmask(SIG_SETMASK, nullptr, &inherited);
+    const int quiet[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE};
+    struct sigaction saved[std::size(quiet)];
+    struct sigaction ign {};
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    // Keys typed at the terminal and job control are for the sandbox, never
+    // this process: it must not stop or die while bwrap runs.
+    for (size_t i = 0; i < std::size(quiet); ++i) sigaction(quiet[i], &ign, &saved[i]);
+    struct sigaction hup {};
+    hup.sa_handler = onSandboxParentHangup;
+    sigemptyset(&hup.sa_mask);  // no SA_RESTART: waitpid below just retries
+    struct sigaction savedHup {}, savedTerm {};
+    sigaction(SIGHUP, &hup, &savedHup);
+    sigaction(SIGTERM, &hup, &savedTerm);
+    signal(SIGALRM, SIG_DFL);
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, nullptr);
+
+    const pid_t self = getpid();
+    const pid_t child = fork();
+    if (child < 0) _exit(127);
+    if (child == 0) {
+        for (size_t i = 0; i < std::size(quiet); ++i) sigaction(quiet[i], &saved[i], nullptr);
+        sigaction(SIGHUP, &savedHup, nullptr);
+        sigaction(SIGTERM, &savedTerm, nullptr);
+        sigprocmask(SIG_SETMASK, &inherited, nullptr);
+        // Until bwrap sets its own --die-with-parent: gone with this process
+        // even in the moment before.
+        prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        if (getppid() != self) _exit(127);
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    for (;;) {
+        const pid_t r = waitpid(child, &status, 0);
+        if (r == child) break;
+        if (r < 0 && errno != EINTR) _exit(127);
+    }
+    if (WIFEXITED(status)) _exit(WEXITSTATUS(status));
+    // Ended by a signal: end the same way, so the daemon reports what it
+    // would have for bwrap itself. No core file of this process for it.
+    const int sig = WIFSIGNALED(status) ? WTERMSIG(status) : SIGKILL;
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    signal(sig, SIG_DFL);
+    sigprocmask(SIG_SETMASK, &none, nullptr);
+    kill(self, sig);
+    _exit(128 + sig);
+}
+
 Pty::Pty(QObject* parent) : PtyBackend(parent) {}
 
 Pty::~Pty() {
@@ -218,9 +297,6 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
     QList<QByteArray> argStorage;
     argStorage << shell;
     for (const QString& a : args) argStorage << a.toLocal8Bit();
-    std::vector<char*> argv;
-    for (QByteArray& a : argStorage) argv.push_back(a.data());
-    argv.push_back(nullptr);
 
     // The environment too: no setenv/putenv/getenv in the child.
     QList<QByteArray> envStorage;
@@ -236,7 +312,18 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
     for (QByteArray& e : envStorage) envp.push_back(e.data());
     envp.push_back(nullptr);
     const QByteArray home = lookup(envStorage, "HOME");
-    const QByteArray exe = resolveProgram(shell, envStorage);
+    QByteArray exe = resolveProgram(shell, envStorage);
+    // bwrap under the sandbox parent (setSandboxParent), which then runs it
+    // as argv[0] here would have.
+    if (!g_sandboxParent.isEmpty() && QFileInfo(QFile::decodeName(shell)).fileName() == QLatin1String("bwrap")) {
+        argStorage[0] = exe;
+        argStorage.prepend(kSandboxParentFlag);
+        argStorage.prepend("cortland-sandbox-parent");
+        exe = QFile::encodeName(g_sandboxParent);
+    }
+    std::vector<char*> argv;
+    for (QByteArray& a : argStorage) argv.push_back(a.data());
+    argv.push_back(nullptr);
     const QByteArray cwd = workingDirectory.toLocal8Bit();
 
     pid_t pid = forkpty(&m_fd, nullptr, nullptr, &ws);
@@ -482,13 +569,21 @@ QString processNameForPgrp(pid_t pgid, pid_t fallbackPid) {
     return QString::fromUtf8(comm.readAll()).trimmed();
 }
 
+bool isSandboxParent(pid_t pid) {
+    if (pid <= 0) return false;
+    QFile cmdline(QStringLiteral("/proc/%1/cmdline").arg(pid));
+    if (!cmdline.open(QIODevice::ReadOnly)) return false;
+    const QList<QByteArray> argv = cmdline.readAll().split('\0');
+    return argv.size() > 1 && argv.at(1) == Pty::kSandboxParentFlag;
+}
+
 pid_t shellPidForRoot(pid_t rootPid) {
     if (rootPid <= 0) return 0;
     pid_t pid = rootPid;
-    for (int depth = 0; pid > 0 && depth < 4; ++depth) {
+    for (int depth = 0; pid > 0 && depth < 5; ++depth) {
         QFile comm(QStringLiteral("/proc/%1/comm").arg(pid));
         if (!comm.open(QIODevice::ReadOnly)) return 0;
-        if (comm.readAll().trimmed() != "bwrap") return pid;
+        if (comm.readAll().trimmed() != "bwrap" && !isSandboxParent(pid)) return pid;
         QFile children(QStringLiteral("/proc/%1/task/%1/children").arg(pid));
         if (!children.open(QIODevice::ReadOnly)) return 0;
         pid = pid_t(QString::fromLatin1(children.readAll()).section(' ', 0, 0, QString::SectionSkipEmpty).toInt());

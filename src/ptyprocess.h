@@ -52,6 +52,21 @@ public:
     bool scopedToSelf() const override { return m_scoped; }
     // Whether this kernel can scope a process that way (Landlock ABI 6+).
     static bool canScopeToSelf();
+
+    // The sandbox parent (cortlandd only). bwrap runs with --die-with-parent,
+    // so whatever spawned it must stay alive as long as the sandbox: cortlandd
+    // can't, since a live-upgrade takeover replaces it. Once `executable` is
+    // set (cortlandd sets /proc/self/exe), start() runs a program named bwrap
+    // as `executable --sandbox-parent <bwrap> <args>`: a small process that
+    // stays bwrap's parent, outlives a takeover with the pane (it holds no
+    // daemon state), and exits on the pty's hangup, when the last daemon
+    // holding the master is gone, taking the sandbox with it.
+    static void setSandboxParent(const QString& executable);
+    static constexpr const char* kSandboxParentFlag = "--sandbox-parent";
+    // The sandbox parent's whole life, for main() when argv[1] is
+    // kSandboxParentFlag: `argv` is the bwrap command (argv[0] its path).
+    // Exits with bwrap's exit status, or ends by bwrap's signal.
+    [[noreturn]] static void runSandboxParent(char** argv);
     // Builds the full child environment from the caller's `environ` plus
     // TERM/COLORTERM and `extra` ("NAME=value" sets, bare "NAME" unsets).
     static QStringList buildEnvironment(const QStringList& extra);
