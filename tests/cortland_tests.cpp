@@ -2414,7 +2414,8 @@ private slots:
         QVERIFY(proof::requirementsIn("Like this:\n```\n- not a requirement\n```\n").isEmpty());
         QCOMPARE(proof::requirementsIn("```\n- in code\n```\n- real"), QStringList{"real"});
         QVERIFY(proof::covers("Dates in RFC-822 format", "dates in RFC 822"));
-        QVERIFY(proof::covers("old links", "old links keep working"));
+        // A phrase of an item isn't the item.
+        QVERIFY(!proof::covers("old links", "old links keep working"));
         QVERIFY(proof::covers("keep the old feed links working", "old links keep working"));
         QVERIFY(!proof::covers("a --json flag", "old links keep working"));
         QVERIFY(!proof::covers("links", "old links keep working"));
@@ -2449,6 +2450,49 @@ private slots:
             inv.parts = {csv, pdf};
             QCOMPARE(proof::coverage(inv.asked, inv.parts), (QList<QList<int>>{{0}, {1}}));
             QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(inv), proofcard::coverage(inv), true).text,
+                     QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
+        }
+
+        // An item inside another isn't covered by it: a verified "Cancel must
+        // not save settings" leaves "Save settings" missing, and the card
+        // says Needs a look until Save has evidence of its own.
+        {
+            proof::Proof st;
+            st.summary = "Settings";
+            st.asked = {"Save settings", "Cancel must not save settings"};
+            st.askedFrom = "request";
+            proof::Part cancel{"Cancel must not save settings", {}, "screenshot", {},
+                               {proof::Step{"open", "/settings", {}, -1}, proof::Step{"type", "Bob", "#name", -1},
+                                proof::Step{"click", "text=Cancel", {}, -1}, proof::Step{"reload", {}, {}, -1},
+                                proof::Step{"expect", "#name", {}, -1, std::nullopt, QStringLiteral("Ada")}},
+                               {}};
+            cancel.ran.state = "passed";
+            QCOMPARE(proof::evidence(cancel), proof::Evidence::Verified);
+            st.parts = {cancel};
+            QVERIFY(!proof::covers("Cancel must not save settings", "Save settings"));
+            QCOMPARE(proof::coverage(st.asked, st.parts), (QList<QList<int>>{{}, {0}}));
+            QCOMPARE(proofcard::askedList(st)[0].toMap().value("state").toString(), QStringLiteral("missing"));
+            QCOMPARE(proofcard::askedList(st)[1].toMap().value("state").toString(), QStringLiteral("verified"));
+            QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(st), proofcard::coverage(st), true).text,
+                     QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, the part verified, "
+                                    "1 of 2 things asked for has no part."));
+            // Alone on the checklist, "Save settings" isn't covered by it either.
+            QCOMPARE(proof::coverage({"Save settings"}, st.parts), (QList<QList<int>>{{}}));
+            // The reverse: "Save settings" doesn't cover a lone "Cancel must not save settings".
+            const proof::Part save{"Save settings", {}, "screenshot", {},
+                                   {proof::Step{"open", "/settings", {}, -1}, proof::Step{"type", "Bob", "#name", -1},
+                                    proof::Step{"click", "text=Save", {}, -1}, proof::Step{"reload", {}, {}, -1},
+                                    proof::Step{"expect", "#name", {}, -1, std::nullopt, QStringLiteral("Bob")}},
+                                   cancel.ran};
+            QVERIFY(!proof::covers("Save settings", "Cancel must not save settings"));
+            QCOMPARE(proof::coverage({"Cancel must not save settings"}, {save}), (QList<QList<int>>{{}}));
+            // Nor does one that drops the "not".
+            QVERIFY(!proof::covers("Cancel must save settings", "Cancel must not save settings"));
+            QVERIFY(proof::covers("cancel must never save settings, ever", "Cancel must never save settings"));
+            // Each with its own evidence: Works.
+            st.parts = {save, cancel};
+            QCOMPARE(proof::coverage(st.asked, st.parts), (QList<QList<int>>{{0}, {1}}));
+            QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(st), proofcard::coverage(st), true).text,
                      QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
         }
 

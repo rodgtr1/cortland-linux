@@ -608,6 +608,8 @@ QString plain(const QString& s) {
     out.reserve(s.size());
     bool space = false;
     for (const QChar c : s) {
+        // "don't" is one word: "dont".
+        if (c == QLatin1Char('\'') || c == QChar(0x2019)) continue;
         if (c.isLetterOrNumber()) {
             if (space && !out.isEmpty()) out += QLatin1Char(' ');
             space = false;
@@ -622,7 +624,7 @@ const QSet<QString>& stopWords() {
     static const QSet<QString> words = {
         QStringLiteral("the"),  QStringLiteral("and"),  QStringLiteral("for"),  QStringLiteral("with"),
         QStringLiteral("that"), QStringLiteral("this"), QStringLiteral("from"), QStringLiteral("into"),
-        QStringLiteral("its"),  QStringLiteral("are"),  QStringLiteral("was"),  QStringLiteral("not"),
+        QStringLiteral("its"),  QStringLiteral("are"),  QStringLiteral("was"),
         QStringLiteral("but"),  QStringLiteral("all"),  QStringLiteral("any"),  QStringLiteral("can"),
         QStringLiteral("when"), QStringLiteral("then"), QStringLiteral("make"), QStringLiteral("should"),
         QStringLiteral("have"), QStringLiteral("has"),  QStringLiteral("they"), QStringLiteral("them"),
@@ -668,21 +670,39 @@ QStringList requirementsIn(const QString& text) {
 }
 
 namespace {
-// How well an agent's `asked` matches a requirement: 2 when it holds the
-// whole requirement (on word boundaries, ignoring case and punctuation), 1
-// for a partial match (a phrase of the requirement of two words or more, or
-// every one of the requirement's words of 3 letters or more), 0 for none.
-// Partial matches never rest on "most" words: "Export invoices as CSV" shares
-// two of three with "Export invoices as PDF", and isn't it.
+// Words that turn a requirement around: "Cancel must not save settings" isn't
+// "Cancel must save settings".
+bool negates(const QString& word) {
+    static const QSet<QString> words = {
+        QStringLiteral("not"),     QStringLiteral("no"),      QStringLiteral("never"),   QStringLiteral("without"),
+        QStringLiteral("dont"),    QStringLiteral("doesnt"),  QStringLiteral("didnt"),   QStringLiteral("cant"),
+        QStringLiteral("cannot"),  QStringLiteral("shouldnt"), QStringLiteral("mustnt"), QStringLiteral("wont"),
+        QStringLiteral("isnt"),    QStringLiteral("arent"),   QStringLiteral("nor"),     QStringLiteral("none")};
+    return words.contains(word);
+}
+QStringList negations(const QString& plainText) {
+    QStringList out;
+    for (const QString& w : plainText.split(QLatin1Char(' '), Qt::SkipEmptyParts))
+        if (negates(w) && !out.contains(w)) out << w;
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// How well an agent's `asked` matches a requirement: 2 when it is the
+// requirement (equal, ignoring case and punctuation), 1 for a partial match
+// (every one of the requirement's words of 3 letters or more is in it, and
+// both say "not", "never", … alike), 0 for none. A part that only contains
+// an item ("Cancel must not save settings" holds "save settings") or shares
+// most of its words ("Export invoices as CSV" and "… as PDF") is no more
+// than partial, or nothing.
 int matchStrength(const QString& asked, const QString& requirement) {
     const QString a = plain(asked), r = plain(requirement);
     if (a.isEmpty() || r.isEmpty()) return 0;
-    const QString pa = QLatin1Char(' ') + a + QLatin1Char(' '), pr = QLatin1Char(' ') + r + QLatin1Char(' ');
-    if (pa.contains(pr)) return 2;
+    if (a == r) return 2;
+    if (negations(a) != negations(r)) return 0;
     const QStringList need = words(r);
-    const QStringList have = words(a);
-    if (pr.contains(pa) && have.size() >= std::min<qsizetype>(2, need.size())) return 1;
     if (need.isEmpty()) return 0;
+    const QStringList have = words(a);
     for (const QString& w : need)
         if (!have.contains(w)) return 0;
     return 1;
@@ -700,9 +720,9 @@ QList<QList<int>> coverage(const QStringList& asked, const QList<Part>& parts) {
             if (m == 2) exact << r;
             else if (m == 1) partial << r;
         }
-        // A part that is one item exactly covers only the items it holds
-        // whole, never another one through shared words; a partial match
-        // that fits more than one item is ambiguous and covers none.
+        // A part that is an item covers only that item, never another
+        // through shared words; a partial match that fits more than one item
+        // is ambiguous and covers none.
         const QList<int>& by = !exact.isEmpty() ? exact : partial.size() == 1 ? partial : QList<int>();
         for (int r : by) out[r] << i;
     }
