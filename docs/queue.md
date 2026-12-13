@@ -346,8 +346,8 @@ it. Drop a fix you don't want.
 Actions: **Copy branch**; **Open diff**, the whole stack against its base in
 a changes pane (on the last item's worktree if it's still there, else a
 worktree Cortland makes for the branch); **Open PR**, shown only when `gh` is
-installed, pushes the branch (`git push -u origin <branch>`, every time, so
-the PR has what the branch holds now), then opens the browser on the
+installed, pushes the accepted commit to the branch on origin (see
+"What a PR publishes" below), then opens the browser on the
 branch's open PR, or creates one onto the stack's base first (`gh pr
 create`: the stack's title, and a body listing each phase with its review
 verdict, who accepted it and its sign-off, then the fix items). The button
@@ -364,13 +364,37 @@ PR**, which updates the same PR and opens it. The PR keeps its own head
 branch: Cortland looks the PR up by that branch (`gh pr view`) and checks
 it's the recorded PR, open, from origin itself (not a fork) and still onto
 the card's base, and that origin's copy of the branch is an ancestor of the
-fix; then it fast-forwards that one branch to the fix's commit, with no
-force (`pr_pushed:` records the fix's branch, and the card says the PR is
-current again). It never pushes the fix under its own name, retargets the
+fix's accepted commit; then it fast-forwards that one branch to it, leased
+on what origin had when it checked (`pr_pushed:` records the fix's branch,
+and the card says the PR is current again). It never pushes the fix under its own name, retargets the
 PR or creates another. A failed lookup, a closed or merged PR, another PR
 on that branch, a changed base, or commits on origin the fix doesn't have
 say why and leave origin as it was. Clicking it again once the PR has the
 fix pushes nothing.
+
+**What a PR publishes.** An accept records the commit the branch had then
+(`accepted_commit:` on the item: the reviewed commit when the agent
+accepts), and only a retry clears it. Open PR and Push to PR publish that
+commit, the card's newest accepted phase or fix, never the branch as it is
+later. Before anything is pushed they check, in this repository, that the
+branch still points at exactly that commit (commits added under the same
+name since, or a rewrite, are refused: "has 2 commit(s) that weren't
+accepted … move the branch back (git branch -f …), or put them in a fix
+item and accept that"), and that every other accepted phase and fix is in
+it. An item accepted before commits were recorded, or whose branch was gone
+at the accept, has nothing to show which commit was accepted: Open PR
+refuses and says to retry it. After a push, Cortland reads origin's branch
+back and records the commit it was confirmed to have and when
+(`published_commit:`, `published_at:`, beside `pr_url:` and `pr_branch:`,
+which say which PR it is). The card's "PR opened" means that published
+commit is the accepted one, so a later accept under the same branch name
+still shows Push to PR. When origin's head branch isn't where Cortland
+published it (someone else pushed), Push to PR refuses until you've seen
+it: `queue_stack_pr` with `preview` checks everything, pushes nothing, and
+answers what it would do (`plan`, `commit`, `remote_head`, `foreign_push`);
+the push that follows passes back what the preview showed (`expect_remote`,
+`expect_commit`), and is refused, with nothing pushed, if origin's head or
+the commit to publish changed in between.
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main
@@ -691,7 +715,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `--remove-worktree`. Branches always stay.
 - **Item file:** the runner records `task`, `worker_id`, `branch`, `base`,
   `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
-  `reason`, `finished`, `worktree_note` and `accepted_by` (you or agent),
+  `reason`, `finished`, `worktree_note`, `accepted_by` (you or agent) and
+  `accepted_commit` (the commit accepted; a retry clears it),
   and the review's fields (The reviewer). `queue show` and `queue list`
   add "behind main by N" from git.
 

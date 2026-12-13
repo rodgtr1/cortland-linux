@@ -3283,6 +3283,159 @@ private slots:
         QVERIFY(!stackReadyJson(StackReady{}, {}).contains("pr_url"));
     }
 
+    // Accepted and published commits (docs/queue.md, "Push to PR"): each
+    // round-trips, files from before them (and fields nobody knows) read
+    // and rewrite as they were, they survive a reload from disk, a retry
+    // drops only what the old run accepted, and a PR is current by commit,
+    // not by a branch name that new commits can reuse.
+    void acceptedAndPublishedCommitsAreKept() {
+        const QString c1 = QStringLiteral("1111111111111111111111111111111111111111");
+        const QString c2 = QStringLiteral("2222222222222222222222222222222222222222");
+        const QString c3 = QStringLiteral("3333333333333333333333333333333333333333");
+        // Round trip.
+        Item a = make(QStringLiteral("qaaaa"), State::Done, {}, QStringLiteral("queue/qaaaa-a"));
+        a.acceptedCommit = c1;
+        a.prUrl = QStringLiteral("https://github.com/o/r/pull/5");
+        a.prBranch = a.branch;
+        a.publishedCommit = c1;
+        a.publishedAt = QStringLiteral("2026-12-13T10:00:00Z");
+        auto pa = parseItem(renderItem(a), a.id);
+        QVERIFY(pa);
+        QCOMPARE(pa->acceptedCommit, c1);
+        QCOMPARE(pa->publishedCommit, c1);
+        QCOMPARE(pa->publishedAt, a.publishedAt);
+        QJsonObject j = toJson(*pa);
+        QCOMPARE(j.value("accepted_commit").toString(), c1);
+        QCOMPARE(j.value("published_commit").toString(), c1);
+        Stack st;
+        st.id = QStringLiteral("sabcd");
+        st.title = QStringLiteral("S");
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/3");
+        st.prBranch = QStringLiteral("queue/x");
+        st.publishedCommit = c2;
+        st.publishedAt = QStringLiteral("2026-12-13T11:00:00Z");
+        auto ps = parseStackFile(renderStack(st), st.id);
+        QVERIFY(ps);
+        QCOMPARE(ps->publishedCommit, c2);
+        QCOMPARE(ps->publishedAt, st.publishedAt);
+
+        // A file from before (no such fields) with fields of a later
+        // version: it reads, with none recorded, and a rewrite keeps the
+        // unknown ones where they were.
+        const QString legacy = "---\n"
+                               "title: Old\n"
+                               "state: done\n"
+                               "branch: queue/qold-x\n"
+                               "accepted_by: you\n"
+                               "pr_url: https://github.com/o/r/pull/9\n"
+                               "pr_branch: queue/qold-x\n"
+                               "published_proof: {sig: abc}   # a later version's\n"
+                               "---\nSpec\n";
+        auto old = parseItem(legacy, "qoldd");
+        QVERIFY(old);
+        QVERIFY(old->acceptedCommit.isEmpty());
+        QVERIFY(old->publishedCommit.isEmpty());
+        QCOMPARE(renderItem(*old), legacy);
+        // Legacy card and record: compared by branch name, as before.
+        QVERIFY(looseReady(*old, {*old}, "main").prCurrent);
+        QVERIFY(looseReady(*old, {*old}, "main").commit.isEmpty());
+        old->acceptedCommit = c1;
+        const QString rewritten = renderItem(*old);
+        QVERIFY2(rewritten.contains("accepted_commit: " + c1 + "\n"), qPrintable(rewritten));
+        QVERIFY2(rewritten.contains("published_proof: {sig: abc}   # a later version's\n"), qPrintable(rewritten));
+        // A commit accepted since a legacy record: nothing proves the PR has it.
+        QVERIFY(!looseReady(*old, {*old}, "main").prCurrent);
+        const QString legacyStack = "---\ntitle: S\nitems: [qaaaa]\npr_url: https://github.com/o/r/pull/3\n"
+                                    "pr_branch: queue/x\nmerge_queue: on\n---\nIntro\n";
+        auto ls = parseStackFile(legacyStack, "sabcd");
+        QVERIFY(ls);
+        QVERIFY(ls->publishedCommit.isEmpty());
+        QCOMPARE(renderStack(*ls), legacyStack);
+        ls->publishedCommit = c2;
+        QVERIFY(renderStack(*ls).contains("merge_queue: on\n"));
+        QCOMPARE(parseStackFile(renderStack(*ls), "sabcd")->publishedCommit, c2);
+
+        // Saved and read back fresh (a restart reads only the files).
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QVERIFY(saveItem(tmp.path(), a));
+        QVERIFY(createStack(tmp.path(), st));
+        QCOMPARE(loadItem(tmp.path(), a.id)->acceptedCommit, c1);
+        QCOMPARE(loadItem(tmp.path(), a.id)->publishedCommit, c1);
+        QCOMPARE(loadStack(tmp.path(), st.id)->publishedCommit, c2);
+        QVERIFY(looseReady(*loadItem(tmp.path(), a.id), {*loadItem(tmp.path(), a.id)}, "main").prCurrent);
+
+        // A retry: what the old run accepted goes; what origin got stays,
+        // and is no longer current once the new run is accepted.
+        Item r = a;
+        r.state = State::Review;
+        QVERIFY(apply(r, Event::Retry));
+        QVERIFY(r.acceptedCommit.isEmpty());
+        QCOMPARE(r.publishedCommit, c1);
+        QCOMPARE(r.prUrl, a.prUrl);
+        // New commits under the same name: the new run's branch is called
+        // what the old one was, its accepted commit isn't the one published.
+        r.state = State::Done;
+        r.branch = a.branch;
+        r.acceptedCommit = c3;
+        StackReady rr = looseReady(r, {r}, "main");
+        QCOMPARE(rr.branch, a.branch);
+        QCOMPARE(rr.commit, c3);
+        QVERIFY(!rr.prCurrent);
+        QVERIFY(!stackReadyJson(rr, {r}).value("pr_current").toBool());
+        QCOMPARE(stackReadyJson(rr, {r}).value("published_commit").toString(), c1);
+
+        // An agent's file can't claim them.
+        Item forged = a;
+        forged.state = State::Draft;
+        const QStringList dropped = limitAgentItem(forged);
+        QVERIFY(forged.acceptedCommit.isEmpty());
+        QVERIFY(forged.publishedCommit.isEmpty());
+        QVERIFY(forged.publishedAt.isEmpty());
+        QVERIFY(dropped.contains("published_commit"));
+        QVERIFY(dropped.contains("Cortland's run fields"));
+
+        // A stack: the commit for the PR is its newest done item's, with
+        // every accepted phase and fix by id; a fix accepted later moves it.
+        Stack s2;
+        s2.id = QStringLiteral("sxxxx");
+        s2.items = {QStringLiteral("qp001"), QStringLiteral("qp002")};
+        Item p1 = make(QStringLiteral("qp001"), State::Done, {}, QStringLiteral("queue/qp001-a"));
+        p1.stack = s2.id;
+        p1.acceptedCommit = c1;
+        Item p2 = make(QStringLiteral("qp002"), State::Done, {QStringLiteral("qp001")}, QStringLiteral("queue/qp002-b"));
+        p2.stack = s2.id;
+        p2.acceptedCommit = c2;
+        StackReady sr = stackReady(s2, {p1, p2}, "main");
+        QVERIFY(sr.ready);
+        QCOMPARE(sr.commit, c2);
+        QCOMPARE(sr.commitOf, QStringLiteral("qp002"));
+        QCOMPARE(sr.accepted.value("qp001"), c1);
+        QCOMPARE(sr.accepted.value("qp002"), c2);
+        s2.prUrl = QStringLiteral("https://github.com/o/r/pull/8");
+        s2.prBranch = p2.branch;
+        s2.publishedCommit = c2;
+        QVERIFY(stackReady(s2, {p1, p2}, "main").prCurrent);
+        Item fx = make(QStringLiteral("qfx01"), State::Done, {QStringLiteral("qp002")}, QStringLiteral("queue/qfx01-f"));
+        fx.stack = s2.id;
+        fx.fixOf = p2.id;
+        fx.acceptedCommit = c3;
+        sr = stackReady(s2, {p1, p2, fx}, "main");
+        QCOMPARE(sr.commit, c3);
+        QCOMPARE(sr.accepted.value("qfx01"), c3);
+        QVERIFY(!sr.prCurrent);
+        const QJsonObject sj = stackReadyJson(sr, {p1, p2, fx});
+        QCOMPARE(sj.value("commit").toString(), c3);
+        QCOMPARE(sj.value("phases").toArray()[1].toObject().value("accepted_commit").toString(), c2);
+        QCOMPARE(sj.value("fixes").toArray()[0].toObject().value("accepted_commit").toString(), c3);
+        // Accepted without a recorded commit (its branch was gone): no commit
+        // for the PR, so it can't be passed off as current.
+        p2.acceptedCommit.clear();
+        sr = stackReady(s2, {p1, p2}, "main");
+        QVERIFY(sr.commit.isEmpty());
+        QVERIFY(!sr.prCurrent);
+    }
+
     void compareUrlForAPullRequest() {
         QCOMPARE(compareUrl("https://github.com/o/r", "main", "queue/qaaaa-a b"),
                  QStringLiteral("https://github.com/o/r/compare/main...queue/qaaaa-a%20b?expand=1"));

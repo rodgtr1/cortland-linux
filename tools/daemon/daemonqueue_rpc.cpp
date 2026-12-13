@@ -58,17 +58,108 @@ QString lastLine(const QString& err, const QString& fallback) {
     return why.isEmpty() ? fallback : why;
 }
 
+QString shortSha(const QString& sha) { return sha.isEmpty() ? QStringLiteral("nothing") : sha.left(7); }
+
+QJsonObject failWith(const QString& e) { return {{QStringLiteral("error"), e}}; }
+
+// origin's `branch` as origin has it now: its commit, empty when origin has
+// none. False, with `why`, when origin couldn't be asked or answers more
+// than one.
+bool originHead(const QString& root, const QString& branch, QString* sha, QString* why) {
+    const Git ls = git(root, {QStringLiteral("ls-remote"), QStringLiteral("--heads"), QStringLiteral("origin"),
+                              QStringLiteral("refs/heads/") + branch});
+    if (!ls.ok) {
+        *why = lastLine(ls.err, QStringLiteral("git ls-remote failed"));
+        return false;
+    }
+    const QStringList lines = ls.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    if (lines.size() > 1) {
+        *why = QStringLiteral("origin has more than one %1").arg(branch);
+        return false;
+    }
+    *sha = lines.isEmpty() ? QString() : lines.first().section(QLatin1Char('\t'), 0, 0).trimmed();
+    return true;
+}
+
+// What a PR publishes is the accepted commit (`commit`, of item `of`),
+// never the branch as it is later: checked here, in this repository, as
+// publishing starts. The commit is there, `branch` still has exactly it (no
+// commits added or rewritten under the same name since the accept), and
+// every other accepted phase and fix of the card is in it. Empty when it
+// holds, else why not and what to do.
+QString pinnedHolds(const QString& root, const QString& branch, const QString& commit, const QString& of,
+                    const QHash<QString, QString>& accepted) {
+    if (commit.isEmpty())
+        return QStringLiteral("Nothing was pushed: Cortland has no record of which commit of %1 was accepted (%2 was "
+                              "accepted before accepted commits were kept, or its branch couldn't be read then). Retry "
+                              "%2 to run it again and accept that run.")
+            .arg(branch, of);
+    if (!git(root, {QStringLiteral("cat-file"), QStringLiteral("-e"), commit + QStringLiteral("^{commit}")}).ok)
+        return QStringLiteral("Nothing was pushed: %1's accepted commit %2 isn't in this repository any more. Retry %1.")
+            .arg(of, shortSha(commit));
+    const QString tip = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                                   QStringLiteral("refs/heads/%1^{commit}").arg(branch)})
+                            .out.trimmed();
+    if (tip != commit) {
+        const bool added = !tip.isEmpty() &&
+                           git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), commit, tip}).ok;
+        if (added) {
+            const QString n = git(root, {QStringLiteral("rev-list"), QStringLiteral("--count"), commit + QStringLiteral("..") + tip})
+                                  .out.trimmed();
+            return QStringLiteral("Nothing was pushed: %1 has %2 commit(s) that weren't accepted (%3 was accepted at %4; "
+                                  "the branch is at %5 now). Publishing would pass them off as accepted: move the branch "
+                                  "back (git branch -f %1 %4), or put them in a fix item and accept that.")
+                .arg(branch, n.isEmpty() ? QStringLiteral("new") : n, of, shortSha(commit), shortSha(tip));
+        }
+        return QStringLiteral("Nothing was pushed: %1 isn't the commit %2 was accepted at any more (accepted %3; the "
+                              "branch is at %4 now: rewritten since). Move the branch back (git branch -f %1 %3), or "
+                              "retry %2.")
+            .arg(branch, of, shortSha(commit), shortSha(tip));
+    }
+    for (auto i = accepted.begin(); i != accepted.end(); ++i) {
+        if (i.key() == of || i.value() == commit) continue;
+        if (!git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), i.value(), commit}).ok)
+            return QStringLiteral("Nothing was pushed: %1's accepted commit %2 isn't in %3, so the PR wouldn't hold what "
+                                  "was accepted. Retry the phases after %1 so they build on it.")
+                .arg(i.key(), shortSha(i.value()), branch);
+    }
+    return {};
+}
+
+// What the PR's push is allowed to assume about origin, from the caller.
+struct Expect {
+    bool remote = false;   // expect_remote given (from a preview)
+    QString remoteHead;    // what origin's head had then (empty: none)
+};
+
+// After a push: origin's `branch`, read back. Its commit when it's `commit`
+// (confirmed published), else empty, with a note in `out`.
+void confirmPublished(const QString& root, const QString& branch, const QString& commit, QJsonObject& out) {
+    QString now, why;
+    if (originHead(root, branch, &now, &why) && now == commit) {
+        out[QStringLiteral("published")] = commit;
+        return;
+    }
+    out[QStringLiteral("unconfirmed")] = why.isEmpty()
+                                             ? QStringLiteral("origin's %1 is at %2 after the push, not %3")
+                                                   .arg(branch, shortSha(now), shortSha(commit))
+                                             : QStringLiteral("couldn't read %1 back from origin: %2").arg(branch, why);
+}
+
 // Push to PR (docs/queue.md, "Push to PR"): the PR Open PR opened before
-// (`url`, on its head branch `head`) gets the card's branch as it is now,
-// off the event loop. The PR is looked up by its head branch in origin's
+// (`url`, on its head branch `head`) gets the card's accepted `commit`, off
+// the event loop. The PR is looked up by its head branch in origin's
 // repository and must be the same PR, open, from that branch there (not a
 // fork's), onto `onto`; origin's head branch must be an ancestor of the
-// card's branch. Then origin's head branch alone is fast-forwarded to the
-// card's commit: no force, no other branch pushed, no PR created or
-// retargeted. Anything else answers why and leaves origin as it was.
-QJsonObject updatePr(const QString& root, const QString& branch, const QString& onto, const QString& url,
-                     const QString& head, QJsonObject out) {
-    auto fail = [](const QString& e) { return QJsonObject{{QStringLiteral("error"), e}}; };
+// commit, and still what Cortland last published there (`published`), or
+// what the preview showed (`expect`). Then origin's head branch alone is
+// fast-forwarded to the commit, leased on what origin had: no other branch
+// pushed, no PR created or retargeted. Anything else answers why and leaves
+// origin as it was. `preview`: everything checked, nothing pushed.
+QJsonObject updatePr(const QString& root, const QString& branch, const QString& commit, const QString& onto,
+                     const QString& url, const QString& head, const QString& published, const Expect& expect,
+                     bool preview, QJsonObject out) {
+    auto fail = failWith;
     const int number = queue::prNumber(url);
     if (head.isEmpty() || number <= 0)
         return fail(QStringLiteral("Can't update the PR: its record (%1) doesn't say which PR and branch it is")
@@ -103,40 +194,66 @@ QJsonObject updatePr(const QString& root, const QString& branch, const QString& 
         return fail(QStringLiteral("Can't update PR #%1: its head is no longer %2 on origin").arg(number).arg(head));
     if (const QString b = pr.value(QStringLiteral("baseRefName")).toString(); b != onto)
         return fail(QStringLiteral("Can't update PR #%1: it goes onto %2 now, not %3").arg(number).arg(b, onto));
-    // The card's commit, and origin's head branch as origin has it now.
-    const Git rev = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
-                               QStringLiteral("refs/heads/%1^{commit}").arg(branch)});
-    const QString sha = rev.out.trimmed();
-    if (!rev.ok || sha.isEmpty()) return fail(QStringLiteral("The branch %1 is gone").arg(branch));
-    const Git ls = git(root, {QStringLiteral("ls-remote"), QStringLiteral("--heads"), QStringLiteral("origin"),
-                              QStringLiteral("refs/heads/") + head});
-    if (!ls.ok)
-        return fail(QStringLiteral("Couldn't ask origin for %1: %2").arg(head, lastLine(ls.err, QStringLiteral("git ls-remote failed"))));
-    const QStringList lines = ls.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    if (lines.size() != 1)
-        return fail(lines.isEmpty() ? QStringLiteral("Can't update PR #%1: origin has no %2").arg(number).arg(head)
-                                    : QStringLiteral("Can't update PR #%1: origin has more than one %2").arg(number).arg(head));
-    const QString remote = lines.first().section(QLatin1Char('\t'), 0, 0).trimmed();
+    // Origin's head branch as origin has it now.
+    QString remote, why;
+    if (!originHead(root, head, &remote, &why))
+        return fail(why.startsWith(QLatin1String("origin has more"))
+                        ? QStringLiteral("Can't update PR #%1: %2").arg(number).arg(why)
+                        : QStringLiteral("Couldn't ask origin for %1: %2").arg(head, why));
+    if (remote.isEmpty()) return fail(QStringLiteral("Can't update PR #%1: origin has no %2").arg(number).arg(head));
+    if (expect.remote && remote != expect.remoteHead)
+        return fail(QStringLiteral("Can't update PR #%1: origin's %2 moved since the preview (it had %3, it has %4 now). "
+                                   "Nothing was pushed: preview again and check what's there.")
+                        .arg(number)
+                        .arg(head, shortSha(expect.remoteHead), shortSha(remote)));
     out[QStringLiteral("url")] = url;
     out[QStringLiteral("existing")] = true;
     out[QStringLiteral("pr_branch")] = head;
-    out[QStringLiteral("head")] = sha;
-    if (remote == sha) {
+    out[QStringLiteral("head")] = commit;
+    out[QStringLiteral("commit")] = commit;
+    out[QStringLiteral("remote_head")] = remote;
+    if (remote == commit) {
         out[QStringLiteral("pushed")] = false;  // it has it already
+        if (preview) out[QStringLiteral("preview")] = true;
+        else out[QStringLiteral("published")] = commit;  // just read from origin
+        out[QStringLiteral("plan")] = QStringLiteral("none");
         return out;
     }
-    // Only forward: what origin has must be in the card's branch.
-    if (!git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), remote, sha}).ok)
+    // Only forward: what origin has must be in the accepted commit.
+    if (!git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), remote, commit}).ok)
         return fail(QStringLiteral("Can't update PR #%1: %2 on origin has commits %3 doesn't (it was pushed to since)")
                         .arg(number)
                         .arg(head, branch));
-    // No force: should origin move meanwhile, git refuses a push that isn't
-    // a fast-forward.
-    const Git push = git(root, {QStringLiteral("push"), QStringLiteral("origin"),
-                                QStringLiteral("%1:refs/heads/%2").arg(sha, head)});
+    // Pushed to by someone else since Cortland published it: not built on
+    // unless the preview showed it and you went ahead. The preview says so.
+    const bool foreign = !published.isEmpty() && remote != published;
+    if (foreign) out[QStringLiteral("published_commit")] = published;
+    if (foreign && preview) {
+        out[QStringLiteral("foreign_push")] = true;
+        out[QStringLiteral("foreign_note")] = QStringLiteral("origin's %1 is at %2, not %3 where Cortland published it: "
+                                                             "someone else pushed to it (it's in the accepted commit)")
+                                                  .arg(head, shortSha(remote), shortSha(published));
+    }
+    if (foreign && !preview && !expect.remote)
+        return fail(QStringLiteral("Can't update PR #%1: origin's %2 is at %3, not %4 where Cortland published it: "
+                                   "someone else pushed to it. Nothing was pushed: preview the update to see what's "
+                                   "there, then push with what the preview showed.")
+                        .arg(number)
+                        .arg(head, shortSha(remote), shortSha(published)));
+    out[QStringLiteral("plan")] = QStringLiteral("update");
+    if (preview) {
+        out[QStringLiteral("preview")] = true;
+        out[QStringLiteral("pushed")] = false;
+        return out;
+    }
+    // Leased on what origin had as checked: should it move meanwhile, the
+    // push is refused (and it's a fast-forward, checked above).
+    const Git push = git(root, {QStringLiteral("push"), QStringLiteral("--force-with-lease=refs/heads/%1:%2").arg(head, remote),
+                                QStringLiteral("origin"), QStringLiteral("%1:refs/heads/%2").arg(commit, head)});
     if (!push.ok)
         return fail(QStringLiteral("Couldn't push %1 to %2: %3").arg(branch, head, lastLine(push.err, QStringLiteral("git push failed"))));
     out[QStringLiteral("pushed")] = true;
+    confirmPublished(root, head, commit, out);
     return out;
 }
 
@@ -619,7 +736,18 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         // branch is git's, so it's found off the event loop; the queue's
         // files are read once it's known.
         const QString sid = r.value(QStringLiteral("id")).toString().trimmed().toLower();
-        inBackground(this, [root] { return defaultBranch(root); }, [this, c, root, qdir, action, sid](const QString& def) {
+        // Open PR / Push to PR's preview (docs/queue.md, "Push to PR"):
+        // `preview` checks everything and pushes nothing; the push after it
+        // passes what it showed (expect_remote: origin's head then, "" for
+        // none; expect_commit: the commit to publish), and is refused if
+        // either changed meanwhile.
+        const bool preview = r.value(QStringLiteral("preview")).toBool();
+        Expect expect;
+        expect.remote = r.contains(QStringLiteral("expect_remote"));
+        expect.remoteHead = r.value(QStringLiteral("expect_remote")).toString().trimmed();
+        const QString expectCommit = r.value(QStringLiteral("expect_commit")).toString().trimmed();
+        inBackground(this, [root] { return defaultBranch(root); },
+                     [this, c, root, qdir, action, sid, preview, expect, expectCommit](const QString& def) {
             // A dismiss still lands if the caller hung up; only its reply is lost.
             auto replyC = [c](const QJsonObject& o) {
                 if (c && !c->closed()) c->reply(o);
@@ -667,9 +795,18 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             // that one, on its own head branch, and never makes another.
             const QString recUrl = loose ? loose->prUrl : st->prUrl;
             const QString recBranch = loose ? loose->prBranch : st->prBranch;
+            const QString recPublished = loose ? loose->publishedCommit : st->publishedCommit;
+            // What it publishes: the accepted commit, pinned now.
+            const QString commit = rd.commit, commitOf = rd.commitOf;
+            const QHash<QString, QString> accepted = rd.accepted;
+            if (pr && !expectCommit.isEmpty() && expectCommit != commit)
+                return failC(QStringLiteral("Nothing was pushed: the commit to publish changed since the preview (%1 then, "
+                                            "%2 now). Preview again.")
+                                 .arg(expectCommit.left(7), commit.isEmpty() ? QStringLiteral("none") : commit.left(7)));
             inBackground(
                 this,
-                [root, branch, base, def, owner, pr, title, body, recUrl, recBranch]() -> QJsonObject {
+                [root, branch, base, def, owner, pr, title, body, recUrl, recBranch, recPublished, commit, commitOf,
+                 accepted, preview, expect]() -> QJsonObject {
                     if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                     if (!pr) {
                         // Its worktree if it's still there, else one made for it.
@@ -680,6 +817,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     }
                     if (QStandardPaths::findExecutable(QStringLiteral("gh")).isEmpty())
                         return {{QStringLiteral("error"), QStringLiteral("Open PR needs the GitHub CLI (gh)")}};
+                    // The accepted commit, as this repository has it now.
+                    if (const QString why = pinnedHolds(root, branch, commit, commitOf, accepted); !why.isEmpty())
+                        return failWith(why);
                     // Where it goes, asking origin itself: never a base GitHub
                     // doesn't have, and never the default branch in place of
                     // one that's waiting (that would duplicate its PR).
@@ -690,19 +830,47 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         return {{QStringLiteral("error"), asked.isEmpty() ? onto.waits : asked}};
                     QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), onto.onto}};
                     if (!onto.note.isEmpty()) out[QStringLiteral("note")] = onto.note;
-                    if (!recUrl.isEmpty()) return updatePr(root, branch, onto.onto, recUrl, recBranch, out);
+                    if (!recUrl.isEmpty())
+                        return updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, out);
                     out[QStringLiteral("pr_branch")] = branch;
-                    // Pushed first, every time: the PR shows what the branch
-                    // holds now (a fix accepted since the last push included).
-                    // Both ends named, so push.default can't send it elsewhere.
-                    const Git push = git(root, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"),
-                                                QStringLiteral("refs/heads/%1:refs/heads/%1").arg(branch)});
-                    if (!push.ok) {
-                        const QString why = push.err.trimmed().split(QLatin1Char('\n')).last();
-                        return {{QStringLiteral("error"), QStringLiteral("Couldn't push %1: %2")
-                                                              .arg(branch, why.isEmpty() ? QStringLiteral("git push failed") : why)}};
+                    out[QStringLiteral("commit")] = commit;
+                    // Origin's branch of that name, as origin has it now.
+                    QString remote, why;
+                    if (!originHead(root, branch, &remote, &why))
+                        return failWith(QStringLiteral("Couldn't push %1: %2").arg(branch, why));
+                    out[QStringLiteral("remote_head")] = remote;
+                    if (expect.remote && remote != expect.remoteHead)
+                        return failWith(QStringLiteral("Nothing was pushed: origin's %1 moved since the preview (it had %2, "
+                                                       "it has %3 now). Preview again and check what's there.")
+                                            .arg(branch, shortSha(expect.remoteHead), shortSha(remote)));
+                    // Only forward: a branch of that name on origin already
+                    // must be in the accepted commit.
+                    if (!remote.isEmpty() && remote != commit &&
+                        !git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), remote, commit}).ok)
+                        return failWith(QStringLiteral("Couldn't push %1: origin's %1 has commits it doesn't (pushed to "
+                                                       "from elsewhere). Nothing was pushed.")
+                                            .arg(branch));
+                    out[QStringLiteral("plan")] = remote == commit ? QStringLiteral("create_pr") : QStringLiteral("push_and_create_pr");
+                    if (preview) {
+                        out[QStringLiteral("preview")] = true;
+                        out[QStringLiteral("pushed")] = false;
+                        return out;
                     }
-                    out[QStringLiteral("pushed")] = true;
+                    // The accepted commit, not the branch as it may be by now,
+                    // leased on what origin had as checked. Both ends named,
+                    // so push.default can't send it elsewhere.
+                    if (remote != commit) {
+                        const Git push = git(root, {QStringLiteral("push"),
+                                                    QStringLiteral("--force-with-lease=refs/heads/%1:%2").arg(branch, remote),
+                                                    QStringLiteral("origin"), QStringLiteral("%1:refs/heads/%2").arg(commit, branch)});
+                        if (!push.ok)
+                            return failWith(QStringLiteral("Couldn't push %1: %2")
+                                                .arg(branch, lastLine(push.err, QStringLiteral("git push failed"))));
+                        // As push -u would: the branch follows origin's.
+                        git(root, {QStringLiteral("branch"), QStringLiteral("--set-upstream-to=origin/") + branch, branch});
+                    }
+                    out[QStringLiteral("pushed")] = remote != commit;
+                    confirmPublished(root, branch, commit, out);
                     // A PR already open for the branch: that one.
                     const Git view = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), branch, QStringLiteral("--json"),
                                                QStringLiteral("url,state")});
@@ -733,23 +901,36 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     // its head branch on origin and the branch whose commit that
                     // head has: the card says "PR opened" from then on, until a
                     // fix accepted later moves the branch. Push to PR keeps the
-                    // PR and its head branch, and records the fix's branch.
+                    // PR and its head branch, and records the fix's branch. The
+                    // published commit only once origin was read back with it.
                     const QString url = res.value(QStringLiteral("url")).toString();
                     const QString head = res.value(QStringLiteral("pr_branch")).toString();
-                    if (!res.contains(QStringLiteral("error")) && !url.isEmpty() && !head.isEmpty()) {
+                    const QString published = res.value(QStringLiteral("published")).toString();
+                    if (!res.contains(QStringLiteral("error")) && !res.value(QStringLiteral("preview")).toBool() &&
+                        !url.isEmpty() && !head.isEmpty()) {
                         const QString pushed = head == branch ? QString() : branch;
+                        auto record = [&](auto& x) {
+                            // Another PR now: what the old one had says nothing of it.
+                            if (x.prUrl != url) {
+                                x.publishedCommit.clear();
+                                x.publishedAt.clear();
+                            }
+                            x.prUrl = url;
+                            x.prBranch = head;
+                            x.prPushed = pushed;
+                            if (!published.isEmpty()) {
+                                x.publishedCommit = published;
+                                x.publishedAt = now();
+                            }
+                        };
                         QString error;
                         if (isLoose) {
                             if (auto it = queue::loadItem(qdir, sid)) {
-                                it->prUrl = url;
-                                it->prBranch = head;
-                                it->prPushed = pushed;
+                                record(*it);
                                 queue::saveItem(qdir, *it, &error);
                             }
                         } else if (auto st = queue::loadStack(qdir, sid)) {
-                            st->prUrl = url;
-                            st->prBranch = head;
-                            st->prPushed = pushed;
+                            record(*st);
                             queue::saveStack(qdir, *st, &error);
                         }
                         queueChanged(root);
@@ -902,9 +1083,36 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
 
     if (action == QLatin1String("queue_accept")) {
         if (const QString e = underReview(); !e.isEmpty()) return fail(e);
-        if (const QString e = queueAcceptItem(root, it, QStringLiteral("you"), {}); !e.isEmpty()) return fail(e);
-        return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)},
-                          {QStringLiteral("branch"), it.branch}}));
+        if (const queue::Transition t = queue::next(it.state, queue::Event::Accept); !t.ok()) return fail(t.error);
+        // The commit you accept: the branch as it is now, read off the event
+        // loop, then the accept on the item as it is by then (unchanged: the
+        // same run, still in review and yours).
+        const QString iid = it.id, branch = it.branch, task = it.task;
+        inBackground(
+            this,
+            [root, branch]() -> QString {
+                if (branch.isEmpty()) return {};
+                return git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                                  QStringLiteral("refs/heads/%1^{commit}").arg(branch)})
+                    .out.trimmed();
+            },
+            [this, c, root, qdir, iid, branch, task](const QString& commit) {
+                auto answer = [c](const QJsonObject& o) {
+                    if (c && !c->closed()) c->reply(o);
+                };
+                auto cur = queue::loadItem(qdir, iid);
+                if (!cur || cur->task != task || cur->branch != branch)
+                    return answer(qFail(QStringLiteral("%1 changed while it was being accepted: look again").arg(iid)));
+                if (queue::reviewing(*cur))
+                    return answer(qFail(QStringLiteral("The agent is reviewing %1 again: wait for its verdict").arg(iid)));
+                if (const QString e = queueAcceptItem(root, *cur, QStringLiteral("you"), {}, commit); !e.isEmpty())
+                    return answer(qFail(e));
+                QJsonObject out{{QStringLiteral("id"), cur->id}, {QStringLiteral("state"), queue::stateName(cur->state)},
+                                {QStringLiteral("branch"), cur->branch}};
+                if (!commit.isEmpty()) out[QStringLiteral("accepted_commit")] = commit;
+                answer(qOk(out));
+            });
+        return;
     }
 
     if (action == QLatin1String("queue_send_back")) {

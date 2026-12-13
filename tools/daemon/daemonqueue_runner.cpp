@@ -1304,13 +1304,15 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
 
 // --- Accept and send back ---------------------------------------------------------
 
-QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, const QString& by, const QString& text) {
+QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, const QString& by, const QString& text,
+                                      const QString& commit) {
     const QString qdir = queue::queueDir(root);
     QString error;
     const QueueStackSnap readyBefore = it.stack.isEmpty() ? QueueStackSnap{} : queueStackSnap(root, it.stack);
     if (!queue::apply(it, queue::Event::Accept, &error)) return error;
     it.finished = now();
     it.acceptedBy = by == QLatin1String("you") ? QStringLiteral("you") : QStringLiteral("agent");
+    it.acceptedCommit = commit;
     if (!queue::saveItem(qdir, it, &error)) return error;
     if (m_tasks.contains(it.task)) {
         taskboard::Task& t = m_tasks[it.task];

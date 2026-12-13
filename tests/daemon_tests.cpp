@@ -5771,6 +5771,7 @@ private slots:
         it.branch = QStringLiteral("queue/qbzuv-b");
         it.base = QStringLiteral("queue/qq67d-a");
         it.acceptedBy = QStringLiteral("you");
+        it.acceptedCommit = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("queue/qbzuv-b")})).trimmed();
         QVERIFY(queue::saveItem(q.qdir, it));
 
         const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
@@ -5875,6 +5876,268 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
+    // Accepted and published commits (docs/queue.md, "What a PR publishes"):
+    // an accept keeps the branch's commit; Open PR and Push to PR publish
+    // that commit only, after checking the branch still has it (no new
+    // commits or rewrites under the same name) and that origin is as the
+    // preview showed and as Cortland last published it. What origin was
+    // confirmed to have is kept apart from which PR it is, across a
+    // restart; a later accept under the same branch name isn't current.
+    void queuePublishesOnlyTheAcceptedCommit() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString qdir = queue::queueDir(root);
+        QVERIFY(QDir().mkpath(qdir));
+        auto call = [&](const char* action, const QString& id, QJsonObject more = {}) {
+            more[QStringLiteral("action")] = QString::fromLatin1(action);
+            more[QStringLiteral("id")] = id;
+            more[QStringLiteral("cwd")] = root;
+            return rig.ipc(more);
+        };
+        auto cardOf = [&](const QString& id) {
+            const QJsonObject res = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == id)
+                    return v.toObject().value(QStringLiteral("ready")).toObject();
+            return QJsonObject();
+        };
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto commitOn = [&](const QString& parent, const QString& msg) {
+            const QString tree = sha(QStringLiteral("main^{tree}"));
+            return QString::fromUtf8(rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), parent, QStringLiteral("-m"), msg}))
+                .trimmed();
+        };
+        auto inReview = [&](const QString& id, const QString& branch, const QString& base, const QString& fixOf = {}) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("Item ") + id;
+            it.state = queue::State::Review;
+            it.branch = branch;
+            it.base = base;
+            it.fixOf = fixOf;
+            it.checks = QStringLiteral("pass");
+            return queue::saveItem(qdir, it);
+        };
+        const QString a = commitOn(QStringLiteral("main"), QStringLiteral("a"));
+        rig.git({QStringLiteral("branch"), QStringLiteral("queue/qpina-a"), a});
+        QVERIFY(inReview(QStringLiteral("qpina"), QStringLiteral("queue/qpina-a"), QStringLiteral("main")));
+
+        // Accepted: the branch's commit is kept, and the card publishes it.
+        QJsonObject res = call("queue_accept", QStringLiteral("qpina"));
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("accepted_commit")).toString(), a);
+        QCOMPARE(queue::loadItem(qdir, QStringLiteral("qpina"))->acceptedCommit, a);
+        QCOMPARE(cardOf(QStringLiteral("qpina")).value(QStringLiteral("commit")).toString(), a);
+
+        const QString bin = rig.dir.filePath(QStringLiteral("bin"));
+        rig.write(QStringLiteral("bin/gh"),
+                  "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                  "case \"$1 $2\" in\n"
+                  "  'pr view') if [ \"$3\" = queue/qpina-a ] && [ -e \"$d/pr.json\" ]; then cat \"$d/pr.json\"; exit 0; fi; "
+                  "echo 'no pull requests found' >&2; exit 1;;\n"
+                  "  'pr create') echo 'https://github.com/o/r/pull/21';;\n"
+                  "  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        const QString origin = rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        auto originRefs = [&] {
+            return QString::fromUtf8(rig.git({QStringLiteral("--git-dir"), origin, QStringLiteral("for-each-ref"),
+                                              QStringLiteral("--format=%(refname) %(objectname)")}));
+        };
+        auto originHas = [&](const QString& b) {
+            return QString::fromUtf8(rig.git({QStringLiteral("--git-dir"), origin, QStringLiteral("rev-parse"), QStringLiteral("--verify"),
+                                              QStringLiteral("--quiet"), QStringLiteral("refs/heads/") + b})).trimmed();
+        };
+        auto creates = [&] { return int(rig.read(QStringLiteral("bin/gh.log")).count("pr create")); };
+        // Refused with `says`, origin and the PR record as they were.
+        auto refused = [&](const char* what, const QString& id, const QString& says, const QJsonObject& more = {}) {
+            const QString before = originRefs();
+            const int made = creates();
+            const auto rec = queue::loadItem(qdir, id);
+            const QJsonObject r = call("queue_stack_pr", id, more);
+            if (r.value(QStringLiteral("ok")).toBool()) return QStringLiteral("%1: not refused").arg(QLatin1String(what));
+            const QString e = r.value(QStringLiteral("error")).toString();
+            if (!e.contains(says)) return QStringLiteral("%1: said %2").arg(QLatin1String(what), e);
+            if (originRefs() != before) return QStringLiteral("%1: origin changed").arg(QLatin1String(what));
+            if (creates() != made) return QStringLiteral("%1: created a PR").arg(QLatin1String(what));
+            const auto now = queue::loadItem(qdir, id);
+            if (now->prUrl != rec->prUrl || now->publishedCommit != rec->publishedCommit)
+                return QStringLiteral("%1: the record changed").arg(QLatin1String(what));
+            return QString();
+        };
+        auto check = [](const QString& why) { return why.isEmpty() ? true : (qWarning("%s", qPrintable(why)), false); };
+
+        // New commits under the same name since the accept: never published as accepted.
+        const QString a2 = commitOn(a, QStringLiteral("not accepted"));
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpina-a"), a2});
+        QVERIFY(check(refused("commits added", QStringLiteral("qpina"),
+                              QStringLiteral("queue/qpina-a has 1 commit(s) that weren't accepted (qpina was accepted at %1")
+                                  .arg(a.left(7)))));
+        // Rewritten under the same name.
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpina-a"), commitOn(QStringLiteral("main"), QStringLiteral("b"))});
+        QVERIFY(check(refused("rewritten", QStringLiteral("qpina"), QStringLiteral("rewritten since"))));
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpina-a"), a});
+        QVERIFY(originHas(QStringLiteral("queue/qpina-a")).isEmpty());
+
+        // Preview: what it would do, nothing pushed, no PR.
+        res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("preview"), true}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QJsonObject pv = res.value(QStringLiteral("result")).toObject();
+        QVERIFY(pv.value(QStringLiteral("preview")).toBool());
+        QCOMPARE(pv.value(QStringLiteral("plan")).toString(), QStringLiteral("push_and_create_pr"));
+        QCOMPARE(pv.value(QStringLiteral("commit")).toString(), a);
+        QCOMPARE(pv.value(QStringLiteral("remote_head")).toString(), QString());
+        QVERIFY(originHas(QStringLiteral("queue/qpina-a")).isEmpty());
+        QCOMPARE(creates(), 0);
+        QVERIFY(queue::loadItem(qdir, QStringLiteral("qpina"))->prUrl.isEmpty());
+        // Origin got a branch of that name between the preview and the push.
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main:refs/heads/queue/qpina-a")});
+        QVERIFY(check(refused("moved after the preview", QStringLiteral("qpina"),
+                              QStringLiteral("origin's queue/qpina-a moved since the preview"),
+                              {{QStringLiteral("expect_remote"), QString()}, {QStringLiteral("expect_commit"), a}})));
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral(":refs/heads/queue/qpina-a")});
+        // As previewed: pushed, created, and what origin has read back.
+        res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("expect_remote"), QString()}, {QStringLiteral("expect_commit"), a}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("published")).toString(), a);
+        QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), a);
+        QCOMPARE(creates(), 1);
+        {
+            const queue::Item it = *queue::loadItem(qdir, QStringLiteral("qpina"));
+            QCOMPARE(it.prUrl, QStringLiteral("https://github.com/o/r/pull/21"));
+            QCOMPARE(it.prBranch, QStringLiteral("queue/qpina-a"));
+            QCOMPARE(it.publishedCommit, a);
+            QVERIFY(!it.publishedAt.isEmpty());
+            QCOMPARE(it.acceptedCommit, a);
+        }
+        QVERIFY(cardOf(QStringLiteral("qpina")).value(QStringLiteral("pr_current")).toBool());
+
+        // A restart: a new cortlandd reads it all back from the files.
+        rig.daemon.reset();
+        QVERIFY(rig.listen());
+        {
+            const QJsonObject card = cardOf(QStringLiteral("qpina"));
+            QCOMPARE(card.value(QStringLiteral("commit")).toString(), a);
+            QCOMPARE(card.value(QStringLiteral("published_commit")).toString(), a);
+            QVERIFY(card.value(QStringLiteral("pr_current")).toBool());
+            QCOMPARE(card.value(QStringLiteral("phases")).toArray()[0].toObject().value(QStringLiteral("accepted_commit")).toString(), a);
+        }
+
+        // A fix accepted later: its commit is what Push to PR publishes.
+        const QString x = commitOn(a, QStringLiteral("fix, first half"));
+        const QString f = commitOn(x, QStringLiteral("fix"));
+        rig.git({QStringLiteral("branch"), QStringLiteral("queue/qpinf-f"), f});
+        QVERIFY(inReview(QStringLiteral("qpinf"), QStringLiteral("queue/qpinf-f"), QStringLiteral("queue/qpina-a"), QStringLiteral("qpina")));
+        res = call("queue_accept", QStringLiteral("qpinf"));
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(queue::loadItem(qdir, QStringLiteral("qpinf"))->acceptedCommit, f);
+        {
+            const QJsonObject card = cardOf(QStringLiteral("qpina"));
+            QCOMPARE(card.value(QStringLiteral("commit")).toString(), f);
+            QCOMPARE(card.value(QStringLiteral("published_commit")).toString(), a);
+            QVERIFY(!card.value(QStringLiteral("pr_current")).toBool());
+        }
+        rig.write(QStringLiteral("bin/pr.json"),
+                  "{\"url\":\"https://github.com/o/r/pull/21\",\"number\":21,\"state\":\"OPEN\","
+                  "\"headRefName\":\"queue/qpina-a\",\"baseRefName\":\"main\",\"isCrossRepository\":false}");
+        res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("preview"), true}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        pv = res.value(QStringLiteral("result")).toObject();
+        QCOMPARE(pv.value(QStringLiteral("plan")).toString(), QStringLiteral("update"));
+        QCOMPARE(pv.value(QStringLiteral("remote_head")).toString(), a);
+        QCOMPARE(pv.value(QStringLiteral("commit")).toString(), f);
+        QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), a);
+        // The head changed between the preview and the update (pushed from
+        // elsewhere, a fast-forward even): refused as previewed, and refused
+        // without a preview as someone else's push.
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), x + QStringLiteral(":refs/heads/queue/qpina-a")});
+        QVERIFY(check(refused("head changed since the preview", QStringLiteral("qpina"),
+                              QStringLiteral("Can't update PR #21: origin's queue/qpina-a moved since the preview (it had %1, it has %2 now)")
+                                  .arg(a.left(7), x.left(7)),
+                              {{QStringLiteral("expect_remote"), a}, {QStringLiteral("expect_commit"), f}})));
+        QVERIFY(check(refused("someone else pushed", QStringLiteral("qpina"),
+                              QStringLiteral("origin's queue/qpina-a is at %1, not %2 where Cortland published it")
+                                  .arg(x.left(7), a.left(7)))));
+        // The commit to publish changed since the preview: refused before any lookup.
+        QVERIFY(check(refused("commit changed since the preview", QStringLiteral("qpina"),
+                              QStringLiteral("the commit to publish changed since the preview"),
+                              {{QStringLiteral("expect_remote"), x}, {QStringLiteral("expect_commit"), a}})));
+        // Previewed again, with what's there now: pushed.
+        pv = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("preview"), true}}).value(QStringLiteral("result")).toObject();
+        QCOMPARE(pv.value(QStringLiteral("remote_head")).toString(), x);
+        QVERIFY(pv.value(QStringLiteral("foreign_push")).toBool());
+        QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), x);
+        res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("expect_remote"), x}, {QStringLiteral("expect_commit"), f}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QVERIFY(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
+        QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), f);
+        QVERIFY(originHas(QStringLiteral("queue/qpinf-f")).isEmpty());
+        QCOMPARE(creates(), 1);
+        {
+            const queue::Item it = *queue::loadItem(qdir, QStringLiteral("qpina"));
+            QCOMPARE(it.prUrl, QStringLiteral("https://github.com/o/r/pull/21"));
+            QCOMPARE(it.prBranch, QStringLiteral("queue/qpina-a"));
+            QCOMPARE(it.prPushed, QStringLiteral("queue/qpinf-f"));
+            QCOMPARE(it.publishedCommit, f);
+        }
+        QVERIFY(cardOf(QStringLiteral("qpina")).value(QStringLiteral("pr_current")).toBool());
+
+        // The fix run again under the same branch name, with new commits,
+        // and accepted: not what the PR has, though the name is the same.
+        const QString g = commitOn(f, QStringLiteral("fix, again"));
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpinf-f"), g});
+        {
+            queue::Item fix = *queue::loadItem(qdir, QStringLiteral("qpinf"));
+            fix.state = queue::State::Review;
+            QVERIFY(queue::apply(fix, queue::Event::Retry));
+            QVERIFY(fix.acceptedCommit.isEmpty());
+            fix.state = queue::State::Review;
+            fix.branch = QStringLiteral("queue/qpinf-f");
+            fix.base = QStringLiteral("queue/qpina-a");
+            fix.checks = QStringLiteral("pass");
+            QVERIFY(queue::saveItem(qdir, fix));
+        }
+        QVERIFY(call("queue_accept", QStringLiteral("qpinf")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadItem(qdir, QStringLiteral("qpinf"))->acceptedCommit, g);
+        {
+            const QJsonObject card = cardOf(QStringLiteral("qpina"));
+            QCOMPARE(card.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qpinf-f"));
+            QCOMPARE(card.value(QStringLiteral("commit")).toString(), g);
+            QVERIFY(!card.value(QStringLiteral("pr_current")).toBool());
+        }
+
+        // Accepted with nothing to show which commit (from before they were
+        // kept): refused, with what to do.
+        const QString l = commitOn(QStringLiteral("main"), QStringLiteral("legacy"));
+        rig.git({QStringLiteral("branch"), QStringLiteral("queue/qlegc-l"), l});
+        {
+            queue::Item legacy;
+            legacy.id = QStringLiteral("qlegc");
+            legacy.title = QStringLiteral("Legacy");
+            legacy.state = queue::State::Done;
+            legacy.branch = QStringLiteral("queue/qlegc-l");
+            legacy.base = QStringLiteral("main");
+            legacy.acceptedBy = QStringLiteral("you");
+            QVERIFY(queue::saveItem(qdir, legacy));
+        }
+        QVERIFY(check(refused("no accepted commit", QStringLiteral("qlegc"),
+                              QStringLiteral("Cortland has no record of which commit of queue/qlegc-l was accepted"))));
+        QVERIFY(check(refused("no accepted commit, preview", QStringLiteral("qlegc"), QStringLiteral("Retry qlegc"),
+                              {{QStringLiteral("preview"), true}})));
+        QVERIFY(originHas(QStringLiteral("queue/qlegc-l")).isEmpty());
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
     // Stack ready (docs/queue.md): accepting a stack's last phase raises one
     // stack_ready needs event and queue_list's stacks[].ready (each phase's
     // sign-off and who accepted it, the fix items, the branch for one PR);
@@ -5917,6 +6180,7 @@ private slots:
         QVERIFY(!ipc("queue_stack_pr", QStringLiteral("qlone")).value(QStringLiteral("ok")).toBool());
         it.state = queue::State::Done;
         it.acceptedBy = QStringLiteral("you");
+        it.acceptedCommit = c;
         QVERIFY(queue::saveItem(q.qdir, it));
         QJsonObject card = looseOf();
         QVERIFY(card.value(QStringLiteral("loose")).toBool());
@@ -5975,6 +6239,7 @@ private slots:
         fix.branch = QStringLiteral("queue/qlfix-f");
         fix.base = QStringLiteral("queue/qlone-x");
         fix.acceptedBy = QStringLiteral("you");
+        fix.acceptedCommit = fc;
         QVERIFY(queue::saveItem(q.qdir, fix));
         {
             const QJsonObject r = looseOf().value(QStringLiteral("ready")).toObject();
@@ -6369,6 +6634,9 @@ private slots:
         QCOMPARE(ready[0].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
         QCOMPARE(ready[0].value(QStringLiteral("base")).toString(), QStringLiteral("main"));
         QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qsrab"))->acceptedBy, QStringLiteral("you"));
+        // The phase's commit as you accepted it, kept.
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qsrab"))->acceptedCommit,
+                 QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("queue/qsrab-b")})).trimmed());
 
         QJsonObject r = readyOf();
         QCOMPARE(r.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
@@ -6454,6 +6722,7 @@ private slots:
         QCOMPARE(queue::loadStack(q.qdir, st.id)->prUrl, QStringLiteral("https://github.com/o/r/pull/7"));
         QCOMPARE(queue::loadStack(q.qdir, st.id)->prBranch, QStringLiteral("queue/qsrab-b"));
         QVERIFY(queue::loadStack(q.qdir, st.id)->prPushed.isEmpty());
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->publishedCommit, sha(QStringLiteral("queue/qsrab-b")));
         QVERIFY(readyOf().value(QStringLiteral("pr_current")).toBool());
         QCOMPARE(readyOf().value(QStringLiteral("pr_number")).toInt(), 7);
         {
@@ -6579,6 +6848,8 @@ private slots:
             QCOMPARE(kept.prUrl, QStringLiteral("https://github.com/o/r/pull/7"));
             QCOMPARE(kept.prBranch, QStringLiteral("queue/qsrab-b"));
             QCOMPARE(kept.prPushed, QStringLiteral("queue/qsrfx-f"));
+            QCOMPARE(kept.publishedCommit, fixSha);
+            QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qsrfx"))->acceptedCommit, fixSha);
         }
         r = readyOf();
         QVERIFY(r.value(QStringLiteral("pr_current")).toBool());

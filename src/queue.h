@@ -130,6 +130,13 @@ struct Item {
     QString reviewTree;  // review_tree
     // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
     QString acceptedBy;  // accepted_by
+    // accepted_commit: the commit its branch had when it was accepted (the
+    // one reviewed, for the agent's accept), set once by the accept and
+    // never moved after it; a retry clears it (a new run accepts its own).
+    // A PR publishes this commit, never the branch as it is later, so
+    // commits added to the branch since are never passed off as accepted.
+    // Empty on items accepted before it was kept, or whose branch was gone.
+    QString acceptedCommit;
     QString prDismissed; // pr_dismissed: the branch whose Ready for PR card (a loose item) you dismissed
     // pr_url, pr_branch: the PR its Ready for PR card's Open PR opened, and
     // the branch it pushed then: the PR's head on origin, which it keeps.
@@ -139,6 +146,12 @@ struct Item {
     QString prUrl;
     QString prBranch;
     QString prPushed;
+    // published_commit, published_at: the commit origin's PR head branch was
+    // confirmed to have (read back from origin after Open PR or Push to PR),
+    // and when: what the PR shows, apart from which PR it is (pr_url,
+    // pr_branch). Kept across a retry, as a record of what origin got.
+    QString publishedCommit;
+    QString publishedAt;
     // The lead (docs/queue.md, "The lead"): the planning agent's pane that
     // answers the worker's questions first. Set by queue add from an agent's
     // pane, or by front matter (a pane id or name; "none": no lead).
@@ -198,6 +211,8 @@ struct Stack {
     QString prUrl;
     QString prBranch;
     QString prPushed;
+    QString publishedCommit;  // published_commit, published_at: as on a loose item
+    QString publishedAt;
     QString lead;       // the stack's lead: its plan's lead, else the pane that added it
     QString leadConversation;  // lead_conversation: its agent conversation, as on each item
     QString leadWorkspace;     // lead_workspace: a sandboxed lead's workspace, likewise
@@ -537,7 +552,16 @@ struct StackReady {
     QStringList openFixes;   // those not done: not on `branch` yet
     bool dismissed = false;  // you dismissed the card for this branch
     QString prUrl;           // the PR Open PR opened for it, if any
-    bool prCurrent = false;  // that PR was pushed with `branch` as it is now
+    // The commit a PR gets: the accepted_commit of `commitOf` (the item
+    // whose branch `branch` is); empty when that item has none recorded.
+    QString commit;
+    QString commitOf;
+    // Each done phase's and fix's accepted commit, by id (those recorded).
+    QHash<QString, QString> accepted;
+    QString publishedCommit;  // the commit origin's PR head was confirmed to have
+    // That PR has `commit` (published_commit is it); for a record and card
+    // from before commits were kept, its pushed branch is `branch`.
+    bool prCurrent = false;
 };
 // The stack's items are those it lists, then any other item naming it; a fix
 // item is one whose fix_of is in the stack. Items in no stack never count.
