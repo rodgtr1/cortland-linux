@@ -44,7 +44,11 @@ the full planning interview below. Three steps:
 
 1. **Draft it from the conversation.** Title, spec, done when, and one item or a few
    phases, written as in "Writing the spec" below. Read whatever code you need to make
-   the spec stand on its own; the worker won't see this conversation.
+   the spec stand on its own; the worker won't see this conversation. Split it as in
+   planning step 2 ("One change or several steps"): several related items from one
+   conversation are one proposal with `stack: true`, not separate proposals or one
+   `queue add` each. Work that touches what an open item is changing (check
+   `cortland-ctl queue list`) goes `after:` that item, not loose.
 2. **Ask only what the conversation didn't settle**, in one short message, each
    question with your proposed answer so the person can reply "yes" or fix one. Usually
    one to three of these, and none if nothing is open:
@@ -81,7 +85,14 @@ proposed answer, so the person can reply "yes" or change only one:
    this in 2 phases: the query layer first, then the UI, so each is small enough to
    review in one sitting and the first is checked before the second builds on it." One
    reviewable change is one item; more than a reviewer can read in one sitting is a
-   stack.
+   stack. Several small pieces split by how related they are:
+   - *Independent* (different files, either could ship alone, order doesn't matter):
+     separate items, which can run side by side.
+   - *Related* (the same files, the same problem, or one needs the other): a stack,
+     foundation first. Say why: separate items on the same files conflict, and a later
+     one can build on code an earlier one is changing.
+   - *Related and small enough to review in one sitting*: one item.
+   - Unsure which: ask the person which they'd prefer.
 3. **Where it starts.** "Start from main, or on top of q7k2m (not merged yet), which
    this needs?" Look at `cortland-ctl queue list` for unfinished work it builds on.
    Starting on top (`after: [q7k2m]`) lets it use that work before it's merged; it then
@@ -114,7 +125,8 @@ line (once each, not every time):
 - **track**: how the queue panel draws a stack: a line with a station per phase, in the
   order they run.
 
-**It always ends with `cortland-ctl queue propose`, never `queue add`.** Then tell the
+**It always ends with `cortland-ctl queue propose`, never `queue add`**. Related
+pieces are one proposal with `stack: true`, not one per piece. Then tell the
 person the plan is waiting as a preview at the top of their queue panel (the Queue
 icon in the sidebar), where they pick the worker, reviewer and how hands-off, and click
 Add, Change or Discard. Nothing is queued until they click Add.
@@ -314,7 +326,10 @@ again, the item goes to the person.
   tests included. So does a reviewer's `--fix-of` item.
 
   It's a draft at the end of that item's stack, for the person to mark ready. Mention
-  it in your report.
+  it in your report. The same rule as planning step 2 decides which item it's a fix
+  of: one that touches what an open item is changing is `--fix-of` that item, so it
+  runs after it rather than loose beside it. Related fixes small enough to review in
+  one sitting are one fix item, not several.
 - **The sandbox denies something** you need (a read-only file system, permission
   denied, no network, a path that isn't there): don't work around it. Ask with the
   reason first: `cortland-ctl ask "sandbox denied: <the path or command, and why you
