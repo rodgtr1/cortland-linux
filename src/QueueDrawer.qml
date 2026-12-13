@@ -1011,7 +1011,10 @@ Rectangle {
                     QueueButton { qv: drawer.v; text: qsTr("Retry")
                         shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "blocked")
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }
-                    QueueButton { qv: drawer.v; text: drawer.confirmDrop ? qsTr("Drop it") : qsTr("Drop"); danger: true
+                    // Two taps: Drop, then Drop it (within 3 s). As wide as
+                    // Drop it from the start, so it stays under the second tap.
+                    QueueButton { objectName: "queueDrawerDrop"; qv: drawer.v; text: drawer.confirmDrop ? qsTr("Drop it") : qsTr("Drop"); danger: true
+                        reserveText: qsTr("Drop it")
                         shown: !drawer.readOnly && drawer.state_ !== "done" && drawer.state_ !== "dropped" && drawer.state_ !== ""
                         onClicked: {
                             if (!drawer.confirmDrop) { drawer.confirmDrop = true; dropTimer.restart(); return }

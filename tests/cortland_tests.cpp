@@ -7268,6 +7268,79 @@ private slots:
         QVERIFY2(!FakeQueueModel::s_actions.contains("queue_template"), qPrintable(FakeQueueModel::s_actions.join(",")));
     }
 
+    // The drawer's Drop takes two taps on the same spot: the first asks
+    // "Drop it", the second sends queue_drop and closes the drawer; left
+    // alone, "Drop it" turns back into Drop after 3 seconds and nothing is
+    // dropped. The wider label used to wrap the button onto the Flow's next
+    // line at some widths (a running item with a pane and worktree at 260,
+    // one in review at 240, 320 and 560, blocked at 320), so the second tap
+    // hit the drawer's empty space and nothing happened.
+    void queueDrawerDropTakesTwoTaps() {
+        struct Case { const char* state; int width; bool waitOut; };
+        for (const Case& c : {Case{"running", 260, true}, Case{"running", 400, false}, Case{"running", 1000, false},
+                              Case{"review", 240, false}, Case{"review", 320, false}, Case{"review", 560, false},
+                              Case{"blocked", 320, false}}) {
+            const QString what = QStringLiteral("%1 at %2").arg(c.state).arg(c.width);
+            QueueHarness h(c.width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            FakeQueueModel::s_requestOk = true;
+            // q3 as it is while it runs: a worker's pane and worktree, so
+            // Open diff and Go to pane share Drop's line.
+            QVariantMap v = FakeQueueModel::s_view;
+            QVariantList tracks = v["tracks"].toList();
+            QVariantMap track = tracks[0].toMap();
+            QVariantList stations = track["stations"].toList();
+            QVariantMap q3 = stations[2].toMap();
+            q3["state"] = c.state;
+            q3["worktree"] = "/tmp/fake-queue-repo.worktrees/q3";
+            q3["pane"] = "p3";
+            stations[2] = q3;
+            track["stations"] = stations;
+            tracks[0] = track;
+            v["tracks"] = tracks;
+            h.setView(v);
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+            QTRY_VERIFY2(h.view->property("drawerOpen").toBool(), qPrintable(what));
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            QCOMPARE(h.find("queueDrawer")->property("state_").toString(), QString(c.state));
+            QQuickItem* drop = h.find("queueDrawerDrop");
+            QVERIFY2(drop && drop->isVisible(), qPrintable(what));
+            auto label = [&] { return drop->property("text").toString(); };
+            QCOMPARE(label(), QString("Drop"));
+            // Where the person clicks, both times.
+            const QPoint at = drop->mapToScene(QPointF(drop->width() / 2, drop->height() / 2)).toPoint();
+            auto click = [&] { QTest::mouseClick(&h.window, Qt::LeftButton, {}, at); };
+            FakeQueueModel::s_actions.clear();
+
+            if (c.waitOut) {
+                // Left alone, "Drop it" goes back to Drop and drops nothing.
+                click();
+                QTRY_COMPARE(label(), QString("Drop it"));
+                QTRY_COMPARE_WITH_TIMEOUT(label(), QString("Drop"), 5000);
+                QVERIFY2(!FakeQueueModel::s_actions.contains("queue_drop"),
+                         qPrintable(FakeQueueModel::s_actions.join(",")));
+                QVERIFY(h.view->property("drawerOpen").toBool());
+            }
+
+            click();
+            QTRY_COMPARE(label(), QString("Drop it"));
+            QTest::qWait(50);  // laid out again with the new label
+            QVERIFY2(!FakeQueueModel::s_actions.contains("queue_drop"), qPrintable(FakeQueueModel::s_actions.join(",")));
+            // Still under the pointer: the wider label didn't move it.
+            QVERIFY2(drop->contains(drop->mapFromScene(QPointF(at))), qPrintable(what));
+            click();
+            QTRY_VERIFY2(FakeQueueModel::s_actions.contains("queue_drop"),
+                         qPrintable(what + ": " + FakeQueueModel::s_actions.join(",")));
+            QCOMPARE(FakeQueueModel::s_actions.count("queue_drop"), 1);
+            QVariantMap sent;
+            for (const QVariant& r : FakeQueueModel::s_requests)
+                if (r.toMap().value("action") == "queue_drop") sent = r.toMap();
+            QCOMPARE(sent.value("id").toString(), QString("q3"));
+            QTRY_VERIFY2(!h.view->property("drawerOpen").toBool(), qPrintable(what));
+        }
+    }
+
     // Preferences > Agents > Work queue: the checkbox shows [queue] enabled
     // and writes it; an edit to the file by hand shows in it too.
     void preferencesQueueCheckboxWritesQueueEnabled() {
