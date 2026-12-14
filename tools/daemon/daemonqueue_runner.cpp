@@ -1309,6 +1309,7 @@ QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, cons
     const QString qdir = queue::queueDir(root);
     QString error;
     const QueueStackSnap readyBefore = it.stack.isEmpty() ? QueueStackSnap{} : queueStackSnap(root, it.stack);
+    const QList<queue::Item> looseBefore = it.stack.isEmpty() ? queue::loadItems(qdir) : QList<queue::Item>();
     if (!queue::apply(it, queue::Event::Accept, &error)) return error;
     it.finished = now();
     it.acceptedBy = by == QLatin1String("you") ? QStringLiteral("you") : QStringLiteral("agent");
@@ -1324,6 +1325,7 @@ QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, cons
     }
     queueEndRun(root, it, true, false);
     if (!it.stack.isEmpty()) queueStackReadyCheck(root, it.stack, readyBefore);
+    else queueLooseReadyCheck(root, it.id, looseBefore);
     queueTick(root);
     return {};
 }
@@ -1359,6 +1361,54 @@ void DaemonServer::queueStackReadyCheck(const QString& root, const QString& stac
                       {QStringLiteral("state"), QStringLiteral("done")},
                       {QStringLiteral("branch"), rd.branch},
                       {QStringLiteral("base"), rd.base},
+                      {QStringLiteral("open_fixes"), int(rd.openFixes.size())},
+                      {QStringLiteral("reason"), reason},
+                      {QStringLiteral("repo"), QFileInfo(root).fileName()}});
+    });
+}
+
+void DaemonServer::queueLooseReadyCheck(const QString& root, const QString& item, const QList<queue::Item>& before) {
+    const QList<queue::Item> after = queue::loadItems(queue::queueDir(root));
+    inBackground(this, [root] { return defaultBranch(root); }, [this, root, item, before, after](const QString& def) {
+        auto rootOf = [&item](const QList<queue::Item>& items) -> const queue::Item* {
+            for (const queue::Item& it : items)
+                if (it.id == item) {
+                    const QString r = queue::looseRootOf(it, items);
+                    for (const queue::Item& x : items)
+                        if (!r.isEmpty() && x.id == r) return &x;
+                }
+            return nullptr;
+        };
+        const queue::Item* now = rootOf(after);
+        if (!now) return;
+        const queue::StackReady rd = queue::looseReady(*now, after, def);
+        if (!rd.ready || rd.dismissed || rd.prCurrent) return;
+        // The same card at the same commit as before: nothing new to tell.
+        for (const queue::Item& it : before)
+            if (it.id == now->id)
+                if (const queue::StackReady was = queue::looseReady(it, before, def);
+                    was.ready && was.branch == rd.branch && was.commit == rd.commit)
+                    return;
+        QString reason;
+        if (!rd.prUrl.isEmpty()) {
+            const int n = queue::prNumber(rd.prUrl);
+            const QString pr = n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("its PR");
+            reason = QStringLiteral("%1 accepted since %2 was published: Push to PR moves it to %3.")
+                         .arg(rd.commitOf, pr, rd.commit.left(7));
+        } else {
+            reason = QStringLiteral("Accepted: %1 onto %2 for a PR.").arg(rd.branch, rd.base);
+        }
+        if (!rd.openFixes.isEmpty())
+            reason += QStringLiteral(" Open fix items, not on it yet: %1.").arg(rd.openFixes.join(QStringLiteral(", ")));
+        queueChanged(root, {},
+                     {{QStringLiteral("kind"), QStringLiteral("loose_ready")},
+                      {QStringLiteral("id"), now->id},
+                      {QStringLiteral("title"), now->title},
+                      {QStringLiteral("state"), QStringLiteral("done")},
+                      {QStringLiteral("branch"), rd.branch},
+                      {QStringLiteral("commit"), rd.commit},
+                      {QStringLiteral("base"), rd.base},
+                      {QStringLiteral("pr_url"), rd.prUrl},
                       {QStringLiteral("open_fixes"), int(rd.openFixes.size())},
                       {QStringLiteral("reason"), reason},
                       {QStringLiteral("repo"), QFileInfo(root).fileName()}});

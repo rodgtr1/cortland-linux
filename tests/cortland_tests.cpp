@@ -12630,6 +12630,61 @@ private slots:
             h.window.grabWindow().save(QString(shot).replace(".png", "-merged.png"));
     }
 
+    // A loose item whose fix is on PR #56 with the card dismissed, then a
+    // fix of that fix accepted (synthetic): the card the queue builds for it
+    // (looseReady, panelView) is back, one Ready for PR card naming both
+    // fixes, with Push to PR to update #56.
+    void queueLooseNestedFixCardOffersPushToPr() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false; });
+        FakeQueueModel::s_gh = true;
+        auto make = [](const char* id, const char* title, const char* branch) {
+            queue::Item it;
+            it.id = id;
+            it.title = title;
+            it.state = queue::State::Done;
+            it.branch = branch;
+            it.acceptedBy = "you";
+            return it;
+        };
+        queue::Item root = make("qroot", "Install lifecycle", "queue/qroot-x");
+        root.base = "main";
+        root.acceptedCommit = "5e26b602575a5a98d9f2cb44989a169d6063dfdd";
+        root.prUrl = "https://github.com/o/r/pull/56";
+        root.prBranch = "queue/qfixa-x";
+        root.publishedCommit = "749eb68d328e5b39c6fdcdf5f4d68d8cfbce5bd4";
+        root.prDismissed = "queue/qfixa-x";
+        queue::Item fa = make("qfixa", "Fix: remove helpers on uninstall", "queue/qfixa-x");
+        fa.fixOf = "qroot";
+        fa.after = {"qroot"};
+        fa.acceptedCommit = root.publishedCommit;
+        queue::Item fb = make("qfixb", "PR 56: keep unverified files", "queue/qfixb-x");
+        fb.fixOf = "qfixa";
+        fb.after = {"qfixa"};
+        fb.acceptedCommit = "bc490cc02a6f7765a61eb6bbd9f45b4cfe443091";
+        const QList<queue::Item> items{root, fa, fb};
+        const queue::StackReady rd = queue::looseReady(root, items, "main");
+        QVERIFY(rd.ready && !rd.dismissed && !rd.prCurrent);
+        QJsonArray itemsJson;
+        for (const queue::Item& it : items) itemsJson << queue::toJson(it);
+        const QJsonArray stacks{QJsonObject{{"id", "qroot"}, {"title", root.title}, {"items", QJsonArray{"qroot"}},
+                                            {"loose", true}, {"ready", queue::stackReadyJson(rd, items)}}};
+        const QJsonArray needs = queue::panelView(itemsJson, stacks, 0, "claude", false, true)["needs"].toArray();
+        QCOMPARE(needs.size(), 1);
+        QCOMPARE(needs[0].toObject()["kind"].toString(), QString("Ready for PR"));
+        FakeQueueModel::s_needs = needs.toVariantList();
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* push = h.find("queueStackPr:qroot");
+        QVERIFY(push && push->isVisible());
+        QCOMPARE(push->property("text").toString(), QString("Push to PR"));
+        QQuickItem* nested = h.find("queueStackFix:qfixb");
+        QVERIFY(nested && nested->isVisible());
+        QVERIFY(h.find("queueStackFix:qfixa"));
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-nested-fix.png"));
+    }
+
     // Stack ready with items accepted while their worktrees had uncommitted
     // changes (ready.uncommitted): a warning-coloured line for each, and a
     // tap opens that item's drawer, found through the card's items (a

@@ -6577,6 +6577,218 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
+    // A loose item's fix published on its PR with the card dismissed, then a
+    // fix of that fix accepted (synthetic, disposable repo and origin, a
+    // fake gh): one card, back on the nested fix; Push to PR fast-forwards
+    // the PR's own head branch to it, keeping every accept; stale heads,
+    // outside pushes, divergent branches and a merged PR are refused with
+    // nothing pushed.
+    void queueLooseNestedFixPushesToItsPr() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto S = [](const char* s) { return QString::fromLatin1(s); };
+        auto ipc = [&](const QJsonObject& extra) {
+            QJsonObject o{{S("cwd"), q.root}};
+            for (auto i = extra.begin(); i != extra.end(); ++i) o[i.key()] = i.value();
+            return q.rig.ipc(o);
+        };
+        auto pr = [&](const QString& id, const QJsonObject& more = {}) {
+            QJsonObject o{{S("action"), S("queue_stack_pr")}, {S("id"), id}};
+            for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
+            return ipc(o);
+        };
+        auto cards = [&]() {
+            QJsonArray out;
+            const QJsonObject res = ipc({{S("action"), S("queue_list")}}).value(S("result")).toObject();
+            for (const QJsonValue& v : res.value(S("stacks")).toArray())
+                if (v.toObject().value(S("loose")).toBool()) out << v;
+            return out;
+        };
+        const QString tree = QString::fromUtf8(q.rig.git({S("rev-parse"), S("main^{tree}")})).trimmed();
+        auto commitOn = [&](const QString& parent, const QString& msg) {
+            return QString::fromUtf8(q.rig.git({S("commit-tree"), tree, S("-p"), parent, S("-m"), msg})).trimmed();
+        };
+        const QString c0 = commitOn(S("main"), S("root")), c1 = commitOn(c0, S("fix")), c2 = commitOn(c1, S("fix of fix"));
+        q.rig.git({S("branch"), S("queue/qroot-x"), c0});
+        q.rig.git({S("branch"), S("queue/qfixa-x"), c1});
+        q.rig.git({S("branch"), S("queue/qfixb-x"), c2});
+        const QString origin = q.rig.dir.filePath(S("origin.git"));
+        QProcess::execute(S("git"), {S("init"), S("-q"), S("--bare"), origin});
+        q.rig.git({S("remote"), S("add"), S("origin"), origin});
+        q.rig.git({S("push"), S("-q"), S("origin"), S("main"), c1 + S(":refs/heads/queue/qfixa-x")});
+        auto originHas = [&](const QString& b) {
+            return QString::fromUtf8(q.rig.git({S("--git-dir"), origin, S("rev-parse"), S("--verify"), S("--quiet"),
+                                                S("refs/heads/") + b})).trimmed();
+        };
+
+        queue::Item root;
+        root.id = S("qroot");
+        root.title = S("Install lifecycle");
+        root.state = queue::State::Done;
+        root.branch = S("queue/qroot-x");
+        root.base = S("main");
+        root.acceptedBy = S("you");
+        root.acceptedCommit = c0;
+        root.prUrl = S("https://github.com/o/r/pull/56");
+        root.prBranch = S("queue/qfixa-x");
+        root.publishedCommit = c1;
+        root.prDismissed = S("queue/qfixa-x");  // dismissed on the fix's branch
+        queue::Item fa;
+        fa.id = S("qfixa");
+        fa.title = S("Fix: helpers");
+        fa.state = queue::State::Done;
+        fa.fixOf = root.id;
+        fa.after = {root.id};
+        fa.branch = S("queue/qfixa-x");
+        fa.base = root.branch;
+        fa.acceptedBy = S("you");
+        fa.acceptedCommit = c1;
+        queue::Item fb;
+        fb.id = S("qfixb");
+        fb.title = S("PR 56: keep unverified files");
+        fb.state = queue::State::Review;
+        fb.fixOf = fa.id;
+        fb.after = {fa.id};
+        fb.branch = S("queue/qfixb-x");
+        fb.base = fa.branch;
+        for (const queue::Item& it : {root, fa, fb}) QVERIFY(queue::saveItem(q.qdir, it));
+        // The nested fix in review: no card (dismissed, and a fix in line).
+        QVERIFY(cards().isEmpty());
+
+        // Fake gh: PR #56 open from queue/qfixa-x onto main, from pr.json.
+        const QString bin = q.rig.dir.filePath(S("bin"));
+        q.rig.write(S("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') if [ \"$3\" = queue/qfixa-x ] && [ -e \"$d/pr.json\" ]; then cat \"$d/pr.json\"; exit 0; fi; "
+                    "echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  *) echo \"unexpected gh $*\" >&2; exit 1;;\nesac\n");
+        QFile(bin + S("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        auto prState = [&](const char* state) {
+            q.rig.write(S("bin/pr.json"), QByteArray("{\"url\":\"https://github.com/o/r/pull/56\",\"number\":56,\"state\":\"") +
+                                              state +
+                                              "\",\"headRefName\":\"queue/qfixa-x\",\"baseRefName\":\"main\","
+                                              "\"isCrossRepository\":false}");
+        };
+        prState("OPEN");
+        // While the nested fix is in line, nothing is published, by any id.
+        QVERIFY(pr(S("qroot")).value(S("error")).toString().contains(S("fix qfixb isn't accepted yet")));
+        QCOMPARE(originHas(S("queue/qfixa-x")), c1);
+
+        // Accepted (through the daemon, as you would): the card is back, on
+        // the nested fix, with every accept; one card, not one per fix.
+        const QJsonObject acc = ipc({{S("action"), S("queue_accept")}, {S("id"), S("qfixb")}});
+        QVERIFY2(acc.value(S("ok")).toBool(), qPrintable(acc.value(S("error")).toString()));
+        QTRY_COMPARE(queue::loadItem(q.qdir, S("qfixb"))->acceptedCommit, c2);
+        QJsonArray cs = cards();
+        QCOMPARE(cs.size(), 1);
+        QJsonObject card = cs.first().toObject();
+        QCOMPARE(card.value(S("id")).toString(), S("qroot"));
+        QJsonObject ready = card.value(S("ready")).toObject();
+        QCOMPARE(ready.value(S("branch")).toString(), S("queue/qfixb-x"));
+        QCOMPARE(ready.value(S("commit")).toString(), c2);
+        QCOMPARE(ready.value(S("fixes")).toArray().size(), 2);
+        QVERIFY(!ready.value(S("dismissed")).toBool());
+        QVERIFY(!ready.value(S("pr_current")).toBool());
+        QCOMPARE(ready.value(S("pr_number")).toInt(), 56);
+        // The integration view agrees: Push to PR, to the same commit.
+        const QJsonObject integ = card.value(S("integration")).toObject();
+        if (!integ.isEmpty())
+            QCOMPARE(integ.value(S("accepted")).toObject().value(S("commit")).toString(), c2);
+
+        // A fix's id names its loose item's card, never a PR of its own.
+        QCOMPARE(pr(S("qfixb")).value(S("error")).toString(), S("qfixb is a fix of qroot: its PR is qroot's (use qroot)"));
+
+        // Preview: the update, nothing pushed.
+        QJsonObject pv = pr(S("qroot"), {{S("preview"), true}});
+        QVERIFY2(pv.value(S("ok")).toBool(), qPrintable(pv.value(S("error")).toString()));
+        QJsonObject pres = pv.value(S("result")).toObject();
+        QCOMPARE(pres.value(S("plan")).toString(), S("update"));
+        QCOMPARE(pres.value(S("commit")).toString(), c2);
+        QCOMPARE(pres.value(S("remote_head")).toString(), c1);
+        QCOMPARE(originHas(S("queue/qfixa-x")), c1);
+
+        // A stale preview: origin moved since (someone pushed c1' there).
+        const QString other = commitOn(c1, S("outside"));
+        q.rig.git({S("push"), S("-q"), S("-f"), S("origin"), other + S(":refs/heads/queue/qfixa-x")});
+        QJsonObject stale = pr(S("qroot"), {{S("expect_remote"), c1}, {S("expect_commit"), c2}});
+        QVERIFY(stale.value(S("error")).toString().contains(S("moved since the preview")));
+        // And not in the accepted commit: divergent, refused even previewed.
+        QJsonObject div = pr(S("qroot"), {{S("expect_remote"), other}, {S("expect_commit"), c2}});
+        QVERIFY2(div.value(S("error")).toString().contains(S("has commits")), qPrintable(div.value(S("error")).toString()));
+        QCOMPARE(originHas(S("queue/qfixa-x")), other);
+        q.rig.git({S("push"), S("-q"), S("-f"), S("origin"), c1 + S(":refs/heads/queue/qfixa-x")});
+
+        // The commit to publish changed since the preview: refused.
+        QVERIFY(pr(S("qroot"), {{S("expect_remote"), c1}, {S("expect_commit"), c1}})
+                    .value(S("error")).toString().contains(S("changed since the preview")));
+
+        // Commits added on the nested fix's branch since its accept: refused.
+        const QString extra = commitOn(c2, S("unaccepted"));
+        q.rig.git({S("branch"), S("-f"), S("queue/qfixb-x"), extra});
+        QVERIFY(pr(S("qroot")).value(S("error")).toString().contains(S("weren't accepted")));
+        q.rig.git({S("branch"), S("-f"), S("queue/qfixb-x"), c2});
+
+        // Push to PR: the PR's own head branch moves to the nested fix's
+        // commit; no branch of the fixes' own, no new PR.
+        QJsonObject up = pr(S("qroot"), {{S("expect_remote"), c1}, {S("expect_commit"), c2}});
+        QVERIFY2(up.value(S("ok")).toBool(), qPrintable(up.value(S("error")).toString()));
+        QCOMPARE(up.value(S("result")).toObject().value(S("url")).toString(), S("https://github.com/o/r/pull/56"));
+        QCOMPARE(originHas(S("queue/qfixa-x")), c2);
+        QVERIFY(originHas(S("queue/qfixb-x")).isEmpty());
+        QVERIFY(originHas(S("queue/qroot-x")).isEmpty());
+        QVERIFY(!q.rig.read(S("bin/gh.log")).contains("pr create"));
+        const auto saved = queue::loadItem(q.qdir, S("qroot"));
+        QCOMPARE(saved->prUrl, S("https://github.com/o/r/pull/56"));
+        QCOMPARE(saved->prBranch, S("queue/qfixa-x"));
+        QCOMPARE(saved->prPushed, S("queue/qfixb-x"));
+        QCOMPARE(saved->publishedCommit, c2);
+        // Already published: current, and pushing again pushes nothing.
+        ready = cards().first().toObject().value(S("ready")).toObject();
+        QVERIFY(ready.value(S("pr_current")).toBool());
+        QJsonObject again = pr(S("qroot"));
+        QVERIFY(again.value(S("ok")).toBool());
+        QCOMPARE(again.value(S("result")).toObject().value(S("plan")).toString(), S("none"));
+
+        // Dismiss: for this branch at this commit; on the item, kept.
+        QJsonObject dis = ipc({{S("action"), S("queue_stack_dismiss")}, {S("id"), S("qroot")}});
+        QVERIFY(dis.value(S("ok")).toBool());
+        QCOMPARE(queue::loadItem(q.qdir, S("qroot"))->prDismissed, S("queue/qfixb-x"));
+        QCOMPARE(queue::loadItem(q.qdir, S("qroot"))->prDismissedCommit, c2);
+        QVERIFY(cards().isEmpty());
+
+        // Dropping the middle fix: the nested one leaves the chain with it;
+        // the card is back on the item's own branch, which the PR is past,
+        // so Push to PR refuses (origin has commits it doesn't).
+        QVERIFY(ipc({{S("action"), S("queue_drop")}, {S("id"), S("qfixa")}}).value(S("ok")).toBool());
+        cs = cards();
+        QCOMPARE(cs.size(), 1);
+        QCOMPARE(cs.first().toObject().value(S("ready")).toObject().value(S("branch")).toString(), S("queue/qroot-x"));
+        QVERIFY(pr(S("qroot")).value(S("error")).toString().contains(S("has commits")));
+        QCOMPARE(originHas(S("queue/qfixa-x")), c2);
+        QVERIFY(queue::loadItem(q.qdir, S("qfixb"))->state == queue::State::Done);  // accepted stays accepted
+        fa.state = queue::State::Done;
+        fa.finished.clear();
+        QVERIFY(queue::saveItem(q.qdir, fa));
+
+        // Merged on GitHub since: never pushed to.
+        auto rec = *queue::loadItem(q.qdir, S("qroot"));
+        rec.prDismissed.clear();
+        rec.prDismissedCommit.clear();
+        rec.publishedCommit = c1;
+        rec.prPushed.clear();
+        QVERIFY(queue::saveItem(q.qdir, rec));
+        q.rig.git({S("push"), S("-q"), S("-f"), S("origin"), c1 + S(":refs/heads/queue/qfixa-x")});
+        prState("MERGED");
+        QCOMPARE(pr(S("qroot")).value(S("error")).toString(), S("Can't update PR #56: it's merged, not open"));
+        QCOMPARE(originHas(S("queue/qfixa-x")), c1);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
     // queue_list asks git about every item and card at once: one for-each-ref
     // for which branches exist (locally and on origin), and no behind for
     // done items, however many pile up. Active items and Ready for PR cards

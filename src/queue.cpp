@@ -47,7 +47,7 @@ const QStringList kItemKeys = {
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
-    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("accepted_commit"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_url"),
+    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("accepted_commit"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_dismissed_commit"), QStringLiteral("pr_url"),
     QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"), QStringLiteral("published_commit"), QStringLiteral("published_at"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
     QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
@@ -287,6 +287,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_tree")) it.reviewTree = v;
     else if (key == QLatin1String("accepted_by")) it.acceptedBy = v;
     else if (key == QLatin1String("pr_dismissed")) it.prDismissed = v;
+    else if (key == QLatin1String("pr_dismissed_commit")) it.prDismissedCommit = v;
     else if (key == QLatin1String("pr_url")) it.prUrl = v;
     else if (key == QLatin1String("pr_branch")) it.prBranch = v;
     else if (key == QLatin1String("pr_pushed")) it.prPushed = v;
@@ -358,6 +359,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_tree")) return formatString(it.reviewTree);
     if (key == QLatin1String("accepted_by")) return formatString(it.acceptedBy);
     if (key == QLatin1String("pr_dismissed")) return formatString(it.prDismissed);
+    if (key == QLatin1String("pr_dismissed_commit")) return formatString(it.prDismissedCommit);
     if (key == QLatin1String("pr_url")) return formatString(it.prUrl);
     if (key == QLatin1String("pr_branch")) return formatString(it.prBranch);
     if (key == QLatin1String("pr_pushed")) return formatString(it.prPushed);
@@ -1893,14 +1895,67 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     return r;
 }
 
+QList<const Item*> looseFixes(const Item& item, const QList<Item>& items) {
+    QHash<QString, const Item*> byId;
+    for (const Item& it : items) byId.insert(it.id, &it);
+    // Its fixes, a fix of a fix included: each reaches the item through
+    // fixes not dropped and in no stack. One under a dropped fix is built on
+    // work that was dropped, so it's no part of what the item publishes.
+    QList<const Item*> mine;
+    for (const Item* it : panelOrder(items)) {
+        if (it->id == item.id || it->fixOf.isEmpty() || !it->stack.isEmpty() || it->state == State::Dropped) continue;
+        const Item* cur = it;
+        QSet<QString> seen;
+        bool reaches = false;
+        while (cur && !seen.contains(cur->id)) {
+            seen.insert(cur->id);
+            if (cur->id == item.id) {
+                reaches = true;
+                break;
+            }
+            if (cur->state == State::Dropped || !cur->stack.isEmpty() || cur->fixOf.isEmpty()) break;
+            cur = byId.value(cur->fixOf);
+        }
+        if (reaches) mine << it;
+    }
+    // Panel order, except a fix never comes before what it builds on (its
+    // fix_of and after:), so the last one done is the newest: the one whose
+    // branch holds the others. Fixes that build on none of each other
+    // (siblings) keep panel order, and Open PR's checks refuse a branch
+    // missing an accepted commit.
+    QSet<QString> placed{item.id}, inUnit;
+    for (const Item* it : mine) inUnit.insert(it->id);
+    QList<const Item*> out;
+    while (!mine.isEmpty()) {
+        qsizetype pick = 0;
+        for (qsizetype i = 0; i < mine.size(); ++i) {
+            QStringList needs = mine[i]->after;
+            needs << mine[i]->fixOf;
+            bool free = true;
+            for (const QString& n : needs)
+                if (inUnit.contains(n) && !placed.contains(n)) free = false;
+            if (free) {
+                pick = i;
+                break;
+            }
+        }
+        placed.insert(mine[pick]->id);
+        out << mine.takeAt(pick);
+    }
+    return out;
+}
+
 StackReady looseReady(const Item& item, const QList<Item>& items, const QString& defaultBranch) {
     StackReady r;
     if (!item.stack.isEmpty() || !item.fixOf.isEmpty() || item.state != State::Done || item.branch.isEmpty()) return r;
     r.phases << item.id;
     const Item* newest = &item;
+    // Every fix of it, a fix of a fix included (looseFixes): the card, its
+    // actions and the integration view all follow the same chain. A fix in
+    // line (marked ready, running, in review, …) holds the card back; a
+    // draft doesn't, it's listed open; a done one moves the branch.
     bool fixInLine = false;
-    for (const Item* it : panelOrder(items)) {
-        if (it->fixOf != item.id || !it->stack.isEmpty() || it->state == State::Dropped) continue;
+    for (const Item* it : looseFixes(item, items)) {
         r.fixes << it->id;
         if (it->state != State::Done) r.openFixes << it->id;
         if (it->state != State::Done && it->state != State::Draft) fixInLine = true;
@@ -1916,11 +1971,26 @@ StackReady looseReady(const Item& item, const QList<Item>& items, const QString&
         for (const Item& it : items)
             if (it.id == f && it.state == State::Done && !it.acceptedCommit.isEmpty()) r.accepted.insert(f, it.acceptedCommit);
     r.base = item.base.isEmpty() ? defaultBranch : item.base;
-    r.dismissed = !item.prDismissed.isEmpty() && item.prDismissed == r.branch;
+    // Dismissed for what you saw: this branch, at this commit when the
+    // dismiss recorded one. A fix accepted since (another branch, or the same
+    // branch at another commit) brings the card back.
+    r.dismissed = !item.prDismissed.isEmpty() && item.prDismissed == r.branch &&
+                  (item.prDismissedCommit.isEmpty() || item.prDismissedCommit == r.commit);
     r.prUrl = item.prUrl;
     r.publishedCommit = item.publishedCommit;
     r.prCurrent = prIsCurrent(r, item.prPushed.isEmpty() ? item.prBranch : item.prPushed);
     return r;
+}
+
+QString looseRootOf(const Item& item, const QList<Item>& items) {
+    if (!item.stack.isEmpty()) return {};
+    const QString root = unitIdOf(item, items);
+    if (root.isEmpty() || root == item.id) return root;
+    for (const Item& it : items)
+        if (it.id == root)
+            for (const Item* f : looseFixes(it, items))
+                if (f->id == item.id) return root;
+    return {};
 }
 
 // ---- Open PR's base ----
@@ -2181,10 +2251,9 @@ std::optional<IntegrationUnit> looseUnit(const Item& item, const QList<Item>& it
     u.title = item.title;
     u.phases << item.id;
     u.order << item.id;
-    // Every fix of it, a fix of a fix included: none is ever left out.
-    for (const Item* it : panelOrder(items)) {
-        if (it->id == item.id || it->state == State::Dropped || it->fixOf.isEmpty() || !it->stack.isEmpty()) continue;
-        if (unitIdOf(*it, items) != item.id) continue;
+    // Every fix of it, a fix of a fix included, as its Ready for PR card
+    // has them (looseFixes): none is left out but those under a dropped fix.
+    for (const Item* it : looseFixes(item, items)) {
         u.fixes << it->id;
         u.order << it->id;
     }

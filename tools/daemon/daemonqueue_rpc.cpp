@@ -807,8 +807,23 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             } else if (queue::isItemId(sid)) {
                 loose = queue::loadItem(qdir, sid, &why);
                 if (!loose) return failC(why.isEmpty() ? QStringLiteral("No queue item %1").arg(sid) : why);
+                // A fix (of a fix, …) of a loose item: that item's card, the
+                // one PR its whole chain goes on.
+                if (!loose->fixOf.isEmpty()) {
+                    const QString of = queue::looseRootOf(*loose, all);
+                    if (of.isEmpty() || of == sid)
+                        return failC(QStringLiteral("%1 isn't ready for a PR: it's a fix of no loose item (its stack's "
+                                                    "card has its PR)").arg(sid));
+                    return failC(QStringLiteral("%1 is a fix of %2: its PR is %2's (use %2)").arg(sid, of));
+                }
                 rd = queue::looseReady(*loose, all, def);
-                if (!rd.ready) return failC(QStringLiteral("%1 isn't ready for a PR: it isn't an accepted loose item").arg(sid));
+                if (!rd.ready) {
+                    if (loose->stack.isEmpty() && loose->state == queue::State::Done && !rd.openFixes.isEmpty())
+                        return failC(QStringLiteral("Nothing was done: %1 isn't ready for a PR while fix %2 isn't "
+                                                    "accepted yet")
+                                         .arg(sid, rd.openFixes.join(QStringLiteral(", "))));
+                    return failC(QStringLiteral("%1 isn't ready for a PR: it isn't an accepted loose item").arg(sid));
+                }
                 st = queue::Stack{};
                 st->id = loose->id;
                 st->title = loose->title;
@@ -818,14 +833,19 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             if (action == QLatin1String("queue_stack_dismiss")) {
                 QString error;
                 if (loose) {
+                    // For this branch at this commit: a fix accepted later
+                    // brings the card back.
                     loose->prDismissed = rd.branch;
+                    loose->prDismissedCommit = rd.commit;
                     if (!queue::saveItem(qdir, *loose, &error)) return failC(error);
                 } else {
                     st->dismissed = rd.branch;
                     if (!queue::saveStack(qdir, *st, &error)) return failC(error);
                 }
                 queueChanged(root);
-                return replyC(qOk({{QStringLiteral("id"), sid}, {QStringLiteral("dismissed"), rd.branch}}));
+                QJsonObject res{{QStringLiteral("id"), sid}, {QStringLiteral("dismissed"), rd.branch}};
+                if (loose && !rd.commit.isEmpty()) res[QStringLiteral("dismissed_commit")] = rd.commit;
+                return replyC(qOk(res));
             }
             const bool pr = action == QLatin1String("queue_stack_pr");
             const QString branch = rd.branch, base = rd.base;
@@ -1291,6 +1311,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         for (const queue::Item& x : targets)
             if (!x.stack.isEmpty() && !readyBefore.contains(x.stack))
                 readyBefore.insert(x.stack, queueStackSnap(root, x.stack));
+        // Dropping a loose item's fix in line (at any depth) can leave its
+        // card ready, on another branch.
+        QList<queue::Item> looseBefore;
+        for (const queue::Item& x : targets)
+            if (x.stack.isEmpty() && !x.fixOf.isEmpty() && looseBefore.isEmpty()) looseBefore = queue::loadItems(qdir);
         for (queue::Item& x : targets) {
             if (!single && (x.state == queue::State::Done || x.state == queue::State::Dropped)) continue;
             const queue::Item was = x;
@@ -1302,6 +1327,15 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             dropped << x.id;
         }
         for (auto s = readyBefore.cbegin(); s != readyBefore.cend(); ++s) queueStackReadyCheck(root, s.key(), s.value());
+        // By the root as it was: a dropped fix is no longer in its chain.
+        if (!looseBefore.isEmpty()) {
+            QSet<QString> roots;
+            for (const QJsonValue& d : dropped)
+                for (const queue::Item& x : looseBefore)
+                    if (x.id == d.toString())
+                        if (const QString r = queue::looseRootOf(x, looseBefore); !r.isEmpty() && r != x.id) roots.insert(r);
+            for (const QString& r : roots) queueLooseReadyCheck(root, r, looseBefore);
+        }
         queueTick(root);
         return reply(qOk({{QStringLiteral("dropped"), dropped}}));
     }

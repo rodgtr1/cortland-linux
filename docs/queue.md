@@ -428,9 +428,23 @@ line holds the card back; a done fix moves the branch), and the same Copy
 branch, Open diff, Open PR and Dismiss. A loose item added `after:` an
 item that's still in an unfinished stack builds on that item's branch, so
 its card waits for that stack's PR (see "Where Open PR aims" above).
-Dismiss records `pr_dismissed:
-<branch>` on the item. The card goes once the branch is merged into the
-default branch.
+Its fix items are the whole chain: a fix of a fix (at any depth) counts
+like a fix of the item, in line holding the card back, done moving the
+branch to the newest accept (the one built on the others, by `fix_of:` and
+`after:`), and the card, its actions, its notification and the
+integration view all go by the same chain. A fix under a dropped fix is
+left out with it: it's built on work that was dropped. A fix has no card
+of its own; `queue_stack_pr` with a fix's id says whose card it is. Once
+the item's PR is open, a fix accepted at any depth shows **Push to PR** on
+that one card, which fast-forwards the PR's own head branch to the newest
+accepted commit, with every earlier accept in it (see "What a PR
+publishes"), and a notification says so.
+Dismiss records `pr_dismissed: <branch>` and `pr_dismissed_commit:
+<commit>` on the item: the card stays away for that branch at that commit
+only, so a fix accepted later (or the same branch accepted again at
+another commit) brings it back. An older record without the commit holds
+for its branch. The card goes once the branch is merged into the default
+branch.
 
 ### Integration
 
