@@ -1506,9 +1506,11 @@ void DaemonServer::queueStackReadyCheck(const QString& root, const QString& stac
         const queue::Stack& st = *after.stack;
         const queue::StackReady rd = queue::stackReady(st, after.items, def);
         if (!rd.ready || rd.dismissed || rd.branch == branchBefore) return;
-        QString reason = QStringLiteral("Every phase is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base);
-        if (!rd.openFixes.isEmpty())
-            reason += QStringLiteral(" Open fix items, not on it yet: %1.").arg(rd.openFixes.join(QStringLiteral(", ")));
+        // Ready only once every fix is accepted or dropped (a draft holds it):
+        // no event while one is open, and one when the last is settled.
+        QString reason = rd.fixes.isEmpty()
+                             ? QStringLiteral("Every phase is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base)
+                             : QStringLiteral("Every phase and fix is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base);
         queueChanged(root, {},
                      {{QStringLiteral("kind"), QStringLiteral("stack_ready")},
                       {QStringLiteral("id"), stack},

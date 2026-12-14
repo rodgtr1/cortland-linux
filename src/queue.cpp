@@ -2320,17 +2320,17 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
         return o && o->stack == stack.id;
     };
     const Item* newest = nullptr;
-    // A fix in line (marked ready, running, in review, …) holds the card back
-    // like a phase: the stack isn't finished while it's still to run. A draft
-    // nobody marked ready doesn't; it's listed open.
-    bool fixInLine = false;
+    // Every fix not dropped holds the card back like a phase, a draft
+    // included: the stack isn't finished while any fix is still to be
+    // accepted or dropped (docs/queue.md, "Stack ready"). A draft is never
+    // started, accepted or dropped for you: it's listed as pending.
     for (const Item* it : chain) {
         if (it->state == State::Dropped) continue;
         const bool fix = !it->fixOf.isEmpty() && inStack(it->fixOf);
         if (fix) {
             r.fixes << it->id;
             if (it->state != State::Done) r.openFixes << it->id;
-            if (it->state != State::Done && it->state != State::Draft) fixInLine = true;
+            if (it->state == State::Draft) r.pendingDrafts << it->id;
         } else {
             r.phases << it->id;
         }
@@ -2339,8 +2339,11 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     bool allDone = !r.phases.isEmpty();
     for (const QString& id : r.phases)
         if (byId.value(id)->state != State::Done) allDone = false;
-    if (!allDone || fixInLine || !newest) return r;
-    r.ready = true;
+    if (!allDone || !newest) return r;
+    // Every phase accepted, a fix still open: held. What it has so far (its
+    // branch, accepted commits, PR) is filled in to be shown, never to act on.
+    r.held = !r.openFixes.isEmpty();
+    r.ready = !r.held;
     r.branch = newest->branch;
     r.commitOf = newest->id;
     r.commit = newest->acceptedCommit;
@@ -2512,6 +2515,16 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
                       {QStringLiteral("fix_of"), it->fixOf},
                       {QStringLiteral("from_review"), fromReview.contains(id)},
                       {QStringLiteral("open"), r.openFixes.contains(id)}};
+        // A draft that holds the stack: what it's for, and what to do with it.
+        if (r.held && r.pendingDrafts.contains(id)) {
+            f[QStringLiteral("pending")] = true;
+            const QString of = byId.contains(it->fixOf) ? byId.value(it->fixOf)->title : QString();
+            f[QStringLiteral("reason")] =
+                QStringLiteral("A draft fix of %1%2%3, not marked ready: Mark ready to run it, or drop it. Until then "
+                               "nothing is published.")
+                    .arg(it->fixOf, of.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(of),
+                         fromReview.contains(id) ? QStringLiteral(" from its review") : QString());
+        }
         if (!it->acceptedCommit.isEmpty()) f[QStringLiteral("accepted_commit")] = it->acceptedCommit;
         fixes << f;
     }
@@ -2519,6 +2532,7 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
                     {QStringLiteral("base"), r.base},
                     {QStringLiteral("dismissed"), r.dismissed},
                     {QStringLiteral("open_fixes"), int(r.openFixes.size())},
+                    {QStringLiteral("held"), r.held},
                     {QStringLiteral("phases"), phases},
                     {QStringLiteral("fixes"), fixes},
                     {QStringLiteral("uncommitted"), uncommitted}};
@@ -2853,7 +2867,10 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             why = it->state == State::Draft ? QStringLiteral("a draft, not marked ready")
                                             : QStringLiteral("not accepted yet (%1)").arg(stateName(it->state));
             if (!fix && firstOpenPhase.isEmpty()) firstOpenPhase = id;
-            if (fix && it->state != State::Draft && inLineFix.isEmpty()) inLineFix = id;
+            // A stack's draft fix holds it like one in line (docs/queue.md,
+            // "Stack ready"): nothing to publish until it's accepted or
+            // dropped. A loose item's draft fix doesn't.
+            if (fix && (it->state != State::Draft || !u.loose) && inLineFix.isEmpty()) inLineFix = id;
             if (fix && it->state == State::Draft && draftFix.isEmpty()) draftFix = id;
         } else {
             anyDone = true;
@@ -2925,11 +2942,18 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                                   "commits were kept, or its branch couldn't be read then): retry it")
                        .arg(missingCommit.join(QStringLiteral(", "))),
                    QStringLiteral("retry"));
+    // How a fix that holds it stands: "is ready", or "is a draft, not marked
+    // ready (Mark ready or drop it)".
+    auto fixStands = [&](const QString& id) {
+        const State s = byId.value(id)->state;
+        return s == State::Draft ? QStringLiteral("is a draft, not marked ready (Mark ready or drop it)")
+                                 : QStringLiteral("is %1").arg(stateName(s));
+    };
     if (allMerged) {
         if (!inLineFix.isEmpty())
             return set(QStringLiteral("in_progress"),
-                       QStringLiteral("Everything accepted is in %1; fix %2 is %3: once accepted, it needs a new PR")
-                           .arg(f.defaultBranch, titled(inLineFix), stateName(byId.value(inLineFix)->state)),
+                       QStringLiteral("Everything accepted is in %1; fix %2 %3: once accepted, it needs a new PR")
+                           .arg(f.defaultBranch, titled(inLineFix), fixStands(inLineFix)),
                        QStringLiteral("wait"));
         QString reason = QStringLiteral("Everything accepted is in %1").arg(f.defaultBranch);
         if (!prMergedHead.isEmpty()) reason += QStringLiteral(" (%1 was merged)").arg(prName);
@@ -2938,8 +2962,8 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     }
     if (!inLineFix.isEmpty())
         return set(QStringLiteral("in_progress"),
-                   QStringLiteral("Fix %1 is %2: it isn't accepted yet%3")
-                       .arg(titled(inLineFix), stateName(byId.value(inLineFix)->state),
+                   QStringLiteral("Fix %1 %2: it isn't accepted yet%3")
+                       .arg(titled(inLineFix), fixStands(inLineFix),
                             hasPr ? QStringLiteral(" (%1 will need it)").arg(prName) : QString()),
                    QStringLiteral("wait"));
     if (!hasPr) {
@@ -3219,7 +3243,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
                        {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0},
-                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0},
+                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0}, {QStringLiteral("stack_held"), 0},
                        {QStringLiteral("with_lead"), 0}, {QStringLiteral("reviewing"), 0}};
     QJsonArray needs;
     for (const QString& id : order) {
@@ -3362,6 +3386,58 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         sortedNeeds << readyCard;
         counts[QStringLiteral("stack_ready")] = counts.value(QStringLiteral("stack_ready")).toInt() + 1;
+    }
+    // A stack whose phases are all accepted, held by a draft fix nobody
+    // marked ready: one card naming each draft, with Mark ready and Drop.
+    // Its progress, PR and evidence show; it's never called ready, and
+    // nothing on it publishes. Held by a fix that's running, in review or
+    // blocked: no card (its own station, or its own Needs you card).
+    for (const QJsonValue& v : stacks) {
+        const QJsonObject st = v.toObject();
+        const QJsonObject held = st.value(QStringLiteral("held")).toObject();
+        // Merged or not: the draft still waits for a decision.
+        if (held.isEmpty()) continue;
+        const QString sid = str(st, "id");
+        QJsonArray drafts;
+        for (const QJsonValue& fv : held.value(QStringLiteral("fixes")).toArray()) {
+            const QJsonObject f = fv.toObject();
+            if (!f.value(QStringLiteral("pending")).toBool()) continue;
+            const QString fid = str(f, "id");
+            QJsonObject d{{QStringLiteral("id"), fid},
+                          {QStringLiteral("title"), str(f, "title")},
+                          {QStringLiteral("fix_of"), str(f, "fix_of")},
+                          {QStringLiteral("reason"), str(f, "reason")},
+                          {QStringLiteral("from_review"), f.value(QStringLiteral("from_review")).toBool()}};
+            if (byId.contains(fid)) d[QStringLiteral("station")] = station(fid);
+            drafts << d;
+        }
+        if (drafts.isEmpty()) continue;
+        const int phases = int(held.value(QStringLiteral("phases")).toArray().size());
+        const int fixes = int(held.value(QStringLiteral("fixes")).toArray().size());
+        const int open = held.value(QStringLiteral("open_fixes")).toInt();
+        QStringList parts{phases == 1 ? QStringLiteral("1 phase accepted") : QStringLiteral("%1 phases accepted").arg(phases)};
+        parts << QStringLiteral("%1 of %2 %3 accepted")
+                     .arg(fixes - open)
+                     .arg(fixes)
+                     .arg(fixes == 1 ? QStringLiteral("fix") : QStringLiteral("fixes"));
+        if (const int ev = held.value(QStringLiteral("evidence")).toInt())
+            parts << (ev == 1 ? QStringLiteral("1 evidence file") : QStringLiteral("%1 evidence files").arg(ev));
+        if (!str(held, "pr_url").isEmpty()) {
+            const int n = held.value(QStringLiteral("pr_number")).toInt();
+            parts << QStringLiteral("%1 stays as it is until then").arg(n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("its PR"));
+        }
+        sortedNeeds << QJsonObject{
+            {QStringLiteral("id"), sid},
+            {QStringLiteral("stack"), sid},
+            {QStringLiteral("title"), stackTitle(sid)},
+            {QStringLiteral("role"), QStringLiteral("stack_held")},
+            {QStringLiteral("kind"), QStringLiteral("Stack not ready")},
+            {QStringLiteral("where"), drafts.size() == 1 ? QStringLiteral("a draft fix waits for you")
+                                                         : QStringLiteral("%1 draft fixes wait for you").arg(drafts.size())},
+            {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
+            {QStringLiteral("held"), held},
+            {QStringLiteral("drafts"), drafts}};
+        counts[QStringLiteral("stack_held")] = counts.value(QStringLiteral("stack_held")).toInt() + int(drafts.size());
     }
     // Then review, blocked, stale; panel order within each.
     for (const char* want : {"review", "blocked", "stale"})

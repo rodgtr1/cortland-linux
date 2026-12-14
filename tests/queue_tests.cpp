@@ -3074,11 +3074,10 @@ private slots:
 
     // ---- Stack ready ----
 
-    // A stack of three phases with a fix: ready once every phase is done,
-    // with the newest done item's branch (which holds the whole stack) onto
-    // the first phase's base. A draft fix doesn't hold it back: it's listed
-    // open, and the branch stays the last phase's until the fix is done. A
-    // fix in line (ready on) does.
+    // A stack of three phases with a fix: ready once every phase and every
+    // fix is done, with the newest done item's branch (which holds the whole
+    // stack) onto the first phase's base. A draft fix holds it back like one
+    // in line: the stack is held (not ready) and the draft listed pending.
     void stackReadyOnceEveryPhaseIsDone() {
         Stack st;
         st.id = QStringLiteral("sstak");
@@ -3104,21 +3103,26 @@ private slots:
         // A loose done item (no stack) never counts.
         items << make("qlose", State::Done, {}, QStringLiteral("queue/qlose-x"));
 
-        // Phase 3 in review: not ready.
+        // Phase 3 in review: not ready, nor held (a phase is open).
         QVERIFY(!stackReady(st, items, "main").ready);
+        QVERIFY(!stackReady(st, items, "main").held);
         items[2].state = State::Done;
+        // Every phase done, the draft fix open: held, never ready.
         StackReady r = stackReady(st, items, "main");
-        QVERIFY(r.ready);
+        QVERIFY(!r.ready);
+        QVERIFY(r.held);
         QCOMPARE(r.branch, QStringLiteral("queue/qcccc-c"));
         QCOMPARE(r.base, QStringLiteral("main"));
         QCOMPARE(r.phases, (QStringList{"qaaaa", "qbbbb", "qcccc"}));
         QCOMPARE(r.fixes, QStringList{"qfixa"});
         QCOMPARE(r.openFixes, QStringList{"qfixa"});
+        QCOMPARE(r.pendingDrafts, QStringList{"qfixa"});
         QVERIFY(!r.dismissed);
 
         const QJsonObject j = stackReadyJson(r, items);
         QCOMPARE(j["branch"].toString(), QStringLiteral("queue/qcccc-c"));
         QCOMPARE(j["open_fixes"].toInt(), 1);
+        QVERIFY(j["held"].toBool());
         const QJsonArray phases = j["phases"].toArray();
         QCOMPARE(phases.size(), 3);
         QCOMPARE(phases[0].toObject()["label"].toString(), QStringLiteral("1 · tokens"));
@@ -3135,20 +3139,32 @@ private slots:
         QCOMPARE(fix["fix_of"].toString(), QStringLiteral("qbbbb"));
         QVERIFY(fix["open"].toBool());
         QVERIFY(fix["from_review"].toBool());
+        // The pending draft says what it's for and what to do with it.
+        QVERIFY(fix["pending"].toBool());
+        QVERIFY2(fix["reason"].toString().contains("draft fix of qbbbb"), qPrintable(fix["reason"].toString()));
+        QVERIFY(fix["reason"].toString().contains("Mark ready"));
+        QVERIFY(fix["reason"].toString().contains("drop it"));
 
         // The fix marked ready (or running, or in review): the stack isn't
-        // finished, so no card, however many times a phase or fix lands.
+        // finished, so no card, however many times a phase or fix lands;
+        // held, with no draft pending.
         for (State in : {State::Ready, State::Running, State::Review, State::Blocked}) {
             items[3].state = in;
-            QVERIFY2(!stackReady(st, items, "main").ready, qPrintable(stateName(in)));
+            const StackReady h = stackReady(st, items, "main");
+            QVERIFY2(!h.ready, qPrintable(stateName(in)));
+            QVERIFY2(h.held, qPrintable(stateName(in)));
+            QVERIFY(h.pendingDrafts.isEmpty());
+            QVERIFY(!stackReadyJson(h, items)["fixes"].toArray().first().toObject().contains("pending"));
         }
         // The fix accepted: its branch (built on phase 3's) is the PR's.
         items[3].state = State::Done;
         items[3].branch = QStringLiteral("queue/qfixa-f");
         r = stackReady(st, items, "main");
         QVERIFY(r.ready);
+        QVERIFY(!r.held);
         QCOMPARE(r.branch, QStringLiteral("queue/qfixa-f"));
         QVERIFY(r.openFixes.isEmpty());
+        QVERIFY(!stackReadyJson(r, items)["held"].toBool());
 
         // Dismissed for that branch; a newer branch brings it back.
         st.dismissed = QStringLiteral("queue/qfixa-f");
@@ -3170,6 +3186,247 @@ private slots:
         s1.id = st.id;
         s1.items = {"qaaaa"};
         QCOMPARE(stackReady(s1, one, "trunk").base, QStringLiteral("trunk"));
+    }
+
+    // sruqy replayed: five phases, the reviewer adds draft fix qqs2w of the
+    // fifth before it's accepted. Once the fifth is accepted the stack is
+    // held, never ready: no Stack ready card, a Stack not ready card naming
+    // the draft with its reason, its progress, PR and evidence kept. More
+    // fixes (a draft, a running one) and a reload from disk (a restart) keep
+    // it held; dropping one draft and accepting the other makes it ready on
+    // the accepted fix's branch and commit (the newest), and its PR then
+    // lacks that commit (Push to PR, from the ready card only).
+    void stackHeldByDraftFixUntilAcceptedOrDropped() {
+        QTemporaryDir tmp;
+        const QString dir = queueDir(tmp.path());
+        Stack st;
+        st.id = QStringLiteral("sruqy");
+        st.title = QStringLiteral("Explain results");
+        QList<Item> items;
+        const QStringList ids{"qphaa", "qphbb", "qphcc", "qphdd", "qksku"};
+        for (int i = 0; i < ids.size(); ++i) {
+            Item it = make(ids[i], i < 4 ? State::Done : State::Review, i ? QStringList{ids[i - 1]} : QStringList{},
+                           QStringLiteral("queue/%1").arg(ids[i]));
+            it.stack = st.id;
+            it.title = QStringLiteral("Phase %1: part %1").arg(i + 1);
+            it.acceptedCommit = i < 4 ? QString(40, QChar('a' + i)) : QString();
+            it.acceptedBy = QStringLiteral("agent");
+            items << it;
+            st.items << it.id;
+        }
+        items[4].followups = {QStringLiteral("qqs2w")};
+        Item draft = make(QStringLiteral("qqs2w"), State::Draft);
+        draft.stack = st.id;
+        draft.fixOf = QStringLiteral("qksku");
+        draft.title = QStringLiteral("Fix: Phase 5 — Explain results in Queue and CLI");
+        items << draft;
+        st.items << draft.id;
+        // A PR opened earlier, from an older card: it had phase 4.
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/7");
+        st.prBranch = QStringLiteral("queue/qphdd");
+        st.publishedCommit = items[3].acceptedCommit;
+
+        // The draft added before the last acceptance: not ready, not held.
+        StackReady r = stackReady(st, items, "main");
+        QVERIFY(!r.ready);
+        QVERIFY(!r.held);
+        // The last phase accepted: held by the draft.
+        items[4].state = State::Done;
+        items[4].acceptedCommit = QString(40, 'e');
+        r = stackReady(st, items, "main");
+        QVERIFY(!r.ready);
+        QVERIFY(r.held);
+        QCOMPARE(r.pendingDrafts, QStringList{"qqs2w"});
+        QCOMPARE(r.branch, QStringLiteral("queue/qksku"));
+        QCOMPARE(r.prUrl, st.prUrl);
+
+        // The panel: a Stack not ready card, never Stack ready.
+        auto panel = [&](const StackReady& sr) {
+            QJsonArray rows;
+            for (const Item& it : items) rows << toJson(it);
+            QJsonObject j = stackReadyJson(sr, items);
+            j["evidence"] = 4;
+            QJsonObject so{{"id", st.id}, {"title", st.title}, {"items", QJsonArray::fromStringList(st.items)},
+                           {"pr_url", st.prUrl}};
+            if (sr.ready) so["ready"] = j;
+            else if (sr.held) so["held"] = j;
+            return panelView(rows, QJsonArray{so}, 0);
+        };
+        QJsonObject v = panel(r);
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 0);
+        QCOMPARE(v["counts"].toObject()["stack_held"].toInt(), 1);
+        QJsonArray needs = v["needs"].toArray();
+        QCOMPARE(needs.size(), 1);
+        QJsonObject card = needs[0].toObject();
+        QCOMPARE(card["role"].toString(), QStringLiteral("stack_held"));
+        QCOMPARE(card["id"].toString(), st.id);
+        QCOMPARE(card["kind"].toString(), QStringLiteral("Stack not ready"));
+        QCOMPARE(card["where"].toString(), QStringLiteral("a draft fix waits for you"));
+        QCOMPARE(card["meta"].toString(),
+                 QStringLiteral("5 phases accepted · 0 of 1 fix accepted · 4 evidence files · PR #7 stays as it is until then"));
+        QVERIFY(!card.contains("next"));  // no Open PR or Push to PR from it
+        QJsonArray drafts = card["drafts"].toArray();
+        QCOMPARE(drafts.size(), 1);
+        QJsonObject d = drafts[0].toObject();
+        QCOMPARE(d["id"].toString(), QStringLiteral("qqs2w"));
+        QCOMPARE(d["fix_of"].toString(), QStringLiteral("qksku"));
+        QVERIFY(d["from_review"].toBool());
+        QVERIFY2(d["reason"].toString().startsWith("A draft fix of qksku (Phase 5: part 5) from its review, not marked ready"),
+                 qPrintable(d["reason"].toString()));
+        QCOMPARE(d["station"].toObject()["state"].toString(), QStringLiteral("draft"));
+        QCOMPARE(card["held"].toObject()["pr_url"].toString(), st.prUrl);
+        QCOMPARE(card["held"].toObject()["phases"].toArray().size(), 5);
+        // Its track stays: progress shown, not finished.
+        QCOMPARE(v["tracks"].toArray().size(), 1);
+        QVERIFY(v["past"].toArray().isEmpty());
+
+        // More fixes: another draft and one running. Both drafts pending;
+        // the running one holds it too, with no card of its own here.
+        Item draft2 = make(QStringLiteral("qdrf2"), State::Draft);
+        draft2.stack = st.id;
+        draft2.fixOf = QStringLiteral("qphbb");
+        Item running = make(QStringLiteral("qrun3"), State::Running, {}, QStringLiteral("queue/qrun3"));
+        running.stack = st.id;
+        running.fixOf = QStringLiteral("qphcc");
+        items << draft2 << running;
+        st.items << draft2.id << running.id;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.held && !r.ready);
+        QCOMPARE(r.openFixes, (QStringList{"qqs2w", "qdrf2", "qrun3"}));
+        QCOMPARE(r.pendingDrafts, (QStringList{"qqs2w", "qdrf2"}));
+        v = panel(r);
+        QCOMPARE(v["counts"].toObject()["stack_held"].toInt(), 2);
+        card = v["needs"].toArray()[0].toObject();
+        QCOMPARE(card["where"].toString(), QStringLiteral("2 draft fixes wait for you"));
+        QCOMPARE(card["drafts"].toArray().size(), 2);
+        // Running, in review, blocked: held, still no Stack ready.
+        for (State in : {State::Running, State::Review, State::Blocked, State::Ready}) {
+            items.last().state = in;
+            QVERIFY2(stackReady(st, items, "main").held, qPrintable(stateName(in)));
+            QVERIFY2(!stackReady(st, items, "main").ready, qPrintable(stateName(in)));
+        }
+
+        // A restart: what's on disk says the same.
+        QString err;
+        QVERIFY2(createStack(dir, st, &err), qPrintable(err));
+        for (const Item& it : items) QVERIFY2(createItem(dir, it, &err), qPrintable(err));
+        {
+            const QList<Item> back = loadItems(dir);
+            const std::optional<Stack> sback = loadStack(dir, st.id);
+            QVERIFY(sback);
+            const StackReady rb = stackReady(*sback, back, "main");
+            QVERIFY(rb.held && !rb.ready);
+            QCOMPARE(rb.pendingDrafts, (QStringList{"qqs2w", "qdrf2"}));
+            QCOMPARE(rb.prUrl, st.prUrl);
+        }
+
+        // The running fix dropped, one draft dropped explicitly: still held
+        // by the other draft.
+        items[items.size() - 1].state = State::Dropped;
+        items[items.size() - 2].state = State::Dropped;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.held && !r.ready);
+        QCOMPARE(r.pendingDrafts, QStringList{"qqs2w"});
+        // qqs2w marked ready, run, accepted on top of phase 5: ready, on its
+        // branch and its accepted commit, the newest; the PR lacks it.
+        items[5].state = State::Done;
+        items[5].branch = QStringLiteral("queue/qqs2w");
+        items[5].base = QStringLiteral("queue/qksku");
+        items[5].acceptedCommit = QString(40, 'f');
+        r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QVERIFY(!r.held);
+        QCOMPARE(r.branch, QStringLiteral("queue/qqs2w"));
+        QCOMPARE(r.commit, QString(40, 'f'));
+        QCOMPARE(r.commitOf, QStringLiteral("qqs2w"));
+        QCOMPARE(r.accepted.value("qksku"), QString(40, 'e'));
+        QVERIFY(r.openFixes.isEmpty());
+        QVERIFY(!r.prCurrent);
+        v = panel(r);
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 1);
+        QCOMPARE(v["counts"].toObject()["stack_held"].toInt(), 0);
+        QCOMPARE(v["needs"].toArray()[0].toObject()["role"].toString(), QStringLiteral("stack_ready"));
+
+        // A late draft after readiness takes the card away again.
+        Item late = make(QStringLiteral("qlate"), State::Draft);
+        late.stack = st.id;
+        late.fixOf = QStringLiteral("qqs2w");
+        items << late;
+        st.items << late.id;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.held && !r.ready);
+        QCOMPARE(r.pendingDrafts, QStringList{"qlate"});
+        v = panel(r);
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 0);
+        QCOMPARE(v["needs"].toArray()[0].toObject()["role"].toString(), QStringLiteral("stack_held"));
+        // Dropped: ready again, on the newest accepted branch.
+        items.last().state = State::Dropped;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, QStringLiteral("queue/qqs2w"));
+    }
+
+    // The integration view: a stack's draft fix holds it like one in line
+    // (in_progress / wait, never open_pr or push_to_pr), with a PR or
+    // without; a loose item's draft fix doesn't.
+    void integrationWaitsForAStacksDraftFix() {
+        const QString a(40, 'a'), b(40, 'b'), m(40, 'm');
+        Stack st;
+        st.id = QStringLiteral("sdrft");
+        st.title = QStringLiteral("S");
+        Item p1 = make(QStringLiteral("qdpaa"), State::Done, {}, QStringLiteral("queue/qdpaa"));
+        p1.stack = st.id;
+        p1.acceptedCommit = a;
+        Item fx = make(QStringLiteral("qdfxx"), State::Draft);
+        fx.stack = st.id;
+        fx.fixOf = p1.id;
+        fx.title = QStringLiteral("Cover it");
+        st.items = {p1.id, fx.id};
+        const QList<Item> items{p1, fx};
+        IntegrationFacts fa;
+        fa.defaultBranch = QStringLiteral("main");
+        fa.onto.onto = QStringLiteral("main");
+        fa.targetLocal = m;
+        fa.now = 1'000'000'000'000;
+        fa.contains = [&](const QString& c, const QString& t) -> std::optional<bool> { return c == t; };
+        fa.heads.asked = fa.heads.ok = true;
+        fa.heads.at = fa.now - 1000;
+        fa.heads.heads.insert(QStringLiteral("main"), m);
+        QJsonObject v = integration(*stackUnit(st, items, QStringLiteral("main")), items, fa);
+        QCOMPARE(v["status"].toString(), QStringLiteral("in_progress"));
+        QCOMPARE(v["next_action"].toString(), QStringLiteral("wait"));
+        QVERIFY2(v["reason"].toString().contains("qdfxx (Cover it) is a draft, not marked ready (Mark ready or drop it)"),
+                 qPrintable(v["reason"].toString()));
+        QCOMPARE(nextStep(v, true)["action"].toString(), QStringLiteral("wait"));
+        // With a PR open on origin at the accepted commit: still wait, never Push to PR.
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/9");
+        st.prBranch = p1.branch;
+        st.publishedCommit = a;
+        fa.heads.heads.insert(p1.branch, a);
+        fa.pr.asked = fa.pr.ok = true;
+        fa.pr.at = fa.now - 1000;
+        fa.pr.url = st.prUrl;
+        fa.pr.number = 9;
+        fa.pr.state = QStringLiteral("OPEN");
+        fa.pr.headRefName = p1.branch;
+        fa.pr.baseRefName = QStringLiteral("main");
+        fa.pr.headRefOid = a;
+        v = integration(*stackUnit(st, items, QStringLiteral("main")), items, fa);
+        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("in_progress/wait"));
+        QVERIFY2(v["reason"].toString().contains("PR #9 will need it"), qPrintable(v["reason"].toString()));
+        QVERIFY(nextStep(v, true).contains("pr"));  // the PR still shows
+        // The same draft of a loose item: Open PR as before.
+        Item lone = p1;
+        lone.stack.clear();
+        Item lf = fx;
+        lf.stack.clear();
+        lf.fixOf = lone.id;
+        const QList<Item> loose{lone, lf};
+        fa.pr = {};
+        v = integration(*looseUnit(lone, loose, QStringLiteral("main")), loose, fa);
+        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("not_published/open_pr"));
+        // A loose item's draft fix doesn't hold its Ready for PR card either.
+        QVERIFY(looseReady(lone, loose, "main").ready);
     }
 
     // The stack file keeps `dismissed`, the item file `accepted_by`; a retry
@@ -3198,17 +3455,24 @@ private slots:
     }
 
     // The panel: one Stack ready card first in Needs you, from stacks[].ready,
-    // until it's dismissed or merged; loose items never get one.
+    // until it's dismissed or merged; loose items never get one. A fix not
+    // done (here a running one) keeps its track; its count says it's open.
     void panelShowsStackReadyCard() {
         Stack st;
         st.id = QStringLiteral("sstak");
         st.title = QStringLiteral("Parser");
         st.items = {"qaaaa", "qbbbb", "qfixa"};
         QList<Item> items{make("qaaaa", State::Done, {}, "queue/qaaaa-a"), make("qbbbb", State::Done, {}, "queue/qbbbb-b"),
-                          make("qfixa", State::Draft), make("qrevw", State::Review, {}, "queue/qrevw-r")};
+                          make("qfixa", State::Running), make("qrevw", State::Review, {}, "queue/qrevw-r")};
         for (int i = 0; i < 3; ++i) items[i].stack = st.id;
         items[2].fixOf = QStringLiteral("qbbbb");
-        QJsonObject ready = stackReadyJson(stackReady(st, items, "main"), items);
+        // A card shown from a ready that went stale (the fix was open): what
+        // the panel draws is what stacks[].ready says.
+        StackReady sr = stackReady(st, items, "main");
+        QVERIFY(sr.held);
+        sr.held = false;
+        sr.ready = true;
+        QJsonObject ready = stackReadyJson(sr, items);
         ready["evidence"] = 3;
         QJsonArray rows;
         for (const Item& it : items) rows << toJson(it);

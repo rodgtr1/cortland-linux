@@ -681,12 +681,17 @@ QStringList followupsOf(const Item& item, const Lookup& lookup);
 
 // ---- Stack ready (docs/queue.md, "Stack ready") ----
 
-// A stack's review as a whole, once every phase is accepted: the branch for
-// one PR (the newest accepted item's, which holds every phase before it),
-// what it goes onto, and its fix items. Open fix items don't hold it back:
-// they're listed as open, and aren't on `branch` until they're accepted.
+// A stack's review as a whole, once every phase and every fix is accepted:
+// the branch for one PR (the newest accepted item's, which holds every phase
+// before it), what it goes onto, and its fix items. Every fix not dropped
+// holds it back, a draft nobody marked ready included: with every phase
+// accepted and a fix still open the stack is `held`, never ready. A held
+// stack still has its branch, commits and PR filled in, to show its
+// progress; nothing may be published from it.
 struct StackReady {
-    bool ready = false;      // every phase and every fix in line done (draft fixes may be open), with a branch
+    bool ready = false;      // every phase and every fix (not dropped) done, with a branch
+    bool held = false;       // every phase done, with a branch, but a fix still open
+    QStringList pendingDrafts;  // open fixes that are drafts: yours to mark ready or drop
     QString branch;          // the newest done item's branch, in the stack's order
     QString base;            // what its first phase started from (else the default branch)
     QStringList phases;      // its phases (not fixes, not dropped), in order
@@ -753,10 +758,11 @@ PrOnto prOnto(const QString& base, const QString& defaultBranch, const BaseOwner
 // blank" consequence.
 QString ghFailure(const QString& output);
 
-// queue_list's stacks[].ready: {branch, base, dismissed, open_fixes,
+// queue_list's stacks[].ready (stacks[].held for a held stack, `held`
+// true): {branch, base, dismissed, open_fixes, held,
 // phases: [{id, title, label ("1 · title"), branch, verdict, verdict_label,
 // verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,
-// from_review, open}], uncommitted: [{id, label ("Phase 2 · title" or
+// from_review, open, and on a held stack's pending draft: pending, reason}], uncommitted: [{id, label ("Phase 2 · title" or
 // "Fix · title")}]}: uncommitted lists each phase and fix whose worktree was
 // left on accept with changes never committed, so not on `branch`. With a
 // PR opened from the card: pr_url, pr_number, pr_current (it has `branch`).
@@ -880,7 +886,11 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //   needs:  stacks ready for a PR (stacks[].ready, not dismissed or merged), then review,
 //           blocked and stale items, as cards {id, title, kind, role, where, meta,
 //           signoff? (the reviewer's sign-off or feedback, once it gave a verdict)}; a
-//           stack's card has role stack_ready, id and stack its id, and its `ready`
+//           stack's card has role stack_ready, id and stack its id, and its `ready`.
+//           A stack held by draft fixes (stacks[].held with a pending fix) gets,
+//           after them, a card of role stack_held: id and stack its id, `held`, and
+//           `drafts` [{id, title, fix_of, reason, from_review, station}], each to
+//           Mark ready or drop; counts.stack_held is how many drafts that is
 //   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
 //   loose:  items in no stack, not done or dropped, as stations
 //   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
@@ -890,7 +900,7 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           {kind: "stack", stack, title, finished, done, dropped, total, branch, pr, stations}
 //           (each phase a station, dropped ones too, with its fixes) or
 //           {kind: "item", id, title, finished, branch, pr, stations: [its station]}
-//   counts: {review, reviewing, blocked, stale, running, open, stack_ready, past}
+//   counts: {review, reviewing, blocked, stale, running, open, stack_ready, stack_held, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
 // a stack's stations carry their fix items as `fixes`. `nowMs` is for a

@@ -11403,6 +11403,105 @@ private slots:
         }
     }
 
+    // A stack whose phases are all accepted, held by a draft fix (sruqy):
+    // the Stack not ready card, from queue::panelView, names the draft with
+    // its id and reason and offers Mark ready and Drop (a second click
+    // drops); its phases, PR and evidence show; no Copy branch, Open diff,
+    // Open PR, Push to PR or Dismiss.
+    void queueStackHeldCard() {
+        queue::Stack st;
+        st.id = "sruqy";
+        st.title = "Explain results";
+        QList<queue::Item> items;
+        for (int i = 0; i < 5; ++i) {
+            queue::Item it;
+            it.id = QStringLiteral("qph%1%1").arg(QChar('a' + i));
+            it.title = QStringLiteral("Phase %1: part %1").arg(i + 1);
+            it.state = queue::State::Done;
+            it.stack = st.id;
+            it.branch = "queue/" + it.id;
+            it.acceptedCommit = QString(40, QChar('a' + i));
+            it.acceptedBy = "agent";
+            it.verdict = "accept";
+            it.reviewModel = "gemini-4-neon-medium";
+            items << it;
+            st.items << it.id;
+        }
+        items[4].id = "qksku";
+        st.items[4] = "qksku";
+        items[4].followups = {"qqs2w"};
+        queue::Item draft;
+        draft.id = "qqs2w";
+        draft.title = "Fix: Phase 5 — Explain results in Queue and CLI";
+        draft.state = queue::State::Draft;
+        draft.stack = st.id;
+        draft.fixOf = "qksku";
+        items << draft;
+        st.items << draft.id;
+        st.prUrl = "https://github.com/o/r/pull/7";
+        st.prBranch = "queue/qphdd";
+        st.publishedCommit = items[3].acceptedCommit;
+        const queue::StackReady r = queue::stackReady(st, items, "main");
+        QVERIFY(r.held && !r.ready);
+        QJsonObject held = queue::stackReadyJson(r, items);
+        held["evidence"] = 3;
+        QJsonArray rows;
+        for (const queue::Item& it : items) rows << queue::toJson(it);
+        const QJsonObject view = queue::panelView(
+            rows, QJsonArray{QJsonObject{{"id", st.id}, {"title", st.title}, {"items", QJsonArray::fromStringList(st.items)},
+                                         {"held", held}}},
+            0);
+        const QJsonArray needs = view["needs"].toArray();
+        QCOMPARE(needs.size(), 1);
+        FakeQueueModel::s_needs = {needs[0].toObject().toVariantMap()};
+        FakeQueueModel::s_gh = true;
+        FakeQueueModel::s_requestOk = true;
+        auto reset = qScopeGuard([] {
+            FakeQueueModel::s_needs.clear();
+            FakeQueueModel::s_gh = false;
+            FakeQueueModel::s_requestOk = false;
+            FakeQueueModel::s_requests.clear();
+        });
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* section = h.find("queueStackHeld:sruqy");
+        QVERIFY(section && section->isVisible());
+        QVERIFY(!h.find("queueStackReady:sruqy")->isVisible());
+        for (const char* gone : {"queueStackCopy:sruqy", "queueStackDiff:sruqy", "queueStackPr:sruqy", "queueStackDismiss:sruqy"})
+            QVERIFY2(!h.find(gone)->isVisible(), gone);
+        QVERIFY(h.findText("Explain results"));
+        QCOMPARE(h.find("queueNeedsMeta:sruqy")->property("text").toString(),
+                 QString("5 phases accepted · 0 of 1 fix accepted · 3 evidence files · PR #7 stays as it is until then"));
+        QVERIFY(h.find("queueStackHeldWhy:sruqy")->property("text").toString().contains("every fix is accepted or dropped first"));
+        QCOMPARE(h.find("queueStackHeldPr:sruqy")->property("text").toString(), QString("PR #7 is open, unchanged until then"));
+        QCOMPARE(h.find("queueStackHeldPhase:qksku")->property("text").toString(),
+                 QString("5 · part 5 · review (gemini-4-neon-medium): approved · accepted by agent"));
+        QCOMPARE(h.find("queueStackHeldTitle:qqs2w")->property("text").toString(),
+                 QString("qqs2w · Fix: Phase 5 — Explain results in Queue and CLI"));
+        QVERIFY(h.find("queueStackHeldReason:qqs2w")->property("text").toString().startsWith(
+            "A draft fix of qksku (Phase 5: part 5) from its review, not marked ready: Mark ready to run it, or drop it."));
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-held-card.png"));
+
+        // Mark ready: the draft, only.
+        h.tap(h.find("queueStackHeldReady:qqs2w"));
+        QTRY_COMPARE(FakeQueueModel::s_requests.last().toMap(), (QVariantMap{{"action", "queue_ready"}, {"id", "qqs2w"}}));
+        // Drop: the first click only asks; the second drops it.
+        const int sent = int(FakeQueueModel::s_requests.size());
+        QQuickItem* drop = h.find("queueStackHeldDrop:qqs2w");
+        h.tap(drop);
+        QTRY_COMPARE(drop->property("text").toString(), QString("Click again to drop"));
+        QCOMPARE(int(FakeQueueModel::s_requests.size()), sent);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-held-drop.png"));
+        h.tap(drop);
+        QTRY_COMPARE(FakeQueueModel::s_requests.last().toMap(), (QVariantMap{{"action", "queue_drop"}, {"id", "qqs2w"}}));
+        // Nothing published from it.
+        for (const QVariant& req : FakeQueueModel::s_requests)
+            QVERIFY(!req.toMap().value("action").toString().startsWith("queue_stack_"));
+    }
+
     // The next step on the card and in the drawer (docs/queue.md, "The next
     // step"), from the stack's integration view: the PR, what remains, why
     // and one action. Push to PR passes what the card showed, and origin and

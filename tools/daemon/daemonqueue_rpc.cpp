@@ -604,8 +604,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (!st->prUrl.isEmpty()) so[QStringLiteral("pr_url")] = st->prUrl;
                     // Every phase accepted: the stack's review, with what git
                     // and the evidence folders know.
+                    // Every phase accepted but a fix still open (a draft
+                    // included): held, never ready. What it has so far, its
+                    // PR and evidence, to show; nothing to publish from.
                     if (const queue::StackReady rd = queue::stackReady(*st, items, def); rd.ready)
                         so[QStringLiteral("ready")] = readyJson(rd);
+                    else if (rd.held)
+                        so[QStringLiteral("held")] = readyJson(rd);
                     stacks << so;
                 }
                 // Each loose item accepted and not merged: a stack of one for
@@ -840,6 +845,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 st = queue::loadStack(qdir, sid, &why);
                 if (!st) return failC(why.isEmpty() ? QStringLiteral("No queue stack %1").arg(sid) : why);
                 rd = queue::stackReady(*st, all, def);
+                // Held by an open fix (a draft included): nothing is dismissed,
+                // opened or pushed, whatever a card shown earlier offered.
+                if (rd.held)
+                    return failC(QStringLiteral("Nothing was done: stack %1 isn't ready. Fix %2 isn't accepted yet%3; "
+                                                "every fix is accepted or dropped first")
+                                     .arg(sid, rd.openFixes.join(QStringLiteral(", ")),
+                                          rd.pendingDrafts.isEmpty()
+                                              ? QString()
+                                              : QStringLiteral(" (%1: a draft, Mark ready or drop it)")
+                                                    .arg(rd.pendingDrafts.join(QStringLiteral(", ")))));
                 if (!rd.ready) return failC(QStringLiteral("Stack %1 isn't ready: not every phase is accepted").arg(sid));
             } else if (queue::isItemId(sid)) {
                 loose = queue::loadItem(qdir, sid, &why);

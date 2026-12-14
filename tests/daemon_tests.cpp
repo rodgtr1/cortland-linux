@@ -7166,6 +7166,157 @@ private slots:
         }
     }
 
+    // sruqy: a draft fix added before the last phase's accept holds the
+    // stack. The accept sends no stack_ready event; queue_list has it under
+    // stacks[].held (its PR and phases kept), never ready; Open PR, Push to
+    // PR (a stale card's, with expect_commit), Open diff and Dismiss are
+    // refused with nothing done. Dropping the draft makes it ready, with one
+    // event; a late draft takes it away again until that fix is accepted,
+    // whose branch (on top of the last phase) the next event names.
+    void queueStackHeldByDraftFix() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        QList<QJsonObject> ready;
+        QObject::connect(&q.win, &DaemonControlClient::stateEvent, &q.window->context, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("needs")).toObject().value(QStringLiteral("kind")).toString() == QLatin1String("stack_ready"))
+                ready << e.value(QStringLiteral("needs")).toObject();
+        });
+        auto ipc = [&](const char* action, const QString& id, const QJsonObject& more = {}) {
+            QJsonObject r{{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("id"), id},
+                          {QStringLiteral("cwd"), q.root}};
+            for (auto it = more.begin(); it != more.end(); ++it) r[it.key()] = it.value();
+            return q.rig.ipc(r);
+        };
+        auto stackOf = [&]() {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == QLatin1String("sheld"))
+                    return v.toObject();
+            return QJsonObject();
+        };
+        auto branchOn = [&](const QString& name, const QString& parent) {
+            const QString tree = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("main^{tree}")})).trimmed();
+            const QString c = QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), parent,
+                                                           QStringLiteral("-m"), name})).trimmed();
+            q.rig.git({QStringLiteral("branch"), name, c});
+            return c;
+        };
+        const QString c1 = branchOn(QStringLiteral("queue/qhlaa-a"), QStringLiteral("main"));
+        branchOn(QStringLiteral("queue/qhlbb-b"), QStringLiteral("queue/qhlaa-a"));
+        queue::Stack st;
+        st.id = QStringLiteral("sheld");
+        st.title = QStringLiteral("Explain results");
+        st.items = {QStringLiteral("qhlaa"), QStringLiteral("qhlbb"), QStringLiteral("qhlfx")};
+        // A PR opened before, from phase 1 alone.
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/7");
+        st.prBranch = QStringLiteral("queue/qhlaa-a");
+        st.publishedCommit = c1;
+        QVERIFY(queue::createStack(q.qdir, st));
+        auto item = [&](const QString& id, queue::State s, const QString& branch, const QString& base) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("Phase ") + id;
+            it.state = s;
+            it.stack = st.id;
+            it.branch = branch;
+            it.base = base;
+            return it;
+        };
+        queue::Item p1 = item(QStringLiteral("qhlaa"), queue::State::Done, QStringLiteral("queue/qhlaa-a"), QStringLiteral("main"));
+        p1.acceptedCommit = c1;
+        QVERIFY(queue::saveItem(q.qdir, p1));
+        QVERIFY(queue::saveItem(q.qdir, item(QStringLiteral("qhlbb"), queue::State::Review, QStringLiteral("queue/qhlbb-b"),
+                                             QStringLiteral("queue/qhlaa-a"))));
+        // The reviewer's draft fix of phase 2, before phase 2 is accepted.
+        queue::Item fx = item(QStringLiteral("qhlfx"), queue::State::Draft, {}, {});
+        fx.title = QStringLiteral("Fix: Phase 2 — explain results");
+        fx.fixOf = QStringLiteral("qhlbb");
+        QVERIFY(queue::saveItem(q.qdir, fx));
+
+        // The last phase accepted: held, no ready event.
+        QVERIFY(ipc("queue_accept", QStringLiteral("qhlbb")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qhlbb"))->state, queue::State::Done);
+        QTest::qWait(500);  // the ready check runs once the default branch is known
+        QCOMPARE(ready.size(), 0);
+        QJsonObject so = stackOf();
+        QVERIFY(!so.contains(QStringLiteral("ready")));
+        QJsonObject held = so.value(QStringLiteral("held")).toObject();
+        QVERIFY(held.value(QStringLiteral("held")).toBool());
+        QCOMPARE(held.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qhlbb-b"));
+        QCOMPARE(held.value(QStringLiteral("pr_url")).toString(), st.prUrl);
+        QCOMPARE(held.value(QStringLiteral("phases")).toArray().size(), 2);
+        const QJsonObject pending = held.value(QStringLiteral("fixes")).toArray().first().toObject();
+        QCOMPARE(pending.value(QStringLiteral("id")).toString(), QStringLiteral("qhlfx"));
+        QVERIFY(pending.value(QStringLiteral("pending")).toBool());
+        QVERIFY(pending.value(QStringLiteral("reason")).toString().contains(QStringLiteral("Mark ready")));
+        // Its integration view waits, the PR still named.
+        const QJsonObject integ = so.value(QStringLiteral("integration")).toObject();
+        QCOMPARE(integ.value(QStringLiteral("next_action")).toString(), QStringLiteral("wait"));
+        QVERIFY2(integ.value(QStringLiteral("reason")).toString().contains(QStringLiteral("qhlfx")),
+                 qPrintable(integ.value(QStringLiteral("reason")).toString()));
+
+        // Every action a card shown earlier offered: refused, nothing done.
+        const QString c2 = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("queue/qhlbb-b")})).trimmed();
+        for (const auto& [action, more] : QList<QPair<const char*, QJsonObject>>{
+                 {"queue_stack_pr", {}},
+                 {"queue_stack_pr", {{QStringLiteral("preview"), true}}},
+                 {"queue_stack_pr", {{QStringLiteral("expect_commit"), c2}, {QStringLiteral("expect_remote"), c1}}},
+                 {"queue_stack_diff", {}},
+                 {"queue_stack_dismiss", {}}}) {
+            const QJsonObject res = ipc(action, st.id, more);
+            QVERIFY2(!res.value(QStringLiteral("ok")).toBool(), action);
+            const QString err = res.value(QStringLiteral("error")).toString();
+            QVERIFY2(err.contains(QStringLiteral("isn't ready")) && err.contains(QStringLiteral("qhlfx")) &&
+                         err.contains(QStringLiteral("Mark ready or drop it")),
+                     qPrintable(err));
+        }
+        QVERIFY(queue::loadStack(q.qdir, st.id)->dismissed.isEmpty());
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->publishedCommit, c1);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qhlfx"))->state, queue::State::Draft);  // never started or dropped for you
+
+        // Dropped, explicitly: ready, one event, on phase 2's branch.
+        QVERIFY(ipc("queue_drop", QStringLiteral("qhlfx")).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
+        QCOMPARE(ready[0].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qhlbb-b"));
+        QCOMPARE(ready[0].value(QStringLiteral("open_fixes")).toInt(), 0);
+        so = stackOf();
+        QVERIFY(!so.contains(QStringLiteral("held")));
+        QCOMPARE(so.value(QStringLiteral("ready")).toObject().value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qhlbb-b"));
+
+        // A late draft after readiness: held again, no event.
+        const QString cf = branchOn(QStringLiteral("queue/qhllt-f"), QStringLiteral("queue/qhlbb-b"));
+        queue::Item late = item(QStringLiteral("qhllt"), queue::State::Draft, {}, {});
+        late.fixOf = QStringLiteral("qhlbb");
+        QVERIFY(queue::saveItem(q.qdir, late));
+        st = *queue::loadStack(q.qdir, st.id);
+        st.items << late.id;
+        QVERIFY(queue::saveStack(q.qdir, st));
+        so = stackOf();
+        QVERIFY(!so.contains(QStringLiteral("ready")));
+        QVERIFY(so.value(QStringLiteral("held")).toObject().value(QStringLiteral("held")).toBool());
+        QVERIFY(!ipc("queue_stack_pr", st.id).value(QStringLiteral("ok")).toBool());
+        // Run and in review (as the runner would leave it): still held.
+        late.state = queue::State::Review;
+        late.branch = QStringLiteral("queue/qhllt-f");
+        late.base = QStringLiteral("queue/qhlbb-b");
+        QVERIFY(queue::saveItem(q.qdir, late));
+        so = stackOf();
+        QVERIFY(!so.contains(QStringLiteral("ready")));
+        QVERIFY(so.contains(QStringLiteral("held")));
+        // Accepted: ready on the fix's branch and commit, the newest; one more event.
+        QVERIFY(ipc("queue_accept", QStringLiteral("qhllt")).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 2, 5000);
+        QCOMPARE(ready[1].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qhllt-f"));
+        const QJsonObject r = stackOf().value(QStringLiteral("ready")).toObject();
+        QCOMPARE(r.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qhllt-f"));
+        QCOMPARE(r.value(QStringLiteral("commit")).toString(), cf);
+        QVERIFY(!r.value(QStringLiteral("pr_current")).toBool());  // the PR lacks it: Push to PR, from the ready card
+        QTest::qWait(500);
+        QCOMPARE(ready.size(), 2);
+    }
+
     void queueStackReadyOnLastAccept() {
         QueueTabRig q;
         wire(q.rig);
