@@ -7,6 +7,7 @@
 #include <QtTest>
 
 #include "queue.h"
+#include "queuenext.h"
 
 using namespace queue;
 
@@ -3261,6 +3262,11 @@ private slots:
         r = looseReady(a, {a}, "main");
         QVERIFY(!r.prCurrent);
         QCOMPARE(r.prUrl, a.prUrl);
+        // Push to PR moved the PR's own branch (queue/older) to this one.
+        a.prPushed = QStringLiteral("queue/qaaaa");
+        QCOMPARE(parseItem(renderItem(a), a.id)->prPushed, a.prPushed);
+        QVERIFY(looseReady(a, {a}, "main").prCurrent);
+        a.prPushed.clear();
 
         Stack st;
         st.id = QStringLiteral("sabcd");
@@ -3271,9 +3277,164 @@ private slots:
         QVERIFY(ps);
         QCOMPARE(ps->prUrl, st.prUrl);
         QCOMPARE(ps->prBranch, st.prBranch);
+        st.prPushed = QStringLiteral("queue/y");
+        QCOMPARE(parseStackFile(renderStack(st), st.id)->prPushed, st.prPushed);
         QCOMPARE(prNumber(QStringLiteral("https://github.com/o/r/pull/41")), 41);
         QCOMPARE(prNumber(QStringLiteral("https://example.com/x")), 0);
         QVERIFY(!stackReadyJson(StackReady{}, {}).contains("pr_url"));
+    }
+
+    // Accepted and published commits (docs/queue.md, "Push to PR"): each
+    // round-trips, files from before them (and fields nobody knows) read
+    // and rewrite as they were, they survive a reload from disk, a retry
+    // drops only what the old run accepted, and a PR is current by commit,
+    // not by a branch name that new commits can reuse.
+    void acceptedAndPublishedCommitsAreKept() {
+        const QString c1 = QStringLiteral("1111111111111111111111111111111111111111");
+        const QString c2 = QStringLiteral("2222222222222222222222222222222222222222");
+        const QString c3 = QStringLiteral("3333333333333333333333333333333333333333");
+        // Round trip.
+        Item a = make(QStringLiteral("qaaaa"), State::Done, {}, QStringLiteral("queue/qaaaa-a"));
+        a.acceptedCommit = c1;
+        a.prUrl = QStringLiteral("https://github.com/o/r/pull/5");
+        a.prBranch = a.branch;
+        a.publishedCommit = c1;
+        a.publishedAt = QStringLiteral("2026-12-13T10:00:00Z");
+        auto pa = parseItem(renderItem(a), a.id);
+        QVERIFY(pa);
+        QCOMPARE(pa->acceptedCommit, c1);
+        QCOMPARE(pa->publishedCommit, c1);
+        QCOMPARE(pa->publishedAt, a.publishedAt);
+        QJsonObject j = toJson(*pa);
+        QCOMPARE(j.value("accepted_commit").toString(), c1);
+        QCOMPARE(j.value("published_commit").toString(), c1);
+        Stack st;
+        st.id = QStringLiteral("sabcd");
+        st.title = QStringLiteral("S");
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/3");
+        st.prBranch = QStringLiteral("queue/x");
+        st.publishedCommit = c2;
+        st.publishedAt = QStringLiteral("2026-12-13T11:00:00Z");
+        auto ps = parseStackFile(renderStack(st), st.id);
+        QVERIFY(ps);
+        QCOMPARE(ps->publishedCommit, c2);
+        QCOMPARE(ps->publishedAt, st.publishedAt);
+
+        // A file from before (no such fields) with fields of a later
+        // version: it reads, with none recorded, and a rewrite keeps the
+        // unknown ones where they were.
+        const QString legacy = "---\n"
+                               "title: Old\n"
+                               "state: done\n"
+                               "branch: queue/qold-x\n"
+                               "accepted_by: you\n"
+                               "pr_url: https://github.com/o/r/pull/9\n"
+                               "pr_branch: queue/qold-x\n"
+                               "published_proof: {sig: abc}   # a later version's\n"
+                               "---\nSpec\n";
+        auto old = parseItem(legacy, "qoldd");
+        QVERIFY(old);
+        QVERIFY(old->acceptedCommit.isEmpty());
+        QVERIFY(old->publishedCommit.isEmpty());
+        QCOMPARE(renderItem(*old), legacy);
+        // Legacy card and record: compared by branch name, as before.
+        QVERIFY(looseReady(*old, {*old}, "main").prCurrent);
+        QVERIFY(looseReady(*old, {*old}, "main").commit.isEmpty());
+        old->acceptedCommit = c1;
+        const QString rewritten = renderItem(*old);
+        QVERIFY2(rewritten.contains("accepted_commit: " + c1 + "\n"), qPrintable(rewritten));
+        QVERIFY2(rewritten.contains("published_proof: {sig: abc}   # a later version's\n"), qPrintable(rewritten));
+        // A commit accepted since a legacy record: nothing proves the PR has it.
+        QVERIFY(!looseReady(*old, {*old}, "main").prCurrent);
+        const QString legacyStack = "---\ntitle: S\nitems: [qaaaa]\npr_url: https://github.com/o/r/pull/3\n"
+                                    "pr_branch: queue/x\nmerge_queue: on\n---\nIntro\n";
+        auto ls = parseStackFile(legacyStack, "sabcd");
+        QVERIFY(ls);
+        QVERIFY(ls->publishedCommit.isEmpty());
+        QCOMPARE(renderStack(*ls), legacyStack);
+        ls->publishedCommit = c2;
+        QVERIFY(renderStack(*ls).contains("merge_queue: on\n"));
+        QCOMPARE(parseStackFile(renderStack(*ls), "sabcd")->publishedCommit, c2);
+
+        // Saved and read back fresh (a restart reads only the files).
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QVERIFY(saveItem(tmp.path(), a));
+        QVERIFY(createStack(tmp.path(), st));
+        QCOMPARE(loadItem(tmp.path(), a.id)->acceptedCommit, c1);
+        QCOMPARE(loadItem(tmp.path(), a.id)->publishedCommit, c1);
+        QCOMPARE(loadStack(tmp.path(), st.id)->publishedCommit, c2);
+        QVERIFY(looseReady(*loadItem(tmp.path(), a.id), {*loadItem(tmp.path(), a.id)}, "main").prCurrent);
+
+        // A retry: what the old run accepted goes; what origin got stays,
+        // and is no longer current once the new run is accepted.
+        Item r = a;
+        r.state = State::Review;
+        QVERIFY(apply(r, Event::Retry));
+        QVERIFY(r.acceptedCommit.isEmpty());
+        QCOMPARE(r.publishedCommit, c1);
+        QCOMPARE(r.prUrl, a.prUrl);
+        // New commits under the same name: the new run's branch is called
+        // what the old one was, its accepted commit isn't the one published.
+        r.state = State::Done;
+        r.branch = a.branch;
+        r.acceptedCommit = c3;
+        StackReady rr = looseReady(r, {r}, "main");
+        QCOMPARE(rr.branch, a.branch);
+        QCOMPARE(rr.commit, c3);
+        QVERIFY(!rr.prCurrent);
+        QVERIFY(!stackReadyJson(rr, {r}).value("pr_current").toBool());
+        QCOMPARE(stackReadyJson(rr, {r}).value("published_commit").toString(), c1);
+
+        // An agent's file can't claim them.
+        Item forged = a;
+        forged.state = State::Draft;
+        const QStringList dropped = limitAgentItem(forged);
+        QVERIFY(forged.acceptedCommit.isEmpty());
+        QVERIFY(forged.publishedCommit.isEmpty());
+        QVERIFY(forged.publishedAt.isEmpty());
+        QVERIFY(dropped.contains("published_commit"));
+        QVERIFY(dropped.contains("Cortland's run fields"));
+
+        // A stack: the commit for the PR is its newest done item's, with
+        // every accepted phase and fix by id; a fix accepted later moves it.
+        Stack s2;
+        s2.id = QStringLiteral("sxxxx");
+        s2.items = {QStringLiteral("qp001"), QStringLiteral("qp002")};
+        Item p1 = make(QStringLiteral("qp001"), State::Done, {}, QStringLiteral("queue/qp001-a"));
+        p1.stack = s2.id;
+        p1.acceptedCommit = c1;
+        Item p2 = make(QStringLiteral("qp002"), State::Done, {QStringLiteral("qp001")}, QStringLiteral("queue/qp002-b"));
+        p2.stack = s2.id;
+        p2.acceptedCommit = c2;
+        StackReady sr = stackReady(s2, {p1, p2}, "main");
+        QVERIFY(sr.ready);
+        QCOMPARE(sr.commit, c2);
+        QCOMPARE(sr.commitOf, QStringLiteral("qp002"));
+        QCOMPARE(sr.accepted.value("qp001"), c1);
+        QCOMPARE(sr.accepted.value("qp002"), c2);
+        s2.prUrl = QStringLiteral("https://github.com/o/r/pull/8");
+        s2.prBranch = p2.branch;
+        s2.publishedCommit = c2;
+        QVERIFY(stackReady(s2, {p1, p2}, "main").prCurrent);
+        Item fx = make(QStringLiteral("qfx01"), State::Done, {QStringLiteral("qp002")}, QStringLiteral("queue/qfx01-f"));
+        fx.stack = s2.id;
+        fx.fixOf = p2.id;
+        fx.acceptedCommit = c3;
+        sr = stackReady(s2, {p1, p2, fx}, "main");
+        QCOMPARE(sr.commit, c3);
+        QCOMPARE(sr.accepted.value("qfx01"), c3);
+        QVERIFY(!sr.prCurrent);
+        const QJsonObject sj = stackReadyJson(sr, {p1, p2, fx});
+        QCOMPARE(sj.value("commit").toString(), c3);
+        QCOMPARE(sj.value("phases").toArray()[1].toObject().value("accepted_commit").toString(), c2);
+        QCOMPARE(sj.value("fixes").toArray()[0].toObject().value("accepted_commit").toString(), c3);
+        // Accepted without a recorded commit (its branch was gone): no commit
+        // for the PR, so it can't be passed off as current.
+        p2.acceptedCommit.clear();
+        sr = stackReady(s2, {p1, p2}, "main");
+        QVERIFY(sr.commit.isEmpty());
+        QVERIFY(!sr.prCurrent);
     }
 
     void compareUrlForAPullRequest() {
@@ -3357,6 +3518,388 @@ private slots:
         QVERIFY(QFile::link(other + QStringLiteral("/.git"), linked + QStringLiteral("/.git")));
         QVERIFY(queue::sandboxedRoot(linked, &why).isEmpty());
         QVERIFY2(why.contains(QStringLiteral("link")), qPrintable(why));
+    }
+    // The integration view (docs/queue.md, "Integration"): one status, reason
+    // and next action per stack or loose item, from recorded commits, git's
+    // ancestry and what origin and GitHub said (and how long ago).
+    void integrationViewDerivesStatusFromEvidence() {
+        // A history: m ← a ← x ← f (a phase, someone's push, a fix), and y
+        // off a (pushed from elsewhere), s a squash of it all on main.
+        const QString m = QString(40, QLatin1Char('0')), a = QString(40, QLatin1Char('a')), x = QString(40, QLatin1Char('b')),
+                      f = QString(40, QLatin1Char('f')), y = QString(40, QLatin1Char('e')), s = QString(40, QLatin1Char('5')),
+                      gone = QString(40, QLatin1Char('9'));
+        const QHash<QString, QString> parent{{a, m}, {x, a}, {f, x}, {y, a}, {s, m}};
+        auto contains = [&](const QString& c, const QString& tip) -> std::optional<bool> {
+            if (!parent.contains(c) && c != m) return std::nullopt;
+            if (!parent.contains(tip) && tip != m) return std::nullopt;
+            for (QString t = tip; !t.isEmpty(); t = parent.value(t))
+                if (t == c) return true;
+            return false;
+        };
+        const qint64 now = 1'000'000'000'000;
+        Item lone = make(QStringLiteral("qlone"), State::Done, {}, QStringLiteral("queue/qlone-x"));
+        lone.title = QStringLiteral("Lone");
+        lone.base = QStringLiteral("main");
+        lone.acceptedCommit = a;
+        Item fix = make(QStringLiteral("qlfix"), State::Done, {}, QStringLiteral("queue/qlfix-f"));
+        fix.fixOf = lone.id;
+        fix.acceptedCommit = f;
+        QList<Item> items{lone};
+        auto facts = [&] {
+            IntegrationFacts fa;
+            fa.defaultBranch = QStringLiteral("main");
+            fa.onto.onto = QStringLiteral("main");
+            fa.targetLocal = m;
+            fa.now = now;
+            fa.contains = contains;
+            fa.heads.asked = fa.heads.ok = true;
+            fa.heads.at = now - 1000;
+            fa.heads.heads.insert(QStringLiteral("main"), m);
+            return fa;
+        };
+        auto view = [&](const IntegrationFacts& fa) {
+            const Item* root = nullptr;
+            for (const Item& it : items)
+                if (it.id == lone.id) root = &it;
+            return integration(*looseUnit(*root, items, QStringLiteral("main")), items, fa);
+        };
+        auto status = [](const QJsonObject& v) {
+            return v.value("status").toString() + QLatin1Char('/') + v.value("next_action").toString();
+        };
+        auto outstandingIds = [](const QJsonObject& v) {
+            QStringList ids;
+            for (const QJsonValue& o : v.value("outstanding").toArray()) ids << o.toObject().value("id").toString();
+            return ids;
+        };
+
+        // Accepted, no PR: Open PR is next; parent unpublished: it waits.
+        IntegrationFacts fa = facts();
+        QJsonObject v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("not_published/open_pr"));
+        QCOMPARE(v.value("accepted").toObject().value("commit").toString(), a);
+        QCOMPARE(v.value("target").toObject().value("head").toString(), m);
+        QCOMPARE(v.value("evidence").toObject().value("state").toString(), QStringLiteral("fresh"));
+        fa.onto = {};
+        fa.onto.waits = QStringLiteral("Waits for Parent to have a PR: this builds on it");
+        QCOMPARE(status(view(fa)), QStringLiteral("waiting/wait"));
+        QCOMPARE(view(fa).value("reason").toString(), fa.onto.waits);
+        // Merged by ancestry (main has it), PR or not.
+        fa = facts();
+        fa.targetLocal = x;
+        QCOMPARE(status(view(fa)), QStringLiteral("merged/none"));
+
+        // Published as Open PR left it.
+        items[0].prUrl = QStringLiteral("https://github.com/o/r/pull/7");
+        items[0].prBranch = lone.branch;
+        items[0].publishedCommit = a;
+        auto openPr = [&](const QString& head) {
+            IntegrationFacts o = facts();
+            o.heads.heads.insert(lone.branch, head);
+            o.pr.asked = o.pr.ok = true;
+            o.pr.at = now - 1000;
+            o.pr.url = QStringLiteral("https://github.com/o/r/pull/7");
+            o.pr.number = 7;
+            o.pr.state = QStringLiteral("OPEN");
+            o.pr.headRefName = lone.branch;
+            o.pr.headRefOid = head;
+            o.pr.baseRefName = QStringLiteral("main");
+            return o;
+        };
+        v = view(openPr(a));
+        QCOMPARE(status(v), QStringLiteral("published/none"));
+        QCOMPARE(v.value("pr").toObject().value("number").toInt(), 7);
+        QCOMPARE(v.value("pr").toObject().value("base").toString(), QStringLiteral("main"));
+        QCOMPARE(v.value("remote_head").toString(), a);
+        QVERIFY(outstandingIds(v).isEmpty());
+
+        // Evidence not had, offline or stale: unknown, with a refresh.
+        fa = openPr(a);
+        fa.pr = {};
+        fa.heads = {};
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(v.value("evidence").toObject().value("state").toString(), QStringLiteral("missing"));
+        fa = openPr(a);
+        fa.heads = {};
+        fa.heads.asked = true;
+        fa.heads.at = now;
+        fa.heads.error = QStringLiteral("Could not read from remote repository.");
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(v.value("evidence").toObject().value("state").toString(), QStringLiteral("offline"));
+        QVERIFY2(v.value("reason").toString().contains(QStringLiteral("Couldn't ask origin about PR #7: Could not read")),
+                 qPrintable(v.value("reason").toString()));
+        QVERIFY(!v.value("evidence").toObject().value("complete").toBool());
+        fa = openPr(a);
+        fa.now = now + kIntegrationFreshMs + 60000;
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(v.value("evidence").toObject().value("state").toString(), QStringLiteral("stale"));
+
+        // A fix accepted later: never hidden, Push to PR is next.
+        items << fix;
+        v = view(openPr(a));
+        QCOMPARE(status(v), QStringLiteral("outstanding/push_to_pr"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+        QCOMPARE(v.value("accepted").toObject().value("commit").toString(), f);
+        QVERIFY(!v.contains("external_push"));
+        // By the record alone (offline), it's still listed as outstanding.
+        fa = openPr(a);
+        fa.pr = {};
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+        QVERIFY2(v.value("reason").toString().contains(QStringLiteral("without qlfix")), qPrintable(v.value("reason").toString()));
+        // Pushed from elsewhere, within the fix: outstanding, flagged.
+        v = view(openPr(x));
+        QCOMPARE(status(v), QStringLiteral("outstanding/push_to_pr"));
+        QVERIFY(v.value("external_push").toBool());
+        // Off it, or a commit this repository lacks: never pushed over.
+        v = view(openPr(y));
+        QCOMPARE(status(v), QStringLiteral("diverged/resolve"));
+        QCOMPARE(status(view(openPr(gone))), QStringLiteral("unknown/resolve"));
+        // Its base changed, or it was closed.
+        fa = openPr(a);
+        fa.pr.baseRefName = QStringLiteral("develop");
+        QCOMPARE(status(view(fa)), QStringLiteral("diverged/resolve"));
+        fa = openPr(a);
+        fa.pr.state = QStringLiteral("CLOSED");
+        QCOMPARE(status(view(fa)), QStringLiteral("closed/resolve"));
+
+        // Squash-merged: main has s, no ancestry of a or f.
+        auto mergedPr = [&](const QString& headOid) {
+            IntegrationFacts o = openPr(QString());
+            o.heads.heads.remove(lone.branch);
+            o.targetLocal = s;
+            o.heads.heads.insert(QStringLiteral("main"), s);
+            o.pr.state = QStringLiteral("MERGED");
+            o.pr.headRefOid = headOid;
+            return o;
+        };
+        // With proof (the PR had f when it merged): merged, and stays so.
+        fa = mergedPr(f);
+        fa.now = now + 10 * kIntegrationFreshMs;
+        fa.heads.at = now;
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("merged/none"));
+        QCOMPARE(v.value("items").toArray()[1].toObject().value("in").toString(), QStringLiteral("merged"));
+        // Merged with a only, the fix accepted later: a new PR, never hidden.
+        v = view(mergedPr(a));
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+        // Without proof (no commit said): unknown, never "merged".
+        QCOMPARE(status(view(mergedPr(QString()))), QStringLiteral("unknown/refresh"));
+        // A merge commit this repository lacks: unknown.
+        QCOMPARE(status(view(mergedPr(gone))), QStringLiteral("unknown/resolve"));
+
+        // Closed or merged, its head branch still on origin (and holding
+        // everything): that's no longer on a PR, so nothing is hidden.
+        auto reasonOf = [](const QJsonObject& vv) { return vv.value("reason").toString(); };
+        auto inOf = [](const QJsonObject& vv, int i) {
+            return vv.value("items").toArray()[i].toObject().value("in").toString();
+        };
+        fa = openPr(f);
+        fa.pr.state = QStringLiteral("CLOSED");
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("closed/resolve"));
+        QCOMPARE(inOf(v, 0), QStringLiteral("no"));
+        QCOMPARE(inOf(v, 1), QStringLiteral("no"));
+        QCOMPARE(outstandingIds(v), (QStringList{lone.id, fix.id}));
+        QVERIFY2(reasonOf(v).contains(QStringLiteral("closed without merging: qlone, qlfix isn't merged")), qPrintable(reasonOf(v)));
+        // Squash-merged without proof, the branch still on origin.
+        fa = mergedPr(QString());
+        fa.heads.heads.insert(lone.branch, f);
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(outstandingIds(v), (QStringList{lone.id, fix.id}));
+        QVERIFY2(reasonOf(v).contains(QStringLiteral("whether qlone, qlfix is in it")), qPrintable(reasonOf(v)));
+        // Merged before the late fix, the branch on origin moved on to it.
+        fa = mergedPr(a);
+        fa.heads.heads.insert(lone.branch, f);
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(inOf(v, 1), QStringLiteral("no"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+        QVERIFY2(reasonOf(v).contains(QStringLiteral("merged without qlfix")), qPrintable(reasonOf(v)));
+        // And with origin not answering: the record doesn't count either.
+        fa = mergedPr(a);
+        fa.heads = {};
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+
+        // A late fix still running after the merge: in progress, listed.
+        Item late = make(QStringLiteral("qlate"), State::Running, {}, QStringLiteral("queue/qlate-l"));
+        late.fixOf = fix.id;  // a fix of the fix: still the loose item's
+        items << late;
+        v = view(mergedPr(f));
+        QCOMPARE(status(v), QStringLiteral("in_progress/wait"));
+        QCOMPARE(outstandingIds(v), QStringList{late.id});
+        QCOMPARE(unitIdOf(late, items), lone.id);
+        items.removeLast();
+
+        // Accepted before commits were kept: retry it.
+        items[1].acceptedCommit.clear();
+        QCOMPARE(status(view(openPr(a))), QStringLiteral("unknown/retry"));
+
+        // A stack whose second phase still runs.
+        Stack st;
+        st.id = QStringLiteral("sintg");
+        st.title = QStringLiteral("S");
+        Item p1 = make(QStringLiteral("qint1"), State::Done, {}, QStringLiteral("queue/qint1"));
+        p1.stack = st.id;
+        p1.acceptedCommit = a;
+        Item p2 = make(QStringLiteral("qint2"), State::Running, {p1.id}, QStringLiteral("queue/qint2"));
+        p2.stack = st.id;
+        st.items = {p1.id, p2.id};
+        const QList<Item> stackItems{p1, p2};
+        const auto su = stackUnit(st, stackItems, QStringLiteral("main"));
+        QVERIFY(su);
+        QCOMPARE(su->phases, (QStringList{p1.id, p2.id}));
+        v = integration(*su, stackItems, facts());
+        QCOMPARE(status(v), QStringLiteral("in_progress/wait"));
+        QCOMPARE(v.value("kind").toString(), QStringLiteral("stack"));
+        QCOMPARE(unitIdOf(p2, stackItems), st.id);
+    }
+
+    // What gh and git ls-remote answer, read.
+    void integrationReadsLookups() {
+        const RemotePr p = remotePrFromJson(
+            "{\"url\":\"https://github.com/o/r/pull/7\",\"number\":7,\"state\":\"MERGED\",\"headRefName\":\"queue/x\","
+            "\"headRefOid\":\"abc\",\"baseRefName\":\"main\",\"isCrossRepository\":false}",
+            5);
+        QVERIFY(p.ok && p.asked);
+        QCOMPARE(p.number, 7);
+        QCOMPARE(p.state, QStringLiteral("MERGED"));
+        QCOMPARE(p.headRefOid, QStringLiteral("abc"));
+        QCOMPARE(p.at, 5);
+        QVERIFY(!remotePrFromJson("no pull requests found", 5).ok);
+        const RemoteHeads h = remoteHeadsFrom(QStringLiteral("abc\trefs/heads/main\ndef\trefs/heads/queue/x\n"), 3);
+        QVERIFY(h.ok);
+        QCOMPARE(h.heads.value(QStringLiteral("queue/x")), QStringLiteral("def"));
+        QCOMPARE(h.heads.size(), 2);
+    }
+    // The next step (queuenext.h): one action from an integration view,
+    // never an update where nothing should be pushed, and what remains.
+    void nextStepFromIntegration() {
+        auto view = [](const QString& status, const QString& next, QJsonObject more = {}) {
+            QJsonObject v{{"unit", "sabcd"}, {"kind", "stack"}, {"title", "Parser"}, {"status", status},
+                          {"reason", "the reason"}, {"next_action", next},
+                          {"accepted", QJsonObject{{"item", "qf"}, {"branch", "queue/qf-fix"}, {"commit", "fffffff1"}}},
+                          {"base", QJsonObject{{"branch", "main"}, {"onto", "main"}}},
+                          {"outstanding", QJsonArray{QJsonObject{{"id", "qf"}, {"kind", "fix"}, {"title", "Cover it"},
+                                                                 {"state", "done"}, {"in", "no"}}}}};
+            for (auto i = more.begin(); i != more.end(); ++i) v[i.key()] = i.value();
+            return v;
+        };
+        const QJsonObject pr{{"url", "https://github.com/o/r/pull/7"}, {"number", 7}, {"branch", "queue/qa-x"},
+                             {"state", "OPEN"}, {"base", "main"}};
+
+        // An open PR without the late fix: Push to PR, pinned to what it showed.
+        QJsonObject n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}}));
+        QCOMPARE(n["action"].toString(), QString("push_to_pr"));
+        QCOMPARE(n["label"].toString(), QString("Push to PR"));
+        QVERIFY(n["enabled"].toBool());
+        QCOMPARE(n["headline"].toString(), QString("PR #7 is missing 1 accepted item"));
+        QCOMPARE(n["expect_commit"].toString(), QString("fffffff1"));
+        QCOMPARE(n["expect_base"].toString(), QString("main"));
+        QCOMPARE(n["pr"].toObject()["label"].toString(), QString("PR #7"));
+        QCOMPARE(n["remains"].toArray().size(), 1);
+        QCOMPARE(n["remains"].toArray()[0].toObject()["line"].toString(), QString("qf · Cover it (fix): not on the PR"));
+        QCOMPARE(n["tone"].toString(), QString("needs"));
+        // Without gh: the same step, disabled, saying why.
+        n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}}), false);
+        QVERIFY(!n["enabled"].toBool());
+        QVERIFY(n["note"].toString().contains("GitHub CLI"));
+        // Someone else pushed: preview first.
+        n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}, {"external_push", true}}));
+        QCOMPARE(n["action"].toString(), QString("preview_push"));
+        QCOMPARE(n["label"].toString(), QString("Preview update"));
+        QVERIFY(n["note"].toString().contains("Someone else pushed"));
+
+        // No PR yet: Open PR onto where the view says it goes.
+        n = nextStep(view("not_published", "open_pr", {{"base", QJsonObject{{"branch", "queue/qz"}, {"onto", "queue/qz"}}}}));
+        QCOMPARE(n["action"].toString(), QString("open_pr"));
+        QCOMPARE(n["expect_base"].toString(), QString("queue/qz"));
+        QCOMPARE(n["headline"].toString(), QString("Not on a PR yet · onto queue/qz"));
+        QCOMPARE(n["remains"].toArray()[0].toObject()["line"].toString(), QString("qf · Cover it (fix): not published"));
+
+        // Unknown: Refresh, nothing pushed.
+        n = nextStep(view("unknown", "refresh", {{"pr", pr}}));
+        QCOMPARE(n["action"].toString(), QString("refresh"));
+        QCOMPARE(n["label"].toString(), QString("Refresh"));
+        QVERIFY(n["enabled"].toBool());
+        QVERIFY(!n.contains("expect_commit"));
+        // Changed outside Cortland, closed, merged without the fix, no record:
+        // no button at all, and why.
+        for (const auto& [status, next, headline] :
+             {std::tuple{"diverged", "resolve", "PR #7 changed outside Cortland"},
+              std::tuple{"closed", "resolve", "PR #7 was closed without merging"},
+              std::tuple{"outstanding", "open_new_pr", "PR #7 merged without 1 accepted item"},
+              std::tuple{"unknown", "retry", "No record of what was accepted"},
+              std::tuple{"unknown", "resolve", "Unknown: this repository can't tell"}}) {
+            n = nextStep(view(status, next, {{"pr", pr}}));
+            QCOMPARE(n["action"].toString(), QString(next));
+            QCOMPARE(n["label"].toString(), QString());
+            QVERIFY(!n["enabled"].toBool());
+            QVERIFY(!n["note"].toString().isEmpty());
+            QCOMPARE(n["headline"].toString(), QString(headline));
+            QCOMPARE(n["tone"].toString(), QString("blocked"));
+        }
+        // Done: View PR, nothing remains.
+        n = nextStep(view("published", "none", {{"pr", pr}, {"outstanding", QJsonArray{}}}));
+        QCOMPARE(n["action"].toString(), QString("view_pr"));
+        QCOMPARE(n["label"].toString(), QString("View PR"));
+        QCOMPARE(n["view_url"].toString(), QString("https://github.com/o/r/pull/7"));
+        QCOMPARE(n["headline"].toString(), QString("PR #7 has everything accepted"));
+        QCOMPARE(n["tone"].toString(), QString("done"));
+        QVERIFY(n["remains"].toArray().isEmpty());
+        n = nextStep(view("merged", "none", {{"pr", pr}, {"outstanding", QJsonArray{}}}));
+        QCOMPARE(n["headline"].toString(), QString("Merged"));
+        QCOMPARE(n["action"].toString(), QString("view_pr"));
+        // Waiting: what for, no button.
+        n = nextStep(view("waiting", "wait"));
+        QCOMPARE(n["action"].toString(), QString("wait"));
+        QCOMPARE(n["label"].toString(), QString());
+
+        // In words, for cortland-ctl.
+        const QString text = integrationText(view("outstanding", "push_to_pr",
+                                                   {{"pr", pr}, {"remote_head", "aaaaaaa9"},
+                                                    {"published", QJsonObject{{"commit", "aaaaaaa9"}}},
+                                                    {"evidence", QJsonObject{{"state", "fresh"}, {"age_secs", 4}}}}));
+        QVERIFY2(text.startsWith("Parser (stack sabcd): PR #7 is missing 1 accepted item\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Status:    outstanding\n"), qPrintable(text));
+        QVERIFY2(text.contains("  PR:        #7 https://github.com/o/r/pull/7 (head queue/qa-x, onto main, open)\n"),
+                 qPrintable(text));
+        QVERIFY2(text.contains("  Accepted:  queue/qf-fix at fffffff (qf)\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Origin:    queue/qa-x is at aaaaaaa\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Remains:   qf · Cover it (fix): not on the PR\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Why:       the reason\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Next:      Push to PR, from its card in the Queue panel"), qPrintable(text));
+        QVERIFY2(text.contains("  Evidence:  fresh, checked 4 s ago\n"), qPrintable(text));
+        QVERIFY2(integrationText(view("unknown", "refresh", {{"pr", pr}}))
+                     .contains("  Next:      Refresh: cortland-ctl queue integration sabcd --refresh\n"),
+                 "refresh");
+
+        // The panel's card carries the view and its next step; its summary
+        // says the headline, not "PR opened".
+        const QJsonArray items{QJsonObject{{"id", "qa"}, {"stack", "sabcd"}, {"state", "done"}, {"title", "A"}}};
+        const QJsonObject ready{{"branch", "queue/qf-fix"}, {"base", "main"}, {"phases", QJsonArray{QJsonObject{{"id", "qa"}}}},
+                                {"pr_url", "https://github.com/o/r/pull/7"}, {"pr_number", 7}, {"pr_current", false}};
+        const QJsonArray stacks{QJsonObject{{"id", "sabcd"}, {"title", "Parser"}, {"items", QJsonArray{"qa"}}, {"ready", ready},
+                                            {"integration", view("outstanding", "push_to_pr", {{"pr", pr}})}}};
+        const QJsonObject card = panelView(items, stacks, 0, {}, true, false)["needs"].toArray()[0].toObject();
+        QCOMPARE(card["role"].toString(), QString("stack_ready"));
+        QCOMPARE(card["next"].toObject()["action"].toString(), QString("push_to_pr"));
+        QVERIFY(!card["next"].toObject()["enabled"].toBool());  // gh false
+        QCOMPARE(card["integration"].toObject()["status"].toString(), QString("outstanding"));
+        QCOMPARE(card["meta"].toString(), QString("1 phase accepted · PR #7 is missing 1 accepted item"));
+        // Without a view (an older cortlandd): as before.
+        QJsonObject old = stacks[0].toObject();
+        old.remove("integration");
+        const QJsonObject oldCard = panelView(items, QJsonArray{old}, 0)["needs"].toArray()[0].toObject();
+        QVERIFY(!oldCard.contains("next"));
+        QCOMPARE(oldCard["meta"].toString(), QString("1 phase accepted · PR #7 opened, branch changed since"));
     }
 };
 

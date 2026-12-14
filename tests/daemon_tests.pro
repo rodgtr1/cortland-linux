@@ -109,6 +109,7 @@ SOURCES += \
     ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
+    ../src/queuenext.cpp \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \
     ../src/turnsnapshots.cpp \
@@ -124,6 +125,7 @@ SOURCES += \
     ../tools/daemon/daemonqueue_rpc.cpp \
     ../tools/daemon/daemonqueue_runner.cpp \
     ../tools/daemon/daemonqueue_review.cpp \
+    ../tools/daemon/daemonqueue_integration.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \

@@ -346,8 +346,8 @@ it. Drop a fix you don't want.
 Actions: **Copy branch**; **Open diff**, the whole stack against its base in
 a changes pane (on the last item's worktree if it's still there, else a
 worktree Cortland makes for the branch); **Open PR**, shown only when `gh` is
-installed, pushes the branch (`git push -u origin <branch>`, every time, so
-the PR has what the branch holds now), then opens the browser on the
+installed, pushes the accepted commit to the branch on origin (see
+"What a PR publishes" below), then opens the browser on the
 branch's open PR, or creates one onto the stack's base first (`gh pr
 create`: the stack's title, and a body listing each phase with its review
 verdict, who accepted it and its sign-off, then the fix items). The button
@@ -360,7 +360,44 @@ the card shows "PR #12 opened" (a tap opens it), its line says it too, Open
 PR becomes **View PR** (opens it, no push) and Dismiss becomes **Close**,
 the filled button: nothing's left to do here. If a fix accepted later moves
 the branch, it says "the branch changed since" and the button is **Push to
-PR**, which pushes and opens the same PR.
+PR**, which updates the same PR and opens it. The PR keeps its own head
+branch: Cortland looks the PR up by that branch (`gh pr view`) and checks
+it's the recorded PR, open, from origin itself (not a fork) and still onto
+the card's base, and that origin's copy of the branch is an ancestor of the
+fix's accepted commit; then it fast-forwards that one branch to it, leased
+on what origin had when it checked (`pr_pushed:` records the fix's branch,
+and the card says the PR is current again). It never pushes the fix under its own name, retargets the
+PR or creates another. A failed lookup, a closed or merged PR, another PR
+on that branch, a changed base, or commits on origin the fix doesn't have
+say why and leave origin as it was. Clicking it again once the PR has the
+fix pushes nothing. The card's PR line and its button come from the
+stack's integration view: what remains, why, and the one next step (see
+"The next step" below); "PR opened" and "the branch changed since" are
+what a card says without one (an older cortlandd).
+
+**What a PR publishes.** An accept records the commit the branch had then
+(`accepted_commit:` on the item: the reviewed commit when the agent
+accepts), and only a retry clears it. Open PR and Push to PR publish that
+commit, the card's newest accepted phase or fix, never the branch as it is
+later. Before anything is pushed they check, in this repository, that the
+branch still points at exactly that commit (commits added under the same
+name since, or a rewrite, are refused: "has 2 commit(s) that weren't
+accepted … move the branch back (git branch -f …), or put them in a fix
+item and accept that"), and that every other accepted phase and fix is in
+it. An item accepted before commits were recorded, or whose branch was gone
+at the accept, has nothing to show which commit was accepted: Open PR
+refuses and says to retry it. After a push, Cortland reads origin's branch
+back and records the commit it was confirmed to have and when
+(`published_commit:`, `published_at:`, beside `pr_url:` and `pr_branch:`,
+which say which PR it is). The card's "PR opened" means that published
+commit is the accepted one, so a later accept under the same branch name
+still shows Push to PR. When origin's head branch isn't where Cortland
+published it (someone else pushed), Push to PR refuses until you've seen
+it: `queue_stack_pr` with `preview` checks everything, pushes nothing, and
+answers what it would do (`plan`, `commit`, `remote_head`, `foreign_push`);
+the push that follows passes back what the preview showed (`expect_remote`,
+`expect_commit`), and is refused, with nothing pushed, if origin's head or
+the commit to publish changed in between.
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main
@@ -394,6 +431,119 @@ its card waits for that stack's PR (see "Where Open PR aims" above).
 Dismiss records `pr_dismissed:
 <branch>` on the item. The card goes once the branch is merged into the
 default branch.
+
+### Integration
+
+`queue_list` and `queue_show` also say where each stack's (and each loose
+item's) accepted work stands against origin and its PR: one read-only view
+per unit, the same in both (`integration`; `cortland-ctl queue show <id>`
+gives its stack's or loose item's view, `cortland-ctl queue integration`
+every unit's, in words; see "The next step"). It's
+derived on each request from what the queue files recorded (`accepted_commit`,
+`published_commit`, `pr_url`, `pr_branch`), git's ancestry in this
+repository, and the last answers of `git ls-remote --heads origin` and `gh
+pr view <pr_url>`. Producing it never fetches, pushes, creates or edits a
+PR, or writes a queue file. Worker states (`state`) are unchanged by it.
+
+It has: the accepted revision (the newest accepted item's commit, which is
+what a PR publishes), the published head (Cortland's record), the PR's
+identity and GitHub's answer (state, head branch, base, the head's commit),
+where Open PR aims (`base.onto`, or what it waits for), the target (the
+default branch: this repository's copy, and origin's head when known),
+origin's PR head branch, how fresh the evidence is, every phase and fix
+with where its accepted commit is (`merged`, `on_pr`, `published` by
+record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
+`status`, `reason` and `next_action`:
+
+| status | when | next action |
+|---|---|---|
+| `in_progress` | a phase isn't accepted, or a fix in line isn't | `wait` |
+| `waiting` | no PR yet, and its base has no PR (an unpublished parent) | `wait` |
+| `not_published` | accepted, no PR recorded | `open_pr` |
+| `published` | origin's PR head is exactly the accepted commit | `none` |
+| `outstanding` | an open PR lacks later accepts (Push to PR), or a merged PR did (a new PR) | `push_to_pr`, `open_new_pr` |
+| `merged` | every accepted commit is in the default branch, or in what a merged PR had | `none` |
+| `closed` | the PR was closed unmerged | `resolve` |
+| `diverged` | the PR's head, base or identity changed, or origin's branch has commits that weren't accepted | `resolve` |
+| `unknown` | evidence is missing, stale, offline or incomplete; or an accepted commit wasn't recorded | `refresh`, `resolve`, `retry` |
+
+Merged is only ever said with proof covering the accepted commit: ancestry
+(the default branch, here or on origin, contains it), or a merged PR whose
+head commit, as GitHub reports it, contains it. A squash merge leaves no
+ancestry, so without that PR evidence it isn't called merged; a fix
+accepted after the PR merged is outstanding (`open_new_pr`), never hidden.
+Fix items, fixes of fixes included, are always listed, accepted or not.
+
+**Evidence.** Each answer is kept per repository and reused while fresh
+(2 minutes). `evidence.state` is `fresh`, `stale`, `missing` (not asked
+yet, as after a restart) or `offline` (git or gh couldn't answer; `error`
+says why). A merged PR's answer doesn't go stale. A PR's status needs
+fresh answers: otherwise it's `unknown` with `refresh`, and the reason
+gives Cortland's record. When an answer is due, the request that noticed
+it starts the lookup in the background, on two shared threads, each
+bounded (20 seconds, at most 8 PRs a round), never on the event loop; when
+it tells something new, a `queue` event follows so the panel refreshes.
+`refresh` (`--refresh`) asks first, on the request's own background thread.
+
+### The next step
+
+The card, the item drawer and `cortland-ctl queue integration` all say the
+same thing about a stack's (or loose item's) accepted work, from its
+integration view (`queue::nextStep`, src/queuenext.cpp): which PR it is
+and where it goes, a headline ("PR #7 is missing 1 accepted item"), why
+(the view's `reason`), **what remains** (each phase or fix not on the PR
+or merged, accepted or not, with where it is), and **one** next step:
+
+| next action | the card and drawer offer | when |
+|---|---|---|
+| `open_pr` | **Open PR** | accepted, no PR yet |
+| `push_to_pr` | **Push to PR** | the recorded PR is open and lacks later accepts |
+| `push_to_pr` with `external_push` | **Preview update**, then **Push to PR** / Cancel | someone else pushed to the PR's branch (it's in the accepted commit) |
+| `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
+| `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
+| `wait` | nothing: the reason says what it waits for | a phase or fix in line isn't accepted, or its base has no PR yet |
+| `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
+
+Nothing else pushes: an update is offered only for `open_pr` and
+`push_to_pr`, and only with `gh` (otherwise the button is disabled and
+says why). The card's base is never changed under you: an Open PR or
+Push to PR from the card or drawer passes what it showed, the accepted
+commit (`expect_commit`) and where the PR goes (`expect_base`), and
+cortlandd refuses with nothing pushed if either changed since ("the PR
+would go onto X now, not Y as shown. Refresh and check where it goes"). A
+PR whose base changed on GitHub is `diverged` (`resolve`), never
+retargeted. Preview update runs `queue_stack_pr` with `preview` and shows
+what it found (origin's head, pushed from elsewhere); **Push to PR** then
+pushes only if origin still has that (`expect_remote`).
+
+After every Open PR, Push to PR or preview that fails, and every one that
+pushed, origin and GitHub are asked again: cortlandd looks them up in the
+background once the request ends (success or failure), and the panel
+refreshes with `refresh`, so the card says what happened ("PR #7 has
+everything accepted") rather than what it thought before. Clicking Push to
+PR again once the PR has the commit pushes nothing and creates nothing.
+
+`cortland-ctl queue integration [stack|id] [--refresh]` prints each view
+in words, for a terminal:
+
+```
+Parser (stack snm4z): PR #7 is missing 1 accepted item
+  Status:    outstanding
+  PR:        #7 https://github.com/o/r/pull/7 (head queue/qa-parser, onto main, open)
+  Accepted:  queue/qf-fix at 3f2c1d9 (qf)
+  Published: 9ab01e2 at 2026-12-13T20:11:02Z
+  Origin:    queue/qa-parser is at 9ab01e2
+  Remains:   qf · Cover the empty case (fix): not on the PR
+  Why:       PR #7 has 9ab01e2; qf accepted since isn't on it: Push to PR moves it to 3f2c1d9
+  Next:      Push to PR, from its card in the Queue panel (cortland-ctl doesn't publish)
+  Evidence:  fresh, checked 4 s ago
+```
+
+`--json` prints the views instead, each with its `next` (nextStep's
+object: `action`, `label`, `enabled`, `headline`, `tone`, `remains`, `pr`,
+`onto`, `note?`, `expect_commit?`, `expect_base?`). `queue list` and `queue
+show` print what they always did. cortland-ctl doesn't publish: Open PR and
+Push to PR stay the card's (and the drawer's) buttons, which you click.
 
 The card comes with one desktop notification, "Queue: stack <title> is
 ready for a PR" (with `[notifications] needs_input` on). Loose items (no
@@ -681,7 +831,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `--remove-worktree`. Branches always stay.
 - **Item file:** the runner records `task`, `worker_id`, `branch`, `base`,
   `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
-  `reason`, `finished`, `worktree_note` and `accepted_by` (you or agent),
+  `reason`, `finished`, `worktree_note`, `accepted_by` (you or agent) and
+  `accepted_commit` (the commit accepted; a retry clears it),
   and the review's fields (The reviewer). `queue show` and `queue list`
   add "behind main by N" from git.
 
@@ -1039,8 +1190,9 @@ cortland-ctl queue propose <plan> | --file plan.md   # a plan for you to preview
 cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worker CMD] [--review-by CMD]
                                 [--review R] [--after-mode accept|checks] [--unsandboxed]   (yours)
 cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
-cortland-ctl queue list [--state S] [--stack s…] [--json]
-cortland-ctl queue show <id>
+cortland-ctl queue list [--state S] [--stack s…] [--refresh] [--json]
+cortland-ctl queue show <id> [--refresh]
+cortland-ctl queue integration [stack|id] [--refresh] [--json]   # each PR's next step, in words
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)
 cortland-ctl queue send-back <id> "<feedback>"                  (not from agent panes)

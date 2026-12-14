@@ -1,4 +1,5 @@
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QMetaObject>
@@ -60,6 +61,7 @@
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "queue.h"
+#include "queuenext.h"
 #include "taskboard.h"
 #include "turncoordinator.h"
 #include "verify.h"
@@ -5771,6 +5773,7 @@ private slots:
         it.branch = QStringLiteral("queue/qbzuv-b");
         it.base = QStringLiteral("queue/qq67d-a");
         it.acceptedBy = QStringLiteral("you");
+        it.acceptedCommit = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("queue/qbzuv-b")})).trimmed();
         QVERIFY(queue::saveItem(q.qdir, it));
 
         const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
@@ -5832,6 +5835,15 @@ private slots:
             QVERIFY2(log.contains("pr create --base queue/qq67d-a --head queue/qbzuv-b "), log.constData());
         }
 
+        // Each Open PR below is a first one: no PR recorded (with one, it
+        // would be Push to PR, which never creates).
+        auto forgetPr = [&] {
+            queue::Item cur = *queue::loadItem(q.qdir, QStringLiteral("qbzuv"));
+            cur.prUrl.clear();
+            cur.prBranch.clear();
+            QVERIFY(queue::saveItem(q.qdir, cur));
+        };
+        forgetPr();
         // gh still fails: its first meaningful line, not the GraphQL list.
         q.rig.write(QStringLiteral("bin/gh-fails"), "");
         pr = ipc("queue_stack_pr", QStringLiteral("qbzuv"));
@@ -5863,6 +5875,550 @@ private slots:
         QVERIFY(card.value(QStringLiteral("pr_rebase")).toBool());
         QVERIFY2(card.value(QStringLiteral("pr_note")).toString().contains(QStringLiteral("Rebase this branch onto main first")),
                  qPrintable(card.value(QStringLiteral("pr_note")).toString()));
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // Accepted and published commits (docs/queue.md, "What a PR publishes"):
+    // an accept keeps the branch's commit; Open PR and Push to PR publish
+    // that commit only, after checking the branch still has it (no new
+    // commits or rewrites under the same name) and that origin is as the
+    // preview showed and as Cortland last published it. What origin was
+    // confirmed to have is kept apart from which PR it is, across a
+    // restart; a later accept under the same branch name isn't current.
+    void queuePublishesOnlyTheAcceptedCommit() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString qdir = queue::queueDir(root);
+        QVERIFY(QDir().mkpath(qdir));
+        auto call = [&](const char* action, const QString& id, QJsonObject more = {}) {
+            more[QStringLiteral("action")] = QString::fromLatin1(action);
+            more[QStringLiteral("id")] = id;
+            more[QStringLiteral("cwd")] = root;
+            return rig.ipc(more);
+        };
+        auto cardOf = [&](const QString& id) {
+            const QJsonObject res = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == id)
+                    return v.toObject().value(QStringLiteral("ready")).toObject();
+            return QJsonObject();
+        };
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto commitOn = [&](const QString& parent, const QString& msg) {
+            const QString tree = sha(QStringLiteral("main^{tree}"));
+            return QString::fromUtf8(rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), parent, QStringLiteral("-m"), msg}))
+                .trimmed();
+        };
+        auto inReview = [&](const QString& id, const QString& branch, const QString& base, const QString& fixOf = {}) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("Item ") + id;
+            it.state = queue::State::Review;
+            it.branch = branch;
+            it.base = base;
+            it.fixOf = fixOf;
+            it.checks = QStringLiteral("pass");
+            return queue::saveItem(qdir, it);
+        };
+        const QString a = commitOn(QStringLiteral("main"), QStringLiteral("a"));
+        rig.git({QStringLiteral("branch"), QStringLiteral("queue/qpina-a"), a});
+        QVERIFY(inReview(QStringLiteral("qpina"), QStringLiteral("queue/qpina-a"), QStringLiteral("main")));
+
+        // Accepted: the branch's commit is kept, and the card publishes it.
+        QJsonObject res = call("queue_accept", QStringLiteral("qpina"));
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("accepted_commit")).toString(), a);
+        QCOMPARE(queue::loadItem(qdir, QStringLiteral("qpina"))->acceptedCommit, a);
+        QCOMPARE(cardOf(QStringLiteral("qpina")).value(QStringLiteral("commit")).toString(), a);
+
+        const QString bin = rig.dir.filePath(QStringLiteral("bin"));
+        rig.write(QStringLiteral("bin/gh"),
+                  "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                  "case \"$1 $2\" in\n"
+                  "  'pr view') if [ \"$3\" = queue/qpina-a ] && [ -e \"$d/pr.json\" ]; then cat \"$d/pr.json\"; exit 0; fi; "
+                  "echo 'no pull requests found' >&2; exit 1;;\n"
+                  "  'pr create') echo 'https://github.com/o/r/pull/21';;\n"
+                  "  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        const QString origin = rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        auto originRefs = [&] {
+            return QString::fromUtf8(rig.git({QStringLiteral("--git-dir"), origin, QStringLiteral("for-each-ref"),
+                                              QStringLiteral("--format=%(refname) %(objectname)")}));
+        };
+        auto originHas = [&](const QString& b) {
+            return QString::fromUtf8(rig.git({QStringLiteral("--git-dir"), origin, QStringLiteral("rev-parse"), QStringLiteral("--verify"),
+                                              QStringLiteral("--quiet"), QStringLiteral("refs/heads/") + b})).trimmed();
+        };
+        auto creates = [&] { return int(rig.read(QStringLiteral("bin/gh.log")).count("pr create")); };
+        // Refused with `says`, origin and the PR record as they were.
+        auto refused = [&](const char* what, const QString& id, const QString& says, const QJsonObject& more = {}) {
+            const QString before = originRefs();
+            const int made = creates();
+            const auto rec = queue::loadItem(qdir, id);
+            const QJsonObject r = call("queue_stack_pr", id, more);
+            if (r.value(QStringLiteral("ok")).toBool()) return QStringLiteral("%1: not refused").arg(QLatin1String(what));
+            const QString e = r.value(QStringLiteral("error")).toString();
+            if (!e.contains(says)) return QStringLiteral("%1: said %2").arg(QLatin1String(what), e);
+            if (originRefs() != before) return QStringLiteral("%1: origin changed").arg(QLatin1String(what));
+            if (creates() != made) return QStringLiteral("%1: created a PR").arg(QLatin1String(what));
+            const auto now = queue::loadItem(qdir, id);
+            if (now->prUrl != rec->prUrl || now->publishedCommit != rec->publishedCommit)
+                return QStringLiteral("%1: the record changed").arg(QLatin1String(what));
+            return QString();
+        };
+        auto check = [](const QString& why) { return why.isEmpty() ? true : (qWarning("%s", qPrintable(why)), false); };
+
+        // New commits under the same name since the accept: never published as accepted.
+        const QString a2 = commitOn(a, QStringLiteral("not accepted"));
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpina-a"), a2});
+        QVERIFY(check(refused("commits added", QStringLiteral("qpina"),
+                              QStringLiteral("queue/qpina-a has 1 commit(s) that weren't accepted (qpina was accepted at %1")
+                                  .arg(a.left(7)))));
+        // Rewritten under the same name.
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpina-a"), commitOn(QStringLiteral("main"), QStringLiteral("b"))});
+        QVERIFY(check(refused("rewritten", QStringLiteral("qpina"), QStringLiteral("rewritten since"))));
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpina-a"), a});
+        QVERIFY(originHas(QStringLiteral("queue/qpina-a")).isEmpty());
+
+        // Preview: what it would do, nothing pushed, no PR.
+        res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("preview"), true}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QJsonObject pv = res.value(QStringLiteral("result")).toObject();
+        QVERIFY(pv.value(QStringLiteral("preview")).toBool());
+        QCOMPARE(pv.value(QStringLiteral("plan")).toString(), QStringLiteral("push_and_create_pr"));
+        QCOMPARE(pv.value(QStringLiteral("commit")).toString(), a);
+        QCOMPARE(pv.value(QStringLiteral("remote_head")).toString(), QString());
+        QVERIFY(originHas(QStringLiteral("queue/qpina-a")).isEmpty());
+        QCOMPARE(creates(), 0);
+        QVERIFY(queue::loadItem(qdir, QStringLiteral("qpina"))->prUrl.isEmpty());
+        // Origin got a branch of that name between the preview and the push.
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main:refs/heads/queue/qpina-a")});
+        QVERIFY(check(refused("moved after the preview", QStringLiteral("qpina"),
+                              QStringLiteral("origin's queue/qpina-a moved since the preview"),
+                              {{QStringLiteral("expect_remote"), QString()}, {QStringLiteral("expect_commit"), a}})));
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral(":refs/heads/queue/qpina-a")});
+        // As previewed: pushed, created, and what origin has read back.
+        res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("expect_remote"), QString()}, {QStringLiteral("expect_commit"), a}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("published")).toString(), a);
+        QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), a);
+        QCOMPARE(creates(), 1);
+        {
+            const queue::Item it = *queue::loadItem(qdir, QStringLiteral("qpina"));
+            QCOMPARE(it.prUrl, QStringLiteral("https://github.com/o/r/pull/21"));
+            QCOMPARE(it.prBranch, QStringLiteral("queue/qpina-a"));
+            QCOMPARE(it.publishedCommit, a);
+            QVERIFY(!it.publishedAt.isEmpty());
+            QCOMPARE(it.acceptedCommit, a);
+        }
+        QVERIFY(cardOf(QStringLiteral("qpina")).value(QStringLiteral("pr_current")).toBool());
+
+        // A restart: a new cortlandd reads it all back from the files.
+        rig.daemon.reset();
+        QVERIFY(rig.listen());
+        {
+            const QJsonObject card = cardOf(QStringLiteral("qpina"));
+            QCOMPARE(card.value(QStringLiteral("commit")).toString(), a);
+            QCOMPARE(card.value(QStringLiteral("published_commit")).toString(), a);
+            QVERIFY(card.value(QStringLiteral("pr_current")).toBool());
+            QCOMPARE(card.value(QStringLiteral("phases")).toArray()[0].toObject().value(QStringLiteral("accepted_commit")).toString(), a);
+        }
+
+        // A fix accepted later: its commit is what Push to PR publishes.
+        const QString x = commitOn(a, QStringLiteral("fix, first half"));
+        const QString f = commitOn(x, QStringLiteral("fix"));
+        rig.git({QStringLiteral("branch"), QStringLiteral("queue/qpinf-f"), f});
+        QVERIFY(inReview(QStringLiteral("qpinf"), QStringLiteral("queue/qpinf-f"), QStringLiteral("queue/qpina-a"), QStringLiteral("qpina")));
+        res = call("queue_accept", QStringLiteral("qpinf"));
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(queue::loadItem(qdir, QStringLiteral("qpinf"))->acceptedCommit, f);
+        {
+            const QJsonObject card = cardOf(QStringLiteral("qpina"));
+            QCOMPARE(card.value(QStringLiteral("commit")).toString(), f);
+            QCOMPARE(card.value(QStringLiteral("published_commit")).toString(), a);
+            QVERIFY(!card.value(QStringLiteral("pr_current")).toBool());
+        }
+        rig.write(QStringLiteral("bin/pr.json"),
+                  "{\"url\":\"https://github.com/o/r/pull/21\",\"number\":21,\"state\":\"OPEN\","
+                  "\"headRefName\":\"queue/qpina-a\",\"baseRefName\":\"main\",\"isCrossRepository\":false}");
+        res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("preview"), true}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        pv = res.value(QStringLiteral("result")).toObject();
+        QCOMPARE(pv.value(QStringLiteral("plan")).toString(), QStringLiteral("update"));
+        QCOMPARE(pv.value(QStringLiteral("remote_head")).toString(), a);
+        QCOMPARE(pv.value(QStringLiteral("commit")).toString(), f);
+        QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), a);
+        // The head changed between the preview and the update (pushed from
+        // elsewhere, a fast-forward even): refused as previewed, and refused
+        // without a preview as someone else's push.
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), x + QStringLiteral(":refs/heads/queue/qpina-a")});
+        QVERIFY(check(refused("head changed since the preview", QStringLiteral("qpina"),
+                              QStringLiteral("Can't update PR #21: origin's queue/qpina-a moved since the preview (it had %1, it has %2 now)")
+                                  .arg(a.left(7), x.left(7)),
+                              {{QStringLiteral("expect_remote"), a}, {QStringLiteral("expect_commit"), f}})));
+        QVERIFY(check(refused("someone else pushed", QStringLiteral("qpina"),
+                              QStringLiteral("origin's queue/qpina-a is at %1, not %2 where Cortland published it")
+                                  .arg(x.left(7), a.left(7)))));
+        // The commit to publish changed since the preview: refused before any lookup.
+        QVERIFY(check(refused("commit changed since the preview", QStringLiteral("qpina"),
+                              QStringLiteral("the commit to publish changed since the preview"),
+                              {{QStringLiteral("expect_remote"), x}, {QStringLiteral("expect_commit"), a}})));
+        // Previewed again, with what's there now: pushed.
+        pv = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("preview"), true}}).value(QStringLiteral("result")).toObject();
+        QCOMPARE(pv.value(QStringLiteral("remote_head")).toString(), x);
+        QVERIFY(pv.value(QStringLiteral("foreign_push")).toBool());
+        QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), x);
+        res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("expect_remote"), x}, {QStringLiteral("expect_commit"), f}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QVERIFY(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
+        QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), f);
+        QVERIFY(originHas(QStringLiteral("queue/qpinf-f")).isEmpty());
+        QCOMPARE(creates(), 1);
+        {
+            const queue::Item it = *queue::loadItem(qdir, QStringLiteral("qpina"));
+            QCOMPARE(it.prUrl, QStringLiteral("https://github.com/o/r/pull/21"));
+            QCOMPARE(it.prBranch, QStringLiteral("queue/qpina-a"));
+            QCOMPARE(it.prPushed, QStringLiteral("queue/qpinf-f"));
+            QCOMPARE(it.publishedCommit, f);
+        }
+        QVERIFY(cardOf(QStringLiteral("qpina")).value(QStringLiteral("pr_current")).toBool());
+
+        // The fix run again under the same branch name, with new commits,
+        // and accepted: not what the PR has, though the name is the same.
+        const QString g = commitOn(f, QStringLiteral("fix, again"));
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpinf-f"), g});
+        {
+            queue::Item fix = *queue::loadItem(qdir, QStringLiteral("qpinf"));
+            fix.state = queue::State::Review;
+            QVERIFY(queue::apply(fix, queue::Event::Retry));
+            QVERIFY(fix.acceptedCommit.isEmpty());
+            fix.state = queue::State::Review;
+            fix.branch = QStringLiteral("queue/qpinf-f");
+            fix.base = QStringLiteral("queue/qpina-a");
+            fix.checks = QStringLiteral("pass");
+            QVERIFY(queue::saveItem(qdir, fix));
+        }
+        QVERIFY(call("queue_accept", QStringLiteral("qpinf")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadItem(qdir, QStringLiteral("qpinf"))->acceptedCommit, g);
+        {
+            const QJsonObject card = cardOf(QStringLiteral("qpina"));
+            QCOMPARE(card.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qpinf-f"));
+            QCOMPARE(card.value(QStringLiteral("commit")).toString(), g);
+            QVERIFY(!card.value(QStringLiteral("pr_current")).toBool());
+        }
+
+        // Accepted with nothing to show which commit (from before they were
+        // kept): refused, with what to do.
+        const QString l = commitOn(QStringLiteral("main"), QStringLiteral("legacy"));
+        rig.git({QStringLiteral("branch"), QStringLiteral("queue/qlegc-l"), l});
+        {
+            queue::Item legacy;
+            legacy.id = QStringLiteral("qlegc");
+            legacy.title = QStringLiteral("Legacy");
+            legacy.state = queue::State::Done;
+            legacy.branch = QStringLiteral("queue/qlegc-l");
+            legacy.base = QStringLiteral("main");
+            legacy.acceptedBy = QStringLiteral("you");
+            QVERIFY(queue::saveItem(qdir, legacy));
+        }
+        QVERIFY(check(refused("no accepted commit", QStringLiteral("qlegc"),
+                              QStringLiteral("Cortland has no record of which commit of queue/qlegc-l was accepted"))));
+        QVERIFY(check(refused("no accepted commit, preview", QStringLiteral("qlegc"), QStringLiteral("Retry qlegc"),
+                              {{QStringLiteral("preview"), true}})));
+        QVERIFY(originHas(QStringLiteral("queue/qlegc-l")).isEmpty());
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // The integration view (docs/queue.md, "Integration"): queue_list's
+    // integration[] and queue_show's item.integration agree, for a loose
+    // item through unpublished and merged parents, publication, a restart,
+    // a late fix, an external push, an offline remote, and squash merges
+    // with and without proof; nothing they do changes git, the queue's files
+    // or publishes. Lookups are reused while fresh, and run in the background.
+    void queueIntegrationViewAgreesInListAndShow() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString qdir = queue::queueDir(root);
+        QVERIFY(QDir().mkpath(qdir));
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto commitOn = [&](const QString& parent, const QString& msg) {
+            const QString tree = sha(QStringLiteral("main^{tree}"));
+            return QString::fromUtf8(rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), parent, QStringLiteral("-m"), msg}))
+                .trimmed();
+        };
+        auto done = [&](const QString& id, const QString& branch, const QString& base, const QString& commit,
+                        const QString& fixOf = {}) {
+            rig.git({QStringLiteral("branch"), QStringLiteral("-f"), branch, commit});
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("Item ") + id;
+            it.state = queue::State::Done;
+            it.branch = branch;
+            it.base = base;
+            it.fixOf = fixOf;
+            it.acceptedBy = QStringLiteral("you");
+            it.acceptedCommit = commit;
+            return queue::saveItem(qdir, it);
+        };
+        const QString bin = rig.dir.filePath(QStringLiteral("bin"));
+        rig.write(QStringLiteral("bin/gh"),
+                  "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                  "case \"$1 $2\" in\n"
+                  "  'pr view') n=$(basename \"$3\"); if [ -e \"$d/pr$n.json\" ]; then cat \"$d/pr$n.json\"; exit 0; fi; "
+                  "echo 'no pull requests found' >&2; exit 1;;\n"
+                  "  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        const QString origin = rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        auto push = [&](const QString& what, const QString& to) {
+            rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-f"), QStringLiteral("origin"),
+                     what + QStringLiteral(":refs/heads/") + to});
+        };
+        auto pr = [&](const QString& state, const QString& headOid, const QString& base = QStringLiteral("main")) {
+            QJsonObject o{{QStringLiteral("url"), QStringLiteral("https://github.com/o/r/pull/7")}, {QStringLiteral("number"), 7},
+                          {QStringLiteral("state"), state}, {QStringLiteral("headRefName"), QStringLiteral("queue/qlone-x")},
+                          {QStringLiteral("baseRefName"), base}, {QStringLiteral("isCrossRepository"), false}};
+            if (!headOid.isEmpty()) o[QStringLiteral("headRefOid")] = headOid;
+            rig.write(QStringLiteral("bin/pr7.json"), QJsonDocument(o).toJson(QJsonDocument::Compact));
+        };
+        auto lookups = [&] { return int(rig.read(QStringLiteral("bin/gh.log")).count("pr view")); };
+        // Everything the view must leave alone: refs here and on origin, the
+        // worktree, the queue's files; and nothing published.
+        auto untouched = [&] {
+            QString s = QString::fromUtf8(rig.git({QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname) %(objectname)")}));
+            s += QString::fromUtf8(rig.git({QStringLiteral("--git-dir"), origin, QStringLiteral("for-each-ref"),
+                                            QStringLiteral("--format=%(refname) %(objectname)")}));
+            s += QString::fromUtf8(rig.git({QStringLiteral("status"), QStringLiteral("--porcelain")}));
+            QDirIterator files(qdir, QDir::Files, QDirIterator::Subdirectories);
+            QStringList paths;
+            while (files.hasNext()) paths << files.next();
+            paths.sort();
+            for (const QString& p : paths) {
+                QFile f(p);
+                if (f.open(QIODevice::ReadOnly)) s += p + QString::fromUtf8(f.readAll());
+            }
+            return s;
+        };
+        QString why;
+        auto ipcFor = [&](const char* action, const QString& id, bool refresh) {
+            QJsonObject r{{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("cwd"), root}};
+            if (!id.isEmpty()) r[QStringLiteral("id")] = id;
+            if (refresh) r[QStringLiteral("refresh")] = true;
+            const QString before = untouched();
+            const QJsonObject res = rig.ipc(r);
+            if (untouched() != before) why = QStringLiteral("%1 changed git or the queue's files").arg(QLatin1String(action));
+            if (!res.value(QStringLiteral("ok")).toBool()) why = res.value(QStringLiteral("error")).toString();
+            return res.value(QStringLiteral("result")).toObject();
+        };
+        auto strip = [](QJsonObject v) {
+            QJsonObject ev = v.value(QStringLiteral("evidence")).toObject();
+            ev.remove(QStringLiteral("age_secs"));
+            v[QStringLiteral("evidence")] = ev;
+            return v;
+        };
+        auto listView = [&](const QString& unit, bool refresh = false) {
+            for (const QJsonValue& v : ipcFor("queue_list", {}, refresh).value(QStringLiteral("integration")).toArray())
+                if (v.toObject().value(QStringLiteral("unit")).toString() == unit) return strip(v.toObject());
+            return QJsonObject();
+        };
+        auto showView = [&](const QString& id) {
+            return strip(ipcFor("queue_show", id, false).value(QStringLiteral("item")).toObject()
+                             .value(QStringLiteral("integration")).toObject());
+        };
+        // queue_list (refreshed) and queue_show of each id: the same view.
+        auto agreed = [&](const QString& unit, const QStringList& ids) {
+            const QJsonObject l = listView(unit, true);
+            for (const QString& id : ids) {
+                const QJsonObject s = showView(id);
+                if (s != l) {
+                    why = QStringLiteral("list and show of %1 differ:\n%2\n%3")
+                              .arg(id, QString::fromUtf8(QJsonDocument(l).toJson()), QString::fromUtf8(QJsonDocument(s).toJson()));
+                    break;
+                }
+            }
+            return l;
+        };
+        auto status = [](const QJsonObject& v) {
+            return v.value(QStringLiteral("status")).toString() + QLatin1Char('/') + v.value(QStringLiteral("next_action")).toString();
+        };
+        auto outstanding = [](const QJsonObject& v) {
+            QStringList ids;
+            for (const QJsonValue& o : v.value(QStringLiteral("outstanding")).toArray())
+                ids << o.toObject().value(QStringLiteral("id")).toString();
+            return ids;
+        };
+#define AGREES(v) QVERIFY2(why.isEmpty(), qPrintable(why))
+
+        // Accepted, not on a PR: Open PR is next.
+        const QString a = commitOn(QStringLiteral("main"), QStringLiteral("lone"));
+        QVERIFY(done(QStringLiteral("qlone"), QStringLiteral("queue/qlone-x"), QStringLiteral("main"), a));
+        QJsonObject v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlone")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("not_published/open_pr"));
+        QCOMPARE(v.value(QStringLiteral("accepted")).toObject().value(QStringLiteral("commit")).toString(), a);
+        QCOMPARE(v.value(QStringLiteral("target")).toObject().value(QStringLiteral("head")).toString(), sha(QStringLiteral("main")));
+        QCOMPARE(v.value(QStringLiteral("evidence")).toObject().value(QStringLiteral("state")).toString(), QStringLiteral("fresh"));
+        // Built on it, while it has no PR: waits (an unpublished parent).
+        const QString k = commitOn(a, QStringLiteral("kid"));
+        QVERIFY(done(QStringLiteral("qkidd"), QStringLiteral("queue/qkidd-k"), QStringLiteral("queue/qlone-x"), k));
+        v = agreed(QStringLiteral("qkidd"), {QStringLiteral("qkidd")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("waiting/wait"));
+        QVERIFY2(v.value(QStringLiteral("reason")).toString().contains(QStringLiteral("Waits for Item qlone to have a PR")),
+                 qPrintable(v.value(QStringLiteral("reason")).toString()));
+
+        // Published (as Open PR records it): PR #7 has it.
+        push(a, QStringLiteral("queue/qlone-x"));
+        {
+            queue::Item it = *queue::loadItem(qdir, QStringLiteral("qlone"));
+            it.prUrl = QStringLiteral("https://github.com/o/r/pull/7");
+            it.prBranch = QStringLiteral("queue/qlone-x");
+            it.publishedCommit = a;
+            it.publishedAt = QStringLiteral("2026-12-13T10:00:00Z");
+            QVERIFY(queue::saveItem(qdir, it));
+        }
+        pr(QStringLiteral("OPEN"), a);
+        v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlone")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("published/none"));
+        QCOMPARE(v.value(QStringLiteral("pr")).toObject().value(QStringLiteral("number")).toInt(), 7);
+        QCOMPARE(v.value(QStringLiteral("pr")).toObject().value(QStringLiteral("base")).toString(), QStringLiteral("main"));
+        QCOMPARE(v.value(QStringLiteral("remote_head")).toString(), a);
+        QCOMPARE(v.value(QStringLiteral("published")).toObject().value(QStringLiteral("commit")).toString(), a);
+        // Its child goes onto the parent's PR branch now.
+        v = agreed(QStringLiteral("qkidd"), {QStringLiteral("qkidd")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("not_published/open_pr"));
+        QCOMPARE(v.value(QStringLiteral("base")).toObject().value(QStringLiteral("onto")).toString(), QStringLiteral("queue/qlone-x"));
+
+        // Fresh answers are reused: no lookup again until they're stale.
+        const int asked = lookups();
+        for (int i = 0; i < 3; ++i) {
+            QCOMPARE(status(listView(QStringLiteral("qlone"))), QStringLiteral("published/none"));
+            QCOMPARE(status(showView(QStringLiteral("qlone"))), QStringLiteral("published/none"));
+        }
+        AGREES(v);
+        QCOMPARE(lookups(), asked);
+
+        // A restart: nothing known of origin yet, so unknown, never guessed;
+        // the background lookup it starts brings it back, unasked.
+        rig.daemon.reset();
+        QVERIFY(rig.listen());
+        v = listView(QStringLiteral("qlone"));
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(v.value(QStringLiteral("evidence")).toObject().value(QStringLiteral("state")).toString(), QStringLiteral("missing"));
+        QCOMPARE(v.value(QStringLiteral("published")).toObject().value(QStringLiteral("commit")).toString(), a);
+        {
+            QElapsedTimer t;
+            t.start();
+            while (status(listView(QStringLiteral("qlone"))) != QLatin1String("published/none") && t.elapsed() < 15000)
+                QTest::qWait(100);
+            QVERIFY2(status(listView(QStringLiteral("qlone"))) == QLatin1String("published/none"),
+                     "the background lookup after the restart never came back");
+        }
+        AGREES(v);
+
+        // A fix accepted later: never hidden, and Push to PR is next.
+        const QString x = commitOn(a, QStringLiteral("someone's"));
+        const QString f = commitOn(x, QStringLiteral("fix"));
+        QVERIFY(done(QStringLiteral("qlfix"), QStringLiteral("queue/qlfix-f"), QStringLiteral("queue/qlone-x"), f,
+                     QStringLiteral("qlone")));
+        v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlone"), QStringLiteral("qlfix")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("outstanding/push_to_pr"));
+        QCOMPARE(outstanding(v), QStringList{QStringLiteral("qlfix")});
+        QCOMPARE(v.value(QStringLiteral("accepted")).toObject().value(QStringLiteral("commit")).toString(), f);
+        QVERIFY(!v.contains(QStringLiteral("external_push")));
+
+        // Pushed to from elsewhere: within the fix, flagged; off it, diverged.
+        push(x, QStringLiteral("queue/qlone-x"));
+        pr(QStringLiteral("OPEN"), x);
+        v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlfix")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("outstanding/push_to_pr"));
+        QVERIFY(v.value(QStringLiteral("external_push")).toBool());
+        const QString y = commitOn(a, QStringLiteral("elsewhere"));
+        push(y, QStringLiteral("queue/qlone-x"));
+        pr(QStringLiteral("OPEN"), y);
+        v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlone")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("diverged/resolve"));
+        push(a, QStringLiteral("queue/qlone-x"));
+        pr(QStringLiteral("OPEN"), a);
+
+        // Offline: origin and GitHub can't be asked. Unknown, with why; the
+        // record still shows what's outstanding.
+        rig.git({QStringLiteral("remote"), QStringLiteral("set-url"), QStringLiteral("origin"), rig.dir.filePath(QStringLiteral("nowhere.git"))});
+        QFile::remove(bin + QStringLiteral("/pr7.json"));
+        v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlone"), QStringLiteral("qlfix")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(v.value(QStringLiteral("evidence")).toObject().value(QStringLiteral("state")).toString(), QStringLiteral("offline"));
+        QVERIFY(!v.value(QStringLiteral("evidence")).toObject().value(QStringLiteral("error")).toString().isEmpty());
+        QCOMPARE(outstanding(v), QStringList{QStringLiteral("qlfix")});
+        QVERIFY(!v.value(QStringLiteral("target")).toObject().contains(QStringLiteral("head")));
+        rig.git({QStringLiteral("remote"), QStringLiteral("set-url"), QStringLiteral("origin"), origin});
+
+        // The parent merged (main has a): the child goes onto main.
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/main"), a});
+        push(a, QStringLiteral("main"));
+        pr(QStringLiteral("OPEN"), a);
+        v = agreed(QStringLiteral("qkidd"), {QStringLiteral("qkidd")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("not_published/open_pr"));
+        QCOMPARE(v.value(QStringLiteral("base")).toObject().value(QStringLiteral("onto")).toString(), QStringLiteral("main"));
+
+        // Squash-merged (main gets one new commit, no ancestry of the fix):
+        // merged only with the PR's own proof that it had the fix.
+        const QString s = commitOn(a, QStringLiteral("squash"));
+        rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/main"), s});
+        push(s, QStringLiteral("main"));
+        pr(QStringLiteral("MERGED"), f);
+        v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlone"), QStringLiteral("qlfix")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("merged/none"));
+        // Merged before the fix (it had x): the fix needs a new PR.
+        {
+            // A merged PR's answer is kept for good: a new daemon asks again.
+            rig.daemon.reset();
+            QVERIFY(rig.listen());
+        }
+        pr(QStringLiteral("MERGED"), x);
+        v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlone"), QStringLiteral("qlfix")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(outstanding(v), QStringList{QStringLiteral("qlfix")});
+        // No proof (GitHub doesn't say which commit): unknown, not merged.
+        rig.daemon.reset();
+        QVERIFY(rig.listen());
+        pr(QStringLiteral("MERGED"), QString());
+        v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlfix")});
+        AGREES(v);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(outstanding(v), QStringList{QStringLiteral("qlfix")});  // qlone: main has it
+#undef AGREES
+        QVERIFY(!rig.read(QStringLiteral("bin/gh.log")).contains("pr create"));
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
@@ -5908,6 +6464,7 @@ private slots:
         QVERIFY(!ipc("queue_stack_pr", QStringLiteral("qlone")).value(QStringLiteral("ok")).toBool());
         it.state = queue::State::Done;
         it.acceptedBy = QStringLiteral("you");
+        it.acceptedCommit = c;
         QVERIFY(queue::saveItem(q.qdir, it));
         QJsonObject card = looseOf();
         QVERIFY(card.value(QStringLiteral("loose")).toBool());
@@ -5923,7 +6480,8 @@ private slots:
         q.rig.write(QStringLiteral("bin/gh"),
                     "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
                     "case \"$1 $2\" in\n"
-                    "  'pr view') echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  'pr view') if [ \"$3\" = queue/qlone-x ] && [ -e \"$d/pr.json\" ]; then cat \"$d/pr.json\"; exit 0; fi; "
+                    "echo 'no pull requests found' >&2; exit 1;;\n"
                     "  'pr create') echo 'https://github.com/o/r/pull/9';;\n"
                     "  *) exit 1;;\nesac\n");
         QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
@@ -5950,6 +6508,57 @@ private slots:
             QVERIFY(card.value(QStringLiteral("ready")).toObject().value(QStringLiteral("pr_current")).toBool());
             QCOMPARE(card.value(QStringLiteral("ready")).toObject().value(QStringLiteral("pr_number")).toInt(), 9);
         }
+
+        // A fix of it accepted later: Push to PR fast-forwards the PR's own
+        // branch to the fix, and makes no PR or branch of the fix's.
+        const QString fc = QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"),
+                                                        QStringLiteral("queue/qlone-x"), QStringLiteral("-m"),
+                                                        QStringLiteral("lone fix")})).trimmed();
+        q.rig.git({QStringLiteral("branch"), QStringLiteral("queue/qlfix-f"), fc});
+        queue::Item fix;
+        fix.id = QStringLiteral("qlfix");
+        fix.title = QStringLiteral("Idle workers: the empty case");
+        fix.state = queue::State::Done;
+        fix.fixOf = QStringLiteral("qlone");
+        fix.branch = QStringLiteral("queue/qlfix-f");
+        fix.base = QStringLiteral("queue/qlone-x");
+        fix.acceptedBy = QStringLiteral("you");
+        fix.acceptedCommit = fc;
+        QVERIFY(queue::saveItem(q.qdir, fix));
+        {
+            const QJsonObject r = looseOf().value(QStringLiteral("ready")).toObject();
+            QCOMPARE(r.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qlfix-f"));
+            QVERIFY(!r.value(QStringLiteral("pr_current")).toBool());
+        }
+        // GitHub has #9 open from queue/qlone-x onto main.
+        q.rig.write(QStringLiteral("bin/pr.json"),
+                    "{\"url\":\"https://github.com/o/r/pull/9\",\"number\":9,\"state\":\"OPEN\","
+                    "\"headRefName\":\"queue/qlone-x\",\"baseRefName\":\"main\",\"isCrossRepository\":false}");
+        const QJsonObject upd = ipc("queue_stack_pr", QStringLiteral("qlone"));
+        QVERIFY2(upd.value(QStringLiteral("ok")).toBool(), qPrintable(upd.value(QStringLiteral("error")).toString()));
+        QCOMPARE(upd.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
+                 QStringLiteral("https://github.com/o/r/pull/9"));
+        auto originHas = [&](const QString& b) {
+            return QString::fromUtf8(q.rig.git({QStringLiteral("--git-dir"), origin, QStringLiteral("rev-parse"), QStringLiteral("--verify"),
+                                                QStringLiteral("--quiet"), QStringLiteral("refs/heads/") + b})).trimmed();
+        };
+        QCOMPARE(originHas(QStringLiteral("queue/qlone-x")), fc);
+        QVERIFY(originHas(QStringLiteral("queue/qlfix-f")).isEmpty());
+        QCOMPARE(q.rig.read(QStringLiteral("bin/gh.log")).count("pr create"), 1);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qlone"))->prBranch, QStringLiteral("queue/qlone-x"));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qlone"))->prPushed, QStringLiteral("queue/qlfix-f"));
+        QVERIFY(looseOf().value(QStringLiteral("ready")).toObject().value(QStringLiteral("pr_current")).toBool());
+        // Closed since: refused, origin and the record as they were.
+        q.rig.write(QStringLiteral("bin/pr.json"),
+                    "{\"url\":\"https://github.com/o/r/pull/9\",\"number\":9,\"state\":\"CLOSED\","
+                    "\"headRefName\":\"queue/qlone-x\",\"baseRefName\":\"main\",\"isCrossRepository\":false}");
+        const QJsonObject closed = ipc("queue_stack_pr", QStringLiteral("qlone"));
+        QCOMPARE(closed.value(QStringLiteral("error")).toString(), QStringLiteral("Can't update PR #9: it's closed, not open"));
+        QCOMPARE(originHas(QStringLiteral("queue/qlone-x")), fc);
+        QCOMPARE(q.rig.read(QStringLiteral("bin/gh.log")).count("pr create"), 1);
+        // Dropped, the fix leaves the card on the item's own branch again.
+        fix.state = queue::State::Dropped;
+        QVERIFY(queue::saveItem(q.qdir, fix));
 
         // Dismiss: on the item, and the card is gone.
         QVERIFY(ipc("queue_stack_dismiss", QStringLiteral("qlone")).value(QStringLiteral("ok")).toBool());
@@ -6125,6 +6734,303 @@ private slots:
     // runs older than that (item files, reports, evidence; a stack only
     // whole), never a git branch; 0 keeps everything. queue_list asks git
     // nothing about a finished run's items.
+    // The exit test for #39, end to end on a disposable origin: from the
+    // accepts through Open PR, a fix accepted later, its one authorized
+    // update and the refresh. The integration view, the panel's card (its
+    // next step), queue_show and cortland-ctl queue integration (text and
+    // JSON) say the same at each step; the fix is named as outstanding on
+    // the original PR; one Push to PR advances that PR's own branch; the
+    // refreshed view says published; a repeat pushes and creates nothing.
+    // Then unknown, divergence, a same-name change and merged, each the
+    // same on every surface. With CORTLAND_QUEUE_EVIDENCE set, what each
+    // surface said is written there.
+    void queueNextStepFromAcceptanceThroughRefresh() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        q.rig.git({QStringLiteral("fetch"), QStringLiteral("-q"), QStringLiteral("origin")});
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto originRefs = [&] {
+            return QString::fromUtf8(q.rig.git({QStringLiteral("--git-dir"), origin, QStringLiteral("for-each-ref"),
+                                                QStringLiteral("--format=%(refname) %(objectname)")}));
+        };
+        auto branchOn = [&](const QString& name, const QString& parent, const QString& msg = {}) {
+            const QString tree = sha(QStringLiteral("main^{tree}"));
+            const QString c = QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), parent,
+                                                           QStringLiteral("-m"), msg.isEmpty() ? name : msg})).trimmed();
+            q.rig.git({QStringLiteral("branch"), QStringLiteral("-f"), name, c});
+            return c;
+        };
+        // GitHub, faked: the PR (pull/7) is found by its head branch or its
+        // URL once pr.json exists; its head's commit is origin's, read live.
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') if [ -e \"$d/view-fails\" ]; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi; "
+                    "case \"$3\" in queue/qnxb-b|https://github.com/o/r/pull/7) ;; *) echo 'no pull requests found' >&2; exit 1;; esac; "
+                    "[ -e \"$d/pr.json\" ] || { echo 'no pull requests found' >&2; exit 1; }; "
+                    "oid=$(cat \"$d/merged-oid\" 2>/dev/null || git --git-dir \"$d/../origin.git\" rev-parse refs/heads/queue/qnxb-b 2>/dev/null); "
+                    "sed \"s/@OID@/$oid/\" \"$d/pr.json\"; exit 0;;\n"
+                    "  'pr create') echo create >> \"$d/creates\"; echo https://github.com/o/r/pull/7;;\n"
+                    "  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        auto prJson = [&](const char* state, const char* base = "main") {
+            q.rig.write(QStringLiteral("bin/pr.json"),
+                        QStringLiteral("{\"url\":\"https://github.com/o/r/pull/7\",\"number\":7,\"state\":\"%1\","
+                                       "\"headRefName\":\"queue/qnxb-b\",\"headRefOid\":\"@OID@\",\"baseRefName\":\"%2\","
+                                       "\"isCrossRepository\":false}")
+                            .arg(QLatin1String(state), QLatin1String(base))
+                            .toUtf8());
+        };
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        auto creates = [&] { return q.rig.read(QStringLiteral("bin/creates")).count("create"); };
+
+        // The stack: phase 1 accepted, phase 2 in review, on branches stacked on main.
+        branchOn(QStringLiteral("queue/qnxa-a"), QStringLiteral("main"));
+        branchOn(QStringLiteral("queue/qnxb-b"), QStringLiteral("queue/qnxa-a"));
+        queue::Stack st;
+        st.id = QStringLiteral("snxst");
+        st.title = QStringLiteral("Parser");
+        st.items = {QStringLiteral("qnxaa"), QStringLiteral("qnxbb")};
+        QVERIFY(queue::createStack(q.qdir, st));
+        auto item = [&](const QString& id, queue::State s, const QString& branch, const QString& base, const QString& fixOf = {}) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("Phase ") + id;
+            it.state = s;
+            it.stack = st.id;
+            it.branch = branch;
+            it.base = base;
+            it.fixOf = fixOf;
+            if (s == queue::State::Done) {
+                it.acceptedBy = QStringLiteral("agent");
+                it.acceptedCommit = sha(branch);
+            }
+            return queue::saveItem(q.qdir, it);
+        };
+        QVERIFY(item(QStringLiteral("qnxaa"), queue::State::Done, QStringLiteral("queue/qnxa-a"), QStringLiteral("main")));
+        QVERIFY(item(QStringLiteral("qnxbb"), queue::State::Review, QStringLiteral("queue/qnxb-b"), QStringLiteral("queue/qnxa-a")));
+
+        auto ipc = [&](QJsonObject r) {
+            r[QStringLiteral("cwd")] = q.root;
+            return q.rig.ipc(r);
+        };
+        auto runCtl = [&](const QStringList& args) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), q.rig.ctrl);
+            env.remove(QStringLiteral("CORTLAND_PANE_ID"));
+            p.setProcessEnvironment(env);
+            p.setWorkingDirectory(q.root);
+            p.start(ctlBin, args);
+            if (!p.waitForFinished(30000)) return QStringLiteral("cortland-ctl timed out");
+            return QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
+        };
+        QString transcript;
+        // Every surface, asked afresh: queue_list's view (refresh), the
+        // panel's card for it (panelView, as the window shapes it),
+        // queue_show's for an item of the stack, and cortland-ctl's text and
+        // JSON. They must agree; the list's view is returned.
+        auto surfaces = [&](const QString& step, const QString& status, const QString& wantNext) -> QJsonObject {
+            const QJsonObject list = ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("refresh"), true}})
+                                         .value(QStringLiteral("result")).toObject();
+            QJsonObject view;
+            for (const QJsonValue& v : list.value(QStringLiteral("integration")).toArray())
+                if (v.toObject().value(QStringLiteral("unit")).toString() == st.id) view = v.toObject();
+            const QJsonObject show = ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("id"), QStringLiteral("qnxaa")}})
+                                         .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject()
+                                         .value(QStringLiteral("integration")).toObject();
+            const QJsonObject panel = queue::panelView(list.value(QStringLiteral("items")).toArray(),
+                                                       list.value(QStringLiteral("stacks")).toArray(), 0, {}, true, true);
+            QJsonObject card;
+            for (const QJsonValue& c : panel.value(QStringLiteral("needs")).toArray())
+                if (c.toObject().value(QStringLiteral("role")).toString() == QLatin1String("stack_ready")) card = c.toObject();
+            const QString text = runCtl({QStringLiteral("queue"), QStringLiteral("integration"), st.id});
+            const QString jsonOut = runCtl({QStringLiteral("queue"), QStringLiteral("integration"), st.id, QStringLiteral("--json")});
+            const QJsonObject cli = QJsonDocument::fromJson(jsonOut.toUtf8()).array().first().toObject();
+            const QJsonObject next = queue::nextStep(view, true);
+            transcript += QStringLiteral("==== %1\n$ cortland-ctl queue integration %2\n%3\n--- integration (queue_list)\n%4\n"
+                                         "--- card: %5 · %6\n\n")
+                              .arg(step, st.id, text,
+                                   QString::fromUtf8(QJsonDocument(view).toJson(QJsonDocument::Indented)),
+                                   card.value(QStringLiteral("meta")).toString(),
+                                   card.value(QStringLiteral("next")).toObject().value(QStringLiteral("label")).toString());
+            auto same = [&](const char* what, const QString& a, const QString& b) {
+                if (a != b) qWarning("%s: %s: %s vs %s", qPrintable(step), what, qPrintable(a), qPrintable(b));
+                return a == b;
+            };
+            bool ok = same("status", view.value(QStringLiteral("status")).toString(), status) &&
+                      same("next_action", view.value(QStringLiteral("next_action")).toString(), wantNext) &&
+                      same("show status", show.value(QStringLiteral("status")).toString(), status) &&
+                      same("show next", show.value(QStringLiteral("next_action")).toString(), wantNext) &&
+                      same("show reason", show.value(QStringLiteral("reason")).toString(), view.value(QStringLiteral("reason")).toString()) &&
+                      same("show outstanding", QString::fromUtf8(QJsonDocument(show.value(QStringLiteral("outstanding")).toArray()).toJson()),
+                           QString::fromUtf8(QJsonDocument(view.value(QStringLiteral("outstanding")).toArray()).toJson())) &&
+                      same("cli status", cli.value(QStringLiteral("status")).toString(), status) &&
+                      same("cli next", cli.value(QStringLiteral("next")).toObject().value(QStringLiteral("action")).toString(),
+                           next.value(QStringLiteral("action")).toString()) &&
+                      same("cli text", text.section(QLatin1Char('\n'), 0, 0),
+                           QStringLiteral("Parser (stack %1): %2").arg(st.id, next.value(QStringLiteral("headline")).toString()));
+            // The card, while there is one (a merged stack's goes).
+            if (!card.isEmpty())
+                ok = ok && same("card next", card.value(QStringLiteral("next")).toObject().value(QStringLiteral("action")).toString(),
+                                next.value(QStringLiteral("action")).toString()) &&
+                     same("card label", card.value(QStringLiteral("next")).toObject().value(QStringLiteral("label")).toString(),
+                          next.value(QStringLiteral("label")).toString());
+            if (!ok) qWarning("%s", qPrintable(transcript));
+            return ok ? view : QJsonObject();
+        };
+        auto outstandingIds = [](const QJsonObject& v) {
+            QStringList ids;
+            for (const QJsonValue& o : v.value(QStringLiteral("outstanding")).toArray()) ids << o.toObject().value(QStringLiteral("id")).toString();
+            return ids;
+        };
+
+        // 1. Phase 2 in review: in progress, wait.
+        QVERIFY(!surfaces(QStringLiteral("in review"), QStringLiteral("in_progress"), QStringLiteral("wait")).isEmpty());
+        // 2. Accepted: not on a PR yet; Open PR onto main.
+        QVERIFY(ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")}, {QStringLiteral("id"), QStringLiteral("qnxbb")}})
+                    .value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!queue::loadItem(q.qdir, QStringLiteral("qnxbb"))->acceptedCommit.isEmpty(), 5000);
+        QJsonObject v = surfaces(QStringLiteral("accepted"), QStringLiteral("not_published"), QStringLiteral("open_pr"));
+        QVERIFY(!v.isEmpty());
+        QJsonObject next = queue::nextStep(v);
+        QCOMPARE(next.value(QStringLiteral("expect_base")).toString(), QStringLiteral("main"));
+        QCOMPARE(next.value(QStringLiteral("expect_commit")).toString(), sha(QStringLiteral("queue/qnxb-b")));
+        // 3. Open PR, as the card sends it: creates pull/7; then published.
+        QJsonObject pr = ipc({{QStringLiteral("action"), QStringLiteral("queue_stack_pr")}, {QStringLiteral("id"), st.id},
+                              {QStringLiteral("expect_commit"), next.value(QStringLiteral("expect_commit"))},
+                              {QStringLiteral("expect_base"), next.value(QStringLiteral("expect_base"))}});
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(creates(), 1);
+        prJson("OPEN");
+        v = surfaces(QStringLiteral("PR opened"), QStringLiteral("published"), QStringLiteral("none"));
+        QVERIFY(!v.isEmpty());
+        QCOMPARE(queue::nextStep(v).value(QStringLiteral("label")).toString(), QStringLiteral("View PR"));
+
+        // 4. #39: a fix accepted after the PR: outstanding on the original PR.
+        const QString fixSha = branchOn(QStringLiteral("queue/qnxf-f"), QStringLiteral("queue/qnxb-b"));
+        QVERIFY(item(QStringLiteral("qnxff"), queue::State::Review, QStringLiteral("queue/qnxf-f"), QStringLiteral("queue/qnxb-b"),
+                     QStringLiteral("qnxbb")));
+        st = *queue::loadStack(q.qdir, st.id);
+        st.items << QStringLiteral("qnxff");
+        QVERIFY(queue::saveStack(q.qdir, st));
+        QVERIFY(!surfaces(QStringLiteral("fix in review"), QStringLiteral("in_progress"), QStringLiteral("wait")).isEmpty());
+        QVERIFY(ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")}, {QStringLiteral("id"), QStringLiteral("qnxff")}})
+                    .value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qnxff"))->acceptedCommit, fixSha, 5000);
+        v = surfaces(QStringLiteral("fix accepted"), QStringLiteral("outstanding"), QStringLiteral("push_to_pr"));
+        QVERIFY(!v.isEmpty());
+        QCOMPARE(outstandingIds(v), QStringList{QStringLiteral("qnxff")});
+        QCOMPARE(v.value(QStringLiteral("pr")).toObject().value(QStringLiteral("number")).toInt(), 7);
+        QCOMPARE(v.value(QStringLiteral("pr")).toObject().value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qnxb-b"));
+        next = queue::nextStep(v);
+        QCOMPARE(next.value(QStringLiteral("action")).toString(), QStringLiteral("push_to_pr"));
+        QCOMPARE(next.value(QStringLiteral("expect_commit")).toString(), fixSha);
+        // A base other than the one shown: refused, nothing pushed.
+        const QString beforeUpdate = originRefs();
+        pr = ipc({{QStringLiteral("action"), QStringLiteral("queue_stack_pr")}, {QStringLiteral("id"), st.id},
+                  {QStringLiteral("expect_commit"), fixSha}, {QStringLiteral("expect_base"), QStringLiteral("develop")}});
+        QVERIFY(!pr.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(pr.value(QStringLiteral("error")).toString().contains(QStringLiteral("would go onto main now, not develop")),
+                 qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(originRefs(), beforeUpdate);
+        // 5. The one authorized update: Push to PR, as the card sends it.
+        pr = ipc({{QStringLiteral("action"), QStringLiteral("queue_stack_pr")}, {QStringLiteral("id"), st.id},
+                  {QStringLiteral("expect_commit"), next.value(QStringLiteral("expect_commit"))},
+                  {QStringLiteral("expect_base"), next.value(QStringLiteral("expect_base"))}});
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QVERIFY(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
+        QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(), QStringLiteral("https://github.com/o/r/pull/7"));
+        QVERIFY(originRefs().contains(QStringLiteral("refs/heads/queue/qnxb-b ") + fixSha));
+        QVERIFY(!originRefs().contains(QStringLiteral("qnxff")));
+        QCOMPARE(creates(), 1);
+        // 6. Refreshed: cortlandd looked again after the push, unasked; and
+        // asked, every surface says published.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}}).value(QStringLiteral("result")).toObject()
+                    .value(QStringLiteral("integration")).toArray().first().toObject().value(QStringLiteral("status")).toString() ==
+                QLatin1String("published"),
+            10000);
+        v = surfaces(QStringLiteral("after Push to PR, refreshed"), QStringLiteral("published"), QStringLiteral("none"));
+        QVERIFY(!v.isEmpty());
+        QVERIFY(outstandingIds(v).isEmpty());
+        QCOMPARE(v.value(QStringLiteral("remote_head")).toString(), fixSha);
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->publishedCommit, fixSha);
+        // 7. Again: nothing pushed, nothing created.
+        const QString published = originRefs();
+        pr = ipc({{QStringLiteral("action"), QStringLiteral("queue_stack_pr")}, {QStringLiteral("id"), st.id},
+                  {QStringLiteral("expect_commit"), fixSha}, {QStringLiteral("expect_base"), QStringLiteral("main")}});
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QVERIFY(!pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
+        QCOMPARE(originRefs(), published);
+        QCOMPARE(creates(), 1);
+        QVERIFY(!surfaces(QStringLiteral("repeat"), QStringLiteral("published"), QStringLiteral("none")).isEmpty());
+
+        // Unknown: GitHub can't answer. Refresh is the step; nothing pushes.
+        q.rig.write(QStringLiteral("bin/view-fails"), "");
+        v = surfaces(QStringLiteral("GitHub offline"), QStringLiteral("unknown"), QStringLiteral("refresh"));
+        QVERIFY(!v.isEmpty());
+        QCOMPARE(queue::nextStep(v).value(QStringLiteral("label")).toString(), QStringLiteral("Refresh"));
+        q.rig.remove(QStringLiteral("bin/view-fails"));
+        // Divergence: origin's PR branch gets a commit nobody accepted.
+        const QString foreign = branchOn(QStringLiteral("tmp-foreign"), fixSha, QStringLiteral("pushed elsewhere"));
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-f"), QStringLiteral("origin"),
+                   foreign + QStringLiteral(":refs/heads/queue/qnxb-b")});
+        v = surfaces(QStringLiteral("diverged"), QStringLiteral("diverged"), QStringLiteral("resolve"));
+        QVERIFY(!v.isEmpty());
+        QCOMPARE(queue::nextStep(v).value(QStringLiteral("label")).toString(), QString());
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-f"), QStringLiteral("origin"),
+                   fixSha + QStringLiteral(":refs/heads/queue/qnxb-b")});
+        QVERIFY(!surfaces(QStringLiteral("restored"), QStringLiteral("published"), QStringLiteral("none")).isEmpty());
+        // A same-name change: the fix retried and accepted again under the
+        // same branch name, at a new commit: outstanding on the same PR.
+        const QString again = branchOn(QStringLiteral("queue/qnxf-f"), fixSha, QStringLiteral("fix, again"));
+        {
+            queue::Item f = *queue::loadItem(q.qdir, QStringLiteral("qnxff"));
+            f.state = queue::State::Review;
+            f.acceptedCommit.clear();
+            QVERIFY(queue::saveItem(q.qdir, f));
+        }
+        QVERIFY(ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")}, {QStringLiteral("id"), QStringLiteral("qnxff")}})
+                    .value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qnxff"))->acceptedCommit, again, 5000);
+        v = surfaces(QStringLiteral("same name, new accept"), QStringLiteral("outstanding"), QStringLiteral("push_to_pr"));
+        QVERIFY(!v.isEmpty());
+        QCOMPARE(outstandingIds(v), QStringList{QStringLiteral("qnxff")});
+        QCOMPARE(v.value(QStringLiteral("pr")).toObject().value(QStringLiteral("number")).toInt(), 7);
+        // Merged: PR #7 merged with the first fix only: the retried fix needs a new PR.
+        q.rig.write(QStringLiteral("bin/merged-oid"), fixSha.toUtf8());
+        prJson("MERGED");
+        v = surfaces(QStringLiteral("merged without the late fix"), QStringLiteral("outstanding"), QStringLiteral("open_new_pr"));
+        QVERIFY(!v.isEmpty());
+        QCOMPARE(queue::nextStep(v).value(QStringLiteral("label")).toString(), QString());
+        // …and with everything: merged into main on origin.
+        q.rig.write(QStringLiteral("bin/merged-oid"), again.toUtf8());
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), again + QStringLiteral(":refs/heads/main")});
+        q.rig.git({QStringLiteral("fetch"), QStringLiteral("-q"), QStringLiteral("origin")});
+        v = surfaces(QStringLiteral("merged"), QStringLiteral("merged"), QStringLiteral("none"));
+        QVERIFY(!v.isEmpty());
+        QCOMPARE(queue::nextStep(v).value(QStringLiteral("headline")).toString(), QStringLiteral("Merged"));
+        QCOMPARE(creates(), 1);
+        QVERIFY(!q.rig.read(QStringLiteral("bin/gh.log")).contains("merge "));
+
+        if (const QString dir = qEnvironmentVariable("CORTLAND_QUEUE_EVIDENCE"); !dir.isEmpty()) {
+            QDir().mkpath(dir);
+            QFile f(QDir(dir).filePath(QStringLiteral("exit-test-surfaces.txt")));
+            if (f.open(QIODevice::WriteOnly)) f.write(transcript.toUtf8());
+        }
+    }
+
     void queueRetentionPrunesFinishedRuns() {
         for (const bool off : {false, true}) {
             QueueTabRig q;
@@ -6309,6 +7215,9 @@ private slots:
         QCOMPARE(ready[0].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
         QCOMPARE(ready[0].value(QStringLiteral("base")).toString(), QStringLiteral("main"));
         QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qsrab"))->acceptedBy, QStringLiteral("you"));
+        // The phase's commit as you accepted it, kept.
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qsrab"))->acceptedCommit,
+                 QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("queue/qsrab-b")})).trimmed());
 
         QJsonObject r = readyOf();
         QCOMPARE(r.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
@@ -6338,17 +7247,29 @@ private slots:
             QCOMPARE(QString::fromUtf8(g.readAllStandardOutput()).trimmed(), QStringLiteral("queue/qsrab-b"));
         }
 
-        // Open PR: pushes the branch, then creates its PR with a fake gh (or
-        // finds the open one); never merges.
+        // Open PR: pushes the branch, then creates its PR with a fake gh;
+        // never merges. GitHub's side: pr.json is the open PR, found only
+        // by its head branch, queue/qsrab-b; view-fails makes gh's lookup fail.
         const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
         q.rig.write(QStringLiteral("bin/gh"),
                     "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
                     "case \"$1 $2\" in\n"
-                    "  'pr view') if [ -e \"$d/pr-open\" ]; then echo '{\"url\":\"https://github.com/o/r/pull/7\",\"state\":\"OPEN\"}'; "
-                    "exit 0; fi; echo 'no pull requests found' >&2; exit 1;;\n"
-                    "  'pr create') echo 'https://github.com/o/r/pull/8';;\n"
+                    "  'pr view') if [ -e \"$d/view-fails\" ]; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi; "
+                    "if [ \"$3\" = queue/qsrab-b ] && [ -e \"$d/pr.json\" ]; then cat \"$d/pr.json\"; exit 0; fi; "
+                    "echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  'pr create') n=$(cat \"$d/next\" 2>/dev/null || echo 7); echo $((n + 2)) > \"$d/next\"; "
+                    "echo \"https://github.com/o/r/pull/$n\";;\n"
                     "  *) exit 1;;\nesac\n");
         QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        auto prJson = [&](const char* state, const char* head, const char* base, int number = 7, bool fork = false) {
+            q.rig.write(QStringLiteral("bin/pr.json"),
+                        QStringLiteral("{\"url\":\"https://github.com/o/r/pull/%1\",\"number\":%1,\"state\":\"%2\","
+                                       "\"headRefName\":\"%3\",\"baseRefName\":\"%4\",\"isCrossRepository\":%5}")
+                            .arg(number)
+                            .arg(QLatin1String(state), QLatin1String(head), QLatin1String(base),
+                                 fork ? QStringLiteral("true") : QStringLiteral("false"))
+                            .toUtf8());
+        };
         const QByteArray oldPath = qgetenv("PATH");
         qputenv("PATH", bin.toUtf8() + ":" + oldPath);
         auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
@@ -6362,30 +7283,45 @@ private slots:
         const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
         QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
         q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        // origin's branches and where each points, as origin itself has them.
+        auto originRefs = [&] {
+            return QString::fromUtf8(q.rig.git({QStringLiteral("--git-dir"), origin, QStringLiteral("for-each-ref"),
+                                                QStringLiteral("--format=%(refname) %(objectname)")}));
+        };
+        auto sha = [&](const QString& ref) {
+            return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed();
+        };
         QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(false));
         pr = ipc("queue_stack_pr", st.id);
         QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
         QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
-                 QStringLiteral("https://github.com/o/r/pull/8"));
+                 QStringLiteral("https://github.com/o/r/pull/7"));
         QVERIFY(!pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("existing")).toBool());
         QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(true));  // on origin now
+        prJson("OPEN", "queue/qsrab-b", "main");  // GitHub has it now
         // Kept on the stack, with the branch it pushed.
-        QCOMPARE(queue::loadStack(q.qdir, st.id)->prUrl, QStringLiteral("https://github.com/o/r/pull/8"));
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->prUrl, QStringLiteral("https://github.com/o/r/pull/7"));
         QCOMPARE(queue::loadStack(q.qdir, st.id)->prBranch, QStringLiteral("queue/qsrab-b"));
+        QVERIFY(queue::loadStack(q.qdir, st.id)->prPushed.isEmpty());
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->publishedCommit, sha(QStringLiteral("queue/qsrab-b")));
         QVERIFY(readyOf().value(QStringLiteral("pr_current")).toBool());
-        QCOMPARE(readyOf().value(QStringLiteral("pr_number")).toInt(), 8);
+        QCOMPARE(readyOf().value(QStringLiteral("pr_number")).toInt(), 7);
         {
             const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
             QVERIFY2(log.contains("pr create --base main --head queue/qsrab-b --title Parser --body "), log.constData());
             QVERIFY2(log.contains("## Phases"), log.constData());
         }
-        q.rig.write(QStringLiteral("bin/pr-open"), "");
+        // Again: the same PR, which has the branch already; nothing pushed.
+        const QString pushedOnce = originRefs();
         pr = ipc("queue_stack_pr", st.id).value(QStringLiteral("result")).toObject();
         QCOMPARE(pr.value(QStringLiteral("url")).toString(), QStringLiteral("https://github.com/o/r/pull/7"));
         QVERIFY(pr.value(QStringLiteral("existing")).toBool());
-        const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
-        QCOMPARE(log.count("pr create"), 1);
-        QVERIFY2(!log.contains("merge"), log.constData());
+        QCOMPARE(originRefs(), pushedOnce);
+        {
+            const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
+            QCOMPARE(log.count("pr create"), 1);
+            QVERIFY2(!log.contains("merge"), log.constData());
+        }
 
         // Dismiss: in the stack file, and no event.
         QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
@@ -6410,12 +7346,103 @@ private slots:
         QCOMPARE(ready[1].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrfx-f"));
         r = readyOf();
         QVERIFY(!r.value(QStringLiteral("dismissed")).toBool());
-        // Its PR (pull/7, found open last) no longer has the branch.
+        // Its PR (pull/7) no longer has the branch: Push to PR.
         QCOMPARE(r.value(QStringLiteral("pr_url")).toString(), QStringLiteral("https://github.com/o/r/pull/7"));
         QVERIFY(!r.value(QStringLiteral("pr_current")).toBool());
         QCOMPARE(r.value(QStringLiteral("open_fixes")).toInt(), 0);
         QCOMPARE(r.value(QStringLiteral("fixes")).toArray().first().toObject().value(QStringLiteral("state")).toString(),
                  QStringLiteral("done"));
+
+        // #39: Push to PR never makes a PR or a branch of the fix's own, and
+        // anything it can't vouch for leaves origin as it was.
+        const QString fixSha = sha(QStringLiteral("queue/qsrfx-f"));
+        auto refused = [&](const char* what, const QString& says) {
+            const QString before = originRefs();
+            const QJsonObject res = ipc("queue_stack_pr", st.id);
+            if (res.value(QStringLiteral("ok")).toBool()) return QStringLiteral("%1: not refused").arg(QLatin1String(what));
+            const QString e = res.value(QStringLiteral("error")).toString();
+            if (!e.contains(says)) return QStringLiteral("%1: said %2").arg(QLatin1String(what), e);
+            if (originRefs() != before) return QStringLiteral("%1: origin changed").arg(QLatin1String(what));
+            if (q.rig.read(QStringLiteral("bin/gh.log")).count("pr create") != 1)
+                return QStringLiteral("%1: created a PR").arg(QLatin1String(what));
+            if (queue::loadStack(q.qdir, st.id)->prUrl != QLatin1String("https://github.com/o/r/pull/7"))
+                return QStringLiteral("%1: the record changed").arg(QLatin1String(what));
+            return QString();
+        };
+        auto check = [](const QString& why) { return why.isEmpty() ? true : (qWarning("%s", qPrintable(why)), false); };
+        q.rig.write(QStringLiteral("bin/view-fails"), "");
+        QVERIFY(check(refused("lookup error", QStringLiteral("gh couldn't look it up: HTTP 502: Bad Gateway"))));
+        QFile::remove(bin + QStringLiteral("/view-fails"));
+        QFile::remove(bin + QStringLiteral("/pr.json"));
+        QVERIFY(check(refused("no PR for the branch", QStringLiteral("no pull requests found"))));
+        prJson("CLOSED", "queue/qsrab-b", "main");
+        QVERIFY(check(refused("closed", QStringLiteral("it's closed, not open"))));
+        prJson("MERGED", "queue/qsrab-b", "main");
+        QVERIFY(check(refused("merged", QStringLiteral("it's merged, not open"))));
+        prJson("OPEN", "queue/qsrab-b", "develop");
+        QVERIFY(check(refused("base changed", QStringLiteral("it goes onto develop now, not main"))));
+        prJson("OPEN", "queue/qsrab-b", "main", 12);
+        QVERIFY(check(refused("another PR", QStringLiteral("belongs to https://github.com/o/r/pull/12"))));
+        prJson("OPEN", "queue/other", "main");
+        QVERIFY(check(refused("head moved", QStringLiteral("its head is no longer queue/qsrab-b"))));
+        prJson("OPEN", "queue/qsrab-b", "main", 7, true);
+        QVERIFY(check(refused("from a fork", QStringLiteral("its head is no longer queue/qsrab-b"))));
+        prJson("OPEN", "queue/qsrab-b", "main");
+        {
+            queue::Stack noBranch = *queue::loadStack(q.qdir, st.id);
+            noBranch.prBranch.clear();
+            QVERIFY(queue::saveStack(q.qdir, noBranch));
+            QVERIFY(check(refused("no head recorded", QStringLiteral("doesn't say which PR and branch it is"))));
+            noBranch.prBranch = QStringLiteral("queue/qsrab-b");
+            QVERIFY(queue::saveStack(q.qdir, noBranch));
+        }
+        // Someone pushed to the PR's branch since: it isn't in the fix.
+        branchOn(QStringLiteral("elsewhere"), QStringLiteral("queue/qsrab-b"));
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"),
+                   QStringLiteral("elsewhere:refs/heads/queue/qsrab-b")});
+        QVERIFY(check(refused("diverged", QStringLiteral("has commits queue/qsrfx-f doesn't"))));
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-f"), QStringLiteral("origin"),
+                   QStringLiteral("queue/qsrab-b:refs/heads/queue/qsrab-b")});
+        // The PR's branch gone from origin.
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral(":refs/heads/queue/qsrab-b")});
+        QVERIFY(check(refused("head gone", QStringLiteral("origin has no queue/qsrab-b"))));
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"),
+                   QStringLiteral("queue/qsrab-b:refs/heads/queue/qsrab-b")});
+
+        // Push to PR: the same PR, its own branch fast-forwarded to the fix.
+        pr = ipc("queue_stack_pr", st.id);
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        {
+            const QJsonObject res = pr.value(QStringLiteral("result")).toObject();
+            QCOMPARE(res.value(QStringLiteral("url")).toString(), QStringLiteral("https://github.com/o/r/pull/7"));
+            QVERIFY(res.value(QStringLiteral("existing")).toBool());
+            QVERIFY(res.value(QStringLiteral("pushed")).toBool());
+            QCOMPARE(res.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrfx-f"));
+            QCOMPARE(res.value(QStringLiteral("pr_branch")).toString(), QStringLiteral("queue/qsrab-b"));
+        }
+        const QString updated = originRefs();
+        QVERIFY2(updated.contains(QStringLiteral("refs/heads/queue/qsrab-b ") + fixSha), qPrintable(updated));
+        QVERIFY2(!updated.contains(QStringLiteral("qsrfx")), qPrintable(updated));
+        QCOMPARE(q.rig.read(QStringLiteral("bin/gh.log")).count("pr create"), 1);
+        {
+            const queue::Stack kept = *queue::loadStack(q.qdir, st.id);
+            QCOMPARE(kept.prUrl, QStringLiteral("https://github.com/o/r/pull/7"));
+            QCOMPARE(kept.prBranch, QStringLiteral("queue/qsrab-b"));
+            QCOMPARE(kept.prPushed, QStringLiteral("queue/qsrfx-f"));
+            QCOMPARE(kept.publishedCommit, fixSha);
+            QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qsrfx"))->acceptedCommit, fixSha);
+        }
+        r = readyOf();
+        QVERIFY(r.value(QStringLiteral("pr_current")).toBool());
+        QCOMPARE(r.value(QStringLiteral("pr_number")).toInt(), 7);
+        // Again: harmless, nothing pushed or created.
+        pr = ipc("queue_stack_pr", st.id);
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QVERIFY(!pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
+        QCOMPARE(originRefs(), updated);
+        QCOMPARE(q.rig.read(QStringLiteral("bin/gh.log")).count("pr create"), 1);
+        QVERIFY(!q.rig.read(QStringLiteral("bin/gh.log")).contains("merge"));
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->prBranch, QStringLiteral("queue/qsrab-b"));
         QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
 
         // Other queue changes raise nothing more.

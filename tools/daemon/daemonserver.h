@@ -43,6 +43,10 @@ namespace gitwatch { class RepositoryWatcher; }
 namespace cortlandd {
 
 class DaemonServer;
+namespace daemonqueue {
+struct IntegrationCache;
+struct IntegrationLookups;
+}  // namespace daemonqueue
 
 class DaemonClient : public QObject {
     Q_OBJECT
@@ -535,6 +539,12 @@ private:
     // `needs`: an item that just came to need you ({id, title, kind, reason,
     // pane}), for the window's desktop notification.
     void queueChanged(const QString& root, const QJsonArray& renamed = {}, const QJsonObject& needs = {});
+    // The integration view's lookups (daemonqueue_integration.cpp): what
+    // origin and GitHub said, kept for every repository; and a lookup of
+    // what's due, in the background, a few at a time, queueChanged once it
+    // tells something new.
+    std::shared_ptr<daemonqueue::IntegrationCache> queueIntegrationCache();
+    void queueIntegrationLookUp(const QString& root, const daemonqueue::IntegrationLookups& what);
     // `kind` and `reason` override the item's (a review's: "review" and the
     // verdict).
     void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId, const QString& kind = {},
@@ -639,7 +649,11 @@ private:
     // reviewer (its verdict, as far as [queue] review lets it): the item is
     // saved, its task logged, and the worker's run ended or messaged. Empty
     // when done, else why not (the item is left as it was).
-    QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    // `commit` is the commit its branch has as it's accepted (resolved off
+    // the event loop by the caller): kept as accepted_commit, what a PR of
+    // it publishes. Empty: the branch couldn't be read, so none is kept.
+    QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text,
+                            const QString& commit);
     // Why send back can't go now (not in review, or its worker has ended), if it can't.
     QString queueSendBackError(const QString& root, const queue::Item& item) const;
     // `done`, when given, hears how it went once it has: at once, or once a
@@ -707,8 +721,9 @@ private:
     // file and its task, closes the reviewer's pane, and acts on it.
     // `forYou`: not acted on whatever the mode, for this reason (the
     // reviewer changed the worktree, or it stopped).
+    // `head`: the branch's commit as the verdict came, which an accept keeps.
     QJsonObject queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict, const QString& text,
-                                  const QString& by, const QString& forYou = QString());
+                                  const QString& by, const QString& forYou = QString(), const QString& head = QString());
     // What the item's reviewer sends its lead: a report or question isn't a
     // verdict, an exit or a second turn without one hands it to you.
     void queueReviewerEvent(const QString& root, taskboard::Task& task, taskboard::Worker& reviewer,
@@ -772,6 +787,7 @@ private:
     // in the answers as yours, drafted by the agent.
     void queueDraftSent(const QString& workerPane, const QString& id, const QString& text);
     QHash<QString, QueueRunner> m_queues;
+    std::shared_ptr<daemonqueue::IntegrationCache> m_integration;
     const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 
     // Checks for sessions with no pane (daemonchecks.cpp): the project's

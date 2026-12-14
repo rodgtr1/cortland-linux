@@ -11,6 +11,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QMutex>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -48,9 +49,10 @@ struct Git {
     bool ok = false;
     QString out;
     QString err;
+    int code = -1;  // its exit code (-1: it didn't run, crashed or timed out)
 };
-Git git(const QString& dir, const QStringList& args);
-Git gh(const QString& dir, const QStringList& args);
+Git git(const QString& dir, const QStringList& args, int timeoutMs = 60000);
+Git gh(const QString& dir, const QStringList& args, int timeoutMs = 60000);
 
 QString mainRoot(const QString& dir);
 bool branchExists(const QString& root, const QString& branch);
@@ -129,6 +131,35 @@ QString checksSummary(const QString& qdir, const queue::Item& it);
 taskboard::Worker* latestReviewer(taskboard::Task& t);
 
 QString sandboxAllowError(const queue::Item& item);
+
+// ---- Integration (daemonqueue_integration.cpp; docs/queue.md, "Integration") ----
+
+// What origin and GitHub last said, per repository, shared by every
+// queue_list and queue_show and the lookups behind them (any thread).
+struct IntegrationCache {
+    QMutex mutex;
+    QHash<QString, queue::RemoteHeads> heads;  // root → origin's heads
+    QHash<QString, queue::RemotePr> prs;       // root + '\n' + PR URL → the PR
+    QSet<QString> inFlight;                    // lookups started and not finished, by the keys above
+    QHash<QString, bool> ancestry;             // root + '\n' + a + '\n' + b → a is in b
+};
+// What a queue_list or queue_show should look up next: origin's heads, and
+// these PRs (those stale, missing or offline, not already being looked up).
+struct IntegrationLookups {
+    bool heads = false;
+    QStringList prUrls;
+    bool empty() const { return !heads && prUrls.isEmpty(); }
+};
+// Off the event loop: the integration views of `only` (a unit id), else of
+// every stack and every loose item done or with a PR, from what `cache`
+// knows, each looked up first with `refresh` (this thread waits; bounded).
+// `next`: what to look up in the background, for an answer that isn't fresh.
+// `refs`: git's refs as the request loaded them (else loaded here).
+QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items, const QString& def, const Refs* refs,
+                            IntegrationCache& cache, const QString& only, bool refresh, IntegrationLookups* next);
+// Off the event loop: look these up now and keep the answers. True when
+// what's known changed (an answer, or whether it could be had).
+bool integrationLookUp(const QString& root, const IntegrationLookups& what, IntegrationCache& cache);
 void queueTrust(const QString& root, const queue::Item& item);
 
 }  // namespace daemonqueue

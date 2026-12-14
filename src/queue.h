@@ -130,11 +130,28 @@ struct Item {
     QString reviewTree;  // review_tree
     // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
     QString acceptedBy;  // accepted_by
+    // accepted_commit: the commit its branch had when it was accepted (the
+    // one reviewed, for the agent's accept), set once by the accept and
+    // never moved after it; a retry clears it (a new run accepts its own).
+    // A PR publishes this commit, never the branch as it is later, so
+    // commits added to the branch since are never passed off as accepted.
+    // Empty on items accepted before it was kept, or whose branch was gone.
+    QString acceptedCommit;
     QString prDismissed; // pr_dismissed: the branch whose Ready for PR card (a loose item) you dismissed
     // pr_url, pr_branch: the PR its Ready for PR card's Open PR opened, and
-    // the branch it pushed then (the card says "PR opened" while that's still it).
+    // the branch it pushed then: the PR's head on origin, which it keeps.
+    // pr_pushed: the local branch whose commit that head last got, when Push
+    // to PR fast-forwarded it to a fix accepted later (empty: pr_branch's).
+    // The card says "PR opened" while that's still the card's branch.
     QString prUrl;
     QString prBranch;
+    QString prPushed;
+    // published_commit, published_at: the commit origin's PR head branch was
+    // confirmed to have (read back from origin after Open PR or Push to PR),
+    // and when: what the PR shows, apart from which PR it is (pr_url,
+    // pr_branch). Kept across a retry, as a record of what origin got.
+    QString publishedCommit;
+    QString publishedAt;
     // The lead (docs/queue.md, "The lead"): the planning agent's pane that
     // answers the worker's questions first. Set by queue add from an agent's
     // pane, or by front matter (a pane id or name; "none": no lead).
@@ -188,10 +205,14 @@ struct Stack {
     // The branch whose Stack ready card you dismissed: the card stays away
     // until the stack's branch for a PR changes (a fix accepted later).
     QString dismissed;
-    // pr_url, pr_branch: the PR its Stack ready card's Open PR opened, and
-    // the branch it pushed then (the card says "PR opened" while that's still it).
+    // pr_url, pr_branch, pr_pushed: the PR its Stack ready card's Open PR
+    // opened, its head branch on origin, and the local branch whose commit
+    // that head last got (as on a loose item).
     QString prUrl;
     QString prBranch;
+    QString prPushed;
+    QString publishedCommit;  // published_commit, published_at: as on a loose item
+    QString publishedAt;
     QString lead;       // the stack's lead: its plan's lead, else the pane that added it
     QString leadConversation;  // lead_conversation: its agent conversation, as on each item
     QString leadWorkspace;     // lead_workspace: a sandboxed lead's workspace, likewise
@@ -531,7 +552,16 @@ struct StackReady {
     QStringList openFixes;   // those not done: not on `branch` yet
     bool dismissed = false;  // you dismissed the card for this branch
     QString prUrl;           // the PR Open PR opened for it, if any
-    bool prCurrent = false;  // that PR was pushed with `branch` as it is now
+    // The commit a PR gets: the accepted_commit of `commitOf` (the item
+    // whose branch `branch` is); empty when that item has none recorded.
+    QString commit;
+    QString commitOf;
+    // Each done phase's and fix's accepted commit, by id (those recorded).
+    QHash<QString, QString> accepted;
+    QString publishedCommit;  // the commit origin's PR head was confirmed to have
+    // That PR has `commit` (published_commit is it); for a record and card
+    // from before commits were kept, its pushed branch is `branch`.
+    bool prCurrent = false;
 };
 // The stack's items are those it lists, then any other item naming it; a fix
 // item is one whose fix_of is in the stack. Items in no stack never count.
@@ -602,6 +632,84 @@ QString compareUrl(const QString& repoUrl, const QString& base, const QString& b
 QString stackPrTitle(const Stack& stack);
 QString stackPrBody(const Stack& stack, const StackReady& ready, const QList<Item>& items);
 
+// ---- Integration (docs/queue.md, "Integration") ----
+//
+// One read-only view of where a stack's (or a loose item's) accepted work
+// stands against origin and its PR, the same in queue_list and queue_show:
+// what was accepted, what Cortland published, which PR and what it goes
+// onto, what origin and GitHub said and how long ago, what isn't on the PR
+// or merged yet, and one next action. Nothing here changes git or publishes.
+
+// A stack, or a loose item and its fix items: what a PR would hold.
+struct IntegrationUnit {
+    QString id;  // the stack's id, else the loose item's
+    bool loose = false;
+    QString title;
+    QStringList phases;  // its phases (a loose unit: the item), not dropped, in order
+    QStringList fixes;   // its fix items, not dropped, in order
+    QStringList order;   // both, in the stack's order (the newest accepted is the last done)
+    QString base;        // what its first phase started from (else the default branch)
+    QString prUrl;       // the recorded PR: pr_url, pr_branch,
+    QString prBranch;
+    QString publishedCommit;  // and what origin was confirmed to have (published_commit/_at)
+    QString publishedAt;
+};
+std::optional<IntegrationUnit> stackUnit(const Stack& stack, const QList<Item>& items, const QString& defaultBranch);
+// A loose item (no stack, not a fix) and its fixes; nullopt for any other.
+std::optional<IntegrationUnit> looseUnit(const Item& item, const QList<Item>& items, const QString& defaultBranch);
+// The unit an item belongs to: its stack, else the loose item it (or the fix
+// it's a fix of, and so on) fixes; empty when there's none.
+QString unitIdOf(const Item& item, const QList<Item>& items);
+
+// What a lookup off the event loop found, and when (ms since the epoch).
+struct RemoteLook {
+    bool asked = false;  // a lookup has finished
+    bool ok = false;     // and was answered
+    QString error;       // else why not
+    qint64 at = 0;
+};
+// origin's branches (git ls-remote --heads origin): branch → commit.
+struct RemoteHeads : RemoteLook {
+    QHash<QString, QString> heads;
+};
+// The recorded PR as GitHub has it (gh pr view <url>).
+struct RemotePr : RemoteLook {
+    QString url;
+    int number = 0;
+    QString state;        // OPEN | CLOSED | MERGED
+    QString headRefName;
+    QString headRefOid;   // the head's commit (at merge, for a merged PR)
+    QString baseRefName;
+    bool crossRepository = false;
+};
+// gh pr view's --json answer; not ok when it isn't a pull request.
+RemotePr remotePrFromJson(const QByteArray& json, qint64 at);
+// git ls-remote --heads's output.
+RemoteHeads remoteHeadsFrom(const QString& lsRemote, qint64 at);
+
+// Evidence older than this is stale: shown, never trusted for a status.
+constexpr qint64 kIntegrationFreshMs = 2 * 60 * 1000;
+
+struct IntegrationFacts {
+    QString defaultBranch;
+    PrOnto onto;          // where Open PR aims, from git's record of origin
+    QString targetLocal;  // this repository's copy of the default branch (origin/<it>, else it)
+    RemoteHeads heads;
+    RemotePr pr;          // asked only when the unit records a PR
+    qint64 now = 0;
+    qint64 freshMs = kIntegrationFreshMs;
+    // Whether commit `a` is in commit `b` (the same, or an ancestor); nullopt
+    // when this repository doesn't have one of them.
+    std::function<std::optional<bool>(const QString& a, const QString& b)> contains;
+};
+// The view: {unit, kind, title, status, reason, next_action, accepted,
+// published, pr, base, target, remote_head, evidence, outstanding, items}
+// (docs/protocol.md, "integration"). status: in_progress, waiting,
+// not_published, published, outstanding, merged, closed, diverged or
+// unknown; next_action: none, wait, refresh, open_pr, push_to_pr,
+// open_new_pr, retry or resolve.
+QJsonObject integration(const IntegrationUnit& unit, const QList<Item>& items, const IntegrationFacts& facts);
+
 // ---- The panel and the folder (phase 3) ----
 
 // The spec "+ Add" and "Queue: Add item" open in the editor, for the
@@ -648,8 +756,11 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 // `runnerOn` false: a ready item with nothing else to wait for says "Waiting
 // for the runner"; counts.startable is how many ready items would start now
 // (an item's `startable`, from cortlandd's queue::readyButWaiting).
+// A stack's card (role stack_ready) also has, when its stack entry has an
+// `integration` view, that view and its `next` (queuenext.h's nextStep,
+// with `gh`: cortlandd has the GitHub CLI), and its meta says next.headline.
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
-                      const QString& defaultWorker = {}, bool runnerOn = true);
+                      const QString& defaultWorker = {}, bool runnerOn = true, bool gh = true);
 // "claude --model opus" → "opus"; "codex -m gpt-6" → "gpt-6"; else the program.
 QString shortWorker(const QString& command);
 // "14m", "1h 05m" from an ISO time to `nowMs`.

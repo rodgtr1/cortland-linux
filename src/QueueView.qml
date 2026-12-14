@@ -309,19 +309,69 @@ Rectangle {
     }
     // The stack whose Open PR is at work (a push and gh take a while).
     property string openingPr: ""
-    function openStackPr(stack) {
+    // `expect`: what the card showed, which the push must still find
+    // (expect_commit, expect_base, and after a preview expect_remote).
+    // Whatever happens, origin and GitHub are asked again after it, so the
+    // card says what it did, or didn't.
+    function openStackPr(stack, expect) {
         if (openingPr) return
         openingPr = stack
         say(qsTr("Pushing the branch and opening its pull request\u2026"), false)
-        qm.request({ action: "queue_stack_pr", id: stack }, (ok, res) => {
+        const req = Object.assign({ action: "queue_stack_pr", id: stack }, expect || {})
+        qm.request(req, (ok, res) => {
             openingPr = ""
+            confirmPush = null
+            qm.refreshRemote()
             if (!ok) { say(String(res), true); return }
             Qt.openUrlExternally(res.url)
-            say(res.existing ? qsTr("Pushed %1 and opened its pull request.").arg(res.branch)
-                             : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base), false)
+            // Push to PR: the fix's commit went onto the PR's own branch.
+            const onto = res.pr_branch && res.pr_branch !== res.branch
+            say(onto ? qsTr("Pushed %1 to %2 and opened its pull request.").arg(res.branch).arg(res.pr_branch)
+                : res.existing ? qsTr("Pushed %1 and opened its pull request.").arg(res.branch)
+                : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base), false)
         })
     }
     function dismissStack(stack) { act("queue_stack_dismiss", stack) }
+    // The next step (docs/queue.md, "The next step"): the one action a
+    // card or the drawer offers for a stack's accepted work, from its
+    // integration view (queuenext.h's nextStep).
+    function expectOf(next) {
+        const e = {}
+        if (next.expect_commit) e.expect_commit = next.expect_commit
+        if (next.expect_base) e.expect_base = next.expect_base
+        return e
+    }
+    function runNext(stack, next) {
+        if (!next || !next.enabled) return
+        if (next.action === "open_pr" || next.action === "push_to_pr") openStackPr(stack, expectOf(next))
+        else if (next.action === "preview_push") previewPush(stack, next)
+        else if (next.action === "refresh") refreshRemote()
+        else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
+    }
+    function refreshRemote() {
+        say(qsTr("Asking origin and GitHub\u2026"), false)
+        qm.refreshRemote()
+    }
+    // Someone else pushed to the PR's branch: the preview checks
+    // everything and pushes nothing; what it found is shown with Push
+    // anyway, which pushes only if origin still has what it showed.
+    property var confirmPush: null  // {stack, note, expect}
+    function previewPush(stack, next) {
+        if (openingPr) return
+        openingPr = stack
+        const req = Object.assign({ action: "queue_stack_pr", id: stack, preview: true }, expectOf(next))
+        qm.request(req, (ok, res) => {
+            openingPr = ""
+            if (!ok) { confirmPush = null; qm.refreshRemote(); say(String(res), true); return }
+            const expect = expectOf(next)
+            expect.expect_remote = res.remote_head || ""
+            confirmPush = { stack: stack, expect: expect,
+                            note: res.foreign_note || qsTr("Push to PR would move %1 from %2 to %3.")
+                                      .arg(res.pr_branch || "").arg(String(res.remote_head || "").slice(0, 7))
+                                      .arg(String(res.commit || "").slice(0, 7)) }
+        })
+    }
+    function toneOf(t) { return t === "done" ? cDone : t === "needs" ? cNeeds : t === "blocked" ? cBlocked : cSub }
     // The card's PR once Open PR made it: "PR #12 opened", or "PR opened".
     function prOpenedText(r) {
         if (!r || !r.pr_url) return ""
@@ -1343,7 +1393,7 @@ Rectangle {
                                     Text {
                                         objectName: "queueStackPrOpened:" + card.n.id
                                         width: parent.width
-                                        visible: text.length > 0
+                                        visible: text.length > 0 && !card.n.next
                                         text: view.prOpenedText(parent.r)
                                         color: parent.r.pr_current ? view.cDone : view.cBlocked
                                         wrapMode: Text.WordWrap
@@ -1351,6 +1401,17 @@ Rectangle {
                                         font.weight: Font.Medium
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                                         Tap { onTapped: Qt.openUrlExternally(parent.parent.r.pr_url) }
+                                    }
+                                    // Where its accepted work stands, from the integration
+                                    // view: the PR (a tap opens it), the headline, why,
+                                    // what remains, and why no update is offered.
+                                    QueueNext {
+                                        objectName: "queueStackNext:" + card.n.id
+                                        width: parent.width
+                                        visible: !!card.n.next
+                                        qv: view
+                                        unit: card.n.id
+                                        next: card.n.next || null
                                     }
                                     Repeater {
                                         model: card.n.role === "stack_ready" ? (card.n.ready.phases || []) : []
@@ -1444,23 +1505,50 @@ Rectangle {
                                         // Once it has, View PR just opens it; after a
                                         // fix moved the branch, Push to PR updates it.
                                         // Not while its base waits for a PR of its own.
-                                        visible: card.n.role === "stack_ready" && (opened || (!!view.status.gh && !r.pr_waits))
+                                        // With the integration view (card.n.next), its one
+                                        // next step instead: Open PR, Push to PR, Preview
+                                        // update, Refresh or View PR; none where nothing
+                                        // should be pushed (wait, resolve, a merged PR).
+                                        readonly property var nx: card.n.next || null
+                                        visible: card.n.role === "stack_ready" &&
+                                                 (nx ? !!nx.label && !(view.confirmPush && view.confirmPush.stack === card.n.id)
+                                                     : (opened || (!!view.status.gh && !r.pr_waits)))
                                         readonly property var r: card.n.ready || ({})
-                                        readonly property bool opened: !!r.pr_url && !!r.pr_current
+                                        readonly property bool opened: nx ? nx.action === "view_pr" : (!!r.pr_url && !!r.pr_current)
                                         readonly property bool busy: view.openingPr === card.n.id
-                                        enabled: !busy
-                                        text: busy ? qsTr("Opening PR\u2026")
+                                        enabled: !busy && (!nx || !!nx.enabled)
+                                        text: busy ? (nx && nx.action !== "open_pr" ? qsTr("Working\u2026") : qsTr("Opening PR\u2026"))
+                                              : nx ? nx.label
                                               : opened ? qsTr("View PR")
                                               : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR")
                                         primary: !opened; size: 32
-                                        onClicked: opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id)
+                                        onClicked: nx ? view.runNext(card.n.id, nx)
+                                                      : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id)
+                                    }
+                                    // After a preview: what's on origin, and the push
+                                    // that goes only if it's still there.
+                                    QueueButton {
+                                        objectName: "queueStackPushAnyway:" + card.n.id
+                                        qv: view
+                                        visible: !!view.confirmPush && view.confirmPush.stack === card.n.id
+                                        enabled: view.openingPr !== card.n.id
+                                        text: qsTr("Push to PR"); primary: true; size: 32
+                                        onClicked: view.openStackPr(card.n.id, view.confirmPush.expect)
+                                    }
+                                    QueueButton {
+                                        objectName: "queueStackPushCancel:" + card.n.id
+                                        qv: view
+                                        visible: !!view.confirmPush && view.confirmPush.stack === card.n.id
+                                        text: qsTr("Cancel"); size: 32
+                                        onClicked: view.confirmPush = null
                                     }
                                     QueueButton {
                                         objectName: "queueStackDismiss:" + card.n.id
                                         qv: view
                                         visible: card.n.role === "stack_ready"
                                         // With its PR open, the card is done: Close.
-                                        readonly property bool opened: !!(card.n.ready || {}).pr_url && !!(card.n.ready || {}).pr_current
+                                        readonly property bool opened: card.n.next ? card.n.next.action === "view_pr"
+                                            : !!(card.n.ready || {}).pr_url && !!(card.n.ready || {}).pr_current
                                         text: opened ? qsTr("Close") : qsTr("Dismiss"); primary: opened; size: 32
                                         onClicked: view.dismissStack(card.n.id)
                                     }

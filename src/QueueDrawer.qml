@@ -423,6 +423,58 @@ Rectangle {
                 font.pixelSize: drawer.v.px(12)
             }
 
+            // Its stack's (or loose item's) PR: where the accepted work
+            // stands and the one next step, as its card says it
+            // (queue_show's integration; docs/queue.md, "The next step").
+            Column {
+                id: integrationCol
+                objectName: "queueDrawerIntegration"
+                readonly property var integ: (drawer.d.id === drawer.it.id && drawer.d.integration) || null
+                readonly property var nx: integ ? drawer.v.model.nextStep(integ) : null
+                readonly property string unit: integ ? integ.unit : ""
+                visible: !!integ
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: integrationCol.integ && integrationCol.integ.kind === "stack"
+                                ? qsTr("Stack PR · %1").arg(integrationCol.integ.title) : qsTr("PR") }
+                QueueNext {
+                    width: parent.width
+                    qv: drawer.v
+                    unit: integrationCol.unit
+                    next: integrationCol.nx
+                }
+                Flow {
+                    width: parent.width
+                    spacing: drawer.v.px(8)
+                    visible: !drawer.readOnly && !!integrationCol.nx && !!integrationCol.nx.label
+                    QueueButton {
+                        objectName: "queueDrawerNext"
+                        qv: drawer.v
+                        readonly property bool busy: drawer.v.openingPr === integrationCol.unit
+                        readonly property bool confirming: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
+                        visible: !!integrationCol.nx && !!integrationCol.nx.label && !confirming
+                        enabled: !busy && !!integrationCol.nx && !!integrationCol.nx.enabled
+                        text: busy ? qsTr("Working\u2026") : (integrationCol.nx ? integrationCol.nx.label : "")
+                        primary: !!integrationCol.nx && integrationCol.nx.action !== "view_pr"
+                        onClicked: drawer.v.runNext(integrationCol.unit, integrationCol.nx)
+                    }
+                    QueueButton {
+                        objectName: "queueDrawerPushAnyway"
+                        qv: drawer.v
+                        visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
+                        enabled: drawer.v.openingPr !== integrationCol.unit
+                        text: qsTr("Push to PR"); primary: true
+                        onClicked: drawer.v.openStackPr(integrationCol.unit, drawer.v.confirmPush.expect)
+                    }
+                    QueueButton {
+                        qv: drawer.v
+                        visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
+                        text: qsTr("Cancel")
+                        onClicked: drawer.v.confirmPush = null
+                    }
+                }
+            }
+
             // Ready while the runner is paused: it won't start until it runs.
             // (Here too, since in the sidebar the drawer covers the header.)
             Row {

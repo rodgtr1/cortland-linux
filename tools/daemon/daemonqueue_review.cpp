@@ -344,7 +344,7 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
             const QString changed = queue::reviewerChange(headBefore, c.now.head, treeBefore, c.now.tree, c.newCommits, files);
             QJsonObject out;
             if (changed.isEmpty()) {
-                out = queueApplyVerdict(root, *fresh, verdict, text, by);
+                out = queueApplyVerdict(root, *fresh, verdict, text, by, QString(), c.now.head);
             } else {
                 QString reason = changed;
                 reason[0] = reason[0].toUpper();
@@ -358,7 +358,8 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
 }
 
 QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict,
-                                            const QString& text, const QString& by, const QString& forYou) {
+                                            const QString& text, const QString& by, const QString& forYou,
+                                            const QString& head) {
     const QString qdir = queue::queueDir(root);
     const queue::ReviewMode mode = queue::reviewModeOf(item, m_config ? m_config->queueReview() : QString());
     const int maxRounds = m_config ? m_config->queueMaxReviewRounds() : 2;
@@ -429,7 +430,10 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
         if (const QString e = queueSendBackItem(root, item, by, text, resumed); e.isEmpty()) acted = QStringLiteral("sent_back");
         else d = {queue::ReviewAction::ForYou, e};
     } else if (d.action == queue::ReviewAction::Accept) {
-        if (const QString e = queueAcceptItem(root, item, by, text); e.isEmpty()) acted = QStringLiteral("accepted");
+        // The commit reviewed: the branch as the verdict came, which the
+        // reviewer left as its review found it (else it wouldn't be acted on).
+        if (const QString e = queueAcceptItem(root, item, by, text, head.isEmpty() ? item.reviewHead : head); e.isEmpty())
+            acted = QStringLiteral("accepted");
         else d = {queue::ReviewAction::ForYou, e};
     }
     const QString workerPane = t && t->worker(item.workerId) ? t->worker(item.workerId)->paneId : QString();

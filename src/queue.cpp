@@ -1,4 +1,5 @@
 #include "queue.h"
+#include "queuenext.h"
 
 #include "taskboard.h"
 
@@ -46,16 +47,17 @@ const QStringList kItemKeys = {
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
-    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_url"),
-    QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
+    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("accepted_commit"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_url"),
+    QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"), QStringLiteral("published_commit"), QStringLiteral("published_at"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
     QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
     QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
-                                QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"),
-                                QStringLiteral("lead_workspace")};
+                                QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
+                                QStringLiteral("published_commit"), QStringLiteral("published_at"), QStringLiteral("lead"),
+                                QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace")};
 // What a phase of a stack plan may set under its heading.
 const QStringList kPhaseKeys = {QStringLiteral("worker"),  QStringLiteral("done_when"),  QStringLiteral("after_mode"),
                                 QStringLiteral("timeout"), QStringLiteral("budget_usd"), QStringLiteral("sandbox"),
@@ -287,6 +289,10 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("pr_dismissed")) it.prDismissed = v;
     else if (key == QLatin1String("pr_url")) it.prUrl = v;
     else if (key == QLatin1String("pr_branch")) it.prBranch = v;
+    else if (key == QLatin1String("pr_pushed")) it.prPushed = v;
+    else if (key == QLatin1String("accepted_commit")) it.acceptedCommit = v;
+    else if (key == QLatin1String("published_commit")) it.publishedCommit = v;
+    else if (key == QLatin1String("published_at")) it.publishedAt = v;
     else if (key == QLatin1String("lead")) it.lead = v;
     else if (key == QLatin1String("lead_conversation")) it.leadConversation = v;
     else if (key == QLatin1String("lead_workspace")) it.leadWorkspace = v;
@@ -354,6 +360,10 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("pr_dismissed")) return formatString(it.prDismissed);
     if (key == QLatin1String("pr_url")) return formatString(it.prUrl);
     if (key == QLatin1String("pr_branch")) return formatString(it.prBranch);
+    if (key == QLatin1String("pr_pushed")) return formatString(it.prPushed);
+    if (key == QLatin1String("accepted_commit")) return formatString(it.acceptedCommit);
+    if (key == QLatin1String("published_commit")) return formatString(it.publishedCommit);
+    if (key == QLatin1String("published_at")) return formatString(it.publishedAt);
     if (key == QLatin1String("lead")) return formatString(it.lead);
     if (key == QLatin1String("lead_conversation")) return formatString(it.leadConversation);
     if (key == QLatin1String("lead_workspace")) return formatString(it.leadWorkspace);
@@ -513,7 +523,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.reviewPending.isEmpty() || !it.reviewStarted.isEmpty() ||
                          it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
-                         !it.acceptedBy.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
+                         !it.acceptedBy.isEmpty() || !it.acceptedCommit.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
                          !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
                          !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted ||
@@ -530,6 +540,12 @@ QStringList limitAgentItem(Item& it) {
     it.prUrl.clear();
     drop("pr_branch", !it.prBranch.isEmpty());
     it.prBranch.clear();
+    drop("pr_pushed", !it.prPushed.isEmpty());
+    it.prPushed.clear();
+    drop("published_commit", !it.publishedCommit.isEmpty());
+    it.publishedCommit.clear();
+    drop("published_at", !it.publishedAt.isEmpty());
+    it.publishedAt.clear();
     return dropped;
 }
 
@@ -728,6 +744,9 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.reviewHead.clear();
         it.reviewTree.clear();
         it.acceptedBy.clear();
+        // What was accepted belonged to the run a retry replaces: the next
+        // accept records its own (published_* stay: they say what origin got).
+        it.acceptedCommit.clear();
         it.leadAsked.clear();
         it.leadNote.clear();
         it.workerConversation.clear();
@@ -813,6 +832,9 @@ std::optional<Stack> parseStackFile(const QString& text, const QString& id, QStr
         else if (f.key == QLatin1String("dismissed")) st.dismissed = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("pr_url")) st.prUrl = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("pr_branch")) st.prBranch = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("pr_pushed")) st.prPushed = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("published_commit")) st.publishedCommit = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("published_at")) st.publishedAt = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead")) st.lead = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead_conversation")) st.leadConversation = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead_workspace")) st.leadWorkspace = unquote(valueOf(f.raw));
@@ -827,6 +849,9 @@ QString renderStack(const Stack& st) {
         if (k == QLatin1String("dismissed")) return formatString(s.dismissed);
         if (k == QLatin1String("pr_url")) return formatString(s.prUrl);
         if (k == QLatin1String("pr_branch")) return formatString(s.prBranch);
+        if (k == QLatin1String("pr_pushed")) return formatString(s.prPushed);
+        if (k == QLatin1String("published_commit")) return formatString(s.publishedCommit);
+        if (k == QLatin1String("published_at")) return formatString(s.publishedAt);
         if (k == QLatin1String("lead")) return formatString(s.lead);
         if (k == QLatin1String("lead_conversation")) return formatString(s.leadConversation);
         if (k == QLatin1String("lead_workspace")) return formatString(s.leadWorkspace);
@@ -838,6 +863,9 @@ QString renderStack(const Stack& st) {
         else if (k == QLatin1String("dismissed")) tmp.dismissed = unquote(valueOf(raw));
         else if (k == QLatin1String("pr_url")) tmp.prUrl = unquote(valueOf(raw));
         else if (k == QLatin1String("pr_branch")) tmp.prBranch = unquote(valueOf(raw));
+        else if (k == QLatin1String("pr_pushed")) tmp.prPushed = unquote(valueOf(raw));
+        else if (k == QLatin1String("published_commit")) tmp.publishedCommit = unquote(valueOf(raw));
+        else if (k == QLatin1String("published_at")) tmp.publishedAt = unquote(valueOf(raw));
         else if (k == QLatin1String("lead")) tmp.lead = unquote(valueOf(raw));
         else if (k == QLatin1String("lead_conversation")) tmp.leadConversation = unquote(valueOf(raw));
         else if (k == QLatin1String("lead_workspace")) tmp.leadWorkspace = unquote(valueOf(raw));
@@ -1462,7 +1490,10 @@ QJsonObject toJson(const Item& it, bool body) {
     put("verdict_text", it.verdictText);
     if (!it.followups.isEmpty()) o[QStringLiteral("followups")] = QJsonArray::fromStringList(it.followups);
     put("accepted_by", it.acceptedBy);
+    put("accepted_commit", it.acceptedCommit);
     put("pr_url", it.prUrl);
+    put("published_commit", it.publishedCommit);
+    put("published_at", it.publishedAt);
     put("lead", leadOf(it));
     if (!leadOf(it).isEmpty()) put("lead_conversation", it.leadConversation);
     if (it.state == State::Blocked) {
@@ -1799,6 +1830,19 @@ QString withoutPhase(const QString& title) {
 
 // ---- Stack ready ----
 
+namespace {
+// Whether the recorded PR has what the card would publish. By commit when
+// both are known: the commit Cortland confirmed origin's head has, and the
+// one accepted now; a branch name alone can't tell new commits under the
+// same name. A record from before commits were kept counts only while the
+// card has no accepted commit either (a legacy card, compared by name).
+bool prIsCurrent(const StackReady& r, const QString& pushedBranch) {
+    if (r.prUrl.isEmpty()) return false;
+    if (!r.publishedCommit.isEmpty() || !r.commit.isEmpty()) return r.publishedCommit == r.commit;
+    return pushedBranch == r.branch;
+}
+}  // namespace
+
 StackReady stackReady(const Stack& stack, const QList<Item>& items, const QString& defaultBranch) {
     StackReady r;
     QHash<QString, const Item*> byId;
@@ -1836,11 +1880,16 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     if (!allDone || fixInLine || !newest) return r;
     r.ready = true;
     r.branch = newest->branch;
+    r.commitOf = newest->id;
+    r.commit = newest->acceptedCommit;
+    for (const Item* it : chain)
+        if (it->state == State::Done && !it->acceptedCommit.isEmpty()) r.accepted.insert(it->id, it->acceptedCommit);
     const Item* first = byId.value(r.phases.first());
     r.base = first->base.isEmpty() ? defaultBranch : first->base;
     r.dismissed = !stack.dismissed.isEmpty() && stack.dismissed == r.branch;
     r.prUrl = stack.prUrl;
-    r.prCurrent = !stack.prUrl.isEmpty() && stack.prBranch == r.branch;
+    r.publishedCommit = stack.publishedCommit;
+    r.prCurrent = prIsCurrent(r, stack.prPushed.isEmpty() ? stack.prBranch : stack.prPushed);
     return r;
 }
 
@@ -1860,10 +1909,17 @@ StackReady looseReady(const Item& item, const QList<Item>& items, const QString&
     if (fixInLine) return r;
     r.ready = true;
     r.branch = newest->branch;
+    r.commitOf = newest->id;
+    r.commit = newest->acceptedCommit;
+    if (!item.acceptedCommit.isEmpty()) r.accepted.insert(item.id, item.acceptedCommit);
+    for (const QString& f : r.fixes)
+        for (const Item& it : items)
+            if (it.id == f && it.state == State::Done && !it.acceptedCommit.isEmpty()) r.accepted.insert(f, it.acceptedCommit);
     r.base = item.base.isEmpty() ? defaultBranch : item.base;
     r.dismissed = !item.prDismissed.isEmpty() && item.prDismissed == r.branch;
     r.prUrl = item.prUrl;
-    r.prCurrent = !item.prUrl.isEmpty() && item.prBranch == r.branch;
+    r.publishedCommit = item.publishedCommit;
+    r.prCurrent = prIsCurrent(r, item.prPushed.isEmpty() ? item.prBranch : item.prPushed);
     return r;
 }
 
@@ -1975,6 +2031,7 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         put("verdict_text", it->verdictText);
         put("review_model", it->reviewModel);
         put("accepted_by", it->acceptedBy);
+        put("accepted_commit", it->acceptedCommit);
         put("finished", it->finished);
         phases << o;
         if (it->worktreeNote == QLatin1String(kUncommittedNote))
@@ -1987,12 +2044,14 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         if (it->worktreeNote == QLatin1String(kUncommittedNote))
             uncommitted << QJsonObject{{QStringLiteral("id"), id},
                                        {QStringLiteral("label"), QStringLiteral("Fix · %1").arg(it->title)}};
-        fixes << QJsonObject{{QStringLiteral("id"), id},
-                             {QStringLiteral("title"), it->title},
-                             {QStringLiteral("state"), stateName(it->state)},
-                             {QStringLiteral("fix_of"), it->fixOf},
-                             {QStringLiteral("from_review"), fromReview.contains(id)},
-                             {QStringLiteral("open"), r.openFixes.contains(id)}};
+        QJsonObject f{{QStringLiteral("id"), id},
+                      {QStringLiteral("title"), it->title},
+                      {QStringLiteral("state"), stateName(it->state)},
+                      {QStringLiteral("fix_of"), it->fixOf},
+                      {QStringLiteral("from_review"), fromReview.contains(id)},
+                      {QStringLiteral("open"), r.openFixes.contains(id)}};
+        if (!it->acceptedCommit.isEmpty()) f[QStringLiteral("accepted_commit")] = it->acceptedCommit;
+        fixes << f;
     }
     QJsonObject out{{QStringLiteral("branch"), r.branch},
                     {QStringLiteral("base"), r.base},
@@ -2003,9 +2062,13 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
                     {QStringLiteral("uncommitted"), uncommitted}};
     // The PR Open PR opened: its URL and number, and whether it has the
     // branch as it is now (false once a fix is accepted after it).
+    // The commit a PR gets: the accepted commit of the item whose branch
+    // it is (empty: none was recorded, so Open PR refuses).
+    if (!r.commit.isEmpty()) out[QStringLiteral("commit")] = r.commit;
     if (!r.prUrl.isEmpty()) {
         out[QStringLiteral("pr_url")] = r.prUrl;
         out[QStringLiteral("pr_current")] = r.prCurrent;
+        if (!r.publishedCommit.isEmpty()) out[QStringLiteral("published_commit")] = r.publishedCommit;
         if (const int n = prNumber(r.prUrl)) out[QStringLiteral("pr_number")] = n;
     }
     return out;
@@ -2060,6 +2123,465 @@ QString stackPrBody(const Stack& stack, const StackReady& r, const QList<Item>& 
     return out.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }
 
+// ---- Integration ----
+
+std::optional<IntegrationUnit> stackUnit(const Stack& stack, const QList<Item>& items, const QString& defaultBranch) {
+    QHash<QString, const Item*> byId;
+    for (const Item& it : items) byId.insert(it.id, &it);
+    // In the stack's order, as its card (stackReady) has them.
+    QList<const Item*> chain;
+    for (const QString& id : stack.items)
+        if (const Item* it = byId.value(id); it && it->stack == stack.id) chain << it;
+    for (const Item* it : panelOrder(items))
+        if (it->stack == stack.id && !chain.contains(it)) chain << it;
+    IntegrationUnit u;
+    u.id = stack.id;
+    u.title = stack.title;
+    for (const Item* it : chain) {
+        if (it->state == State::Dropped) continue;
+        const Item* of = byId.value(it->fixOf);
+        (of && of->stack == stack.id ? u.fixes : u.phases) << it->id;
+        u.order << it->id;
+    }
+    if (u.order.isEmpty()) return std::nullopt;
+    if (!u.phases.isEmpty()) {
+        const Item* first = byId.value(u.phases.first());
+        u.base = first->base.isEmpty() ? defaultBranch : first->base;
+    } else {
+        u.base = defaultBranch;
+    }
+    u.prUrl = stack.prUrl;
+    u.prBranch = stack.prBranch;
+    u.publishedCommit = stack.publishedCommit;
+    u.publishedAt = stack.publishedAt;
+    return u;
+}
+
+QString unitIdOf(const Item& item, const QList<Item>& items) {
+    QHash<QString, const Item*> byId;
+    for (const Item& it : items) byId.insert(it.id, &it);
+    const Item* cur = &item;
+    QSet<QString> seen;
+    while (cur && !seen.contains(cur->id)) {
+        seen.insert(cur->id);
+        if (!cur->stack.isEmpty()) return cur->stack;
+        if (cur->fixOf.isEmpty()) return cur->id;
+        const Item* of = byId.value(cur->fixOf);
+        if (!of) return {};
+        cur = of;
+    }
+    return {};
+}
+
+std::optional<IntegrationUnit> looseUnit(const Item& item, const QList<Item>& items, const QString& defaultBranch) {
+    if (!item.stack.isEmpty() || !item.fixOf.isEmpty()) return std::nullopt;
+    IntegrationUnit u;
+    u.id = item.id;
+    u.loose = true;
+    u.title = item.title;
+    u.phases << item.id;
+    u.order << item.id;
+    // Every fix of it, a fix of a fix included: none is ever left out.
+    for (const Item* it : panelOrder(items)) {
+        if (it->id == item.id || it->state == State::Dropped || it->fixOf.isEmpty() || !it->stack.isEmpty()) continue;
+        if (unitIdOf(*it, items) != item.id) continue;
+        u.fixes << it->id;
+        u.order << it->id;
+    }
+    u.base = item.base.isEmpty() ? defaultBranch : item.base;
+    u.prUrl = item.prUrl;
+    u.prBranch = item.prBranch;
+    u.publishedCommit = item.publishedCommit;
+    u.publishedAt = item.publishedAt;
+    return u;
+}
+
+RemotePr remotePrFromJson(const QByteArray& json, qint64 at) {
+    RemotePr p;
+    p.asked = true;
+    p.at = at;
+    QJsonParseError err;
+    const QJsonObject o = QJsonDocument::fromJson(json, &err).object();
+    if (err.error != QJsonParseError::NoError || o.value(QStringLiteral("number")).toInt() <= 0) {
+        p.error = QStringLiteral("gh's answer wasn't a pull request");
+        return p;
+    }
+    p.ok = true;
+    p.url = o.value(QStringLiteral("url")).toString();
+    p.number = o.value(QStringLiteral("number")).toInt();
+    p.state = o.value(QStringLiteral("state")).toString().toUpper();
+    p.headRefName = o.value(QStringLiteral("headRefName")).toString();
+    p.headRefOid = o.value(QStringLiteral("headRefOid")).toString();
+    p.baseRefName = o.value(QStringLiteral("baseRefName")).toString();
+    p.crossRepository = o.value(QStringLiteral("isCrossRepository")).toBool();
+    return p;
+}
+
+RemoteHeads remoteHeadsFrom(const QString& lsRemote, qint64 at) {
+    RemoteHeads h;
+    h.asked = true;
+    h.ok = true;
+    h.at = at;
+    for (const QString& line : lsRemote.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const QString sha = line.section(QLatin1Char('\t'), 0, 0).trimmed();
+        const QString ref = line.section(QLatin1Char('\t'), 1).trimmed();
+        if (sha.isEmpty() || !ref.startsWith(QLatin1String("refs/heads/"))) continue;
+        h.heads.insert(ref.mid(11), sha);
+    }
+    return h;
+}
+
+namespace {
+
+// fresh | stale | missing (never asked) | offline (couldn't ask)
+QString lookState(const RemoteLook& l, qint64 now, qint64 freshMs) {
+    if (!l.asked) return QStringLiteral("missing");
+    if (!l.ok) return QStringLiteral("offline");
+    if (now - l.at > freshMs) return QStringLiteral("stale");
+    return QStringLiteral("fresh");
+}
+int lookBadness(const QString& s) {
+    if (s == QLatin1String("offline")) return 3;
+    if (s == QLatin1String("missing")) return 2;
+    if (s == QLatin1String("stale")) return 1;
+    return 0;
+}
+QString sha7(const QString& s) { return s.isEmpty() ? QStringLiteral("nothing") : s.left(7); }
+QString isoAt(qint64 ms) {
+    return QDateTime::fromMSecsSinceEpoch(ms).toUTC().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"));
+}
+QString normUrl(QString u) {
+    u = u.trimmed();
+    while (u.endsWith(QLatin1Char('/'))) u.chop(1);
+    return u;
+}
+
+}  // namespace
+
+QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, const IntegrationFacts& f) {
+    QHash<QString, const Item*> byId;
+    for (const Item& it : items) byId.insert(it.id, &it);
+    const QSet<QString> fixSet(u.fixes.cbegin(), u.fixes.cend());
+    QJsonObject out{{QStringLiteral("unit"), u.id},
+                    {QStringLiteral("kind"), u.loose ? QStringLiteral("loose") : QStringLiteral("stack")},
+                    {QStringLiteral("title"), u.title}};
+    auto contains = [&](const QString& a, const QString& b) -> std::optional<bool> {
+        if (a.isEmpty() || b.isEmpty()) return false;
+        if (a == b) return true;
+        if (!f.contains) return std::nullopt;
+        return f.contains(a, b);
+    };
+
+    // What was accepted: the newest accepted item's commit, as Open PR
+    // would publish it.
+    const Item* newest = nullptr;
+    for (const QString& id : u.order)
+        if (const Item* it = byId.value(id); it && it->state == State::Done && !it->branch.isEmpty()) newest = it;
+    if (newest) {
+        QJsonObject a{{QStringLiteral("item"), newest->id}, {QStringLiteral("branch"), newest->branch}};
+        if (!newest->acceptedCommit.isEmpty()) a[QStringLiteral("commit")] = newest->acceptedCommit;
+        out[QStringLiteral("accepted")] = a;
+    }
+    const QString acceptedCommit = newest ? newest->acceptedCommit : QString();
+    if (!u.publishedCommit.isEmpty()) {
+        QJsonObject p{{QStringLiteral("commit"), u.publishedCommit}};
+        if (!u.publishedAt.isEmpty()) p[QStringLiteral("at")] = u.publishedAt;
+        out[QStringLiteral("published")] = p;
+    }
+
+    // The evidence: what origin and GitHub said, and how long ago.
+    const bool hasPr = !u.prUrl.isEmpty();
+    const int number = prNumber(u.prUrl);
+    const QString originState = lookState(f.heads, f.now, f.freshMs);
+    // A merged PR's answer never changes: it doesn't go stale.
+    const QString githubState = !hasPr ? QString()
+                                : f.pr.ok && f.pr.state == QLatin1String("MERGED") && !f.pr.headRefOid.isEmpty()
+                                    ? QStringLiteral("fresh")
+                                                                                   : lookState(f.pr, f.now, f.freshMs);
+    QString evState = originState;
+    if (hasPr && lookBadness(githubState) > lookBadness(evState)) evState = githubState;
+    {
+        QJsonObject ev{{QStringLiteral("state"), evState}, {QStringLiteral("origin"), originState}};
+        if (hasPr) ev[QStringLiteral("github")] = githubState;
+        qint64 oldest = 0;
+        for (const RemoteLook* l : {static_cast<const RemoteLook*>(&f.heads), static_cast<const RemoteLook*>(&f.pr)}) {
+            if (l == &f.pr && !hasPr) continue;
+            if (l->asked && (!oldest || l->at < oldest)) oldest = l->at;
+        }
+        if (oldest) {
+            ev[QStringLiteral("checked_at")] = isoAt(oldest);
+            ev[QStringLiteral("age_secs")] = double(qMax<qint64>(0, (f.now - oldest) / 1000));
+        }
+        QString error = f.heads.asked && !f.heads.ok ? f.heads.error : QString();
+        if (error.isEmpty() && hasPr && f.pr.asked && !f.pr.ok) error = f.pr.error;
+        if (!error.isEmpty()) ev[QStringLiteral("error")] = error;
+        ev[QStringLiteral("complete")] = evState == QLatin1String("fresh");
+        out[QStringLiteral("evidence")] = ev;
+    }
+
+    // The PR: Cortland's record, and GitHub's answer when it has one.
+    if (hasPr) {
+        QJsonObject p{{QStringLiteral("url"), u.prUrl}, {QStringLiteral("branch"), u.prBranch}};
+        if (number) p[QStringLiteral("number")] = number;
+        if (f.pr.ok) {
+            p[QStringLiteral("state")] = f.pr.state;
+            if (!f.pr.baseRefName.isEmpty()) p[QStringLiteral("base")] = f.pr.baseRefName;
+            if (!f.pr.headRefName.isEmpty()) p[QStringLiteral("head_branch")] = f.pr.headRefName;
+            if (!f.pr.headRefOid.isEmpty()) p[QStringLiteral("head")] = f.pr.headRefOid;
+        }
+        out[QStringLiteral("pr")] = p;
+    }
+    {
+        QJsonObject b{{QStringLiteral("branch"), u.base}};
+        if (!f.onto.onto.isEmpty()) b[QStringLiteral("onto")] = f.onto.onto;
+        if (!f.onto.waits.isEmpty()) b[QStringLiteral("waits")] = f.onto.waits;
+        if (!f.onto.note.isEmpty()) b[QStringLiteral("note")] = f.onto.note;
+        out[QStringLiteral("base")] = b;
+    }
+    {
+        QJsonObject t{{QStringLiteral("branch"), f.defaultBranch}};
+        if (!f.targetLocal.isEmpty()) t[QStringLiteral("local")] = f.targetLocal;
+        if (f.heads.ok && f.heads.heads.contains(f.defaultBranch)) t[QStringLiteral("head")] = f.heads.heads.value(f.defaultBranch);
+        out[QStringLiteral("target")] = t;
+    }
+    const QString remoteHead = f.heads.ok ? f.heads.heads.value(u.prBranch) : QString();
+    if (hasPr && f.heads.ok && !u.prBranch.isEmpty())
+        out[QStringLiteral("remote_head")] = remoteHead;  // empty: origin has no such branch
+
+    // Where each item's accepted commit is: merged (in the default branch,
+    // or in what a merged PR had), on the PR (origin's head branch has it),
+    // published (by Cortland's record, while the evidence isn't fresh), no,
+    // or unknown. Never trusted from a name: always by commit.
+    QStringList mergedTargets;
+    if (!f.targetLocal.isEmpty()) mergedTargets << f.targetLocal;
+    if (f.heads.ok && !f.heads.heads.value(f.defaultBranch).isEmpty()) mergedTargets << f.heads.heads.value(f.defaultBranch);
+    const QString prMergedHead = hasPr && githubState == QLatin1String("fresh") && f.pr.state == QLatin1String("MERGED")
+                                     ? f.pr.headRefOid
+                                     : QString();
+    const bool headFresh = hasPr && originState == QLatin1String("fresh");
+    // A PR GitHub says is closed or merged holds nothing any more by being
+    // on origin or published: only merged proof counts for it.
+    const bool prOpen = hasPr && (githubState != QLatin1String("fresh") || f.pr.state == QLatin1String("OPEN"));
+    auto anyHas = [&](const QString& c, const QStringList& targets) -> std::optional<bool> {
+        bool unknown = false;
+        for (const QString& t : targets) {
+            const std::optional<bool> r = contains(c, t);
+            if (r && *r) return true;
+            if (!r) unknown = true;
+        }
+        if (unknown) return std::nullopt;
+        return false;
+    };
+    QJsonArray itemsOut, outstanding;
+    QStringList notIn, unknownIn, missingCommit, mergedIds;
+    QString firstOpenPhase, inLineFix, draftFix;
+    bool allMerged = true, anyDone = false;
+    for (const QString& id : u.order) {
+        const Item* it = byId.value(id);
+        if (!it) continue;
+        const bool fix = fixSet.contains(id);
+        QJsonObject o{{QStringLiteral("id"), id},
+                      {QStringLiteral("kind"), fix ? QStringLiteral("fix") : QStringLiteral("phase")},
+                      {QStringLiteral("title"), it->title},
+                      {QStringLiteral("state"), stateName(it->state)}};
+        if (!it->acceptedCommit.isEmpty()) o[QStringLiteral("accepted_commit")] = it->acceptedCommit;
+        QString where, why;
+        if (it->state != State::Done) {
+            where = QStringLiteral("not_accepted");
+            why = it->state == State::Draft ? QStringLiteral("a draft, not marked ready")
+                                            : QStringLiteral("not accepted yet (%1)").arg(stateName(it->state));
+            if (!fix && firstOpenPhase.isEmpty()) firstOpenPhase = id;
+            if (fix && it->state != State::Draft && inLineFix.isEmpty()) inLineFix = id;
+            if (fix && it->state == State::Draft && draftFix.isEmpty()) draftFix = id;
+        } else {
+            anyDone = true;
+            const QString c = it->acceptedCommit;
+            // What the PR had (merged) or has (origin's head) that this
+            // repository lacks leaves it unknown. origin's default branch
+            // ahead of what was fetched doesn't: that only misses a merge.
+            bool unknown = false;
+            auto yes = [&](const std::optional<bool>& r) {
+                if (!r) unknown = true;
+                return r && *r;
+            };
+            const std::optional<bool> inTarget = anyHas(c, mergedTargets);
+            if (c.isEmpty()) {
+                where = QStringLiteral("unknown");
+                why = QStringLiteral("no record of which commit was accepted");
+                missingCommit << id;
+            } else if (inTarget && *inTarget) {
+                where = QStringLiteral("merged");
+            } else if (!prMergedHead.isEmpty() && yes(contains(c, prMergedHead))) {
+                where = QStringLiteral("merged");
+                why = QStringLiteral("in %1, merged").arg(number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("the PR"));
+            } else if (prOpen && headFresh && !remoteHead.isEmpty() && yes(contains(c, remoteHead))) {
+                where = QStringLiteral("on_pr");
+            } else if (prOpen && !headFresh && contains(c, u.publishedCommit).value_or(false)) {
+                where = QStringLiteral("published");
+                why = QStringLiteral("by Cortland's record; origin not checked since");
+            } else if (unknown) {
+                where = QStringLiteral("unknown");
+                why = QStringLiteral("can't tell: this repository doesn't have the PR's commit to compare with");
+            } else {
+                where = QStringLiteral("no");
+            }
+            if (where != QLatin1String("merged")) allMerged = false;
+            else mergedIds << id;
+            if (where == QLatin1String("no")) notIn << id;
+            if (where == QLatin1String("unknown") && !c.isEmpty()) unknownIn << id;
+        }
+        o[QStringLiteral("in")] = where;
+        if (!why.isEmpty()) o[QStringLiteral("why")] = why;
+        itemsOut << o;
+        if (where != QLatin1String("merged") && where != QLatin1String("on_pr") && where != QLatin1String("published"))
+            outstanding << o;
+    }
+    out[QStringLiteral("items")] = itemsOut;
+    out[QStringLiteral("outstanding")] = outstanding;
+
+    auto set = [&](const QString& status, const QString& reason, const QString& next) {
+        out[QStringLiteral("status")] = status;
+        out[QStringLiteral("reason")] = reason;
+        out[QStringLiteral("next_action")] = next;
+        return out;
+    };
+    auto titled = [&](const QString& id) {
+        const Item* it = byId.value(id);
+        return it && !it->title.isEmpty() ? QStringLiteral("%1 (%2)").arg(id, it->title) : id;
+    };
+    const QString prName = number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("the PR");
+    const QStringList missing = notIn + unknownIn;
+
+    if (!firstOpenPhase.isEmpty())
+        return set(QStringLiteral("in_progress"),
+                   QStringLiteral("%1 is %2").arg(titled(firstOpenPhase), stateName(byId.value(firstOpenPhase)->state)),
+                   QStringLiteral("wait"));
+    if (!anyDone) return set(QStringLiteral("in_progress"), QStringLiteral("Nothing is accepted yet"), QStringLiteral("wait"));
+    if (!missingCommit.isEmpty())
+        return set(QStringLiteral("unknown"),
+                   QStringLiteral("Cortland has no record of which commit %1 was accepted at (accepted before accepted "
+                                  "commits were kept, or its branch couldn't be read then): retry it")
+                       .arg(missingCommit.join(QStringLiteral(", "))),
+                   QStringLiteral("retry"));
+    if (allMerged) {
+        if (!inLineFix.isEmpty())
+            return set(QStringLiteral("in_progress"),
+                       QStringLiteral("Everything accepted is in %1; fix %2 is %3: once accepted, it needs a new PR")
+                           .arg(f.defaultBranch, titled(inLineFix), stateName(byId.value(inLineFix)->state)),
+                       QStringLiteral("wait"));
+        QString reason = QStringLiteral("Everything accepted is in %1").arg(f.defaultBranch);
+        if (!prMergedHead.isEmpty()) reason += QStringLiteral(" (%1 was merged)").arg(prName);
+        if (!draftFix.isEmpty()) reason += QStringLiteral("; fix %1 is a draft, not marked ready").arg(titled(draftFix));
+        return set(QStringLiteral("merged"), reason, QStringLiteral("none"));
+    }
+    if (!inLineFix.isEmpty())
+        return set(QStringLiteral("in_progress"),
+                   QStringLiteral("Fix %1 is %2: it isn't accepted yet%3")
+                       .arg(titled(inLineFix), stateName(byId.value(inLineFix)->state),
+                            hasPr ? QStringLiteral(" (%1 will need it)").arg(prName) : QString()),
+                   QStringLiteral("wait"));
+    if (!hasPr) {
+        if (!f.onto.waits.isEmpty()) return set(QStringLiteral("waiting"), f.onto.waits, QStringLiteral("wait"));
+        return set(QStringLiteral("not_published"),
+                   QStringLiteral("%1 (accepted %2) isn't on a PR yet: Open PR publishes it onto %3")
+                       .arg(newest ? newest->branch : QString(), sha7(acceptedCommit),
+                            f.onto.onto.isEmpty() ? f.defaultBranch : f.onto.onto),
+                   QStringLiteral("open_pr"));
+    }
+    // A recorded PR: only fresh answers tell what it has. GitHub's first
+    // (a merged PR's answer never goes stale), then, for an open PR, origin's.
+    auto notKnown = [&](const QString& state, const QString& who, const QString& error, qint64 at) {
+        QString reason;
+        if (state == QLatin1String("offline")) {
+            QString why = error.trimmed();
+            while (why.endsWith(QLatin1Char('.'))) why.chop(1);
+            reason = QStringLiteral("Couldn't ask %1 about %2: %3. What it has is unknown").arg(who, prName, why);
+        }
+        else if (state == QLatin1String("missing"))
+            reason = QStringLiteral("%1 hasn't been checked yet: what it has is unknown").arg(prName);
+        else
+            reason = QStringLiteral("%1 was last checked %2 min ago: what it has now is unknown")
+                         .arg(prName)
+                         .arg(qMax<qint64>(0, f.now - at) / 60000);
+        if (!missing.isEmpty())
+            reason += QStringLiteral(". By Cortland's record it has %1, without %2")
+                          .arg(sha7(u.publishedCommit), missing.join(QStringLiteral(", ")));
+        return set(QStringLiteral("unknown"), reason, QStringLiteral("refresh"));
+    };
+    if (githubState != QLatin1String("fresh")) return notKnown(githubState, QStringLiteral("GitHub"), f.pr.error, f.pr.at);
+    if (normUrl(f.pr.url) != normUrl(u.prUrl) || f.pr.number != number)
+        return set(QStringLiteral("diverged"),
+                   QStringLiteral("GitHub's answer for %1 is another pull request (%2)").arg(prName, f.pr.url),
+                   QStringLiteral("resolve"));
+    if (f.pr.state == QLatin1String("CLOSED"))
+        return set(QStringLiteral("closed"),
+                   QStringLiteral("%1 was closed without merging: %2 isn't merged").arg(prName, missing.join(QStringLiteral(", "))),
+                   QStringLiteral("resolve"));
+    if (f.pr.state == QLatin1String("MERGED")) {
+        // A squash merge leaves no ancestry: only the commit the PR had
+        // when it merged says what went in.
+        if (f.pr.headRefOid.isEmpty())
+            return set(QStringLiteral("unknown"),
+                       QStringLiteral("%1 was merged, but GitHub didn't say which commit it had: can't tell whether %2 "
+                                      "is in it")
+                           .arg(prName, missing.join(QStringLiteral(", "))),
+                       QStringLiteral("refresh"));
+        if (!unknownIn.isEmpty())
+            return set(QStringLiteral("unknown"),
+                       QStringLiteral("%1 was merged at %2, which this repository doesn't have: fetch origin to tell "
+                                      "whether %3 is in it")
+                           .arg(prName, sha7(f.pr.headRefOid), unknownIn.join(QStringLiteral(", "))),
+                       QStringLiteral("resolve"));
+        return set(QStringLiteral("outstanding"),
+                   QStringLiteral("%1 was merged without %2: it needs a new PR").arg(prName, notIn.join(QStringLiteral(", "))),
+                   QStringLiteral("open_new_pr"));
+    }
+    if (originState != QLatin1String("fresh")) return notKnown(originState, QStringLiteral("origin"), f.heads.error, f.heads.at);
+    if (f.pr.headRefName != u.prBranch || f.pr.crossRepository)
+        return set(QStringLiteral("diverged"),
+                   QStringLiteral("%1's head is %2 now, not %3 on origin").arg(prName, f.pr.headRefName, u.prBranch),
+                   QStringLiteral("resolve"));
+    if (!f.onto.onto.isEmpty() && f.pr.baseRefName != f.onto.onto)
+        return set(QStringLiteral("diverged"),
+                   QStringLiteral("%1 goes onto %2, not %3: its base changed").arg(prName, f.pr.baseRefName, f.onto.onto),
+                   QStringLiteral("resolve"));
+    if (remoteHead.isEmpty())
+        return set(QStringLiteral("diverged"), QStringLiteral("origin has no %1 (%2's head branch)").arg(u.prBranch, prName),
+                   QStringLiteral("resolve"));
+    const bool external = !u.publishedCommit.isEmpty() && remoteHead != u.publishedCommit;
+    if (external) out[QStringLiteral("external_push")] = true;
+    if (missing.isEmpty()) {
+        if (remoteHead == acceptedCommit)
+            return set(QStringLiteral("published"), QStringLiteral("%1 has %2, everything accepted").arg(prName, sha7(acceptedCommit)),
+                       QStringLiteral("none"));
+        // More than was accepted is on it.
+        return set(QStringLiteral("diverged"),
+                   QStringLiteral("origin's %1 is at %2, with commits that weren't accepted (pushed from elsewhere; "
+                                  "accepted: %3)")
+                       .arg(u.prBranch, sha7(remoteHead), sha7(acceptedCommit)),
+                   QStringLiteral("resolve"));
+    }
+    const std::optional<bool> forward = contains(remoteHead, acceptedCommit);
+    if (!forward)
+        return set(QStringLiteral("unknown"),
+                   QStringLiteral("origin's %1 is at %2, which this repository doesn't have (pushed from elsewhere?): "
+                                  "fetch origin to tell")
+                       .arg(u.prBranch, sha7(remoteHead)),
+                   QStringLiteral("resolve"));
+    if (!*forward)
+        return set(QStringLiteral("diverged"),
+                   QStringLiteral("origin's %1 (%2) has commits the accepted %3 doesn't: pushed from elsewhere")
+                       .arg(u.prBranch, sha7(remoteHead), sha7(acceptedCommit)),
+                   QStringLiteral("resolve"));
+    QString reason = QStringLiteral("%1 has %2; %3 accepted since isn't on it: Push to PR moves it to %4")
+                         .arg(prName, sha7(remoteHead), missing.join(QStringLiteral(", ")), sha7(acceptedCommit));
+    if (external)
+        reason += QStringLiteral(". origin's %1 is at %2, not %3 where Cortland published it: someone else pushed (it's in "
+                                 "the accepted commit), so preview the update first")
+                      .arg(u.prBranch, sha7(remoteHead), sha7(u.publishedCommit));
+    return set(QStringLiteral("outstanding"), reason, QStringLiteral("push_to_pr"));
+}
+
 namespace {
 // An item's ISO time, with or without milliseconds.
 QDateTime isoTime(const QString& text) {
@@ -2070,7 +2592,7 @@ QDateTime isoTime(const QString& text) {
 }  // namespace
 
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker,
-                      bool runnerOn) {
+                      bool runnerOn, bool gh) {
     QHash<QString, QJsonObject> byId;
     QStringList order;
     for (const QJsonValue& v : items) {
@@ -2329,16 +2851,22 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         if (!uncommitted.isEmpty())
             parts << QStringLiteral("%1 with uncommitted changes").arg(uncommitted.size());
-        // Open PR already used: say so, so the card isn't mistaken for one
-        // still waiting on its PR.
-        if (!str(ready, "pr_url").isEmpty()) {
+        // Where its accepted work stands (the integration view) and the one
+        // next step, as the drawer and cortland-ctl say it too.
+        const QJsonObject integ = st.value(QStringLiteral("integration")).toObject();
+        const QJsonObject next = integ.isEmpty() ? QJsonObject() : nextStep(integ, gh);
+        if (!next.isEmpty()) {
+            parts << str(next, "headline");
+        } else if (!str(ready, "pr_url").isEmpty()) {
+            // Open PR already used: say so, so the card isn't mistaken for
+            // one still waiting on its PR (a cortlandd without the view).
             const int n = ready.value(QStringLiteral("pr_number")).toInt();
             const QString pr = n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("PR");
             parts << (ready.value(QStringLiteral("pr_current")).toBool()
                           ? QStringLiteral("%1 opened").arg(pr)
                           : QStringLiteral("%1 opened, branch changed since").arg(pr));
         }
-        sortedNeeds << QJsonObject{{QStringLiteral("id"), sid},
+        QJsonObject readyCard{{QStringLiteral("id"), sid},
                                    {QStringLiteral("stack"), sid},
                                    {QStringLiteral("title"), stackTitle(sid)},
                                    {QStringLiteral("role"), QStringLiteral("stack_ready")},
@@ -2349,6 +2877,11 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                    {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
                                    {QStringLiteral("ready"), ready},
                                    {QStringLiteral("items"), left}};
+        if (!next.isEmpty()) {
+            readyCard[QStringLiteral("integration")] = integ;
+            readyCard[QStringLiteral("next")] = next;
+        }
+        sortedNeeds << readyCard;
         counts[QStringLiteral("stack_ready")] = counts.value(QStringLiteral("stack_ready")).toInt() + 1;
     }
     // Then review, blocked, stale; panel order within each.

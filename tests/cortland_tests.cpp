@@ -39,6 +39,7 @@
 #include "approvals.h"
 #include "automation.h"
 #include "queue.h"
+#include "queuenext.h"
 #include "queuemodel.h"
 #include "markdowntext.h"
 #include "daemonprotocol.h"
@@ -150,7 +151,12 @@ public:
     bool loading() const { return false; }
     bool loaded() const { return true; }
 
+    static inline int s_remoteRefreshes = 0;  // refreshRemote() calls
     Q_INVOKABLE void refresh() {}
+    Q_INVOKABLE void refreshRemote() { ++s_remoteRefreshes; }
+    Q_INVOKABLE QVariantMap nextStep(const QVariantMap& integration) const {
+        return queue::nextStep(QJsonObject::fromVariantMap(integration), s_gh).toVariantMap();
+    }
     Q_INVOKABLE void request(const QVariantMap& request, const QJSValue& callback = QJSValue()) {
         s_actions << request.value("action").toString();
         s_requests << request;
@@ -11393,6 +11399,196 @@ private slots:
             QTRY_COMPARE(FakeQueueModel::s_requests.last().toMap(),
                          (QVariantMap{{"action", "queue_stack_dismiss"}, {"id", "sstak"}}));
             FakeQueueModel::s_requestOk = false;
+        }
+    }
+
+    // The next step on the card and in the drawer (docs/queue.md, "The next
+    // step"), from the stack's integration view: the PR, what remains, why
+    // and one action. Push to PR passes what the card showed, and origin and
+    // GitHub are asked again after it, success or failure; Refresh asks;
+    // a diverged PR offers no update; someone else's push means Preview
+    // update first, then Push to PR with what it showed.
+    void queueStackReadyNextStep() {
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("https", &catcher, "open");
+        auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false;
+                                      FakeQueueModel::s_requestOk = false; FakeQueueModel::s_result.clear(); });
+        FakeQueueModel::s_gh = true;
+        const QJsonObject pr{{"url", "https://github.com/o/r/pull/7"}, {"number", 7}, {"branch", "queue/qa-tokens"},
+                             {"state", "OPEN"}, {"base", "main"}};
+        auto integ = [&](const QString& status, const QString& next, const QString& reason, QJsonObject more = {}) {
+            QJsonObject v{{"unit", "sstak"}, {"kind", "stack"}, {"title", "Parser"}, {"status", status},
+                          {"reason", reason}, {"next_action", next}, {"pr", pr},
+                          {"accepted", QJsonObject{{"item", "qf"}, {"branch", "queue/qf-empty"}, {"commit", "f00dfeed"}}},
+                          {"base", QJsonObject{{"branch", "main"}, {"onto", "main"}}},
+                          {"outstanding", QJsonArray{QJsonObject{{"id", "qf"}, {"kind", "fix"}, {"title", "Cover the empty case"},
+                                                                 {"state", "done"}, {"in", "no"}}}}};
+            for (auto i = more.begin(); i != more.end(); ++i) v[i.key()] = i.value();
+            return v;
+        };
+        auto cardFor = [&](const QJsonObject& v) {
+            const QVariantMap ready{{"branch", "queue/qf-empty"}, {"base", "main"},
+                                    {"phases", QVariantList{QVariantMap{{"id", "qa"}, {"label", "1 · tokens"}, {"accepted_by", "you"}}}},
+                                    {"fixes", QVariantList{QVariantMap{{"id", "qf"}, {"title", "Cover the empty case"},
+                                                                       {"state", "done"}, {"fix_of", "qa"}, {"open", false}}}},
+                                    {"pr_url", "https://github.com/o/r/pull/7"}, {"pr_number", 7}, {"pr_current", false}};
+            return QVariantMap{{"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"}, {"role", "stack_ready"},
+                               {"kind", "Stack ready"}, {"where", "one PR onto main"}, {"ready", ready},
+                               {"integration", v.toVariantMap()}, {"next", queue::nextStep(v, true).toVariantMap()}};
+        };
+        const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        const QString why = "PR #7 has 9ab01e2; qf accepted since isn't on it: Push to PR moves it to f00dfee";
+
+        // #39: the fix is outstanding on the original PR.
+        FakeQueueModel::s_needs = {cardFor(integ("outstanding", "push_to_pr", why))};
+        {
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QVERIFY(h.find("queueStackNext:sstak")->isVisible());
+            QVERIFY(!h.find("queueStackPrOpened:sstak")->isVisible());
+            QCOMPARE(h.find("queueNextPr:sstak")->property("text").toString(), QString("PR #7 · queue/qa-tokens · onto main"));
+            QCOMPARE(h.find("queueNextHeadline:sstak")->property("text").toString(), QString("PR #7 is missing 1 accepted item"));
+            QCOMPARE(h.find("queueNextWhy:sstak")->property("text").toString(), why);
+            QCOMPARE(h.find("queueNextRemains:qf")->property("text").toString(),
+                     QString("• qf · Cover the empty case (fix): not on the PR"));
+            QQuickItem* push = h.find("queueStackPr:sstak");
+            QVERIFY(push->isVisible() && push->isEnabled());
+            QCOMPARE(push->property("text").toString(), QString("Push to PR"));
+            if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-outstanding.png")); }
+
+            // It succeeds: the PR opens, and origin and GitHub are asked again.
+            FakeQueueModel::s_requestOk = true;
+            FakeQueueModel::s_result = {{"url", "https://github.com/o/r/pull/7"}, {"existing", true}, {"pushed", true},
+                                        {"branch", "queue/qf-empty"}, {"pr_branch", "queue/qa-tokens"}, {"base", "main"}};
+            FakeQueueModel::s_remoteRefreshes = 0;
+            h.tap(push);
+            QTRY_COMPARE(catcher.urls.size(), 1);
+            QCOMPARE(FakeQueueModel::s_requests.last().toMap(),
+                     (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}, {"expect_commit", "f00dfeed"},
+                                  {"expect_base", "main"}}));
+            QCOMPARE(FakeQueueModel::s_remoteRefreshes, 1);
+            QCOMPARE(h.view->property("notice").toString(), QString("Pushed queue/qf-empty to queue/qa-tokens and opened its pull request."));
+            // It fails: why, and asked again all the same.
+            FakeQueueModel::s_requestOk = false;
+            h.tap(push);
+            QTRY_COMPARE(FakeQueueModel::s_remoteRefreshes, 2);
+            QCOMPARE(h.view->property("notice").toString(), QString("fake"));
+            QCOMPARE(catcher.urls.size(), 1);
+        }
+
+        // Without gh: shown, disabled, and why.
+        FakeQueueModel::s_gh = false;
+        {
+            QVariantMap c = cardFor(integ("outstanding", "push_to_pr", why));
+            c["next"] = queue::nextStep(integ("outstanding", "push_to_pr", why), false).toVariantMap();
+            FakeQueueModel::s_needs = {c};
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QQuickItem* push = h.find("queueStackPr:sstak");
+            QVERIFY(push->isVisible());
+            QVERIFY(!push->isEnabled());
+            QVERIFY(h.find("queueNextNote:sstak")->property("text").toString().contains("GitHub CLI"));
+        }
+        FakeQueueModel::s_gh = true;
+
+        // Unknown: Refresh asks origin and GitHub, and pushes nothing.
+        FakeQueueModel::s_needs = {cardFor(integ("unknown", "refresh",
+                                                 "Couldn't ask GitHub about PR #7: gh timed out. What it has is unknown"))};
+        {
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QQuickItem* refresh = h.find("queueStackPr:sstak");
+            QCOMPARE(refresh->property("text").toString(), QString("Refresh"));
+            QCOMPARE(h.find("queueNextHeadline:sstak")->property("text").toString(), QString("Unknown until checked"));
+            if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-unknown.png")); }
+            FakeQueueModel::s_remoteRefreshes = 0;
+            FakeQueueModel::s_requests.clear();
+            h.tap(refresh);
+            QTRY_COMPARE(FakeQueueModel::s_remoteRefreshes, 1);
+            QVERIFY(FakeQueueModel::s_requests.isEmpty());
+        }
+
+        // Diverged: no update offered, and why.
+        FakeQueueModel::s_needs = {cardFor(integ("diverged", "resolve", "PR #7 goes onto develop, not main: its base changed"))};
+        {
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QVERIFY(!h.find("queueStackPr:sstak")->isVisible());
+            QCOMPARE(h.find("queueNextHeadline:sstak")->property("text").toString(), QString("PR #7 changed outside Cortland"));
+            QVERIFY(h.find("queueNextNote:sstak")->property("text").toString().startsWith("Cortland won't update it"));
+            QCOMPARE(h.find("queueStackDismiss:sstak")->property("text").toString(), QString("Dismiss"));
+            if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-diverged.png")); }
+        }
+
+        // Someone else pushed: Preview update, then Push to PR with what it showed.
+        FakeQueueModel::s_needs = {cardFor(integ("outstanding", "push_to_pr", why, {{"external_push", true}}))};
+        {
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QQuickItem* preview = h.find("queueStackPr:sstak");
+            QCOMPARE(preview->property("text").toString(), QString("Preview update"));
+            FakeQueueModel::s_requestOk = true;
+            FakeQueueModel::s_result = {{"preview", true}, {"plan", "update"}, {"commit", "f00dfeed"},
+                                        {"remote_head", "e1e1e1e1"}, {"pr_branch", "queue/qa-tokens"}, {"foreign_push", true},
+                                        {"foreign_note", "origin's queue/qa-tokens is at e1e1e1e, not 9ab01e2 where Cortland "
+                                                         "published it: someone else pushed to it (it's in the accepted commit)"}};
+            h.tap(preview);
+            QTRY_VERIFY(h.find("queueStackPushAnyway:sstak")->isVisible());
+            QCOMPARE(FakeQueueModel::s_requests.last().toMap(),
+                     (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}, {"preview", true},
+                                  {"expect_commit", "f00dfeed"}, {"expect_base", "main"}}));
+            QVERIFY(!preview->isVisible());
+            QVERIFY(h.find("queueNextNote:sstak")->property("text").toString().contains("someone else pushed"));
+            if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-preview.png")); }
+            FakeQueueModel::s_result = {{"url", "https://github.com/o/r/pull/7"}, {"existing", true}, {"pushed", true},
+                                        {"branch", "queue/qf-empty"}, {"pr_branch", "queue/qa-tokens"}, {"base", "main"}};
+            h.tap(h.find("queueStackPushAnyway:sstak"));
+            QTRY_COMPARE(FakeQueueModel::s_requests.last().toMap(),
+                         (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}, {"expect_commit", "f00dfeed"},
+                                      {"expect_base", "main"}, {"expect_remote", "e1e1e1e1"}}));
+            QTRY_VERIFY(!h.find("queueStackPushAnyway:sstak")->isVisible());
+        }
+
+        // Published: View PR, and Close.
+        FakeQueueModel::s_needs = {cardFor(integ("published", "none", "PR #7 has f00dfee, everything accepted",
+                                                 {{"outstanding", QJsonArray{}}}))};
+        {
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QCOMPARE(h.find("queueStackPr:sstak")->property("text").toString(), QString("View PR"));
+            QCOMPARE(h.find("queueStackDismiss:sstak")->property("text").toString(), QString("Close"));
+            QCOMPARE(h.find("queueNextHeadline:sstak")->property("text").toString(), QString("PR #7 has everything accepted"));
+            if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-published.png")); }
+        }
+
+        // The drawer says the same, from queue_show's integration.
+        FakeQueueModel::s_needs.clear();
+        {
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q3"}, {"spec", "x"},
+                                                     {"integration", integ("outstanding", "push_to_pr", why).toVariantMap()}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QTRY_VERIFY(h.find("queueDrawerIntegration")->isVisible());
+            QQuickItem* drawer = h.find("queueDrawer");
+            QCOMPARE(h.find("queueNextHeadline:sstak", drawer)->property("text").toString(), QString("PR #7 is missing 1 accepted item"));
+            QCOMPARE(h.find("queueNextWhy:sstak", drawer)->property("text").toString(), why);
+            QQuickItem* next = h.find("queueDrawerNext");
+            QVERIFY(next->isVisible() && next->isEnabled());
+            QCOMPARE(next->property("text").toString(), QString("Push to PR"));
+            if (!shot.isEmpty()) { QTest::qWait(400); h.window.grabWindow().save(QString(shot).replace(".png", "-next-drawer.png")); }
+            FakeQueueModel::s_requestOk = true;
+            FakeQueueModel::s_result = {{"url", "https://github.com/o/r/pull/7"}, {"existing", true}, {"pushed", false},
+                                        {"branch", "queue/qf-empty"}, {"pr_branch", "queue/qa-tokens"}, {"base", "main"}};
+            FakeQueueModel::s_remoteRefreshes = 0;
+            h.tap(next);
+            QTRY_COMPARE(FakeQueueModel::s_remoteRefreshes, 1);
+            QCOMPARE(FakeQueueModel::s_requests.last().toMap(),
+                     (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}, {"expect_commit", "f00dfeed"},
+                                  {"expect_base", "main"}}));
         }
     }
 

@@ -75,6 +75,7 @@ HEADERS += \
     src/agentinbox.h \
     src/taskboard.h \
     src/queue.h \
+    src/queuenext.h \
     src/queuemodel.h \
     src/markdowntext.h \
     src/sessionstore.h \
@@ -169,6 +170,7 @@ SOURCES += \
     src/agentinbox.cpp \
     src/taskboard.cpp \
     src/queue.cpp \
+    src/queuenext.cpp \
     src/queuemodel.cpp \
     src/markdowntext.cpp \
     src/sessionstore.cpp \
