@@ -167,6 +167,36 @@ install_arch() {
     step "Installed. Start Cortland from your launcher or run: cortland"
 }
 
+# Cortland's agent hooks, as Preferences → Agents shows them: one line per
+# agent whose settings run Cortland's helpers. Read only.
+agent_hooks_found() {
+    grep -qs 'cortland-agent-status' "$HOME/.claude/settings.json" && say "    Claude Code: ~/.claude/settings.json"
+    grep -qs 'cortland-agent-status' "$HOME/.codex/config.toml" && say "    Codex: ~/.codex/config.toml"
+    [ -f "$HOME/.pi/agent/extensions/cortland-status.ts" ] && say "    Pi: ~/.pi/agent/extensions/cortland-status.ts"
+    grep -qs '"cortland"' "$HOME/.gemini/config/hooks.json" && say "    Antigravity (Gemini): ~/.gemini/config/hooks.json"
+    return 0
+}
+
+# Said before anything is removed, so there's still a Cortland to remove the
+# hooks with. They're the agents' settings, not Cortland's files, so this
+# script never edits them.
+agent_hooks_note() {
+    found="$(agent_hooks_found)"
+    [ -n "$found" ] || return 0
+    say "Cortland's agent hooks are still installed in:"
+    say "$found"
+    say "Uninstalling leaves them in place, running helpers that will be gone. To remove them first,"
+    say "open Cortland: Preferences → Agents → Remove (it shows what changes before it does anything)."
+    if [ -z "$noconfirm" ] && [ -r /dev/tty ] && (: </dev/tty) 2>/dev/null; then
+        printf 'Uninstall anyway and keep the hooks? [y/N] '
+        read -r answer </dev/tty || answer=""
+        case "$answer" in
+            y|Y|yes|YES) ;;
+            *) say "Nothing removed."; exit 1 ;;
+        esac
+    fi
+}
+
 uninstall_arch() {
     if pacman -Qq cortland >/dev/null 2>&1; then
         step "Removing the cortland package (sudo pacman -R cortland)"
@@ -293,7 +323,18 @@ uninstall_appimage() {
     rm -f "$DESKTOP" "$ICON"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(dirname "$DESKTOP")" 2>/dev/null || true
     step "Removed. Settings and sessions stay in ~/.config/cortland and $ROOT."
-    say "Agent hooks Cortland added (Preferences → Agents) stay too; remove them there first if you want them gone."
+    agent_hooks_left
+}
+
+# After removal: what stayed in the agents' settings, and how to clear it by
+# hand now that there's no Preferences to do it from.
+agent_hooks_left() {
+    found="$(agent_hooks_found)"
+    [ -n "$found" ] || return 0
+    say "Cortland's agent hooks stay in:"
+    say "$found"
+    say "Delete the entries that run cortland-agent-status or cortland-telemetry (Antigravity: the \"cortland\""
+    say "hook set; Pi: that file), or reinstall Cortland and use Preferences → Agents → Remove."
 }
 
 # --------------------------------------------------------------- macOS ---
@@ -458,9 +499,11 @@ fi
 
 if [ "$action" = uninstall ]; then
     if is_arch && pacman -Qq cortland >/dev/null 2>&1; then
+        agent_hooks_note
         uninstall_arch
-        if [ -d "$APPS" ]; then uninstall_appimage; fi
+        if [ -d "$APPS" ]; then uninstall_appimage; else agent_hooks_left; fi
     else
+        if [ -d "$APPS" ] || [ -e "$BIN/cortland" ]; then agent_hooks_note; fi
         uninstall_appimage
     fi
 elif is_arch && [ -z "$url" ]; then

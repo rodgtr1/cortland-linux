@@ -11,9 +11,11 @@ import QtQuick.Layouts
 // changed. Reopened from the palette ("Show First-Run Setup") or
 // Preferences → General.
 //
-// It never says whether an agent is signed in: Cortland can't know. What it
-// shows is what AgentInstaller can see: the agent's settings folder
-// (`detected`) and Cortland's hooks in it (`installed`), as two facts.
+// It never says whether an agent is signed in: Cortland can't know, and it
+// never runs an agent's CLI to find out. What it shows is what
+// AgentInstaller can see, as three facts: the CLI on PATH (`onPath`), the
+// agent's settings folder (`detected`) and Cortland's hooks in it
+// (`installed`), with AgentInstaller's `guidance` for what to do next.
 Dialog {
     id: dialog
     modal: true
@@ -89,7 +91,10 @@ Dialog {
         dialog.chosen = ({})
         reloadAgents()
     }
-    function detectedAgents() { return dialog.agents.filter(a => a.detected) }
+    // Start offers these: on PATH (including one that hasn't run yet, which
+    // is the next step for it), or detected as before, for an installation
+    // that isn't on Cortland's PATH but is in the shell's.
+    function startableAgents() { return dialog.agents.filter(a => a.onPath || a.detected) }
 
     function show() {
         step = 0
@@ -269,7 +274,7 @@ Dialog {
                     Heading { text: qsTr("Connect your agents") }
                     Body { text: qsTr("Connecting adds Cortland's hooks to an agent's own settings, so its state, context use and cost show up live, and its file edits can go through Cortland for review. The hooks do nothing while Cortland isn't running.") }
                     Body {
-                        text: qsTr("Found means the agent's settings folder is on this machine. Whether you're signed in is up to the agent: it asks when you start it.")
+                        text: qsTr("Cortland looks for three things without running anything: the agent's command on PATH, its settings folder, and Cortland's hooks in that folder. Whether you're signed in is up to the agent: it asks when you start it.")
                         opacity: 0.6
                     }
 
@@ -314,9 +319,24 @@ Dialog {
                                         font.weight: Font.Medium
                                         elide: Text.ElideRight
                                     }
+                                }
+                                // CLI, settings, hooks: each its own fact. A
+                                // folder without the CLI is amber: left over,
+                                // or an installation off PATH.
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 14
                                     Fact {
-                                        text: agentRow.modelData.detected ? qsTr("Found") : qsTr("Not found")
-                                        tone: agentRow.modelData.detected ? appTheme.success : appTheme.overlay0
+                                        objectName: "onboardingCli-" + agentRow.modelData.id
+                                        text: agentRow.modelData.onPath ? qsTr("%1 on PATH").arg(agentRow.modelData.command)
+                                                                        : qsTr("No %1 on PATH").arg(agentRow.modelData.command)
+                                        tone: agentRow.modelData.onPath ? appTheme.success : appTheme.overlay0
+                                    }
+                                    Fact {
+                                        text: agentRow.modelData.detected ? qsTr("Settings in %1").arg(agentRow.modelData.configDir)
+                                                                          : qsTr("No %1 yet").arg(agentRow.modelData.configDir)
+                                        tone: !agentRow.modelData.detected ? appTheme.overlay0
+                                              : agentRow.modelData.onPath ? appTheme.success : appTheme.warning
                                     }
                                     Fact {
                                         text: agentRow.modelData.installed ? qsTr("Hooks connected") : qsTr("Hooks not connected")
@@ -324,16 +344,22 @@ Dialog {
                                     }
                                 }
                                 Label {
+                                    objectName: "onboardingGuidance-" + agentRow.modelData.id
                                     Layout.fillWidth: true
                                     wrapMode: Text.WordWrap
                                     font.pixelSize: 12
                                     opacity: 0.7
                                     visible: !(agentRow.result && agentRow.result.ok)
-                                    text: agentRow.modelData.installed
+                                    // Connected: nothing to do. Connectable
+                                    // with its CLI here: what Connect changes.
+                                    // Anything else (missing, never launched,
+                                    // left over): AgentInstaller's guidance.
+                                    text: agentRow.modelData.status === "connected"
                                           ? qsTr("Already connected; nothing to do. Preferences → Agents can reinstall it.")
-                                          : agentRow.modelData.detected
+                                          : agentRow.modelData.status === "ready"
                                             ? (dialog.agentChanges[agentRow.modelData.id] || "")
-                                            : qsTr("Not on this machine yet. Install %1 and run it once, then Check again. Skipping it is fine.").arg(agentRow.modelData.name)
+                                            : (agentRow.modelData.guidance || "")
+                                              + (agentRow.modelData.status === "missing" ? " " + qsTr("Skipping it is fine.") : "")
                                 }
                                 RowLayout {
                                     visible: !!agentRow.result && !agentRow.result.ok
@@ -366,7 +392,7 @@ Dialog {
                     }
 
                     Body {
-                        visible: dialog.agents.length > 0 && dialog.detectedAgents().length === 0
+                        visible: dialog.agents.length > 0 && dialog.startableAgents().length === 0
                         text: qsTr("No supported agent was found. Cortland works as a plain terminal without one; install Claude Code, Codex, Pi or Antigravity whenever you like, then come back here or to Preferences → Agents.")
                     }
                     Body {
@@ -439,7 +465,7 @@ Dialog {
                     }
                     Label {
                         Layout.topMargin: 6
-                        visible: dialog.detectedAgents().length > 0
+                        visible: dialog.startableAgents().length > 0
                         text: qsTr("Start an agent in a new tab")
                         font.weight: Font.Medium
                     }
@@ -447,7 +473,7 @@ Dialog {
                         Layout.fillWidth: true
                         spacing: 8
                         Repeater {
-                            model: dialog.detectedAgents()
+                            model: dialog.startableAgents()
                             delegate: KeyButton {
                                 required property var modelData
                                 text: modelData.name
@@ -456,7 +482,7 @@ Dialog {
                         }
                     }
                     Body {
-                        visible: dialog.detectedAgents().length > 0
+                        visible: dialog.startableAgents().length > 0
                         text: qsTr("It opens the agent's own prompt and sends nothing: no request is made until you type one.")
                         opacity: 0.6
                     }

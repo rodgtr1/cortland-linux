@@ -595,7 +595,8 @@ into `~/.local/share/cortland/app/`, with `cortland` in `~/.local/bin` and an
 entry in the app launcher. No root and no FUSE needed; Qt is bundled.
 
 Run it again to upgrade. `sh -s -- --version v0.1.5` installs a given
-release, `--uninstall` removes Cortland (settings stay), `--appimage` uses
+release, `--uninstall` removes Cortland (settings stay; so do agent hooks,
+which it lists first: remove them in Preferences → Agents → Remove), `--appimage` uses
 the AppImage on Arch too, and `--help` lists the rest. The AppImage also runs
 on its own (`chmod +x Cortland-*.AppImage`, then open it); x86_64 only for
 now.
@@ -686,12 +687,16 @@ is safe; quit and reopen it to switch to the new build. One Cortland runs at a
 time: launching it again (the launcher, Super+Return, `cortland -d DIR -e
 CMD`) opens a new tab in the running window instead.
 
-Then hook up your agents in Preferences (`Ctrl+,`) → Agents, or run
-`cortland --install-agent-hooks`. That installs the status hooks and the
-`cortland-panes`, `cortland-queue` and `delegate` skills (see
-[Shipped skills](#shipped-skills)) for each agent CLI it finds (claude, codex,
-pi, agy), leaving the rest of their settings alone. Installed hooks and skills
-are refreshed every time Cortland starts.
+Run each agent once to create its settings folder. In first-run setup or
+**Preferences → Agents** (`Ctrl+,`), check the command, settings folder and
+hook status separately. Choose the agents to connect, or run
+`cortland --install-agent-hooks` for all supported agents with settings
+folders (Claude Code, Codex, Pi and Antigravity).
+
+Connecting installs status hooks and the [shipped skills](#shipped-skills).
+Cortland refreshes installed hooks and skills at startup. Use
+**Preferences → Agents → Remove…** to preview removal before uninstalling.
+See the [Linux walkthrough](docs/linux-first-run.md) for details.
 
 ### Shipped skills
 

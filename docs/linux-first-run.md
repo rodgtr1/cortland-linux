@@ -62,8 +62,8 @@ source (`bin/install` at a release tag).
    Cortland**, or **Skip setup** to go straight to the terminal. Reopen
    setup with `Ctrl+Shift+P` → **Show First-Run Setup** or **Preferences →
    General → Show first-run setup…**.
-3. In **Connect your agents**, **Found** means the settings folder exists.
-   Check **Hooks connected** separately. Select the agents you want and
+3. In **Connect your agents**, check the command on `PATH`, the
+   settings folder and hook status separately. Select the agents you want and
    press **Connect**, or continue without connecting any. If a CLI has
    never run, follow §1.3 and use **Check again**.
 4. **Fit it into your desktop** appears only when desktop options apply.
@@ -89,27 +89,61 @@ integrations** and press **Install** next to each agent, or run:
 
 ```sh
 cortland --install-agent-hooks     # prints "<agent>: installed" or "<agent>: not detected, skipped"
+                                   # (with "…is on PATH but ~/.<dir> doesn't exist yet: run it once" when that's why)
 ```
 
 The command works while Cortland is open, and you can run it more than once.
-What each status line means:
+Each agent's row shows three separate facts, for example
+`claude on PATH · ~/.claude found · No hooks`:
 
-| Status line | Meaning | Button |
+- **The CLI on PATH**: `claude`, `codex`, `pi` or `agy` is an executable on
+  Cortland's `PATH`. Cortland only looks it up; it never runs it.
+- **The settings folder**: `~/.claude`, `~/.codex`, `~/.pi`, or
+  `~/.gemini/antigravity-cli` for agy. This is what "detected" has always
+  meant, and **Install** needs it.
+- **Hooks**: Cortland's entries are in that agent's settings.
+
+Under the facts, a line says what to do:
+
+| Situation | Guidance | Button |
 |---|---|---|
-| **Not detected on this machine.** | The agent's config folder doesn't exist | **Install** (disabled) |
-| **Detected. Integration not installed.** | The folder exists, but there are no Cortland hooks | **Install** |
-| **Integration installed.** | Cortland's hooks are present | **Reinstall** |
+| No CLI, no folder | Install the agent, run it once, then check again | **Install** (disabled) |
+| CLI on PATH, no folder yet (installed but never launched) | Run it once in a terminal (signing in can wait), then check again | **Install** (disabled) |
+| CLI and folder, no hooks | Installing adds Cortland's hooks there | **Install** |
+| CLI and hooks | None: connected | **Reinstall** |
+| Folder (or hooks) but no CLI on PATH (stale config) | It may be left over from an uninstall; if the agent is installed elsewhere, hooks can still be installed, and adding its folder to `PATH` lets new panes start it | **Install** / **Reinstall** |
 
-"Detected" means the agent's **config folder** exists, not its binary:
-`~/.claude`, `~/.codex`, `~/.pi`, or `~/.gemini/antigravity-cli` for agy. A
-freshly installed CLI usually creates that folder the first time it runs. So
-run the CLI once, then install the hooks. You don't need to sign in first.
+A freshly installed CLI usually creates its folder the first time it runs, so
+run it once, then install the hooks. You don't need to sign in first, and
+Cortland never says whether you are: the CLI asks when you start it. First
+run's **Connect your agents** step shows the same three facts and guidance.
 
 Hooks go into `~/.claude/settings.json`, `~/.codex/config.toml`,
 `~/.pi/agent/extensions/cortland-status.ts` and the `cortland` set in
 `~/.gemini/config/hooks.json`. Cortland refreshes hooks that are already
 installed every time it starts, but never creates new ones on launch. They
 stay silent while Cortland isn't running.
+
+**Removing hooks.** **Remove…** (on any agent with Cortland's hooks or skills)
+first shows what will change and what stays, and changes nothing until you
+press its **Remove**. It takes out only what Cortland wrote: the hook entries
+whose commands are exactly Cortland's (the edit gate included), Pi's
+`cortland-status.ts`, agy's `cortland` hook set, and the `cortland-panes`,
+`cortland-queue` and Cortland-marked `delegate` skill folders. It keeps your
+own hooks and settings, Codex's `[features] hooks = true`, any skill that's a
+link or contains modified or extra files, and unmarked delegate directories.
+It edits linked settings through the link and keeps the shared helpers in
+`~/.local/bin`. If a settings file doesn't parse, or something runs
+`cortland-agent-status` or `cortland-telemetry` in a way Cortland didn't write,
+it refuses, says where, and changes nothing. Removal also stops if the Pi
+extension or Antigravity hook set differs from the bundled version. Once
+the hooks are gone, startup refresh leaves that agent alone until you press
+**Install**.
+
+`install.sh --uninstall` checks for the hooks before it removes anything,
+lists where they are, and points at **Preferences → Agents → Remove** (asking
+whether to go on when it can). Cortland removed, it says which files still
+have them.
 
 **Without hooks**, Cortland guesses the agent's state from its output
 (prompt phrases, spinner text, and a quiet spell after working). You get no
@@ -193,8 +227,8 @@ times are targets. If a step runs over, note that as a finding, not a failure.
 |---|---|---|---|
 | 0:00–1:30 | **A. Launch** | Start the candidate from the launcher with a fresh profile and no restored sessions. | **Welcome to Cortland** appears without a second desktop prompt. |
 | 1:30–3:00 | **B. Skip / reopen** | Press **Skip setup**. Quit and reopen. Use `Ctrl+Shift+P` → **Show First-Run Setup**, then **Get started**. | The terminal is usable after skipping. Setup stays closed until requested. No hooks, widget or default terminal changes were applied. **Connect your agents** opens with nothing selected. |
-| 3:00–4:30 | **C. No CLI** | With no `~/.claude`, `~/.codex`, `~/.pi` or `~/.gemini/antigravity-cli`, skip setup, open **Preferences → Agents**, then close Preferences and run `cortland --install-agent-hooks`. | Every agent shows **Not detected on this machine.** with **Install** disabled. The command prints four `not detected, skipped` lines and exits 0. |
-| 4:30–6:30 | **D. Signed-out CLI** | Run the agent CLI once without signing in (Ctrl+C at its login screen), then reopen **Preferences → Agents** and press **Install**. | The row now shows **Detected. Integration not installed.**, then **Integration installed.** and **Reinstall**. No sign-in was needed, and the CLI still asks you to log in when started. Nothing in Cortland asked for credentials. |
+| 3:00–4:30 | **C. No CLI** | With no `~/.claude`, `~/.codex`, `~/.pi` or `~/.gemini/antigravity-cli`, skip setup, open **Preferences → Agents**, then close Preferences and run `cortland --install-agent-hooks`. | Every agent shows `No ~/.claude` (for Claude) and **No hooks**, with **Install** disabled; one whose CLI is installed shows `claude on PATH` (for Claude) and says to run it once. The command prints four `not detected, skipped` lines (with "run it once" for a CLI on `PATH`) and exits 0. |
+| 4:30–6:30 | **D. Signed-out CLI** | Run the agent CLI once without signing in (Ctrl+C at its login screen), then reopen **Preferences → Agents** and press **Install**. | The row now shows `~/.claude found · No hooks` (for Claude), then **Hooks installed** and **Reinstall**. No sign-in was needed, and the CLI still asks you to log in when started. Nothing in Cortland asked for credentials. |
 | 6:30–8:30 | **E. Configured agent** | Use a signed-in agent with hooks, in a **new** session in a test repo. Ask for a one-line file edit. Open the **Agents** panel (`Ctrl+Shift+A`). | The row goes from working to done (or needs you) and shows cost and context. The changes pane opens beside the agent with the diff. Also record whether a session started *before* the hooks were installed reports live state. |
 | 8:30–10:00 | **F. Non-Omarchy** | In the prepared non-Omarchy session, launch Cortland and open **Preferences → Integrations**. | Setup works without Omarchy. Only the sections that apply are shown, or the **No Omarchy bar, Waybar, Hyprland, or xdg-terminal-exec was found on this machine.** line. Steps C–E behave the same. |
 
@@ -205,29 +239,18 @@ only an empty `~/.claude` (Claude Code installed, with no `claude` binary and
 no sign-in), and `help-output.txt` has `install.sh --help` and
 `cortland --help`.
 
-## 3. Audit findings (current instructions vs source)
+## 3. Removal checks
 
-- **No way to remove hooks.** After `install.sh --uninstall`, the script says
-  "Agent hooks Cortland added (Preferences → Agents) stay too; remove them
-  there first if you want them gone", but Preferences → Agents only has
-  **Install** and **Reinstall**. Today the only way is to edit the agent's
-  settings files by hand.
-- **"Detected" can mislead.** It checks for the config folder, not the
-  binary. A leftover `~/.claude` from an uninstalled CLI shows as Detected,
-  and a freshly installed CLI that hasn't run yet shows as not detected.
-- **The README skips running the CLI once.** Its "After installing" section
-  says to hook up agents but doesn't say the CLI must have run once before
-  Cortland detects it.
+- Preview removal and cancel. Check that the settings and skills are unchanged.
+- Add a local edit to a bundled skill. Confirm removal keeps the edited
+  directory and its contents while removing the unmodified hooks.
+- Change the body of the Pi extension or add a handler inside Antigravity's
+  `cortland` set. Confirm removal stops and identifies the file for review.
+- Restore the original content, remove the integration and restart.
+  Confirm the hooks stay absent and other agents still work.
 
-## 4. Proposed UI checks (not shipped, ideas only)
+## 4. Proposed UI checks
 
-None of these exist today. They're listed so the walkthrough can grow into
-them.
-
-- In Preferences → Agents, tell "CLI not on PATH" apart from "never run".
-  Today both show as "Not detected".
-- Add a **Remove** button for agent hooks, matching install.sh's uninstall
-  message.
 - Mark a session started before its hooks were installed as "restart to see
   live state" in the Agents panel.
 
