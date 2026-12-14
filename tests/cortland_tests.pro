@@ -69,6 +69,7 @@ HEADERS += \
     ../src/translator.h \
     ../src/worktrees.h \
     ../src/integrations.h \
+    ../src/doctor.h \
     ../src/sessioncosts.h \
     ../src/editor/editortext.h \
     ../src/reviewcomments.h \
@@ -134,6 +135,7 @@ SOURCES += \
     ../src/worktrees.cpp \
     ../tools/ipcclient.cpp \
     ../src/integrations.cpp \
+    ../src/doctor.cpp \
     ../src/sessioncosts.cpp \
     ../src/editor/editortext.cpp \
     ../src/reviewcomments.cpp \

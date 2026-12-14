@@ -790,7 +790,7 @@ QString DaemonPty::daemonBinaryPath() {
     return QStandardPaths::findExecutable(QStringLiteral("cortlandd"));
 }
 
-DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride) {
+DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride, bool quiet) {
     DaemonProbeResult res;
     const bool remote = isRemoteMode();
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
@@ -815,6 +815,7 @@ DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride) {
     res.legacyV1 = hs.legacyDaemon;
     res.error = hs.error;
     if (hs.legacyDaemon) {
+        if (quiet) return res;
         if (!remote) res.legacySessionCount = queryLegacyV1SessionCount(sock);
         cortlandd::logMessage(QStringLiteral("cortland"),
                               QStringLiteral("detected legacy v1 cortlandd on %1 with %2 sessions")

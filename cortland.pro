@@ -38,6 +38,7 @@ HEADERS += \
     src/workspacebackend.h \
     src/remoteworkspacebackend.h \
     src/desktop.h \
+    src/doctor.h \
     src/palette.h \
     src/links.h \
     src/sshhosts.h \
@@ -193,6 +194,7 @@ SOURCES += \
     src/translator.cpp \
     src/worktrees.cpp \
     src/integrations.cpp \
+    src/doctor.cpp \
     src/sessioncosts.cpp \
     src/editor/treesitter.cpp \
     src/editor/syntaxhighlighter.cpp \

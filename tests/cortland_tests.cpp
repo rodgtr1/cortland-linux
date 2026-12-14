@@ -30,6 +30,8 @@
 #include <atomic>
 #include <csignal>
 #include <thread>
+#include <optional>
+#include <cstring>
 #include <unistd.h>
 
 #include "agenthooks.h"
@@ -52,6 +54,7 @@
 #include "droppaths.h"
 #include "ipcserver.h"
 #include "daemonpty.h"
+#include "doctor.h"
 #include "ptyprocess.h"
 #include "streamscanner.h"
 #include "shellintegration.h"
@@ -400,6 +403,79 @@ static QVariantMap stackedQueueView(const QString& next = "draft") {
                                     QVariantMap{{"stack", "t"}, {"title", "Other"}, {"done", 0}, {"total", 1},
                                                 {"progress", 0.0}, {"stations", QVariantList{q5}}}}}};
 }
+
+// --- cortland doctor helpers -------------------------------------------------------
+namespace doctortest {
+
+// Sets environment variables for one test and puts every one back after.
+struct EnvGuard {
+    QHash<QByteArray, std::optional<QByteArray>> saved;
+    void set(const char* name, const QByteArray& value) {
+        if (!saved.contains(name)) saved.insert(name, qEnvironmentVariableIsSet(name) ? std::optional(qgetenv(name)) : std::nullopt);
+        qputenv(name, value);
+    }
+    void unset(const char* name) {
+        if (!saved.contains(name)) saved.insert(name, qEnvironmentVariableIsSet(name) ? std::optional(qgetenv(name)) : std::nullopt);
+        qunsetenv(name);
+    }
+    ~EnvGuard() {
+        for (auto it = saved.cbegin(); it != saved.cend(); ++it) {
+            if (it.value()) qputenv(it.key().constData(), *it.value());
+            else qunsetenv(it.key().constData());
+        }
+    }
+};
+
+inline const doctor::Check* find(const QList<doctor::Check>& checks, const QString& id) {
+    for (const doctor::Check& c : checks)
+        if (c.id == id) return &c;
+    return nullptr;
+}
+
+inline void writeFile(const QString& path, const QByteArray& content, bool executable = false) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    f.write(content);
+    f.close();
+    if (executable) f.setPermissions(f.permissions() | QFile::ExeOwner | QFile::ExeUser);
+}
+
+// A listening Unix socket. With `reply`, the first connection gets it after
+// the client's first bytes, then is closed; without, nothing is accepted.
+struct FakeDaemon {
+    int fd = -1;
+    std::thread th;
+    bool listen(const QString& path, const QByteArray& reply) {
+        fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray enc = QFile::encodeName(path);
+        if (fd < 0 || enc.size() >= qsizetype(sizeof(addr.sun_path))) return false;
+        std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, 4) != 0) return false;
+        if (reply.isEmpty()) return true;
+        const int lfd = fd;
+        th = std::thread([lfd, reply] {
+            pollfd p{lfd, POLLIN, 0};
+            if (::poll(&p, 1, 5000) != 1) return;
+            const int c = ::accept(lfd, nullptr, nullptr);
+            if (c < 0) return;
+            pollfd q{c, POLLIN, 0};
+            char buf[256];
+            if (::poll(&q, 1, 2000) == 1) [[maybe_unused]] ssize_t n = ::read(c, buf, sizeof(buf));
+            [[maybe_unused]] ssize_t w = ::write(c, reply.constData(), size_t(reply.size()));
+            ::close(c);
+        });
+        return true;
+    }
+    ~FakeDaemon() {
+        if (th.joinable()) th.join();
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+} // namespace doctortest
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -12855,6 +12931,249 @@ private slots:
         QTest::mouseClick(&h.window, Qt::LeftButton, {}, blank);
         QTRY_VERIFY(h.pane->hasActiveFocus());
         QVERIFY(h.view->property("drawerOpen").toBool());
+    }
+
+    // --- cortland doctor -------------------------------------------------------------
+    // Nothing on PATH: no git, no agents, no bubblewrap, no cortlandd; no
+    // display. Missing optional tools are optional, missing core ones fail.
+    void doctorMissingTools() {
+        QTemporaryDir home, bin, app;
+        QVERIFY(home.isValid() && bin.isValid() && app.isValid());
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin.path()));
+        for (const char* v : {"DISPLAY", "WAYLAND_DISPLAY", "QSG_RHI_BACKEND", "QT_QUICK_BACKEND",
+                              "CORTLAND_DAEMON_BIN", "HYPRLAND_INSTANCE_SIGNATURE"})
+            env.unset(v);
+        Sandbox::setBwrapPathOverride(QString());
+
+        doctor::Options o;
+        o.home = home.path();
+        o.appDirectory = app.path();
+        o.controlSocket = home.filePath("c.sock");
+        o.daemonSocket = home.filePath("d.sock");
+        const QList<doctor::Check> checks = doctor::run(o);
+
+        using S = doctor::Status;
+        auto status = [&](const char* id) {
+            const doctor::Check* c = doctortest::find(checks, QString::fromLatin1(id));
+            return c ? c->status : S(-1);
+        };
+        QCOMPARE(status("git"), S::Fail);
+        QVERIFY(!doctortest::find(checks, "git")->remedy.isEmpty());
+        QCOMPARE(status("github.cli"), S::Optional);
+        QCOMPARE(status("sandbox.bwrap"), S::Optional);
+        QCOMPARE(status("daemon.binary"), S::Fail);
+        QCOMPARE(status("daemon.running"), S::Unavailable);
+        QCOMPARE(status("window.control"), S::Unavailable);
+        QCOMPARE(status("display.session"), S::Unavailable);
+        QCOMPARE(status("display.renderer"), S::Unknown);
+        QCOMPARE(status("config.file"), S::Unavailable);
+        QCOMPARE(status("app.version"), S::Ok);
+        for (const QString& id : AgentInstaller::agentIds()) {
+            QCOMPARE(status(qPrintable("agent." + id + ".cli")), S::Optional);
+            QCOMPARE(status(qPrintable("agent." + id + ".settings")), S::Optional);
+            QCOMPARE(status(qPrintable("agent." + id + ".hooks")), S::Optional);
+        }
+        QCOMPARE(status("agent.helper"), S::Optional);
+        QCOMPARE(doctor::exitCode(checks), 1);
+
+        // CLI, settings and hooks are told apart: a CLI with settings and no
+        // hooks is a warning with a remedy, never a failure.
+        doctortest::writeFile(bin.filePath("claude"), "#!/bin/sh\nexit 0\n", true);
+        doctortest::writeFile(bin.filePath("git"), "#!/bin/sh\necho 'git version 2.47.1'\n", true);
+        QDir().mkpath(home.filePath(".claude"));
+        doctortest::writeFile(app.filePath("cortlandd"), "#!/bin/sh\n", true);
+        const QList<doctor::Check> again = doctor::run(o);
+        const doctor::Check* cli = doctortest::find(again, "agent.claude.cli");
+        const doctor::Check* settings = doctortest::find(again, "agent.claude.settings");
+        const doctor::Check* hooks = doctortest::find(again, "agent.claude.hooks");
+        QVERIFY(cli && settings && hooks);
+        QCOMPARE(cli->status, S::Ok);
+        QCOMPARE(settings->status, S::Ok);
+        QCOMPARE(hooks->status, S::Warn);
+        QVERIFY(hooks->remedy.contains("--install-agent-hooks"));
+        QCOMPARE(doctortest::find(again, "git")->status, S::Ok);
+        QCOMPARE(doctortest::find(again, "git")->detail, QString("version 2.47.1"));
+        QCOMPARE(doctortest::find(again, "daemon.binary")->status, S::Ok);
+        QCOMPARE(doctor::exitCode(again), 0);
+        // Nothing was written into the scratch home by looking.
+        QVERIFY(!QFileInfo::exists(home.filePath(".config/cortland")));
+        QVERIFY(!QFileInfo::exists(home.filePath(".local")));
+        QCOMPARE(QDir(home.filePath(".claude")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList());
+    }
+
+    // cortlandd: a stale socket file is "not running", a listener that never
+    // answers is a failure, and a probe that hangs is cut off in time.
+    void doctorUnavailableDaemon() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
+        QVERIFY(dir.isValid());
+        doctortest::EnvGuard env;
+        doctortest::writeFile(dir.filePath("bin/git"), "#!/bin/sh\nsleep 5\n", true);
+        env.set("PATH", QFile::encodeName(dir.filePath("bin")));
+        doctor::Options o;
+        o.home = dir.path();
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        o.probeTimeoutMs = 300;
+
+        // A socket file nobody listens on (left by a crash).
+        {
+            doctortest::FakeDaemon stale;
+            QVERIFY(stale.listen(o.daemonSocket, {}));
+        }
+        QVERIFY(QFileInfo::exists(o.daemonSocket));
+        QElapsedTimer t;
+        t.start();
+        QList<doctor::Check> checks = doctor::run(o);
+        QCOMPARE(doctortest::find(checks, "daemon.running")->status, doctor::Status::Unavailable);
+        // git --version hung: unknown, not failed, and not waited out.
+        QCOMPARE(doctortest::find(checks, "git")->status, doctor::Status::Unknown);
+        QVERIFY2(t.elapsed() < 4000, qPrintable(QString::number(t.elapsed())));
+        QFile::remove(o.daemonSocket);
+
+        // Something listens but never answers the handshake.
+        {
+            doctortest::FakeDaemon mute;
+            QVERIFY(mute.listen(o.daemonSocket, {}));
+            t.restart();
+            checks = doctor::run(o);
+            QVERIFY2(t.elapsed() < 5000, qPrintable(QString::number(t.elapsed())));
+            const doctor::Check* d = doctortest::find(checks, "daemon.running");
+            QCOMPARE(d->status, doctor::Status::Fail);
+            QVERIFY(!d->remedy.isEmpty());
+            QCOMPARE(doctor::exitCode(checks), 1);
+        }
+        QFile::remove(o.daemonSocket);
+
+        // A compatible daemon of this build.
+        {
+            doctortest::FakeDaemon ok;
+            QVERIFY(ok.listen(o.daemonSocket, cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {},
+                                                                         cortlandd::buildId())));
+            checks = doctor::run(o);
+            const doctor::Check* d = doctortest::find(checks, "daemon.running");
+            QCOMPARE(d->status, doctor::Status::Ok);
+            QCOMPARE(d->detail, QString("running, protocol v%1, same build").arg(cortlandd::kProtocolVersion));
+        }
+    }
+
+    // Secrets seeded in settings, the environment, a tool's output and the
+    // daemon's answers never reach the report, nor do the home path or user.
+    void doctorRedactsSecrets() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-SEEDPATHX-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home");
+        const QString bin = dir.filePath("bin");
+        const QByteArray secret = "sk-ant-api03-SEEDEDSECRET0123456789";
+        doctortest::writeFile(home + "/.claude/settings.json",
+                              "{\"env\":{\"ANTHROPIC_API_KEY\":\"" + secret + "\"},"
+                              "\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"/x/cortland-agent-status " + secret + "\"}]}]}}");
+        doctortest::writeFile(home + "/.codex/config.toml", "api_key = \"" + secret + "\"\n");
+        doctortest::writeFile(home + "/.config/cortland/config.toml", "[sandbox]\nenv = [\"TOKEN=" + secret + "\"]\n");
+        doctortest::writeFile(bin + "/git", "#!/bin/sh\necho \"git version 2.4" + secret + " $HOME\"\n", true);
+        doctortest::writeFile(bin + "/claude", "#!/bin/sh\necho " + secret + "\n", true);
+        doctortest::writeFile(bin + "/bwrap", "#!/bin/sh\n", true);
+
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin));
+        env.set("ANTHROPIC_API_KEY", secret);
+        env.set("GITHUB_TOKEN", "ghp_SEEDEDSECRETTOKEN");
+        env.set("WAYLAND_DISPLAY", "wayland-SEEDEDSECRET");
+        env.set("QT_QPA_PLATFORM", "SEEDEDSECRET:x");
+        env.set("QSG_RHI_BACKEND", "SEEDEDSECRET");
+        env.set("CORTLAND_DAEMON_BUILD_ID", "0.1.5 " + secret);
+        env.unset("QT_QUICK_BACKEND");
+        Sandbox::setBwrapPathOverride(QString());
+
+        doctor::Options o;
+        o.home = home;
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+
+        // A daemon of another build whose build id carries the secret.
+        doctortest::FakeDaemon fake;
+        QVERIFY(fake.listen(o.daemonSocket, cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {},
+                                                                       QString::fromUtf8("/home/someone " + secret))));
+        QList<doctor::Check> checks = doctor::run(o);
+        QString report = doctor::format(checks);
+
+        // A daemon that refuses with a raw error naming a path and the secret.
+        QFile::remove(o.daemonSocket);
+        {
+            doctortest::FakeDaemon refusing;
+            QVERIFY(refusing.listen(o.daemonSocket,
+                                    cortlandd::encodeHelloAck(99, false, QString::fromUtf8(home.toUtf8() + " " + secret))));
+            report += doctor::format(doctor::run(o));
+        }
+
+        QVERIFY(!report.isEmpty());
+        QCOMPARE(doctortest::find(checks, "daemon.running")->status, doctor::Status::Warn);
+        QCOMPARE(doctortest::find(checks, "agent.claude.hooks")->status, doctor::Status::Ok);
+        for (const QString& leak : {QString("SEEDEDSECRET"), QString("SEEDPATHX"), QString("ghp_"), QString("sk-ant"),
+                                    home, dir.path(), QString("/home/"), QString("/tmp/")})
+            QVERIFY2(!report.contains(leak), qPrintable(leak + " leaked:\n" + report));
+        const QString user = qEnvironmentVariable("USER");
+        if (user.size() > 3) QVERIFY2(!report.contains(user), qPrintable(report));
+        // Values that don't pass the allowlist are named, not shown.
+        QVERIFY2(report.contains("build unrecognized"), qPrintable(report));
+        QVERIFY2(report.contains("QT_QPA_PLATFORM set"), qPrintable(report));
+        QCOMPARE(doctor::safeToken("2.47.1"), QString("2.47.1"));
+        QCOMPARE(doctor::safeToken("../etc"), QString("unrecognized"));
+        QCOMPARE(doctor::safeToken("a b"), QString("unrecognized"));
+        QCOMPARE(doctor::safeToken(QString(65, 'a')), QString("unrecognized"));
+    }
+
+    // The built binary, as `cortland doctor` with no display, in a scratch
+    // HOME: it answers quickly, opens nothing, starts no daemon and writes
+    // nothing.
+    void doctorHeadlessCommand() {
+        const QDir appDir(QCoreApplication::applicationDirPath());
+        QString gui;
+        for (const QString& c : {appDir.filePath("../cortland"), appDir.filePath("../../build/cortland")})
+            if (QFileInfo(QDir::cleanPath(c)).isExecutable()) {
+                gui = QDir::cleanPath(c);
+                break;
+            }
+        if (gui.isEmpty()) QSKIP("the cortland binary isn't built (bin/build)");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home");
+        const QString run = dir.filePath("run");
+        QVERIFY(QDir().mkpath(home) && QDir().mkpath(run));
+        QProcessEnvironment env;
+        env.insert("HOME", home);
+        env.insert("PATH", "/usr/bin:/bin");
+        env.insert("XDG_RUNTIME_DIR", run);
+        env.insert("XDG_CONFIG_HOME", home + "/.config");
+        env.insert("XDG_DATA_HOME", home + "/.local/share");
+        env.insert("XDG_STATE_HOME", home + "/.local/state");
+        env.insert("XDG_CACHE_HOME", home + "/.cache");
+        env.insert("ANTHROPIC_API_KEY", "sk-ant-SEEDEDSECRET");
+        // No DISPLAY, WAYLAND_DISPLAY or QT_QPA_PLATFORM: a GUI start would
+        // abort here, so a report means it never reached QGuiApplication.
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.setWorkingDirectory(home);
+        QElapsedTimer t;
+        t.start();
+        p.start(gui, {"doctor"});
+        QVERIFY(p.waitForStarted(5000));
+        QVERIFY2(p.waitForFinished(20000), "cortland doctor didn't finish in 20 s");
+        const QString out = QString::fromUtf8(p.readAllStandardOutput());
+        const QString err = QString::fromUtf8(p.readAllStandardError());
+        QCOMPARE(p.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(p.exitCode() == 0 || p.exitCode() == 1, qPrintable(out + err));
+        QVERIFY2(out.startsWith("Cortland doctor"), qPrintable(out + err));
+        QVERIFY2(out.contains("no display"), qPrintable(out));
+        QVERIFY2(out.contains("cortlandd") && out.contains("not running"), qPrintable(out));
+        QVERIFY2(!out.contains(dir.path()) && !out.contains("SEEDEDSECRET"), qPrintable(out));
+        QVERIFY2(t.elapsed() < 15000, qPrintable(QString::number(t.elapsed())));
+        // Nothing started or written: no daemon socket, no settings, no state.
+        QCOMPARE(QDir(home).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
+        QCOMPARE(QDir(run).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
     }
 };
 

@@ -93,6 +93,17 @@ cortland --install-agent-hooks     # prints "<agent>: installed" or "<agent>: no
 ```
 
 The command works while Cortland is open, and you can run it more than once.
+
+To see what Cortland finds without changing anything, run `cortland doctor`
+(exactly that, with no other arguments). It needs no display and no running
+Cortland, and it never opens a window, starts cortlandd, runs an agent, writes
+settings or hooks, or uses the network. It prints one line per check (app
+version and build, cortlandd, display and renderer, each agent's CLI, settings
+and hooks, Git, the sandbox, desktop integrations) as `ok`, `warn`, `FAIL`,
+`unavailable`, `unknown` or `optional`, with a remedy under anything you can
+fix. The report holds no paths, names, keys or logs, so it's safe to paste
+into a bug report. It exits 1 when any check is `FAIL`, else 0.
+`cortland -e doctor` still runs a program named `doctor` in a new pane.
 Each agent's row shows three separate facts, for example
 `claude on PATH · ~/.claude found · No hooks`:
 

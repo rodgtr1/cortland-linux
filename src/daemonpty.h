@@ -114,8 +114,9 @@ public:
 
     // Probes the daemon at `socketPathOverride` (or default socketPath()) without
     // starting or modifying it. For a legacy v1 daemon, performs a read-only v1
-    // List to populate legacySessionCount.
-    static DaemonProbeResult probeDaemon(const QString& socketPathOverride = {});
+    // List to populate legacySessionCount. `quiet` (cortland doctor) skips
+    // that List and the log line, so the probe is only a connect and a Hello.
+    static DaemonProbeResult probeDaemon(const QString& socketPathOverride = {}, bool quiet = false);
     // Launches `cortlandd --socket <path> --takeover` and waits for the new
     // daemon to finish taking over on the socket.
     static bool takeoverDaemon(const QString& socketPathOverride = {}, QString* error = nullptr);
