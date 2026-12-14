@@ -544,6 +544,8 @@ Rectangle {
         if (c === "pass") return qsTr("All checks pass.")
         if (c === "none") return qsTr("No checks in this repo.")
         if (!c) return qsTr("Not checked yet.")
+        // Why, in the words cortland-ctl queue why uses (queueexplain.h).
+        if (item.checks_explain && item.checks_explain.headline) return item.checks_explain.headline
         return item.checks_detail || qsTr("Checks failed.")
     }
     // The agent review in a line (docs/queue.md, "The reviewer"):
@@ -1324,6 +1326,22 @@ Rectangle {
                                     color: view.cSub
                                     wrapMode: Text.WordWrap
                                     maximumLineCount: 3
+                                    elide: Text.ElideRight
+                                    lineHeight: 1.15
+                                    font.pixelSize: view.px(12)
+                                }
+                                // Failing checks: why, and the one next step, as the
+                                // drawer and cortland-ctl queue why say them.
+                                Text {
+                                    objectName: "queueNeedsChecksWhy:" + card.n.id
+                                    readonly property var e: card.n.checks_explain || null
+                                    width: parent.width
+                                    visible: !!e
+                                    text: !e ? "" : (e.reason || "") + ((e.next || {}).action && e.next.action !== "none"
+                                                    ? "\n" + qsTr("Next: %1").arg(e.next.label || e.next.text) : "")
+                                    color: view.cText
+                                    wrapMode: Text.WordWrap
+                                    maximumLineCount: 4
                                     elide: Text.ElideRight
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)

@@ -383,6 +383,47 @@ WorktreeStatus worktreeStatus(const QString& worktree) {
     return s;
 }
 
+QJsonObject checksFacts(const QString& root, const QString& qdir, const queue::Item& it, const QString& def,
+                        const QList<queue::Item>& items, bool withGit) {
+    int count = 0;
+    const QJsonObject last = queue::lastAttempt(qdir, it.id, &count);
+    if (last.isEmpty() && it.checks.isEmpty() && it.state != queue::State::Checking) return {};
+    QJsonObject f{{QStringLiteral("_last"), last}, {QStringLiteral("_attempts"), count}};
+    if (!withGit || it.state != queue::State::Review || it.branch.isEmpty()) return f;
+    auto commitOf = [&](const QString& branch) {
+        return git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                          QStringLiteral("refs/heads/%1^{commit}").arg(branch)})
+            .out.trimmed();
+    };
+    const QString head = commitOf(it.branch);
+    if (!head.isEmpty()) f[QStringLiteral("head")] = head;
+    const bool wt = !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir();
+    f[QStringLiteral("worktree")] = wt;
+    if (wt) {
+        const WorktreeStatus st = worktreeStatus(it.worktree);
+        if (st.ok) f[QStringLiteral("dirty")] = QJsonArray::fromStringList(st.paths());
+    }
+    // Where its base branch is now, against the pinned base.
+    const QString base = it.base.isEmpty() ? def : it.base;
+    if (!it.baseCommit.isEmpty() && !base.isEmpty()) {
+        const QString tip = commitOf(base);
+        if (!tip.isEmpty()) {
+            const bool contains = tip == it.baseCommit ||
+                                  git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), it.baseCommit, tip}).ok;
+            const Git n = git(root, {QStringLiteral("rev-list"), QStringLiteral("--count"), it.baseCommit + QStringLiteral("..") + tip});
+            QJsonObject up{{QStringLiteral("branch"), base}, {QStringLiteral("commit"), tip},
+                           {QStringLiteral("contains_base"), contains}};
+            if (n.ok) up[QStringLiteral("ahead")] = n.out.trimmed().toInt();
+            f[QStringLiteral("upstream")] = up;
+        }
+    }
+    QJsonArray builds;
+    for (const queue::Item& x : items)
+        if (x.id != it.id && x.base == it.branch && queue::started(x.state)) builds << x.id;
+    f[QStringLiteral("builds_on")] = builds;
+    return f;
+}
+
 // Ask an agent (docs/queue.md, "Ask an agent"): the item's draft request,
 // reports/<id>.draft.json: {task, question_at (when the question it's for was
 // asked), pane (the one asked; empty while it opens), by ("lead", or the

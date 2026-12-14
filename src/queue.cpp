@@ -440,6 +440,7 @@ QString eventName(Event e) {
     case Event::DependencyChanged: return QStringLiteral("go stale");
     case Event::Drop: return QStringLiteral("drop");
     case Event::Resume: return QStringLiteral("resume");
+    case Event::Recheck: return QStringLiteral("recheck");
     }
     return {};
 }
@@ -495,6 +496,9 @@ Transition next(State s, Event e, int autoRoundsUsed) {
         return {std::nullopt, QStringLiteral("already dropped")};
     case Event::Resume:
         if (s == State::Review || s == State::Blocked) return to(State::Running);
+        break;
+    case Event::Recheck:
+        if (s == State::Review) return to(State::Checking);
         break;
     }
     return {std::nullopt, QStringLiteral("can't %1 an item that's %2").arg(eventName(e), stateName(s))};
@@ -707,6 +711,26 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.autoRounds = 0;
         // This review is over; the next report gets a fresh one (its round
         // counts on, for max_review_rounds).
+        it.reviewer.clear();
+        it.reviewModel.clear();
+        it.reviewPending.clear();
+        it.reviewStarted.clear();
+        it.verdict.clear();
+        it.verdictText.clear();
+        it.followups.clear();
+        it.reviewHead.clear();
+        it.reviewTree.clear();
+        it.reviewerConversation.clear();
+        it.reviewerWorkspace.clear();
+        it.reviewRestarted = false;
+        break;
+    case Event::Recheck:
+        // The same report's checks again, as you asked (queue_recheck, or
+        // after queue_update_base): what they found stays until they end,
+        // and only their full pass clears it. Their result is yours: no
+        // automatic round to the worker. A review of an earlier pass is over.
+        it.reason.clear();
+        it.autoRounds = kMaxAutoRounds;
         it.reviewer.clear();
         it.reviewModel.clear();
         it.reviewPending.clear();
@@ -1515,6 +1539,60 @@ QList<QJsonObject> loadAttempts(const QString& dir, const QString& id) {
     if (!f.open(QIODevice::ReadOnly)) return out;
     for (const QByteArray& line : f.readAll().split('\n')) {
         if (line.trimmed().isEmpty()) continue;
+        const QJsonDocument doc = QJsonDocument::fromJson(line);
+        if (doc.isObject()) out << doc.object();
+    }
+    return out;
+}
+
+QJsonObject lastAttempt(const QString& dir, const QString& id, int* count) {
+    if (count) *count = 0;
+    QFile f(attemptsPath(dir, id));
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QList<QByteArray> lines = f.readAll().split('\n');
+    QJsonObject last;
+    int n = 0;
+    for (const QByteArray& line : lines)
+        if (!line.trimmed().isEmpty()) ++n;
+    for (qsizetype i = lines.size() - 1; i >= 0; --i) {
+        if (lines[i].trimmed().isEmpty()) continue;
+        const QJsonDocument doc = QJsonDocument::fromJson(lines[i]);
+        if (doc.isObject()) {
+            last = doc.object();
+            break;
+        }
+    }
+    if (count) *count = n;
+    return last;
+}
+
+QString baseUpdatesPath(const QString& dir, const QString& id) {
+    return QDir(dir).filePath(QStringLiteral("reports/%1.base-updates.jsonl").arg(id));
+}
+
+bool appendBaseUpdate(const QString& dir, const QString& id, const QJsonObject& entry, QString* error) {
+    const QString path = baseUpdatesPath(dir, id);
+    QDir().mkpath(QFileInfo(path).path());
+    QFile f(path);
+    if (!f.open(QIODevice::Append)) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    QJsonObject e = entry;
+    if (!e.contains(QStringLiteral("at"))) e[QStringLiteral("at")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    const QByteArray line = QJsonDocument(e).toJson(QJsonDocument::Compact) + '\n';
+    if (f.write(line) != line.size()) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    return true;
+}
+
+QJsonArray loadBaseUpdates(const QString& dir, const QString& id) {
+    QJsonArray out;
+    QFile f(baseUpdatesPath(dir, id));
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    for (const QByteArray& line : f.readAll().split('\n')) {
         const QJsonDocument doc = QJsonDocument::fromJson(line);
         if (doc.isObject()) out << doc.object();
     }
@@ -3179,10 +3257,16 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         if (r == QLatin1String("review")) {
             QStringList parts;
             const QString checks = str(o, "checks");
+            // Failing: why, in the words the drawer and cortland-ctl queue why
+            // use (checks_explain), and the one thing to do next.
+            const QJsonObject explain = o.value(QStringLiteral("checks_explain")).toObject();
+            const bool explained = checks == QLatin1String("fail") && !explain.isEmpty();
             parts << (checks == QLatin1String("pass")   ? QStringLiteral("Checks pass")
+                      : explained                       ? explain.value(QStringLiteral("headline")).toString()
                       : checks == QLatin1String("fail") ? QStringLiteral("Checks failing")
                       : checks == QLatin1String("none") ? QStringLiteral("No checks")
                                                          : str(o, "reason"));
+            if (explained) card[QStringLiteral("checks_explain")] = explain;
             // "Checks passed · reviewed by agent (opus): approved"; the
             // sign-off or feedback is the card's `signoff`.
             const QString verdict = verdictLabel(str(o, "verdict"));

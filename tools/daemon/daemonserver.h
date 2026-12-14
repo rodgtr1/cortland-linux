@@ -483,6 +483,7 @@ private:
         struct CheckRun {
             quint64 generation = 0;
             QString reported;
+            QString trigger;  // "recheck", "update", or empty (a report)
         };
         QHash<QString, CheckRun> checkRuns;
         quint64 checkGeneration = 0;
@@ -497,6 +498,11 @@ private:
         };
         QHash<QString, Baseline> baselines;
         QSet<QString> committing;  // items whose report is being checked for uncommitted changes
+        // Items being updated onto their base branch (queue_update_base), and
+        // why each item's next checks run when it isn't a report ("recheck",
+        // "update"), kept on their attempt as `trigger`.
+        QSet<QString> updating;
+        QHash<QString, QString> checkTrigger;
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
         QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict

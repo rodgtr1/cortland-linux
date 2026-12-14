@@ -9,6 +9,7 @@
 
 #include "queue.h"
 #include "queuenext.h"
+#include "queueexplain.h"
 
 using namespace queue;
 
@@ -4344,6 +4345,262 @@ private slots:
     }
     // The next step (queuenext.h): one action from an integration view,
     // never an update where nothing should be pushed, and what remains.
+    // ---- Why checks failed (queueexplain.h) ----
+
+    // A q2c98-style run, as its attempts and git facts say it at each step:
+    // a UI test that fails on the pinned base too beside a real regression,
+    // then only the old failure, then main moving on (a candidate fix),
+    // then a pass of the updated branch.
+    void checksExplainFollowsAFailureUntilAFullPass() {
+        const QString base = QStringLiteral("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        const QString head = QStringLiteral("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        const QString main2 = QStringLiteral("cccccccccccccccccccccccccccccccccccccccc");
+        auto failure = [](const QString& test, const QString& kind, const QString& why) {
+            return QJsonObject{{QStringLiteral("check"), QStringLiteral("app")}, {QStringLiteral("test"), test},
+                               {QStringLiteral("class"), kind}, {QStringLiteral("why"), why}};
+        };
+        auto attempt = [&](int n, const QString& outcome, const QJsonArray& failures, const QString& revision) {
+            QJsonObject a{{QStringLiteral("n"), n}, {QStringLiteral("at"), QStringLiteral("2026-12-14T10:00:00Z")},
+                          {QStringLiteral("outcome"), outcome}, {QStringLiteral("base_commit"), base},
+                          {QStringLiteral("wait_ms"), 125000}, {QStringLiteral("trigger"), QStringLiteral("report")},
+                          {QStringLiteral("evidence"), QJsonObject{{QStringLiteral("revision"), revision}}},
+                          {QStringLiteral("checks"),
+                           QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("app")},
+                                                  {QStringLiteral("state"), outcome == QLatin1String("pass") ? QStringLiteral("passed") : QStringLiteral("failed")},
+                                                  {QStringLiteral("duration_ms"), 91000},
+                                                  {QStringLiteral("lock_wait_ms"), 40000},
+                                                  {QStringLiteral("lock"), QStringLiteral("build/.lock")}}}}};
+            if (!failures.isEmpty())
+                a[QStringLiteral("baseline")] = QJsonObject{{QStringLiteral("state"), QStringLiteral("compared")},
+                                                            {QStringLiteral("commit"), base},
+                                                            {QStringLiteral("failures"), failures}};
+            return a;
+        };
+        const QJsonObject old = failure(QStringLiteral("AppTests::queueDrawerChangesTheLead"), QStringLiteral("baseline"),
+                                        QStringLiteral("fails on the base too"));
+        const QJsonObject fresh = failure(QStringLiteral("AppTests::openPrWaits"), QStringLiteral("regression"),
+                                          QStringLiteral("passes on the base"));
+        QJsonObject item{{QStringLiteral("id"), QStringLiteral("q2c9x")}, {QStringLiteral("state"), QStringLiteral("running")},
+                         {QStringLiteral("checks"), QStringLiteral("fail")}, {QStringLiteral("base"), QStringLiteral("main")},
+                         {QStringLiteral("base_commit"), base}, {QStringLiteral("branch"), QStringLiteral("queue/q2c9x")}};
+
+        // 1. Both fail; only the new one went to the worker.
+        QJsonObject e = checksExplain(item, attempt(1, QStringLiteral("fail"), {old, fresh}, head), 1, {});
+        QCOMPARE(e.value("status").toString(), QStringLiteral("fail"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("1 new failure against the base"));
+        QVERIFY2(e.value("reason").toString().startsWith(QStringLiteral("app: AppTests::openPrWaits fails here and passes on the pinned base aaaaaaaaaaaa.")),
+                 qPrintable(e.value("reason").toString()));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("1 other failure kept for review, not sent")));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("worker"));
+        QCOMPARE(e.value("counts").toObject().value("regression").toInt(), 1);
+        QCOMPARE(e.value("counts").toObject().value("baseline").toInt(), 1);
+        QCOMPARE(e.value("timing").toObject().value("text").toString(),
+                 QStringLiteral("waited 2m 5s for its turn · 40s for build/.lock · ran 51s"));
+        QCOMPARE(e.value("timing").toObject().value("run_ms").toInteger(), 51000);
+        QVERIFY(!e.value("cleared").toBool());
+
+        // 2. Only the old one: yours; main hasn't moved, so no update.
+        item[QStringLiteral("state")] = QStringLiteral("review");
+        QJsonObject facts{{QStringLiteral("head"), head}, {QStringLiteral("worktree"), true}, {QStringLiteral("dirty"), QJsonArray{}},
+                          {QStringLiteral("worker_pane"), true}, {QStringLiteral("builds_on"), QJsonArray{}},
+                          {QStringLiteral("upstream"), QJsonObject{{QStringLiteral("branch"), QStringLiteral("main")},
+                                                                   {QStringLiteral("commit"), base},
+                                                                   {QStringLiteral("ahead"), 0},
+                                                                   {QStringLiteral("contains_base"), true}}}};
+        const QJsonObject notNew = attempt(2, QStringLiteral("not_new"), {old}, head);
+        e = checksExplain(item, notNew, 2, facts);
+        QCOMPARE(e.value("status").toString(), QStringLiteral("not_new"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("Checks failed: nothing new against the base"));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("fails on the pinned base aaaaaaaaaaaa too")));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("Nothing went to the worker.")));
+        QVERIFY(!e.value("update").toObject().value("offered").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("review"));
+        QVERIFY(e.value("recheck").toObject().value("safe").toBool());
+        QVERIFY(e.value("current").toBool());
+        QVERIFY(!e.value("cleared").toBool());
+
+        // Sent back meanwhile: the old attempt isn't about the work now.
+        QJsonObject sentBack = item;
+        sentBack[QStringLiteral("state")] = QStringLiteral("running");
+        sentBack.remove(QStringLiteral("checks"));
+        e = checksExplain(sentBack, notNew, 2, {});
+        QCOMPARE(e.value("status").toString(), QStringLiteral("unchecked"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("Not checked since it went back to the worker"));
+        QVERIFY(e.value("failures").toArray().isEmpty());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("wait"));
+
+        // 3. main moved on: Update onto main and recheck, with what it was shown.
+        QJsonObject up = facts.value("upstream").toObject();
+        up[QStringLiteral("commit")] = main2;
+        up[QStringLiteral("ahead")] = 2;
+        facts[QStringLiteral("upstream")] = up;
+        e = checksExplain(item, notNew, 2, facts);
+        QJsonObject u = e.value("update").toObject();
+        QVERIFY(u.value("offered").toBool());
+        QVERIFY(u.value("enabled").toBool());
+        QCOMPARE(u.value("expect_head").toString(), head);
+        QCOMPARE(u.value("expect_onto").toString(), main2);
+        QCOMPARE(u.value("from").toString(), base);
+        QCOMPARE(u.value("label").toString(), QStringLiteral("Update onto main and recheck"));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("update_recheck"));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("main has 2 new commits since the pinned base")));
+
+        // Never under your edits, a PR, or a phase built on it; never a base
+        // that doesn't hold the pinned one.
+        QJsonObject dirty = facts;
+        dirty[QStringLiteral("dirty")] = QJsonArray{QStringLiteral("notes.txt")};
+        e = checksExplain(item, notNew, 2, dirty);
+        QVERIFY(!e.value("update").toObject().value("enabled").toBool());
+        QVERIFY(e.value("update").toObject().value("why_not").toString().contains(QStringLiteral("never discards them")));
+        QVERIFY(!e.value("next").toObject().value("enabled").toBool());
+        QVERIFY(!e.value("recheck").toObject().value("safe").toBool());
+        QJsonObject withPr = item;
+        withPr[QStringLiteral("pr_url")] = QStringLiteral("https://github.com/o/r/pull/9");
+        QVERIFY(checksExplain(withPr, notNew, 2, facts).value("update").toObject().value("why_not").toString().contains(QStringLiteral("has a PR")));
+        QJsonObject built = facts;
+        built[QStringLiteral("builds_on")] = QJsonArray{QStringLiteral("q2c9y")};
+        QVERIFY(checksExplain(item, notNew, 2, built).value("update").toObject().value("why_not").toString().startsWith(QStringLiteral("q2c9y started")));
+        QJsonObject rewritten = facts;
+        up[QStringLiteral("contains_base")] = false;
+        rewritten[QStringLiteral("upstream")] = up;
+        QVERIFY(!checksExplain(item, notNew, 2, rewritten).value("update").toObject().value("offered").toBool());
+        QJsonObject reviewing = item;
+        reviewing[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
+        QVERIFY(!checksExplain(reviewing, notNew, 2, facts).value("recheck").toObject().value("safe").toBool());
+
+        // 4. The updated branch passes: only that clears it.
+        const QString updated = QStringLiteral("dddddddddddddddddddddddddddddddddddddddd");
+        QJsonObject passItem = item;
+        passItem[QStringLiteral("checks")] = QStringLiteral("pass");
+        QJsonObject now = facts;
+        now[QStringLiteral("head")] = updated;
+        e = checksExplain(passItem, attempt(3, QStringLiteral("pass"), {}, updated), 3, now);
+        QCOMPARE(e.value("status").toString(), QStringLiteral("pass"));
+        QVERIFY(e.value("cleared").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("none"));
+        QVERIFY(!e.value("recheck").toObject().value("safe").toBool());
+        // A pass of an earlier commit doesn't.
+        e = checksExplain(passItem, attempt(3, QStringLiteral("pass"), {}, head), 3, now);
+        QVERIFY(!e.value("cleared").toBool());
+        QVERIFY(!e.value("current").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("recheck"));
+    }
+
+    // A lock that gave up, and a test that failed in the suite and passed
+    // alone: neither the worker's, neither a pass; Recheck where safe.
+    void checksExplainLockWaitsAndIntermittentFailures() {
+        const QJsonObject item{{QStringLiteral("id"), QStringLiteral("qlock")}, {QStringLiteral("state"), QStringLiteral("review")},
+                               {QStringLiteral("checks"), QStringLiteral("fail")}, {QStringLiteral("base_commit"), QStringLiteral("abc")}};
+        const QJsonObject facts{{QStringLiteral("head"), QStringLiteral("h1")}, {QStringLiteral("worktree"), true},
+                                {QStringLiteral("dirty"), QJsonArray{}}, {QStringLiteral("worker_pane"), true}};
+        const QJsonObject waited{
+            {QStringLiteral("n"), 1}, {QStringLiteral("outcome"), QStringLiteral("waited")}, {QStringLiteral("wait_ms"), 0},
+            {QStringLiteral("evidence"), QJsonObject{{QStringLiteral("revision"), QStringLiteral("h1")}}},
+            {QStringLiteral("checks"),
+             QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("app tests")},
+                                    {QStringLiteral("state"), QStringLiteral("wait_timed_out")},
+                                    {QStringLiteral("duration_ms"), 1800500},
+                                    {QStringLiteral("lock_wait_ms"), 1800000},
+                                    {QStringLiteral("lock"), QStringLiteral("build/.lock")},
+                                    {QStringLiteral("reason"), QStringLiteral("gave up after waiting 1800s for build/.lock")}}}}};
+        QJsonObject e = checksExplain(item, waited, 1, facts);
+        QCOMPARE(e.value("status").toString(), QStringLiteral("waited"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("Checks couldn't finish: the checkout was busy"));
+        QVERIFY2(e.value("reason").toString().startsWith(QStringLiteral("gave up after waiting 1800s for build/.lock")),
+                 qPrintable(e.value("reason").toString()));
+        QCOMPARE(e.value("failures").toArray().first().toObject().value("class").toString(), QStringLiteral("environment"));
+        QCOMPARE(e.value("timing").toObject().value("text").toString(),
+                 QStringLiteral("waited 0ms for its turn · 30m 0s for build/.lock · ran 500ms"));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("recheck"));
+        QCOMPARE(e.value("next").toObject().value("label").toString(), QStringLiteral("Recheck"));
+        QVERIFY(!e.value("cleared").toBool());
+
+        const QJsonObject flaky{
+            {QStringLiteral("n"), 2}, {QStringLiteral("outcome"), QStringLiteral("intermittent")},
+            {QStringLiteral("evidence"), QJsonObject{{QStringLiteral("revision"), QStringLiteral("h1")}}},
+            {QStringLiteral("checks"),
+             QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("daemon")},
+                                    {QStringLiteral("state"), QStringLiteral("failed")},
+                                    {QStringLiteral("intermittent"), true},
+                                    {QStringLiteral("replay"), QJsonObject{{QStringLiteral("test"), QStringLiteral("DaemonTests::queueDecideThenSendBack")},
+                                                                           {QStringLiteral("state"), QStringLiteral("passed")}}}}}}};
+        e = checksExplain(item, flaky, 2, facts);
+        QCOMPARE(e.value("status").toString(), QStringLiteral("intermittent"));
+        QCOMPARE(e.value("failures").toArray().first().toObject().value("test").toString(),
+                 QStringLiteral("DaemonTests::queueDecideThenSendBack"));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("never a pass")));
+        QVERIFY(!e.value("cleared").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("recheck"));
+        // Its worker's pane gone: no recheck (the checks run there).
+        QJsonObject gone = facts;
+        gone[QStringLiteral("worker_pane")] = false;
+        e = checksExplain(item, flaky, 2, gone);
+        QVERIFY(!e.value("recheck").toObject().value("safe").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("review"));
+
+        // Waiting its turn: what it waits for, no attempt shown as current.
+        QJsonObject checking = item;
+        checking[QStringLiteral("state")] = QStringLiteral("checking");
+        checking[QStringLiteral("waiting")] = QStringLiteral("waiting for heavy checks: 1 of 1 at once in repo running (q7k2m)");
+        e = checksExplain(checking, flaky, 2, {});
+        QCOMPARE(e.value("status").toString(), QStringLiteral("waiting"));
+        QVERIFY(e.value("reason").toString().startsWith(QStringLiteral("Waiting for heavy checks")));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("wait"));
+        QVERIFY(e.value("failures").toArray().isEmpty());
+    }
+
+    // The terminal's words are the panel's: the same headline, why, time,
+    // failures and next step, with the command to run it.
+    void checksExplainTextSaysWhatThePanelSays() {
+        const QJsonObject e{
+            {QStringLiteral("headline"), QStringLiteral("Checks failed: nothing new against the base")},
+            {QStringLiteral("reason"), QStringLiteral("app: T fails on the pinned base aaaa too.")},
+            {QStringLiteral("timing"), QJsonObject{{QStringLiteral("text"), QStringLiteral("waited 1s for its turn · ran 2s")}}},
+            {QStringLiteral("failures"), QJsonArray{QJsonObject{{QStringLiteral("check"), QStringLiteral("app")},
+                                                                {QStringLiteral("test"), QStringLiteral("T")},
+                                                                {QStringLiteral("class"), QStringLiteral("baseline")},
+                                                                {QStringLiteral("label"), QStringLiteral("fails on the base too")},
+                                                                {QStringLiteral("why"), QStringLiteral("fails on the base too")}}}},
+            {QStringLiteral("attempt"), QJsonObject{{QStringLiteral("n"), 2}, {QStringLiteral("of"), 2},
+                                                    {QStringLiteral("outcome"), QStringLiteral("not_new")},
+                                                    {QStringLiteral("revision"), QStringLiteral("bbbbbbbbbbbbbbbb")}}},
+            {QStringLiteral("next"), QJsonObject{{QStringLiteral("action"), QStringLiteral("update_recheck")},
+                                                 {QStringLiteral("label"), QStringLiteral("Update onto main and recheck")},
+                                                 {QStringLiteral("text"), QStringLiteral("Update the branch.")},
+                                                 {QStringLiteral("enabled"), true}}}};
+        const QString t = checksExplainText(QStringLiteral("q1"), e);
+        QVERIFY2(t.startsWith(QStringLiteral("q1 · Checks failed: nothing new against the base\n")), qPrintable(t));
+        QVERIFY(t.contains(QStringLiteral("  why:      app: T fails on the pinned base aaaa too.\n")));
+        QVERIFY(t.contains(QStringLiteral("  time:     waited 1s for its turn · ran 2s\n")));
+        QVERIFY2(t.contains(QStringLiteral("    [baseline] app: T — fails on the base too\n")), qPrintable(t));
+        QVERIFY(t.contains(QStringLiteral("  attempt:  2 of 2, not_new, commit bbbbbbbbbbbb")));
+        QVERIFY(t.contains(QStringLiteral("  next:     Update onto main and recheck: Update the branch. (cortland-ctl queue update q1)\n")));
+        QCOMPARE(durationText(350), QStringLiteral("350ms"));
+        QCOMPARE(durationText(125000), QStringLiteral("2m 5s"));
+    }
+
+    // Recheck: review → checking only; what failed stays until a result,
+    // and the result is yours (no automatic round).
+    void recheckKeepsTheFailureUntilAResult() {
+        Item it = make(QStringLiteral("q1"), State::Review);
+        it.checks = QStringLiteral("fail");
+        it.checksDetail = QStringLiteral("app: T: baseline");
+        it.reason = QStringLiteral("checks failed, nothing shown new");
+        it.autoRounds = 0;
+        it.verdict = QStringLiteral("accept");
+        QVERIFY(apply(it, Event::Recheck));
+        QCOMPARE(it.state, State::Checking);
+        QCOMPARE(it.checks, QStringLiteral("fail"));
+        QCOMPARE(it.checksDetail, QStringLiteral("app: T: baseline"));
+        QCOMPARE(it.autoRounds, kMaxAutoRounds);
+        QVERIFY(it.verdict.isEmpty());
+        QVERIFY(it.reason.isEmpty());
+        QVERIFY(apply(it, Event::ChecksFail, nullptr, QStringLiteral("again")));
+        QCOMPARE(it.state, State::Review);  // not back to the worker
+        QVERIFY(!next(State::Running, Event::Recheck).ok());
+        QVERIFY(!next(State::Done, Event::Recheck).ok());
+    }
+
     void nextStepFromIntegration() {
         auto view = [](const QString& status, const QString& next, QJsonObject more = {}) {
             QJsonObject v{{"unit", "sabcd"}, {"kind", "stack"}, {"title", "Parser"}, {"status", status},

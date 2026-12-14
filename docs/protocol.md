@@ -2707,6 +2707,8 @@ worker's session gone, and why it can't be resumed)}`. A stack file has `lead` a
 | `queue_ask_agent` | `id` | Yours (not from an agent's pane). For an item blocked on its worker's question that's yours (`lead_asked` empty), with its worker's pane open: asks for a draft of your answer. To the lead's pane when it's live and runs an agent, or the one pane its `lead_conversation` moved to (which becomes the lead, as for a question): `<cortland from="the person" task=… queue="<id>" kind="draft">` with the answers so far and the question. Otherwise a new pane: `[queue] worker` with a prompt naming its brief, `.cortland/queue/reports/<id>.draft/brief.md` (the stack's intro, the item's spec, the earlier phases' specs and reports, the answers so far, the question), a worker of the item's task with role `drafter`, sandboxed in the item's worktree with that folder read-only, below the worker's pane. The request is `.cortland/queue/reports/<id>.draft.json`. Fails while an earlier request still drafts (`"Already asked <agent>: …"`); one whose draft is in, or whose pane closed, is replaced (its pane closes). Replies `{id, asked ("lead" or the worker's short name), pane}` (for a new pane, once it's open). |
 | `queue_draft` | `id`, `text` and `why`, or `yours` | Only from the pane `queue_ask_agent` asked for this item (else `"Only the pane Cortland asked to draft <id>'s answer sends its draft"`), only while the item is still blocked on that question and it's yours (else `"<id> doesn't wait on the question you were asked about any more …"`), and once (`"Your draft for <id> is in already …"`). `text` (under 20000 characters) needs `why` (one or two lines); `yours` (why only the person can decide, and the trade-off) has no `text`. Keeps it for `queue_show`'s `draft`, logs it in the task file, and sends a `queue` event; it doesn't unblock the item or reach the worker. A pane Cortland opened for it closes. Replies `{id, drafted: true, note}`. |
 | `queue_retry` | `id`, `unsandboxed` (bool) | review \| blocked \| stale → ready: the pane closes, the task ends, a clean worktree is removed, and the next run starts on a fresh branch (`queue/<id>-<slug>-2`, …). Started items after it go stale, and their workers are told to stop. `unsandboxed` sets the item's `sandbox: false` first (after a sandbox denial). Replies `{id, state, sandbox?, sandbox_allow?}`. |
+| `queue_recheck` | `id` | Yours (not from an agent's pane). review → checking: the item's checks again, on its worktree as it is, as for a report (the heavy-check permit, the base comparison), the attempt's `trigger` `"recheck"`. Refused unless it's in review with checks to run, no agent reviewing it, its worktree there with no uncommitted or untracked files, and its worker's pane open (the checks run there). What they found stays (`checks: "fail"`) until they end; their result is yours (no automatic round). Replies `{id, state: "checking", rechecking: true}`. |
+| `queue_update_base` | `id`, `expect_head`, `expect_onto` (both required) | Yours (not from an agent's pane). For `checks_explain.update`: rebases the item's branch, in its worktree, from its pinned `base_commit` onto `expect_onto`, which must be its base branch's commit now (`base`, else the default branch), from `expect_head`, which must be the branch's commit now (`git rebase --no-update-refs --onto <expect_onto> <base_commit>`, no autostash); then `base_commit` is `expect_onto` and the checks run again as `queue_recheck`'s (`trigger: "update"`). Refused, nothing changed, when either commit moved ("look again"), the worktree has uncommitted or untracked files ("Cortland never discards them"), it isn't on the branch, the item has a PR or isn't in review, an agent reviews it, another item started on its branch, its worker's pane is gone, or the base branch doesn't hold the pinned base. A conflict is aborted (`git rebase --abort`) and fails with the conflicting files and the branch's commit, unchanged. Updates and conflicts are kept in `base_updates` and logged in the task file. Replies `{id, state: "checking", rechecking: true, base_commit, head_before, head_after}`. |
 | `queue_resume` | `id` | Yours (not from an agent's pane). review \| blocked → running, for an item whose worker's session is gone and whose `worker_conversation` is known: a new worker of the item's task, role `<id>`, launched in the queue's tab with the worker command's agent resume command (`claude … --resume <id>`, `codex … resume <id>`, `agy … --conversation <id>`) and, as its prompt, "Cortland restarted and your session ended. Carry on where you left off: queue item <id>, "<title>". Report with cortland-ctl report when done.", in the item's worktree and branch with its sandbox settings. Logged in the task file and the answers (`kind: "resume"`). The reply waits for the pane: `{id, state: "running", resumed: true}`. Refused with the reason when the conversation is unknown, the worktree or task is gone, the worker is live, the agent is reviewing it, or a sandboxed worker's recorded workspace isn't its worktree. |
 | `queue_allow` | `id`, `path` (absolute, existing) | After a sandbox denial: adds `path` to the item's `sandbox_allow` (mounted read-write on its runs) and retries it, as `queue_retry`. Refused for home itself, anything holding it, or `/`. Not from an agent's pane. |
 | `queue_drop` | `id` (item or stack), `remove_worktree` (bool) | → dropped (a stack: everything in it not done). Closes the pane and ends the task; `remove_worktree` removes the worktree even with changes. Started items after it go stale. |
@@ -2753,6 +2755,32 @@ prints the views as text, or with `--json` as JSON with each one's `next`; it re
 
 **Items** also carry `pane` (the worker's pane, while it exists) in
 `queue_list` and `queue_show`, for the panel's Go to pane.
+
+**Why checks failed (`checks_explain`).** Items of a run not finished, in
+`queue_list` and `queue_show`, once checked (or checking), carry
+`checks_explain`, worked out by cortlandd (src/queueexplain.h,
+`queue::checksExplain`) from the item, its last kept attempt and git now
+(for items in review: the branch's commit, its worktree's uncommitted
+files, the base branch's commit and how far past the pinned `base_commit`
+it is, items started on its branch; and whether the worker's pane is open):
+`{status ("unchecked" | "waiting" | "running" | "none" | an attempt's
+outcome), tone ("done" | "danger" | "needs" | "blocked" | "sub"), headline,
+reason, next: {action ("none" | "wait" | "worker" | "recheck" |
+"update_recheck" | "review"), label?, text, enabled, why_not?}, timing?:
+{wait_ms (the heavy-check permit), lock_wait_ms, run_ms, text}, failures:
+[{check, test?, class, label, why}], counts: {regression, baseline,
+intermittent, environment, unknown}, attempt?: {n, of, at, outcome,
+trigger?, revision?, base_commit?}, current? (the attempt was for the
+branch's commit now), cleared (a pass of every check on that commit:
+nothing else), recheck: {safe, why?}, update: {offered, enabled?, branch?,
+from?, onto?, ahead?, expect_head?, expect_onto?, label?, why_not?}}`.
+The panel and `cortland-ctl queue why <id> [--json]` say it from this
+object (`queue::checksExplainText` for the terminal). A Needs you card for
+an item whose checks fail carries it too. Each check attempt has `trigger`
+(`"report"`, `"recheck"`, `"update"`). `queue_show` adds `base_updates`:
+`[{at, by, branch, from, onto, head_before, head_after?, outcome ("updated"
+| "conflict"), files?, why?}]`, from `reports/<id>.base-updates.jsonl`,
+never rewritten.
 
 **The folder watcher.** Any queue action makes `cortlandd` watch that
 repository's queue folder (made if missing) and its item files. A visible

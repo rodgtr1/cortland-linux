@@ -715,6 +715,46 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   when cortlandd starts (whatever an earlier one left). The base's run is
   never a check of its own: nothing in it triggers checks, a comparison or
   a send.
+- **Why checks failed, and what's next:** one explanation per item
+  (`checks_explain`, src/queueexplain.h), worked out by cortlandd from the
+  item, its last kept attempt and what git says now, and said the same way
+  by the panel (the drawer's and review box's Checks, the Needs you card)
+  and `cortland-ctl queue why <id>`, so they always agree. It has a
+  headline and why; the time waited for the heavy-check permit apart from
+  the time waited for a lock (`build/.lock`) and the time the checks ran;
+  each failing test with its class (new, fails on the base too, suspected
+  intermittent, couldn't finish, unknown) and why; the attempt it's from
+  (n of all kept, what ran it: a report, a recheck or an update, the
+  commit and the pinned base), with every earlier attempt a tap away
+  (Earlier attempts) and in `queue show`; and the one next step:
+  - *wait*: the checks wait their turn or run;
+  - *worker*: new failures went back to the worker (its automatic round);
+  - *Recheck*: run every check again, as the worktree is: offered for a
+    lock that gave up, a suspected intermittent failure, a stale result,
+    checks that couldn't run, or a pass of an earlier commit. Only when
+    it's safe: the item in review, no agent reviewing it, its worker's pane
+    open (the checks run there), its worktree there and clean (a result of
+    uncommitted changes wouldn't stand for its commit). Its result is
+    yours: no automatic round, and a regression it finds stays with you;
+  - *Update onto <base branch> and recheck*: when something fails on the
+    pinned base too (or couldn't be told apart) and the base branch has
+    moved on from the pinned base, it may hold the fix. You press it; it's
+    never done by itself. It rebases the branch's commits since the pinned
+    base onto the base branch's commit you were shown (`expect_onto`), from
+    the branch's commit you were shown (`expect_head`); if either moved, it
+    stops with nothing changed ("look again"). It refuses uncommitted or
+    untracked files in the worktree (Cortland never stashes or discards
+    them), an item with a PR, one whose branch another item already started
+    on, and a base branch that no longer holds the pinned base. A conflict
+    is aborted, the branch put back where it was, and the error names the
+    files: resolve it by hand, or send it back for the worker to update.
+    Only then is `base_commit` moved to the new commit (logged in the task
+    file and in `reports/<id>.base-updates.jsonl`, `queue show`'s
+    `base_updates`, conflicts too), and every check runs again;
+  - *review*: yours to decide (send back, accept knowing it fails, retry).
+  Nothing clears a failure but a pass of every check on the branch's
+  commit as it is now: a replay that passed alone, a recheck still running,
+  or a pass of an earlier commit leaves it failing (`cleared: false`).
 - **Stale results are rejected:** when the working tree or its commit
   changed while the checks ran, their result is for neither: it isn't
   published as a pass or a failure, nothing goes to the worker, and the
@@ -1260,6 +1300,10 @@ cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worke
 cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--refresh] [--json]
 cortland-ctl queue show <id> [--refresh]
+cortland-ctl queue why <id> [--json]       # why its checks came to what they did, and what's next
+cortland-ctl queue recheck <id>            # in review: its checks again, worktree as it is (not from agent panes)
+cortland-ctl queue update <id> [--expect-head C --expect-onto C]
+                                           # as queue why offers: onto its base branch, then recheck (not from agent panes)
 cortland-ctl queue integration [stack|id] [--refresh] [--json]   # each PR's next step, in words
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)

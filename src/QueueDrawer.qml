@@ -75,6 +75,13 @@ Rectangle {
             flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), top))
         })
     }
+    // To the Checks section: why they failed and what's next.
+    function scrollToChecks() {
+        Qt.callLater(() => {
+            const top = checksCol.mapToItem(col, 0, 0).y + col.y - drawer.v.px(16)
+            flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), top))
+        })
+    }
     readonly property var evidenceImages: v.evidenceImages(d)
     readonly property var evidenceFiles: v.evidenceFiles(d)
     function scrollToAnswer() {
@@ -190,6 +197,9 @@ Rectangle {
         return "—"
     }
     readonly property var checks: d.checks_results || []
+    // Why its checks came to what they did (queueexplain.h): the drawer's
+    // own fetch (queue_show) when it's this item's, else the list's.
+    readonly property var explain: (d.id === it.id && d.checks_explain) || it.checks_explain || null
 
     // Change lead… (docs/queue.md, "Change the lead"), in the ⋯ menus.
     component ChangeLeadItem: MenuItem {
@@ -1042,16 +1052,21 @@ Rectangle {
 
             // Checks: each one's result; Check output shows what it printed.
             Column {
-                visible: !!drawer.it.checks
+                id: checksCol
+                visible: !!drawer.it.checks || !!drawer.explain
                 width: parent.width
                 spacing: drawer.v.px(8)
                 Heading {
                     text: qsTr("Checks") + (drawer.it.diff ? " · " + drawer.it.diff : "")
                 }
                 QueueChecks {
+                    objectName: "queueDrawerChecks"
                     width: parent.width
                     qv: drawer.v
                     item: drawer.it
+                    explain: drawer.explain
+                    attempts: drawer.d.check_attempts || []
+                    actions: !drawer.readOnly
                     checks: drawer.checks
                     showOutput: drawer.showOutput
                 }

@@ -61,6 +61,7 @@
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "queue.h"
+#include "queueexplain.h"
 #include "queuenext.h"
 #include "taskboard.h"
 #include "turncoordinator.h"
@@ -8614,6 +8615,12 @@ private slots:
                 {QStringLiteral("config"), QStringLiteral("cfg")},
                 {QStringLiteral("environment"), QStringLiteral("env")}};
     }
+    static bool worktreeClean(const QString& dir) {
+        QProcess p;
+        p.start(QStringLiteral("git"), {QStringLiteral("-C"), dir, QStringLiteral("status"), QStringLiteral("--porcelain")});
+        p.waitForFinished(10000);
+        return p.exitCode() == 0 && p.readAllStandardOutput().trimmed().isEmpty();
+    }
     // The checks' last message to the worker, from its task's log.
     static QString checksFeedback(const QString& log) {
         const qsizetype at = log.lastIndexOf(QStringLiteral("The checks failed after your report"));
@@ -8725,6 +8732,338 @@ private slots:
         QCOMPARE(answered, 2);
         QVERIFY(r.reviewerSplits().isEmpty());
         QCOMPARE(r.item(id)->state, queue::State::Review);
+    }
+
+    // ---- Why checks failed, Recheck, Update and recheck (docs/queue.md) ----
+
+    // q2c98 replayed on a disposable repository: a UI test that already
+    // fails on the pinned base beside a genuine regression. Only the
+    // regression reaches the worker; then only the old failure is left, and
+    // it's yours. A lock that gave up and a test that passes alone after the
+    // suite failed are rechecked, never green. main gets the fix: Update and
+    // recheck is offered with the commits shown, refuses your edits and
+    // anything that moved, stops on a conflict with nothing changed, then
+    // updates the branch and only that full pass of the branch as it is
+    // clears the failure. The panel's card, queue show and cortland-ctl
+    // queue why agree throughout; a restart keeps it all, the old attempts
+    // as they were.
+    void queueExplainsChecksAndUpdatesOntoAFix() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        const QString id = QStringLiteral("q2c9r");
+        auto headOf = [](const QString& dir) {
+            QProcess p;
+            p.start(QStringLiteral("git"), {QStringLiteral("-C"), dir, QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+            p.waitForFinished(10000);
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+        const QString old = QStringLiteral("AppTests::queueDrawerChangesTheLead");
+        const QString fresh = QStringLiteral("AppTests::openPrWaitsForItsBase");
+        // Each run of the item's checks answers the next of these.
+        QStringList script{QStringLiteral("both"), QStringLiteral("old"), QStringLiteral("lock"), QStringLiteral("flaky"),
+                           QStringLiteral("old"), QStringLiteral("pass")};
+        int answered = 0;
+        r.q.window->verifyAnswer = [&](const QJsonObject&) {
+            ++answered;
+            QJsonObject evidence = itemEvidence();
+            evidence[QStringLiteral("revision")] = headOf(r.item(id)->worktree);
+            const QString mode = script.isEmpty() ? QStringLiteral("pass") : script.takeFirst();
+            const int which = mode == QLatin1String("both") ? 1 : mode == QLatin1String("old") ? 2
+                              : mode == QLatin1String("lock") ? 3 : mode == QLatin1String("flaky") ? 4 : 5;
+            switch (which) {
+            case 1:
+                return checksAnswer({failingApp({old, fresh}, QStringLiteral("FAIL!  : %1() tapped none\n   Loc: [cortland_tests.cpp(8558)]\n"
+                                                                             "FAIL!  : %2() aimed at main\n   Loc: [daemon.cpp(12)]\n")
+                                                                  .arg(old, fresh))},
+                                    evidence);
+            case 2: return checksAnswer({failingApp({old}, QStringLiteral("FAIL!  : %1() tapped none\n").arg(old))}, evidence);
+            case 3:  // the checkout's build lock held past the budget: never ran
+                return checksAnswer({QJsonObject{{QStringLiteral("name"), QStringLiteral("app")},
+                                                 {QStringLiteral("command"), QStringLiteral("bin/test app")},
+                                                 {QStringLiteral("state"), QStringLiteral("wait_timed_out")},
+                                                 {QStringLiteral("exit_code"), -1},
+                                                 {QStringLiteral("exit_kind"), QStringLiteral("wait_timeout")},
+                                                 {QStringLiteral("duration_ms"), 1800400},
+                                                 {QStringLiteral("lock_wait_ms"), 1800000},
+                                                 {QStringLiteral("run_ms"), 400},
+                                                 {QStringLiteral("lock"), QStringLiteral("build/.lock")},
+                                                 {QStringLiteral("reason"), QStringLiteral("gave up after waiting 1800s for build/.lock (lock_wait_seconds)")}}},
+                                    evidence);
+            case 4: {  // failed in the suite, passed alone
+                QJsonObject c = failingApp({old});
+                c[QStringLiteral("replay")] = QJsonObject{{QStringLiteral("test"), old}, {QStringLiteral("state"), QStringLiteral("passed")},
+                                                          {QStringLiteral("exit_code"), 0}};
+                c[QStringLiteral("intermittent")] = true;
+                return checksAnswer({c}, evidence);
+            }
+            default: {
+                QJsonObject res = checksAnswer({QJsonObject{{QStringLiteral("name"), QStringLiteral("app")},
+                                                            {QStringLiteral("state"), QStringLiteral("passed")},
+                                                            {QStringLiteral("exit_code"), 0},
+                                                            {QStringLiteral("duration_ms"), 51000}}},
+                                               evidence);
+                QJsonObject result = res.value(QStringLiteral("result")).toObject();
+                result[QStringLiteral("passed")] = 1;
+                result[QStringLiteral("failed")] = 0;
+                res[QStringLiteral("result")] = result;
+                return res;
+            }
+            }
+        };
+        int baseRuns = 0;
+        r.q.window->baselineAnswer = [&](const QJsonObject& req) {
+            ++baseRuns;
+            return checksAnswer({failingApp({old}, QStringLiteral("FAIL!  : %1()\n").arg(old))},
+                                {{QStringLiteral("revision"), headOf(req.value(QStringLiteral("dir")).toString())},
+                                 {QStringLiteral("clean"), true},
+                                 {QStringLiteral("config"), QStringLiteral("cfg")},
+                                 {QStringLiteral("environment"), QStringLiteral("env")}});
+        };
+        auto act = [&](const QString& action, const QJsonObject& extra = {}) {
+            QJsonObject req{{QStringLiteral("action"), action}, {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root}};
+            for (auto k = extra.begin(); k != extra.end(); ++k) req[k.key()] = k.value();
+            return r.q.rig.ipc(req);
+        };
+        auto ctl = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(r.q.root);
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), r.q.rig.ctrl);
+            env.remove(QStringLiteral("CORTLAND_PANE_ID"));
+            p.setProcessEnvironment(env);
+            p.start(r.ctl, args);
+            p.waitForFinished(20000);
+            return QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
+        };
+        auto explain = [&] { return r.show(id).value(QStringLiteral("checks_explain")).toObject(); };
+        // The panel's Needs you card, from queue_list as the panel reads it.
+        auto card = [&]() -> QJsonObject {
+            const QJsonArray items = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), r.q.root}})
+                                         .value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+            for (const QJsonValue& c : queue::panelView(items, {}, 0).value(QStringLiteral("needs")).toArray())
+                if (c.toObject().value(QStringLiteral("id")).toString() == id) return c.toObject();
+            return {};
+        };
+        // With CORTLAND_QUEUE_EVIDENCE set: each step's cortland-ctl queue why
+        // and the panel card's lines, appended there for review.
+        const QString evidenceFile = qEnvironmentVariable("CORTLAND_QUEUE_EVIDENCE");
+        auto record = [&](const QString& step, const QString& text) {
+            if (evidenceFile.isEmpty()) return;
+            QFile f(evidenceFile);
+            if (f.open(QIODevice::Append)) f.write(QStringLiteral("==== %1\n%2\n").arg(step, text).toUtf8());
+        };
+        // queue show, the card and cortland-ctl queue why say the same.
+        auto agree = [&](const QJsonObject& e) {
+            const QString text = ctl({QStringLiteral("queue"), QStringLiteral("why"), id});
+            const QJsonObject c0 = card();
+            record(QStringLiteral("cortland-ctl queue why %1 (status %2)").arg(id, e.value(QStringLiteral("status")).toString()),
+                   text + QStringLiteral("-- the panel's Needs you card:\n%1\n%2\n")
+                              .arg(c0.value(QStringLiteral("meta")).toString(),
+                                   c0.value(QStringLiteral("checks_explain")).toObject().value(QStringLiteral("reason")).toString()));
+            if (text != queue::checksExplainText(id, e)) return QStringLiteral("cli text differs:\n%1\nvs\n%2").arg(text, queue::checksExplainText(id, e));
+            const QJsonObject json = QJsonDocument::fromJson(ctl({QStringLiteral("queue"), QStringLiteral("why"), id, QStringLiteral("--json")}).toUtf8()).object();
+            if (json != e) return QStringLiteral("cli json differs");
+            const QJsonObject c = card();
+            if (c.value(QStringLiteral("checks_explain")).toObject() != e) return QStringLiteral("card's explanation differs");
+            if (!c.value(QStringLiteral("meta")).toString().startsWith(e.value(QStringLiteral("headline")).toString()))
+                return QStringLiteral("card's meta: ") + c.value(QStringLiteral("meta")).toString();
+            return QString();
+        };
+
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && !r.item(id)->baseCommit.isEmpty(), 30000);
+        const QString pinned = r.item(id)->baseCommit;
+        r.q.rig.write(QStringLiteral("go"), "");
+
+        // 1. Both fail: only the regression goes to the worker.
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->autoRounds == 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!checksFeedback(r.taskFile(id)).isEmpty(), 10000);
+        QString feedback = checksFeedback(r.taskFile(id));
+        // How many times the checks' failures went to the worker.
+        auto sends = [&] { return int(r.taskFile(id).count(QStringLiteral("The checks failed after your report"))); };
+        const int sent = sends();
+        QVERIFY2(feedback.contains(fresh) && !feedback.contains(old) && !feedback.contains(QStringLiteral("cortland_tests.cpp(8558)")),
+                 qPrintable(feedback));
+        record(QStringLiteral("what reached the worker (the regression only)"),
+               feedback.left(feedback.indexOf(QStringLiteral("Fix it, commit"))).replace(QStringLiteral("\\n"), QStringLiteral("\n")));
+        QJsonObject e = explain();
+        QCOMPARE(e.value(QStringLiteral("status")).toString(), QStringLiteral("fail"));
+        QCOMPARE(e.value(QStringLiteral("next")).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("worker"));
+        QCOMPARE(e.value(QStringLiteral("counts")).toObject().value(QStringLiteral("regression")).toInt(), 1);
+        QCOMPARE(e.value(QStringLiteral("counts")).toObject().value(QStringLiteral("baseline")).toInt(), 1);
+
+        // 2. Fixed the regression; the old failure is left: yours, nothing sent.
+        r.q.rig.write(QStringLiteral("again-") + id, "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review && answered == 2, 30000);
+        QCOMPARE(sends(), sent);  // nothing new went to the worker
+        const QString head = headOf(r.item(id)->worktree);
+        e = explain();
+        QCOMPARE(e.value(QStringLiteral("status")).toString(), QStringLiteral("not_new"));
+        QVERIFY(!e.value(QStringLiteral("update")).toObject().value(QStringLiteral("offered")).toBool());  // main hasn't moved
+        QVERIFY(e.value(QStringLiteral("recheck")).toObject().value(QStringLiteral("safe")).toBool());
+        QVERIFY(!e.value(QStringLiteral("cleared")).toBool());
+        QVERIFY(e.value(QStringLiteral("current")).toBool());
+        QString disagree = agree(e);
+        QVERIFY2(disagree.isEmpty(), qPrintable(disagree));
+
+        // Recheck refuses uncommitted files (they'd be checked, not the commit) and leaves them.
+        r.q.rig.write(QStringLiteral("scratch"), "");
+        QFile::copy(r.q.rig.dir.filePath(QStringLiteral("scratch")), r.item(id)->worktree + QStringLiteral("/notes.txt"));
+        QJsonObject res = act(QStringLiteral("queue_recheck"));
+        QVERIFY(!res.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(res.value(QStringLiteral("error")).toString().contains(QStringLiteral("uncommitted changes (notes.txt)")),
+                 qPrintable(res.value(QStringLiteral("error")).toString()));
+        QVERIFY(QFileInfo::exists(r.item(id)->worktree + QStringLiteral("/notes.txt")));
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+        e = explain();
+        QVERIFY(!e.value(QStringLiteral("recheck")).toObject().value(QStringLiteral("safe")).toBool());
+        QVERIFY(QFile::remove(r.item(id)->worktree + QStringLiteral("/notes.txt")));
+
+        // 3. Recheck: the build lock held past its budget. Not the code, not green.
+        res = act(QStringLiteral("queue_recheck"));
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review && answered == 3, 30000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("fail"));
+        e = explain();
+        QCOMPARE(e.value(QStringLiteral("status")).toString(), QStringLiteral("waited"));
+        QVERIFY2(e.value(QStringLiteral("timing")).toObject().value(QStringLiteral("text")).toString().contains(QStringLiteral("30m 0s for build/.lock · ran 400ms")),
+                 qPrintable(e.value(QStringLiteral("timing")).toObject().value(QStringLiteral("text")).toString()));
+        QCOMPARE(e.value(QStringLiteral("attempt")).toObject().value(QStringLiteral("trigger")).toString(), QStringLiteral("recheck"));
+        QCOMPARE(e.value(QStringLiteral("next")).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("recheck"));
+        QVERIFY(!e.value(QStringLiteral("cleared")).toBool());
+        disagree = agree(e);
+        QVERIFY2(disagree.isEmpty(), qPrintable(disagree));
+
+        // 4. Recheck, from the command line: failed in the suite, passed alone. Still not green.
+        const QString out = ctl({QStringLiteral("queue"), QStringLiteral("recheck"), id});
+        QVERIFY2(out.contains(QStringLiteral("checks run again")), qPrintable(out));
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review && answered == 4, 30000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("fail"));
+        e = explain();
+        QCOMPARE(e.value(QStringLiteral("status")).toString(), QStringLiteral("intermittent"));
+        QCOMPARE(e.value(QStringLiteral("failures")).toArray().first().toObject().value(QStringLiteral("class")).toString(),
+                 QStringLiteral("intermittent"));
+        QVERIFY(!e.value(QStringLiteral("cleared")).toBool());
+        QVERIFY(r.reviewerSplits().isEmpty());
+        QCOMPARE(sends(), sent);
+        disagree = agree(e);
+        QVERIFY2(disagree.isEmpty(), qPrintable(disagree));
+
+        // 5. main gets a commit that conflicts with the branch: offered, with what it showed.
+        auto commitOnMain = [&](const QStringList& add, const QString& message) {
+            r.q.rig.git(QStringList{QStringLiteral("add"), QStringLiteral("-A")} + add);
+            r.q.rig.git({QStringLiteral("commit"), QStringLiteral("-qm"), message});
+            return QString::fromUtf8(r.q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("main")})).trimmed();
+        };
+        // Back to the failure the base shares, for the update's offer.
+        res = act(QStringLiteral("queue_recheck"));
+        QVERIFY(res.value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review && answered == 5, 30000);
+        QCOMPARE(explain().value(QStringLiteral("status")).toString(), QStringLiteral("not_new"));
+        r.q.rig.write(QStringLiteral("repo/work.txt"), "theirs\n");
+        const QString conflicting = commitOnMain({}, QStringLiteral("main writes work.txt too"));
+        e = explain();
+        QJsonObject u = e.value(QStringLiteral("update")).toObject();
+        QVERIFY(u.value(QStringLiteral("offered")).toBool() && u.value(QStringLiteral("enabled")).toBool());
+        QCOMPARE(u.value(QStringLiteral("expect_onto")).toString(), conflicting);
+        QCOMPARE(u.value(QStringLiteral("expect_head")).toString(), head);
+        QCOMPARE(e.value(QStringLiteral("next")).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("update_recheck"));
+        disagree = agree(e);
+        QVERIFY2(disagree.isEmpty(), qPrintable(disagree));
+        const QJsonObject expect{{QStringLiteral("expect_head"), head}, {QStringLiteral("expect_onto"), conflicting}};
+        // Revision checks: a head or base other than shown changes nothing.
+        res = act(QStringLiteral("queue_update_base"), {{QStringLiteral("expect_head"), pinned}, {QStringLiteral("expect_onto"), conflicting}});
+        QVERIFY2(!res.value(QStringLiteral("ok")).toBool() && res.value(QStringLiteral("error")).toString().contains(QStringLiteral("moved since you looked")),
+                 qPrintable(res.value(QStringLiteral("error")).toString()));
+        res = act(QStringLiteral("queue_update_base"), {{QStringLiteral("expect_head"), head}, {QStringLiteral("expect_onto"), pinned}});
+        QVERIFY2(!res.value(QStringLiteral("ok")).toBool() && res.value(QStringLiteral("error")).toString().contains(QStringLiteral("main moved since you looked")),
+                 qPrintable(res.value(QStringLiteral("error")).toString()));
+        // Your edits: refused, and left as they were.
+        QFile::copy(r.q.rig.dir.filePath(QStringLiteral("scratch")), r.item(id)->worktree + QStringLiteral("/mine.txt"));
+        res = act(QStringLiteral("queue_update_base"), expect);
+        QVERIFY2(!res.value(QStringLiteral("ok")).toBool() && res.value(QStringLiteral("error")).toString().contains(QStringLiteral("never discards them")),
+                 qPrintable(res.value(QStringLiteral("error")).toString()));
+        record(QStringLiteral("queue_update_base with an uncommitted file"), res.value(QStringLiteral("error")).toString());
+        QVERIFY(QFileInfo::exists(r.item(id)->worktree + QStringLiteral("/mine.txt")));
+        QVERIFY(QFile::remove(r.item(id)->worktree + QStringLiteral("/mine.txt")));
+        // The conflict: aborted, nothing changed, the files named.
+        res = act(QStringLiteral("queue_update_base"), expect);
+        QVERIFY2(!res.value(QStringLiteral("ok")).toBool() && res.value(QStringLiteral("error")).toString().contains(QStringLiteral("conflicts in work.txt")) &&
+                     res.value(QStringLiteral("error")).toString().contains(QStringLiteral("nothing changed")),
+                 qPrintable(res.value(QStringLiteral("error")).toString()));
+        record(QStringLiteral("queue_update_base onto a conflicting main"), res.value(QStringLiteral("error")).toString());
+        QCOMPARE(headOf(r.item(id)->worktree), head);
+        QCOMPARE(r.item(id)->baseCommit, pinned);  // never moved by itself
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+        QVERIFY(worktreeClean(r.item(id)->worktree));
+        QCOMPARE(answered, 5);  // and nothing ran
+
+        // 6. main's fix lands (and drops its clash): update and recheck, as shown.
+        r.q.rig.git({QStringLiteral("rm"), QStringLiteral("-q"), QStringLiteral("work.txt")});
+        r.q.rig.write(QStringLiteral("repo/QueueDrawer.qml"), "tap where it's laid out\n");
+        const QString fix = commitOnMain({}, QStringLiteral("Tests: tap where the item is laid out"));
+        e = explain();
+        u = e.value(QStringLiteral("update")).toObject();
+        QCOMPARE(u.value(QStringLiteral("expect_onto")).toString(), fix);
+        const QList<QJsonObject> before = queue::loadAttempts(r.q.qdir, id);
+        const QString updated = ctl({QStringLiteral("queue"), QStringLiteral("update"), id});
+        QVERIFY2(updated.contains(QStringLiteral("updated onto ") + fix.left(12)), qPrintable(updated));
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review && answered == 6, 30000);
+        const queue::Item it = *r.item(id);
+        QCOMPARE(it.checks, QStringLiteral("pass"));
+        QCOMPARE(it.baseCommit, fix);
+        const QString newHead = headOf(it.worktree);
+        QVERIFY(newHead != head);
+        QCOMPARE(QString::fromUtf8(r.q.rig.git({QStringLiteral("merge-base"), it.branch, QStringLiteral("main")})).trimmed(), fix);
+        e = explain();
+        QCOMPARE(e.value(QStringLiteral("status")).toString(), QStringLiteral("pass"));
+        QVERIFY(e.value(QStringLiteral("cleared")).toBool());
+        QVERIFY(e.value(QStringLiteral("current")).toBool());
+        QCOMPARE(e.value(QStringLiteral("attempt")).toObject().value(QStringLiteral("trigger")).toString(), QStringLiteral("update"));
+        QCOMPARE(e.value(QStringLiteral("attempt")).toObject().value(QStringLiteral("base_commit")).toString(), fix);
+        QCOMPARE(ctl({QStringLiteral("queue"), QStringLiteral("why"), id}), queue::checksExplainText(id, e));
+        record(QStringLiteral("after Update and recheck: cortland-ctl queue why %1").arg(id), queue::checksExplainText(id, e));
+        record(QStringLiteral("base_updates"), QString::fromUtf8(QJsonDocument(r.show(id).value(QStringLiteral("base_updates")).toArray()).toJson()));
+        // Every earlier attempt as it was, and the updates (the conflict too).
+        const QList<QJsonObject> after = queue::loadAttempts(r.q.qdir, id);
+        QCOMPARE(after.size(), before.size() + 1);
+        for (qsizetype i = 0; i < before.size(); ++i) QCOMPARE(after[i], before[i]);
+        const QJsonArray updates = r.show(id).value(QStringLiteral("base_updates")).toArray();
+        QCOMPARE(updates.size(), 2);
+        QCOMPARE(updates[0].toObject().value(QStringLiteral("outcome")).toString(), QStringLiteral("conflict"));
+        QCOMPARE(updates[0].toObject().value(QStringLiteral("files")).toArray(), QJsonArray{QStringLiteral("work.txt")});
+        QCOMPARE(updates[1].toObject().value(QStringLiteral("outcome")).toString(), QStringLiteral("updated"));
+        QCOMPARE(updates[1].toObject().value(QStringLiteral("head_after")).toString(), newHead);
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("updated onto main")), 10000);
+        QCOMPARE(baseRuns, 1);  // the base ran once; its result reused for the same inputs
+
+        // 7. A restart: the same explanation, attempts and updates, from the files.
+        const QJsonArray attemptsBefore = r.show(id).value(QStringLiteral("check_attempts")).toArray();
+        r.q.rig.daemon.reset();
+        QVERIFY(r.q.rig.listen());
+        const QJsonObject shown = r.show(id);
+        const QJsonObject again = shown.value(QStringLiteral("checks_explain")).toObject();
+        for (const char* k : {"status", "headline", "reason", "cleared", "current", "attempt", "failures", "timing"})
+            QCOMPARE(again.value(QLatin1String(k)), e.value(QLatin1String(k)));
+        QCOMPARE(shown.value(QStringLiteral("check_attempts")).toArray(), attemptsBefore);
+        QCOMPARE(shown.value(QStringLiteral("base_updates")).toArray(), updates);
+        QCOMPARE(ctl({QStringLiteral("queue"), QStringLiteral("why"), id}), queue::checksExplainText(id, again));
+        record(QStringLiteral("after a restart: cortland-ctl queue why %1").arg(id), queue::checksExplainText(id, again));
+        QString kept;
+        for (const QJsonValue& v : shown.value(QStringLiteral("check_attempts")).toArray()) {
+            const QJsonObject a = v.toObject();
+            kept += QStringLiteral("#%1 %2 %3 trigger=%4 commit=%5 base=%6\n")
+                        .arg(a.value(QStringLiteral("n")).toInt())
+                        .arg(a.value(QStringLiteral("at")).toString(), a.value(QStringLiteral("outcome")).toString(),
+                             a.value(QStringLiteral("trigger")).toString(),
+                             a.value(QStringLiteral("evidence")).toObject().value(QStringLiteral("revision")).toString().left(12),
+                             a.value(QStringLiteral("base_commit")).toString().left(12));
+        }
+        record(QStringLiteral("check_attempts after the restart (never rewritten)"), kept);
     }
 
     // What can't be compared is unknown, and yours: the base's checks refused

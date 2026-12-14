@@ -1260,6 +1260,7 @@ void DaemonServer::queueSettleChecks(const QString& root, const QString& id, qui
     // Older checks than the item's now (a retry, a new report): their
     // result isn't this report's.
     if (q.checkRuns.value(id).generation != generation) return;
+    const QString trigger = q.checkRuns.value(id).trigger;
     q.checking.remove(id);
     q.checkRuns.remove(id);
     const QString qdir = queue::queueDir(root);
@@ -1361,6 +1362,8 @@ void DaemonServer::queueSettleChecks(const QString& root, const QString& id, qui
     // Every attempt kept, whatever came of it (queue::appendAttempt).
     QJsonObject attempt = queue::checkAttempt(*it, resp, waitedMs, outcome);
     if (!comparison.isEmpty()) attempt[QStringLiteral("baseline")] = comparison;
+    // Why they ran: a report, or you (Recheck, Update and recheck).
+    attempt[QStringLiteral("trigger")] = trigger.isEmpty() ? QStringLiteral("report") : trigger;
     if (QString why; !queue::appendAttempt(qdir, id, attempt, &why) &&
                      m_tasks.contains(it->task))
         logToTask(m_tasks[it->task], QStringLiteral("Cortland"), QString(), QStringLiteral("note"),
@@ -1415,7 +1418,7 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
         queueBaselineCancel(root, id);
     }
     const quint64 generation = ++run.checkGeneration;
-    run.checkRuns.insert(id, {generation, item->reported});
+    run.checkRuns.insert(id, {generation, item->reported, run.checkTrigger.take(id)});
     run.checking.insert(id);
     auto done = [this, root, id, generation, reported = item->reported](const QJsonObject& resp, qint64 waitedMs) {
         // Older checks than the item's now (a retry, a new report): their

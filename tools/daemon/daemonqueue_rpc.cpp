@@ -15,6 +15,7 @@
 #include "panenames.h"
 #include "sandbox.h"
 #include "queue.h"
+#include "queueexplain.h"
 #include "taskboard.h"
 #include "verify.h"
 #include "worktrees.h"
@@ -494,6 +495,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         if (it.id != id) continue;
                         QJsonObject o = itemWithGit(root, it, def, true);
                         annotate(o, it);
+                        // Why its checks came to what they did (queueexplain.h): the
+                        // facts here, the explanation once the pane is known.
+                        if (const QJsonObject f = checksFacts(root, qdir, it, def, items, true); !f.isEmpty())
+                            o[QStringLiteral("_checks_facts")] = f;
+                        // Its updates onto its base branch (queue_update_base).
+                        if (const QJsonArray ups = queue::loadBaseUpdates(qdir, it.id); !ups.isEmpty())
+                            o[QStringLiteral("base_updates")] = ups;
                         // Its stack's (or loose item's) integration view, as queue_list has it.
                         if (const QString unit = queue::unitIdOf(it, items); !unit.isEmpty()) {
                             const QJsonArray views = integrationViews(root, items, def, nullptr, *cache, unit, refresh, &next);
@@ -537,6 +545,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (!wantStack.isEmpty() && it->stack != wantStack) continue;
                     QJsonObject o = itemWithGit(root, *it, def, false, &*refs, !finished.contains(it->id));
                     annotate(o, *it);
+                    if (!finished.contains(it->id))
+                        if (const QJsonObject f = checksFacts(root, qdir, *it, def, items, true); !f.isEmpty())
+                            o[QStringLiteral("_checks_facts")] = f;
                     out << o;
                 }
                 QJsonObject res{{QStringLiteral("root"), root}, {QStringLiteral("default_branch"), def},
@@ -660,6 +671,18 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     const taskboard::Worker* w =
                         m_tasks.contains(task) ? m_tasks[task].worker(o.value(QStringLiteral("worker_id")).toString()) : nullptr;
                     if (w && !w->paneId.isEmpty() && findSessionByPaneId(w->paneId)) o[QStringLiteral("pane")] = w->paneId;
+                    // Why its checks came to what they did, and what to do next:
+                    // one object the panel and cortland-ctl both say (queueexplain.h).
+                    if (o.contains(QStringLiteral("_checks_facts"))) {
+                        QJsonObject f = o.take(QStringLiteral("_checks_facts")).toObject();
+                        const QJsonObject last = f.take(QStringLiteral("_last")).toObject();
+                        const int n = f.take(QStringLiteral("_attempts")).toInt();
+                        const DaemonSession* ws = w ? findSessionByPaneId(w->paneId) : nullptr;
+                        f[QStringLiteral("worker_pane")] = ws && !ws->exited;
+                        if (const auto q = m_queues.constFind(root); q != m_queues.cend())
+                            f[QStringLiteral("updating")] = q->updating.contains(o.value(QStringLiteral("id")).toString());
+                        o[QStringLiteral("checks_explain")] = queue::checksExplain(o, last, n, f);
+                    }
                     // Resume (docs/queue.md, "Resume"): its worker's session
                     // gone, and nothing stands in the way; else why not.
                     if (o.contains(QStringLiteral("resume_blocker"))) {
@@ -1219,6 +1242,187 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             c->reply(qOk({{QStringLiteral("id"), iid}, {QStringLiteral("state"), QStringLiteral("running")},
                           {QStringLiteral("resumed"), true}}));
         });
+        return;
+    }
+
+    if (action == QLatin1String("queue_recheck") || action == QLatin1String("queue_update_base")) {
+        // Its checks again, as you ask (docs/queue.md, "Why checks failed"):
+        // as the worktree is (Recheck), or after updating the branch onto
+        // where its base branch is now (Update and recheck). Neither changes
+        // anything you didn't press for: never the base by itself, never an
+        // uncommitted file, and a failure stays until a full pass of the
+        // branch as it is clears it.
+        const bool update = action == QLatin1String("queue_update_base");
+        if (const QString e = underReview(); !e.isEmpty()) return fail(e);
+        if (it.state != queue::State::Review)
+            return fail(QStringLiteral("%1 is %2: %3 is for an item in review")
+                            .arg(it.id, queue::stateName(it.state), update ? QStringLiteral("update") : QStringLiteral("recheck")));
+        if (it.checks.isEmpty() || it.checks == QLatin1String("none"))
+            return fail(QStringLiteral("%1 has no checks to run again").arg(it.id));
+        QueueRunner& run = m_queues[root];
+        if (run.updating.contains(it.id)) return fail(QStringLiteral("%1 is being updated onto its base already").arg(it.id));
+        if (it.worktree.isEmpty() || !QFileInfo(it.worktree).isDir())
+            return fail(QStringLiteral("%1's worktree is gone: retry it instead").arg(it.id));
+        if (queueWorkerPane(it).isEmpty())
+            return fail(QStringLiteral("%1's worker's pane is gone, and its checks run there: resume it first").arg(it.id));
+        const QString expectHead = r.value(QStringLiteral("expect_head")).toString().trimmed();
+        const QString expectOnto = r.value(QStringLiteral("expect_onto")).toString().trimmed();
+        const QString itemBase = it.base;
+        if (update) {
+            if (expectHead.isEmpty() || expectOnto.isEmpty())
+                return fail(QStringLiteral("update needs expect_head and expect_onto: the branch's commit and its base "
+                                           "branch's, as you were shown them (checks_explain.update)"));
+            if (!it.prUrl.isEmpty())
+                return fail(QStringLiteral("%1 has a PR (%2): update the PR's branch there, not under it").arg(it.id, it.prUrl));
+            if (it.baseCommit.isEmpty()) return fail(QStringLiteral("%1 has no pinned base to update from").arg(it.id));
+            for (const queue::Item& x : queue::loadItems(qdir))
+                if (x.id != it.id && x.base == it.branch && queue::started(x.state))
+                    return fail(QStringLiteral("%1 started on %2's branch already: updating it would leave %1 behind")
+                                    .arg(x.id, it.id));
+            run.updating.insert(it.id);
+            queueChanged(root);
+        }
+        const QString iid = it.id, task = it.task, reported = it.reported, wt = it.worktree, branch = it.branch,
+                      from = it.baseCommit;
+        struct Done {
+            QString error;     // refused or failed: nothing changed
+            QString outcome;   // "updated", "conflict", "refused"
+            QStringList files; // what conflicted, or what's uncommitted
+            QString headBefore, headAfter;
+            QString onBranch;  // its base branch (the default branch when it has none)
+        };
+        inBackground(
+            this,
+            [=]() -> Done {
+                Done d;
+                d.onBranch = itemBase.isEmpty() ? defaultBranch(root) : itemBase;
+                const QString& onBranch = d.onBranch;
+                const WorktreeStatus st = worktreeStatus(wt);
+                if (!st.ok) {
+                    d.error = QStringLiteral("couldn't look at %1's worktree: %2").arg(iid, st.error);
+                    d.outcome = QStringLiteral("refused");
+                    return d;
+                }
+                if (!st.paths().isEmpty()) {
+                    d.files = st.paths();
+                    d.error = QStringLiteral("%1's worktree has uncommitted changes (%2): commit or remove them first; "
+                                             "Cortland never discards them, and checks of them wouldn't stand for its commit")
+                                  .arg(iid, queue::uncommittedList(d.files));
+                    d.outcome = QStringLiteral("refused");
+                    return d;
+                }
+                if (!update) return d;
+                auto refused = [&](const QString& why) {
+                    d.error = why;
+                    d.outcome = QStringLiteral("refused");
+                    return d;
+                };
+                const QString on = git(wt, {QStringLiteral("symbolic-ref"), QStringLiteral("--quiet"), QStringLiteral("--short"),
+                                            QStringLiteral("HEAD")})
+                                       .out.trimmed();
+                if (on != branch)
+                    return refused(QStringLiteral("%1's worktree isn't on its branch %2 (it's on %3): nothing changed")
+                                       .arg(iid, branch, on.isEmpty() ? QStringLiteral("a detached HEAD") : on));
+                d.headBefore = git(wt, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}).out.trimmed();
+                if (d.headBefore != expectHead)
+                    return refused(QStringLiteral("%1's branch moved since you looked (it's at %2, not %3): look again")
+                                       .arg(iid, d.headBefore.left(12), expectHead.left(12)));
+                const QString tip = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                                               QStringLiteral("refs/heads/%1^{commit}").arg(onBranch)})
+                                        .out.trimmed();
+                if (tip != expectOnto)
+                    return refused(QStringLiteral("%1 moved since you looked (it's at %2, not %3): look again")
+                                       .arg(onBranch, tip.isEmpty() ? QStringLiteral("nothing") : tip.left(12), expectOnto.left(12)));
+                if (!git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), from, tip}).ok)
+                    return refused(QStringLiteral("%1 no longer holds the pinned base %2 (rewritten?): nothing changed")
+                                       .arg(onBranch, from.left(12)));
+                if (!git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), from, d.headBefore}).ok)
+                    return refused(QStringLiteral("%1's branch isn't built on its pinned base %2: nothing changed")
+                                       .arg(iid, from.left(12)));
+                // Its commits since the pinned base, replayed onto the base
+                // branch's commit you were shown. No autostash (it's clean),
+                // and no other branch moves with it.
+                const Git rb = git(wt, {QStringLiteral("-c"), QStringLiteral("rebase.autoStash=false"), QStringLiteral("rebase"),
+                                        QStringLiteral("--no-update-refs"), QStringLiteral("--onto"), expectOnto, from},
+                                   120000);
+                if (rb.ok) {
+                    d.outcome = QStringLiteral("updated");
+                    d.headAfter = git(wt, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}).out.trimmed();
+                    return d;
+                }
+                // A conflict (or any failure): put it back as it was.
+                d.files = git(wt, {QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("--diff-filter=U")})
+                              .out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                git(wt, {QStringLiteral("rebase"), QStringLiteral("--abort")});
+                const QString back = git(wt, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}).out.trimmed();
+                const QString reason = rb.err.trimmed().isEmpty() ? rb.out.trimmed() : rb.err.trimmed();
+                d.outcome = QStringLiteral("conflict");
+                d.error = d.files.isEmpty()
+                              ? QStringLiteral("Updating %1 onto %2 (%3) failed: %4")
+                                    .arg(iid, onBranch, expectOnto.left(12), reason.section(QLatin1Char('\n'), 0, 0))
+                              : QStringLiteral("Updating %1 onto %2 (%3) conflicts in %4")
+                                    .arg(iid, onBranch, expectOnto.left(12), d.files.join(QStringLiteral(", ")));
+                d.error += back == d.headBefore
+                               ? QStringLiteral(": nothing changed, the branch is still at %1. Resolve it by hand in its "
+                                                "worktree, or send it back for the worker to update.")
+                                     .arg(d.headBefore.left(12))
+                               : QStringLiteral(": the branch couldn't be put back (it's at %1, was %2): look at its worktree.")
+                                     .arg(back.left(12), d.headBefore.left(12));
+                return d;
+            },
+            [this, c, root, qdir, iid, task, reported, update, from, expectOnto](const Done& d) {
+                const QString& onBranch = d.onBranch;
+                auto answer = [c](const QJsonObject& o) {
+                    if (c && !c->closed()) c->reply(o);
+                };
+                QueueRunner& q = m_queues[root];
+                q.updating.remove(iid);
+                if (update && d.outcome != QLatin1String("refused")) {
+                    QJsonObject entry{{QStringLiteral("by"), QStringLiteral("you")}, {QStringLiteral("branch"), onBranch},
+                                      {QStringLiteral("from"), from}, {QStringLiteral("onto"), expectOnto},
+                                      {QStringLiteral("head_before"), d.headBefore}, {QStringLiteral("outcome"), d.outcome}};
+                    if (!d.headAfter.isEmpty()) entry[QStringLiteral("head_after")] = d.headAfter;
+                    if (!d.files.isEmpty()) entry[QStringLiteral("files")] = QJsonArray::fromStringList(d.files);
+                    if (!d.error.isEmpty()) entry[QStringLiteral("why")] = d.error;
+                    queue::appendBaseUpdate(qdir, iid, entry);
+                }
+                if (!d.error.isEmpty()) {
+                    queueChanged(root);
+                    return answer(qFail(d.error));
+                }
+                auto cur = queue::loadItem(qdir, iid);
+                if (!cur || cur->task != task || cur->reported != reported || cur->state != queue::State::Review ||
+                    queue::reviewing(*cur)) {
+                    queueChanged(root);
+                    return answer(qFail(update ? QStringLiteral("%1 changed while it was updated: the branch is at %2 "
+                                                                "now; look again")
+                                                     .arg(iid, d.headAfter.left(12))
+                                               : QStringLiteral("%1 changed meanwhile: look again").arg(iid)));
+                }
+                // The pinned base moves only here, as you asked, and says so.
+                if (update) cur->baseCommit = expectOnto;
+                QString error;
+                if (!queue::apply(*cur, queue::Event::Recheck, &error)) return answer(qFail(error));
+                if (!queue::saveItem(qdir, *cur, &error)) return answer(qFail(error));
+                q.checkTrigger.insert(iid, update ? QStringLiteral("update") : QStringLiteral("recheck"));
+                if (m_tasks.contains(cur->task))
+                    logToTask(m_tasks[cur->task], QStringLiteral("you"), QString(), QStringLiteral("note"),
+                              update ? QStringLiteral("%1 updated onto %2 (%3, was %4): its branch is at %5 now (was %6); "
+                                                      "its checks run again.")
+                                           .arg(iid, onBranch, expectOnto.left(12), from.left(12), d.headAfter.left(12),
+                                                d.headBefore.left(12))
+                                     : QStringLiteral("%1's checks run again, as you asked.").arg(iid));
+                queueRunChecks(root, iid);
+                queueChanged(root);
+                QJsonObject out{{QStringLiteral("id"), iid}, {QStringLiteral("state"), queue::stateName(cur->state)},
+                                {QStringLiteral("rechecking"), true}};
+                if (update) {
+                    out[QStringLiteral("base_commit")] = expectOnto;
+                    out[QStringLiteral("head_before")] = d.headBefore;
+                    out[QStringLiteral("head_after")] = d.headAfter;
+                }
+                answer(qOk(out));
+            });
         return;
     }
 

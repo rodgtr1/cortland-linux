@@ -41,6 +41,7 @@ enum class Event {
     DependencyChanged,  // started → stale (a dependency was retried or dropped)
     Drop,               // any → dropped
     Resume,             // review | blocked → running (its gone worker resumed in its conversation)
+    Recheck,            // review → checking (you run its checks again, or after updating it onto its base)
 };
 
 QString eventName(Event e);
@@ -509,6 +510,17 @@ QJsonObject checkAttempt(const Item& item, const QJsonObject& response, qint64 w
 bool appendAttempt(const QString& queueDir, const QString& id, QJsonObject attempt, QString* error = nullptr);
 // Every attempt kept, oldest first; lines that don't parse are skipped.
 QList<QJsonObject> loadAttempts(const QString& queueDir, const QString& id);
+// The last attempt kept ({} for none), and how many there are, read without
+// parsing every line (queue_list's checks_explain).
+QJsonObject lastAttempt(const QString& queueDir, const QString& id, int* count = nullptr);
+
+// Updates of an item onto its base branch (queue_update_base), each kept as
+// a line of reports/<id>.base-updates.jsonl: {at, by, branch, from, onto,
+// head_before, head_after?, outcome ("updated" | "conflict"), why?,
+// files?}; a refusal changes nothing and isn't kept. Never rewritten.
+QString baseUpdatesPath(const QString& queueDir, const QString& id);
+bool appendBaseUpdate(const QString& queueDir, const QString& id, const QJsonObject& entry, QString* error = nullptr);
+QJsonArray loadBaseUpdates(const QString& queueDir, const QString& id);
 // ---- Comparing failures with the pinned base (docs/queue.md, "The base") ----
 //
 // Checks that fail in a way the worker could fix are run again on the item's

@@ -39,6 +39,7 @@
 #include "approvals.h"
 #include "automation.h"
 #include "queue.h"
+#include "queueexplain.h"
 #include "queuenext.h"
 #include "queuemodel.h"
 #include "markdowntext.h"
@@ -11726,6 +11727,149 @@ private slots:
     // pictures as thumbnails and its other files as links, and a tap opens
     // one (pictures and text in the editor, the rest outside); the review
     // box's "N screenshots" opens the drawer at Evidence.
+    // Why checks failed (queueexplain.h): the drawer's Checks, the review
+    // box and the Needs you card say the item's checks_explain, as
+    // cortland-ctl queue why does: the headline and why, wait apart from
+    // run time, each failure's class, the attempt (every earlier one a tap
+    // away), and the one next step, Update and recheck with the commits it
+    // was shown, or Recheck. Unsafe ones aren't pressable and say why.
+    void queueChecksExplainWhyAndNext() {
+        const QString base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                      mainNow = "cccccccccccccccccccccccccccccccccccccccc";
+        auto attempt = [&](int n, const QString& outcome, const QString& trigger, const QJsonObject& baseline) {
+            QJsonObject a{{"n", n}, {"at", QString("2026-12-14T1%1:02:03Z").arg(n)}, {"outcome", outcome}, {"trigger", trigger},
+                          {"base_commit", base}, {"wait_ms", 125000}, {"evidence", QJsonObject{{"revision", head}}},
+                          {"checks", QJsonArray{QJsonObject{{"name", "app"}, {"state", "failed"}, {"duration_ms", 91000},
+                                                            {"lock_wait_ms", 40000}, {"lock", "build/.lock"}}}}};
+            if (!baseline.isEmpty()) a["baseline"] = baseline;
+            return a;
+        };
+        const QJsonObject oldFail{{"check", "app"}, {"test", "AppTests::queueDrawerChangesTheLead"}, {"class", "baseline"},
+                                  {"why", "AppTests::queueDrawerChangesTheLead fails on the base too"}};
+        const QJsonObject freshFail{{"check", "app"}, {"test", "AppTests::openPrWaitsForItsBase"}, {"class", "regression"},
+                                    {"why", "AppTests::openPrWaitsForItsBase passes on the base"}};
+        const QJsonObject first = attempt(1, "fail", "report", {{"state", "compared"}, {"commit", base}, {"failures", QJsonArray{oldFail, freshFail}}});
+        const QJsonObject second = attempt(2, "not_new", "report", {{"state", "reused"}, {"commit", base}, {"failures", QJsonArray{oldFail}}});
+        const QJsonObject item{{"id", "q2c9"}, {"state", "review"}, {"checks", "fail"}, {"base", "main"}, {"base_commit", base},
+                               {"branch", "queue/q2c9-open-pr"}};
+        QJsonObject facts{{"head", head}, {"worktree", true}, {"dirty", QJsonArray{}}, {"worker_pane", true}, {"builds_on", QJsonArray{}},
+                          {"upstream", QJsonObject{{"branch", "main"}, {"commit", mainNow}, {"ahead", 2}, {"contains_base", true}}}};
+        const QJsonObject explain = queue::checksExplain(item, second, 2, facts);
+        QVERIFY(explain.value("update").toObject().value("enabled").toBool());
+
+        const QVariantMap row{{"id", "q2c9"}, {"title", "Open PR never aims at a base GitHub doesn't have"}, {"state", "review"},
+                              {"status", "review"}, {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                              {"checks", "fail"}, {"checks_detail", "app: AppTests::queueDrawerChangesTheLead: baseline"},
+                              {"meta", explain.value("headline").toString() + " · +210 −12 · claude"},
+                              {"checks_explain", explain.toVariantMap()}, {"worktree", "/tmp/wt-q2c9"}, {"base", "main"},
+                              {"pane", "p9"}};
+        FakeQueueModel::s_loose = {row};
+        FakeQueueModel::s_needs = {row};
+        FakeQueueModel::s_requestOk = true;
+        auto reset = qScopeGuard([] {
+            FakeQueueModel::s_loose.clear();
+            FakeQueueModel::s_needs.clear();
+            FakeQueueModel::s_requestOk = false;
+            FakeQueueModel::s_requests.clear();
+        });
+        const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        // The card: why, and the next step.
+        QTRY_VERIFY(h.find("queueNeedsChecksWhy:q2c9") && h.find("queueNeedsChecksWhy:q2c9")->isVisible());
+        QVERIFY(h.find("queueNeedsChecksWhy:q2c9")->property("text").toString().contains("Next: Update onto main and recheck"));
+        if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-card.png")); }
+
+        const QVariantMap detail{{"id", "q2c9"}, {"state", "review"}, {"spec", "Open PR aims only at a base on origin."},
+                                 {"checks", "fail"}, {"checks_explain", explain.toVariantMap()},
+                                 {"check_attempts", QVariantList{first.toVariantMap(), second.toVariantMap()}},
+                                 {"checks_results", QVariantList{QVariantMap{{"name", "app"}, {"state", "failed"},
+                                                                             {"output_tail", "FAIL!  : AppTests::queueDrawerChangesTheLead()"}}}}};
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q2c9"));
+        h.view->setProperty("detail", detail);
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QQuickItem* checks = h.find("queueDrawerChecks");
+        QVERIFY(checks);
+        auto inChecks = [&](const char* name) -> QQuickItem* {
+            for (QQuickItem* q : checks->findChildren<QQuickItem*>())
+                if (q->objectName() == QLatin1String(name)) return q;
+            return nullptr;
+        };
+        QTRY_VERIFY(inChecks("queueChecksHeadline") && inChecks("queueChecksHeadline")->isVisible());
+        QCOMPARE(inChecks("queueChecksHeadline")->property("text").toString(), explain.value("headline").toString());
+        QCOMPARE(inChecks("queueChecksReason")->property("text").toString(), explain.value("reason").toString());
+        QCOMPARE(inChecks("queueChecksTiming")->property("text").toString(),
+                 QString("waited 2m 5s for its turn · 40s for build/.lock · ran 51s"));
+        QVERIFY(inChecks("queueChecksAttempt")->property("text").toString().startsWith("Attempt 2 of 2 · not_new · report"));
+        QQuickItem* update = inChecks("queueChecksUpdate");
+        QVERIFY(update && update->isVisible() && update->isEnabled());
+        QCOMPARE(update->property("text").toString(), QString("Update onto main and recheck"));
+        QVERIFY(update->property("primary").toBool());
+        // Old evidence: every attempt, a tap away.
+        h.tap(inChecks("queueChecksAttempt"));
+        QTRY_VERIFY(inChecks("queueChecksAttempts")->isVisible());
+        QTRY_VERIFY(h.findText("#1 · 2026-12-14 11:02:03 · fail · report · commit bbbbbbbbbbbb · base aaaaaaaaaaaa · waited 125s"));
+        if (!shot.isEmpty()) {
+            // The Checks section in view.
+            QMetaObject::invokeMethod(h.find("queueDrawer"), "scrollToChecks");
+            QTest::qWait(400);
+            h.window.grabWindow().save(QString(shot).replace(".png", "-drawer.png"));
+        }
+        // Update and recheck sends the commits it showed.
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(update, "clicked");
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        const QVariantMap sent = FakeQueueModel::s_requests.first().toMap();
+        QCOMPARE(sent.value("action").toString(), QString("queue_update_base"));
+        QCOMPARE(sent.value("id").toString(), QString("q2c9"));
+        QCOMPARE(sent.value("expect_head").toString(), head);
+        QCOMPARE(sent.value("expect_onto").toString(), mainNow);
+
+        // Uncommitted edits: shown, not pressable, and why.
+        facts["dirty"] = QJsonArray{"notes.txt"};
+        const QJsonObject blocked = queue::checksExplain(item, second, 2, facts);
+        QVariantMap d2 = detail;
+        d2["checks_explain"] = blocked.toVariantMap();
+        h.view->setProperty("detail", d2);
+        QTRY_VERIFY(!update->isEnabled());
+        QVERIFY(inChecks("queueChecksNext")->property("text").toString().contains("Not now: its worktree has uncommitted changes (notes.txt)"));
+        QVERIFY(!inChecks("queueChecksRecheck")->isVisible());
+        if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-drawer-dirty.png")); }
+
+        // A lock that gave up: Recheck is the next step.
+        facts["dirty"] = QJsonArray{};
+        QJsonObject lockAttempt = attempt(3, "waited", "recheck", {});
+        lockAttempt["checks"] = QJsonArray{QJsonObject{{"name", "app"}, {"state", "wait_timed_out"}, {"duration_ms", 1800400},
+                                                       {"lock_wait_ms", 1800000}, {"run_ms", 400}, {"lock", "build/.lock"},
+                                                       {"reason", "gave up after waiting 1800s for build/.lock (lock_wait_seconds)"}}};
+        const QJsonObject waited = queue::checksExplain(item, lockAttempt, 3, facts);
+        QVariantMap d3 = detail;
+        d3["checks_explain"] = waited.toVariantMap();
+        d3["check_attempts"] = QVariantList{first.toVariantMap(), second.toVariantMap(), lockAttempt.toVariantMap()};
+        h.view->setProperty("detail", d3);
+        QTRY_COMPARE(inChecks("queueChecksHeadline")->property("text").toString(), QString("Checks couldn't finish: the checkout was busy"));
+        QQuickItem* recheck = inChecks("queueChecksRecheck");
+        QTRY_VERIFY(recheck->isVisible());
+        QVERIFY(recheck->property("primary").toBool());
+        QVERIFY(!update->isVisible());
+        if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-drawer-lock.png")); }
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(recheck, "clicked");
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("action").toString(), QString("queue_recheck"));
+
+        // The review box says it too.
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q2c9"), Q_ARG(QVariant, false));
+        h.view->setProperty("detail", detail);
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
+        QTRY_VERIFY(h.find("queueReviewCheckList")->isVisible());
+        QCOMPARE(h.find("queueReviewChecks")->property("text").toString().section("  ·  ", 0, 0), explain.value("headline").toString());
+        if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-review.png")); }
+    }
+
     void queueDrawerShowsEvidence() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
