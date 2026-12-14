@@ -756,8 +756,11 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 // `runnerOn` false: a ready item with nothing else to wait for says "Waiting
 // for the runner"; counts.startable is how many ready items would start now
 // (an item's `startable`, from cortlandd's queue::readyButWaiting).
+// A stack's card (role stack_ready) also has, when its stack entry has an
+// `integration` view, that view and its `next` (queuenext.h's nextStep,
+// with `gh`: cortlandd has the GitHub CLI), and its meta says next.headline.
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
-                      const QString& defaultWorker = {}, bool runnerOn = true);
+                      const QString& defaultWorker = {}, bool runnerOn = true, bool gh = true);
 // "claude --model opus" → "opus"; "codex -m gpt-6" → "gpt-6"; else the program.
 QString shortWorker(const QString& command);
 // "14m", "1h 05m" from an ISO time to `nowMs`.

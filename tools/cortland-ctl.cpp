@@ -4,6 +4,7 @@
 
 #include "../src/pathutil.h"
 #include "../src/proof.h"
+#include "../src/queuenext.h"
 #include "barstatus.h"
 #include "ipcclient.h"
 #if __has_include("cortland_build_id.h")
@@ -425,6 +426,30 @@ QJsonObject queueRequest(QStringList args) {
         }
         return r;
     }
+    // The next step for each stack's (or loose item's) accepted work, from
+    // its integration view (docs/queue.md, "The next step"): text, or with
+    // --json the views, each with its `next`. A stack id or an item id (its
+    // stack's or loose item's) narrows it to that one.
+    if (sub == "integration") {
+        r["action"] = "queue_list";
+        for (int i = 1; i < args.size(); ++i) {
+            const QString a = args[i];
+            if (a == "--json") continue;
+            if (a == "--refresh") {
+                r["refresh"] = true;
+            } else if (!a.startsWith("--") && !r.contains("id") && !r.contains("stack")) {
+                if (a.startsWith('q')) {
+                    r["action"] = "queue_show";
+                    r["id"] = a;
+                } else {
+                    r["stack"] = a;
+                }
+            } else {
+                throw CliError{"queue integration supports only [stack or item id], --refresh and --json"};
+            }
+        }
+        return r;
+    }
     if (sub == "show") {
         r["action"] = "queue_show";
         needId("an item id");
@@ -798,6 +823,10 @@ QJsonObject makeRequest(const QStringList& args) {
   queue list [--state S] [--stack s…] [--refresh] [--json] | queue show <id> [--refresh]
                       items as JSON, with each stack's integration (what's on its PR or merged);
                       --refresh asks origin and GitHub first
+  queue integration [stack|id] [--refresh] [--json]
+                      what each stack's (or loose item's) accepted work still needs: its PR,
+                      what remains, why, and the one next step (text; --json: the views
+                      with their `next`)
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
   queue decide <id>       while the agent reviews it: stop the reviewer, and the item is yours
   queue resume <id>       yours: an item in review or blocked whose worker's session is gone: its
@@ -1096,7 +1125,33 @@ int main(int argc, char** argv) {
         const QString text = result.value("text").toString();
         if (!text.isEmpty()) printLine(text);
     } else if (a0 == "queue") {
-        if (a1 == "list") printJson(result.value("items").isArray() ? result.value("items") : QJsonValue(QJsonArray()));
+        if (a1 == "integration") {
+            QJsonArray views = result.contains("item")
+                                   ? (result.value("item").toObject().contains("integration")
+                                          ? QJsonArray{result.value("item").toObject().value("integration")}
+                                          : QJsonArray())
+                                   : result.value("integration").toArray();
+            // Whether cortlandd has gh: without it, Open PR and Push to PR can't run.
+            QJsonObject st{{"action", "queue_status"}, {"cwd", request.value("cwd")}};
+            if (request.contains("repo")) st["repo"] = request.value("repo");
+            const auto status = ipc::send(st);
+            const bool gh = !status || status->value("result").toObject().value("gh").toBool(true);
+            if (args.contains("--json")) {
+                for (qsizetype i = 0; i < views.size(); ++i) {
+                    QJsonObject v = views[i].toObject();
+                    v["next"] = queue::nextStep(v, gh);
+                    views[i] = v;
+                }
+                printJson(views);
+            } else if (views.isEmpty()) {
+                printLine(QStringLiteral("Nothing accepted to publish yet."));
+            } else {
+                QString text;
+                for (const QJsonValue& v : views) text += (text.isEmpty() ? QString() : QStringLiteral("\n")) +
+                                                          queue::integrationText(v.toObject(), gh);
+                fputs(text.toUtf8().constData(), stdout);
+            }
+        } else if (a1 == "list") printJson(result.value("items").isArray() ? result.value("items") : QJsonValue(QJsonArray()));
         else if (a1 == "new") printLine(result.value("file").toString());
         else if (a1 == "show") printJson(result.value("item"));
         else printJson(result);

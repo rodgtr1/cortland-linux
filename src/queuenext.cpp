@@ -1,0 +1,244 @@
+// The next step from an integration view (queuenext.h; docs/queue.md, "The
+// next step"): the one action the panel's card, the drawer and cortland-ctl
+// offer for a stack's or loose item's accepted work, and why.
+
+#include "queuenext.h"
+
+#include <QJsonArray>
+#include <QStringList>
+
+namespace queue {
+
+namespace {
+
+QString str(const QJsonObject& o, const char* k) { return o.value(QLatin1String(k)).toString(); }
+
+QString short7(const QString& s) { return s.isEmpty() ? QStringLiteral("nothing") : s.left(7); }
+
+// Where an item's accepted commit is, in words.
+QString whereText(const QString& in, bool hasPr) {
+    if (in == QLatin1String("merged")) return QStringLiteral("merged");
+    if (in == QLatin1String("on_pr")) return QStringLiteral("on the PR");
+    if (in == QLatin1String("published")) return QStringLiteral("published, by Cortland's record");
+    if (in == QLatin1String("no")) return hasPr ? QStringLiteral("not on the PR") : QStringLiteral("not published");
+    if (in == QLatin1String("unknown")) return QStringLiteral("unknown");
+    if (in == QLatin1String("not_accepted")) return QStringLiteral("not accepted yet");
+    return in;
+}
+
+}  // namespace
+
+QJsonObject nextStep(const QJsonObject& v, bool gh) {
+    const QString status = str(v, "status");
+    const QString next = str(v, "next_action");
+    const QJsonObject pr = v.value(QStringLiteral("pr")).toObject();
+    const QJsonObject base = v.value(QStringLiteral("base")).toObject();
+    const bool hasPr = !str(pr, "url").isEmpty();
+    const int number = pr.value(QStringLiteral("number")).toInt();
+    const QString prLabel = number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("the PR");
+    QJsonObject out{{QStringLiteral("status"), status}, {QStringLiteral("reason"), str(v, "reason")}};
+
+    if (hasPr) {
+        QJsonObject p{{QStringLiteral("label"), number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("PR")},
+                      {QStringLiteral("url"), str(pr, "url")}};
+        if (!str(pr, "branch").isEmpty()) p[QStringLiteral("branch")] = str(pr, "branch");
+        if (!str(pr, "base").isEmpty()) p[QStringLiteral("onto")] = str(pr, "base");
+        if (!str(pr, "state").isEmpty()) p[QStringLiteral("state")] = str(pr, "state");
+        out[QStringLiteral("pr")] = p;
+    }
+    // Where Open PR aims: what the card shows is what the push must find.
+    const QString onto = hasPr && !str(pr, "base").isEmpty() ? str(pr, "base") : str(base, "onto");
+    if (!onto.isEmpty()) out[QStringLiteral("onto")] = onto;
+
+    // What remains: every phase or fix whose accepted work isn't on the PR
+    // or merged, accepted or not.
+    QJsonArray remains;
+    for (const QJsonValue& x : v.value(QStringLiteral("outstanding")).toArray()) {
+        const QJsonObject o = x.toObject();
+        const QString kind = str(o, "kind") == QLatin1String("fix") ? QStringLiteral("fix") : QStringLiteral("phase");
+        QJsonObject r{{QStringLiteral("id"), str(o, "id")},
+                      {QStringLiteral("kind"), kind},
+                      {QStringLiteral("title"), str(o, "title")},
+                      {QStringLiteral("in"), str(o, "in")}};
+        if (!str(o, "why").isEmpty()) r[QStringLiteral("why")] = str(o, "why");
+        QString line = str(o, "title").isEmpty() ? str(o, "id") : QStringLiteral("%1 · %2").arg(str(o, "id"), str(o, "title"));
+        if (kind == QLatin1String("fix")) line += QStringLiteral(" (fix)");
+        line += QStringLiteral(": ") + (str(o, "in") == QLatin1String("not_accepted") && !str(o, "why").isEmpty()
+                                            ? str(o, "why")
+                                            : whereText(str(o, "in"), hasPr));
+        r[QStringLiteral("line")] = line;
+        remains << r;
+    }
+    out[QStringLiteral("remains")] = remains;
+    const int missing = int(remains.size());
+    auto accepted = [&](int n) { return n == 1 ? QStringLiteral("1 accepted item") : QStringLiteral("%1 accepted items").arg(n); };
+
+    QString headline, tone, action, label, note;
+    bool enabled = false;
+    if (status == QLatin1String("in_progress")) {
+        headline = QStringLiteral("In progress");
+        tone = QStringLiteral("sub");
+    } else if (status == QLatin1String("waiting")) {
+        headline = QStringLiteral("Waiting for its base");
+        tone = QStringLiteral("blocked");
+    } else if (status == QLatin1String("not_published")) {
+        headline = onto.isEmpty() ? QStringLiteral("Not on a PR yet") : QStringLiteral("Not on a PR yet · onto %1").arg(onto);
+        tone = QStringLiteral("needs");
+    } else if (status == QLatin1String("published")) {
+        headline = QStringLiteral("%1 has everything accepted").arg(prLabel);
+        tone = QStringLiteral("done");
+    } else if (status == QLatin1String("outstanding")) {
+        headline = next == QLatin1String("open_new_pr")
+                       ? QStringLiteral("%1 merged without %2").arg(prLabel, accepted(missing))
+                       : QStringLiteral("%1 is missing %2").arg(prLabel, accepted(missing));
+        tone = next == QLatin1String("open_new_pr") ? QStringLiteral("blocked") : QStringLiteral("needs");
+    } else if (status == QLatin1String("merged")) {
+        headline = QStringLiteral("Merged");
+        tone = QStringLiteral("done");
+    } else if (status == QLatin1String("closed")) {
+        headline = QStringLiteral("%1 was closed without merging").arg(prLabel);
+        tone = QStringLiteral("blocked");
+    } else if (status == QLatin1String("diverged")) {
+        headline = QStringLiteral("%1 changed outside Cortland").arg(hasPr ? prLabel : QStringLiteral("Its branch"));
+        tone = QStringLiteral("blocked");
+    } else {
+        headline = next == QLatin1String("retry")     ? QStringLiteral("No record of what was accepted")
+                   : next == QLatin1String("refresh") ? QStringLiteral("Unknown until checked")
+                                                      : QStringLiteral("Unknown: this repository can't tell");
+        tone = QStringLiteral("blocked");
+    }
+
+    if (next == QLatin1String("open_pr")) {
+        action = QStringLiteral("open_pr");
+        label = QStringLiteral("Open PR");
+        enabled = gh;
+    } else if (next == QLatin1String("push_to_pr")) {
+        const bool foreign = v.value(QStringLiteral("external_push")).toBool();
+        action = foreign ? QStringLiteral("preview_push") : QStringLiteral("push_to_pr");
+        label = foreign ? QStringLiteral("Preview update") : QStringLiteral("Push to PR");
+        enabled = gh;
+        if (foreign) note = QStringLiteral("Someone else pushed to %1's branch: preview what's there before updating it").arg(prLabel);
+    } else if (next == QLatin1String("refresh")) {
+        action = QStringLiteral("refresh");
+        label = QStringLiteral("Refresh");
+        enabled = true;
+    } else if (next == QLatin1String("none")) {
+        action = hasPr ? QStringLiteral("view_pr") : QStringLiteral("none");
+        if (hasPr) {
+            label = QStringLiteral("View PR");
+            enabled = true;
+        }
+    } else if (next == QLatin1String("wait")) {
+        action = QStringLiteral("wait");
+    } else if (next == QLatin1String("open_new_pr")) {
+        action = QStringLiteral("open_new_pr");
+        note = QStringLiteral("%1 is merged: Push to PR can't add to it, and Cortland doesn't open a second PR for the same "
+                              "work. Open a new PR for what remains yourself.")
+                   .arg(prLabel);
+    } else if (next == QLatin1String("retry")) {
+        action = QStringLiteral("retry");
+        note = QStringLiteral("Retry the item named, then accept it again: nothing is published without a recorded commit");
+    } else if (next == QLatin1String("resolve")) {
+        action = QStringLiteral("resolve");
+        note = QStringLiteral("Cortland won't update it: look at %1 and origin yourself, then refresh")
+                   .arg(hasPr ? prLabel : QStringLiteral("the branch"));
+    } else {
+        action = QStringLiteral("none");
+    }
+    if ((action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
+         action == QLatin1String("preview_push")) && !gh)
+        note = QStringLiteral("%1 needs the GitHub CLI (gh) on cortlandd's PATH").arg(label);
+    // What the update must still find when it runs.
+    if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
+        action == QLatin1String("preview_push")) {
+        const QString commit = str(v.value(QStringLiteral("accepted")).toObject(), "commit");
+        if (!commit.isEmpty()) out[QStringLiteral("expect_commit")] = commit;
+        if (!onto.isEmpty()) out[QStringLiteral("expect_base")] = onto;
+    }
+    if (hasPr && (action == QLatin1String("view_pr") || status == QLatin1String("published") ||
+                  status == QLatin1String("merged")))
+        out[QStringLiteral("view_url")] = str(pr, "url");
+
+    out[QStringLiteral("headline")] = headline;
+    out[QStringLiteral("tone")] = tone;
+    out[QStringLiteral("action")] = action;
+    out[QStringLiteral("label")] = label;
+    out[QStringLiteral("enabled")] = enabled;
+    if (!note.isEmpty()) out[QStringLiteral("note")] = note;
+    return out;
+}
+
+QString integrationText(const QJsonObject& v, bool gh) {
+    const QJsonObject n = nextStep(v, gh);
+    const QString kind = str(v, "kind") == QLatin1String("loose") ? QStringLiteral("item") : QStringLiteral("stack");
+    QString out = QStringLiteral("%1 (%2 %3): %4\n").arg(str(v, "title"), kind, str(v, "unit"), str(n, "headline"));
+    auto line = [&out](const QString& key, const QString& text) {
+        if (text.isEmpty()) return;
+        out += QStringLiteral("  %1 %2\n").arg(key.isEmpty() ? QString() : key + QLatin1Char(':'), -10).arg(text);
+    };
+    line(QStringLiteral("Status"), str(v, "status"));
+    const QJsonObject pr = v.value(QStringLiteral("pr")).toObject();
+    if (!str(pr, "url").isEmpty()) {
+        QStringList bits;
+        if (!str(pr, "branch").isEmpty()) bits << QStringLiteral("head %1").arg(str(pr, "branch"));
+        if (!str(pr, "base").isEmpty()) bits << QStringLiteral("onto %1").arg(str(pr, "base"));
+        if (!str(pr, "state").isEmpty()) bits << str(pr, "state").toLower();
+        const int number = pr.value(QStringLiteral("number")).toInt();
+        line(QStringLiteral("PR"), QStringLiteral("%1%2%3")
+                                       .arg(number ? QStringLiteral("#%1 ").arg(number) : QString(), str(pr, "url"),
+                                            bits.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(bits.join(QStringLiteral(", ")))));
+    } else if (!str(n, "onto").isEmpty()) {
+        line(QStringLiteral("PR"), QStringLiteral("none yet; Open PR goes onto %1").arg(str(n, "onto")));
+    } else if (const QString waits = str(v.value(QStringLiteral("base")).toObject(), "waits"); !waits.isEmpty()) {
+        line(QStringLiteral("PR"), QStringLiteral("none yet: %1").arg(waits));
+    }
+    if (const QJsonObject a = v.value(QStringLiteral("accepted")).toObject(); !a.isEmpty())
+        line(QStringLiteral("Accepted"), QStringLiteral("%1 at %2 (%3)").arg(str(a, "branch"), short7(str(a, "commit")), str(a, "item")));
+    if (const QJsonObject p = v.value(QStringLiteral("published")).toObject(); !p.isEmpty())
+        line(QStringLiteral("Published"), str(p, "at").isEmpty() ? short7(str(p, "commit"))
+                                                                 : QStringLiteral("%1 at %2").arg(short7(str(p, "commit")), str(p, "at")));
+    if (v.contains(QStringLiteral("remote_head")))
+        line(QStringLiteral("Origin"), QStringLiteral("%1 is at %2%3")
+                                           .arg(str(pr, "branch"), short7(str(v, "remote_head")),
+                                                v.value(QStringLiteral("external_push")).toBool()
+                                                    ? QStringLiteral(" (pushed from elsewhere)")
+                                                    : QString()));
+    const QJsonArray remains = n.value(QStringLiteral("remains")).toArray();
+    for (qsizetype i = 0; i < remains.size(); ++i)
+        line(i == 0 ? QStringLiteral("Remains") : QString(), str(remains[i].toObject(), "line"));
+    if (remains.isEmpty()) line(QStringLiteral("Remains"), QStringLiteral("nothing"));
+    line(QStringLiteral("Why"), str(v, "reason"));
+    const QString action = str(n, "action");
+    QString nextText;
+    if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") || action == QLatin1String("preview_push"))
+        nextText = QStringLiteral("%1, from its card in the Queue panel (cortland-ctl doesn't publish)").arg(str(n, "label"));
+    else if (action == QLatin1String("refresh"))
+        nextText = QStringLiteral("Refresh: cortland-ctl queue integration %1 --refresh").arg(str(v, "unit"));
+    else if (action == QLatin1String("view_pr"))
+        nextText = QStringLiteral("nothing to do (View PR: %1)").arg(str(pr, "url"));
+    else if (action == QLatin1String("wait"))
+        nextText = QStringLiteral("wait: %1").arg(str(v, "reason"));
+    else if (action == QLatin1String("none"))
+        nextText = QStringLiteral("nothing to do");
+    else if (action == QLatin1String("open_new_pr"))
+        nextText = QStringLiteral("a new PR for what remains, by hand (nothing is pushed)");
+    else if (action == QLatin1String("retry"))
+        nextText = QStringLiteral("retry the item named, then accept it again (nothing is pushed)");
+    else
+        nextText = QStringLiteral("resolve it by hand (nothing is pushed)");
+    line(QStringLiteral("Next"), nextText);
+    line(QString(), str(n, "note"));
+    const QJsonObject ev = v.value(QStringLiteral("evidence")).toObject();
+    if (!ev.isEmpty()) {
+        QString e = str(ev, "state");
+        if (ev.contains(QStringLiteral("age_secs")))
+            e += QStringLiteral(", checked %1 s ago").arg(qint64(ev.value(QStringLiteral("age_secs")).toDouble()));
+        else if (e == QLatin1String("missing"))
+            e += QStringLiteral(", not checked yet");
+        if (!str(ev, "error").isEmpty()) e += QStringLiteral(": ") + str(ev, "error");
+        line(QStringLiteral("Evidence"), e);
+    }
+    return out;
+}
+
+}  // namespace queue

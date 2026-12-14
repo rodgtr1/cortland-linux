@@ -100,6 +100,13 @@ public:
     bool loaded() const { return m_loaded; }
 
     Q_INVOKABLE void refresh();
+    // As refresh, with queue_list's `refresh`: origin and GitHub are asked
+    // first, so each integration view (and its next step) is current. After
+    // Open PR or Push to PR, success or failure.
+    Q_INVOKABLE void refreshRemote();
+    // The next step for an integration view (queuenext.h), with whether
+    // cortlandd has gh: what the drawer offers, as the card does.
+    Q_INVOKABLE QVariantMap nextStep(const QVariantMap& integration) const;
     // Sends a queue action for this repository ({action, id, text, …}; `cwd`
     // is added) and calls `callback(ok, resultOrError)`. The panel refreshes
     // on cortlandd's event, and once more here when the action succeeds.
@@ -156,6 +163,7 @@ private:
     int m_countGeneration = 0;
     QString m_countRoot;  // the repository the last count was for
     bool m_dirty = true;
+    bool m_remoteNext = false;  // the next refresh asks origin and GitHub first
     bool m_loaded = false;
     QString m_root;
     QString m_defaultBranch;

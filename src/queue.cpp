@@ -1,4 +1,5 @@
 #include "queue.h"
+#include "queuenext.h"
 
 #include "taskboard.h"
 
@@ -2591,7 +2592,7 @@ QDateTime isoTime(const QString& text) {
 }  // namespace
 
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker,
-                      bool runnerOn) {
+                      bool runnerOn, bool gh) {
     QHash<QString, QJsonObject> byId;
     QStringList order;
     for (const QJsonValue& v : items) {
@@ -2850,16 +2851,22 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         if (!uncommitted.isEmpty())
             parts << QStringLiteral("%1 with uncommitted changes").arg(uncommitted.size());
-        // Open PR already used: say so, so the card isn't mistaken for one
-        // still waiting on its PR.
-        if (!str(ready, "pr_url").isEmpty()) {
+        // Where its accepted work stands (the integration view) and the one
+        // next step, as the drawer and cortland-ctl say it too.
+        const QJsonObject integ = st.value(QStringLiteral("integration")).toObject();
+        const QJsonObject next = integ.isEmpty() ? QJsonObject() : nextStep(integ, gh);
+        if (!next.isEmpty()) {
+            parts << str(next, "headline");
+        } else if (!str(ready, "pr_url").isEmpty()) {
+            // Open PR already used: say so, so the card isn't mistaken for
+            // one still waiting on its PR (a cortlandd without the view).
             const int n = ready.value(QStringLiteral("pr_number")).toInt();
             const QString pr = n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("PR");
             parts << (ready.value(QStringLiteral("pr_current")).toBool()
                           ? QStringLiteral("%1 opened").arg(pr)
                           : QStringLiteral("%1 opened, branch changed since").arg(pr));
         }
-        sortedNeeds << QJsonObject{{QStringLiteral("id"), sid},
+        QJsonObject readyCard{{QStringLiteral("id"), sid},
                                    {QStringLiteral("stack"), sid},
                                    {QStringLiteral("title"), stackTitle(sid)},
                                    {QStringLiteral("role"), QStringLiteral("stack_ready")},
@@ -2870,6 +2877,11 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                    {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
                                    {QStringLiteral("ready"), ready},
                                    {QStringLiteral("items"), left}};
+        if (!next.isEmpty()) {
+            readyCard[QStringLiteral("integration")] = integ;
+            readyCard[QStringLiteral("next")] = next;
+        }
+        sortedNeeds << readyCard;
         counts[QStringLiteral("stack_ready")] = counts.value(QStringLiteral("stack_ready")).toInt() + 1;
     }
     // Then review, blocked, stale; panel order within each.

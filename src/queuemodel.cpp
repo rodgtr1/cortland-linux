@@ -1,4 +1,5 @@
 #include "queuemodel.h"
+#include "queuenext.h"
 
 #include "queue.h"
 #include "verify.h"
@@ -16,6 +17,7 @@
 #include <QQmlEngine>
 
 #include <memory>
+#include <utility>
 
 namespace {
 QString g_socketPath;
@@ -144,6 +146,7 @@ void QueueModel::refresh() {
     if (!m_paneId.isEmpty()) cwd[QStringLiteral("pane_id")] = m_paneId;
     QJsonObject list = cwd, status = cwd;
     list[QStringLiteral("action")] = QStringLiteral("queue_list");
+    if (std::exchange(m_remoteNext, false)) list[QStringLiteral("refresh")] = true;
     status[QStringLiteral("action")] = QStringLiteral("queue_status");
     send(list, this, [results, oneDone](const QJsonObject& r) {
         results->first = r;
@@ -153,6 +156,17 @@ void QueueModel::refresh() {
         results->second = r;
         oneDone();
     });
+}
+
+void QueueModel::refreshRemote() {
+    m_remoteNext = true;
+    refresh();
+}
+
+QVariantMap QueueModel::nextStep(const QVariantMap& integration) const {
+    if (integration.isEmpty()) return {};
+    return queue::nextStep(QJsonObject::fromVariantMap(integration), m_status.value(QStringLiteral("gh"), true).toBool())
+        .toVariantMap();
 }
 
 void QueueModel::refreshCount() {
@@ -220,7 +234,8 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status, int 
 void QueueModel::reshape() {
     const QString worker = m_status.value(QStringLiteral("default_worker")).toString();
     const QJsonObject v = queue::panelView(m_items, m_stacks, QDateTime::currentMSecsSinceEpoch(), worker,
-                                           m_status.value(QStringLiteral("running"), true).toBool());
+                                           m_status.value(QStringLiteral("running"), true).toBool(),
+                                           m_status.value(QStringLiteral("gh"), true).toBool());
     m_view = v.toVariantMap();
     setAttention(m_error.isEmpty() ? attentionOf(v.value(QStringLiteral("counts")).toObject(), m_proposals.size()) : 0);
     const bool running = v.value(QStringLiteral("counts")).toObject().value(QStringLiteral("running")).toInt() > 0;

@@ -783,8 +783,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         expect.remote = r.contains(QStringLiteral("expect_remote"));
         expect.remoteHead = r.value(QStringLiteral("expect_remote")).toString().trimmed();
         const QString expectCommit = r.value(QStringLiteral("expect_commit")).toString().trimmed();
+        // expect_base: where the card said the PR goes (the next step's
+        // `expect_base`). The push is refused if it would aim anywhere else:
+        // a base never changes without you seeing it.
+        const QString expectBase = r.value(QStringLiteral("expect_base")).toString().trimmed();
         inBackground(this, [root] { return defaultBranch(root); },
-                     [this, c, root, qdir, action, sid, preview, expect, expectCommit](const QString& def) {
+                     [this, c, root, qdir, action, sid, preview, expect, expectCommit, expectBase](const QString& def) {
             // A dismiss still lands if the caller hung up; only its reply is lost.
             auto replyC = [c](const QJsonObject& o) {
                 if (c && !c->closed()) c->reply(o);
@@ -843,7 +847,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             inBackground(
                 this,
                 [root, branch, base, def, owner, pr, title, body, recUrl, recBranch, recPublished, commit, commitOf,
-                 accepted, preview, expect]() -> QJsonObject {
+                 accepted, preview, expect, expectBase]() -> QJsonObject {
                     if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                     if (!pr) {
                         // Its worktree if it's still there, else one made for it.
@@ -865,6 +869,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         queue::prOnto(base, def, owner, baseFacts(root, branch, base, def, owner, nullptr, &asked));
                     if (onto.onto.isEmpty())
                         return {{QStringLiteral("error"), asked.isEmpty() ? onto.waits : asked}};
+                    if (!expectBase.isEmpty() && onto.onto != expectBase)
+                        return failWith(QStringLiteral("Nothing was pushed: the PR would go onto %1 now, not %2 as shown. "
+                                                       "Refresh and check where it goes.")
+                                            .arg(onto.onto, expectBase));
                     QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), onto.onto}};
                     if (!onto.note.isEmpty()) out[QStringLiteral("note")] = onto.note;
                     if (!recUrl.isEmpty())
@@ -933,7 +941,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     out[QStringLiteral("existing")] = false;
                     return out;
                 },
-                [this, c, root, qdir, sid, isLoose = loose.has_value(), branch](const QJsonObject& res) {
+                [this, c, root, qdir, sid, isLoose = loose.has_value(), branch, recUrl, preview](const QJsonObject& res) {
                     // The PR it opened is kept on the stack (or loose item), with
                     // its head branch on origin and the branch whose commit that
                     // head has: the card says "PR opened" from then on, until a
@@ -971,6 +979,15 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                             queue::saveStack(qdir, *st, &error);
                         }
                         queueChanged(root);
+                    }
+                    // Whatever happened, what origin and GitHub have now is
+                    // looked up again (docs/queue.md, "The next step"), so the
+                    // integration view says what the push did, or didn't.
+                    if (!preview) {
+                        IntegrationLookups again{true, {}};
+                        for (const QString& u : {url, recUrl})
+                            if (!u.isEmpty() && !again.prUrls.contains(u)) again.prUrls << u;
+                        queueIntegrationLookUp(root, again);
                     }
                     if (!c || c->closed()) return;
                     if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));

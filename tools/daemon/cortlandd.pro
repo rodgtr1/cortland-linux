@@ -90,6 +90,7 @@ SOURCES += \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \
     ../../src/queue.cpp \
+    ../../src/queuenext.cpp \
     ../../src/textdiff.cpp \
     ../../src/turncoordinator.cpp \
     ../../src/turnsnapshots.cpp \

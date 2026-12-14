@@ -7,6 +7,7 @@
 #include <QtTest>
 
 #include "queue.h"
+#include "queuenext.h"
 
 using namespace queue;
 
@@ -3777,6 +3778,128 @@ private slots:
         QVERIFY(h.ok);
         QCOMPARE(h.heads.value(QStringLiteral("queue/x")), QStringLiteral("def"));
         QCOMPARE(h.heads.size(), 2);
+    }
+    // The next step (queuenext.h): one action from an integration view,
+    // never an update where nothing should be pushed, and what remains.
+    void nextStepFromIntegration() {
+        auto view = [](const QString& status, const QString& next, QJsonObject more = {}) {
+            QJsonObject v{{"unit", "sabcd"}, {"kind", "stack"}, {"title", "Parser"}, {"status", status},
+                          {"reason", "the reason"}, {"next_action", next},
+                          {"accepted", QJsonObject{{"item", "qf"}, {"branch", "queue/qf-fix"}, {"commit", "fffffff1"}}},
+                          {"base", QJsonObject{{"branch", "main"}, {"onto", "main"}}},
+                          {"outstanding", QJsonArray{QJsonObject{{"id", "qf"}, {"kind", "fix"}, {"title", "Cover it"},
+                                                                 {"state", "done"}, {"in", "no"}}}}};
+            for (auto i = more.begin(); i != more.end(); ++i) v[i.key()] = i.value();
+            return v;
+        };
+        const QJsonObject pr{{"url", "https://github.com/o/r/pull/7"}, {"number", 7}, {"branch", "queue/qa-x"},
+                             {"state", "OPEN"}, {"base", "main"}};
+
+        // An open PR without the late fix: Push to PR, pinned to what it showed.
+        QJsonObject n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}}));
+        QCOMPARE(n["action"].toString(), QString("push_to_pr"));
+        QCOMPARE(n["label"].toString(), QString("Push to PR"));
+        QVERIFY(n["enabled"].toBool());
+        QCOMPARE(n["headline"].toString(), QString("PR #7 is missing 1 accepted item"));
+        QCOMPARE(n["expect_commit"].toString(), QString("fffffff1"));
+        QCOMPARE(n["expect_base"].toString(), QString("main"));
+        QCOMPARE(n["pr"].toObject()["label"].toString(), QString("PR #7"));
+        QCOMPARE(n["remains"].toArray().size(), 1);
+        QCOMPARE(n["remains"].toArray()[0].toObject()["line"].toString(), QString("qf · Cover it (fix): not on the PR"));
+        QCOMPARE(n["tone"].toString(), QString("needs"));
+        // Without gh: the same step, disabled, saying why.
+        n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}}), false);
+        QVERIFY(!n["enabled"].toBool());
+        QVERIFY(n["note"].toString().contains("GitHub CLI"));
+        // Someone else pushed: preview first.
+        n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}, {"external_push", true}}));
+        QCOMPARE(n["action"].toString(), QString("preview_push"));
+        QCOMPARE(n["label"].toString(), QString("Preview update"));
+        QVERIFY(n["note"].toString().contains("Someone else pushed"));
+
+        // No PR yet: Open PR onto where the view says it goes.
+        n = nextStep(view("not_published", "open_pr", {{"base", QJsonObject{{"branch", "queue/qz"}, {"onto", "queue/qz"}}}}));
+        QCOMPARE(n["action"].toString(), QString("open_pr"));
+        QCOMPARE(n["expect_base"].toString(), QString("queue/qz"));
+        QCOMPARE(n["headline"].toString(), QString("Not on a PR yet · onto queue/qz"));
+        QCOMPARE(n["remains"].toArray()[0].toObject()["line"].toString(), QString("qf · Cover it (fix): not published"));
+
+        // Unknown: Refresh, nothing pushed.
+        n = nextStep(view("unknown", "refresh", {{"pr", pr}}));
+        QCOMPARE(n["action"].toString(), QString("refresh"));
+        QCOMPARE(n["label"].toString(), QString("Refresh"));
+        QVERIFY(n["enabled"].toBool());
+        QVERIFY(!n.contains("expect_commit"));
+        // Changed outside Cortland, closed, merged without the fix, no record:
+        // no button at all, and why.
+        for (const auto& [status, next, headline] :
+             {std::tuple{"diverged", "resolve", "PR #7 changed outside Cortland"},
+              std::tuple{"closed", "resolve", "PR #7 was closed without merging"},
+              std::tuple{"outstanding", "open_new_pr", "PR #7 merged without 1 accepted item"},
+              std::tuple{"unknown", "retry", "No record of what was accepted"},
+              std::tuple{"unknown", "resolve", "Unknown: this repository can't tell"}}) {
+            n = nextStep(view(status, next, {{"pr", pr}}));
+            QCOMPARE(n["action"].toString(), QString(next));
+            QCOMPARE(n["label"].toString(), QString());
+            QVERIFY(!n["enabled"].toBool());
+            QVERIFY(!n["note"].toString().isEmpty());
+            QCOMPARE(n["headline"].toString(), QString(headline));
+            QCOMPARE(n["tone"].toString(), QString("blocked"));
+        }
+        // Done: View PR, nothing remains.
+        n = nextStep(view("published", "none", {{"pr", pr}, {"outstanding", QJsonArray{}}}));
+        QCOMPARE(n["action"].toString(), QString("view_pr"));
+        QCOMPARE(n["label"].toString(), QString("View PR"));
+        QCOMPARE(n["view_url"].toString(), QString("https://github.com/o/r/pull/7"));
+        QCOMPARE(n["headline"].toString(), QString("PR #7 has everything accepted"));
+        QCOMPARE(n["tone"].toString(), QString("done"));
+        QVERIFY(n["remains"].toArray().isEmpty());
+        n = nextStep(view("merged", "none", {{"pr", pr}, {"outstanding", QJsonArray{}}}));
+        QCOMPARE(n["headline"].toString(), QString("Merged"));
+        QCOMPARE(n["action"].toString(), QString("view_pr"));
+        // Waiting: what for, no button.
+        n = nextStep(view("waiting", "wait"));
+        QCOMPARE(n["action"].toString(), QString("wait"));
+        QCOMPARE(n["label"].toString(), QString());
+
+        // In words, for cortland-ctl.
+        const QString text = integrationText(view("outstanding", "push_to_pr",
+                                                   {{"pr", pr}, {"remote_head", "aaaaaaa9"},
+                                                    {"published", QJsonObject{{"commit", "aaaaaaa9"}}},
+                                                    {"evidence", QJsonObject{{"state", "fresh"}, {"age_secs", 4}}}}));
+        QVERIFY2(text.startsWith("Parser (stack sabcd): PR #7 is missing 1 accepted item\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Status:    outstanding\n"), qPrintable(text));
+        QVERIFY2(text.contains("  PR:        #7 https://github.com/o/r/pull/7 (head queue/qa-x, onto main, open)\n"),
+                 qPrintable(text));
+        QVERIFY2(text.contains("  Accepted:  queue/qf-fix at fffffff (qf)\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Origin:    queue/qa-x is at aaaaaaa\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Remains:   qf · Cover it (fix): not on the PR\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Why:       the reason\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Next:      Push to PR, from its card in the Queue panel"), qPrintable(text));
+        QVERIFY2(text.contains("  Evidence:  fresh, checked 4 s ago\n"), qPrintable(text));
+        QVERIFY2(integrationText(view("unknown", "refresh", {{"pr", pr}}))
+                     .contains("  Next:      Refresh: cortland-ctl queue integration sabcd --refresh\n"),
+                 "refresh");
+
+        // The panel's card carries the view and its next step; its summary
+        // says the headline, not "PR opened".
+        const QJsonArray items{QJsonObject{{"id", "qa"}, {"stack", "sabcd"}, {"state", "done"}, {"title", "A"}}};
+        const QJsonObject ready{{"branch", "queue/qf-fix"}, {"base", "main"}, {"phases", QJsonArray{QJsonObject{{"id", "qa"}}}},
+                                {"pr_url", "https://github.com/o/r/pull/7"}, {"pr_number", 7}, {"pr_current", false}};
+        const QJsonArray stacks{QJsonObject{{"id", "sabcd"}, {"title", "Parser"}, {"items", QJsonArray{"qa"}}, {"ready", ready},
+                                            {"integration", view("outstanding", "push_to_pr", {{"pr", pr}})}}};
+        const QJsonObject card = panelView(items, stacks, 0, {}, true, false)["needs"].toArray()[0].toObject();
+        QCOMPARE(card["role"].toString(), QString("stack_ready"));
+        QCOMPARE(card["next"].toObject()["action"].toString(), QString("push_to_pr"));
+        QVERIFY(!card["next"].toObject()["enabled"].toBool());  // gh false
+        QCOMPARE(card["integration"].toObject()["status"].toString(), QString("outstanding"));
+        QCOMPARE(card["meta"].toString(), QString("1 phase accepted · PR #7 is missing 1 accepted item"));
+        // Without a view (an older cortlandd): as before.
+        QJsonObject old = stacks[0].toObject();
+        old.remove("integration");
+        const QJsonObject oldCard = panelView(items, QJsonArray{old}, 0)["needs"].toArray()[0].toObject();
+        QVERIFY(!oldCard.contains("next"));
+        QCOMPARE(oldCard["meta"].toString(), QString("1 phase accepted · PR #7 opened, branch changed since"));
     }
 };
 

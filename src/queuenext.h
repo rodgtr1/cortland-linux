@@ -1,0 +1,43 @@
+#pragma once
+
+#include <QJsonObject>
+#include <QString>
+
+// The next step for a stack's (or a loose item's) accepted work, from its
+// integration view (queue_list's and queue_show's `integration`; docs/queue.md,
+// "Integration" and "The next step"). The queue panel's card, the item drawer
+// and `cortland-ctl queue integration` all say it through these, so they agree.
+// Pure: QtCore and JSON only (cortland-ctl links it without the queue's core).
+namespace queue {
+
+// {status, headline, tone, reason, pr? {label ("PR #7"), url, branch?, onto?,
+//  state?}, onto?, remains: [{id, kind, title, in, why?, line}], action,
+//  label, enabled, note?, view_url?, expect_commit?, expect_base?}
+//
+// `action` is the one thing to do, never more:
+//   open_pr       Open PR (no PR yet): button "Open PR"
+//   push_to_pr    Push to PR (the recorded PR lacks later accepts): "Push to PR"
+//   preview_push  as push_to_pr, but someone else pushed to the PR's branch:
+//                 "Preview update" first, then the push with what it showed
+//   refresh       what origin or GitHub has isn't known now: "Refresh"
+//   view_pr       nothing to do; the PR has it all (or merged): "View PR"
+//   wait          nothing to do yet: `reason` says what it waits for
+//   resolve       something changed outside Cortland (closed, diverged, base
+//                 or head changed, history it can't see): no update offered
+//   open_new_pr   its PR merged without later accepts: no update offered
+//   retry         an accept without a recorded commit: retry that item
+//   none          nothing at all
+// `enabled` is false for an update without gh (`note` says why); resolve,
+// open_new_pr and retry never get a button: nothing pushes there.
+// `expect_commit` and `expect_base` are what an update must still find
+// (queue_stack_pr's expect_commit and expect_base): the accepted commit
+// and the base the card showed, so it never publishes or aims elsewhere.
+// `tone`: done, needs, blocked or sub, for the panel's colours.
+QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
+
+// The view as text for a terminal: a heading line ("<title> (stack s…):
+// <headline>"), then PR, accepted, published, what remains, why, next and
+// evidence, one per line, indented. Ends with a newline.
+QString integrationText(const QJsonObject& integration, bool gh = true);
+
+}  // namespace queue
