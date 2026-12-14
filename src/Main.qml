@@ -535,14 +535,42 @@ ApplicationWindow {
             openTab(null, launch.directory.length > 0 ? launch.directory : expandHome(config.defaultCwd), launch.command)
         if (!win.legacyDaemonDetected)
             reopenOrphanSessions(claimed)
+        // Sessions came back (saved tabs or cortlandd's): not a fresh start.
+        const restored = tabs.count > (explicitFresh ? 1 : 0)
         if (tabs.count === 0)
             openTab(null,
                     launch.directory.length > 0 ? launch.directory
                                                 : (remoteHelper.isRemote ? "" : expandHome(config.defaultCwd)),
                     launch.command)
+        return restored
+    }
+
+    // First run (Onboarding.qml). `[onboarding] done = false` is written on
+    // the launch that created config.toml, so the setup waits for a launch it
+    // can show on, and true once it's put away; an existing config without the
+    // key is an existing user, never shown it. Not over a scripted run, a
+    // remote window, a launch with a command, or sessions that came back.
+    property bool onboardingShown: false
+    function maybeShowOnboarding(restored) {
+        if (launch.scripted) return
+        if (config.value("onboarding", "done", true) !== false) return
+        // Cortland was set up here before (its hooks or bar widget are in place).
+        if (agentInstaller.agents.some(a => a.installed) || integrations.barWidgetInstalled) {
+            config.setBool("onboarding", "done", true)
+            return
+        }
+        if (remoteHelper.isRemote || restored || launch.command.length > 0) return
+        showOnboarding()
+    }
+    function showOnboarding() {
+        win.onboardingShown = true
+        onboarding.show()
     }
 
     Component.onCompleted: {
+        // Before any early return below (a remote consent, a takeover): the
+        // first-run setup then waits for a launch it can show on.
+        if (launch.firstRun && !launch.scripted) config.setBool("onboarding", "done", false)
         const daemonCheck = launch.daemonCheck || {}
         if (daemonCheck.legacyDaemon) {
             win.legacyDaemonDetected = true
@@ -569,7 +597,7 @@ ApplicationWindow {
             takeoverDialog.open()
             return
         }
-        openInitialSessions()
+        maybeShowOnboarding(openInitialSessions())
     }
 
     // What's running, for SessionStore.quitPromptText, with `sessions`: how
@@ -1239,6 +1267,9 @@ ApplicationWindow {
                             } })
             }
         }
+        if (!remoteHelper.isRemote)
+            list.push({ title: qsTr("Show First-Run Setup"), shortcut: "", icon: icon.sparkle,
+                        run: () => win.showOnboarding() })
         // Linux addition: the desktop integrations, where any apply.
         if (integrations.anyAvailable)
             list.push({ title: qsTr("Set Up Desktop Integrations"), shortcut: "", icon: icon.gear,
@@ -1629,7 +1660,7 @@ ApplicationWindow {
     }
 
     function showIntegrations() {
-        preferences.page = preferences.pages.length - 1
+        preferences.page = preferences.integrationsPage
         preferences.open()
     }
 
@@ -2265,7 +2296,8 @@ ApplicationWindow {
     Rectangle {
         id: integrationsCard
         property bool due: false
-        visible: due && integrations.offerPending && !launch.scripted
+        // Not beside (or after) the first-run setup, which covers the same.
+        visible: due && integrations.offerPending && !launch.scripted && !win.onboardingShown
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         anchors.margins: 16
@@ -2317,7 +2349,41 @@ ApplicationWindow {
         id: preferences
         anchors.centerIn: parent
         onEditConfigFile: win.openInEditor(config.path)
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onShowOnboarding: { preferences.close(); win.showOnboarding() }
+        onClosed: {
+            // Opened from the first-run setup: back to it.
+            if (onboarding.opened) {
+                onboarding.reloadAgents()
+                onboarding.focusStep()
+            }
+            else if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        }
+    }
+
+    Onboarding {
+        id: onboarding
+        anchors.centerIn: parent
+        onOpenPreferences: (page) => {
+            preferences.page = page === "integrations" ? preferences.integrationsPage : preferences.agentsPage
+            preferences.open()
+            // Keys (Esc) go to Preferences, on top, not the setup beneath.
+            preferences.forceActiveFocus()
+        }
+        // These take the focus somewhere else: closing leaves it there.
+        property bool handedOff: false
+        onAboutToShow: handedOff = false
+        onOpenFiles: { handedOff = true; win.showPanel("files") }
+        onRecallSession: { handedOff = true; win.showSessions() }
+        onStartAgent: (command) => {
+            const v = win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView : null
+            win.openTab(null, (v && v.workingDirectory) || win.expandHome(config.defaultCwd), command)
+        }
+        onDismissed: (finished) => {
+            config.setBool("onboarding", "done", true)
+            // Its desktop page stood in for the integrations card.
+            if (finished && integrations.anyAvailable && integrations.offerPending) integrations.dismissOffer()
+        }
+        onClosed: if (!handedOff && win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 
     ThemedDialog {

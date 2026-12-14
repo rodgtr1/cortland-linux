@@ -33,6 +33,7 @@
 #include "automation.h"
 #include "changesmodel.h"
 #include "config.h"
+#include "pathutil.h"
 #include "daemoncontrolclient.h"
 #include "multiwindow.h"
 #include "sizeclaim.h"
@@ -271,7 +272,11 @@ int main(int argc, char* argv[]) {
     Theme theme;
     shellintegration::install();
     // Tests point these at temporary files so they never touch the real ones.
-    Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
+    // No config.toml yet (Config writes one now) is a first run: Main.qml
+    // offers its setup (Onboarding.qml).
+    const QString configFile = qEnvironmentVariable("CORTLAND_CONFIG_FILE");
+    const bool firstRun = !QFileInfo::exists(configFile.isEmpty() ? pathutil::configPath() : configFile);
+    Config config(configFile);
     // At launch, bring existing integrations up to this build (never create one)
     // and keep optional skills in sync with [skills] in config.toml.
     // CORTLAND_SKIP_AGENT_REFRESH=1: test runs with the real HOME write nothing under ~/.claude.
@@ -984,6 +989,7 @@ int main(int argc, char* argv[]) {
     launch["command"] = command;
     launch["directory"] = parser.value(dirOpt);
     launch["scripted"] = parser.isSet(scriptOpt);
+    launch["firstRun"] = firstRun;
     // A scripted run saves and restores sessions only when given its own file.
     launch["sessionTest"] = qEnvironmentVariableIsSet("CORTLAND_SESSION_FILE");
     launch["daemonCheck"] = daemonCheck;
