@@ -21,6 +21,7 @@ Dialog {
     implicitHeight: Math.min(640, parent ? parent.height - 60 : 640)
 
     signal editConfigFile()
+    signal showOnboarding()
 
     // Drawn here rather than by Material, whose layered background can
     // leave the page side transparent.
@@ -48,6 +49,9 @@ Dialog {
         { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' },
         { title: qsTr("Remote"), icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>' }
     ]
+    // Pages others open directly (their places in `pages`).
+    readonly property int agentsPage: 3
+    readonly property int integrationsPage: 6
     onAboutToShow: { integrations.refresh(); ollama.refresh(); riskCenter.refreshIgnored() }
 
     OllamaModels { id: ollama }
@@ -376,6 +380,14 @@ Dialog {
                         Button {
                             text: qsTr("Edit config.toml…")
                             onClicked: { dialog.close(); dialog.editConfigFile() }
+                        }
+
+                        Heading { text: qsTr("First-run setup") }
+                        Help { text: qsTr("Connect agents, see the desktop options that apply here, and ways to start. Nothing changes until you choose it.") }
+                        Button {
+                            text: qsTr("Show first-run setup…")
+                            enabled: !remoteHelper.isRemote
+                            onClicked: dialog.showOnboarding()
                         }
                     }
 

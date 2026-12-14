@@ -25,6 +25,7 @@
         <file alias="QueuePane.qml">QueuePane.qml</file>
         <file alias="QueueProposal.qml">QueueProposal.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
+        <file alias="Onboarding.qml">Onboarding.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>
         <file alias="agents/cortland-panes/SKILL.md">agents/cortland-panes/SKILL.md</file>
         <file alias="agents/cortland-panes/agents/openai.yaml">agents/cortland-panes/agents/openai.yaml</file>
