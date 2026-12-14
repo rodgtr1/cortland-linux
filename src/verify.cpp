@@ -542,6 +542,21 @@ QJsonObject evidenceJson(const QVariantMap& m) {
     return o;
 }
 
+QJsonObject baselineJson(const QVariantMap& result) {
+    QJsonArray checks;
+    for (const QVariant& v : result.value(QStringLiteral("checks")).toList()) checks << checkJson(v.toMap());
+    const QVariantMap e = result.value(QStringLiteral("evidence")).toMap();
+    QJsonObject evidence = evidenceJson(e);
+    evidence[QStringLiteral("clean")] = e.value(QStringLiteral("clean")).toBool();
+    if (e.contains(QStringLiteral("cleanAfter"))) evidence[QStringLiteral("clean_after")] = e.value(QStringLiteral("cleanAfter")).toBool();
+    evidence[QStringLiteral("sandboxed")] = e.value(QStringLiteral("sandboxed")).toBool();
+    return {{QStringLiteral("status"), result.value(QStringLiteral("status")).toString()},
+            {QStringLiteral("passed"), result.value(QStringLiteral("passed")).toInt()},
+            {QStringLiteral("failed"), result.value(QStringLiteral("failed")).toInt()},
+            {QStringLiteral("checks"), checks},
+            {QStringLiteral("evidence"), evidence}};
+}
+
 LockEvent parseLockLine(const QByteArray& raw) {
     const QByteArray line = raw.trimmed();
     const qsizetype space = line.indexOf(' ');
@@ -1790,6 +1805,206 @@ void VerifyModel::finishCommand(const QString& root, int index, State state, int
     QTimer::singleShot(0, this, [this, root] { startNext(root); });
 }
 
+// --- a queue item's checks on its pinned base ---------------------------------------
+
+namespace {
+// No changes in `dir`, untracked files included (files git ignores, such as
+// build output, don't count). False when git can't say. fsmonitor is off: a
+// hook in a checkout's config never runs from here.
+bool cleanCheckout(const QString& dir) {
+    QProcess p;
+    p.setWorkingDirectory(dir);
+    p.start(QStringLiteral("git"), {QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"), QStringLiteral("status"),
+                                    QStringLiteral("--porcelain"), QStringLiteral("--untracked-files=normal")});
+    if (!p.waitForFinished(60000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return false;
+    return p.readAllStandardOutput().trimmed().isEmpty();
+}
+struct BaseIdentity {
+    QString revision;
+    bool clean = false;
+};
+}  // namespace
+
+struct VerifyModel::BaselineRun {
+    quint64 id = 0;
+    QString dir;
+    QString pane;
+    Launch launch;
+    QList<Command> commands;
+    int timeoutSeconds = kDefaultTimeoutSeconds;
+    int lockWaitSeconds = kDefaultLockWaitSeconds;
+    QProcessEnvironment env;
+    QList<CheckResult> checks;
+    Evidence evidence;
+    bool clean = false;
+    bool sandboxed = false;
+    int index = -1;
+    bool closing = false;
+    std::unique_ptr<Job> job;
+    BaselineDone done;
+};
+
+bool VerifyModel::runningBaseline(const QString& dir) const { return m_baselines.contains(QDir::cleanPath(dir)); }
+
+void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int through, BaselineDone done) {
+    const QString dir = QDir::cleanPath(dirIn);
+    auto fail = [&](const QString& why) {
+        QTimer::singleShot(0, this, [done, why] {
+            done({{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
+        });
+    };
+    stopBaseline(dir, tr("a newer run of the base's checks replaced it"));
+    if (m_env.isRemote && m_env.isRemote()) return fail(tr("checks don't run in a remote window"));
+    const std::optional<PaneInfo> info = paneInfo(paneId);
+    if (!info) return fail(tr("the worker's pane is gone"));
+    if (info->root.isEmpty()) return fail(tr("the worker's pane isn't in a git repository"));
+    if (dir.isEmpty() || !QFileInfo(dir).isDir() || !QFileInfo(dir + QStringLiteral("/.git")).isFile())
+        return fail(tr("the base's checkout %1 isn't a worktree").arg(dir));
+    // Only the checks this checkout may run, as they'd run for it now.
+    Root& r = load(info->root);
+    if (r.status == "checking")
+        return fail(tr("whether its .cortland/verify.toml may run is still being looked up"));
+    if (r.status == "untrusted")
+        return fail(tr("its .cortland/verify.toml came from the repository's remote and hasn't been allowed"));
+    if (r.status == "declined") return fail(tr("its .cortland/verify.toml is declined (Don't run)"));
+    if (r.status == "error") return fail(r.reason);
+    if (r.settings.commands.isEmpty()) return fail(tr("there are no checks to run"));
+    Launch launch;
+    QString why;
+    if (!launchFor(paneId, info->root, &launch, &why)) return fail(why);
+    const bool sandboxed = !launch.sandboxArgs.isEmpty();
+    if (sandboxed) {
+        // The worker's sandbox, with the base's checkout bound in, writable,
+        // and the file that says where its git data is read-only, so nothing
+        // in it can point git out here at a config it wrote.
+        QStringList args = launch.sandboxArgs;
+        const qsizetype end = args.indexOf(QStringLiteral("--"));
+        if (end < 0) return fail(tr("its sandbox arguments are unreadable"));
+        const QString dotGit = dir + QStringLiteral("/.git");
+        const QStringList binds{QStringLiteral("--bind"), dir, dir, QStringLiteral("--ro-bind"), dotGit, dotGit};
+        for (qsizetype i = 0; i < binds.size(); ++i) args.insert(end + i, binds[i]);
+        launch.sandboxArgs = args;
+        launch.sandboxRoot = dir;
+    }
+    auto run = std::make_shared<BaselineRun>();
+    run->id = ++m_nextRunId;
+    run->dir = dir;
+    run->pane = paneId;
+    run->launch = launch;
+    run->sandboxed = sandboxed;
+    run->commands = r.settings.commands.mid(0, std::clamp<int>(through, 1, int(r.settings.commands.size())));
+    run->timeoutSeconds = r.settings.timeoutSeconds;
+    run->lockWaitSeconds = r.settings.lockWaitSeconds;
+    run->env = commandEnvironment();
+    // The fingerprint of every command the checkout runs, as its own run's
+    // evidence has it: what the item's result is compared with.
+    run->evidence.config = configFingerprint(r.settings.commands, r.settings.timeoutSeconds, r.settings.lockWaitSeconds);
+    run->evidence.environment = environmentFingerprint(run->env, &run->evidence.environmentKeys);
+    run->evidence.startedMs = QDateTime::currentMSecsSinceEpoch();
+    for (const Command& c : std::as_const(run->commands)) run->checks << CheckResult{c.name, c.command, State::Queued, -1, 0, {}};
+    run->done = std::move(done);
+    m_baselines.insert(dir, run);
+    const quint64 id = run->id;
+    auto* watcher = new QFutureWatcher<BaseIdentity>(this);
+    connect(watcher, &QFutureWatcher<BaseIdentity>::finished, this, [this, watcher, dir, id] {
+        watcher->deleteLater();
+        const auto it = m_baselines.constFind(dir);
+        if (it == m_baselines.cend() || (*it)->id != id) return;
+        const BaseIdentity got = watcher->result();
+        (*it)->evidence.revision = got.revision;
+        (*it)->clean = got.clean;
+        startBaselineCommand(dir);
+    });
+    watcher->setFuture(QtConcurrent::run([dir] { return BaseIdentity{headRevision(dir), cleanCheckout(dir)}; }));
+    bump();
+}
+
+void VerifyModel::startBaselineCommand(const QString& dir) {
+    const auto found = m_baselines.constFind(dir);
+    if (found == m_baselines.cend()) return;
+    std::shared_ptr<BaselineRun> run = *found;
+    if (run->job || run->closing) return;
+    const int index = run->index + 1;
+    if (index >= run->commands.size()) {
+        // Every command ran: the checkout is looked at again.
+        run->closing = true;
+        const quint64 id = run->id;
+        auto* watcher = new QFutureWatcher<BaseIdentity>(this);
+        connect(watcher, &QFutureWatcher<BaseIdentity>::finished, this, [this, watcher, dir, id] {
+            watcher->deleteLater();
+            const auto it = m_baselines.constFind(dir);
+            if (it == m_baselines.cend() || (*it)->id != id) return;
+            BaselineRun& b = **it;
+            const BaseIdentity got = watcher->result();
+            b.evidence.revisionAfter = got.revision;
+            b.evidence.inputsChanged = got.revision != b.evidence.revision || got.clean != b.clean;
+            int passed = 0, failed = 0;
+            QVariantList checks;
+            for (const CheckResult& c : std::as_const(b.checks)) {
+                if (c.state == State::Passed) ++passed;
+                else if (failedState(c.state)) ++failed;
+                checks << toVariant(c);
+            }
+            QVariantMap evidence = toVariant(b.evidence);
+            evidence.insert(QStringLiteral("clean"), b.clean);
+            evidence.insert(QStringLiteral("cleanAfter"), got.clean);
+            evidence.insert(QStringLiteral("sandboxed"), b.sandboxed);
+            endBaseline(dir, {{QStringLiteral("ok"), true},
+                              {QStringLiteral("status"), QStringLiteral("done")},
+                              {QStringLiteral("passed"), passed},
+                              {QStringLiteral("failed"), failed},
+                              {QStringLiteral("checks"), checks},
+                              {QStringLiteral("evidence"), evidence}});
+        });
+        watcher->setFuture(QtConcurrent::run([dir] { return BaseIdentity{headRevision(dir), cleanCheckout(dir)}; }));
+        return;
+    }
+    run->index = index;
+    run->checks[index].state = State::Running;
+    run->job = std::make_unique<Job>();
+    const quint64 id = run->id;
+    run->job->done = [this, dir, id, index](State state, int exitCode) {
+        const auto it = m_baselines.constFind(dir);
+        if (it == m_baselines.cend() || (*it)->id != id) return;
+        BaselineRun& b = **it;
+        CheckResult& c = b.checks[index];
+        c.state = state;
+        c.exitCode = exitCode;
+        if (b.job) {
+            c.durationMs = b.job->clock.elapsed();
+            c.lockWaitMs = b.job->waitedMs();
+            c.lockName = b.job->lockName();
+            c.outputTail = redact(tidyOutput(b.job->tail, kTailLines), b.env);
+            if (state == State::Failed && !b.commands[index].tests.isEmpty())
+                c.tests = failingTests(stripAnsi(QString::fromUtf8(b.job->head + b.job->tail)), b.commands[index].tests);
+            b.job->stop();
+            b.job.release()->deleteLater();
+        }
+        c.reason = endReason(c, b.timeoutSeconds, b.lockWaitSeconds);
+        QTimer::singleShot(0, this, [this, dir] { startBaselineCommand(dir); });
+    };
+    run->job->start(run->launch, dir, run->commands[index].command, run->env, run->timeoutSeconds, run->lockWaitSeconds);
+}
+
+void VerifyModel::endBaseline(const QString& dir, const QVariantMap& result) {
+    const std::shared_ptr<BaselineRun> run = m_baselines.take(dir);
+    if (!run) return;
+    if (run->job) run->job->stop();
+    if (run->done) run->done(result);
+    bump();
+}
+
+void VerifyModel::stopBaselines(const QString& why) {
+    for (const QString& dir : m_baselines.keys()) stopBaseline(dir, why);
+}
+
+bool VerifyModel::stopBaseline(const QString& dirIn, const QString& why) {
+    const QString dir = QDir::cleanPath(dirIn);
+    if (!m_baselines.contains(dir)) return false;
+    endBaseline(dir, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
+    return true;
+}
+
 // --- a proof's commands -------------------------------------------------------------
 
 void VerifyModel::runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
@@ -2470,6 +2685,8 @@ QVariantMap VerifyModel::paneStatus(const QString& paneId) const {
 
 void VerifyModel::paneClosed(const QString& paneId) {
     if (paneId.isEmpty()) return;
+    for (const auto& b : m_baselines.values())
+        if (b->pane == paneId) stopBaseline(b->dir, tr("the worker's pane closed"));
     endProofRun(paneId, tr("its pane closed"));
     dropWaits(paneId, tr("its pane closed"));
     endShots(paneId, tr("its pane closed"));
@@ -2499,6 +2716,7 @@ void VerifyModel::paneClosed(const QString& paneId) {
 }
 
 void VerifyModel::stopAll(const QString& why) {
+    for (const QString& dir : m_baselines.keys()) stopBaseline(dir, why);
     for (const QString& pane : m_proofRuns.keys()) endProofRun(pane, why);
     dropWaits({}, why);
     endShots({}, why);
@@ -2543,6 +2761,7 @@ void VerifyModel::recheckAnswers() {
 }
 
 bool VerifyModel::busy() const {
+    if (!m_baselines.isEmpty()) return true;
     for (const Root* r : std::as_const(m_roots))
         if (r->run || r->pendingTurn || !r->pendingControl.isEmpty()) return true;
     return false;

@@ -342,6 +342,11 @@ struct QueueWindow {
     bool holdVerify = false;
     // How verify_run is answered (the whole response) when set; else {ok: true}.
     std::function<QJsonObject(const QJsonObject&)> verifyAnswer;
+    // How verify_baseline (a queue item's checks on its pinned base) is
+    // answered when set; else {ok: true} with no result, which compares
+    // nothing (unknown).
+    std::function<QJsonObject(const QJsonObject&)> baselineAnswer;
+    bool holdBaseline = false;  // verify_baseline is never answered (its stop ends it)
     QList<QPair<int, QJsonObject>> heldVerify;
     int verifyPeak = 0;
     void releaseVerify() {
@@ -376,6 +381,11 @@ struct QueueWindow {
     void answer(int reqId, const QJsonObject& req) {
         if (verifyAnswer && req.value(QStringLiteral("action")).toString() == QLatin1String("verify_run")) {
             win.sendForwardResponse(reqId, verifyAnswer(req));
+            return;
+        }
+        if (holdBaseline && req.value(QStringLiteral("action")).toString() == QLatin1String("verify_baseline")) return;
+        if (baselineAnswer && req.value(QStringLiteral("action")).toString() == QLatin1String("verify_baseline")) {
+            win.sendForwardResponse(reqId, baselineAnswer(req));
             return;
         }
         QJsonObject resp{{QStringLiteral("ok"), true}};
@@ -8567,6 +8577,270 @@ private slots:
         QCOMPARE(kept[0], first);
         QCOMPARE(kept[1].value(QStringLiteral("outcome")).toString(), QStringLiteral("stale"));
         QVERIFY(kept[1].value(QStringLiteral("evidence")).toObject().value(QStringLiteral("inputs_changed")).toBool());
+    }
+
+    // ---- Failures compared with the pinned base (docs/queue.md, "The base") ----
+
+    // A worker that waits for `go`, commits in its worktree, then reports, and
+    // again each time the test writes again-<id>.
+    static QByteArray committingWorker() {
+        return ReviewRig::inWorktree() +
+               "brief=${!#}\nid=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+               "while [ ! -e \"$d/go\" ]; do sleep 0.1; done\n"
+               "echo work > work.txt && git add work.txt && git -c user.name=t -c user.email=t@t commit -qm work\n"
+               "n=0\nwhile true; do\n  n=$((n+1))\n  \"$CTL\" report \"round $n\" >/dev/null 2>&1\n"
+               "  while [ ! -e \"$d/again-$id\" ]; do sleep 0.1; done\n  rm -f \"$d/again-$id\"\ndone\n";
+    }
+    static QJsonObject failingApp(const QStringList& tests, const QString& tail = {}) {
+        return {{QStringLiteral("name"), QStringLiteral("app")},
+                {QStringLiteral("command"), QStringLiteral("bin/test app")},
+                {QStringLiteral("state"), QStringLiteral("failed")},
+                {QStringLiteral("exit_code"), 1},
+                {QStringLiteral("exit_kind"), QStringLiteral("exit")},
+                {QStringLiteral("tests"), QJsonArray::fromStringList(tests)},
+                {QStringLiteral("output_tail"), tail}};
+    }
+    static QJsonObject checksAnswer(const QJsonArray& checks, const QJsonObject& evidence) {
+        return {{QStringLiteral("ok"), true},
+                {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("done")},
+                                                       {QStringLiteral("passed"), 0},
+                                                       {QStringLiteral("failed"), int(checks.size())},
+                                                       {QStringLiteral("checks"), checks},
+                                                       {QStringLiteral("evidence"), evidence}}}};
+    }
+    static QJsonObject itemEvidence() {
+        return {{QStringLiteral("revision"), QStringLiteral("1111111111111111")},
+                {QStringLiteral("tree"), QStringLiteral("aaaa")},
+                {QStringLiteral("config"), QStringLiteral("cfg")},
+                {QStringLiteral("environment"), QStringLiteral("env")}};
+    }
+    // The checks' last message to the worker, from its task's log.
+    static QString checksFeedback(const QString& log) {
+        const qsizetype at = log.lastIndexOf(QStringLiteral("The checks failed after your report"));
+        return at < 0 ? QString() : log.mid(at, 2000);
+    }
+
+    // Main moves on after the branch is made; the item's checks fail two
+    // tests, one of which fails on the pinned base too. The base runs in a
+    // detached worktree of the pinned commit (never main's tip), under the
+    // heavy-check permit, which is removed after. Only the new failure goes
+    // back to the worker; the other is kept for review. Its next report
+    // fails only the old test: the same failure on both, compared with the
+    // base's kept result (same inputs: nothing runs again), and it's yours.
+    void queueBaseComparisonSendsOnlyNewFailures() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"accept\"\n"));
+        r.verdict("accept", "Fine.");
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        int answered = 0;
+        r.q.window->verifyAnswer = [&](const QJsonObject&) {
+            ++answered;
+            const QJsonObject app =
+                answered == 1 ? failingApp({QStringLiteral("AppTests::old"), QStringLiteral("AppTests::fresh")},
+                                           QStringLiteral("FAIL!  : AppTests::old() was broken\n   Loc: [old.cpp(1)]\n"
+                                                          "FAIL!  : AppTests::fresh() broke now\n   Loc: [fresh.cpp(2)]\n"))
+                              : failingApp({QStringLiteral("AppTests::old")},
+                                           QStringLiteral("FAIL!  : AppTests::old() was broken\n"));
+            return checksAnswer({app}, itemEvidence());
+        };
+        QStringList baseDirs, baseHeads;
+        r.q.window->baselineAnswer = [&](const QJsonObject& req) {
+            const QString dir = req.value(QStringLiteral("dir")).toString();
+            baseDirs << dir;
+            QProcess p;
+            p.start(QStringLiteral("git"), {QStringLiteral("-C"), dir, QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+            p.waitForFinished(10000);
+            const QString head = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+            baseHeads << head;
+            return checksAnswer({failingApp({QStringLiteral("AppTests::old")}, QStringLiteral("FAIL!  : AppTests::old()\n"))},
+                                {{QStringLiteral("revision"), head},
+                                 {QStringLiteral("clean"), true},
+                                 {QStringLiteral("config"), QStringLiteral("cfg")},
+                                 {QStringLiteral("environment"), QStringLiteral("env")}});
+        };
+        const QString id = QStringLiteral("qbase");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && !r.item(id)->baseCommit.isEmpty(), 30000);
+        const QString pinned = r.item(id)->baseCommit;
+        // Main moves on.
+        r.q.rig.git({QStringLiteral("-c"), QStringLiteral("user.name=t"), QStringLiteral("-c"), QStringLiteral("user.email=t@t"),
+                     QStringLiteral("commit"), QStringLiteral("--allow-empty"), QStringLiteral("-qm"), QStringLiteral("moved")});
+        const QString mainNow = QString::fromUtf8(r.q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("main")})).trimmed();
+        QVERIFY(mainNow != pinned);
+        r.q.rig.write(QStringLiteral("go"), "");
+
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->autoRounds == 1, 30000);
+        queue::Item it = *r.item(id);
+        QCOMPARE(it.state, queue::State::Running);
+        QCOMPARE(baseDirs.size(), 1);
+        QCOMPARE(baseHeads.first(), pinned);  // the pinned base, not main
+        QCOMPARE(r.q.window->requests(QStringLiteral("verify_baseline")).first().value(QStringLiteral("through")).toInt(), 1);
+        QVERIFY(baseDirs.first().startsWith(queue::baselineRunsDir(r.q.qdir) + QLatin1Char('/')));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(baseDirs.first()), 10000);  // removed after
+        QTRY_VERIFY_WITH_TIMEOUT(!checksFeedback(r.taskFile(id)).isEmpty(), 10000);
+        const QString feedback = checksFeedback(r.taskFile(id));
+        QVERIFY2(feedback.contains(QStringLiteral("app: AppTests::fresh (new: AppTests::fresh passes on the base")),
+                 qPrintable(feedback));
+        QVERIFY2(feedback.contains(QStringLiteral("fresh.cpp(2)")) && !feedback.contains(QStringLiteral("AppTests::old")) &&
+                     !feedback.contains(QStringLiteral("old.cpp")),
+                 qPrintable(feedback));
+        // Kept for review: both, each with its class.
+        QVERIFY2(it.checksDetail.contains(QStringLiteral("app: AppTests::old: baseline")) &&
+                     it.checksDetail.contains(QStringLiteral("app: AppTests::fresh: regression")),
+                 qPrintable(it.checksDetail));
+        QList<QJsonObject> attempts = queue::loadAttempts(r.q.qdir, id);
+        QCOMPARE(attempts.size(), 1);
+        QCOMPARE(attempts[0].value(QStringLiteral("outcome")).toString(), QStringLiteral("fail"));
+        QJsonObject baseline = attempts[0].value(QStringLiteral("baseline")).toObject();
+        QCOMPARE(baseline.value(QStringLiteral("state")).toString(), QStringLiteral("compared"));
+        QCOMPARE(baseline.value(QStringLiteral("commit")).toString(), pinned);
+        QCOMPARE(baseline.value(QStringLiteral("failures")).toArray().size(), 2);
+        QCOMPARE(baseline.value(QStringLiteral("base")).toObject().value(QStringLiteral("evidence")).toObject()
+                     .value(QStringLiteral("revision")).toString(),
+                 pinned);
+        QCOMPARE(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0);
+
+        // The next report fails only the old test: the same on both.
+        r.q.rig.write(QStringLiteral("again-") + id, "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review, 30000);
+        it = *r.item(id);
+        QCOMPARE(it.checks, QStringLiteral("fail"));
+        QCOMPARE(it.autoRounds, queue::kMaxAutoRounds);
+        QVERIFY2(it.reason.contains(QStringLiteral("nothing shown new against the base ") + pinned.left(12)) &&
+                     it.reason.contains(QStringLiteral("1 failing on the base too")),
+                 qPrintable(it.reason));
+        QCOMPARE(baseDirs.size(), 1);  // reused: nothing ran on the base again
+        attempts = queue::loadAttempts(r.q.qdir, id);
+        QCOMPARE(attempts.size(), 2);
+        QCOMPARE(attempts[1].value(QStringLiteral("outcome")).toString(), QStringLiteral("not_new"));
+        baseline = attempts[1].value(QStringLiteral("baseline")).toObject();
+        QCOMPARE(baseline.value(QStringLiteral("state")).toString(), QStringLiteral("reused"));
+        QCOMPARE(baseline.value(QStringLiteral("failures")).toArray().first().toObject().value(QStringLiteral("class")).toString(),
+                 QStringLiteral("baseline"));
+        // Not the worker's, and not the reviewer's to accept.
+        QTest::qWait(1000);
+        QCOMPARE(answered, 2);
+        QVERIFY(r.reviewerSplits().isEmpty());
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+    }
+
+    // What can't be compared is unknown, and yours: the base's checks refused
+    // (its verify.toml not allowed), a pinned base that can't be set up, and
+    // checks that ran with uncommitted changes (dirty inputs, nothing runs on
+    // the base). No automatic round for any; no base worktree left.
+    void queueBaseComparisonUnknownIsYours() {
+        for (const QString& mode : {QStringLiteral("trust"), QStringLiteral("setup"), QStringLiteral("dirty")}) {
+            ReviewRig r;
+            if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+            wire(r.q.rig);
+            QVERIFY(r.ready("review = \"accept\"\n"));
+            r.verdict("accept", "Fine.");
+            QByteArray worker = committingWorker();
+            if (mode == QLatin1String("dirty"))
+                worker.replace("echo work > work.txt", "echo stray > stray.txt; echo work > work.txt");
+            r.q.rig.write(QStringLiteral("worker.sh"), worker);
+            r.q.window->verifyAnswer = [&](const QJsonObject&) {
+                return checksAnswer({failingApp({QStringLiteral("AppTests::fresh")})}, itemEvidence());
+            };
+            r.q.window->baselineAnswer = [&](const QJsonObject&) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"),
+                                    QStringLiteral("its .cortland/verify.toml came from the repository's remote and "
+                                                   "hasn't been allowed")}};
+            };
+            const QString id = QStringLiteral("qunk") + mode.left(1);
+            r.add(id);
+            QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && !r.item(id)->baseCommit.isEmpty(), 30000);
+            if (mode == QLatin1String("setup")) {
+                // A base commit the repository doesn't have.
+                queue::Item it = *r.item(id);
+                it.baseCommit = QStringLiteral("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+                QVERIFY(queue::saveItem(r.q.qdir, it));
+            }
+            r.q.rig.write(QStringLiteral("go"), "");
+            if (mode == QLatin1String("dirty")) {
+                // Sent back for it until the cap, then checked anyway.
+                for (int round = 1; round <= queue::kMaxCommitRounds; ++round) {
+                    QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->commitRounds == round, 30000);
+                    r.q.rig.write(QStringLiteral("again-") + id, "");
+                }
+            }
+            QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review, 30000);
+            const queue::Item it = *r.item(id);
+            QCOMPARE(it.checks, QStringLiteral("fail"));
+            QCOMPARE(it.autoRounds, queue::kMaxAutoRounds);
+            QVERIFY2(it.reason.contains(QStringLiteral("nothing shown new")) && it.reason.contains(QStringLiteral("1 unknown")),
+                     qPrintable(it.reason));
+            const QString why = mode == QLatin1String("trust")   ? QStringLiteral("hasn't been allowed")
+                                : mode == QLatin1String("setup") ? QStringLiteral("the base couldn't be set up: the pinned base "
+                                                                                  "commit deadbeefdead isn't in the repository")
+                                                                 : QStringLiteral("uncommitted changes (stray.txt)");
+            QVERIFY2(it.reason.contains(why), qPrintable(it.reason));
+            QCOMPARE(r.q.window->requests(QStringLiteral("verify_baseline")).size(), mode == QLatin1String("trust") ? 1 : 0);
+            const QList<QJsonObject> attempts = queue::loadAttempts(r.q.qdir, id);
+            QCOMPARE(attempts.size(), 1);
+            QCOMPARE(attempts[0].value(QStringLiteral("outcome")).toString(), QStringLiteral("unknown"));
+            const QJsonObject baseline = attempts[0].value(QStringLiteral("baseline")).toObject();
+            QCOMPARE(baseline.value(QStringLiteral("state")).toString(), QStringLiteral("unknown"));
+            QVERIFY(baseline.value(QStringLiteral("why")).toString().contains(why));
+            QVERIFY(checksFeedback(r.taskFile(id)).isEmpty());  // nothing went to the worker
+            QTRY_VERIFY_WITH_TIMEOUT(QDir(queue::baselineRunsDir(r.q.qdir)).isEmpty(), 10000);
+            // Nothing unknown is kept for reuse.
+            QVERIFY(QDir(r.q.qdir + QStringLiteral("/reports/baselines")).isEmpty());
+        }
+    }
+
+    // A comparison under way when the item stops checking (dropped here):
+    // the base's run is stopped and its worktree goes; nothing is published.
+    // One an earlier cortlandd left behind is removed when the next starts.
+    void queueBaseComparisonCleansUpOnCancelAndRestart() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        // Left by an earlier cortlandd: a registered worktree and a stray folder.
+        const QString runs = queue::baselineRunsDir(queue::queueDir(QFileInfo(r.q.rig.repo).canonicalFilePath()));
+        QVERIFY(QDir().mkpath(runs));
+        r.q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("--detach"),
+                     runs + QStringLiteral("/qold-1"), QStringLiteral("main")});
+        QVERIFY(QFileInfo(runs + QStringLiteral("/qold-1/.git")).isFile());
+        QVERIFY(QDir().mkpath(runs + QStringLiteral("/qold-2")));
+        QVERIFY(r.ready("review = \"accept\"\n"));
+        r.verdict("accept", "Fine.");
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.q.window->verifyAnswer = [&](const QJsonObject&) {
+            return checksAnswer({failingApp({QStringLiteral("AppTests::fresh")})}, itemEvidence());
+        };
+        r.q.window->holdBaseline = true;
+        r.q.status();  // the queue is looked at: what an earlier cortlandd left goes
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(runs + QStringLiteral("/qold-1")) &&
+                                     !QFileInfo::exists(runs + QStringLiteral("/qold-2")),
+                                 10000);
+        QVERIFY(!QString::fromUtf8(r.q.rig.git({QStringLiteral("worktree"), QStringLiteral("list")})).contains(QStringLiteral("qold-1")));
+
+        const QString id = QStringLiteral("qcanc");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 30000);
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->requests(QStringLiteral("verify_baseline")).size(), 1, 30000);
+        const QString dir = r.q.window->requests(QStringLiteral("verify_baseline")).first().value(QStringLiteral("dir")).toString();
+        QVERIFY(QFileInfo(dir + QStringLiteral("/.git")).isFile());
+        QCOMPARE(r.item(id)->state, queue::State::Checking);  // still checking while the base runs
+        const QJsonObject dropped = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_drop")},
+                                                 {QStringLiteral("id"), id},
+                                                 {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(dropped.value(QStringLiteral("ok")).toBool(), qPrintable(dropped.value(QStringLiteral("error")).toString()));
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->requests(QStringLiteral("verify_baseline_stop")).size(), 1, 10000);
+        QCOMPARE(r.q.window->requests(QStringLiteral("verify_baseline_stop")).first().value(QStringLiteral("dir")).toString(), dir);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(dir), 10000);
+        QVERIFY(!QString::fromUtf8(r.q.rig.git({QStringLiteral("worktree"), QStringLiteral("list")})).contains(dir));
+        QCOMPARE(r.item(id)->state, queue::State::Dropped);
+        QVERIFY(r.item(id)->checks.isEmpty());
+        QVERIFY(queue::loadAttempts(r.q.qdir, id).isEmpty());
     }
 
     // A reviewer that changes what it reviews (here: commits on the branch

@@ -487,6 +487,15 @@ private:
         QHash<QString, CheckRun> checkRuns;
         quint64 checkGeneration = 0;
         bool checksRecovered = false;  // items left checking by an earlier cortlandd were picked up
+        // Checking items whose failures are being compared with their pinned
+        // base (queueCompareWithBase): the checks' generation, the base's
+        // disposable worktree and the worker's pane it runs as.
+        struct Baseline {
+            quint64 generation = 0;
+            QString dir;
+            QString pane;
+        };
+        QHash<QString, Baseline> baselines;
         QSet<QString> committing;  // items whose report is being checked for uncommitted changes
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
@@ -634,6 +643,23 @@ private:
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
                     const QStringList& handoffReports);
     void queueRunChecks(const QString& root, const QString& id);
+    // The checks' result for the report `reported`, taken: published, kept
+    // as an attempt, and to review or back to the worker. `base`: how its
+    // failures compared with the pinned base (null: nothing was compared).
+    void queueSettleChecks(const QString& root, const QString& id, quint64 generation, const QString& reported,
+                           const QJsonObject& resp, qint64 waitedMs, const queue::BaseComparison* base);
+    // Failures the worker could fix are compared with the item's pinned base
+    // first (daemonbaseline.cpp, docs/queue.md "The base"): true when that's
+    // under way or done, and queueSettleChecks follows from it.
+    bool queueCompareWithBase(const QString& root, const QString& id, quint64 generation, const QString& reported,
+                              const QJsonObject& resp, qint64 waitedMs);
+    // The item's comparison isn't wanted any more: its run stops, its
+    // worktree goes.
+    void queueBaselineCancel(const QString& root, const QString& id);
+    // Removes a disposable base worktree (off the event loop).
+    void queueBaselineRemove(const QString& root, const QString& dir);
+    // Base worktrees an earlier cortlandd left: removed.
+    void queueBaselineSweep(const QString& root);
     // A worker's report: its uncommitted changes go back to it, else its checks run.
     void queueReportCommitted(const QString& root, const QString& id, const QString& task, const QString& report);
     // The queue tab `tab` was opened (its first pane `opened`, or none: it
@@ -831,6 +857,9 @@ private:
         // The result, as cortland-ctl verify --wait gets it, and how long
         // it waited for the permit.
         std::function<void(const QJsonObject& resp, qint64 waitedMs)> done;
+        // Runs something else than the pane's checks under the permit (a
+        // queue item's checks on its base): `answer` gets what `done` would.
+        std::function<void(std::function<void(const QJsonObject& resp)> answer)> launch = {};
     };
     struct GateTicket {
         QList<GateCall> calls;  // waiting for the permit, or running

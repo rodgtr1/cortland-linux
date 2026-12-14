@@ -778,6 +778,34 @@ void Automation::runPaneProof(const QString& paneId, const QStringList& commands
     QTimer::singleShot(0, this, [done, none] { done(none); });
 }
 
+bool Automation::forwardedBaseline(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
+                                   std::function<void(int, const QJsonObject&)> answer) {
+    const QString action = req.value(QStringLiteral("action")).toString();
+    if (action != QLatin1String("verify_baseline") && action != QLatin1String("verify_baseline_stop")) return false;
+    auto fail = [&](const QString& why) {
+        answer(reqId, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
+        return true;
+    };
+    if (restricted || peerPid != 0) return fail(QStringLiteral("%1 comes only from cortlandd").arg(action));
+    if (!m_runBaseline || !m_stopBaseline) return fail(QStringLiteral("checks aren't available in this window"));
+    const QString dir = req.value(QStringLiteral("dir")).toString();
+    if (action == QLatin1String("verify_baseline_stop")) {
+        const bool stopped = m_stopBaseline(dir, req.value(QStringLiteral("why")).toString(QStringLiteral("stopped")));
+        answer(reqId, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{{QStringLiteral("stopped"), stopped}}}});
+        return true;
+    }
+    m_runBaseline(req.value(QStringLiteral("pane_id")).toString(), dir, req.value(QStringLiteral("through")).toInt(),
+                  [answer, reqId](const QVariantMap& result) {
+                      if (!result.value(QStringLiteral("ok")).toBool()) {
+                          answer(reqId, {{QStringLiteral("ok"), false},
+                                         {QStringLiteral("error"), result.value(QStringLiteral("error")).toString()}});
+                          return;
+                      }
+                      answer(reqId, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), verify::baselineJson(result)}});
+                  });
+    return true;
+}
+
 bool Automation::forwardedProofRun(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
                                    std::function<void(int, const QJsonObject&)> answer,
                                    std::function<void(const QJsonObject&)> waiting) {

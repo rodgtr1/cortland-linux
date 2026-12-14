@@ -327,6 +327,10 @@ QVariantMap toVariant(const CheckResult& c);
 QJsonObject checkJson(const QVariantMap& check);
 // A run's evidence as cortland-ctl verify prints it, from toVariant.
 QJsonObject evidenceJson(const QVariantMap& evidence);
+// VerifyModel::runBaseline's result as verify_baseline answers it: {status,
+// passed, failed, checks (checkJson), evidence (evidenceJson, plus clean,
+// clean_after and sandboxed)}.
+QJsonObject baselineJson(const QVariantMap& result);
 
 } // namespace verify
 
@@ -508,6 +512,31 @@ public:
     using ProofWaiting = std::function<void(bool waiting)>;
     void runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
                           int timeoutSeconds, ProofDone done, ProofWaiting waiting = {});
+    // A queue item's checks, run once more on its pinned base commit, to
+    // tell a new failure from one the base has too (queue.h, "Comparing
+    // failures with the pinned base"). `dir` is a disposable detached
+    // worktree of that commit, which the caller made and removes. What runs is
+    // what `paneId`'s checkout runs (config.toml's [verify], and its
+    // verify.toml only when that may run: untrusted, declined or still being
+    // looked up, nothing runs and `done` gets why), its first `through`
+    // commands in order, each as its checks would: in `paneId`'s sandbox
+    // (with `dir` bound into it, its .git file read-only) or plain sh, with
+    // the checks' environment, timeout and lock budget. Nothing is replayed,
+    // reused, kept or sent to anyone, and nothing it does is a run of any
+    // root's checks. `done` gets {ok: false, error}, or {ok: true, status:
+    // "done", checks (toVariant), passed, failed, evidence: {revision, clean,
+    // revision_after, clean_after, inputs_changed, config, environment,
+    // environment_keys, started_ms, sandboxed}}: `clean` when the checkout
+    // had no changes (untracked files too) as they started. A newer call for
+    // the same `dir` replaces this one, which gets an error.
+    using BaselineDone = std::function<void(const QVariantMap& result)>;
+    void runBaseline(const QString& paneId, const QString& dir, int through, BaselineDone done);
+    // Stops the base run in `dir`: its `done` gets `why`. False when none ran.
+    bool stopBaseline(const QString& dir, const QString& why);
+    bool runningBaseline(const QString& dir) const;
+    // Stops every base run (the cortlandd that asked for them went away).
+    void stopBaselines(const QString& why);
+
     // Running or waiting.
     bool runningProof(const QString& paneId) const { return m_proofRuns.contains(paneId); }
     bool proofWaiting(const QString& paneId) const;
@@ -576,6 +605,9 @@ private:
     struct Run;
     class Job;
     struct ProofRun;
+    struct BaselineRun;
+    void startBaselineCommand(const QString& dir);
+    void endBaseline(const QString& dir, const QVariantMap& result);
     // How code an agent wrote runs in a checkout: plain `sh`, or bwrap with
     // a sandboxed pane's arguments.
     struct Launch {
@@ -720,6 +752,7 @@ private:
     std::unique_ptr<verify::TrustStore> m_trust;
     QHash<QString, Root*> m_roots;
     QHash<QString, std::shared_ptr<ProofRun>> m_proofRuns;  // by pane
+    QHash<QString, std::shared_ptr<BaselineRun>> m_baselines;  // by dir
     QList<std::shared_ptr<ShotRun>> m_shotRuns;  // in turn; the first may be running
     QHash<QString, QPointer<proofsite::Server>> m_sites;  // Try it, by pane
     // Screenshots and Try it waiting for a verify.toml's lookup, by

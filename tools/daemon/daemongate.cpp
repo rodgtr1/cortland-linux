@@ -151,6 +151,7 @@ void DaemonServer::gateLaunch(quint64 id, const GateCall& call, qint64 waitedMs)
     };
     const DaemonSession* s = findSessionByPaneId(call.pane);
     if (!s) return done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")));
+    if (call.launch) return call.launch(done);
     if (ownsChecks(s)) {
         auto* conn = new IpcConnection(done, this);
         return runChecksFor(conn, s, true);

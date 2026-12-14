@@ -509,6 +509,78 @@ QJsonObject checkAttempt(const Item& item, const QJsonObject& response, qint64 w
 bool appendAttempt(const QString& queueDir, const QString& id, QJsonObject attempt, QString* error = nullptr);
 // Every attempt kept, oldest first; lines that don't parse are skipped.
 QList<QJsonObject> loadAttempts(const QString& queueDir, const QString& id);
+// ---- Comparing failures with the pinned base (docs/queue.md, "The base") ----
+//
+// Checks that fail in a way the worker could fix are run again on the item's
+// pinned base commit (Item::baseCommit, never where its base branch is now),
+// in a disposable detached worktree, with the same commands, environment,
+// sandbox and heavy-check permit. Each failing test (or check, when its tests
+// can't be read) then gets a class:
+//   regression    fails here, and the base ran it and it passed there
+//   baseline      fails on the base too
+//   intermittent  failed in the run and passed alone (verify's replay)
+//   environment   never finished: gave up waiting for a lock, or was stopped
+//   unknown       nothing to compare it with (why says what was missing)
+// Only regressions go to the worker in an automatic round; everything else
+// is kept for the review and you.
+struct FailureVerdict {
+    QString check;  // the check's name
+    QString test;   // the failing test; empty: the check as a whole
+    QString kind;   // regression, baseline, intermittent, environment, unknown
+    QString why;
+    QString label() const { return test.isEmpty() ? check : check + QStringLiteral(": ") + test; }
+};
+struct BaseComparison {
+    // "compared" (the base ran now), "reused" (a stored base result for the
+    // same inputs), "unknown" (it couldn't be compared: `why`).
+    QString state;
+    QString commit;  // the pinned base commit
+    QString why;
+    QList<FailureVerdict> failures;
+    QJsonObject base;  // the base's result as kept (evidence, checks), when it ran or was reused
+    QStringList labels(const QString& kind) const;
+    bool hasRegression() const { return !labels(QStringLiteral("regression")).isEmpty(); }
+    // "1 new, 2 fail on the base too, 1 unknown (why)": for the item's reason.
+    QString summary() const;
+    QJsonObject toJson() const;
+};
+// How many of the checks, in order, the base must run: through the last one
+// that failed in a way the worker could fix (failed or timed out, not a
+// suspected intermittent failure). 0: none did, and nothing is compared.
+int baselineThrough(const QJsonArray& checks);
+// Why the item's own result can't be compared with any base: no pinned base
+// commit, or its checks ran with uncommitted changes in its worktree (dirty
+// inputs: not the commit). Empty when it can.
+QString baselineRefusal(const Item& it, const QJsonObject& evidence);
+// Why the base's answer (verify_baseline's {ok, error, result}) can't stand
+// for `baseCommit` with the item's inputs: it couldn't run, its checkout
+// wasn't that commit or wasn't clean or changed while it ran, its commands
+// or environment differ from the item's (`itemEvidence`), or it stopped
+// before `through` checks. Empty when it can.
+QString baselineIncomparable(const QJsonObject& itemEvidence, const QJsonObject& baseResponse,
+                             const QString& baseCommit, int through);
+// Each failing test of the item's checks, classed against the base's checks
+// (`baseResult`, verify_baseline's result). `unknownWhy` set: nothing was
+// compared, and every failure the base could have explained is unknown.
+BaseComparison compareWithBase(const QJsonArray& itemChecks, const QJsonObject& baseResult, const QString& baseCommit,
+                               const QString& unknownWhy = {});
+// What the worker is told: each regression, and its checks' output, only the
+// lines of the regressions' tests where a check also failed otherwise.
+QString regressionDetail(const BaseComparison& c);
+QString regressionTail(const QJsonArray& itemChecks, const BaseComparison& c);
+// Base results kept for reuse, by what they depend on: the commit, the
+// checks' commands and limits (verify's config fingerprint), the environment
+// fingerprint and whether they ran sandboxed. Kept only when comparable.
+QString baselineKey(const QString& baseCommit, const QString& config, const QString& environment, bool sandboxed);
+QString baselineCachePath(const QString& queueDir, const QString& key);
+// The kept result for `key` that ran at least `through` checks.
+std::optional<QJsonObject> loadBaseline(const QString& queueDir, const QString& key, int through);
+bool saveBaseline(const QString& queueDir, const QString& key, int through, const QJsonObject& result,
+                  QString* error = nullptr);
+// Where the disposable base worktrees go (<queue>/baseline-runs/), each
+// removed when its comparison ends, and all of them when cortlandd starts.
+QString baselineRunsDir(const QString& queueDir);
+
 // What a report with uncommitted changes gets back instead of its checks.
 QString uncommittedMessage(const QStringList& files);
 // The uncommitted files in a line (the first few, then how many more).

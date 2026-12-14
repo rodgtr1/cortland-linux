@@ -684,6 +684,37 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   still failed: the item comes to you ("checks failed, suspected
   intermittent"), with no automatic round to the worker and no agent review
   or accept. Mixed with real failures, only the real ones go to the worker.
+- **The base: only new failures go back to the worker.** When checks fail
+  in a way the worker could fix (failed or ran too long, not a suspected
+  intermittent failure), the item stays checking while they run again on
+  its pinned `base_commit`, never on where its base branch is now: in a
+  disposable detached worktree of that commit
+  (`.cortland/queue/baseline-runs/`), as its own checks ran (the same
+  window or cortlandd, the worker's sandbox with that worktree bound in,
+  the same environment, commands, timeout and lock budget, only those
+  allowed to run: a verify.toml that's untrusted or declined runs nothing),
+  through the last check that failed, waiting for the heavy-check permit
+  like any check. Each failing test (or check, when its tests can't be
+  read) is then a **regression** (it passes on the base), a **baseline**
+  failure (it fails there too), **intermittent** (it passed alone),
+  **environment** (it never finished: a lock wait that gave up, a stop) or
+  **unknown**, mixed results each on their own. Only regressions go to the
+  worker, in the automatic round, with only their output; the rest are kept
+  in `checks_detail` and the attempt's `baseline` for the review and you.
+  With no regression the item comes to you ("checks failed, nothing shown
+  new against the base …"). It's unknown, and yours, when there's no
+  pinned base, the checks ran with uncommitted changes (dirty inputs), the
+  worker's pane is gone, the base can't be set up, its checks can't run
+  there (trust refused) or don't stand for it: another commit, a checkout
+  that wasn't clean or changed while they ran, other commands or another
+  environment than the item's. A base result that stands for it is kept
+  (`reports/baselines/`, by the commit, the commands' and environment's
+  fingerprints and the sandbox) and reused only for identical inputs. The
+  worktree is removed when the comparison ends, the item stops checking
+  (retried, dropped, stale, a new report: its run is stopped too), and
+  when cortlandd starts (whatever an earlier one left). The base's run is
+  never a check of its own: nothing in it triggers checks, a comparison or
+  a send.
 - **Stale results are rejected:** when the working tree or its commit
   changed while the checks ran, their result is for neither: it isn't
   published as a pass or a failure, nothing goes to the worker, and the

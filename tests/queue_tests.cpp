@@ -1145,6 +1145,193 @@ private slots:
 
     // base_commit is kept in the item's file, and a retry clears it (the
     // next start pins it again).
+    // ---- Comparing failures with the pinned base ----
+
+    static QJsonObject check(const QString& name, const QString& state, const QStringList& tests = {},
+                             const QString& tail = {}, const QString& exitKind = QStringLiteral("exit")) {
+        QJsonObject c{{QStringLiteral("name"), name},
+                      {QStringLiteral("state"), state},
+                      {QStringLiteral("exit_code"), state == QLatin1String("passed") ? 0 : 1},
+                      {QStringLiteral("exit_kind"), state == QLatin1String("passed") ? QStringLiteral("passed") : exitKind},
+                      {QStringLiteral("output_tail"), tail}};
+        if (!tests.isEmpty()) c[QStringLiteral("tests")] = QJsonArray::fromStringList(tests);
+        return c;
+    }
+    static QJsonObject baseEvidence(const QString& commit, const QString& config = QStringLiteral("cfg"),
+                                    const QString& env = QStringLiteral("env")) {
+        return {{QStringLiteral("revision"), commit},
+                {QStringLiteral("clean"), true},
+                {QStringLiteral("config"), config},
+                {QStringLiteral("environment"), env}};
+    }
+    static QString kindOf(const queue::BaseComparison& c, const QString& label) {
+        for (const queue::FailureVerdict& f : c.failures)
+            if (f.label() == label) return f.kind;
+        return QStringLiteral("(none)");
+    }
+
+    void baseline_throughCoversTheLastFailureTheBaseCouldExplain() {
+        QJsonObject flaky = check("app", "failed", {"A::x"});
+        flaky[QStringLiteral("intermittent")] = true;
+        QCOMPARE(queue::baselineThrough({check("build", "passed"), check("git", "passed")}), 0);
+        QCOMPARE(queue::baselineThrough({check("build", "passed"), flaky}), 0);
+        QCOMPARE(queue::baselineThrough({check("build", "wait_timed_out")}), 0);
+        QCOMPARE(queue::baselineThrough({check("build", "passed"), check("git", "failed"), check("app", "passed")}), 2);
+        QCOMPARE(queue::baselineThrough({check("build", "timed_out"), check("git", "passed"), check("app", "failed")}), 3);
+    }
+
+    // The same failure on both: not the worker's. One that passes on the
+    // base: a regression. A test the base's run named no failure for, where
+    // the base got through its tests: a regression too. Without that
+    // evidence: unknown.
+    void baseline_classifiesEachFailingTest() {
+        const QString base = QStringLiteral("0123456789abcdef0123456789abcdef01234567");
+        // Same failure on both.
+        {
+            const QJsonArray mine{check("build", "passed"), check("app", "failed", {"A::x"})};
+            const QJsonObject theirs{{"checks", QJsonArray{check("build", "passed"), check("app", "failed", {"A::x"})}}};
+            const queue::BaseComparison c = queue::compareWithBase(mine, theirs, base);
+            QCOMPARE(c.state, QStringLiteral("compared"));
+            QCOMPARE(c.failures.size(), 1);
+            QCOMPARE(kindOf(c, "app: A::x"), QStringLiteral("baseline"));
+            QVERIFY(!c.hasRegression());
+            QVERIFY2(c.failures[0].why.contains(base.left(12)), qPrintable(c.failures[0].why));
+        }
+        // Changed-only failure: passes on the base.
+        {
+            const QJsonArray mine{check("build", "passed"), check("app", "failed", {"A::x"})};
+            const QJsonObject theirs{{"checks", QJsonArray{check("build", "passed"), check("app", "passed")}}};
+            const queue::BaseComparison c = queue::compareWithBase(mine, theirs, base);
+            QCOMPARE(kindOf(c, "app: A::x"), QStringLiteral("regression"));
+            QVERIFY(c.hasRegression());
+            QCOMPARE(c.labels("regression"), QStringList{"app: A::x"});
+        }
+        // Mixed: A::x fails on both, A::y only here, B the check as a whole
+        // (no tests read) fails on both, C is intermittent, D gave up waiting.
+        {
+            QJsonObject flaky = check("c", "failed", {"C::z"});
+            flaky[QStringLiteral("intermittent")] = true;
+            flaky[QStringLiteral("replay")] = QJsonObject{{"test", "C::z"}, {"state", "passed"}};
+            const QJsonArray mine{check("app", "failed", {"A::x", "A::y"},
+                                        "PASS   : A::w()\nFAIL!  : A::x() boom\n   Loc: [a.cpp(1)]\nFAIL!  : A::y() bang\n"
+                                        "   Loc: [a.cpp(2)]\nTotals: 1 passed, 2 failed"),
+                                  check("b", "failed"), flaky, check("d", "wait_timed_out", {}, {}, "wait_timeout")};
+            const QJsonObject theirs{{"checks", QJsonArray{check("app", "failed", {"A::x"}), check("b", "failed")}}};
+            const queue::BaseComparison c = queue::compareWithBase(mine, theirs, base);
+            QCOMPARE(kindOf(c, "app: A::x"), QStringLiteral("baseline"));
+            QCOMPARE(kindOf(c, "app: A::y"), QStringLiteral("regression"));
+            QCOMPARE(kindOf(c, "b"), QStringLiteral("baseline"));
+            QCOMPARE(kindOf(c, "c: C::z"), QStringLiteral("intermittent"));
+            QCOMPARE(kindOf(c, "d"), QStringLiteral("environment"));
+            QCOMPARE(c.labels("regression"), QStringList{"app: A::y"});
+            // The worker hears A::y only: not A::x's lines, nor b, c or d.
+            const QString detail = queue::regressionDetail(c);
+            QVERIFY2(detail.contains("app: A::y") && !detail.contains("A::x") && !detail.contains("b:"), qPrintable(detail));
+            const QString tail = queue::regressionTail(mine, c);
+            QVERIFY2(tail.contains("FAIL!  : A::y() bang") && tail.contains("a.cpp(2)"), qPrintable(tail));
+            QVERIFY2(!tail.contains("A::x") && !tail.contains("a.cpp(1)") && !tail.contains("A::w"), qPrintable(tail));
+            QVERIFY2(c.summary().contains("1 new") && c.summary().contains("2 failing on the base too"), qPrintable(c.summary()));
+            const QJsonObject json = c.toJson();
+            QCOMPARE(json.value("failures").toArray().size(), 5);
+            QCOMPARE(json.value("commit").toString(), base);
+        }
+        // The base got through its tests and named only another: regression.
+        // The base failed without naming any (it didn't build): unknown.
+        {
+            const QJsonArray mine{check("app", "failed", {"A::y"})};
+            const queue::BaseComparison named =
+                queue::compareWithBase(mine, {{"checks", QJsonArray{check("app", "failed", {"A::x"})}}}, base);
+            QCOMPARE(kindOf(named, "app: A::y"), QStringLiteral("regression"));
+            const queue::BaseComparison silent =
+                queue::compareWithBase(mine, {{"checks", QJsonArray{check("app", "failed")}}}, base);
+            QCOMPARE(kindOf(silent, "app: A::y"), QStringLiteral("unknown"));
+            const queue::BaseComparison crashed =
+                queue::compareWithBase(mine, {{"checks", QJsonArray{check("app", "failed", {"A::x"}, {}, "crashed")}}}, base);
+            QCOMPARE(kindOf(crashed, "app: A::y"), QStringLiteral("unknown"));
+            const queue::BaseComparison stopped =
+                queue::compareWithBase(mine, {{"checks", QJsonArray{check("app", "wait_timed_out")}}}, base);
+            QCOMPARE(kindOf(stopped, "app: A::y"), QStringLiteral("unknown"));
+            const queue::BaseComparison missing = queue::compareWithBase(mine, {{"checks", QJsonArray{}}}, base);
+            QCOMPARE(kindOf(missing, "app: A::y"), QStringLiteral("unknown"));
+        }
+        // Nothing compared: everything the base could have explained is unknown.
+        {
+            const QJsonArray mine{check("app", "failed", {"A::x"}), check("b", "failed")};
+            const queue::BaseComparison c = queue::compareWithBase(mine, {}, base, QStringLiteral("trust refused"));
+            QCOMPARE(c.state, QStringLiteral("unknown"));
+            QCOMPARE(kindOf(c, "app: A::x"), QStringLiteral("unknown"));
+            QCOMPARE(kindOf(c, "b"), QStringLiteral("unknown"));
+            QVERIFY(!c.hasRegression());
+            QVERIFY(c.summary().contains("trust refused"));
+        }
+    }
+
+    // Dirty inputs or no pinned base: nothing is compared.
+    void baseline_refusedForDirtyInputsOrNoBase() {
+        const QJsonObject evidence{{"config", "cfg"}, {"environment", "env"}};
+        queue::Item it;
+        it.id = QStringLiteral("q1");
+        QVERIFY(queue::baselineRefusal(it, evidence).contains("no base commit"));
+        it.baseCommit = QStringLiteral("abc");
+        QVERIFY(queue::baselineRefusal(it, evidence).isEmpty());
+        it.uncommitted = QStringList{"a.txt"};
+        QVERIFY2(queue::baselineRefusal(it, evidence).contains("uncommitted changes (a.txt)"),
+                 qPrintable(queue::baselineRefusal(it, evidence)));
+        it.uncommitted.clear();
+        it.commitNote = QStringLiteral("couldn't check");
+        QVERIFY(queue::baselineRefusal(it, evidence).contains("isn't known"));
+        it.commitNote.clear();
+        QVERIFY(queue::baselineRefusal(it, {}).contains("isn't known"));
+    }
+
+    // The base's result stands for the pinned commit with the item's inputs,
+    // or it's unknown: its own commit (not where main is now), clean before
+    // and after, the same commands and environment, through the failures.
+    void baseline_incomparableResultsAreUnknown() {
+        const QString base = QStringLiteral("1111111111111111111111111111111111111111");
+        const QJsonObject mine{{"config", "cfg"}, {"environment", "env"}};
+        auto resp = [](const QJsonObject& evidence, int checks = 2) {
+            QJsonArray list;
+            for (int i = 0; i < checks; ++i) list << check(QString::number(i), "passed");
+            return QJsonObject{{"ok", true}, {"result", QJsonObject{{"evidence", evidence}, {"checks", list}}}};
+        };
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence(base)), base, 2).isEmpty());
+        QVERIFY(queue::baselineIncomparable(mine, {{"ok", false}, {"error", "untrusted"}}, base, 2).contains("untrusted"));
+        // Moving main: a result for another commit never stands for the base.
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence("2222222222222222222222222222222222222222")), base, 2)
+                    .contains("not the pinned base 111111111111"));
+        QJsonObject dirty = baseEvidence(base);
+        dirty["clean"] = false;
+        QVERIFY(queue::baselineIncomparable(mine, resp(dirty), base, 2).contains("had changes"));
+        QJsonObject changed = baseEvidence(base);
+        changed["inputs_changed"] = true;
+        QVERIFY(queue::baselineIncomparable(mine, resp(changed), base, 2).contains("changed while"));
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence(base, "other")), base, 2).contains("other checks"));
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence(base, "cfg", "other")), base, 2).contains("environment"));
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence(base), 1), base, 2).contains("stopped before"));
+    }
+
+    // Kept base results are reused only for the same key, and only when they
+    // ran far enough.
+    void baseline_keptResultsNeedIdenticalInputs() {
+        QTemporaryDir tmp;
+        const QString base = QStringLiteral("1111111111111111111111111111111111111111");
+        const QString key = queue::baselineKey(base, "cfg", "env", true);
+        QCOMPARE(key.size(), 64);
+        QVERIFY(key != queue::baselineKey(base, "cfg", "env", false));
+        QVERIFY(key != queue::baselineKey(base, "cfg2", "env", true));
+        QVERIFY(key != queue::baselineKey(base, "cfg", "env2", true));
+        QVERIFY(key != queue::baselineKey("2222222222222222222222222222222222222222", "cfg", "env", true));
+        const QJsonObject result{{"checks", QJsonArray{check("a", "passed"), check("b", "failed")}}};
+        QVERIFY(!queue::loadBaseline(tmp.path(), key, 1));
+        QVERIFY(queue::saveBaseline(tmp.path(), key, 2, result));
+        QCOMPARE(*queue::loadBaseline(tmp.path(), key, 2), result);
+        QCOMPARE(*queue::loadBaseline(tmp.path(), key, 1), result);
+        QVERIFY(!queue::loadBaseline(tmp.path(), key, 3));
+        QVERIFY(!queue::loadBaseline(tmp.path(), queue::baselineKey(base, "cfg", "env", false), 1));
+        QVERIFY(!queue::loadBaseline(tmp.path(), QStringLiteral("../x"), 1));
+    }
+
     void baseCommit_persistsAndRetryClearsIt() {
         QTemporaryDir tmp;
         Item it = make(QStringLiteral("qbcab"), State::Review);

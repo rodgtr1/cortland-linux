@@ -1562,6 +1562,261 @@ QString uncommittedList(const QStringList& files) {
     return out;
 }
 
+// ---- Comparing failures with the pinned base ----
+
+namespace {
+QString shortSha(const QString& sha) { return sha.left(12); }
+// A check that failed or ran too long: what the base could explain.
+bool explainable(const QJsonObject& c) {
+    const QString state = c.value(QStringLiteral("state")).toString();
+    return (state == QLatin1String("failed") || state == QLatin1String("timed_out")) &&
+           !c.value(QStringLiteral("intermittent")).toBool();
+}
+}  // namespace
+
+QStringList BaseComparison::labels(const QString& kind) const {
+    QStringList out;
+    for (const FailureVerdict& f : failures)
+        if (f.kind == kind) out << f.label();
+    return out;
+}
+
+QString BaseComparison::summary() const {
+    QStringList parts;
+    auto add = [&](const QString& kind, const QString& words) {
+        if (const qsizetype n = labels(kind).size()) parts << QStringLiteral("%1 %2").arg(n).arg(words);
+    };
+    add(QStringLiteral("regression"), QStringLiteral("new"));
+    add(QStringLiteral("baseline"), QStringLiteral("failing on the base too"));
+    add(QStringLiteral("intermittent"), QStringLiteral("suspected intermittent"));
+    add(QStringLiteral("environment"), QStringLiteral("that couldn't finish"));
+    add(QStringLiteral("unknown"), QStringLiteral("unknown"));
+    QString out = parts.join(QStringLiteral(", "));
+    if (!why.isEmpty()) out += QStringLiteral(" (%1)").arg(why);
+    return out;
+}
+
+QJsonObject BaseComparison::toJson() const {
+    QJsonArray list;
+    for (const FailureVerdict& f : failures) {
+        QJsonObject o{{QStringLiteral("check"), f.check}, {QStringLiteral("class"), f.kind}, {QStringLiteral("why"), f.why}};
+        if (!f.test.isEmpty()) o[QStringLiteral("test")] = f.test;
+        list << o;
+    }
+    QJsonObject o{{QStringLiteral("state"), state}, {QStringLiteral("commit"), commit}, {QStringLiteral("failures"), list}};
+    if (!why.isEmpty()) o[QStringLiteral("why")] = why;
+    if (!base.isEmpty()) o[QStringLiteral("base")] = base;
+    return o;
+}
+
+int baselineThrough(const QJsonArray& checks) {
+    int through = 0;
+    for (qsizetype i = 0; i < checks.size(); ++i)
+        if (explainable(checks[i].toObject())) through = int(i) + 1;
+    return through;
+}
+
+QString baselineRefusal(const Item& it, const QJsonObject& evidence) {
+    if (it.baseCommit.isEmpty())
+        return QStringLiteral("no base commit was pinned when its branch was made, and the base branch as it is now "
+                              "isn't one");
+    if (!it.uncommitted.isEmpty())
+        return QStringLiteral("its checks ran with uncommitted changes (%1), so they weren't for a commit")
+            .arg(uncommittedList(it.uncommitted));
+    if (!it.commitNote.isEmpty())
+        return QStringLiteral("whether its checks ran on committed work isn't known (%1)").arg(it.commitNote);
+    if (evidence.value(QStringLiteral("config")).toString().isEmpty())
+        return QStringLiteral("what its checks ran isn't known (no fingerprint of their commands)");
+    return {};
+}
+
+QString baselineIncomparable(const QJsonObject& itemEvidence, const QJsonObject& resp, const QString& baseCommit,
+                             int through) {
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        const QString error = resp.value(QStringLiteral("error")).toString();
+        return QStringLiteral("the base's checks couldn't run: %1")
+            .arg(error.isEmpty() ? QStringLiteral("no reason given") : error);
+    }
+    const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+    const QJsonObject e = res.value(QStringLiteral("evidence")).toObject();
+    const QString revision = e.value(QStringLiteral("revision")).toString();
+    if (revision.isEmpty() || revision != baseCommit)
+        return QStringLiteral("the base's checks ran on %1, not the pinned base %2")
+            .arg(revision.isEmpty() ? QStringLiteral("an unknown commit") : shortSha(revision), shortSha(baseCommit));
+    if (!e.value(QStringLiteral("clean")).toBool())
+        return QStringLiteral("the base's checkout had changes before its checks ran");
+    if (e.value(QStringLiteral("inputs_changed")).toBool())
+        return QStringLiteral("the base's files changed while its checks ran");
+    const QString config = e.value(QStringLiteral("config")).toString();
+    if (config.isEmpty() || config != itemEvidence.value(QStringLiteral("config")).toString())
+        return QStringLiteral("the base ran other checks than the item's (their commands or limits differ)");
+    const QString env = e.value(QStringLiteral("environment")).toString();
+    if (env.isEmpty() || env != itemEvidence.value(QStringLiteral("environment")).toString())
+        return QStringLiteral("the base's checks ran in another environment than the item's");
+    if (res.value(QStringLiteral("checks")).toArray().size() < through)
+        return QStringLiteral("the base's checks stopped before the ones that failed here");
+    return {};
+}
+
+BaseComparison compareWithBase(const QJsonArray& itemChecks, const QJsonObject& baseResult, const QString& baseCommit,
+                               const QString& unknownWhy) {
+    BaseComparison out;
+    out.commit = baseCommit;
+    out.why = unknownWhy;
+    out.state = unknownWhy.isEmpty() ? QStringLiteral("compared") : QStringLiteral("unknown");
+    const QJsonArray baseChecks = baseResult.value(QStringLiteral("checks")).toArray();
+    auto baseCheck = [&](qsizetype i, const QString& name) -> QJsonObject {
+        if (i < baseChecks.size() && baseChecks[i].toObject().value(QStringLiteral("name")).toString() == name)
+            return baseChecks[i].toObject();
+        for (const QJsonValue& v : baseChecks)
+            if (v.toObject().value(QStringLiteral("name")).toString() == name) return v.toObject();
+        return {};
+    };
+    const QString at = shortSha(baseCommit);
+    for (qsizetype i = 0; i < itemChecks.size(); ++i) {
+        const QJsonObject c = itemChecks[i].toObject();
+        const QString name = c.value(QStringLiteral("name")).toString();
+        const QString state = c.value(QStringLiteral("state")).toString();
+        if (state == QLatin1String("passed")) continue;
+        if (c.value(QStringLiteral("intermittent")).toBool()) {
+            const QString test = c.value(QStringLiteral("replay")).toObject().value(QStringLiteral("test")).toString();
+            out.failures << FailureVerdict{name, test, QStringLiteral("intermittent"),
+                                           QStringLiteral("failed in the run, passed when run again alone")};
+            continue;
+        }
+        if (!explainable(c)) {
+            const QString why = c.value(QStringLiteral("reason")).toString();
+            out.failures << FailureVerdict{name, {}, QStringLiteral("environment"),
+                                           why.isEmpty() ? QStringLiteral("it didn't finish (%1)").arg(state) : why};
+            continue;
+        }
+        QStringList tests;
+        for (const QJsonValue& v : c.value(QStringLiteral("tests")).toArray()) tests << v.toString();
+        if (tests.isEmpty()) tests << QString();  // the check as a whole
+        const QJsonObject replay = c.value(QStringLiteral("replay")).toObject();
+        const bool reproduced = !replay.isEmpty() && replay.value(QStringLiteral("state")).toString() != QLatin1String("passed");
+        const QJsonObject base = unknownWhy.isEmpty() ? baseCheck(i, name) : QJsonObject{};
+        const QString baseState = base.value(QStringLiteral("state")).toString();
+        QStringList baseTests;
+        for (const QJsonValue& v : base.value(QStringLiteral("tests")).toArray()) baseTests << v.toString();
+        for (const QString& test : std::as_const(tests)) {
+            FailureVerdict f{name, test, QStringLiteral("unknown"), unknownWhy};
+            if (!unknownWhy.isEmpty()) {
+                // As said.
+            } else if (base.isEmpty()) {
+                f.why = QStringLiteral("the base didn't run %1").arg(name);
+            } else if (baseState == QLatin1String("passed")) {
+                f.kind = QStringLiteral("regression");
+                f.why = QStringLiteral("%1 passes on the base %2").arg(name, at);
+            } else if (baseState == QLatin1String("failed") || baseState == QLatin1String("timed_out")) {
+                if (test.isEmpty()) {
+                    f.kind = QStringLiteral("baseline");
+                    f.why = QStringLiteral("%1 fails on the base %2 too").arg(name, at);
+                } else if (baseTests.contains(test)) {
+                    f.kind = QStringLiteral("baseline");
+                    f.why = QStringLiteral("%1 fails on the base %2 too").arg(test, at);
+                } else if (base.value(QStringLiteral("exit_kind")).toString() == QLatin1String("exit") &&
+                           !baseTests.isEmpty()) {
+                    // The base's run got through its tests and named
+                    // others: this one passed there.
+                    f.kind = QStringLiteral("regression");
+                    f.why = QStringLiteral("%1 passes on the base %2 (its check fails there in other tests only)")
+                                .arg(test, at);
+                } else {
+                    f.why = QStringLiteral("%1 failed on the base %2 too, without naming %3").arg(name, at, test);
+                }
+            } else {
+                f.why = QStringLiteral("%1 didn't finish on the base %2 (%3)").arg(name, at, baseState);
+            }
+            if (f.kind == QLatin1String("regression") && reproduced) f.why += QStringLiteral(", and failed again alone");
+            out.failures << f;
+        }
+    }
+    return out;
+}
+
+QString regressionDetail(const BaseComparison& c) {
+    QStringList lines;
+    for (const FailureVerdict& f : c.failures)
+        if (f.kind == QLatin1String("regression")) lines << QStringLiteral("%1 (new: %2)").arg(f.label(), f.why);
+    return lines.join(QStringLiteral("; "));
+}
+
+QString regressionTail(const QJsonArray& itemChecks, const BaseComparison& c) {
+    QString out;
+    for (const QJsonValue& v : itemChecks) {
+        const QJsonObject check = v.toObject();
+        const QString name = check.value(QStringLiteral("name")).toString();
+        QStringList mine, others;
+        for (const FailureVerdict& f : c.failures) {
+            if (f.check != name) continue;
+            (f.kind == QLatin1String("regression") ? mine : others) << f.test;
+        }
+        if (mine.isEmpty()) continue;
+        const QString tail = check.value(QStringLiteral("output_tail")).toString();
+        if (others.isEmpty()) {
+            out += tail.right(1500) + QLatin1Char('\n');
+            continue;
+        }
+        // Mixed: only what its new failures printed (QtTest's FAIL! line for
+        // each, and the location line under it).
+        const QStringList lines = tail.split(QLatin1Char('\n'));
+        QStringList kept;
+        for (qsizetype i = 0; i < lines.size(); ++i) {
+            const bool hit = std::any_of(mine.cbegin(), mine.cend(), [&](const QString& t) {
+                return !t.isEmpty() && lines[i].contains(t + QLatin1Char('('));
+            });
+            if (!hit) continue;
+            kept << lines[i];
+            if (i + 1 < lines.size() && lines[i + 1].trimmed().startsWith(QLatin1String("Loc:"))) kept << lines[++i];
+        }
+        out += kept.join(QLatin1Char('\n')).right(1500) + QLatin1Char('\n');
+    }
+    return out;
+}
+
+QString baselineKey(const QString& baseCommit, const QString& config, const QString& environment, bool sandboxed) {
+    const QByteArray in = QStringList{baseCommit, config, environment, sandboxed ? QStringLiteral("sandboxed")
+                                                                                : QStringLiteral("host")}
+                              .join(QLatin1Char('\n'))
+                              .toUtf8();
+    return QString::fromLatin1(QCryptographicHash::hash(in, QCryptographicHash::Sha256).toHex());
+}
+
+QString baselineCachePath(const QString& dir, const QString& key) {
+    return QDir(dir).filePath(QStringLiteral("reports/baselines/") + key + QStringLiteral(".json"));
+}
+
+std::optional<QJsonObject> loadBaseline(const QString& dir, const QString& key, int through) {
+    static const QRegularExpression hex(QStringLiteral("^[0-9a-f]{64}$"));
+    if (!hex.match(key).hasMatch()) return std::nullopt;
+    QFile f(baselineCachePath(dir, key));
+    if (!f.open(QIODevice::ReadOnly)) return std::nullopt;
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    if (o.value(QStringLiteral("key")).toString() != key || o.value(QStringLiteral("through")).toInt() < through)
+        return std::nullopt;
+    const QJsonObject result = o.value(QStringLiteral("result")).toObject();
+    if (result.isEmpty()) return std::nullopt;
+    return result;
+}
+
+bool saveBaseline(const QString& dir, const QString& key, int through, const QJsonObject& result, QString* error) {
+    const QString path = baselineCachePath(dir, key);
+    QDir().mkpath(QFileInfo(path).path());
+    QSaveFile f(path);
+    const QJsonObject o{{QStringLiteral("key"), key},
+                        {QStringLiteral("through"), through},
+                        {QStringLiteral("at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+                        {QStringLiteral("result"), result}};
+    if (!f.open(QIODevice::WriteOnly) || f.write(QJsonDocument(o).toJson(QJsonDocument::Compact)) < 0 || !f.commit()) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    return true;
+}
+
+QString baselineRunsDir(const QString& dir) { return QDir(dir).filePath(QStringLiteral("baseline-runs")); }
+
 QString uncommittedMessage(const QStringList& files) {
     return QStringLiteral("You left uncommitted changes: %1. Commit them, or delete them if they're scratch, then "
                           "report again with cortland-ctl report.")

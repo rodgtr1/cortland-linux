@@ -257,6 +257,11 @@ commit, the working tree before and after (a run whose files changed under it
 is stale, never a pass, and sent nowhere), and fingerprints of the commands and environment.
 Output is kept with secrets masked.
 
+A queue item's failing checks are also run on the commit its branch started
+from, in a throwaway worktree, the same way: only a test that passes there is
+sent back to its worker; one that fails there too, or that can't be compared,
+is left for you (docs/queue.md, "The base").
+
 ## Proof
 
 When an agent finishes, Cortland shows *that it works* instead of asking you to

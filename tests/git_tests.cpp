@@ -6518,6 +6518,125 @@ max_auto_rounds = 3
         QVERIFY(rig.sent.isEmpty());
     }
 
+    // A queue item's checks on its pinned base: the checkout's own commands,
+    // run in a detached worktree of that commit (main has moved on since),
+    // with the same fingerprints as its own run, and evidence of what they
+    // ran on; dirty inputs, changes while they run, a refused verify.toml and
+    // a stop all say so. Nothing of it is any root's run or sent anywhere.
+    void verifyBaselineRunsTheChecksOnThePinnedBase() {
+        VerifyRig rig;
+        rig.global["auto_send"] = true;
+        const QString base = rig.repo.git({"rev-parse", "HEAD"}).trimmed();
+        QTemporaryDir wtParent;
+        const QString dir = QFileInfo(wtParent.path()).canonicalFilePath() + "/base";
+        rig.repo.git({"worktree", "add", "-q", "--detach", dir, base});
+        // Main moves on: what fails here is new.
+        rig.repo.write("b.txt", "b\n");
+        rig.repo.commitAll("b");
+        rig.setCommands({"true", "test ! -f b.txt"});
+        auto runBase = [&](int through) {
+            QVariantMap out;
+            bool answered = false;
+            rig.model->runBaseline("p1", dir, through, [&](const QVariantMap& m) {
+                out = m;
+                answered = true;
+            });
+            return QTest::qWaitFor([&] { return answered; }, 15000) ? out : QVariantMap{{"error", "no answer"}};
+        };
+        // The item's own run, for its fingerprints.
+        QVariantMap mine;
+        bool answered = false;
+        rig.model->runForPane("p1", true, [&](const QVariantMap& m) {
+            mine = m;
+            answered = true;
+        });
+        QVERIFY(QTest::qWaitFor([&] { return answered; }, 15000));
+        QCOMPARE(mine.value("failed").toInt(), 1);
+        rig.sent.clear();
+
+        const QVariantMap ok = runBase(2);
+        QVERIFY2(ok.value("ok").toBool(), qPrintable(ok.value("error").toString()));
+        QCOMPARE(ok.value("passed").toInt(), 2);
+        QCOMPARE(ok.value("checks").toList().size(), 2);
+        const QVariantMap e = ok.value("evidence").toMap();
+        QCOMPARE(e.value("revision").toString(), base);
+        QCOMPARE(e.value("revisionAfter").toString(), base);
+        QVERIFY(e.value("clean").toBool());
+        QVERIFY(e.value("cleanAfter").toBool());
+        QVERIFY(!e.value("inputsChanged").toBool());
+        QVERIFY(!e.value("sandboxed").toBool());
+        const QVariantMap me = mine.value("evidence").toMap();
+        QCOMPARE(e.value("config").toString(), me.value("config").toString());
+        QCOMPARE(e.value("environment").toString(), me.value("environment").toString());
+        const QJsonObject json = verify::baselineJson(ok);
+        QCOMPARE(json.value("evidence").toObject().value("revision").toString(), base);
+        QVERIFY(json.value("evidence").toObject().value("clean").toBool());
+        QCOMPARE(json.value("checks").toArray().size(), 2);
+        QCOMPARE(json.value("checks").toArray()[1].toObject().value("state").toString(), QString("passed"));
+        // Through the first: only it runs; the fingerprint is still of all.
+        const QVariantMap one = runBase(1);
+        QCOMPARE(one.value("checks").toList().size(), 1);
+        QCOMPARE(one.value("evidence").toMap().value("config").toString(), me.value("config").toString());
+        QVERIFY(!rig.model->isRunning(dir));
+        QVERIFY(rig.sent.isEmpty());
+
+        // Dirty inputs: a file in the base's checkout before it runs.
+        WorktreeRig::write(dir + "/stray.txt", "x\n");
+        QVERIFY(!runBase(2).value("evidence").toMap().value("clean").toBool());
+        QFile::remove(dir + "/stray.txt");
+        // A check that changes its files: inputs changed.
+        rig.setCommands({"echo more >> a.txt"});
+        const QVariantMap changed = runBase(1);
+        QVERIFY(changed.value("evidence").toMap().value("inputsChanged").toBool());
+        QVERIFY(!changed.value("evidence").toMap().value("cleanAfter").toBool());
+        rig.repo.gitIn(dir, {"checkout", "--", "a.txt"});
+
+        // Stopped (its item isn't checking any more): an error, at once.
+        rig.setCommands({"sleep 30"});
+        QVariantMap stopped;
+        bool gotStop = false;
+        rig.model->runBaseline("p1", dir, 1, [&](const QVariantMap& m) {
+            stopped = m;
+            gotStop = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(rig.model->runningBaseline(dir), 5000);
+        QTest::qWait(300);
+        QVERIFY(rig.model->busy());
+        QVERIFY(rig.model->stopBaseline(dir, "not wanted"));
+        QVERIFY(gotStop);
+        QCOMPARE(stopped.value("error").toString(), QString("not wanted"));
+        QVERIFY(!rig.model->runningBaseline(dir));
+        QVERIFY(!rig.model->stopBaseline(dir, "again"));
+
+        // Not a worktree, or no such pane: nothing runs.
+        QTemporaryDir plain;
+        QVariantMap notTree;
+        bool got = false;
+        rig.model->runBaseline("p1", plain.path(), 1, [&](const QVariantMap& m) {
+            notTree = m;
+            got = true;
+        });
+        QVERIFY(QTest::qWaitFor([&] { return got; }, 5000));
+        QVERIFY(notTree.value("error").toString().contains("isn't a worktree"));
+        got = false;
+        rig.model->runBaseline("nope", dir, 1, [&](const QVariantMap& m) {
+            notTree = m;
+            got = true;
+        });
+        QVERIFY(QTest::qWaitFor([&] { return got; }, 5000));
+        QVERIFY(notTree.value("error").toString().contains("pane is gone"));
+
+        // Trust refused: the checkout's verify.toml was answered Don't run.
+        rig.writeFile("commands = [\"true\"]\n");
+        QVERIFY(verify::TrustStore(rig.state.filePath("trust.json"))
+                    .deny(verify::mainRepository(rig.repo.path), verify::readRepoFile(rig.repo.path).hash));
+        const QVariantMap refused = runBase(1);
+        QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
+        QVERIFY(!refused.value("ok").toBool());
+        QVERIFY2(refused.value("error").toString().contains("declined"), qPrintable(refused.value("error").toString()));
+        rig.repo.git({"worktree", "remove", "--force", dir});
+    }
+
     // A command that waited, then really ran too long, times out on its own
     // budget, and that is for the agent.
     void verifySlowCommandAfterAWaitTimesOut() {
@@ -8436,6 +8555,63 @@ max_auto_rounds = 3
         QVERIFY(!QFile::exists(outside));
         QCOMPARE(got[2].state, QStringLiteral("failed"));
         QVERIFY(!got[2].output.contains("SECRET-KEY"));
+    }
+
+    // A sandboxed worker's checks on its base run in its sandbox, with the
+    // base's worktree bound in: they can write there, not outside it, and
+    // not the .git file that tells git out here where the base's data is.
+    void verifyBaselineOfASandboxedWorkerStaysInItsSandbox() {
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
+        {
+            QProcess probe;
+            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--", "true"});
+            if (!probe.waitForFinished(5000) || probe.exitCode() != 0) QSKIP("bwrap can't create a sandbox here");
+        }
+        VerifyRig rig;
+        QTemporaryDir homeDir;
+        const QString home = QFileInfo(homeDir.path()).canonicalFilePath();
+        QTemporaryDir elsewhere;
+        const QString outside = QFileInfo(elsewhere.path()).canonicalFilePath() + "/escaped";
+        QTemporaryDir wtParent;
+        const QString dir = QFileInfo(wtParent.path()).canonicalFilePath() + "/base";
+        rig.repo.git({"worktree", "add", "-q", "--detach", dir, "HEAD"});
+        const QByteArray dotGit = [&] {
+            QFile f(dir + "/.git");
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        }();
+        Sandbox::Options opts;
+        opts.workspaceRoot = rig.repo.path;
+        opts.workingDirectory = rig.repo.path;
+        opts.homeDir = home;
+        rig.panes[0].sandboxed = true;
+        rig.panes[0].sandboxRoot = rig.repo.path;
+        rig.panes[0].sandboxArgs = Sandbox::buildArgs("claude", {}, opts);
+        rig.bwrap = Sandbox::bwrapPath();
+        rig.setCommands({"echo made > made.txt && test \"$(pwd)\" = '" + dir + "'",
+                         "echo gitdir: /tmp/evil > .git",
+                         "touch " + outside});
+        QVariantMap out;
+        bool answered = false;
+        rig.model->runBaseline("p1", dir, 3, [&](const QVariantMap& m) {
+            out = m;
+            answered = true;
+        });
+        QVERIFY(QTest::qWaitFor([&] { return answered; }, 30000));
+        QVERIFY2(out.value("ok").toBool(), qPrintable(out.value("error").toString()));
+        const QVariantList checks = out.value("checks").toList();
+        QCOMPARE(checks.size(), 3);
+        QVERIFY2(checks[0].toMap().value("state").toString() == "passed",
+                 qPrintable(checks[0].toMap().value("outputTail").toString()));
+        QVERIFY(QFile::exists(dir + "/made.txt"));
+        QCOMPARE(checks[1].toMap().value("state").toString(), QString("failed"));  // read-only
+        QFile f(dir + "/.git");
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), dotGit);
+        QVERIFY(!QFile::exists(outside));
+        QVERIFY(out.value("evidence").toMap().value("sandboxed").toBool());
+        QVERIFY(out.value("evidence").toMap().value("clean").toBool());
+        QVERIFY(!out.value("evidence").toMap().value("cleanAfter").toBool());  // made.txt
+        rig.repo.git({"worktree", "remove", "--force", dir});
     }
 
     // A real bwrap run with a sandboxed pane's own arguments: the check can

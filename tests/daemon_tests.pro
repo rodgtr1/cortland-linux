@@ -128,6 +128,7 @@ SOURCES += \
     ../tools/daemon/daemonqueue_integration.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemongate.cpp \
+    ../tools/daemon/daemonbaseline.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \
     ../tools/daemon/headlessvt.cpp
