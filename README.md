@@ -812,7 +812,8 @@ launch):
 - **A global shortcut** to the agent needing you, as a line to add to your
   Hyprland bindings (Super+Shift+J, say). Cortland doesn't edit your config.
 - **Default terminal.** Makes Super+Return open Cortland, through
-  `~/.config/xdg-terminals.list`.
+  `~/.config/xdg-terminals.list`. It records the list first, and
+  **Restore …** undoes only Cortland's line, keeping your later edits.
 
 Off Omarchy, the same page offers a Waybar module (`cortland-ctl status
 --follow`) and the Hyprland shortcut where they apply.

@@ -67,7 +67,27 @@ Dialog {
             removal = agentInstaller.removalPreview(id)
         }
     }
-    onClosed: removingAgent = ""
+    onClosed: { removingAgent = ""; terminalAction = "" }
+    // The default-terminal preview that is open ("default" or "restore"),
+    // and what it says (Integrations.defaultTerminalPreview: ok, error,
+    // changes, keeps, result, write).
+    property string terminalAction: ""
+    property var terminalPlan: ({})
+    function terminalPreviewFor(action) {
+        return action === "restore" ? integrations.restoreTerminalPreview() : integrations.defaultTerminalPreview()
+    }
+    function previewTerminal(action) {
+        integrations.refresh()
+        terminalPlan = terminalPreviewFor(action)
+        terminalAction = action
+    }
+    function confirmTerminal() {
+        // Planned again from the list as it is now, refusing on the same
+        // terms the preview shows.
+        const ok = terminalAction === "restore" ? integrations.restoreTerminal() : integrations.makeDefaultTerminal()
+        if (ok) terminalAction = ""
+        else terminalPlan = terminalPreviewFor(terminalAction)
+    }
     Connections {
         target: agentInstaller
         function onChanged() {
@@ -1075,21 +1095,154 @@ Dialog {
 
                         Heading { visible: integrations.terminalChooser; text: qsTr("Default terminal") }
                         Help {
+                            objectName: "terminalStatus"
                             visible: integrations.terminalChooser
-                            text: integrations.isDefaultTerminal
-                                ? qsTr("Cortland is the default terminal: Super+Return and anything else that asks xdg-terminal-exec opens it.")
-                                : qsTr("The default terminal is %1. Making Cortland the default puts it first in ~/.config/xdg-terminals.list (keeping the others below it; a stowed file is written through its link). Running \"omarchy default terminal\" later switches it back.")
-                                      .arg(integrations.defaultTerminal.length > 0 ? integrations.defaultTerminal.replace(/\.desktop$/, "") : qsTr("not set"))
+                            text: (integrations.isDefaultTerminal
+                                ? (integrations.omarchyShell
+                                   ? qsTr("Cortland is the default terminal: Super+Return and anything else that asks xdg-terminal-exec opens it.")
+                                   : qsTr("Cortland is the default terminal: anything that asks xdg-terminal-exec opens it."))
+                                : qsTr("The default terminal is %1. Making Cortland the default puts it first in ~/.config/xdg-terminals.list, keeping the others below it in order (a stowed file is written through its link). Cortland records the list first, so Restore can undo it later.")
+                                      .arg(integrations.defaultTerminal.length > 0 ? integrations.defaultTerminal.replace(/\.desktop$/, "") : qsTr("not set")))
+                                + (integrations.omarchyShell
+                                   ? " " + qsTr("\"omarchy default terminal\" also switches terminals, but it rewrites the whole list with one entry.")
+                                   : "")
+                        }
+                        Help {
+                            objectName: "terminalDesktopLists"
+                            visible: integrations.terminalChooser && integrations.desktopTerminalLists.length > 0
+                            color: appTheme.warning
+                            text: qsTr("xdg-terminal-exec reads %1 before ~/.config/xdg-terminals.list. Cortland only changes xdg-terminals.list, so a terminal listed there still wins.")
+                                  .arg(integrations.desktopTerminalLists.join(", "))
                         }
                         Help {
                             visible: integrations.terminalChooser && !integrations.desktopFileInstalled
                             text: qsTr("Install Cortland first (bin/install, or the package): xdg-terminal-exec needs its cortland.desktop.")
                         }
-                        Button {
-                            visible: integrations.terminalChooser && !integrations.isDefaultTerminal
-                            enabled: integrations.desktopFileInstalled
-                            text: qsTr("Make Cortland the Default Terminal")
-                            onClicked: integrations.makeDefaultTerminal()
+                        Help {
+                            objectName: "terminalLegacy"
+                            visible: integrations.terminalChooser && integrations.terminalUndo === "legacy"
+                            text: qsTr("Cortland is first in ~/.config/xdg-terminals.list, but it has no record of the list from before (an older build made that change), so it can't say what you used before and won't guess. To switch back, move or delete the cortland.desktop line in that file.")
+                        }
+                        RowLayout {
+                            visible: integrations.terminalChooser
+                            spacing: 8
+                            // Each opens a preview below; nothing changes
+                            // until the preview's own button is pressed.
+                            Button {
+                                objectName: "terminalMakeDefault"
+                                visible: !integrations.isDefaultTerminal
+                                enabled: integrations.desktopFileInstalled && dialog.terminalAction === ""
+                                text: qsTr("Make Cortland the Default Terminal…")
+                                onClicked: dialog.previewTerminal("default")
+                            }
+                            Button {
+                                objectName: "terminalRestore"
+                                visible: integrations.terminalUndo === "history"
+                                enabled: dialog.terminalAction === ""
+                                flat: true
+                                text: integrations.previousTerminal.length > 0
+                                      ? qsTr("Restore %1…").arg(integrations.previousTerminal.replace(/\.desktop$/, ""))
+                                      : qsTr("Restore Previous Terminal…")
+                                onClicked: dialog.previewTerminal("restore")
+                            }
+                        }
+                        // What the button will change and keep, read from the
+                        // list as it is now.
+                        Rectangle {
+                            objectName: "terminalPreview"
+                            visible: dialog.terminalAction !== ""
+                            Layout.fillWidth: true
+                            implicitHeight: terminalPreviewColumn.implicitHeight + 16
+                            radius: Math.min(8, appTheme.radius)
+                            color: "transparent"
+                            border.color: dialog.terminalPlan.ok ? appTheme.surface0 : appTheme.warning
+                            ColumnLayout {
+                                id: terminalPreviewColumn
+                                anchors.fill: parent
+                                anchors.margins: 12
+                                spacing: 4
+                                Label {
+                                    objectName: "terminalPreviewTitle"
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    font.weight: Font.Medium
+                                    text: !dialog.terminalPlan.ok
+                                          ? (dialog.terminalAction === "restore" ? qsTr("Can't restore safely") : qsTr("Can't make Cortland the default safely"))
+                                          : !dialog.terminalPlan.write
+                                            ? qsTr("Nothing to change")
+                                            : dialog.terminalAction === "restore" ? qsTr("Restoring will:") : qsTr("Making Cortland the default will:")
+                                }
+                                Label {
+                                    objectName: "terminalPreviewError"
+                                    visible: !dialog.terminalPlan.ok
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 12
+                                    color: appTheme.warning
+                                    text: dialog.terminalPlan.error || ""
+                                }
+                                Repeater {
+                                    model: dialog.terminalPlan.changes || []
+                                    delegate: Label {
+                                        required property string modelData
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        font.pixelSize: 12
+                                        text: "–  " + modelData
+                                    }
+                                }
+                                Label {
+                                    visible: (dialog.terminalPlan.keeps || []).length > 0
+                                    Layout.topMargin: 4
+                                    font.pixelSize: 12
+                                    opacity: 0.6
+                                    text: qsTr("It keeps:")
+                                }
+                                Repeater {
+                                    model: dialog.terminalPlan.keeps || []
+                                    delegate: Label {
+                                        required property string modelData
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        font.pixelSize: 12
+                                        opacity: 0.6
+                                        text: "–  " + modelData
+                                    }
+                                }
+                                Label {
+                                    objectName: "terminalPreviewResult"
+                                    visible: text.length > 0
+                                    Layout.topMargin: 4
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 12
+                                    text: dialog.terminalPlan.result || ""
+                                }
+                                RowLayout {
+                                    Layout.topMargin: 4
+                                    Layout.alignment: Qt.AlignRight
+                                    spacing: 8
+                                    Button {
+                                        objectName: "terminalPreviewCancel"
+                                        flat: true
+                                        text: dialog.terminalPlan.ok && dialog.terminalPlan.write ? qsTr("Cancel") : qsTr("Close")
+                                        onClicked: dialog.terminalAction = ""
+                                    }
+                                    Button {
+                                        objectName: "terminalPreviewConfirm"
+                                        // "Nothing to change" with a record
+                                        // left over: Restore clears it.
+                                        visible: dialog.terminalPlan.ok === true
+                                                 && (dialog.terminalPlan.write === true || dialog.terminalAction === "restore")
+                                        text: dialog.terminalAction === "restore"
+                                              ? (dialog.terminalPlan.write ? qsTr("Restore") : qsTr("Forget the Record"))
+                                              : qsTr("Make Default")
+                                        flat: true
+                                        highlighted: true
+                                        onClicked: dialog.confirmTerminal()
+                                    }
+                                }
+                            }
                         }
 
                         Label {
@@ -1099,6 +1252,47 @@ Dialog {
                             wrapMode: Text.WordWrap
                             color: integrations.lastError.length > 0 ? appTheme.error : appTheme.foreground
                             text: integrations.lastError.length > 0 ? integrations.lastError : integrations.message
+                        }
+
+                        // install.sh --uninstall takes out Cortland's own
+                        // files, not what it added elsewhere: each is undone
+                        // where it was made.
+                        Heading { text: qsTr("Before you uninstall") }
+                        Help {
+                            objectName: "uninstallGuidance"
+                            text: qsTr("Uninstalling removes Cortland's own files. What it added to your desktop and your agents stays until you undo it here:")
+                        }
+                        Help {
+                            visible: integrations.omarchyShell
+                            text: integrations.barWidgetInstalled
+                                  ? qsTr("–  Bar widget: press Remove under Omarchy bar above.")
+                                  : qsTr("–  Bar widget: not installed.")
+                        }
+                        Help {
+                            visible: integrations.terminalChooser
+                            text: integrations.terminalUndo === "history"
+                                  ? qsTr("–  Default terminal: press Restore under Default terminal above.")
+                                  : integrations.terminalUndo === "legacy"
+                                    ? qsTr("–  Default terminal: edit ~/.config/xdg-terminals.list as described above.")
+                                    : qsTr("–  Default terminal: nothing of Cortland's to undo.")
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Help {
+                                Layout.fillWidth: true
+                                text: qsTr("–  Agent hooks: Preferences → Agents, each agent's Remove…, which shows what it will change first.")
+                            }
+                            Button {
+                                objectName: "uninstallOpenAgents"
+                                flat: true
+                                text: qsTr("Open Agents")
+                                onClicked: { dialog.page = dialog.agentsPage; pageScroll.contentItem.contentY = 0 }
+                            }
+                        }
+                        Help {
+                            visible: integrations.waybar || integrations.hyprland
+                            text: qsTr("–  The Waybar module and keyboard shortcut you pasted: delete them from your own config.")
                         }
                     }
 
