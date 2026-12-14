@@ -254,7 +254,7 @@ used). If it passes, the check is a **suspected intermittent** failure: it
 still failed, and it isn't sent to the agent to fix. Otherwise each failed
 check says why it wasn't replayed. Each run also records what it ran on: the
 commit, the working tree before and after (a run whose files changed under it
-is stale and sent nowhere), and fingerprints of the commands and environment.
+is stale, never a pass, and sent nowhere), and fingerprints of the commands and environment.
 Output is kept with secrets masked.
 
 ## Proof

@@ -2536,8 +2536,10 @@ started and ended, a sha256 of the commands (with `tests`, `replay`, the
 timeout and lock budget) and of a fixed list of environment variables
 (`environment_keys` names those set; no value is kept). Both are empty in a
 sandboxed agent's checkout. `inputs_changed: true`: the tree or commit
-changed while it ran, so the result is stale; it isn't kept for reuse, sent
-to an agent, or taken as a queue item's checks.
+changed while it ran, so the result is stale (`stale: true`, and a `note`
+saying so): it isn't kept for reuse, recorded as a pass for the pane, sent
+to an agent, or taken as a queue item's checks. A last pass is reused only
+for the same tree and commit, commands and environment.
 
 **Lock waits.** Each command runs with `CORTLAND_LOCK_FD`, the number of a
 pipe's write end. A command about to block on a lock another process holds

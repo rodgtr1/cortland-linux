@@ -5991,9 +5991,9 @@ max_auto_rounds = 3
     }
 
     // A run on the same files and commands as the last one that passed takes
-    // its results without running anything; Run checks, a change to a file
-    // (even one marked skip-worktree) or to the commands, and a failure since
-    // all make it run.
+    // its results without running anything; Run checks, a new commit (even
+    // with the same files), a change to a file (even one marked skip-worktree)
+    // or to the commands, and a failure since all make it run.
     void verifyReusesTheLastPassForTheSameTree() {
         VerifyRig rig;
         QTemporaryDir scratch;
@@ -6060,31 +6060,41 @@ max_auto_rounds = 3
         QVERIFY(verify(true).value("reused").toBool());
         QCOMPARE(runs(), 3);
 
-        // Committing them changes no file: still reused. A skip-worktree
-        // file's edit counts.
+        // Committing them changes no file, but the commit is new: the last
+        // pass's evidence names the old one, so they run again.
+        const QString before = rig.repo.git({"rev-parse", "HEAD"}).trimmed();
         rig.repo.commitAll("changed");
+        const QString after = rig.repo.git({"rev-parse", "HEAD"}).trimmed();
+        QVERIFY(before != after);
+        r = verify(true);
+        QVERIFY(!r.value("reused").toBool());
+        QCOMPARE(r.value("evidence").toMap().value("revision").toString(), after);
+        QCOMPARE(runs(), 4);
+        QVERIFY(verify(true).value("reused").toBool());
+        QCOMPARE(runs(), 4);
+        // A skip-worktree file's edit counts.
         rig.repo.git({"update-index", "--skip-worktree", "a.txt"});
         QVERIFY(verify(true).value("reused").toBool());
-        QCOMPARE(runs(), 3);
+        QCOMPARE(runs(), 4);
         rig.repo.write("a.txt", "hidden edit\n");
         QVERIFY(!verify(true).value("reused").toBool());
-        QCOMPARE(runs(), 4);
+        QCOMPARE(runs(), 5);
 
         // Other commands run.
         rig.setCommands({passing, "true"});
         rig.model->refresh(rig.repo.path);
         QVERIFY(!verify(true).value("reused").toBool());
-        QCOMPARE(runs(), 5);
+        QCOMPARE(runs(), 6);
 
         // A failure keeps nothing: the next run runs.
         rig.setCommands({passing, "false"});
         rig.model->refresh(rig.repo.path);
         r = verify(true);
         QCOMPARE(r.value("failed").toInt(), 1);
-        QCOMPARE(runs(), 6);
+        QCOMPARE(runs(), 7);
         r = verify(true);
         QVERIFY(!r.value("reused").toBool());
-        QCOMPARE(runs(), 7);
+        QCOMPARE(runs(), 8);
     }
 
     void verifyTimeoutKillsTheWholeGroup() {
@@ -6489,6 +6499,23 @@ max_auto_rounds = 3
         QVERIFY(verify::evidenceJson(stale).value("inputs_changed").toBool());
         QVERIFY(rig.sent.isEmpty());
         QVERIFY(s.value("note").toString().contains("stale"));
+        QVERIFY(s.value("stale").toBool());
+        QCOMPARE(rig.model->paneStatus("p1").value("state").toString(), QString("failed"));
+
+        // It passes but changes a file as it runs: stale too, and no pass
+        // recorded for the pane.
+        rig.setCommands({"echo again >> a.txt"});
+        finished.clear();
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(finished.wait(15000));
+        const QVariantMap p = rig.state_();
+        QCOMPARE(p.value("passed").toInt(), 1);
+        QVERIFY(p.value("evidence").toMap().value("inputsChanged").toBool());
+        QVERIFY(p.value("stale").toBool());
+        QVERIFY(p.value("note").toString().contains("stale"));
+        QCOMPARE(rig.model->paneStatus("p1").value("state").toString(), QString("failed"));
+        QVERIFY(rig.model->failedPanes().contains("p1"));
+        QVERIFY(rig.sent.isEmpty());
     }
 
     // A command that waited, then really ran too long, times out on its own

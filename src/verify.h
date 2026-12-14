@@ -699,6 +699,7 @@ private:
     void settle(Root& r, const QStringList& panes, bool failed, bool send);
     // Hands a turn's failures to r.pane, within the round limit.
     void autoSend(Root& r);
+    static QString staleNote();
     bool holding(const QString& paneId) const;
     // Answers waiting cortland-ctl verify --wait calls when no run follows.
     void failWaiters(Root& r);

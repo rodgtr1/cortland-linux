@@ -1200,7 +1200,9 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
             {QStringLiteral("inherited"), source == QLatin1String("file") && r.fileRoot != r.root},
             {QStringLiteral("checks"), checks},
             {QStringLiteral("running"), bool(r.run)},
-            {QStringLiteral("stale"), !r.run && r.ranSeq >= 0 && r.ranSeq < r.changeSeq},
+            // Files changed since it ran, or while it ran.
+            {QStringLiteral("stale"),
+             !r.run && ((r.ranSeq >= 0 && r.ranSeq < r.changeSeq) || r.evidence.inputsChanged)},
             {QStringLiteral("finishedMs"), r.finishedMs},
             {QStringLiteral("passed"), passed},
             {QStringLiteral("failed"), failed},
@@ -1580,7 +1582,8 @@ void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QStrin
     r->evidence = run->evidence;
     if (run->reuse && !tree.isEmpty() && r->lastPass && r->lastPass->tree == tree &&
         r->lastPass->commands == run->commands && r->lastPass->evidence.config == run->evidence.config &&
-        r->lastPass->evidence.environment == run->evidence.environment) {
+        r->lastPass->evidence.environment == run->evidence.environment &&
+        r->lastPass->evidence.revision == run->evidence.revision) {
         // Nothing changed since they passed: that run is the answer.
         r->checks = r->lastPass->checks;
         r->checksTimeout = r->lastPass->timeoutSeconds;
@@ -2211,15 +2214,18 @@ void VerifyModel::complete(Root& r) {
     // nothing, and nor does a run whose files changed under it.
     if (failed == 0 && !r.reused && !tree.isEmpty() && !r.evidence.inputsChanged)
         r.lastPass = Root::LastPass{tree, commands, r.checks, r.checksTimeout, r.evidence};
+    if (failed == 0 && r.evidence.inputsChanged) r.note = staleNote();
     if (m_env.headless) {
         completeHeadless(r, failed > 0);
     } else {
-        if (!r.pane.isEmpty()) {
+        // A pass on files that changed under it is a pass for neither
+        // version: not recorded for the pane.
+        if (!r.pane.isEmpty() && (failed > 0 || !r.evidence.inputsChanged)) {
             if (r.trigger == Trigger::Turn) ++m_tries[r.pane];
             record(r, r.pane, failed > 0);
         }
         if (failed == 0) {
-            r.note.clear();
+            if (!r.evidence.inputsChanged) r.note.clear();
         } else if (r.trigger == Trigger::Turn && !r.pane.isEmpty()) {
             autoSend(r);
         }
@@ -2246,6 +2252,11 @@ void VerifyModel::record(Root& r, const QString& pane, bool failed) {
     m_failedPanes.remove(pane);
     m_autoRounds.remove(pane);
     m_tries.remove(pane);
+}
+
+QString VerifyModel::staleNote() {
+    return tr("The files changed while the checks ran, so their results are stale and don't count as a pass. Run "
+              "them again.");
 }
 
 void VerifyModel::autoSend(Root& r) {
@@ -2288,7 +2299,7 @@ void VerifyModel::completeHeadless(Root& r, bool failed) {
     if (!r.pane.isEmpty() && !due.contains(r.pane)) {
         // Asked for, by or for a worker no turn of which waits for it.
         r.trigger = Trigger::Control;
-        record(r, r.pane, failed);
+        if (failed || !r.evidence.inputsChanged) record(r, r.pane, failed);
     }
     if (due.isEmpty()) return;
     r.trigger = Trigger::Turn;
@@ -2310,6 +2321,11 @@ void VerifyModel::completeHeadless(Root& r, bool failed) {
 }
 
 void VerifyModel::settle(Root& r, const QStringList& panes, bool failed, bool send) {
+    if (!failed && r.evidence.inputsChanged) {
+        // Its files changed while it ran: no pass for anyone.
+        r.note = staleNote();
+        return;
+    }
     for (const QString& pane : panes) {
         ++m_tries[pane];
         record(r, pane, failed);
