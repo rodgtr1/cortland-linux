@@ -12,6 +12,7 @@
 #include <QQmlEngine>
 #include <QAbstractItemModelTester>
 #include <QSignalSpy>
+#include <QClipboard>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -30,6 +31,8 @@
 #include <atomic>
 #include <csignal>
 #include <thread>
+#include <optional>
+#include <cstring>
 #include <unistd.h>
 
 #include "agenthooks.h"
@@ -52,6 +55,8 @@
 #include "droppaths.h"
 #include "ipcserver.h"
 #include "daemonpty.h"
+#include "diagnostics.h"
+#include "doctor.h"
 #include "ptyprocess.h"
 #include "streamscanner.h"
 #include "shellintegration.h"
@@ -210,8 +215,14 @@ class FakeIntegrations : public QObject {
     Q_PROPERTY(bool hyprland READ no CONSTANT)
     Q_PROPERTY(bool terminalChooser READ no CONSTANT)
     Q_PROPERTY(bool isDefaultTerminal READ no CONSTANT)
+    Q_PROPERTY(QString terminalUndo READ none CONSTANT)
+    Q_PROPERTY(QString previousTerminal READ empty CONSTANT)
+    Q_PROPERTY(QStringList desktopTerminalLists READ lists CONSTANT)
 public:
     bool no() const { return false; }
+    QString none() const { return QStringLiteral("none"); }
+    QString empty() const { return {}; }
+    QStringList lists() const { return {}; }
     Q_INVOKABLE void refresh() {}
 };
 
@@ -400,6 +411,79 @@ static QVariantMap stackedQueueView(const QString& next = "draft") {
                                     QVariantMap{{"stack", "t"}, {"title", "Other"}, {"done", 0}, {"total", 1},
                                                 {"progress", 0.0}, {"stations", QVariantList{q5}}}}}};
 }
+
+// --- cortland doctor helpers -------------------------------------------------------
+namespace doctortest {
+
+// Sets environment variables for one test and puts every one back after.
+struct EnvGuard {
+    QHash<QByteArray, std::optional<QByteArray>> saved;
+    void set(const char* name, const QByteArray& value) {
+        if (!saved.contains(name)) saved.insert(name, qEnvironmentVariableIsSet(name) ? std::optional(qgetenv(name)) : std::nullopt);
+        qputenv(name, value);
+    }
+    void unset(const char* name) {
+        if (!saved.contains(name)) saved.insert(name, qEnvironmentVariableIsSet(name) ? std::optional(qgetenv(name)) : std::nullopt);
+        qunsetenv(name);
+    }
+    ~EnvGuard() {
+        for (auto it = saved.cbegin(); it != saved.cend(); ++it) {
+            if (it.value()) qputenv(it.key().constData(), *it.value());
+            else qunsetenv(it.key().constData());
+        }
+    }
+};
+
+inline const doctor::Check* find(const QList<doctor::Check>& checks, const QString& id) {
+    for (const doctor::Check& c : checks)
+        if (c.id == id) return &c;
+    return nullptr;
+}
+
+inline void writeFile(const QString& path, const QByteArray& content, bool executable = false) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    f.write(content);
+    f.close();
+    if (executable) f.setPermissions(f.permissions() | QFile::ExeOwner | QFile::ExeUser);
+}
+
+// A listening Unix socket. With `reply`, the first connection gets it after
+// the client's first bytes, then is closed; without, nothing is accepted.
+struct FakeDaemon {
+    int fd = -1;
+    std::thread th;
+    bool listen(const QString& path, const QByteArray& reply) {
+        fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray enc = QFile::encodeName(path);
+        if (fd < 0 || enc.size() >= qsizetype(sizeof(addr.sun_path))) return false;
+        std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, 4) != 0) return false;
+        if (reply.isEmpty()) return true;
+        const int lfd = fd;
+        th = std::thread([lfd, reply] {
+            pollfd p{lfd, POLLIN, 0};
+            if (::poll(&p, 1, 5000) != 1) return;
+            const int c = ::accept(lfd, nullptr, nullptr);
+            if (c < 0) return;
+            pollfd q{c, POLLIN, 0};
+            char buf[256];
+            if (::poll(&q, 1, 2000) == 1) [[maybe_unused]] ssize_t n = ::read(c, buf, sizeof(buf));
+            [[maybe_unused]] ssize_t w = ::write(c, reply.constData(), size_t(reply.size()));
+            ::close(c);
+        });
+        return true;
+    }
+    ~FakeDaemon() {
+        if (th.joinable()) th.join();
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+} // namespace doctortest
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -7496,6 +7580,39 @@ private:
         QFile f(path);
         return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
     }
+    // A scratch PATH for the default-terminal tests: a fake xdg-terminal-exec
+    // that picks the first entry of the test home's lists (the desktop's
+    // first, as the real one does), and never the real Omarchy or the
+    // person's own lists.
+    struct TerminalHome {
+        QTemporaryDir home, bin;
+        QByteArray path = qgetenv("PATH"), desktop = qgetenv("XDG_CURRENT_DESKTOP");
+        QString list() const { return home.path() + "/.config/xdg-terminals.list"; }
+        QString history() const { return home.path() + "/.local/state/cortland/default-terminal.json"; }
+        TerminalHome(bool omarchy = false) {
+            const QString lists = QStringLiteral("'%1/.config/hyprland-xdg-terminals.list' '%1/.config/xdg-terminals.list'").arg(home.path());
+            script("xdg-terminal-exec",
+                   QStringLiteral("for f in %1; do\n"
+                                  "  [ -f \"$f\" ] || continue\n"
+                                  "  l=$(/usr/bin/grep -v '^[[:space:]]*#' \"$f\" | /usr/bin/grep -v '^[[:space:]]*$' | /usr/bin/head -n1)\n"
+                                  "  [ -n \"$l\" ] && { echo \"$l\"; exit 0; }\n"
+                                  "done\nexit 1\n")
+                       .arg(lists));
+            if (omarchy) script("omarchy-shell", "exit 0\n");
+            qputenv("PATH", QFile::encodeName(bin.path()));
+            qputenv("XDG_CURRENT_DESKTOP", "Hyprland");
+        }
+        ~TerminalHome() {
+            qputenv("PATH", path);
+            if (desktop.isNull()) qunsetenv("XDG_CURRENT_DESKTOP");
+            else qputenv("XDG_CURRENT_DESKTOP", desktop);
+        }
+        void script(const QString& name, const QString& body) {
+            write(bin.path() + "/" + name, ("#!/bin/sh\n" + body).toUtf8());
+            QFile::setPermissions(bin.path() + "/" + name, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+    };
+
     static QMap<QString, QByteArray> snapshot(const QString& root) {
         QMap<QString, QByteArray> out;
         QDirIterator it(root, QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot | QDir::System,
@@ -7542,7 +7659,10 @@ private slots:
         QCOMPARE(Integrations::withFirst({}, "cortland.desktop").last(), QString("cortland.desktop"));
         const QStringList kept = Integrations::withFirst(
             {"# mine", "foot.desktop", "cortland.desktop", "# later", "kitty.desktop", ""}, "cortland.desktop");
-        QCOMPARE(kept, (QStringList{"# mine", "cortland.desktop", "foot.desktop", "# later", "kitty.desktop"}));
+        QCOMPARE(kept, (QStringList{"# mine", "cortland.desktop", "foot.desktop", "# later", "kitty.desktop", ""}));
+        // Only a list with nothing in it gets the header.
+        QCOMPARE(Integrations::withFirst({"foot.desktop"}, "cortland.desktop"), (QStringList{"cortland.desktop", "foot.desktop"}));
+        QCOMPARE(Integrations::withFirst({"", " "}, "cortland.desktop"), Integrations::terminalListHeader() + QStringList{"cortland.desktop"});
     }
 
     // A second launch hands its tab to the running instance, and starts as
@@ -7753,6 +7873,431 @@ private slots:
         QFile list(i.terminalListPath());
         QVERIFY(list.open(QIODevice::ReadOnly));
         QVERIFY(list.readAll().contains("cortland.desktop"));
+    }
+
+    // Make Default records the list before its first change, keeps it across
+    // repeated clicks, and Restore undoes only Cortland's line: later edits,
+    // comments, blank lines and order stay. A second Restore changes nothing.
+    void defaultTerminalRestoreKeepsLaterEdits() {
+        TerminalHome t;
+        const QByteArray original = "# my terminals\nfoot.desktop\n\n# fallbacks\nkitty.desktop\n";
+        write(t.list(), original);
+        Integrations i(t.home.path(), "cortland-ctl");
+        QCOMPARE(i.defaultTerminal(), QString("foot.desktop"));
+        QCOMPARE(i.terminalUndo(), QString("none"));
+
+        // The preview says what will happen and writes nothing.
+        const QVariantMap preview = i.defaultTerminalPreview();
+        QVERIFY(preview.value("ok").toBool());
+        QVERIFY(preview.value("write").toBool());
+        const QStringList changes = preview.value("changes").toStringList();
+        QCOMPARE(changes.first(), QString("Add cortland.desktop at the top of ~/.config/xdg-terminals.list"));
+        QVERIFY(changes.last().startsWith("Record the list as it is now in ~/.local/state/cortland/default-terminal.json"));
+        QCOMPARE(preview.value("keeps").toStringList(),
+                 (QStringList{"foot.desktop, kitty.desktop below it, in the same order", "Your comments and blank lines"}));
+        QCOMPARE(slurp(t.list()), original);
+        QVERIFY(!QFileInfo::exists(t.history()));
+
+        QVERIFY(i.makeDefaultTerminal());
+        QCOMPARE(slurp(t.list()), QByteArray("# my terminals\ncortland.desktop\nfoot.desktop\n\n# fallbacks\nkitty.desktop\n"));
+        QVERIFY(i.isDefaultTerminal());
+        QCOMPARE(i.terminalUndo(), QString("history"));
+        QCOMPARE(i.previousTerminal(), QString("foot.desktop"));
+        const QByteArray record = slurp(t.history());
+        QVERIFY(record.contains("\"previousDefault\": \"foot.desktop\""));
+
+        // Repeated clicks keep the first record.
+        QVERIFY(i.makeDefaultTerminal());
+        QCOMPARE(slurp(t.history()), record);
+        // Switched away and back again: still the first record.
+        write(t.list(), "kitty.desktop\ncortland.desktop\nfoot.desktop\n# fallbacks\n");
+        i.refresh();
+        QVERIFY(!i.isDefaultTerminal());
+        QVERIFY(i.defaultTerminalPreview().value("keeps").toStringList().last().startsWith("Cortland's record of the list"));
+        QVERIFY(!i.defaultTerminalPreview().value("changes").toStringList().join('\n').contains("Record the list"));
+        QVERIFY(i.makeDefaultTerminal());
+        QCOMPARE(slurp(t.history()), record);
+        write(t.list(), "# my terminals\ncortland.desktop\nfoot.desktop\n\n# fallbacks\nkitty.desktop\n");
+
+        // Later edits by hand: an entry and a comment added.
+        write(t.list(), "# my terminals\ncortland.desktop\nfoot.desktop\n\n# fallbacks\nkitty.desktop\nAlacritty.desktop\n# mine too\n");
+        i.refresh();
+        const QVariantMap undo = i.restoreTerminalPreview();
+        QVERIFY(undo.value("ok").toBool());
+        QCOMPARE(undo.value("changes").toStringList(), QStringList{"Take cortland.desktop off the top of ~/.config/xdg-terminals.list"});
+        QCOMPARE(undo.value("keeps").toStringList(),
+                 (QStringList{"Entries added since: Alacritty.desktop", "foot.desktop, kitty.desktop, in your order",
+                              "Your comments and blank lines"}));
+        QCOMPARE(undo.value("result").toString(), QString("foot.desktop will be first again, as it was before Cortland's change."));
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), original + "Alacritty.desktop\n# mine too\n");
+        QVERIFY(!QFileInfo::exists(t.history()));
+        QCOMPARE(i.defaultTerminal(), QString("foot.desktop"));
+        QCOMPARE(i.terminalUndo(), QString("none"));
+        QCOMPARE(i.message(), QString("Cortland's change to ~/.config/xdg-terminals.list is undone. xdg-terminal-exec picks foot.desktop now."));
+
+        // Repeat undo: nothing left to do, and nothing written.
+        const QByteArray after = slurp(t.list());
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(i.message(), QString("Cortland hasn't changed ~/.config/xdg-terminals.list, so there's nothing to restore."));
+        QCOMPARE(slurp(t.list()), after);
+        QVERIFY(!QFileInfo::exists(t.history()));
+
+        // Opting in again records afresh.
+        QVERIFY(i.makeDefaultTerminal());
+        QVERIFY(QFileInfo::exists(t.history()));
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), after);
+    }
+
+    // No list before: Cortland creates one, and Restore deletes it again,
+    // unless something else was added to it since. On Omarchy the message
+    // names Super+Return.
+    void defaultTerminalRestoreAbsentList() {
+        TerminalHome t(true);
+        Integrations i(t.home.path(), "cortland-ctl");
+        QVERIFY(i.omarchyShell());
+        QCOMPARE(i.defaultTerminal(), QString());
+        QCOMPARE(i.defaultTerminalPreview().value("changes").toStringList().mid(0, 2),
+                 (QStringList{"Create ~/.config/xdg-terminals.list with cortland.desktop as its only entry",
+                              "Add xdg-terminal-exec's two comment lines above it"}));
+        QCOMPARE(i.defaultTerminalPreview().value("result").toString(), QString("Super+Return will open Cortland."));
+        QVERIFY(i.makeDefaultTerminal());
+        QCOMPARE(QString::fromUtf8(slurp(t.list())), (Integrations::terminalListHeader() + QStringList{"cortland.desktop", ""}).join('\n'));
+        QCOMPARE(i.previousTerminal(), QString());
+        QCOMPARE(i.restoreTerminalPreview().value("changes").toStringList(),
+                 QStringList{"Delete ~/.config/xdg-terminals.list, which Cortland created; nothing else was added to it"});
+        QCOMPARE(i.restoreTerminalPreview().value("result").toString(),
+                 QString("The list will have no entries, so xdg-terminal-exec goes on to the other lists it reads, then to any terminal it finds."));
+        QVERIFY(i.restoreTerminal());
+        QVERIFY(!QFileInfo::exists(t.list()));
+        QCOMPARE(i.message(), QString("Removed ~/.config/xdg-terminals.list, which Cortland created. xdg-terminal-exec finds no terminal now."));
+
+        // Created, then added to by hand: only Cortland's parts go.
+        QVERIFY(i.makeDefaultTerminal());
+        write(t.list(), slurp(t.list()) + "foot.desktop\n");
+        i.refresh();
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), QByteArray("foot.desktop\n"));
+        QCOMPARE(i.message(), QString("Cortland's change to ~/.config/xdg-terminals.list is undone. Super+Return opens foot now."));
+
+        // The list removed since: nothing is recreated, the record goes.
+        QVERIFY(i.makeDefaultTerminal());
+        QFile::remove(t.list());
+        i.refresh();
+        QVERIFY(i.restoreTerminal());
+        QVERIFY(!QFileInfo::exists(t.list()));
+        QVERIFY(!QFileInfo::exists(t.history()));
+        QVERIFY(i.message().contains("is gone"));
+    }
+
+    // A cortland.desktop line that was there before goes back where it was;
+    // when its old neighbours are missing or doubled, Restore won't guess.
+    void defaultTerminalRestorePreexistingEntry() {
+        TerminalHome t;
+        const QByteArray original = "foot.desktop\ncortland.desktop\nkitty.desktop\n";
+        write(t.list(), original);
+        Integrations i(t.home.path(), "cortland-ctl");
+        QCOMPARE(i.defaultTerminalPreview().value("changes").toStringList().first(),
+                 QString("Move cortland.desktop to the top of ~/.config/xdg-terminals.list (it's below foot.desktop now)"));
+        QVERIFY(i.makeDefaultTerminal());
+        QCOMPARE(slurp(t.list()), QByteArray("cortland.desktop\nfoot.desktop\nkitty.desktop\n"));
+        QCOMPARE(i.restoreTerminalPreview().value("changes").toStringList().last(),
+                 QString("Put cortland.desktop back above kitty.desktop, where it was before"));
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), original);
+
+        // kitty taken out since: back below foot.
+        QVERIFY(i.makeDefaultTerminal());
+        write(t.list(), "cortland.desktop\nfoot.desktop\n");
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), QByteArray("foot.desktop\ncortland.desktop\n"));
+
+        // Both neighbours gone or doubled: refused, the list and record kept.
+        QVERIFY(i.makeDefaultTerminal());
+        const QByteArray ambiguous = "cortland.desktop\nfoot.desktop\n# again\nfoot.desktop\n";
+        write(t.list(), ambiguous);
+        const QByteArray record = slurp(t.history());
+        const QVariantMap preview = i.restoreTerminalPreview();
+        QVERIFY(!preview.value("ok").toBool());
+        QVERIFY(preview.value("changes").toStringList().isEmpty());
+        QCOMPARE(preview.value("error").toString(),
+                 QString("Before Cortland's change, cortland.desktop came after foot.desktop in ~/.config/xdg-terminals.list, and "
+                         "foot.desktop is now listed more than once there, so Cortland can't tell where to put it back. Nothing was "
+                         "changed: move the cortland.desktop line yourself."));
+        QVERIFY(!i.restoreTerminal());
+        QCOMPARE(i.lastError(), preview.value("error").toString());
+        QCOMPARE(slurp(t.list()), ambiguous);
+        QCOMPARE(slurp(t.history()), record);
+
+        // Moved down by hand since: nothing of Cortland's left; the record goes.
+        write(t.list(), "foot.desktop\ncortland.desktop\n");
+        i.refresh();
+        QVERIFY(i.restoreTerminalPreview().value("ok").toBool());
+        QVERIFY(!i.restoreTerminalPreview().value("write").toBool());
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), QByteArray("foot.desktop\ncortland.desktop\n"));
+        QVERIFY(!QFileInfo::exists(t.history()));
+        QCOMPARE(i.terminalUndo(), QString("none"));
+    }
+
+    // A stowed list is restored through its link; a link pointing somewhere
+    // else since, or a dangling one, is refused untouched.
+    void defaultTerminalRestoreThroughLinks() {
+        TerminalHome t;
+        const QString real = t.home.path() + "/dotfiles/xdg-terminals.list", other = t.home.path() + "/other/xdg-terminals.list";
+        write(real, "foot.desktop\n");
+        QDir().mkpath(t.home.path() + "/.config");
+        QVERIFY(QFile::link(real, t.list()));
+        Integrations i(t.home.path(), "cortland-ctl");
+        QVERIFY(i.defaultTerminalPreview().value("keeps").toStringList().contains(
+            "The link: ~/.config/xdg-terminals.list points at ~/dotfiles/xdg-terminals.list, and that file is the one edited"));
+        QVERIFY(i.makeDefaultTerminal());
+        QCOMPARE(slurp(real), QByteArray("cortland.desktop\nfoot.desktop\n"));
+        QVERIFY(i.restoreTerminal());
+        QVERIFY(QFileInfo(t.list()).isSymLink());
+        QCOMPARE(slurp(real), QByteArray("foot.desktop\n"));
+
+        // Restowed elsewhere since.
+        QVERIFY(i.makeDefaultTerminal());
+        write(other, "cortland.desktop\nkitty.desktop\n");
+        QFile::remove(t.list());
+        QVERIFY(QFile::link(other, t.list()));
+        i.refresh();
+        QVERIFY(!i.restoreTerminal());
+        QVERIFY(i.lastError().startsWith("~/.config/xdg-terminals.list now leads to ~/other/xdg-terminals.list, but Cortland changed "
+                                         "~/dotfiles/xdg-terminals.list."));
+        QCOMPARE(slurp(other), QByteArray("cortland.desktop\nkitty.desktop\n"));
+        QCOMPARE(slurp(real), QByteArray("cortland.desktop\nfoot.desktop\n"));
+        QVERIFY(QFileInfo::exists(t.history()));
+
+        // A dangling link: Make Default won't create its target.
+        QFile::remove(t.history());
+        QFile::remove(other);
+        i.refresh();
+        QVERIFY(!i.makeDefaultTerminal());
+        QVERIFY(i.lastError().contains("which doesn't exist"));
+        QVERIFY(!QFileInfo::exists(other));
+        QVERIFY(!QFileInfo::exists(t.history()));
+    }
+
+    // Made default by an older build, with no record: Restore offers only
+    // guidance and never names a terminal it doesn't know.
+    void defaultTerminalLegacyWithoutHistory() {
+        TerminalHome t;
+        const QByteArray list = "# Terminal emulator preference order for xdg-terminal-exec\ncortland.desktop\nfoot.desktop\n";
+        write(t.list(), list);
+        Integrations i(t.home.path(), "cortland-ctl");
+        QCOMPARE(i.terminalUndo(), QString("legacy"));
+        QCOMPARE(i.previousTerminal(), QString());
+        const QVariantMap preview = i.restoreTerminalPreview();
+        QVERIFY(!preview.value("ok").toBool());
+        QVERIFY(!preview.value("error").toString().contains("foot"));
+        QVERIFY(!i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), list);
+        QVERIFY(!QFileInfo::exists(t.history()));
+        // Make Default writes nothing and records nothing: already first.
+        QVERIFY(i.makeDefaultTerminal());
+        QVERIFY(!QFileInfo::exists(t.history()));
+        QCOMPARE(slurp(t.list()), list);
+    }
+
+    // Failed writes change nothing: no record without the change, no lost
+    // record when Restore can't write.
+    void defaultTerminalWriteFailures() {
+        if (::geteuid() == 0) QSKIP("root writes read-only files");
+        TerminalHome t;
+        const QByteArray original = "foot.desktop\n";
+        write(t.list(), original);
+        const QString config = t.home.path() + "/.config";
+        const auto readOnly = QFile::ReadOwner | QFile::ExeOwner;
+        const auto writable = QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner;
+        Integrations i(t.home.path(), "cortland-ctl");
+
+        QFile::setPermissions(t.list(), QFile::ReadOwner);
+        QFile::setPermissions(config, readOnly);
+        QVERIFY(!i.makeDefaultTerminal());
+        QVERIFY(i.lastError().startsWith("Couldn't write ~/.config/xdg-terminals.list: "));
+        QVERIFY(i.lastError().endsWith("Nothing was changed."));
+        QVERIFY(!QFileInfo::exists(t.history()));
+        QFile::setPermissions(config, writable);
+        QFile::setPermissions(t.list(), QFile::ReadOwner | QFile::WriteOwner);
+        QCOMPARE(slurp(t.list()), original);
+
+        // The record can't be written: the list isn't touched either.
+        QVERIFY(QDir(t.home.path() + "/.local/state/cortland").removeRecursively());
+        write(t.home.path() + "/.local/state/cortland", "a file, not a folder");
+        QVERIFY(!i.makeDefaultTerminal());
+        QCOMPARE(i.lastError(), QString("Couldn't record your current list in ~/.local/state/cortland/default-terminal.json, so nothing was changed."));
+        QCOMPARE(slurp(t.list()), original);
+        QFile::remove(t.home.path() + "/.local/state/cortland");
+
+        QVERIFY(i.makeDefaultTerminal());
+        const QByteArray changed = slurp(t.list());
+        const QByteArray record = slurp(t.history());
+        QFile::setPermissions(t.list(), QFile::ReadOwner);
+        QFile::setPermissions(config, readOnly);
+        QVERIFY(!i.restoreTerminal());
+        QVERIFY(i.lastError().endsWith("Nothing was changed, and Restore stays available."));
+        QFile::setPermissions(config, writable);
+        QFile::setPermissions(t.list(), QFile::ReadOwner | QFile::WriteOwner);
+        QCOMPARE(slurp(t.list()), changed);
+        QCOMPARE(slurp(t.history()), record);
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), original);
+    }
+
+    // A <desktop>-xdg-terminals.list is read first: the preview says so, and
+    // the message after Make Default says what xdg-terminal-exec still picks.
+    void defaultTerminalDesktopListWins() {
+        TerminalHome t;
+        write(t.list(), "foot.desktop\n");
+        write(t.home.path() + "/.config/hyprland-xdg-terminals.list", "kitty.desktop\n");
+        Integrations i(t.home.path(), "cortland-ctl");
+        QCOMPARE(i.desktopTerminalLists(), QStringList{"~/.config/hyprland-xdg-terminals.list"});
+        QVERIFY(i.defaultTerminalPreview().value("result").toString().contains(
+            "But xdg-terminal-exec reads ~/.config/hyprland-xdg-terminals.list first"));
+        QVERIFY(i.makeDefaultTerminal());
+        QVERIFY(!i.isDefaultTerminal());
+        QCOMPARE(i.message(), QString("cortland.desktop is first in ~/.config/xdg-terminals.list, but xdg-terminal-exec still picks "
+                                      "kitty.desktop: it reads ~/.config/hyprland-xdg-terminals.list first."));
+        QCOMPARE(i.previousTerminal(), QString("kitty.desktop"));
+        // Restore puts foot first again and says what is picked now.
+        QVERIFY(i.restoreTerminal());
+        QCOMPARE(slurp(t.list()), QByteArray("foot.desktop\n"));
+        QCOMPARE(slurp(t.home.path() + "/.config/hyprland-xdg-terminals.list"), QByteArray("kitty.desktop\n"));
+    }
+
+    // The Integrations page: each button opens a preview that changes
+    // nothing; its own button acts. Before you uninstall links to Agents.
+    // CORTLAND_TERMINAL_SHOT_DIR saves screenshots.
+    void preferencesRestoresTheDefaultTerminal() {
+        static const bool registered = [] {
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        TerminalHome t(true);
+        const QByteArray original = "# mine\nfoot.desktop\nkitty.desktop\n";
+        write(t.list(), original);
+        // cortland.desktop installed, in the test home's data folder.
+        const QByteArray dataHome = qgetenv("XDG_DATA_HOME");
+        qputenv("XDG_DATA_HOME", QFile::encodeName(t.home.path() + "/.local/share"));
+        const auto restoreData = qScopeGuard([dataHome] {
+            if (dataHome.isNull()) qunsetenv("XDG_DATA_HOME");
+            else qputenv("XDG_DATA_HOME", dataHome);
+        });
+        write(t.home.path() + "/.local/share/applications/cortland.desktop", "[Desktop Entry]\nType=Application\nName=Cortland\nExec=true\n");
+        Integrations integrations(t.home.path(), "cortland-ctl");
+        QVERIFY(integrations.desktopFileInstalled());
+        const QString shots = qEnvironmentVariable("CORTLAND_TERMINAL_SHOT_DIR");
+        if (!shots.isEmpty()) QDir().mkpath(shots);
+
+        QTemporaryDir configDir, themeDir;
+        Config config(configDir.path() + "/config.toml");
+        write(themeDir.path() + "/theme/colors.toml",
+              "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+              "red = \"#f7768e\"\ngreen = \"#9ece6a\"\nyellow = \"#e0af68\"\nblue = \"#7aa2f7\"\n"
+              "muted = \"#565f89\"\nselection = \"#283457\"\n");
+        Theme theme(themeDir.path());
+        QQmlPropertyMap stub;
+        stub.insert("ignored", QVariantList());
+        stub.insert("ignoredError", QString());
+        stub.insert("agents", QVariantList());
+        stub.insert("userDelegateAgents", QStringList());
+        stub.insert("lastError", QString());
+        QQuickView window;
+        for (const char* n : {"agentInstaller", "riskCenter", "desktop", "automation", "daemonControl", "remoteHelper", "approvals",
+                              "diagnostics"})
+            window.rootContext()->setContextProperty(n, &stub);
+        window.rootContext()->setContextProperty("integrations", &integrations);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        const QUrl url("qrc:/PreferencesTerminalHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\nimport QtQuick.Controls.Material\n"
+                   "Rectangle { width: 900; height: 900; color: appTheme.background\n"
+                   "  Material.theme: appTheme.dark ? Material.Dark : Material.Light\n"
+                   "  Material.accent: appTheme.accent; Material.background: appTheme.surface\n"
+                   "  Material.foreground: appTheme.foreground\n"
+                   "  PreferencesDialog { objectName: \"prefs\"; page: integrationsPage } }",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(900, 900);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        std::function<QQuickItem*(QQuickItem*, const QString&)> walk = [&](QQuickItem* in, const QString& name) -> QQuickItem* {
+            if (in->objectName() == name) return in;
+            for (QQuickItem* ch : in->childItems())
+                if (QQuickItem* hit = walk(ch, name)) return hit;
+            return nullptr;
+        };
+        auto item = [&](const QString& name) { return walk(window.contentItem(), name); };
+        auto text = [&](const QString& name) { return item(name)->property("text").toString(); };
+        auto showItem = [&](QQuickItem* it) {
+            for (QQuickItem* p = it->parentItem(); p; p = p->parentItem()) {
+                if (!p->inherits("QQuickFlickable")) continue;
+                const QPointF at = it->mapToItem(p->property("contentItem").value<QQuickItem*>(), QPointF(0, 0));
+                p->setProperty("contentY", std::max(0.0, at.y() - 200));
+                return;
+            }
+        };
+        auto shot = [&](const QString& name, QQuickItem* at) {
+            if (shots.isEmpty()) return;
+            showItem(at);
+            QTest::qWait(250);
+            QVERIFY(window.grabWindow().save(shots + "/" + name));
+        };
+        QObject* prefs = root->findChild<QObject*>("prefs");
+        QVERIFY(prefs);
+        QMetaObject::invokeMethod(prefs, "open");
+        QTRY_VERIFY(prefs->property("opened").toBool());
+
+        QQuickItem* make = nullptr;
+        QTRY_VERIFY((make = item("terminalMakeDefault")) && make->isVisible());
+        QVERIFY(!item("terminalRestore")->isVisible());
+        QVERIFY(text("terminalStatus").contains("The default terminal is foot."));
+        QVERIFY(text("terminalStatus").contains("\"omarchy default terminal\" also switches terminals, but it rewrites the whole list"));
+        QMetaObject::invokeMethod(make, "clicked");
+        QTRY_VERIFY(item("terminalPreview")->isVisible());
+        QCOMPARE(text("terminalPreviewTitle"), QString("Making Cortland the default will:"));
+        QCOMPARE(slurp(t.list()), original);  // the preview changed nothing
+        shot("make-default-preview.png", item("terminalPreview"));
+        QMetaObject::invokeMethod(item("terminalPreviewConfirm"), "clicked");
+        QTRY_VERIFY(!item("terminalPreview")->isVisible());
+        QCOMPARE(slurp(t.list()), QByteArray("# mine\ncortland.desktop\nfoot.desktop\nkitty.desktop\n"));
+        QQuickItem* restore = item("terminalRestore");
+        QTRY_VERIFY(restore->isVisible());
+        QCOMPARE(restore->property("text").toString(), QString("Restore foot…"));
+
+        // Edited by hand since, then Restore.
+        write(t.list(), "# mine\ncortland.desktop\nfoot.desktop\nkitty.desktop\nAlacritty.desktop\n");
+        QMetaObject::invokeMethod(restore, "clicked");
+        QTRY_VERIFY(item("terminalPreview")->isVisible());
+        QCOMPARE(text("terminalPreviewTitle"), QString("Restoring will:"));
+        QCOMPARE(text("terminalPreviewResult"), QString("foot.desktop will be first again, as it was before Cortland's change."));
+        shot("restore-preview.png", item("terminalPreview"));
+        QMetaObject::invokeMethod(item("terminalPreviewConfirm"), "clicked");
+        QTRY_VERIFY(!item("terminalPreview")->isVisible());
+        QCOMPARE(slurp(t.list()), original + "Alacritty.desktop\n");
+        QTRY_VERIFY(!item("terminalRestore")->isVisible());
+        QVERIFY(item("terminalMakeDefault")->isVisible());
+        shot("restore-done.png", item("terminalMakeDefault"));
+
+        // Legacy: guidance only, no Restore.
+        write(t.list(), "cortland.desktop\nfoot.desktop\n");
+        integrations.refresh();
+        QTRY_VERIFY(item("terminalLegacy")->isVisible());
+        QVERIFY(!item("terminalRestore")->isVisible());
+        shot("legacy-guidance.png", item("terminalLegacy"));
+
+        // Before you uninstall: the Agents page's own Remove flow.
+        QVERIFY(item("uninstallGuidance")->isVisible());
+        shot("before-uninstall.png", item("uninstallOpenAgents"));
+        QMetaObject::invokeMethod(item("uninstallOpenAgents"), "clicked");
+        QTRY_COMPARE(prefs->property("page").toInt(), prefs->property("agentsPage").toInt());
     }
 
     // The Mac's SessionCostRecord line: sorted keys, ISO-8601 time, costUSD
@@ -12856,6 +13401,537 @@ private slots:
         QTRY_VERIFY(h.pane->hasActiveFocus());
         QVERIFY(h.view->property("drawerOpen").toBool());
     }
+
+    // --- cortland doctor -------------------------------------------------------------
+    // Nothing on PATH: no git, no agents, no bubblewrap, no cortlandd; no
+    // display. Missing optional tools are optional, missing core ones fail.
+    void doctorMissingTools() {
+        QTemporaryDir home, bin, app;
+        QVERIFY(home.isValid() && bin.isValid() && app.isValid());
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin.path()));
+        for (const char* v : {"DISPLAY", "WAYLAND_DISPLAY", "QSG_RHI_BACKEND", "QT_QUICK_BACKEND",
+                              "CORTLAND_DAEMON_BIN", "HYPRLAND_INSTANCE_SIGNATURE"})
+            env.unset(v);
+        Sandbox::setBwrapPathOverride(QString());
+
+        doctor::Options o;
+        o.home = home.path();
+        o.appDirectory = app.path();
+        o.controlSocket = home.filePath("c.sock");
+        o.daemonSocket = home.filePath("d.sock");
+        const QList<doctor::Check> checks = doctor::run(o);
+
+        using S = doctor::Status;
+        auto status = [&](const char* id) {
+            const doctor::Check* c = doctortest::find(checks, QString::fromLatin1(id));
+            return c ? c->status : S(-1);
+        };
+        QCOMPARE(status("git"), S::Fail);
+        QVERIFY(!doctortest::find(checks, "git")->remedy.isEmpty());
+        QCOMPARE(status("github.cli"), S::Optional);
+        QCOMPARE(status("sandbox.bwrap"), S::Optional);
+        QCOMPARE(status("daemon.binary"), S::Fail);
+        QCOMPARE(status("daemon.running"), S::Unavailable);
+        QCOMPARE(status("window.control"), S::Unavailable);
+        QCOMPARE(status("display.session"), S::Unavailable);
+        QCOMPARE(status("display.renderer"), S::Unknown);
+        QCOMPARE(status("config.file"), S::Unavailable);
+        QCOMPARE(status("app.version"), S::Ok);
+        for (const QString& id : AgentInstaller::agentIds()) {
+            QCOMPARE(status(qPrintable("agent." + id + ".cli")), S::Optional);
+            QCOMPARE(status(qPrintable("agent." + id + ".settings")), S::Optional);
+            QCOMPARE(status(qPrintable("agent." + id + ".hooks")), S::Optional);
+        }
+        QCOMPARE(status("agent.helper"), S::Optional);
+        QCOMPARE(doctor::exitCode(checks), 1);
+
+        // CLI, settings and hooks are told apart: a CLI with settings and no
+        // hooks is a warning with a remedy, never a failure.
+        doctortest::writeFile(bin.filePath("claude"), "#!/bin/sh\nexit 0\n", true);
+        doctortest::writeFile(bin.filePath("git"), "#!/bin/sh\necho 'git version 2.47.1'\n", true);
+        QDir().mkpath(home.filePath(".claude"));
+        doctortest::writeFile(app.filePath("cortlandd"), "#!/bin/sh\n", true);
+        const QList<doctor::Check> again = doctor::run(o);
+        const doctor::Check* cli = doctortest::find(again, "agent.claude.cli");
+        const doctor::Check* settings = doctortest::find(again, "agent.claude.settings");
+        const doctor::Check* hooks = doctortest::find(again, "agent.claude.hooks");
+        QVERIFY(cli && settings && hooks);
+        QCOMPARE(cli->status, S::Ok);
+        QCOMPARE(settings->status, S::Ok);
+        QCOMPARE(hooks->status, S::Warn);
+        QVERIFY(hooks->remedy.contains("--install-agent-hooks"));
+        QCOMPARE(doctortest::find(again, "git")->status, S::Ok);
+        QCOMPARE(doctortest::find(again, "git")->detail, QString("version 2.47.1"));
+        QCOMPARE(doctortest::find(again, "daemon.binary")->status, S::Ok);
+        QCOMPARE(doctor::exitCode(again), 0);
+        // Nothing was written into the scratch home by looking.
+        QVERIFY(!QFileInfo::exists(home.filePath(".config/cortland")));
+        QVERIFY(!QFileInfo::exists(home.filePath(".local")));
+        QCOMPARE(QDir(home.filePath(".claude")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList());
+    }
+
+    // cortlandd: a stale socket file is "not running", a listener that never
+    // answers is a failure, and a probe that hangs is cut off in time.
+    void doctorUnavailableDaemon() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
+        QVERIFY(dir.isValid());
+        doctortest::EnvGuard env;
+        doctortest::writeFile(dir.filePath("bin/git"), "#!/bin/sh\nsleep 5\n", true);
+        env.set("PATH", QFile::encodeName(dir.filePath("bin")));
+        doctor::Options o;
+        o.home = dir.path();
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        o.probeTimeoutMs = 300;
+
+        // A socket file nobody listens on (left by a crash).
+        {
+            doctortest::FakeDaemon stale;
+            QVERIFY(stale.listen(o.daemonSocket, {}));
+        }
+        QVERIFY(QFileInfo::exists(o.daemonSocket));
+        QElapsedTimer t;
+        t.start();
+        QList<doctor::Check> checks = doctor::run(o);
+        QCOMPARE(doctortest::find(checks, "daemon.running")->status, doctor::Status::Unavailable);
+        // git --version hung: unknown, not failed, and not waited out.
+        QCOMPARE(doctortest::find(checks, "git")->status, doctor::Status::Unknown);
+        QVERIFY2(t.elapsed() < 4000, qPrintable(QString::number(t.elapsed())));
+        QFile::remove(o.daemonSocket);
+
+        // Something listens but never answers the handshake.
+        {
+            doctortest::FakeDaemon mute;
+            QVERIFY(mute.listen(o.daemonSocket, {}));
+            t.restart();
+            checks = doctor::run(o);
+            QVERIFY2(t.elapsed() < 5000, qPrintable(QString::number(t.elapsed())));
+            const doctor::Check* d = doctortest::find(checks, "daemon.running");
+            QCOMPARE(d->status, doctor::Status::Fail);
+            QVERIFY(!d->remedy.isEmpty());
+            QCOMPARE(doctor::exitCode(checks), 1);
+        }
+        QFile::remove(o.daemonSocket);
+
+        // A compatible daemon of this build.
+        {
+            doctortest::FakeDaemon ok;
+            QVERIFY(ok.listen(o.daemonSocket, cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {},
+                                                                         cortlandd::buildId())));
+            checks = doctor::run(o);
+            const doctor::Check* d = doctortest::find(checks, "daemon.running");
+            QCOMPARE(d->status, doctor::Status::Ok);
+            QCOMPARE(d->detail, QString("running, protocol v%1, same build").arg(cortlandd::kProtocolVersion));
+        }
+    }
+
+    // Secrets seeded in settings, the environment, a tool's output and the
+    // daemon's answers never reach the report, nor do the home path or user.
+    void doctorRedactsSecrets() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-SEEDPATHX-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home");
+        const QString bin = dir.filePath("bin");
+        const QByteArray secret = "sk-ant-api03-SEEDEDSECRET0123456789";
+        doctortest::writeFile(home + "/.claude/settings.json",
+                              "{\"env\":{\"ANTHROPIC_API_KEY\":\"" + secret + "\"},"
+                              "\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"/x/cortland-agent-status " + secret + "\"}]}]}}");
+        doctortest::writeFile(home + "/.codex/config.toml", "api_key = \"" + secret + "\"\n");
+        doctortest::writeFile(home + "/.config/cortland/config.toml", "[sandbox]\nenv = [\"TOKEN=" + secret + "\"]\n");
+        doctortest::writeFile(bin + "/git", "#!/bin/sh\necho \"git version 2.4" + secret + " $HOME\"\n", true);
+        doctortest::writeFile(bin + "/claude", "#!/bin/sh\necho " + secret + "\n", true);
+        doctortest::writeFile(bin + "/bwrap", "#!/bin/sh\n", true);
+
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin));
+        env.set("ANTHROPIC_API_KEY", secret);
+        env.set("GITHUB_TOKEN", "ghp_SEEDEDSECRETTOKEN");
+        env.set("WAYLAND_DISPLAY", "wayland-SEEDEDSECRET");
+        env.set("QT_QPA_PLATFORM", "SEEDEDSECRET:x");
+        env.set("QSG_RHI_BACKEND", "SEEDEDSECRET");
+        env.set("CORTLAND_DAEMON_BUILD_ID", "0.1.5 " + secret);
+        env.unset("QT_QUICK_BACKEND");
+        Sandbox::setBwrapPathOverride(QString());
+
+        doctor::Options o;
+        o.home = home;
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+
+        // A daemon of another build whose build id carries the secret.
+        doctortest::FakeDaemon fake;
+        QVERIFY(fake.listen(o.daemonSocket, cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {},
+                                                                       QString::fromUtf8("/home/someone " + secret))));
+        QList<doctor::Check> checks = doctor::run(o);
+        QString report = doctor::format(checks);
+
+        // A daemon that refuses with a raw error naming a path and the secret.
+        QFile::remove(o.daemonSocket);
+        {
+            doctortest::FakeDaemon refusing;
+            QVERIFY(refusing.listen(o.daemonSocket,
+                                    cortlandd::encodeHelloAck(99, false, QString::fromUtf8(home.toUtf8() + " " + secret))));
+            report += doctor::format(doctor::run(o));
+        }
+
+        QVERIFY(!report.isEmpty());
+        QCOMPARE(doctortest::find(checks, "daemon.running")->status, doctor::Status::Warn);
+        QCOMPARE(doctortest::find(checks, "agent.claude.hooks")->status, doctor::Status::Ok);
+        for (const QString& leak : {QString("SEEDEDSECRET"), QString("SEEDPATHX"), QString("ghp_"), QString("sk-ant"),
+                                    home, dir.path(), QString("/home/"), QString("/tmp/")})
+            QVERIFY2(!report.contains(leak), qPrintable(leak + " leaked:\n" + report));
+        const QString user = qEnvironmentVariable("USER");
+        if (user.size() > 3) QVERIFY2(!report.contains(user), qPrintable(report));
+        // Values that don't pass the allowlist are named, not shown.
+        QVERIFY2(report.contains("build unrecognized"), qPrintable(report));
+        QVERIFY2(report.contains("QT_QPA_PLATFORM set"), qPrintable(report));
+        QCOMPARE(doctor::safeToken("2.47.1"), QString("2.47.1"));
+        QCOMPARE(doctor::safeToken("../etc"), QString("unrecognized"));
+        QCOMPARE(doctor::safeToken("a b"), QString("unrecognized"));
+        QCOMPARE(doctor::safeToken(QString(65, 'a')), QString("unrecognized"));
+    }
+
+    // The built binary, as `cortland doctor` with no display, in a scratch
+    // HOME: it answers quickly, opens nothing, starts no daemon and writes
+    // nothing.
+    void doctorHeadlessCommand() {
+        const QDir appDir(QCoreApplication::applicationDirPath());
+        QString gui;
+        for (const QString& c : {appDir.filePath("../cortland"), appDir.filePath("../../build/cortland")})
+            if (QFileInfo(QDir::cleanPath(c)).isExecutable()) {
+                gui = QDir::cleanPath(c);
+                break;
+            }
+        if (gui.isEmpty()) QSKIP("the cortland binary isn't built (bin/build)");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home");
+        const QString run = dir.filePath("run");
+        QVERIFY(QDir().mkpath(home) && QDir().mkpath(run));
+        QProcessEnvironment env;
+        env.insert("HOME", home);
+        env.insert("PATH", "/usr/bin:/bin");
+        env.insert("XDG_RUNTIME_DIR", run);
+        env.insert("XDG_CONFIG_HOME", home + "/.config");
+        env.insert("XDG_DATA_HOME", home + "/.local/share");
+        env.insert("XDG_STATE_HOME", home + "/.local/state");
+        env.insert("XDG_CACHE_HOME", home + "/.cache");
+        env.insert("ANTHROPIC_API_KEY", "sk-ant-SEEDEDSECRET");
+        // No DISPLAY, WAYLAND_DISPLAY or QT_QPA_PLATFORM: a GUI start would
+        // abort here, so a report means it never reached QGuiApplication.
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.setWorkingDirectory(home);
+        QElapsedTimer t;
+        t.start();
+        p.start(gui, {"doctor"});
+        QVERIFY(p.waitForStarted(5000));
+        QVERIFY2(p.waitForFinished(20000), "cortland doctor didn't finish in 20 s");
+        const QString out = QString::fromUtf8(p.readAllStandardOutput());
+        const QString err = QString::fromUtf8(p.readAllStandardError());
+        QCOMPARE(p.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(p.exitCode() == 0 || p.exitCode() == 1, qPrintable(out + err));
+        QVERIFY2(out.startsWith("Cortland doctor"), qPrintable(out + err));
+        QVERIFY2(out.contains("no display"), qPrintable(out));
+        QVERIFY2(out.contains("cortlandd") && out.contains("not running"), qPrintable(out));
+        QVERIFY2(!out.contains(dir.path()) && !out.contains("SEEDEDSECRET"), qPrintable(out));
+        QVERIFY2(t.elapsed() < 15000, qPrintable(QString::number(t.elapsed())));
+        // Nothing started or written: no daemon socket, no settings, no state.
+        QCOMPARE(QDir(home).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
+        QCOMPARE(QDir(run).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
+    }
+    // --- Preferences > About: diagnostics -----------------------------------------------
+    // The window's report is doctor's, run off the UI thread, once at a time,
+    // with the renderer the window shows. What Copy diagnostics copies is
+    // exactly that text: nothing seeded in HOME, the environment or the
+    // daemon's answer gets in. Optional pieces that aren't there are
+    // "optional", not failures.
+    void diagnosticsReportIsWhatIsCopied() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-SEEDPATHX-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home"), bin = dir.filePath("bin");
+        const QByteArray secret = "sk-ant-api03-SEEDEDSECRET0123456789";
+        doctortest::writeFile(home + "/.claude/settings.json", "{\"env\":{\"ANTHROPIC_API_KEY\":\"" + secret + "\"}}");
+        doctortest::writeFile(home + "/.config/cortland/config.toml", "[sandbox]\nenv = [\"TOKEN=" + secret + "\"]\n");
+        doctortest::writeFile(bin + "/git", "#!/bin/sh\necho 'git version 2.47.1'\n", true);
+        doctortest::writeFile(bin + "/claude", "#!/bin/sh\necho " + secret + "\n", true);
+        doctortest::writeFile(dir.filePath("cortlandd"), "#!/bin/sh\n", true);
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin));
+        env.set("ANTHROPIC_API_KEY", secret);
+        env.set("GITHUB_TOKEN", "ghp_SEEDEDSECRETTOKEN");
+        for (const char* v : {"QSG_RHI_BACKEND", "QT_QUICK_BACKEND", "CORTLAND_DAEMON_BIN", "HYPRLAND_INSTANCE_SIGNATURE"})
+            env.unset(v);
+        Sandbox::setBwrapPathOverride(QString());
+
+        doctor::Options o;
+        o.home = home;
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        // A daemon of another build whose id carries the secret and a path.
+        doctortest::FakeDaemon fake;
+        QVERIFY(fake.listen(o.daemonSocket, cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {},
+                                                                       QString::fromUtf8("/home/someone " + secret))));
+
+        Diagnostics d(o);
+        QCOMPARE(d.version(), QString::fromLatin1(doctor::kAppVersion));
+        QCOMPARE(d.buildId(), doctor::safeToken(cortlandd::buildId()));
+        QCOMPARE(d.installKind(), QString("build"));
+        QVERIFY(!d.copy());  // nothing to copy yet
+        QSignalSpy changed(&d, &Diagnostics::changed);
+        d.refresh();
+        d.refresh();  // ignored: one run at a time, nothing queued
+        QVERIFY(d.running());
+        QTRY_VERIFY_WITH_TIMEOUT(!d.running(), 15000);
+        QCOMPARE(changed.count(), 2);  // started, finished: one run
+
+        const QString report = d.report();
+        QVERIFY2(report.startsWith("Cortland doctor (read-only; nothing was changed)"), qPrintable(report));
+        QVERIFY2(report.contains(QStringLiteral("version %1, build %2").arg(d.version(), d.buildId())), qPrintable(report));
+        // Missing optional components are named as optional, not failures.
+        for (const char* row : {"GitHub CLI", "Sandbox", "Codex CLI", "Pi CLI"}) {
+            const QString line = report.section('\n', 0, -1).split('\n').filter(QString::fromLatin1(row)).value(0);
+            QVERIFY2(line.trimmed().startsWith("optional"), qPrintable(QString::fromLatin1(row) + ": " + line));
+        }
+        QVERIFY2(d.failures() == 0, qPrintable(report));
+        QVERIFY(d.warnings() >= 1);  // the other build's daemon
+        // No window yet: the renderer is doctor's "chosen when a window opens".
+        QVERIFY2(report.contains("chosen when a window opens"), qPrintable(report));
+        for (const QString& leak : {QString("SEEDEDSECRET"), QString("SEEDPATHX"), QString("ghp_"), QString("sk-ant"),
+                                    home, dir.path(), QString("/home/"), QString("/tmp/")})
+            QVERIFY2(!report.contains(leak), qPrintable(leak + " leaked:\n" + report));
+        const QString user = qEnvironmentVariable("USER");
+        if (user.size() > 3) QVERIFY2(!report.contains(user), qPrintable(report));
+
+        // Copy diagnostics: the clipboard holds exactly the report.
+        QSignalSpy copied(&d, &Diagnostics::copied);
+        QVERIFY(d.copy());
+        QCOMPARE(QGuiApplication::clipboard()->text(), report);
+        QCOMPARE(d.copies(), 1);
+        QCOMPARE(copied.count(), 1);
+
+        // The renderer row, once a window tells it: a fixed name, never raw.
+        const QList<doctor::Check> seen = Diagnostics::withRenderer(doctor::run(o), "opengl");
+        QCOMPARE(doctortest::find(seen, "display.renderer")->status, doctor::Status::Ok);
+        QCOMPARE(doctortest::find(seen, "display.renderer")->detail, QString("opengl (in use by this window)"));
+        QCOMPARE(doctortest::find(Diagnostics::withRenderer(doctor::run(o), "a b/../x"), "display.renderer")->detail,
+                 QString("unrecognized (in use by this window)"));
+        QVERIFY(Diagnostics::observedRenderer(nullptr).isEmpty());
+        QVERIFY(Diagnostics::observedRenderer(&d).isEmpty());
+        QCOMPARE(Diagnostics::installKindFor(true, "/usr/bin"), QString("appimage"));
+        QCOMPARE(Diagnostics::installKindFor(false, "/usr/bin/"), QString("package"));
+        QCOMPARE(Diagnostics::installKindFor(false, "/home/x/cortland/build"), QString("build"));
+    }
+
+    // Preferences > About in a window: reachable from the page list with the
+    // keyboard, shows the version, build id, renderer and the report, and
+    // Copy diagnostics (pressed with Space) copies exactly the text shown and
+    // says so. Every install.sh option the upgrade help names is one the
+    // installer takes. CORTLAND_ABOUT_SHOT_DIR saves screenshots.
+    void preferencesAboutShowsAndCopiesDiagnostics() {
+        static const bool registered = [] {
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (!msg.contains(QLatin1String("PreferencesDialog.qml"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-about-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home"), bin = dir.filePath("bin");
+        doctortest::writeFile(bin + "/git", "#!/bin/sh\necho 'git version 2.47.1'\n", true);
+        doctortest::writeFile(home + "/.claude/settings.json", "{\"env\":{\"ANTHROPIC_API_KEY\":\"sk-ant-SEEDEDSECRET\"}}");
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin));
+        env.set("ANTHROPIC_API_KEY", "sk-ant-SEEDEDSECRET");
+        for (const char* v : {"QSG_RHI_BACKEND", "QT_QUICK_BACKEND", "CORTLAND_DAEMON_BIN", "HYPRLAND_INSTANCE_SIGNATURE"})
+            env.unset(v);
+        Sandbox::setBwrapPathOverride(QString());
+        doctor::Options o;
+        o.home = home;
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        Diagnostics diagnostics(o);
+
+        const QString shots = qEnvironmentVariable("CORTLAND_ABOUT_SHOT_DIR");
+        if (!shots.isEmpty()) QDir().mkpath(shots);
+        AgentInstaller installer(home, dir.filePath("helpers"));
+        QTemporaryDir configDir, themeDir;
+        Config config(configDir.path() + "/config.toml");
+        write(themeDir.path() + "/theme/colors.toml",
+              "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+              "red = \"#f7768e\"\ngreen = \"#9ece6a\"\nyellow = \"#e0af68\"\nblue = \"#7aa2f7\"\n"
+              "muted = \"#565f89\"\nselection = \"#283457\"\n");
+        Theme theme(themeDir.path());
+        FakeIntegrations integrations;
+        QQmlPropertyMap stub;
+        stub.insert("ignored", QVariantList());
+        stub.insert("ignoredError", QString());
+
+        QQuickView window;
+        for (const char* n : {"riskCenter", "desktop", "automation", "daemonControl", "remoteHelper", "approvals"})
+            window.rootContext()->setContextProperty(n, &stub);
+        window.rootContext()->setContextProperty("agentInstaller", &installer);
+        window.rootContext()->setContextProperty("integrations", &integrations);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("diagnostics", &diagnostics);
+        const QUrl url("qrc:/AboutHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\nimport QtQuick.Controls.Material\n"
+                   "Rectangle { width: 900; height: 760; color: appTheme.background\n"
+                   "  Material.theme: appTheme.dark ? Material.Dark : Material.Light\n"
+                   "  Material.accent: appTheme.accent; Material.background: appTheme.surface\n"
+                   "  Material.foreground: appTheme.foreground\n"
+                   "  PreferencesDialog { objectName: \"prefs\"; page: 0 } }",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(900, 760);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        std::function<QQuickItem*(QQuickItem*, const QString&)> walk = [&](QQuickItem* in, const QString& name) -> QQuickItem* {
+            if (in->objectName() == name) return in;
+            for (QQuickItem* ch : in->childItems())
+                if (QQuickItem* hit = walk(ch, name)) return hit;
+            return nullptr;
+        };
+        auto item = [&](const QString& name) { return walk(window.contentItem(), name); };
+        QObject* prefs = root->findChild<QObject*>("prefs");
+        QVERIFY(prefs);
+        QMetaObject::invokeMethod(prefs, "open");
+        QTRY_VERIFY(prefs->property("opened").toBool());
+        QVERIFY(!diagnostics.running() && diagnostics.report().isEmpty());  // nothing runs off its page
+
+        // Keyboard: the page list takes focus, Up from General wraps to About.
+        const int aboutPage = prefs->property("aboutPage").toInt();
+        QQuickItem* nav = nullptr;
+        QTRY_VERIFY((nav = item("prefsNav-0")) != nullptr);
+        nav->forceActiveFocus(Qt::TabFocusReason);
+        QTRY_VERIFY(nav->hasActiveFocus());
+        QTest::keyClick(&window, Qt::Key_Up);
+        QTRY_COMPARE(prefs->property("page").toInt(), aboutPage);
+        QVERIFY(item(QStringLiteral("prefsNav-%1").arg(aboutPage))->hasActiveFocus());
+        QTest::keyClick(&window, Qt::Key_Down);
+        QTRY_COMPARE(prefs->property("page").toInt(), 0);
+        QTest::keyClick(&window, Qt::Key_Up);
+        QTRY_COMPARE(prefs->property("page").toInt(), aboutPage);
+
+        QTRY_VERIFY_WITH_TIMEOUT(!diagnostics.report().isEmpty() && !diagnostics.running(), 15000);
+        QQuickItem* preview = item("aboutReport");
+        QVERIFY(preview);
+        QCOMPARE(preview->property("text").toString(), diagnostics.report());
+        QVERIFY(!diagnostics.report().contains("SEEDEDSECRET") && !diagnostics.report().contains(dir.path()));
+        QCOMPARE(item("aboutVersion")->property("text").toString(),
+                 QStringLiteral("Cortland %1, build %2").arg(QString::fromLatin1(doctor::kAppVersion), diagnostics.buildId()));
+        QCOMPARE(item("aboutInstall")->property("text").toString(),
+                 QString("Installed as: a build directory or a copy made by hand"));
+        // The window has a scene graph: its renderer is observed and is what
+        // the report says, not "chosen when a window opens".
+        if (!diagnostics.renderer().isEmpty()) {
+            QCOMPARE(item("aboutRenderer")->property("text").toString(),
+                     QStringLiteral("Renderer: %1 (in use by this window)").arg(diagnostics.renderer()));
+            QVERIFY2(diagnostics.report().contains(diagnostics.renderer() + " (in use by this window)"),
+                     qPrintable(diagnostics.report()));
+        }
+        QVERIFY(!item("aboutCopied")->isVisible());
+        QTest::qWait(200);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-about.png"));
+
+        // Copy diagnostics from the keyboard.
+        QGuiApplication::clipboard()->setText("something else");
+        QQuickItem* copyButton = item("aboutCopy");
+        QVERIFY(copyButton && copyButton->isEnabled());
+        copyButton->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(&window, Qt::Key_Space);
+        QTRY_COMPARE(diagnostics.copies(), 1);
+        QCOMPARE(QGuiApplication::clipboard()->text(), preview->property("text").toString());
+        QTRY_VERIFY(item("aboutCopied")->isVisible());
+        QVERIFY2(item("aboutCopied")->property("text").toString().startsWith("Copied the report above"),
+                 qPrintable(item("aboutCopied")->property("text").toString()));
+        QTest::qWait(200);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-about-copied.png"));
+
+        // The upgrade help: every install.sh option it names is one the
+        // installer parses, and the help says the channel and the limits.
+        QFile installer_sh(QStringLiteral(CORTLAND_SOURCE_DIR "/install.sh"));
+        QVERIFY(installer_sh.open(QIODevice::ReadOnly));
+        const QString script = QString::fromUtf8(installer_sh.readAll());
+        QStringList commands;
+        std::function<void(QQuickItem*)> collect = [&](QQuickItem* in) {
+            const QString t = in->property("text").toString();
+            if (t.contains("install.sh |")) commands << t;
+            for (QQuickItem* ch : in->childItems()) collect(ch);
+        };
+        collect(window.contentItem());
+        commands.removeDuplicates();
+        QCOMPARE(commands.size(), 4);
+        static const QRegularExpression opt(QStringLiteral("(--[a-z]+)"));
+        QStringList options;
+        for (const QString& cmd : commands) {
+            QVERIFY2(cmd.startsWith("curl -fsSL https://cortland.app/install.sh | sh"), qPrintable(cmd));
+            QVERIFY2(script.contains("curl -fsSL https://cortland.app/install.sh | sh"), "installer's own usage line");
+            for (auto it = opt.globalMatch(cmd.section("| sh", 1)); it.hasNext();) options << it.next().captured(1);
+        }
+        options.removeDuplicates();
+        options.sort();
+        QCOMPARE(options, QStringList({"--appimage", "--version"}));
+        for (const QString& o : options)
+            QVERIFY2(script.contains("        " + o + ")"), qPrintable(o + " isn't an install.sh option"));
+        QVERIFY(script.contains("--uninstall)"));
+        QVERIFY(script.contains("is_arch() { [ \"$force_appimage\" = 0 ] && command -v pacman"));
+        const QString intro = item("aboutUpgradeIntro")->property("text").toString();
+        QVERIFY(intro.contains("Arch") && intro.contains("--appimage every time"));
+        QVERIFY(item("aboutSessions")->property("text").toString().contains("cortlandd"));
+        QVERIFY(item("aboutBackup")->property("text").toString().contains("~/.config/cortland"));
+        // So is the README's.
+        QFile readme(QStringLiteral(CORTLAND_SOURCE_DIR "/README.md"));
+        QVERIFY(readme.open(QIODevice::ReadOnly));
+        const QString readmeText = QString::fromUtf8(readme.readAll());
+        const QString upgrade = readmeText.section("### Upgrade and roll back", 1).section("\n### ", 0, 0);
+        QVERIFY(!upgrade.isEmpty());
+        // Its installer commands: what follows `sh -s --`, up to the code span's end.
+        static const QRegularExpression args(QStringLiteral("sh -s -- ([^`]*)`"));
+        int readmeCommands = 0;
+        for (auto it = args.globalMatch(upgrade); it.hasNext();) {
+            ++readmeCommands;
+            const QString line = it.next().captured(1);
+            for (auto o = opt.globalMatch(line); o.hasNext();) {
+                const QString name = o.next().captured(1);
+                QVERIFY2(script.contains("        " + name + ")"), qPrintable(name + " in the README isn't an install.sh option"));
+            }
+        }
+        QCOMPARE(readmeCommands, 3);
+        QVERIFY(upgrade.contains("curl -fsSL https://cortland.app/install.sh \\| sh"));
+
+        // The help, scrolled into view, for the screenshot.
+        if (!shots.isEmpty()) {
+            QQuickItem* backup = item("aboutBackup");
+            QObject* flick = nullptr;
+            for (QQuickItem* p = backup; p && !flick; p = p->parentItem())
+                if (p->inherits("QQuickFlickable")) flick = p;
+            if (flick) {
+                flick->setProperty("contentY", flick->property("contentHeight").toReal() - flick->property("height").toReal());
+                QTest::qWait(200);
+                QVERIFY(window.grabWindow().save(shots + "/preferences-about-upgrade.png"));
+                flick->setProperty("contentY", 520);
+                QTest::qWait(200);
+                QVERIFY(window.grabWindow().save(shots + "/preferences-about-upgrade-top.png"));
+            }
+        }
+    }
+
 };
 
 QTEST_MAIN(CortlandTests)

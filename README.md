@@ -698,6 +698,44 @@ Cortland refreshes installed hooks and skills at startup. Use
 **Preferences → Agents → Remove…** to preview removal before uninstalling.
 See the [Linux walkthrough](docs/linux-first-run.md) for details.
 
+### Upgrade and roll back
+
+Upgrade the way you installed, so you keep one copy. `install.sh` picks the
+channel itself: on Arch (pacman and makepkg found) it builds the Arch
+package, anywhere else (or with `--appimage`) it installs the AppImage. An
+AppImage install on Arch needs `--appimage` every time, or the next run adds
+the package beside it. **Preferences → About** shows which one you have.
+
+| | Upgrade to the latest | Roll back to a release |
+|---|---|---|
+| Arch package | `curl -fsSL https://cortland.app/install.sh \| sh` | `… \| sh -s -- --version vX.Y.Z` |
+| AppImage | `… \| sh -s -- --appimage` | `… \| sh -s -- --appimage --version vX.Y.Z` |
+| `bin/install` checkout | `git fetch --tags && git checkout vX.Y.Z`, then `bin/install` | the same, with the older tag |
+
+- **Arch:** `--version` builds that release's PKGBUILD. If the installer says
+  there's no PKGBUILD for it, that release can't be built as a package this
+  way.
+- **AppImage:** older builds in `~/.local/share/cortland/app/` are deleted
+  once nothing runs from them, so rolling back downloads that release again.
+- **Which version you have:** `cortland --version`, or `cortland doctor` and
+  **Preferences → About**, which add the build id.
+- **Sessions:** installing while Cortland is open is safe; quit and reopen it
+  to switch. On reopening, the new build takes over `cortlandd` and keeps
+  your panes. If the hand-over fails, Cortland keeps the running `cortlandd`
+  and `cortland doctor` reports it as a different build. A `cortlandd` from
+  before protocol v2 asks whether to keep or end its sessions. Rolling back
+  to a release with an older `cortlandd` protocol may not keep panes: finish
+  or save the work in them first.
+- **Back up first:** an older build may not understand settings a newer one
+  added. Settings are in `~/.config/cortland` and the saved layout in
+  `~/.local/state/cortland`; `--uninstall` keeps both, and agent hooks stay
+  in each agent's own settings.
+  `cp -a ~/.config/cortland ~/.config/cortland.bak` is enough for settings.
+
+Something wrong after an upgrade? **Preferences → About → Copy diagnostics**
+(or `cortland doctor`) gives a report that's safe to paste into an issue: no
+paths, names, keys or logs, and nothing is sent anywhere.
+
 ### Shipped skills
 
 - **`cortland-panes`** (always installed with an agent integration): teaches
@@ -774,7 +812,8 @@ launch):
 - **A global shortcut** to the agent needing you, as a line to add to your
   Hyprland bindings (Super+Shift+J, say). Cortland doesn't edit your config.
 - **Default terminal.** Makes Super+Return open Cortland, through
-  `~/.config/xdg-terminals.list`.
+  `~/.config/xdg-terminals.list`. It records the list first, and
+  **Restore …** undoes only Cortland's line, keeping your later edits.
 
 Off Omarchy, the same page offers a Waybar module (`cortland-ctl status
 --follow`) and the Hyprland shortcut where they apply.
