@@ -6801,6 +6801,8 @@ private slots:
     // real xdg-terminal-exec is found, and only the test home is written.
     void defaultTerminalMessageFitsTheDesktop() {
         QTemporaryDir home, bin;
+        QVERIFY(home.isValid());
+        QVERIFY(bin.isValid());
         const QByteArray path = qgetenv("PATH");
         qputenv("PATH", QFile::encodeName(bin.path()));
         const auto restore = qScopeGuard([path] { qputenv("PATH", path); });
