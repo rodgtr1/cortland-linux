@@ -11870,6 +11870,99 @@ private slots:
         if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-review.png")); }
     }
 
+    // A pass that isn't cleared (checks passed, then the branch moved):
+    // the Needs you card, the review box and the list line say
+    // checks_explain's headline and its Recheck, never "Checks pass", and
+    // its dot isn't green. A cleared pass still says "All checks pass."
+    void queueStalePassSaysWhy() {
+        const QString old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        auto passOn = [](const QString& revision) {
+            return QJsonObject{{"n", 1}, {"at", "2026-12-14T10:00:00Z"}, {"outcome", "pass"}, {"trigger", "report"},
+                               {"evidence", QJsonObject{{"revision", revision}}},
+                               {"checks", QJsonArray{QJsonObject{{"name", "app"}, {"state", "passed"}, {"duration_ms", 91000}}}}};
+        };
+        const QJsonObject item{{"id", "qstal"}, {"state", "review"}, {"checks", "pass"}, {"base", "main"}, {"base_commit", old},
+                               {"branch", "queue/qstal-moved"}};
+        const QJsonObject facts{{"head", head}, {"worktree", true}, {"dirty", QJsonArray{}}, {"worker_pane", true},
+                                {"builds_on", QJsonArray{}}};
+        const QJsonObject stale = queue::checksExplain(item, passOn(old), 1, facts);
+        QVERIFY(!stale.value("cleared").toBool());
+        const QString headline = stale.value("headline").toString();
+        QCOMPARE(headline, QString("Checks passed on an earlier commit"));
+
+        const QVariantMap row{{"id", "qstal"}, {"title", "Branch moved after its checks passed"}, {"state", "review"},
+                              {"status", "review"}, {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                              {"checks", "pass"}, {"meta", headline + " · +12 −3 · claude"},
+                              {"checks_explain", stale.toVariantMap()}, {"worktree", "/tmp/wt-qstal"}, {"base", "main"},
+                              {"pane", "p9"}};
+        FakeQueueModel::s_loose = {row};
+        FakeQueueModel::s_needs = {row};
+        FakeQueueModel::s_requestOk = true;
+        auto reset = qScopeGuard([] {
+            FakeQueueModel::s_loose.clear();
+            FakeQueueModel::s_needs.clear();
+            FakeQueueModel::s_requestOk = false;
+            FakeQueueModel::s_requests.clear();
+        });
+        const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        // The card: the headline, why, and Recheck.
+        QTRY_VERIFY(h.find("queueNeedsChecksWhy:qstal") && h.find("queueNeedsChecksWhy:qstal")->isVisible());
+        const QString why = h.find("queueNeedsChecksWhy:qstal")->property("text").toString();
+        QVERIFY2(why.contains(stale.value("reason").toString()), qPrintable(why));
+        QVERIFY2(why.contains("Next: Recheck"), qPrintable(why));
+        QVERIFY(h.find("queueNeedsMeta:qstal")->property("text").toString().startsWith(headline));
+        if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-stale-card.png")); }
+
+        // The list line and its tone.
+        QVariant line, tone, done, needs;
+        QMetaObject::invokeMethod(h.view, "checksLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, row));
+        QCOMPARE(line.toString(), headline);
+        QMetaObject::invokeMethod(h.view, "checksTone", Q_RETURN_ARG(QVariant, tone), Q_ARG(QVariant, row));
+        QVERIFY(tone.value<QColor>() != h.view->property("cDone").value<QColor>());
+        QCOMPARE(tone.value<QColor>(), h.view->property("cNeeds").value<QColor>());
+
+        // The review box: the headline, why and Recheck, without Check output.
+        const QVariantMap detail{{"id", "qstal"}, {"state", "review"}, {"spec", "Branch moved."}, {"checks", "pass"},
+                                 {"checks_explain", stale.toVariantMap()}, {"check_attempts", QVariantList{passOn(old).toVariantMap()}},
+                                 {"checks_results", QVariantList{QVariantMap{{"name", "app"}, {"state", "passed"}}}}};
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "qstal"), Q_ARG(QVariant, false));
+        h.view->setProperty("detail", detail);
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
+        QTRY_VERIFY(h.find("queueReviewCheckList")->isVisible());
+        QCOMPARE(h.find("queueReviewChecks")->property("text").toString().section("  ·  ", 0, 0), headline);
+        QQuickItem* list = h.find("queueReviewCheckList");
+        auto inList = [&](const char* name) -> QQuickItem* {
+            for (QQuickItem* q : list->findChildren<QQuickItem*>())
+                if (q->objectName() == QLatin1String(name)) return q;
+            return nullptr;
+        };
+        QTRY_VERIFY(inList("queueChecksRecheck") && inList("queueChecksRecheck")->isVisible());
+        QCOMPARE(inList("queueChecksReason")->property("text").toString(), stale.value("reason").toString());
+        if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-stale-review.png")); }
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(inList("queueChecksRecheck"), "clicked");
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("action").toString(), QString("queue_recheck"));
+
+        // Cleared: "All checks pass.", green, and no why under it.
+        const QJsonObject cleared = queue::checksExplain(item, passOn(head), 1, facts);
+        QVERIFY(cleared.value("cleared").toBool());
+        QVariantMap clearedRow = row;
+        clearedRow["checks_explain"] = cleared.toVariantMap();
+        QMetaObject::invokeMethod(h.view, "checksLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, clearedRow));
+        QCOMPARE(line.toString(), QString("All checks pass."));
+        QMetaObject::invokeMethod(h.view, "checksTone", Q_RETURN_ARG(QVariant, tone), Q_ARG(QVariant, clearedRow));
+        QCOMPARE(tone.value<QColor>(), h.view->property("cDone").value<QColor>());
+        QVariantMap d2 = detail;
+        d2["checks_explain"] = cleared.toVariantMap();
+        h.view->setProperty("detail", d2);  // the review box takes the drawer's explanation first
+        QTRY_VERIFY(!h.find("queueReviewCheckList")->isVisible());
+    }
+
     void queueDrawerShowsEvidence() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());

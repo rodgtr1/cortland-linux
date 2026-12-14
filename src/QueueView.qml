@@ -539,8 +539,16 @@ Rectangle {
         return ""
     }
     // The checks' result in a line, and its tone.
+    // A pass or failure that isn't cleared (a pass on an earlier commit,
+    // a failure) says why, as cortland-ctl queue why does (queueexplain.h).
+    function checksUnclear(item) {
+        const c = (item && item.checks) || ""
+        const e = item && item.checks_explain
+        return (c === "pass" || c === "fail") && !!e && !e.cleared && !!e.headline
+    }
     function checksLine(item) {
         const c = (item && item.checks) || ""
+        if (checksUnclear(item)) return item.checks_explain.headline
         if (c === "pass") return qsTr("All checks pass.")
         if (c === "none") return qsTr("No checks in this repo.")
         if (!c) return qsTr("Not checked yet.")
@@ -554,7 +562,8 @@ Rectangle {
     function reviewLine(item) {
         if (!item) return ""
         const c = item.checks || ""
-        const head = c === "pass" ? qsTr("Checks passed") : c === "none" ? qsTr("No checks") : ""
+        const head = checksUnclear(item) ? item.checks_explain.headline
+                   : c === "pass" ? qsTr("Checks passed") : c === "none" ? qsTr("No checks") : ""
         let tail = ""
         if (item.agent_review === "reviewing")
             tail = item.review_model ? qsTr("agent (%1) reviewing\u2026").arg(item.review_model) : qsTr("agent reviewing\u2026")
@@ -650,6 +659,8 @@ Rectangle {
     }
     function checksTone(item) {
         const c = (item && item.checks) || ""
+        // A pass that isn't cleared is never green.
+        if (c === "pass" && checksUnclear(item)) return cNeeds
         return c === "pass" ? cDone : c === "fail" ? cDanger : cSub
     }
 
@@ -1330,13 +1341,14 @@ Rectangle {
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)
                                 }
-                                // Failing checks: why, and the one next step, as the
-                                // drawer and cortland-ctl queue why say them.
+                                // Checks not cleared (failing, or a pass on an earlier
+                                // commit): why, and the one next step, as the drawer
+                                // and cortland-ctl queue why say them.
                                 Text {
                                     objectName: "queueNeedsChecksWhy:" + card.n.id
                                     readonly property var e: card.n.checks_explain || null
                                     width: parent.width
-                                    visible: !!e
+                                    visible: !!e && !e.cleared
                                     text: !e ? "" : (e.reason || "") + ((e.next || {}).action && e.next.action !== "none"
                                                     ? "\n" + qsTr("Next: %1").arg(e.next.label || e.next.text) : "")
                                     color: view.cText

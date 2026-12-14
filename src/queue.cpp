@@ -3257,12 +3257,15 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         if (r == QLatin1String("review")) {
             QStringList parts;
             const QString checks = str(o, "checks");
-            // Failing: why, in the words the drawer and cortland-ctl queue why
+            // Failing, or a pass that isn't cleared (it was for an earlier
+            // commit): why, in the words the drawer and cortland-ctl queue why
             // use (checks_explain), and the one thing to do next.
             const QJsonObject explain = o.value(QStringLiteral("checks_explain")).toObject();
-            const bool explained = checks == QLatin1String("fail") && !explain.isEmpty();
-            parts << (checks == QLatin1String("pass")   ? QStringLiteral("Checks pass")
-                      : explained                       ? explain.value(QStringLiteral("headline")).toString()
+            const bool explained = (checks == QLatin1String("fail") || checks == QLatin1String("pass")) &&
+                                   !explain.isEmpty() && !explain.value(QStringLiteral("cleared")).toBool() &&
+                                   !explain.value(QStringLiteral("headline")).toString().isEmpty();
+            parts << (explained                         ? explain.value(QStringLiteral("headline")).toString()
+                      : checks == QLatin1String("pass") ? QStringLiteral("Checks pass")
                       : checks == QLatin1String("fail") ? QStringLiteral("Checks failing")
                       : checks == QLatin1String("none") ? QStringLiteral("No checks")
                                                          : str(o, "reason"));
@@ -3271,7 +3274,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             // sign-off or feedback is the card's `signoff`.
             const QString verdict = verdictLabel(str(o, "verdict"));
             if (!verdict.isEmpty()) {
-                if (checks == QLatin1String("pass")) parts.first() = QStringLiteral("Checks passed");
+                if (checks == QLatin1String("pass") && !explained) parts.first() = QStringLiteral("Checks passed");
                 const QString model = str(o, "review_model");
                 parts << (model.isEmpty() ? QStringLiteral("reviewed by agent: %1").arg(verdict)
                                           : QStringLiteral("reviewed by agent (%1): %2").arg(model, verdict));

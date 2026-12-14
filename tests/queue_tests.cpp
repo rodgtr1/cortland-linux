@@ -2379,6 +2379,46 @@ private slots:
         QVERIFY(!card(failing).contains("signoff"));
     }
 
+    // A pass that isn't cleared (it was for an earlier commit; the branch
+    // moved since): the Needs you card says why, as checks_explain does,
+    // with its Recheck, never "Checks pass". A cleared pass stays green.
+    void panelView_stalePassSaysWhy() {
+        const QString old = QStringLiteral("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        const QString head = QStringLiteral("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        QJsonObject item{{"id", "qstal"}, {"title", "Moved"}, {"state", "review"}, {"checks", "pass"},
+                         {"base", "main"}, {"base_commit", old}, {"branch", "queue/qstal"}};
+        auto passOn = [](const QString& revision) {
+            return QJsonObject{{"n", 1}, {"at", "2026-12-14T10:00:00Z"}, {"outcome", "pass"}, {"trigger", "report"},
+                               {"evidence", QJsonObject{{"revision", revision}}},
+                               {"checks", QJsonArray{QJsonObject{{"name", "app"}, {"state", "passed"}, {"duration_ms", 1000}}}}};
+        };
+        const QJsonObject facts{{"head", head}, {"worktree", true}, {"dirty", QJsonArray{}}, {"worker_pane", true},
+                                {"builds_on", QJsonArray{}}};
+        const QJsonObject stale = checksExplain(item, passOn(old), 1, facts);
+        QVERIFY(!stale.value("cleared").toBool());
+        QCOMPARE(stale.value("headline").toString(), QStringLiteral("Checks passed on an earlier commit"));
+        QCOMPARE(stale.value("next").toObject().value("action").toString(), QStringLiteral("recheck"));
+        auto card = [](const QJsonObject& it) {
+            return panelView({it}, {}, 0, QStringLiteral("claude"))["needs"].toArray().first().toObject();
+        };
+        item["checks_explain"] = stale;
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed on an earlier commit · claude"));
+        QCOMPARE(card(item)["checks_explain"].toObject(), stale);
+        // With a verdict: still the headline, not "Checks passed".
+        item["verdict"] = "accept";
+        QCOMPARE(card(item)["meta"].toString(),
+                 QStringLiteral("Checks passed on an earlier commit · reviewed by agent: approved · claude"));
+        item.remove("verdict");
+        // Cleared (a pass of the branch as it is): "Checks pass", no why.
+        const QJsonObject cleared = checksExplain(item, passOn(head), 1, facts);
+        QVERIFY(cleared.value("cleared").toBool());
+        item["checks_explain"] = cleared;
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks pass · claude"));
+        // No explanation at all (an older cortlandd): as before.
+        item.remove("checks_explain");
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks pass · claude"));
+    }
+
     void agentMay_onlyDraftsAndReads() {
         for (const char* a : {"queue_add", "queue_propose", "queue_list", "queue_show", "queue_status"})
             QVERIFY(agentMay(QLatin1String(a)));

@@ -225,11 +225,13 @@ Item {
                             onTapped: box.showOutput = !box.showOutput
                         }
                     }
-                    // Failing: why, and the next step (queueexplain.h), with
-                    // each check; Check output adds what each printed.
+                    // Failing, or a pass that isn't cleared: why, and the
+                    // next step (queueexplain.h), with each check; Check
+                    // output adds what each printed.
                     QueueChecks {
                         objectName: "queueReviewCheckList"
-                        visible: box.showOutput || (box.it.checks === "fail" && !!explain)
+                        visible: box.showOutput || ((box.it.checks === "fail" || box.it.checks === "pass")
+                                                    && !!explain && !explain.cleared)
                         width: parent.width
                         qv: box.v
                         item: box.it
