@@ -2011,11 +2011,15 @@ BaseOwner baseOwner(const QString& base, const QList<Item>& items, const StackLo
         }
         return o;
     }
-    // A loose item, or a loose item's fix: the loose item's card and PR.
+    // A loose item, or a loose item's fix at any depth: the loose item's card
+    // and PR (looseRootOf walks the whole chain). A fix outside any chain
+    // (dropped, or under a dropped fix) falls back to what it directly fixes.
     const Item* root = owner;
-    if (!owner->fixOf.isEmpty())
+    const QString rootId = looseRootOf(*owner, items);
+    const QString parent = !rootId.isEmpty() ? rootId : owner->fixOf;
+    if (!parent.isEmpty() && parent != owner->id)
         for (const Item& it : items)
-            if (it.id == owner->fixOf && it.stack.isEmpty()) root = &it;
+            if (it.id == parent && it.stack.isEmpty()) root = &it;
     o.title = root->title;
     o.prBranch = root->prBranch;
     return o;

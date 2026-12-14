@@ -3315,6 +3315,35 @@ private slots:
         QCOMPARE(baseOwner(QStringLiteral("queue/qlf"), items, stacks).title, QStringLiteral("Loose one"));
         QCOMPARE(baseOwner(QStringLiteral("queue/qlf"), items, stacks).prBranch, QStringLiteral("queue/qlf"));
         QVERIFY(baseOwner(QStringLiteral("feature"), items, stacks).id.isEmpty());
+        {
+            // A fix of a fix (at any depth): still the loose item's card and PR,
+            // not the middle fix's title and empty PR branch.
+            Item lf2 = make(QStringLiteral("qlf2"), State::Done, {}, QStringLiteral("queue/qlf2"));
+            lf2.fixOf = QStringLiteral("qlf");
+            lf2.title = QStringLiteral("Fix the fix");
+            Item lf3 = make(QStringLiteral("qlf3"), State::Review, {}, QStringLiteral("queue/qlf3"));
+            lf3.fixOf = QStringLiteral("qlf2");
+            QList<Item> nested{p, l, lf, lf2, lf3};
+            BaseOwner n = baseOwner(QStringLiteral("queue/qlf2"), nested, stacks);
+            QCOMPARE(n.id, QStringLiteral("qlf2"));
+            QCOMPARE(n.title, QStringLiteral("Loose one"));
+            QCOMPARE(n.prBranch, QStringLiteral("queue/qlf"));
+            n = baseOwner(QStringLiteral("queue/qlf3"), nested, stacks);
+            QCOMPARE(n.id, QStringLiteral("qlf3"));
+            QCOMPARE(n.title, QStringLiteral("Loose one"));
+            QCOMPARE(n.prBranch, QStringLiteral("queue/qlf"));
+            // A dropped fix is out of the chain: what it directly fixes, as before.
+            nested[3].state = State::Dropped;
+            n = baseOwner(QStringLiteral("queue/qlf2"), nested, stacks);
+            QCOMPARE(n.title, QStringLiteral("Fix it"));
+            QVERIFY(n.prBranch.isEmpty());
+            // A fix of a phase in a stack: no loose root; its own.
+            Item sf = make(QStringLiteral("qsf"), State::Done, {}, QStringLiteral("queue/qsf"));
+            sf.fixOf = QStringLiteral("qp");
+            sf.title = QStringLiteral("Fix a phase");
+            n = baseOwner(QStringLiteral("queue/qsf"), {p, sf}, stacks);
+            QCOMPARE(n.title, QStringLiteral("Fix a phase"));
+        }
 
         BaseFacts f;
         QCOMPARE(prOnto(QStringLiteral("main"), "main", {}, f).onto, QStringLiteral("main"));  // always counts

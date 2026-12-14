@@ -6793,6 +6793,129 @@ private slots:
     // for which branches exist (locally and on origin), and no behind for
     // done items, however many pile up. Active items and Ready for PR cards
     // still say how far behind they are; queue_show still does for any item.
+    // loose_ready: accepting or dropping anywhere in a loose item's fix chain
+    // tells you when its card is ready at a new commit, named for the loose
+    // item; not while a fix is still in line, not when the card is dismissed
+    // at that commit, and not when its PR already has that commit.
+    void queueLooseReadyNotifiesAcrossFixChain() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto S = [](const char* s) { return QString::fromLatin1(s); };
+        QList<QJsonObject> events;
+        QObject::connect(&q.win, &DaemonControlClient::stateEvent, &q.window->context, [&](const QJsonObject& e) {
+            if (e.value(S("needs")).toObject().value(S("kind")).toString() == QLatin1String("loose_ready"))
+                events << e.value(S("needs")).toObject();
+        });
+        auto ipc = [&](const char* action, const QString& id) {
+            return q.rig.ipc({{S("action"), S(action)}, {S("id"), id}, {S("cwd"), q.root}});
+        };
+        // Long enough for the background default-branch lookup to have run.
+        auto none = [&](int had) {
+            QTest::qWait(600);
+            return events.size() == had;
+        };
+        const QString tree = QString::fromUtf8(q.rig.git({S("rev-parse"), S("main^{tree}")})).trimmed();
+        auto branchAt = [&](const QString& name, const QString& parent) {
+            const QString c =
+                QString::fromUtf8(q.rig.git({S("commit-tree"), tree, S("-p"), parent, S("-m"), name})).trimmed();
+            q.rig.git({S("branch"), name, c});
+            return c;
+        };
+        const QString c0 = branchAt(S("queue/qroot-x"), S("main"));
+        const QString c1 = branchAt(S("queue/qfixa-x"), c0);
+        const QString c2 = branchAt(S("queue/qfixb-x"), c1);
+        branchAt(S("queue/qfixx-x"), c1);
+        auto item = [&](const char* id, queue::State s, const QString& fixOf, const QString& branch, const QString& base) {
+            queue::Item it;
+            it.id = S(id);
+            it.title = S("Fix ") + it.id;
+            it.state = s;
+            it.fixOf = fixOf;
+            if (!fixOf.isEmpty()) it.after = {fixOf};
+            it.branch = branch;
+            it.base = base;
+            return it;
+        };
+        queue::Item root = item("qroot", queue::State::Done, {}, S("queue/qroot-x"), S("main"));
+        root.title = S("Install lifecycle");
+        root.acceptedBy = S("you");
+        root.acceptedCommit = c0;
+        queue::Item fa = item("qfixa", queue::State::Done, S("qroot"), S("queue/qfixa-x"), S("queue/qroot-x"));
+        fa.acceptedBy = S("you");
+        fa.acceptedCommit = c1;
+        for (const queue::Item& it :
+             {root, fa, item("qfixb", queue::State::Review, S("qfixa"), S("queue/qfixb-x"), S("queue/qfixa-x")),
+              item("qfixx", queue::State::Review, S("qfixa"), S("queue/qfixx-x"), S("queue/qfixa-x"))})
+            QVERIFY(queue::saveItem(q.qdir, it));
+
+        // Accepting the nested fix while a sibling is still in line: the card
+        // is held, so nothing to tell.
+        QVERIFY(ipc("queue_accept", S("qfixb")).value(S("ok")).toBool());
+        QTRY_COMPARE(queue::loadItem(q.qdir, S("qfixb"))->acceptedCommit, c2);
+        QVERIFY(none(0));
+
+        // Dropping that sibling frees the card: one event, for the loose item,
+        // on the nested fix's commit.
+        QVERIFY(ipc("queue_drop", S("qfixx")).value(S("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(events.size(), 1, 5000);
+        QJsonObject e = events.last();
+        QCOMPARE(e.value(S("id")).toString(), S("qroot"));
+        QCOMPARE(e.value(S("title")).toString(), S("Install lifecycle"));
+        QCOMPARE(e.value(S("branch")).toString(), S("queue/qfixb-x"));
+        QCOMPARE(e.value(S("commit")).toString(), c2);
+        QVERIFY(e.value(S("pr_url")).toString().isEmpty());
+        QVERIFY(none(1));  // one event, not one per fix
+
+        // Accepting a fix three deep: a new commit, another event.
+        const QString c3 = branchAt(S("queue/qfixd-x"), c2);
+        QVERIFY(queue::saveItem(q.qdir, item("qfixd", queue::State::Review, S("qfixb"), S("queue/qfixd-x"), S("queue/qfixb-x"))));
+        QVERIFY(ipc("queue_accept", S("qfixd")).value(S("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(events.size(), 2, 5000);
+        e = events.last();
+        QCOMPARE(e.value(S("id")).toString(), S("qroot"));
+        QCOMPARE(e.value(S("branch")).toString(), S("queue/qfixd-x"));
+        QCOMPARE(e.value(S("commit")).toString(), c3);
+
+        // Dismissed at that branch and commit: dropping a fix in line leaves
+        // the card ready there, but dismissed, so nothing to tell.
+        auto rec = *queue::loadItem(q.qdir, S("qroot"));
+        rec.prDismissed = S("queue/qfixd-x");
+        rec.prDismissedCommit = c3;
+        QVERIFY(queue::saveItem(q.qdir, rec));
+        branchAt(S("queue/qfixe-x"), c3);
+        QVERIFY(queue::saveItem(q.qdir, item("qfixe", queue::State::Review, S("qfixd"), S("queue/qfixe-x"), S("queue/qfixd-x"))));
+        QVERIFY(ipc("queue_drop", S("qfixe")).value(S("ok")).toBool());
+        QVERIFY(none(2));
+
+        // Already current on its PR (published at that commit): nothing.
+        rec = *queue::loadItem(q.qdir, S("qroot"));
+        rec.prDismissed.clear();
+        rec.prDismissedCommit.clear();
+        rec.prUrl = S("https://github.com/o/r/pull/56");
+        rec.prBranch = S("queue/qfixa-x");
+        rec.prPushed = S("queue/qfixd-x");
+        rec.publishedCommit = c3;
+        QVERIFY(queue::saveItem(q.qdir, rec));
+        branchAt(S("queue/qfixf-x"), c3);
+        QVERIFY(queue::saveItem(q.qdir, item("qfixf", queue::State::Review, S("qfixd"), S("queue/qfixf-x"), S("queue/qfixd-x"))));
+        QVERIFY(ipc("queue_drop", S("qfixf")).value(S("ok")).toBool());
+        QVERIFY(none(2));
+
+        // A fix accepted past the published commit: Push to PR, told.
+        const QString c5 = branchAt(S("queue/qfixg-x"), c3);
+        QVERIFY(queue::saveItem(q.qdir, item("qfixg", queue::State::Review, S("qfixd"), S("queue/qfixg-x"), S("queue/qfixd-x"))));
+        QVERIFY(ipc("queue_accept", S("qfixg")).value(S("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(events.size(), 3, 5000);
+        e = events.last();
+        QCOMPARE(e.value(S("id")).toString(), S("qroot"));
+        QCOMPARE(e.value(S("commit")).toString(), c5);
+        QCOMPARE(e.value(S("pr_url")).toString(), S("https://github.com/o/r/pull/56"));
+        QVERIFY2(e.value(S("reason")).toString().contains(S("Push to PR moves it to ") + c5.left(7)),
+                 qPrintable(e.value(S("reason")).toString()));
+        QVERIFY(none(3));
+    }
+
     void queueListBatchesGitAndSkipsDoneBehind() {
         QueueTabRig q;
         wire(q.rig);
