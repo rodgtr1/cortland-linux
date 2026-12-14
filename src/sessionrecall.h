@@ -348,7 +348,7 @@ enum class Role { User, Assistant, Tool };
 struct Turn {
     Role role = Role::User;
     QString text;
-    QDateTime when;  // set by tail() only
+    QDateTime when{};  // set by tail() only
     bool operator==(const Turn&) const = default;
 };
 
