@@ -252,7 +252,11 @@ bool Integrations::makeDefaultTerminal() {
         return false;
     }
     refresh();
-    setResult({}, tr("Cortland is the default terminal. Omarchy's Super+Return now opens it."));
+    // Super+Return is Omarchy's binding; elsewhere only xdg-terminal-exec is
+    // known to follow the list.
+    setResult({}, m_omarchyShell
+                      ? tr("Cortland is the default terminal. Omarchy's Super+Return now opens it.")
+                      : tr("Cortland is the default terminal. Anything that opens a terminal through xdg-terminal-exec now opens it."));
     return true;
 }
 
