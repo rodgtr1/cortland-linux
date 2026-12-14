@@ -199,9 +199,21 @@ agent_hooks_note() {
 
 uninstall_arch() {
     if pacman -Qq cortland >/dev/null 2>&1; then
+        # Preferences → Agents → Install (and the hook refresh at every
+        # start) copies the package's helpers into ~/.local/bin. Decide which
+        # are those copies now, while the package's own are there to compare.
+        PKG_FILES="$(pacman -Qlq cortland 2>/dev/null || true)"
+        sort_helpers
         step "Removing the cortland package (sudo pacman -R cortland)"
         stop_daemon /usr/bin/cortlandd
         tty_in sudo pacman -R $noconfirm cortland
+        PKG_FILES=""
+        if pacman -Qq cortland >/dev/null 2>&1; then
+            say "The cortland package is still installed; helpers in $BIN left as they are."
+            return 0
+        fi
+        # With an AppImage install too, uninstall_appimage reports what stays.
+        if [ -d "$APPS" ]; then remove_helpers quiet; else remove_helpers; fi
     else
         say "The cortland package isn't installed."
     fi
@@ -301,6 +313,62 @@ stop_daemon() {
     done
 }
 
+# --------------------------------------------- helpers in ~/.local/bin ---
+# The app copies its helpers into ~/.local/bin at every start (install.sh
+# links them until then). v0.1.x builds also put cortland-mcp there, which
+# no release ships any more. Uninstall removes only the ones Cortland wrote.
+OLD_HELPERS="cortland-mcp"
+PKG_FILES=""
+HELPERS_OURS=""
+HELPERS_KEPT=""
+HELPERS_SEEN=""
+
+# True if ~/.local/bin/$1 is Cortland's: a link into its folders, or a file
+# byte-identical to a copy in them, or (Arch) to the package's, listed in
+# PKG_FILES by uninstall_arch before pacman -R.
+cortland_wrote() { # helper name
+    _f="$BIN/$1"
+    if [ -L "$_f" ]; then
+        case "$(readlink "$_f")" in "$ROOT"/*) return 0 ;; esac
+        return 1
+    fi
+    [ -f "$_f" ] || return 1
+    for _r in "$ROOT"/runtime/*/"$1" "$APPS"/*/usr/bin/"$1"; do
+        [ -f "$_r" ] && cmp -s "$_f" "$_r" && return 0
+    done
+    _r="$(printf '%s\n' "$PKG_FILES" | grep -x ".*/bin/$1" | head -n1)"
+    [ -n "$_r" ] && [ -f "$_r" ] && cmp -s "$_f" "$_r"
+}
+
+# Splits the helpers present in ~/.local/bin into HELPERS_OURS and
+# HELPERS_KEPT. A cortland-mcp no release has a copy of left to compare
+# with counts as Cortland's when it's a plain file beside helpers that are.
+sort_helpers() {
+    HELPERS_OURS=""; HELPERS_KEPT=""
+    for h in $HELPERS $OLD_HELPERS; do
+        [ -e "$BIN/$h" ] || [ -L "$BIN/$h" ] || continue
+        if cortland_wrote "$h"; then
+            HELPERS_OURS="$HELPERS_OURS $h"
+            case " $HELPERS " in *" $h "*) HELPERS_SEEN=1 ;; esac
+        elif [ "$h" = cortland-mcp ] && [ -n "$HELPERS_SEEN" ] && [ -f "$BIN/$h" ] && [ ! -L "$BIN/$h" ]; then
+            HELPERS_OURS="$HELPERS_OURS $h"
+        else
+            HELPERS_KEPT="$HELPERS_KEPT $h"
+        fi
+    done
+}
+
+# Removes HELPERS_OURS; says which stay (unless "quiet": another pass will).
+remove_helpers() {
+    for h in $HELPERS_OURS; do rm -f "$BIN/$h"; done
+    [ -n "$HELPERS_OURS" ] && say "    removed from $BIN:$HELPERS_OURS"
+    [ "${1:-}" = quiet ] && return 0
+    for h in $HELPERS_KEPT; do
+        say "    kept $BIN/$h: not a copy or link Cortland made (delete it yourself if you don't use it)"
+    done
+    return 0
+}
+
 uninstall_appimage() {
     if [ ! -d "$APPS" ] && [ ! -e "$BIN/cortland" ]; then
         say "No Cortland AppImage install found in $ROOT."
@@ -309,16 +377,9 @@ uninstall_appimage() {
     step "Removing Cortland from $ROOT, $BIN, the launcher and icons"
     stop_daemon "$ROOT/runtime/current/cortlandd" "$APPS/current/usr/bin/cortlandd"
     if grep -q "install.sh" "$BIN/cortland" 2>/dev/null; then rm -f "$BIN/cortland"; fi
-    for h in $HELPERS; do
-        # Only the helpers Cortland put there: links into its folders, or
-        # copies of the bundled ones.
-        f="$BIN/$h"
-        if [ -L "$f" ]; then
-            case "$(readlink "$f")" in "$ROOT"/*) rm -f "$f" ;; esac
-        elif [ -f "$f" ] && [ -f "$ROOT/runtime/current/$h" ] && cmp -s "$f" "$ROOT/runtime/current/$h"; then
-            rm -f "$f"
-        fi
-    done
+    # Before the folders go: they're what the helpers are compared with.
+    sort_helpers
+    remove_helpers
     rm -rf "$APPS" "$ROOT/runtime"
     rm -f "$DESKTOP" "$ICON"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(dirname "$DESKTOP")" 2>/dev/null || true

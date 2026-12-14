@@ -110,15 +110,22 @@ EOF
 echo "sudo \$*" >>"$T/log/sudo.log"
 exec "\$@"
 EOF
-    # pacman: a one-package database in $T/pacman.
+    # pacman: a one-package database in $T/pacman. The package's files are
+    # under $T/pkgroot (its usr/bin helpers, so uninstall can compare copies
+    # with them); -Qlq lists them by their $T/pkgroot path, not /usr/bin.
     cat >"$T/bin/pacman" <<EOF
 #!/bin/sh
 DB="$T/pacman"
+PKGROOT="$T/pkgroot"
 echo "pacman \$*" >>"$T/log/pacman.log"
 case "\$1" in
     -Qq) [ -f "\$DB/\$2" ] ;;
-    -R) for a; do case "\$a" in -*) ;; *) [ "\$a" = -R ] || rm -f "\$DB/\$a" ;; esac; done ;;
-    -U) mkdir -p "\$DB"; cp "\$2" "\$DB/cortland" ;;
+    -Qlq) [ -f "\$DB/\$2" ] && find "\$PKGROOT" -type f | sort ;;
+    -R) for a; do case "\$a" in -*) ;; *) [ "\$a" = -R ] || { rm -f "\$DB/\$a"; rm -rf "\$PKGROOT"; } ;; esac; done ;;
+    -U) mkdir -p "\$DB" "\$PKGROOT/usr/bin"; cp "\$2" "\$DB/cortland"
+        for h in cortland cortlandd cortland-ctl cortland-agent-status cortland-telemetry; do
+            printf '#!/bin/sh\\n# package %s, %s\\n' "\$h" "\$(cat "\$2")" >"\$PKGROOT/usr/bin/\$h"
+        done ;;
     *) exit 1 ;;
 esac
 EOF
