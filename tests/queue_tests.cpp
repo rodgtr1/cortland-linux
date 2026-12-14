@@ -3691,6 +3691,42 @@ private slots:
         // A merge commit this repository lacks: unknown.
         QCOMPARE(status(view(mergedPr(gone))), QStringLiteral("unknown/resolve"));
 
+        // Closed or merged, its head branch still on origin (and holding
+        // everything): that's no longer on a PR, so nothing is hidden.
+        auto reasonOf = [](const QJsonObject& vv) { return vv.value("reason").toString(); };
+        auto inOf = [](const QJsonObject& vv, int i) {
+            return vv.value("items").toArray()[i].toObject().value("in").toString();
+        };
+        fa = openPr(f);
+        fa.pr.state = QStringLiteral("CLOSED");
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("closed/resolve"));
+        QCOMPARE(inOf(v, 0), QStringLiteral("no"));
+        QCOMPARE(inOf(v, 1), QStringLiteral("no"));
+        QCOMPARE(outstandingIds(v), (QStringList{lone.id, fix.id}));
+        QVERIFY2(reasonOf(v).contains(QStringLiteral("closed without merging: qlone, qlfix isn't merged")), qPrintable(reasonOf(v)));
+        // Squash-merged without proof, the branch still on origin.
+        fa = mergedPr(QString());
+        fa.heads.heads.insert(lone.branch, f);
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(outstandingIds(v), (QStringList{lone.id, fix.id}));
+        QVERIFY2(reasonOf(v).contains(QStringLiteral("whether qlone, qlfix is in it")), qPrintable(reasonOf(v)));
+        // Merged before the late fix, the branch on origin moved on to it.
+        fa = mergedPr(a);
+        fa.heads.heads.insert(lone.branch, f);
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(inOf(v, 1), QStringLiteral("no"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+        QVERIFY2(reasonOf(v).contains(QStringLiteral("merged without qlfix")), qPrintable(reasonOf(v)));
+        // And with origin not answering: the record doesn't count either.
+        fa = mergedPr(a);
+        fa.heads = {};
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+
         // A late fix still running after the merge: in progress, listed.
         Item late = make(QStringLiteral("qlate"), State::Running, {}, QStringLiteral("queue/qlate-l"));
         late.fixOf = fix.id;  // a fix of the fix: still the loose item's

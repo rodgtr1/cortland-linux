@@ -2358,6 +2358,9 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                                      ? f.pr.headRefOid
                                      : QString();
     const bool headFresh = hasPr && originState == QLatin1String("fresh");
+    // A PR GitHub says is closed or merged holds nothing any more by being
+    // on origin or published: only merged proof counts for it.
+    const bool prOpen = hasPr && (githubState != QLatin1String("fresh") || f.pr.state == QLatin1String("OPEN"));
     auto anyHas = [&](const QString& c, const QStringList& targets) -> std::optional<bool> {
         bool unknown = false;
         for (const QString& t : targets) {
@@ -2410,9 +2413,9 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             } else if (!prMergedHead.isEmpty() && yes(contains(c, prMergedHead))) {
                 where = QStringLiteral("merged");
                 why = QStringLiteral("in %1, merged").arg(number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("the PR"));
-            } else if (headFresh && !remoteHead.isEmpty() && yes(contains(c, remoteHead))) {
+            } else if (prOpen && headFresh && !remoteHead.isEmpty() && yes(contains(c, remoteHead))) {
                 where = QStringLiteral("on_pr");
-            } else if (hasPr && !headFresh && contains(c, u.publishedCommit).value_or(false)) {
+            } else if (prOpen && !headFresh && contains(c, u.publishedCommit).value_or(false)) {
                 where = QStringLiteral("published");
                 why = QStringLiteral("by Cortland's record; origin not checked since");
             } else if (unknown) {
