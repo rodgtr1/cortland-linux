@@ -13,6 +13,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QStandardPaths>
 
 namespace {
 
@@ -83,10 +84,77 @@ bool AgentInstaller::installed(const QString& agent) const {
     return false;
 }
 
+QString AgentInstaller::command(const QString& agent) {
+    return agentIds().contains(agent) ? agent : QString();
+}
+
+QString AgentInstaller::executable(const QString& agent) const {
+    const QString cmd = command(agent);
+    // A PATH lookup only (an executable file of that name): nothing is run,
+    // so nothing here can tell whether the agent is signed in.
+    return cmd.isEmpty() ? QString() : QStandardPaths::findExecutable(cmd);
+}
+
+QString AgentInstaller::configDirectory(const QString& agent) {
+    if (agent == "claude") return "~/.claude";
+    if (agent == "codex") return "~/.codex";
+    if (agent == "pi") return "~/.pi";
+    if (agent == "agy") return "~/.gemini/antigravity-cli";
+    return {};
+}
+
+QString AgentInstaller::status(const QString& agent) const {
+    const bool cli = onPath(agent), config = detected(agent), hooks = installed(agent);
+    if (!cli) return config || hooks ? "stale" : "missing";
+    if (hooks) return "connected";
+    return config ? "ready" : "neverLaunched";
+}
+
+QString AgentInstaller::guidance(const QString& agent) const {
+    QString name = agent;
+    for (const AgentInfo& a : kAgents)
+        if (agent == QLatin1String(a.id)) name = QString::fromLatin1(a.name);
+    const QString cmd = command(agent), dir = configDirectory(agent);
+    const QString s = status(agent);
+    if (s == "missing")
+        return tr("%1 isn't installed: there's no %2 command on PATH and no %3. Install it, run %2 once, then check again.")
+            .arg(name, cmd, dir);
+    if (s == "neverLaunched")
+        return tr("%1 is installed (%2) but hasn't run here yet, so %3 doesn't exist. Run %4 once in a terminal "
+                  "(signing in can wait), then check again.")
+            .arg(name, executable(agent), dir, cmd);
+    if (s == "ready")
+        return tr("Found %1 and its settings in %2. Installing adds Cortland's hooks there.").arg(cmd, dir);
+    if (s == "connected")
+        return tr("Cortland's hooks are installed. Sessions started from now on report to Cortland.");
+    if (s == "stale" && installed(agent))
+        return tr("Cortland's hooks are installed, but there's no %1 command on PATH. If you uninstalled %2, %3 is "
+                  "left over and the hooks do nothing. If it's installed somewhere else, add that folder to PATH "
+                  "so new panes can start it.")
+            .arg(cmd, name, dir);
+    if (s == "stale")
+        return tr("%1 exists, but there's no %2 command on PATH: it may be left over from an uninstall. If %3 is "
+                  "installed somewhere else, you can still install the hooks; add its folder to PATH so new panes "
+                  "can start it.")
+            .arg(dir, cmd, name);
+    return {};
+}
+
 QVariantList AgentInstaller::agents() const {
     QVariantList out;
-    for (const AgentInfo& a : kAgents)
-        out << QVariantMap{{"id", a.id}, {"name", a.name}, {"detected", detected(a.id)}, {"installed", installed(a.id)}};
+    for (const AgentInfo& a : kAgents) {
+        const QString exe = executable(a.id);
+        out << QVariantMap{{"id", a.id},
+                           {"name", a.name},
+                           {"command", command(a.id)},
+                           {"detected", detected(a.id)},
+                           {"installed", installed(a.id)},
+                           {"onPath", !exe.isEmpty()},
+                           {"executable", exe},
+                           {"configDir", configDirectory(a.id)},
+                           {"status", status(a.id)},
+                           {"guidance", guidance(a.id)}};
+    }
     return out;
 }
 

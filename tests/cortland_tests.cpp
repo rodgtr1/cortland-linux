@@ -82,6 +82,7 @@
 #include <QLocalSocket>
 #include "sizeclaim.h"
 #include <QQmlPropertyMap>
+#include <QJSValue>
 #include <QRegularExpression>
 #include <QQuickView>
 #include <QDesktopServices>
@@ -196,6 +197,21 @@ class FakeOllamaModels : public QObject {
 public:
     bool available() const { return false; }
     QStringList models() const { return {}; }
+    Q_INVOKABLE void refresh() {}
+};
+
+// First run's `integrations`: no desktop pieces here, so no Desktop step.
+class FakeIntegrations : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool anyAvailable READ no CONSTANT)
+    Q_PROPERTY(bool omarchyShell READ no CONSTANT)
+    Q_PROPERTY(bool barWidgetInstalled READ no CONSTANT)
+    Q_PROPERTY(bool waybar READ no CONSTANT)
+    Q_PROPERTY(bool hyprland READ no CONSTANT)
+    Q_PROPERTY(bool terminalChooser READ no CONSTANT)
+    Q_PROPERTY(bool isDefaultTerminal READ no CONSTANT)
+public:
+    bool no() const { return false; }
     Q_INVOKABLE void refresh() {}
 };
 
@@ -5209,6 +5225,289 @@ private slots:
         QVERIFY(installer.install("claude"));
         QVERIFY(installer.lastError().isEmpty());
         QVERIFY(installer.installed("claude"));
+    }
+
+    // Three facts, kept apart: the CLI on PATH, the settings folder and
+    // Cortland's hooks. Every combination for Claude, on a temporary PATH
+    // of fake CLIs that leave a mark if anything runs them; agy's hooks
+    // without its folder; a non-executable file that only has the name.
+    // detected() and installed() mean what they did whatever PATH holds,
+    // and Install still works for a CLI that isn't on PATH.
+    void installerSeparatesCliSettingsAndHooks() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers", bin = dir.path() + "/bin",
+                      elsewhere = dir.path() + "/elsewhere";
+        for (const QString& d : {home, helpers, bin, elsewhere}) QVERIFY(QDir().mkpath(d));
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        const QString ran = dir.path() + "/ran";
+        for (const char* name : {"claude", "codex", "pi", "agy"}) {
+            const QString path = bin + "/" + name;
+            write(path, QStringLiteral("#!/bin/sh\necho %1 >> '%2'\n").arg(name, ran).toUtf8());
+            QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+        // Only the name: not executable, so not a command.
+        write(elsewhere + "/claude", "#!/bin/sh\n");
+        QFile::setPermissions(elsewhere + "/claude", QFile::ReadOwner | QFile::WriteOwner);
+        const QByteArray savedPath = qgetenv("PATH");
+        const auto restore = qScopeGuard([savedPath] { qputenv("PATH", savedPath); });
+        auto usePath = [&](bool cli) { qputenv("PATH", QFile::encodeName(cli ? bin : elsewhere)); };
+        auto row = [](const AgentInstaller& installer, const QString& id) {
+            for (const QVariant& v : installer.agents())
+                if (v.toMap().value("id").toString() == id) return v.toMap();
+            return QVariantMap();
+        };
+        auto same = [](const QString& a, const QString& b) {
+            return QFileInfo(a).canonicalFilePath() == QFileInfo(b).canonicalFilePath();
+        };
+
+        struct Case {
+            bool cli, config, hooks;
+            const char* status;
+            const char* says;
+        };
+        const Case cases[] = {
+            {false, false, false, "missing", "isn't installed: there's no claude command on PATH and no ~/.claude"},
+            {true, false, false, "neverLaunched", "hasn't run here yet, so ~/.claude doesn't exist. Run claude once"},
+            {true, true, false, "ready", "Found claude and its settings in ~/.claude"},
+            {true, true, true, "connected", "Cortland's hooks are installed. Sessions started"},
+            {false, true, false, "stale", "~/.claude exists, but there's no claude command on PATH"},
+            {false, true, true, "stale", "If you uninstalled Claude Code, ~/.claude is left over and the hooks do nothing"},
+        };
+        for (const Case& c : cases) {
+            const QString what = QStringLiteral("cli=%1 config=%2 hooks=%3").arg(c.cli).arg(c.config).arg(c.hooks);
+            QVERIFY(QDir(home).removeRecursively());
+            QVERIFY(QDir().mkpath(home));
+            usePath(c.cli);
+            if (c.config) write(home + "/.claude/settings.json", "{\n  \"theme\": \"dark\"\n}\n");
+            AgentInstaller installer(home, helpers);
+            // A custom installation off PATH still installs.
+            if (c.hooks) QVERIFY2(installer.install("claude"), qPrintable(what + ": " + installer.lastError()));
+            QCOMPARE(installer.onPath("claude"), c.cli);
+            QVERIFY2(c.cli ? same(installer.executable("claude"), bin + "/claude") : installer.executable("claude").isEmpty(),
+                     qPrintable(what + ": " + installer.executable("claude")));
+            QCOMPARE(installer.detected("claude"), c.config);
+            QCOMPARE(installer.installed("claude"), c.hooks);
+            QCOMPARE(installer.status("claude"), QString(c.status));
+            const QVariantMap r = row(installer, "claude");
+            QCOMPARE(r.value("command").toString(), QString("claude"));
+            QCOMPARE(r.value("onPath").toBool(), c.cli);
+            QCOMPARE(r.value("detected").toBool(), c.config);
+            QCOMPARE(r.value("installed").toBool(), c.hooks);
+            QCOMPARE(r.value("configDir").toString(), QString("~/.claude"));
+            QCOMPARE(r.value("status").toString(), QString(c.status));
+            const QString guidance = r.value("guidance").toString();
+            QCOMPARE(guidance, installer.guidance("claude"));
+            QVERIFY2(guidance.contains(QString::fromUtf8(c.says)), qPrintable(what + ": " + guidance));
+            if (QString(c.status) == "neverLaunched")
+                QVERIFY2(guidance.contains(installer.executable("claude")), qPrintable(guidance));
+            // Never a word on sign-in beyond that it can wait.
+            QVERIFY2(!guidance.contains("signed in") && !guidance.contains("logged in"), qPrintable(guidance));
+            // A launch's refresh keeps every fact as it was.
+            installer.refresh();
+            QCOMPARE(installer.status("claude"), QString(c.status));
+        }
+
+        // agy: its hooks without its folder. ~/.gemini alone is the retired
+        // Gemini CLI, still not agy's settings.
+        QVERIFY(QDir(home).removeRecursively());
+        QDir().mkpath(home + "/.gemini");
+        usePath(true);
+        AgentInstaller installer(home, helpers);
+        QCOMPARE(installer.status("agy"), QString("neverLaunched"));
+        QVERIFY(installer.guidance("agy").contains("~/.gemini/antigravity-cli doesn't exist"));
+        QVERIFY(installer.install("agy"));
+        QVERIFY(!installer.detected("agy"));
+        QVERIFY(installer.installed("agy"));
+        QCOMPARE(installer.status("agy"), QString("connected"));
+        usePath(false);
+        QCOMPARE(installer.status("agy"), QString("stale"));
+        QVERIFY(installer.guidance("agy").contains("no agy command on PATH"));
+        // Every agent at once: each row has its own command and folder.
+        const QStringList dirs{"~/.claude", "~/.codex", "~/.pi", "~/.gemini/antigravity-cli"};
+        const QVariantList agents = installer.agents();
+        for (int i = 0; i < agents.size(); ++i) {
+            const QVariantMap a = agents[i].toMap();
+            QCOMPARE(a.value("command").toString(), AgentInstaller::agentIds()[i]);
+            QCOMPARE(a.value("configDir").toString(), dirs[i]);
+            QCOMPARE(AgentInstaller::command(AgentInstaller::agentIds()[i]), AgentInstaller::agentIds()[i]);
+        }
+        QVERIFY(AgentInstaller::command("nope").isEmpty());
+        QVERIFY(installer.executable("nope").isEmpty());
+        QVERIFY2(!QFileInfo::exists(ran), "an agent CLI was run");
+    }
+
+    // Preferences → Agents and first run's Agents step show the three facts
+    // and the guidance for a home with Claude ready to connect, Codex on
+    // PATH but never run, Pi's folder left without its CLI, and no agy.
+    // CORTLAND_AGENT_SHOT_DIR saves screenshots of both (with
+    // QT_QUICK_CONTROLS_MATERIAL_THEME=Dark, as the app runs).
+    void agentSetupShowsCliSettingsAndHooks() {
+        static const bool registered = [] {
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (!msg.contains(QLatin1String("PreferencesDialog.qml"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers", bin = dir.path() + "/bin";
+        for (const QString& d : {home, helpers, bin}) QVERIFY(QDir().mkpath(d));
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        const QString ran = dir.path() + "/ran";
+        for (const char* name : {"claude", "codex"}) {
+            const QString path = bin + "/" + name;
+            write(path, QStringLiteral("#!/bin/sh\necho %1 >> '%2'\n").arg(name, ran).toUtf8());
+            QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+        write(home + "/.claude/settings.json", "{}\n");
+        QDir().mkpath(home + "/.pi");
+        const QByteArray savedPath = qgetenv("PATH");
+        qputenv("PATH", QFile::encodeName(bin));
+        const auto restorePath = qScopeGuard([savedPath] { qputenv("PATH", savedPath); });
+        const QString shots = qEnvironmentVariable("CORTLAND_AGENT_SHOT_DIR");
+        if (!shots.isEmpty()) QDir().mkpath(shots);
+
+        AgentInstaller installer(home, helpers);
+        QTemporaryDir configDir, themeDir;
+        Config config(configDir.path() + "/config.toml");
+        // A dark theme, as Cortland usually runs, so the screenshots read.
+        write(themeDir.path() + "/theme/colors.toml",
+              "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+              "red = \"#f7768e\"\ngreen = \"#9ece6a\"\nyellow = \"#e0af68\"\nblue = \"#7aa2f7\"\n"
+              "muted = \"#565f89\"\nselection = \"#283457\"\n");
+        Theme theme(themeDir.path());
+        FakeIntegrations integrations;
+        QQmlPropertyMap stub;
+        stub.insert("ignored", QVariantList());
+        stub.insert("ignoredError", QString());
+
+        auto load = [&](QQuickView& window, const QByteArray& qml, const QString& name) -> QObject* {
+            for (const char* n : {"riskCenter", "desktop", "automation", "daemonControl", "remoteHelper", "approvals"})
+                window.rootContext()->setContextProperty(n, &stub);
+            window.rootContext()->setContextProperty("agentInstaller", &installer);
+            window.rootContext()->setContextProperty("integrations", &integrations);
+            window.rootContext()->setContextProperty("appTheme", &theme);
+            window.rootContext()->setContextProperty("config", &config);
+            const QUrl url("qrc:/" + name + "Harness.qml");
+            auto* c = new QQmlComponent(window.engine(), &window);
+            c->setData(qml, url);
+            QObject* root = c->create();
+            if (!root) qWarning().noquote() << c->errorString();
+            if (!root) return nullptr;
+            window.setContent(url, c, root);
+            window.resize(900, 760);
+            window.show();
+            return root;
+        };
+        // Repeater delegates in a popup aren't QObject children of the
+        // dialog: search the window's items.
+        QQuickView* current = nullptr;
+        std::function<QQuickItem*(QQuickItem*, const QString&)> walk = [&](QQuickItem* in, const QString& name) -> QQuickItem* {
+            if (in->objectName() == name) return in;
+            for (QQuickItem* c : in->childItems())
+                if (QQuickItem* hit = walk(c, name)) return hit;
+            return nullptr;
+        };
+        auto item = [&](QObject*, const QString& name) { return walk(current->contentItem(), name); };
+
+        {
+            QQuickView window;
+            QObject* root = load(window, "import QtQuick\nimport QtQuick.Controls.Material\n"
+                                         "Rectangle { width: 900; height: 760; color: appTheme.background\n"
+                                         "  Material.theme: appTheme.dark ? Material.Dark : Material.Light\n"
+                                         "  Material.accent: appTheme.accent; Material.background: appTheme.surface\n"
+                                         "  Material.foreground: appTheme.foreground\n"
+                                         "  PreferencesDialog { objectName: \"prefs\"; page: 3 } }", "Preferences");
+            QVERIFY(root);
+            QVERIFY(QTest::qWaitForWindowExposed(&window));
+            current = &window;
+            QObject* prefs = root->findChild<QObject*>("prefs");
+            QVERIFY(prefs);
+            QMetaObject::invokeMethod(prefs, "open");
+            QQuickItem* facts = nullptr;
+            QTRY_VERIFY((facts = item(prefs, "agentFacts-claude")) != nullptr);
+            QCOMPARE(facts->property("text").toString(), QString("claude on PATH  ·  ~/.claude found  ·  No hooks"));
+            QCOMPARE(item(prefs, "agentFacts-codex")->property("text").toString(),
+                     QString("codex on PATH  ·  No ~/.codex  ·  No hooks"));
+            QCOMPARE(item(prefs, "agentFacts-pi")->property("text").toString(),
+                     QString("No pi on PATH  ·  ~/.pi found  ·  No hooks"));
+            QCOMPARE(item(prefs, "agentFacts-agy")->property("text").toString(),
+                     QString("No agy on PATH  ·  No ~/.gemini/antigravity-cli  ·  No hooks"));
+            for (const char* id : {"claude", "codex", "pi", "agy"}) {
+                QQuickItem* g = item(prefs, QStringLiteral("agentGuidance-%1").arg(id));
+                QVERIFY(g && g->isVisible());
+                QCOMPARE(g->property("text").toString(), installer.guidance(id));
+            }
+            QTest::qWait(200);
+            if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-agents.png"));
+            // Connecting Claude hides its guidance; the facts follow.
+            QVERIFY(installer.install("claude"));
+            QTRY_COMPARE(item(prefs, "agentFacts-claude")->property("text").toString(),
+                         QString("claude on PATH  ·  ~/.claude found  ·  Hooks installed"));
+            QTRY_VERIFY(!item(prefs, "agentGuidance-claude")->isVisible());
+            QTest::qWait(200);
+            if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-agents-claude-connected.png"));
+        }
+        // Back to Claude ready to connect, for first run.
+        write(home + "/.claude/settings.json", "{}\n");
+        QVERIFY(!installer.installed("claude"));
+        {
+            QQuickView window;
+            QObject* root = load(window, "import QtQuick\nimport QtQuick.Controls.Material\n"
+                                         "Rectangle { width: 900; height: 760; color: appTheme.background\n"
+                                         "  Material.theme: appTheme.dark ? Material.Dark : Material.Light\n"
+                                         "  Material.accent: appTheme.accent; Material.background: appTheme.surface\n"
+                                         "  Material.foreground: appTheme.foreground\n"
+                                         "  Onboarding { objectName: \"onboarding\"; anchors.centerIn: parent } }", "Onboarding");
+            QVERIFY(root);
+            QVERIFY(QTest::qWaitForWindowExposed(&window));
+            current = &window;
+            QObject* onboarding = root->findChild<QObject*>("onboarding");
+            QVERIFY(onboarding);
+            QMetaObject::invokeMethod(onboarding, "show");
+            QMetaObject::invokeMethod(onboarding, "goTo", Q_ARG(QVariant, 1));
+            QTRY_COMPARE(onboarding->property("stepName").toString(), QString("agents"));
+            QQuickItem* g = nullptr;
+            QTRY_VERIFY((g = item(onboarding, "onboardingGuidance-codex")) && g->isVisible());
+            QCOMPARE(g->property("text").toString(), installer.guidance("codex"));
+            QVERIFY(item(onboarding, "onboardingGuidance-pi")->property("text").toString().startsWith(installer.guidance("pi")));
+            QCOMPARE(item(onboarding, "onboardingGuidance-agy")->property("text").toString(),
+                     installer.guidance("agy") + " Skipping it is fine.");
+            QVERIFY(item(onboarding, "onboardingGuidance-claude")->property("text").toString().contains("~/.claude/settings.json"));
+            QCOMPARE(item(onboarding, "onboardingCli-codex")->property("text").toString(), QString("codex on PATH"));
+            QCOMPARE(item(onboarding, "onboardingCli-pi")->property("text").toString(), QString("No pi on PATH"));
+            // Connect is offered where the settings folder is, as before:
+            // Claude and Pi (off PATH), not Codex, which hasn't run yet.
+            QVERIFY(item(onboarding, "onboardingCheck-claude")->isVisible());
+            QVERIFY(item(onboarding, "onboardingCheck-pi")->isVisible());
+            QVERIFY(!item(onboarding, "onboardingCheck-codex")->isVisible());
+            QVERIFY(!item(onboarding, "onboardingCheck-agy")->isVisible());
+            QTest::qWait(250);
+            if (!shots.isEmpty()) {
+                QVERIFY(window.grabWindow().save(shots + "/onboarding-agents.png"));
+                // The rest of the list: agy, not installed.
+                QObject* flick = item(onboarding, "onboardingScroll")->property("contentItem").value<QObject*>();
+                QVERIFY(flick);
+                flick->setProperty("contentY", flick->property("contentHeight").toReal() -
+                                                   flick->property("height").toReal());
+                QTest::qWait(150);
+                QVERIFY(window.grabWindow().save(shots + "/onboarding-agents-scrolled.png"));
+            }
+            // Start offers what's on PATH or has its folder: Claude, Codex, Pi.
+            QVariant startable;
+            QVERIFY(QMetaObject::invokeMethod(onboarding, "startableAgents", Q_RETURN_ARG(QVariant, startable)));
+            QStringList ids;
+            for (const QVariant& a : startable.value<QJSValue>().toVariant().toList()) ids << a.toMap().value("id").toString();
+            QCOMPARE(ids, QStringList({"claude", "codex", "pi"}));
+        }
+        QVERIFY2(!QFileInfo::exists(ran), "an agent CLI was run");
     }
 
     void remoteAgentHooksMatchLocalInstaller() {

@@ -553,15 +553,35 @@ Dialog {
                                     Layout.fillWidth: true
                                     spacing: 2
                                     Label { text: modelData.name; font.weight: Font.Medium }
+                                    // Three facts, kept apart: the command on
+                                    // PATH, the settings folder, the hooks.
                                     Label {
+                                        objectName: "agentFacts-" + modelData.id
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
                                         opacity: 0.6
                                         font.pixelSize: 12
-                                        text: modelData.installed ? qsTr("Integration installed.")
-                                            : modelData.detected ? qsTr("Detected. Integration not installed.")
-                                            : qsTr("Not detected on this machine.")
+                                        text: [
+                                            modelData.onPath ? qsTr("%1 on PATH").arg(modelData.command)
+                                                             : qsTr("No %1 on PATH").arg(modelData.command),
+                                            modelData.detected ? qsTr("%1 found").arg(modelData.configDir)
+                                                               : qsTr("No %1").arg(modelData.configDir),
+                                            modelData.installed ? qsTr("Hooks installed") : qsTr("No hooks")
+                                        ].join("  ·  ")
+                                    }
+                                    Label {
+                                        objectName: "agentGuidance-" + modelData.id
+                                        visible: modelData.status !== "connected" && text.length > 0
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        opacity: 0.8
+                                        font.pixelSize: 12
+                                        color: modelData.status === "stale" ? appTheme.warning : appTheme.foreground
+                                        text: modelData.guidance || ""
                                     }
                                 }
                                 Button {
+                                    Layout.alignment: Qt.AlignTop
                                     text: modelData.installed ? qsTr("Reinstall") : qsTr("Install")
                                     enabled: modelData.detected
                                     flat: modelData.installed

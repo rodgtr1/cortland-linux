@@ -17,7 +17,13 @@
 // that the person never installed.
 class AgentInstaller : public QObject {
     Q_OBJECT
-    // [{id, name, detected, installed}] for Preferences.
+    // [{id, name, command, detected, installed, onPath, executable,
+    // configDir, status, guidance}] for Preferences and first run.
+    // Three separate facts: `onPath` (the CLI is on Cortland's PATH),
+    // `detected` (its settings folder exists) and `installed` (Cortland's
+    // hooks are in it). `status` combines them (see status()) and
+    // `guidance` says what to do about it. None of it runs the CLI or says
+    // anything about sign-in.
     Q_PROPERTY(QVariantList agents READ agents NOTIFY changed)
     Q_PROPERTY(QString lastError READ lastError NOTIFY changed)
     Q_PROPERTY(bool delegateSkillEnabled READ delegateSkillEnabled NOTIFY changed)
@@ -41,8 +47,28 @@ public:
     // Installs one agent's integration (one of agentIds()); false with
     // lastError set on failure.
     Q_INVOKABLE bool install(const QString& agent);
+    // The settings folder exists (unchanged meaning: Install needs it, and a
+    // custom installation off PATH still counts).
     bool detected(const QString& agent) const;
+    // Cortland's hooks are in the agent's settings.
     bool installed(const QString& agent) const;
+    // The command the agent is started with ("claude", "codex", "pi", "agy").
+    static QString command(const QString& agent);
+    // Where that command is on PATH, or empty. Looked up, never run.
+    QString executable(const QString& agent) const;
+    bool onPath(const QString& agent) const { return !executable(agent).isEmpty(); }
+    // The folder detected() looks for, as "~/…" for display.
+    static QString configDirectory(const QString& agent);
+    // One of:
+    //   "missing"        no command on PATH, no settings folder
+    //   "neverLaunched"  command on PATH, no settings folder yet
+    //   "ready"          command and settings folder, no hooks
+    //   "connected"      command on PATH and hooks installed
+    //   "stale"          settings folder (or hooks) but no command on PATH:
+    //                    left over from an uninstall, or installed off PATH
+    QString status(const QString& agent) const;
+    // What to do about status(), in a sentence or two.
+    QString guidance(const QString& agent) const;
     void refresh();
 
     // Exposed for tests.

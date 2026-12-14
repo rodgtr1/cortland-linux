@@ -188,7 +188,13 @@ int main(int argc, char* argv[]) {
         int failures = 0;
         for (const QString& agent : AgentInstaller::agentIds()) {
             if (!agentInstaller.detected(agent)) {
-                printf("%s: not detected, skipped\n", qPrintable(agent));
+                // Never launched: the CLI is here, its settings folder isn't yet.
+                if (agentInstaller.onPath(agent))
+                    printf("%s: not detected, skipped (%s is on PATH but %s doesn't exist yet: run it once)\n",
+                           qPrintable(agent), qPrintable(AgentInstaller::command(agent)),
+                           qPrintable(AgentInstaller::configDirectory(agent)));
+                else
+                    printf("%s: not detected, skipped\n", qPrintable(agent));
                 continue;
             }
             const bool ok = agentInstaller.install(agent);
