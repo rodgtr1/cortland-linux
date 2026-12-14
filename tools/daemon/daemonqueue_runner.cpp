@@ -765,6 +765,12 @@ void DaemonServer::queueMarkStale(const QString& root, const QString& id) {
                           QStringLiteral("base changed: %1 was retried or dropped").arg(id)))
             continue;
         queue::saveItem(qdir, *it);
+        // Its checks, if they wait for a permit, leave the line now; if they
+        // run, what they find is dropped (as queueEndRun does).
+        if (QueueRunner& q = m_queues[root]; q.checking.remove(sid)) {
+            q.checkRuns.remove(sid);
+            gateCancelItem(root, sid);
+        }
         // Its worker builds on work that's gone: it stops, and you retry or drop it.
         QString pane;
         if (m_tasks.contains(it->task)) {

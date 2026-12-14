@@ -16,6 +16,8 @@
 #include <QJsonArray>
 #include <QTimer>
 
+#include <utility>
+
 namespace cortlandd {
 
 using namespace daemonqueue;
@@ -98,12 +100,19 @@ void DaemonServer::gateGranted(const QList<quint64>& tickets) {
 void DaemonServer::gateStart(quint64 id) {
     const auto tk = m_gate.ticket(id);
     if (!tk || !tk->granted()) return;
-    GateTicket& ticket = m_gateTickets[id];
-    ticket.started = true;
     const qint64 waited = qMax<qint64>(0, tk->grantedMs - tk->askedMs);
-    // Each call not started yet; callers gone meanwhile are dropped.
+    // The calls not started yet, taken out first: a caller's done() below
+    // may come back into the gate and change m_gateTickets, so no reference
+    // into it is held across them.
+    QList<GateCall> calls;
+    {
+        GateTicket& ticket = m_gateTickets[id];
+        ticket.started = true;
+        calls = std::exchange(ticket.calls, {});
+    }
+    // Callers gone meanwhile are dropped.
     QList<GateCall> pending;
-    for (const GateCall& c : std::as_const(ticket.calls)) {
+    for (const GateCall& c : std::as_const(calls)) {
         if (c.alive && !c.alive()) continue;
         if (c.pane.isEmpty() || !findSessionByPaneId(c.pane)) {
             c.done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")), waited);
@@ -111,7 +120,14 @@ void DaemonServer::gateStart(quint64 id) {
         }
         pending << c;
     }
-    ticket.calls.clear();
+    // Looked up again after those callbacks; one may have ended the ticket.
+    const auto found = m_gateTickets.find(id);
+    if (found == m_gateTickets.end()) {
+        for (const GateCall& c : std::as_const(pending))
+            c.done(qFail(QStringLiteral("its checks were cancelled before they could start")), waited);
+        return;
+    }
+    GateTicket& ticket = *found;
     QSet<QString> roots;
     for (const GateCall& c : std::as_const(pending)) {
         ++ticket.running;

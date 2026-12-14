@@ -8342,6 +8342,79 @@ private slots:
         QCOMPARE(heavy.value(QStringLiteral("peak")).toInt(), 1);
     }
 
+    // Gone stale while its checks wait (the item it builds on is dropped):
+    // it leaves the line at once, counted cancelled, and is never granted a
+    // permit or checked later. The running one's result is dropped too.
+    void queueStaleWhileCheckingLeavesTheLine() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("max_running = 2\n"));
+        r.q.window->holdVerify = true;
+        worktreePanes(r);
+        r.verdict("accept", "Fine.");
+        // What both build on: accepted already, so they start.
+        queue::Item base;
+        base.id = QStringLiteral("qstbs");
+        base.title = QStringLiteral("item qstbs");
+        base.state = queue::State::Done;
+        base.acceptedBy = QStringLiteral("you");
+        base.branch = QStringLiteral("main");  // merged: they start on main
+        QVERIFY(queue::saveItem(r.q.qdir, base));
+        for (const char* id : {"qstaa", "qstab"}) {
+            r.add(QString::fromLatin1(id));
+            queue::Item it = *r.item(QString::fromLatin1(id));
+            it.after = {base.id};
+            QVERIFY(queue::saveItem(r.q.qdir, it));
+            r.approve(it);
+        }
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        auto stateOf = [&](const char* id) { return r.item(QString::fromLatin1(id))->state; };
+        auto states = [&] {
+            QString out;
+            for (const char* id : {"qstaa", "qstab"}) {
+                const queue::Item it = *r.item(QString::fromLatin1(id));
+                out += it.id + QLatin1Char(' ') + queue::stateName(it.state) + QLatin1Char(' ') + it.reason + QLatin1String("; ");
+            }
+            return out;
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(stateOf("qstaa") == queue::State::Checking && stateOf("qstab") == queue::State::Checking,
+                                  qPrintable(states()), 30000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+        auto heavy = [&] { return r.q.status().value(QStringLiteral("heavy_checks")).toObject(); };
+        QTRY_COMPARE_WITH_TIMEOUT(heavy().value(QStringLiteral("waiting")).toInt(), 1, 10000);
+        QCOMPARE(heavy().value(QStringLiteral("granted")).toInt(), 1);
+        QCOMPARE(heavy().value(QStringLiteral("cancelled")).toInt(), 0);
+
+        // The base dropped: both go stale; the waiting one is out of the line now.
+        const QJsonObject dropped = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_drop")},
+                                                 {QStringLiteral("id"), base.id},
+                                                 {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(dropped.value(QStringLiteral("ok")).toBool(), QJsonDocument(dropped).toJson());
+        QTRY_VERIFY_WITH_TIMEOUT(stateOf("qstaa") == queue::State::Stale && stateOf("qstab") == queue::State::Stale, 10000);
+        const QJsonObject now = heavy();
+        QCOMPARE(now.value(QStringLiteral("waiting")).toInt(), 0);
+        QCOMPARE(now.value(QStringLiteral("cancelled")).toInt(), 1);
+        QCOMPARE(now.value(QStringLiteral("granted")).toInt(), 1);
+        QCOMPARE(now.value(QStringLiteral("active")).toInt(), 1);
+        // The running one's checks answer: nothing published, and nothing
+        // else is granted or run.
+        r.q.window->releaseVerify();
+        QTRY_COMPARE_WITH_TIMEOUT(heavy().value(QStringLiteral("active")).toInt(), 0, 10000);
+        QTest::qWait(500);
+        QCOMPARE(r.q.window->heldVerify.size(), 0);
+        QCOMPARE(r.checksRun(), 1);
+        const QJsonObject after = heavy();
+        QCOMPARE(after.value(QStringLiteral("granted")).toInt(), 1);
+        QCOMPARE(after.value(QStringLiteral("cancelled")).toInt(), 1);
+        QCOMPARE(after.value(QStringLiteral("waiting")).toInt(), 0);
+        for (const char* id : {"qstaa", "qstab"}) {
+            const queue::Item it = *r.item(QString::fromLatin1(id));
+            QCOMPARE(it.state, queue::State::Stale);
+            QVERIFY2(it.checks.isEmpty() && it.checked.isEmpty(), qPrintable(it.id + QLatin1Char(' ') + it.checks));
+        }
+    }
+
     // Cortland restarted while an item was checking: the new cortlandd asks
     // for its checks again rather than leave it checking for good; with its
     // worker gone they can't run, so it's yours, saying so, and no result
