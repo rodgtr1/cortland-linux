@@ -101,6 +101,7 @@ Dialog {
     }
     function goTo(i) {
         step = Math.max(0, Math.min(steps.length - 1, i))
+        scroll.contentItem.contentY = 0
         Qt.callLater(focusStep)
     }
     function focusStep() {
@@ -116,6 +117,14 @@ Dialog {
 
     onOpened: Qt.callLater(focusStep)
     onClosed: dismissed(finishing)
+
+    // An agent connected elsewhere meanwhile (Preferences → Agents, opened
+    // from here) shows as connected here at once.
+    Connections {
+        target: agentInstaller
+        enabled: dialog.opened
+        function onChanged() { dialog.agents = agentInstaller.agents }
+    }
 
     // A button that Enter presses too, drawn like the quit dialog's
     // (Main.qml QuitButton): `primary` is filled with the theme's accent, for
@@ -197,16 +206,22 @@ Dialog {
 
         ScrollView {
             id: scroll
+            objectName: "onboardingScroll"
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.topMargin: 12
             contentWidth: availableWidth
+            contentHeight: pages.height
             clip: true
 
             StackLayout {
+                id: pages
                 x: 24
                 width: scroll.availableWidth - 48
                 currentIndex: dialog.step
+                // The current step's own height, not the tallest step's, with
+                // room below its last row.
+                height: children[currentIndex] ? children[currentIndex].implicitHeight + 24 : 0
 
                 // --- Welcome ---------------------------------------------------------------
                 ColumnLayout {
@@ -280,11 +295,13 @@ Dialog {
                                     spacing: 8
                                     CheckBox {
                                         id: agentCheck
+                                        objectName: "onboardingCheck-" + agentRow.modelData.id
                                         visible: agentRow.connectable
                                         checked: !!dialog.chosen[agentRow.modelData.id]
                                         onToggled: dialog.setChosen(agentRow.modelData.id, checked)
-                                        Keys.onReturnPressed: { checked = !checked; dialog.setChosen(agentRow.modelData.id, checked) }
-                                        Keys.onEnterPressed: { checked = !checked; dialog.setChosen(agentRow.modelData.id, checked) }
+                                        // Through `chosen` only: assigning `checked` here would end its binding.
+                                        Keys.onReturnPressed: dialog.setChosen(agentRow.modelData.id, !checked)
+                                        Keys.onEnterPressed: dialog.setChosen(agentRow.modelData.id, !checked)
                                         Accessible.name: qsTr("Connect %1").arg(agentRow.modelData.name)
                                         leftPadding: 0
                                         topPadding: 0
@@ -355,27 +372,6 @@ Dialog {
                         visible: dialog.chosenIds().length > 0
                         text: qsTr("Connect also copies Cortland's helper commands (cortland-ctl and the hook scripts) into ~/.local/bin. Existing settings are kept; only Cortland's entries are added.")
                         opacity: 0.6
-                    }
-                    RowLayout {
-                        spacing: 8
-                        KeyButton {
-                            id: connectButton
-                            primary: enabled
-                            enabled: dialog.chosenIds().length > 0
-                            text: dialog.chosenIds().length > 1 ? qsTr("Connect %1 agents").arg(dialog.chosenIds().length)
-                                                                : qsTr("Connect")
-                            onClicked: dialog.connect(dialog.chosenIds())
-                        }
-                        KeyButton {
-                            flat: true
-                            text: qsTr("Check again")
-                            onClicked: dialog.reloadAgents()
-                        }
-                        KeyButton {
-                            flat: true
-                            text: qsTr("Agent preferences…")
-                            onClicked: dialog.openPreferences("agents")
-                        }
                     }
                 }
 
@@ -464,6 +460,36 @@ Dialog {
                         opacity: 0.6
                     }
                 }
+            }
+        }
+
+        // The Agents step's actions, outside the scroll so they stay in
+        // view however many results and errors the step shows.
+        RowLayout {
+            visible: dialog.stepName === "agents"
+            Layout.fillWidth: true
+            Layout.leftMargin: 24
+            Layout.rightMargin: 24
+            Layout.topMargin: 6
+            Layout.bottomMargin: 10
+            spacing: 8
+            KeyButton {
+                id: connectButton
+                primary: enabled
+                enabled: dialog.chosenIds().length > 0
+                text: dialog.chosenIds().length > 1 ? qsTr("Connect %1 agents").arg(dialog.chosenIds().length)
+                                                    : qsTr("Connect")
+                onClicked: dialog.connect(dialog.chosenIds())
+            }
+            KeyButton {
+                flat: true
+                text: qsTr("Check again")
+                onClicked: dialog.reloadAgents()
+            }
+            KeyButton {
+                flat: true
+                text: qsTr("Agent preferences…")
+                onClicked: dialog.openPreferences("agents")
             }
         }
 

@@ -2352,7 +2352,10 @@ ApplicationWindow {
         onShowOnboarding: { preferences.close(); win.showOnboarding() }
         onClosed: {
             // Opened from the first-run setup: back to it.
-            if (onboarding.opened) onboarding.focusStep()
+            if (onboarding.opened) {
+                onboarding.reloadAgents()
+                onboarding.focusStep()
+            }
             else if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
         }
     }
@@ -2363,6 +2366,8 @@ ApplicationWindow {
         onOpenPreferences: (page) => {
             preferences.page = page === "integrations" ? preferences.integrationsPage : preferences.agentsPage
             preferences.open()
+            // Keys (Esc) go to Preferences, on top, not the setup beneath.
+            preferences.forceActiveFocus()
         }
         // These take the focus somewhere else: closing leaves it there.
         property bool handedOff: false
