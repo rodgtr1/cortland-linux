@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QString>
 #include <QVariantList>
+#include <QVariantMap>
 
 // Wires Claude Code, Codex, Pi, and Antigravity (agy, Google's Gemini CLI) to
 // Cortland: the status and telemetry hooks, Claude Code's edit gate, and Pi's
@@ -71,6 +72,22 @@ public:
     QString guidance(const QString& agent) const;
     void refresh();
 
+    // What remove(agent) would do, without doing it: {agent, name, ok,
+    // error, changes: [..], keeps: [..]}. `ok` false means remove() would
+    // refuse (`error` says why) and change nothing. Read only.
+    Q_INVOKABLE QVariantMap removalPreview(const QString& agent) const;
+    // Removes Cortland's hooks for one agent and the skills Cortland put
+    // there, nothing else: the person's own hooks, settings, skills and
+    // symlinks stay, and so do the helpers in ~/.local/bin (cortland-ctl and
+    // the hooks other agents still run). Refuses, changing nothing, when the
+    // settings can't be parsed or something mentions Cortland's helpers in a
+    // way it didn't write. Afterwards installed() is false, so refresh()
+    // never brings the hooks back. false with lastError set on failure,
+    // including a skill that couldn't be deleted after the hooks were gone.
+    Q_INVOKABLE bool remove(const QString& agent);
+    // Cortland's hooks or managed skills are there to remove.
+    bool removable(const QString& agent) const;
+
     // Exposed for tests.
     QString binDirectory() const;
     static QString shellQuotedIfNeeded(const QString& path);
@@ -84,6 +101,23 @@ signals:
     void changed();
 
 private:
+    struct RemovalPlan {
+        QString error;          // non-empty: refuse, change nothing
+        QStringList changes;    // what will go, for the preview
+        QStringList keeps;      // what stays, for the preview
+        QString hooksPath;      // the settings file to rewrite or delete
+        QByteArray hooksContent;
+        bool deleteHooksFile = false;
+        QStringList skillDirs;  // Cortland's skill copies to delete
+    };
+    RemovalPlan planRemoval(const QString& agent) const;
+    void planClaudeRemoval(RemovalPlan& plan) const;
+    void planCodexRemoval(RemovalPlan& plan) const;
+    void planPiRemoval(RemovalPlan& plan) const;
+    void planAgyRemoval(RemovalPlan& plan) const;
+    void planSkillRemoval(const QString& agent, RemovalPlan& plan) const;
+    QString display(const QString& path) const;
+
     bool installClaude();
     bool installCodex();
     bool installPi();

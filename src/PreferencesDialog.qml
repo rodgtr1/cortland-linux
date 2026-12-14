@@ -49,6 +49,31 @@ Dialog {
         { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' },
         { title: qsTr("Remote"), icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>' }
     ]
+    // The agent whose removal preview is open, and that preview
+    // (AgentInstaller.removalPreview: ok, error, changes, keeps).
+    property string removingAgent: ""
+    property var removal: ({})
+    function previewRemoval(id) {
+        removal = agentInstaller.removalPreview(id)
+        removingAgent = id
+    }
+    function confirmRemoval(id) {
+        // Read again: the files may have changed since the preview opened,
+        // and remove() refuses on the same terms the preview shows.
+        if (agentInstaller.remove(id)) {
+            removingAgent = ""
+        } else {
+            removal = agentInstaller.removalPreview(id)
+        }
+    }
+    onClosed: removingAgent = ""
+    Connections {
+        target: agentInstaller
+        function onChanged() {
+            if (dialog.removingAgent.length > 0) dialog.removal = agentInstaller.removalPreview(dialog.removingAgent)
+        }
+    }
+
     // Pages others open directly (their places in `pages`).
     readonly property int agentsPage: 3
     readonly property int integrationsPage: 6
@@ -541,51 +566,153 @@ Dialog {
                     ColumnLayout {
                         spacing: 6
                         Heading { text: qsTr("Agent integrations") }
-                        Help { text: qsTr("Installing adds Cortland's hooks to the agent's own settings, so its state, context usage, and cost show up live, and Claude Code's and agy's file edits can go through Cortland. The hooks stay silent when Cortland isn't running. Safe to run more than once.") }
+                        Help { text: qsTr("Installing adds Cortland's hooks to the agent's own settings, so its state, context usage, and cost show up live, and Claude Code's and agy's file edits can go through Cortland. The hooks stay silent when Cortland isn't running. Safe to run more than once. Remove takes out only what Cortland added, and shows what it will change first.") }
                         Repeater {
                             model: agentInstaller.agents
-                            delegate: RowLayout {
+                            delegate: ColumnLayout {
+                                id: agentRow
                                 required property var modelData
+                                readonly property bool previewing: dialog.removingAgent === modelData.id
                                 Layout.fillWidth: true
                                 Layout.topMargin: 6
-                                spacing: 12
-                                ColumnLayout {
+                                spacing: 6
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 2
-                                    Label { text: modelData.name; font.weight: Font.Medium }
-                                    // Three facts, kept apart: the command on
-                                    // PATH, the settings folder, the hooks.
-                                    Label {
-                                        objectName: "agentFacts-" + modelData.id
+                                    spacing: 12
+                                    ColumnLayout {
                                         Layout.fillWidth: true
-                                        wrapMode: Text.WordWrap
-                                        opacity: 0.6
-                                        font.pixelSize: 12
-                                        text: [
-                                            modelData.onPath ? qsTr("%1 on PATH").arg(modelData.command)
-                                                             : qsTr("No %1 on PATH").arg(modelData.command),
-                                            modelData.detected ? qsTr("%1 found").arg(modelData.configDir)
-                                                               : qsTr("No %1").arg(modelData.configDir),
-                                            modelData.installed ? qsTr("Hooks installed") : qsTr("No hooks")
-                                        ].join("  ·  ")
+                                        spacing: 2
+                                        Label { text: modelData.name; font.weight: Font.Medium }
+                                        // Three facts, kept apart: the command on
+                                        // PATH, the settings folder, the hooks.
+                                        Label {
+                                            objectName: "agentFacts-" + modelData.id
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            opacity: 0.6
+                                            font.pixelSize: 12
+                                            text: [
+                                                modelData.onPath ? qsTr("%1 on PATH").arg(modelData.command)
+                                                                 : qsTr("No %1 on PATH").arg(modelData.command),
+                                                modelData.detected ? qsTr("%1 found").arg(modelData.configDir)
+                                                                   : qsTr("No %1").arg(modelData.configDir),
+                                                modelData.installed ? qsTr("Hooks installed") : qsTr("No hooks")
+                                            ].join("  ·  ")
+                                        }
+                                        Label {
+                                            objectName: "agentGuidance-" + modelData.id
+                                            visible: modelData.status !== "connected" && text.length > 0
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            opacity: 0.8
+                                            font.pixelSize: 12
+                                            color: modelData.status === "stale" ? appTheme.warning : appTheme.foreground
+                                            text: modelData.guidance || ""
+                                        }
                                     }
-                                    Label {
-                                        objectName: "agentGuidance-" + modelData.id
-                                        visible: modelData.status !== "connected" && text.length > 0
-                                        Layout.fillWidth: true
-                                        wrapMode: Text.WordWrap
-                                        opacity: 0.8
-                                        font.pixelSize: 12
-                                        color: modelData.status === "stale" ? appTheme.warning : appTheme.foreground
-                                        text: modelData.guidance || ""
+                                    Button {
+                                        Layout.alignment: Qt.AlignTop
+                                        text: modelData.installed ? qsTr("Reinstall") : qsTr("Install")
+                                        enabled: modelData.detected
+                                        flat: modelData.installed
+                                        onClicked: agentInstaller.install(modelData.id)
+                                    }
+                                    // Opens a preview below; nothing changes
+                                    // until its own Remove is pressed.
+                                    Button {
+                                        objectName: "agentRemove-" + modelData.id
+                                        Layout.alignment: Qt.AlignTop
+                                        visible: modelData.removable
+                                        flat: true
+                                        text: qsTr("Remove…")
+                                        enabled: !agentRow.previewing
+                                        onClicked: dialog.previewRemoval(modelData.id)
                                     }
                                 }
-                                Button {
-                                    Layout.alignment: Qt.AlignTop
-                                    text: modelData.installed ? qsTr("Reinstall") : qsTr("Install")
-                                    enabled: modelData.detected
-                                    flat: modelData.installed
-                                    onClicked: agentInstaller.install(modelData.id)
+                                // What Remove will change and keep, read from
+                                // the files as they are now.
+                                Rectangle {
+                                    objectName: "agentRemovalPreview-" + modelData.id
+                                    visible: agentRow.previewing
+                                    Layout.fillWidth: true
+                                    implicitHeight: previewColumn.implicitHeight + 16
+                                    radius: Math.min(8, appTheme.radius)
+                                    color: "transparent"
+                                    border.color: dialog.removal.ok ? appTheme.surface0 : appTheme.warning
+                                    ColumnLayout {
+                                        id: previewColumn
+                                        anchors.fill: parent
+                                        anchors.margins: 12
+                                        spacing: 4
+                                        Label {
+                                            objectName: "agentRemovalTitle-" + modelData.id
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            font.weight: Font.Medium
+                                            text: !dialog.removal.ok
+                                                  ? qsTr("Can't remove %1's integration safely").arg(modelData.name)
+                                                  : (dialog.removal.changes || []).length > 0
+                                                    ? qsTr("Removing %1's integration will:").arg(modelData.name)
+                                                    : qsTr("Nothing of Cortland's is left for %1.").arg(modelData.name)
+                                        }
+                                        Label {
+                                            objectName: "agentRemovalError-" + modelData.id
+                                            visible: !dialog.removal.ok
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: 12
+                                            color: appTheme.warning
+                                            text: dialog.removal.error || ""
+                                        }
+                                        Repeater {
+                                            model: agentRow.previewing ? (dialog.removal.changes || []) : []
+                                            delegate: Label {
+                                                required property string modelData
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: 12
+                                                text: "–  " + modelData
+                                            }
+                                        }
+                                        Label {
+                                            visible: (dialog.removal.keeps || []).length > 0
+                                            Layout.topMargin: 4
+                                            font.pixelSize: 12
+                                            opacity: 0.6
+                                            text: qsTr("It keeps:")
+                                        }
+                                        Repeater {
+                                            model: agentRow.previewing ? (dialog.removal.keeps || []) : []
+                                            delegate: Label {
+                                                required property string modelData
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: 12
+                                                opacity: 0.6
+                                                text: "–  " + modelData
+                                            }
+                                        }
+                                        RowLayout {
+                                            Layout.topMargin: 4
+                                            Layout.alignment: Qt.AlignRight
+                                            spacing: 8
+                                            Button {
+                                                objectName: "agentRemovalCancel-" + modelData.id
+                                                flat: true
+                                                text: qsTr("Cancel")
+                                                onClicked: dialog.removingAgent = ""
+                                            }
+                                            Button {
+                                                objectName: "agentRemovalConfirm-" + modelData.id
+                                                visible: dialog.removal.ok === true && (dialog.removal.changes || []).length > 0
+                                                text: qsTr("Remove")
+                                                flat: true
+                                                highlighted: true
+                                                Material.accent: appTheme.error
+                                                onClicked: dialog.confirmRemoval(modelData.id)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -6,6 +6,7 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -13,6 +14,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QStandardPaths>
 
 namespace {
@@ -153,6 +155,7 @@ QVariantList AgentInstaller::agents() const {
                            {"executable", exe},
                            {"configDir", configDirectory(a.id)},
                            {"status", status(a.id)},
+                           {"removable", removable(a.id)},
                            {"guidance", guidance(a.id)}};
     }
     return out;
@@ -480,4 +483,429 @@ void AgentInstaller::refresh() {
         }
     }
     emit changed();
+}
+
+// --- Removal ------------------------------------------------------------------
+//
+// Ownership is decided from what install() writes, never guessed: a hook is
+// Cortland's when its command is exactly one Cortland writes for that event
+// (a helper path, quoted the way shellQuotedIfNeeded() quotes it, plus the
+// arguments), and anything else that names a Cortland helper makes the
+// removal refuse, changing nothing. That also guarantees installed() is false
+// afterwards, which is what keeps refresh() from writing the hooks back.
+
+namespace {
+
+bool mentionsHelper(const QString& text) {
+    return text.contains(QLatin1String("cortland-agent-status")) || text.contains(QLatin1String("cortland-telemetry"));
+}
+
+// "<helper path> <args>" as Cortland writes it: the path bare, or in single
+// quotes with no quote inside. Returns "<helper name> <args>", or empty.
+QString helperSignature(const QString& command) {
+    static const QRegularExpression re(QStringLiteral("^(?:'([^']*)'|([A-Za-z0-9/._+\\-@%:,=]+))(?: (.*))?$"));
+    const QRegularExpressionMatch m = re.match(command);
+    if (!m.hasMatch()) return {};
+    const QString path = m.captured(1).isEmpty() ? m.captured(2) : m.captured(1);
+    const QString name = path.section(QLatin1Char('/'), -1);
+    if (name != QLatin1String("cortland-agent-status") && name != QLatin1String("cortland-telemetry")) return {};
+    const QString args = m.captured(3);
+    return args.isEmpty() ? name : name + QLatin1Char(' ') + args;
+}
+
+// The (event, signature) pairs install() writes for an agent.
+QSet<QString> ownedHooks(const QString& agent) {
+    QSet<QString> out;
+    const QString status = QStringLiteral("cortland-agent-status ");
+    QList<agenthooks::StatusHook> table = agenthooks::sharedStatusHooks();
+    if (agent == QLatin1String("claude")) {
+        table += agenthooks::claudeOnlyStatusHooks();
+        out << QStringLiteral("Stop\tcortland-telemetry") << QStringLiteral("SessionStart\tcortland-telemetry")
+            << QStringLiteral("PreToolUse\tcortland-agent-status edit-gate");
+    } else {
+        out << QStringLiteral("Stop\tcortland-telemetry codex");
+    }
+    for (const agenthooks::StatusHook& h : table)
+        out << QString::fromLatin1(h.event) + QLatin1Char('\t') + status + QString::fromLatin1(h.state);
+    return out;
+}
+
+bool isOwnedHook(const QString& agent, const QString& event, const QString& command) {
+    const QString sig = helperSignature(command);
+    return !sig.isEmpty() && ownedHooks(agent).contains(event + QLatin1Char('\t') + sig);
+}
+
+QString eventList(QStringList events) {
+    events.removeDuplicates();
+    events.sort();
+    return events.join(QStringLiteral(", "));
+}
+
+} // namespace
+
+QString AgentInstaller::display(const QString& path) const {
+    if (path == m_home) return QStringLiteral("~");
+    if (path.startsWith(m_home + QLatin1Char('/'))) return QLatin1Char('~') + path.mid(m_home.size());
+    return path;
+}
+
+void AgentInstaller::planClaudeRemoval(RemovalPlan& plan) const {
+    const QString path = m_home + "/.claude/settings.json";
+    const QByteArray raw = readText(path).toUtf8();
+    if (raw.trimmed().isEmpty()) return;
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        plan.error = tr("%1 isn't a valid JSON object (%2), so nothing was changed. Fix it, then try again.")
+                         .arg(display(path), err.error != QJsonParseError::NoError ? err.errorString() : tr("not an object"));
+        return;
+    }
+    if (!mentionsHelper(QString::fromUtf8(raw))) return;
+    QJsonObject settings = doc.object();
+    QStringList removedEvents;
+    int removed = 0, others = 0;
+    if (settings.value("hooks").isObject()) {
+        QJsonObject hooks = settings.value("hooks").toObject();
+        for (const QString& event : hooks.keys()) {
+            if (!hooks.value(event).isArray()) continue;
+            QJsonArray groups;
+            bool changed = false;
+            for (const QJsonValue& g : hooks.value(event).toArray()) {
+                const QJsonObject group = g.toObject();
+                if (!g.isObject() || !group.value("hooks").isArray()) {
+                    groups << g;
+                    continue;
+                }
+                QJsonArray kept;
+                for (const QJsonValue& h : group.value("hooks").toArray()) {
+                    if (isOwnedHook("claude", event, h.toObject().value("command").toString())) {
+                        ++removed;
+                        removedEvents << event;
+                        changed = true;
+                    } else {
+                        kept << h;
+                        ++others;
+                    }
+                }
+                // A group left with no handlers did nothing but hold ours.
+                if (kept.isEmpty() && !group.value("hooks").toArray().isEmpty()) continue;
+                QJsonObject g2 = group;
+                g2["hooks"] = kept;
+                groups << g2;
+            }
+            if (!changed) continue;
+            if (groups.isEmpty())
+                hooks.remove(event);
+            else
+                hooks[event] = groups;
+        }
+        if (hooks.isEmpty())
+            settings.remove("hooks");
+        else
+            settings["hooks"] = hooks;
+    }
+    // Whatever still names a helper wasn't written by Cortland: say where.
+    QStringList where;
+    for (const QString& key : settings.keys()) {
+        const QJsonValue v = settings.value(key);
+        if (key == QLatin1String("hooks") && v.isObject()) {
+            for (const QString& event : v.toObject().keys())
+                if (mentionsHelper(QString::fromUtf8(QJsonDocument(QJsonObject{{event, v.toObject().value(event)}}).toJson())))
+                    where << "hooks." + event;
+        } else if (mentionsHelper(QString::fromUtf8(QJsonDocument(QJsonObject{{key, v}}).toJson()))) {
+            where << key;
+        }
+    }
+    if (!where.isEmpty()) {
+        plan.error = tr("%1 runs a Cortland helper in a way Cortland didn't write (%2), so nothing was changed. "
+                        "Edit or remove that entry yourself, then try again.")
+                         .arg(display(path), where.join(", "));
+        return;
+    }
+    if (removed == 0) return;
+    plan.hooksPath = path;
+    plan.hooksContent = agenthooks::twoSpaceJson(settings);
+    plan.changes << (removed == 1 ? tr("Remove Cortland's hook from %1 (%2)")
+                                  : tr("Remove Cortland's %1 hooks from %2 (%3)").arg(removed))
+                        .arg(display(path), eventList(removedEvents));
+    plan.keeps << (others == 0   ? tr("Your other settings in %1").arg(display(path))
+                   : others == 1 ? tr("Your other settings in %1, and your other hook").arg(display(path))
+                                 : tr("Your other settings in %1, and your %2 other hooks").arg(display(path)).arg(others));
+    if (QFileInfo(path).isSymLink())
+        plan.keeps << tr("%1 stays a link to %2").arg(display(path), QFileInfo(path).canonicalFilePath());
+}
+
+void AgentInstaller::planCodexRemoval(RemovalPlan& plan) const {
+    const QString path = m_home + "/.codex/config.toml";
+    const QString text = readText(path);
+    if (!mentionsHelper(text)) return;
+    const QStringList lines = text.split('\n');
+    // The file as tables: each header line starts one, and its body runs to
+    // the next header. That's all Cortland ever appends (installCodex()).
+    static const QRegularExpression headerRe(QStringLiteral("^(\\[\\[[^\\[\\]]+\\]\\]|\\[[^\\[\\]]+\\])\\s*(#.*)?$"));
+    QList<int> starts;
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString t = lines[i].trimmed();
+        if (!t.startsWith('[')) continue;
+        if (!headerRe.match(t).hasMatch()) {
+            plan.error = tr("Line %1 of %2 doesn't read as a TOML table header, so nothing was changed. "
+                            "Fix it, then try again.")
+                             .arg(i + 1).arg(display(path));
+            return;
+        }
+        starts << i;
+    }
+    auto header = [&](int k) { return lines[starts[k]].trimmed(); };
+    auto end = [&](int k) { return k + 1 < starts.size() ? starts[k + 1] : int(lines.size()); };
+    auto bodyLines = [&](int k) {
+        QStringList out;
+        for (int i = starts[k] + 1; i < end(k); ++i) {
+            const QString t = lines[i].trimmed();
+            if (!t.isEmpty() && !t.startsWith('#')) out << t;
+        }
+        return out;
+    };
+    static const QRegularExpression outerRe(QStringLiteral("^\\[\\[hooks\\.([A-Za-z]+)\\]\\]$"));
+    static const QRegularExpression commandRe(QStringLiteral("^command\\s*=\\s*\"((?:[^\"\\\\]|\\\\[\"\\\\])*)\"$"));
+    QVector<bool> drop(lines.size(), false);
+    QStringList removedEvents;
+    int removed = 0;
+    for (int k = 0; k < starts.size(); ++k) {
+        const QRegularExpressionMatch om = outerRe.match(header(k));
+        if (!om.hasMatch()) continue;
+        const QString event = om.captured(1);
+        const QString inner = QStringLiteral("[[hooks.%1.hooks]]").arg(event);
+        int j = k + 1;
+        int ours = 0, theirs = 0;
+        for (; j < starts.size() && header(j) == inner; ++j) {
+            const QStringList body = bodyLines(j);
+            QString command;
+            bool typed = false, other = false;
+            for (const QString& t : body) {
+                const QRegularExpressionMatch cm = commandRe.match(t);
+                if (cm.hasMatch() && command.isNull()) {
+                    command = cm.captured(1);
+                    command.replace(QStringLiteral("\\\""), QStringLiteral("\"")).replace(QStringLiteral("\\\\"), QStringLiteral("\\"));
+                } else if (QString(t).remove(' ') == QLatin1String("type=\"command\"") && !typed) {
+                    typed = true;
+                } else {
+                    other = true;
+                }
+            }
+            if (typed && !other && isOwnedHook("codex", event, command)) {
+                for (int i = starts[j]; i < end(j); ++i) drop[i] = true;
+                ++ours;
+                ++removed;
+                removedEvents << event;
+            } else {
+                ++theirs;
+            }
+        }
+        // Subtables of this entry other than its handlers: not Cortland's shape.
+        const bool sub = j < starts.size() && (header(j).startsWith("[hooks." + event + ".") ||
+                                               header(j).startsWith("[[hooks." + event + "."));
+        if (ours > 0 && theirs == 0 && !sub && bodyLines(k).isEmpty())
+            for (int i = starts[k]; i < end(k); ++i) drop[i] = true;
+    }
+    QStringList kept;
+    int firstStray = -1;
+    for (int i = 0; i < lines.size(); ++i) {
+        if (drop[i]) continue;
+        kept << lines[i];
+        if (firstStray < 0 && mentionsHelper(lines[i])) firstStray = i;
+    }
+    if (firstStray >= 0) {
+        plan.error = tr("Line %1 of %2 runs a Cortland helper in a way Cortland didn't write, so nothing was "
+                        "changed. Edit or remove it yourself, then try again.")
+                         .arg(firstStray + 1).arg(display(path));
+        return;
+    }
+    if (removed == 0) return;
+    while (!kept.isEmpty() && kept.last().trimmed().isEmpty()) kept.removeLast();
+    plan.hooksPath = path;
+    plan.hooksContent = kept.isEmpty() ? QByteArray() : (kept.join('\n') + '\n').toUtf8();
+    plan.changes << (removed == 1 ? tr("Remove Cortland's hook from %1 (%2)")
+                                  : tr("Remove Cortland's %1 hooks from %2 (%3)").arg(removed))
+                        .arg(display(path), eventList(removedEvents));
+    plan.keeps << tr("Everything else in %1, including [features] hooks = true (your own hooks may need it)")
+                      .arg(display(path));
+    if (QFileInfo(path).isSymLink())
+        plan.keeps << tr("%1 stays a link to %2").arg(display(path), QFileInfo(path).canonicalFilePath());
+}
+
+void AgentInstaller::planPiRemoval(RemovalPlan& plan) const {
+    const QString path = m_home + "/.pi/agent/extensions/cortland-status.ts";
+    const QFileInfo info(path);
+    if (!info.exists() && !info.isSymLink()) return;
+    if (info.isSymLink()) {
+        plan.error = tr("%1 is a link to %2, which Cortland didn't make, so nothing was changed. Remove the link "
+                        "yourself if you want the extension gone.")
+                         .arg(display(path), info.symLinkTarget());
+        return;
+    }
+    QFile res(":/agents/cortland-status.ts");
+    QByteArray firstLine;
+    if (res.open(QIODevice::ReadOnly)) firstLine = res.readLine().trimmed();
+    QFile f(path);
+    const QByteArray head = f.open(QIODevice::ReadOnly) ? f.readLine().trimmed() : QByteArray();
+    if (firstLine.isEmpty() || head != firstLine) {
+        plan.error = tr("%1 doesn't look like the extension Cortland writes, so nothing was changed. "
+                        "Delete it yourself if it's yours to remove.")
+                         .arg(display(path));
+        return;
+    }
+    plan.hooksPath = path;
+    plan.deleteHooksFile = true;
+    plan.changes << tr("Delete Cortland's Pi extension, %1").arg(display(path));
+    plan.keeps << tr("Your other Pi extensions and settings");
+}
+
+void AgentInstaller::planAgyRemoval(RemovalPlan& plan) const {
+    const QString path = m_home + "/.gemini/config/hooks.json";
+    const QByteArray raw = readText(path).toUtf8();
+    if (raw.trimmed().isEmpty()) return;
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        plan.error = tr("%1 isn't a valid JSON object (%2), so nothing was changed. Fix it, then try again.")
+                         .arg(display(path), err.error != QJsonParseError::NoError ? err.errorString() : tr("not an object"));
+        return;
+    }
+    QJsonObject file = doc.object();
+    if (!file.contains(kAgyHookSet) && !mentionsHelper(QString::fromUtf8(raw))) return;
+    const bool had = file.contains(kAgyHookSet);
+    file.remove(kAgyHookSet);
+    QStringList where;
+    for (const QString& key : file.keys())
+        if (mentionsHelper(QString::fromUtf8(QJsonDocument(QJsonObject{{key, file.value(key)}}).toJson()))) where << key;
+    if (!where.isEmpty()) {
+        plan.error = tr("The %1 hook set in %2 runs a Cortland helper, and Cortland only writes its own \"%3\" set, "
+                        "so nothing was changed. Edit it yourself, then try again.")
+                         .arg(where.join(", "), display(path), kAgyHookSet);
+        return;
+    }
+    if (!had) return;
+    plan.hooksPath = path;
+    plan.hooksContent = agenthooks::twoSpaceJson(file);
+    plan.changes << tr("Remove Cortland's \"%1\" hook set from %2").arg(kAgyHookSet, display(path));
+    plan.keeps << (file.isEmpty() ? tr("%1 itself, now with no hook sets").arg(display(path))
+                                  : tr("Your other hook sets in %1 (%2)").arg(display(path), file.keys().join(", ")));
+    if (QFileInfo(path).isSymLink())
+        plan.keeps << tr("%1 stays a link to %2").arg(display(path), QFileInfo(path).canonicalFilePath());
+}
+
+void AgentInstaller::planSkillRemoval(const QString& agent, RemovalPlan& plan) const {
+    const QString root = skillRoot(agent);
+    for (const QString& name : {QStringLiteral("cortland-panes"), QStringLiteral("cortland-queue"), QStringLiteral("delegate")}) {
+        const QString dir = root + "/" + name;
+        const QFileInfo info(dir);
+        if (!info.exists() && !info.isSymLink()) continue;
+        if (info.isSymLink()) {
+            plan.keeps << tr("%1: a link you made").arg(display(dir));
+            continue;
+        }
+        if (!info.isDir()) continue;
+        // The delegate skill is Cortland's only when it carries the marker.
+        if (name == QLatin1String("delegate") && !QFileInfo::exists(dir + "/" + kManagedMarker)) {
+            plan.keeps << tr("%1: your own copy").arg(display(dir));
+            continue;
+        }
+        // Only the files Cortland writes; anything else is someone's work.
+        bool foreign = false;
+        QDirIterator it(dir, QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot | QDir::System,
+                        QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString rel = QDir(dir).relativeFilePath(it.next());
+            const QFileInfo fi = it.fileInfo();
+            if (fi.isSymLink() || !(rel == "SKILL.md" || rel == "agents" || rel == "agents/openai.yaml" ||
+                                    rel == kManagedMarker))
+                foreign = true;
+        }
+        if (foreign) {
+            plan.keeps << tr("%1: it has files Cortland didn't write").arg(display(dir));
+            continue;
+        }
+        plan.skillDirs << dir;
+    }
+    if (!plan.skillDirs.isEmpty()) {
+        QStringList shown;
+        for (const QString& d : plan.skillDirs) shown << d.section('/', -1);
+        plan.changes << tr("Delete Cortland's skills from %1: %2").arg(display(root), shown.join(", "));
+    }
+}
+
+AgentInstaller::RemovalPlan AgentInstaller::planRemoval(const QString& agent) const {
+    RemovalPlan plan;
+    if (agent == "claude") planClaudeRemoval(plan);
+    else if (agent == "codex") planCodexRemoval(plan);
+    else if (agent == "pi") planPiRemoval(plan);
+    else if (agent == "agy") planAgyRemoval(plan);
+    else {
+        plan.error = tr("Unknown agent %1").arg(agent);
+        return plan;
+    }
+    if (!plan.error.isEmpty()) return plan;
+    planSkillRemoval(agent, plan);
+    // Shared: cortland-ctl drives panes, and other agents run the hooks.
+    plan.keeps << tr("cortland-ctl and the hook helpers in ~/.local/bin: Cortland's panes and any other "
+                     "connected agent use them");
+    return plan;
+}
+
+bool AgentInstaller::removable(const QString& agent) const {
+    const RemovalPlan plan = planRemoval(agent);
+    return !plan.error.isEmpty() || !plan.changes.isEmpty();
+}
+
+QVariantMap AgentInstaller::removalPreview(const QString& agent) const {
+    const RemovalPlan plan = planRemoval(agent);
+    QString name = agent;
+    for (const AgentInfo& a : kAgents)
+        if (agent == QLatin1String(a.id)) name = QString::fromLatin1(a.name);
+    return {{"agent", agent},
+            {"name", name},
+            {"ok", plan.error.isEmpty()},
+            {"error", plan.error},
+            {"changes", plan.changes},
+            {"keeps", plan.error.isEmpty() ? plan.keeps : QStringList()}};
+}
+
+bool AgentInstaller::remove(const QString& agent) {
+    m_lastError.clear();
+    const RemovalPlan plan = planRemoval(agent);
+    if (!plan.error.isEmpty()) {
+        m_lastError = plan.error;
+        emit changed();
+        return false;
+    }
+    // The hooks first: until they're gone nothing else is touched, and once
+    // they are, installed() is false and refresh() leaves this agent alone.
+    if (!plan.hooksPath.isEmpty()) {
+        bool ok;
+        if (plan.deleteHooksFile) {
+            ok = QFile::remove(plan.hooksPath);
+            if (!ok) m_lastError = tr("Can't delete %1").arg(display(plan.hooksPath));
+        } else {
+            ok = writeIfChanged(plan.hooksPath, plan.hooksContent);
+        }
+        if (!ok) {
+            m_lastError = tr("%1, so nothing was removed.").arg(m_lastError);
+            emit changed();
+            return false;
+        }
+    }
+    QStringList failed;
+    for (const QString& dir : plan.skillDirs) {
+        if (QFileInfo(dir).isSymLink()) continue;
+        if (!QDir(dir).removeRecursively()) failed << display(dir);
+    }
+    if (!failed.isEmpty()) {
+        m_lastError = tr("Cortland's hooks are removed, but %1 couldn't be deleted. Remove it again, or delete it "
+                         "yourself; Cortland won't put it back.")
+                          .arg(failed.join(", "));
+        emit changed();
+        return false;
+    }
+    emit changed();
+    return true;
 }

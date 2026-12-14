@@ -591,7 +591,8 @@ into `~/.local/share/cortland/app/`, with `cortland` in `~/.local/bin` and an
 entry in the app launcher. No root and no FUSE needed; Qt is bundled.
 
 Run it again to upgrade. `sh -s -- --version v0.1.5` installs a given
-release, `--uninstall` removes Cortland (settings stay), `--appimage` uses
+release, `--uninstall` removes Cortland (settings stay; so do agent hooks,
+which it lists first: remove them in Preferences → Agents → Remove), `--appimage` uses
 the AppImage on Arch too, and `--help` lists the rest. The AppImage also runs
 on its own (`chmod +x Cortland-*.AppImage`, then open it); x86_64 only for
 now.

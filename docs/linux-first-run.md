@@ -122,6 +122,26 @@ Hooks go into `~/.claude/settings.json`, `~/.codex/config.toml`,
 installed every time it starts, but never creates new ones on launch. They
 stay silent while Cortland isn't running.
 
+**Removing hooks.** **Remove…** (on any agent with Cortland's hooks or skills)
+first shows what will change and what stays, and changes nothing until you
+press its **Remove**. It takes out only what Cortland wrote: the hook entries
+whose commands are exactly Cortland's (the edit gate included), Pi's
+`cortland-status.ts`, agy's `cortland` hook set, and the `cortland-panes`,
+`cortland-queue` and Cortland-marked `delegate` skill folders. It keeps your
+own hooks and settings, Codex's `[features] hooks = true`, any skill that's a
+link, unmarked, or has files Cortland didn't write, symlinked settings files
+(edited through the link), and the helpers in `~/.local/bin`, which panes and
+other agents still use. If a settings file doesn't parse, or something runs
+`cortland-agent-status` or `cortland-telemetry` in a way Cortland didn't write,
+it refuses, says where, and changes nothing. Once the hooks are gone the
+launch refresh leaves that agent alone, so nothing comes back until you press
+**Install**.
+
+`install.sh --uninstall` checks for the hooks before it removes anything,
+lists where they are, and points at **Preferences → Agents → Remove** (asking
+whether to go on when it can). Cortland removed, it says which files still
+have them.
+
 **Without hooks**, Cortland guesses the agent's state from its output
 (prompt phrases, spinner text, and a quiet spell after working). You get no
 cost, no context usage, no edit approvals, and the changes pane doesn't open
@@ -218,11 +238,11 @@ no sign-in), and `help-output.txt` has `install.sh --help` and
 
 ## 3. Audit findings (current instructions vs source)
 
-- **No way to remove hooks.** After `install.sh --uninstall`, the script says
-  "Agent hooks Cortland added (Preferences → Agents) stay too; remove them
-  there first if you want them gone", but Preferences → Agents only has
-  **Install** and **Reinstall**. Today the only way is to edit the agent's
-  settings files by hand.
+- **No way to remove hooks** (fixed by queue item `q33kx`). `install.sh
+  --uninstall` said to remove the hooks in Preferences → Agents, which only
+  had **Install** and **Reinstall**, and said it after removing Cortland.
+  Preferences now has **Remove…** with a preview, and the script says it
+  before removing anything (see "Removing hooks" above).
 - **"Detected" could mislead** (fixed by queue item `qyfut`). It checks for
   the config folder, not the binary. Preferences and first run now show the
   CLI on `PATH` as its own fact beside the folder and the hooks, and say when
@@ -247,8 +267,6 @@ them.
 
 - In Preferences → Agents, tell "CLI not on PATH" apart from "never run".
   Today both show as "Not detected".
-- Add a **Remove** button for agent hooks, matching install.sh's uninstall
-  message.
 - Add a first-run hint in an empty window: "Run `claude` (or codex, pi, agy)
   in a pane", with a link to Preferences → Agents when no integration is
   installed.

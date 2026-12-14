@@ -5510,6 +5510,412 @@ private slots:
         QVERIFY2(!QFileInfo::exists(ran), "an agent CLI was run");
     }
 
+    // Removal takes out exactly what install() added, for every agent, and
+    // leaves the person's own hooks, settings, skills and links. The home
+    // has a space in it, so the helper paths are quoted.
+    void installerRemovesOnlyCortlandsHooks() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.path() + "/my home", helpers = dir.path() + "/helpers";
+        fakeHelpers(helpers);
+        const QByteArray claudeBefore =
+            "{\n  \"theme\": \"auto\",\n  \"hooks\": {\n"
+            "    \"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"my-stop.sh\"}]}],\n"
+            "    \"PreToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"guard.sh\"}]}]\n"
+            "  }\n}\n";
+        write(home + "/.claude/settings.json", claudeBefore);
+        write(home + "/.claude/skills/my-skill/SKILL.md", "mine");
+        const QByteArray codexBefore =
+            "model = \"gpt-5\"\n\n[tui]\nx = true\n\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\n"
+            "command = \"my-stop\"\n";
+        write(home + "/.codex/config.toml", codexBefore);
+        // A delegate skill of the person's own, linked in.
+        QDir().mkpath(dir.path() + "/dotfiles/delegate");
+        QDir().mkpath(home + "/.codex/skills");
+        QVERIFY(QFile::link(dir.path() + "/dotfiles/delegate", home + "/.codex/skills/delegate"));
+        write(home + "/.pi/agent/extensions/mine.ts", "// mine\n");
+        QDir().mkpath(home + "/.gemini/antigravity-cli");
+        const QByteArray agyBefore =
+            "{\n  \"mine\": {\n    \"Stop\": [{\"type\": \"command\", \"command\": \"echo bye\"}]\n  }\n}\n";
+        write(home + "/.gemini/config/hooks.json", agyBefore);
+
+        AgentInstaller installer(home, helpers);
+        for (const QString& a : AgentInstaller::agentIds()) {
+            QVERIFY2(!installer.removable(a), qPrintable(a));
+            QVERIFY(installer.install(a));
+            QVERIFY(installer.installed(a));
+            QVERIFY2(installer.removable(a), qPrintable(a));
+        }
+        QVERIFY(slurp(home + "/.claude/settings.json").contains("'" + home.toUtf8() + "/.local/bin/cortland-agent-status' busy"));
+        QVERIFY(QFileInfo::exists(home + "/.claude/skills/delegate/.cortland-installed"));
+        // A Cortland skill copy someone added notes to is theirs now.
+        write(home + "/.gemini/config/skills/cortland-queue/notes.md", "my notes");
+
+        // The preview reads, never writes.
+        const QMap<QString, QByteArray> installedState = snapshot(home);
+        const QVariantMap preview = installer.removalPreview("claude");
+        QCOMPARE(snapshot(home), installedState);
+        QVERIFY(preview.value("ok").toBool());
+        QCOMPARE(preview.value("name").toString(), QString("Claude Code"));
+        const QStringList changes = preview.value("changes").toStringList();
+        QCOMPARE(changes.size(), 2);
+        QVERIFY2(changes[0].startsWith("Remove Cortland's 11 hooks from ~/.claude/settings.json ("), qPrintable(changes[0]));
+        QCOMPARE(changes[1], QString("Delete Cortland's skills from ~/.claude/skills: cortland-panes, cortland-queue, delegate"));
+        const QStringList keeps = preview.value("keeps").toStringList();
+        QVERIFY(keeps.contains("Your other settings in ~/.claude/settings.json, and your 2 other hooks"));
+        QVERIFY(keeps.last().startsWith("cortland-ctl and the hook helpers in ~/.local/bin"));
+        const QVariantMap codexPreview = installer.removalPreview("codex");
+        QVERIFY(codexPreview.value("keeps").toStringList().contains("~/.codex/skills/delegate: a link you made"));
+        QVERIFY(installer.removalPreview("agy").value("keeps").toStringList().contains(
+            "~/.gemini/config/skills/cortland-queue: it has files Cortland didn't write"));
+        QVERIFY(installer.removalPreview("pi").value("changes").toStringList().first().contains("cortland-status.ts"));
+
+        for (const QString& a : AgentInstaller::agentIds()) {
+            QVERIFY2(installer.remove(a), qPrintable(installer.lastError()));
+            QVERIFY2(!installer.installed(a), qPrintable(a));
+            QVERIFY2(!installer.removable(a), qPrintable(a));
+            QCOMPARE(installer.agents()[AgentInstaller::agentIds().indexOf(a)].toMap().value("removable").toBool(), false);
+        }
+        // Exactly what was there before, apart from Codex's hooks switch.
+        QCOMPARE(QJsonDocument::fromJson(slurp(home + "/.claude/settings.json")).object(),
+                 QJsonDocument::fromJson(claudeBefore).object());
+        // (install() puts [features] before the first table.)
+        QCOMPARE(slurp(home + "/.codex/config.toml"),
+                 QByteArray(codexBefore).replace("[tui]", "[features]\nhooks = true\n\n[tui]"));
+        QVERIFY(!QFileInfo::exists(home + "/.pi/agent/extensions/cortland-status.ts"));
+        QCOMPARE(slurp(home + "/.pi/agent/extensions/mine.ts"), QByteArray("// mine\n"));
+        QCOMPARE(QJsonDocument::fromJson(slurp(home + "/.gemini/config/hooks.json")).object(),
+                 QJsonDocument::fromJson(agyBefore).object());
+        for (const QString& root : {"/.claude/skills", "/.codex/skills", "/.pi/agent/skills", "/.gemini/config/skills"}) {
+            QVERIFY2(!QFileInfo::exists(home + root + "/cortland-panes"), qPrintable(root));
+        }
+        QVERIFY(!QFileInfo::exists(home + "/.claude/skills/delegate"));
+        QCOMPARE(slurp(home + "/.claude/skills/my-skill/SKILL.md"), QByteArray("mine"));
+        QVERIFY(QFileInfo(home + "/.codex/skills/delegate").isSymLink());
+        QCOMPARE(slurp(home + "/.gemini/config/skills/cortland-queue/notes.md"), QByteArray("my notes"));
+        // Shared helpers stay.
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            QVERIFY(QFileInfo(home + "/.local/bin/" + h).isExecutable());
+
+        // A launch's refresh and the delegate setting put nothing back.
+        const QMap<QString, QByteArray> removedState = snapshot(home);
+        installer.refresh();
+        installer.setDelegateSkillEnabled(false);
+        installer.setDelegateSkillEnabled(true);
+        AgentInstaller(home, helpers).refresh();
+        QCOMPARE(snapshot(home), removedState);
+
+        // Removing again is a no-op that succeeds.
+        for (const QString& a : AgentInstaller::agentIds()) {
+            QVERIFY(installer.remove(a));
+            QVERIFY(installer.removalPreview(a).value("changes").toStringList().isEmpty());
+        }
+        QCOMPARE(snapshot(home), removedState);
+
+        // Reinstalling works as before, and removing that leaves the same files.
+        for (const QString& a : AgentInstaller::agentIds()) QVERIFY(installer.install(a));
+        QVERIFY(QFileInfo::exists(home + "/.claude/skills/cortland-panes/SKILL.md"));
+        QVERIFY(QFileInfo::exists(home + "/.claude/skills/delegate/.cortland-installed"));
+        for (const QString& a : AgentInstaller::agentIds()) QVERIFY(installer.remove(a));
+        QCOMPARE(snapshot(home), removedState);
+    }
+
+    // Settings removal can't read, or helpers run in ways Cortland didn't
+    // write, make it refuse and change nothing.
+    void installerRemovalRefusesAmbiguousOrBrokenConfig() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        fakeHelpers(helpers);
+        for (const char* d : {"/.claude", "/.codex", "/.pi", "/.gemini/antigravity-cli"}) QDir().mkpath(home + d);
+        AgentInstaller installer(home, helpers);
+        for (const QString& a : AgentInstaller::agentIds()) QVERIFY(installer.install(a));
+
+        auto refuses = [&](const QString& agent, const QString& errorPart) {
+            const QMap<QString, QByteArray> before = snapshot(home);
+            const QVariantMap preview = installer.removalPreview(agent);
+            if (preview.value("ok").toBool()) return QStringLiteral("%1: preview said ok").arg(agent);
+            if (!preview.value("error").toString().contains(errorPart))
+                return QStringLiteral("%1: preview error: %2").arg(agent, preview.value("error").toString());
+            if (!installer.removable(agent)) return agent + ": not removable, so the reason can't be seen";
+            if (installer.remove(agent)) return agent + ": remove() succeeded";
+            if (!installer.lastError().contains(errorPart)) return agent + ": lastError: " + installer.lastError();
+            if (snapshot(home) != before) return agent + ": files changed";
+            return QString();
+        };
+        const QString claude = home + "/.claude/settings.json";
+        const QByteArray claudeInstalled = slurp(claude);
+
+        // Claude: broken JSON, then a helper inside someone's own command,
+        // then one outside the hooks.
+        write(claude, "{ \"hooks\": ");
+        QCOMPARE(refuses("claude", "isn't a valid JSON object"), QString());
+        write(claude, "[1]");
+        QCOMPARE(refuses("claude", "isn't a valid JSON object"), QString());
+        QJsonObject s = QJsonDocument::fromJson(claudeInstalled).object();
+        QJsonObject hooks = s.value("hooks").toObject();
+        QJsonArray stop = hooks.value("Stop").toArray();
+        stop.append(QJsonObject{{"hooks", QJsonArray{QJsonObject{
+                                              {"type", "command"},
+                                              {"command", "notify-send hi && ~/.local/bin/cortland-agent-status done"}}}}});
+        hooks["Stop"] = stop;
+        s["hooks"] = hooks;
+        write(claude, QJsonDocument(s).toJson());
+        QCOMPARE(refuses("claude", "(hooks.Stop)"), QString());
+        // A helper's own command under an event Cortland doesn't use there.
+        s = QJsonDocument::fromJson(claudeInstalled).object();
+        s["statusLine"] = QJsonObject{{"type", "command"}, {"command", "cortland-telemetry"}};
+        write(claude, QJsonDocument(s).toJson());
+        QCOMPARE(refuses("claude", "(statusLine)"), QString());
+        QVERIFY(installer.installed("claude"));
+
+        // Codex: a handler with an extra key, a broken header, a stray mention.
+        const QString codex = home + "/.codex/config.toml";
+        const QString codexInstalled = QString::fromUtf8(slurp(codex));
+        write(codex, QString(codexInstalled).replace("type = \"command\"\ncommand = \"" + home + "/.local/bin/cortland-agent-status done\"",
+                                                     "type = \"command\"\ntimeout = 5\ncommand = \"" + home +
+                                                         "/.local/bin/cortland-agent-status done\"").toUtf8());
+        QVERIFY(slurp(codex).contains("timeout = 5"));
+        QCOMPARE(refuses("codex", "runs a Cortland helper in a way Cortland didn't write"), QString());
+        write(codex, (codexInstalled + "\n[[hooks.Stop]\n").toUtf8());
+        QCOMPARE(refuses("codex", "doesn't read as a TOML table header"), QString());
+        write(codex, ("notify = [\"cortland-telemetry\"]\n" + codexInstalled).toUtf8());
+        QCOMPARE(refuses("codex", "Line 1 of ~/.codex/config.toml"), QString());
+
+        // Pi: a link, then a file that isn't Cortland's extension.
+        const QString pi = home + "/.pi/agent/extensions/cortland-status.ts";
+        const QByteArray piInstalled = slurp(pi);
+        QFile::remove(pi);
+        write(dir.path() + "/dotfiles/cortland-status.ts", piInstalled);
+        QVERIFY(QFile::link(dir.path() + "/dotfiles/cortland-status.ts", pi));
+        QCOMPARE(refuses("pi", "is a link to"), QString());
+        QFile::remove(pi);
+        write(pi, "// my own status extension\n");
+        QCOMPARE(refuses("pi", "doesn't look like the extension Cortland writes"), QString());
+
+        // agy: not an object, then another set running a helper.
+        const QString agy = home + "/.gemini/config/hooks.json";
+        const QByteArray agyInstalled = slurp(agy);
+        write(agy, "[]");
+        QCOMPARE(refuses("agy", "isn't a valid JSON object"), QString());
+        QJsonObject a = QJsonDocument::fromJson(agyInstalled).object();
+        a["mine"] = QJsonObject{{"Stop", QJsonArray{QJsonObject{{"type", "command"}, {"command", "cortland-telemetry agy"}}}}};
+        write(agy, QJsonDocument(a).toJson());
+        QCOMPARE(refuses("agy", "The mine hook set"), QString());
+
+        // Put right, each one removes.
+        write(claude, claudeInstalled);
+        write(codex, codexInstalled.toUtf8());
+        QFile::remove(pi);
+        write(pi, piInstalled);
+        write(agy, agyInstalled);
+        for (const QString& id : AgentInstaller::agentIds()) QVERIFY2(installer.remove(id), qPrintable(installer.lastError()));
+        QVERIFY(!installer.removalPreview("nope").value("ok").toBool());
+        QVERIFY(!installer.remove("nope"));
+    }
+
+    // A file that can't be written stops removal before anything changes; a
+    // skill that can't be deleted after the hooks are gone is reported, kept
+    // from coming back, and goes on the next try.
+    void installerRemovalPartialFailures() {
+        if (::geteuid() == 0) QSKIP("root ignores the read-only folders this test relies on");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        fakeHelpers(helpers);
+        QDir().mkpath(home + "/.claude");
+        QDir().mkpath(home + "/.pi");
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install("claude"));
+        QVERIFY(installer.install("pi"));
+        const auto rw = QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner;
+        const auto ro = QFile::ReadOwner | QFile::ExeOwner;
+
+        // The settings folder is read-only: nothing is removed, skills included.
+        QVERIFY(QFile::setPermissions(home + "/.claude", ro));
+        auto restoreClaude = qScopeGuard([&] { QFile::setPermissions(home + "/.claude", rw); });
+        QMap<QString, QByteArray> before = snapshot(home);
+        QVERIFY(!installer.remove("claude"));
+        QVERIFY2(installer.lastError().contains("so nothing was removed"), qPrintable(installer.lastError()));
+        QCOMPARE(snapshot(home), before);
+        QVERIFY(installer.installed("claude"));
+        QVERIFY(QFile::setPermissions(home + "/.claude", rw));
+
+        // Same for Pi's extension, which is deleted rather than edited.
+        QVERIFY(QFile::setPermissions(home + "/.pi/agent/extensions", ro));
+        auto restorePi = qScopeGuard([&] { QFile::setPermissions(home + "/.pi/agent/extensions", rw); });
+        before = snapshot(home);
+        QVERIFY(!installer.remove("pi"));
+        QVERIFY2(installer.lastError().startsWith("Can't delete ~/.pi/agent/extensions/cortland-status.ts"),
+                 qPrintable(installer.lastError()));
+        QCOMPARE(snapshot(home), before);
+        QVERIFY(QFile::setPermissions(home + "/.pi/agent/extensions", rw));
+        QVERIFY(installer.remove("pi"));
+
+        // A skill folder that can't be emptied: the hooks still go.
+        const QString queue = home + "/.claude/skills/cortland-queue";
+        QVERIFY(QFile::setPermissions(queue, ro));
+        auto restoreQueue = qScopeGuard([&] { QFile::setPermissions(queue, rw); });
+        QVERIFY(!installer.remove("claude"));
+        QVERIFY2(installer.lastError().contains("hooks are removed, but ~/.claude/skills/cortland-queue couldn't be deleted"),
+                 qPrintable(installer.lastError()));
+        QVERIFY(!installer.installed("claude"));
+        QVERIFY(!QFileInfo::exists(home + "/.claude/skills/cortland-panes"));
+        QVERIFY(QFileInfo::exists(queue + "/SKILL.md"));
+        // What's left is still Cortland's to remove, and a launch doesn't
+        // rebuild anything around it.
+        const QMap<QString, QByteArray> partial = snapshot(home);
+        installer.refresh();
+        QCOMPARE(snapshot(home), partial);
+        QVERIFY(installer.removable("claude"));
+        QVERIFY(installer.removalPreview("claude").value("changes").toStringList().contains(
+            "Delete Cortland's skills from ~/.claude/skills: cortland-queue"));
+        QVERIFY(QFile::setPermissions(queue, rw));
+        QVERIFY2(installer.remove("claude"), qPrintable(installer.lastError()));
+        QVERIFY(!QFileInfo::exists(queue));
+        QVERIFY(!installer.removable("claude"));
+    }
+
+    // Preferences → Agents: Remove… opens a preview of what changes and what
+    // stays; only its own Remove changes files. A refusal shows why and
+    // offers nothing to confirm. CORTLAND_AGENT_SHOT_DIR saves screenshots.
+    void preferencesPreviewsAgentRemoval() {
+        static const bool registered = [] {
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (!msg.contains(QLatin1String("PreferencesDialog.qml"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers", bin = dir.path() + "/bin";
+        fakeHelpers(helpers);
+        QDir().mkpath(bin);
+        for (const char* name : {"claude", "codex"}) {
+            write(bin + "/" + name, "#!/bin/sh\nexit 0\n");
+            QFile::setPermissions(bin + "/" + name, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+        write(home + "/.claude/settings.json",
+              "{\"theme\": \"auto\", \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"my-stop.sh\"}]}]}}\n");
+        QDir().mkpath(home + "/.codex");
+        const QByteArray savedPath = qgetenv("PATH");
+        qputenv("PATH", QFile::encodeName(bin));
+        const auto restorePath = qScopeGuard([savedPath] { qputenv("PATH", savedPath); });
+        const QString shots = qEnvironmentVariable("CORTLAND_AGENT_SHOT_DIR");
+        if (!shots.isEmpty()) QDir().mkpath(shots);
+
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install("claude"));
+        QVERIFY(installer.install("codex"));
+        // Codex's config runs a helper in a way Cortland didn't write.
+        const QString codex = home + "/.codex/config.toml";
+        write(codex, "notify = [\"cortland-telemetry\"]\n" + slurp(codex));
+
+        QTemporaryDir configDir, themeDir;
+        Config config(configDir.path() + "/config.toml");
+        write(themeDir.path() + "/theme/colors.toml",
+              "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+              "red = \"#f7768e\"\ngreen = \"#9ece6a\"\nyellow = \"#e0af68\"\nblue = \"#7aa2f7\"\n"
+              "muted = \"#565f89\"\nselection = \"#283457\"\n");
+        Theme theme(themeDir.path());
+        FakeIntegrations integrations;
+        QQmlPropertyMap stub;
+        stub.insert("ignored", QVariantList());
+        stub.insert("ignoredError", QString());
+
+        QQuickView window;
+        for (const char* n : {"riskCenter", "desktop", "automation", "daemonControl", "remoteHelper", "approvals"})
+            window.rootContext()->setContextProperty(n, &stub);
+        window.rootContext()->setContextProperty("agentInstaller", &installer);
+        window.rootContext()->setContextProperty("integrations", &integrations);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        const QUrl url("qrc:/PreferencesRemovalHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\nimport QtQuick.Controls.Material\n"
+                   "Rectangle { width: 900; height: 760; color: appTheme.background\n"
+                   "  Material.theme: appTheme.dark ? Material.Dark : Material.Light\n"
+                   "  Material.accent: appTheme.accent; Material.background: appTheme.surface\n"
+                   "  Material.foreground: appTheme.foreground\n"
+                   "  PreferencesDialog { objectName: \"prefs\"; page: 3 } }",
+                   url);
+        QObject* root = c->create();
+        if (!root) qWarning().noquote() << c->errorString();
+        QVERIFY(root);
+        window.setContent(url, c, root);
+        window.resize(900, 760);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        std::function<QQuickItem*(QQuickItem*, const QString&)> walk = [&](QQuickItem* in, const QString& name) -> QQuickItem* {
+            if (in->objectName() == name) return in;
+            for (QQuickItem* ch : in->childItems())
+                if (QQuickItem* hit = walk(ch, name)) return hit;
+            return nullptr;
+        };
+        auto item = [&](const QString& name) { return walk(window.contentItem(), name); };
+        auto text = [&](const QString& name) { return item(name)->property("text").toString(); };
+        QObject* prefs = root->findChild<QObject*>("prefs");
+        QVERIFY(prefs);
+        QMetaObject::invokeMethod(prefs, "open");
+
+        QQuickItem* removeClaude = nullptr;
+        QTRY_VERIFY((removeClaude = item("agentRemove-claude")) && removeClaude->isVisible());
+        QVERIFY(!item("agentRemove-pi")->isVisible());  // nothing of Cortland's there
+        QVERIFY(!item("agentRemovalPreview-claude")->isVisible());
+        const QMap<QString, QByteArray> before = snapshot(home);
+        QMetaObject::invokeMethod(removeClaude, "clicked");
+        QTRY_VERIFY(item("agentRemovalPreview-claude")->isVisible());
+        QCOMPARE(snapshot(home), before);  // the preview changed nothing
+        QCOMPARE(text("agentRemovalTitle-claude"), QString("Removing Claude Code's integration will:"));
+        QVERIFY(item("agentRemovalConfirm-claude")->isVisible());
+        QVERIFY(!item("agentRemovalError-claude")->isVisible());
+        // Scroll the preview into view for the screenshot.
+        auto showItem = [&](QQuickItem* it) {
+            for (QQuickItem* p = it->parentItem(); p; p = p->parentItem()) {
+                if (!p->inherits("QQuickFlickable")) continue;
+                const QPointF at = it->mapToItem(p->property("contentItem").value<QQuickItem*>(), QPointF(0, 0));
+                p->setProperty("contentY", std::max(0.0, at.y() - 120));
+                return;
+            }
+        };
+        showItem(item("agentRemovalPreview-claude"));
+        QTest::qWait(250);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-remove-claude-preview.png"));
+
+        // Cancel closes it untouched; the real Remove removes.
+        QMetaObject::invokeMethod(item("agentRemovalCancel-claude"), "clicked");
+        QTRY_VERIFY(!item("agentRemovalPreview-claude")->isVisible());
+        QCOMPARE(snapshot(home), before);
+        QMetaObject::invokeMethod(item("agentRemove-claude"), "clicked");
+        QTRY_VERIFY(item("agentRemovalPreview-claude")->isVisible());
+        QMetaObject::invokeMethod(item("agentRemovalConfirm-claude"), "clicked");
+        QTRY_VERIFY(!installer.installed("claude"));
+        QTRY_COMPARE(text("agentFacts-claude"), QString("claude on PATH  ·  ~/.claude found  ·  No hooks"));
+        QTRY_VERIFY(!item("agentRemove-claude")->isVisible());
+        QTRY_VERIFY(!item("agentRemovalPreview-claude")->isVisible());
+        QCOMPARE(QJsonDocument::fromJson(slurp(home + "/.claude/settings.json")).object().value("hooks").toObject()
+                     .value("Stop").toArray().size(), 1);
+        QTest::qWait(250);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-remove-claude-done.png"));
+
+        // Codex refuses: the reason shows, and there's no Remove to press.
+        const QMap<QString, QByteArray> codexBefore = snapshot(home);
+        QMetaObject::invokeMethod(item("agentRemove-codex"), "clicked");
+        QTRY_VERIFY(item("agentRemovalPreview-codex")->isVisible());
+        QCOMPARE(text("agentRemovalTitle-codex"), QString("Can't remove Codex's integration safely"));
+        QVERIFY(item("agentRemovalError-codex")->isVisible());
+        QVERIFY(text("agentRemovalError-codex").startsWith("Line 1 of ~/.codex/config.toml runs a Cortland helper"));
+        QVERIFY(!item("agentRemovalConfirm-codex")->isVisible());
+        QCOMPARE(snapshot(home), codexBefore);
+        showItem(item("agentRemovalPreview-codex"));
+        QTest::qWait(250);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-remove-codex-refused.png"));
+    }
+
     void remoteAgentHooksMatchLocalInstaller() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -7049,6 +7455,28 @@ private:
         QVERIFY(file.open(QIODevice::WriteOnly));
         file.write(contents);
     }
+    static QByteArray slurp(const QString& path) {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }
+    static QMap<QString, QByteArray> snapshot(const QString& root) {
+        QMap<QString, QByteArray> out;
+        QDirIterator it(root, QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot | QDir::System,
+                        QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString p = it.next();
+            out[QDir(root).relativeFilePath(p)] =
+                it.fileInfo().isSymLink() ? "-> " + it.fileInfo().symLinkTarget().toUtf8()
+                                          : (it.fileInfo().isDir() ? QByteArray("<dir>") : slurp(p));
+        }
+        return out;
+    }
+    static void fakeHelpers(const QString& helpers) {
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+    }
+
 
 private slots:
     // --- Integrations (Linux additions) ------------------------------------------------
