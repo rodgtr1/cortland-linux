@@ -146,9 +146,10 @@ only where it applies, and nothing changes until you press its button:
 On a desktop with none of these, the page says **No Omarchy bar, Waybar,
 Hyprland, or xdg-terminal-exec was found on this machine.**
 
-**To skip every desktop change:** press **Not now** on the first-launch card
-(or ignore it) and never press a button on the Integrations page. The card
-writes `~/.local/state/cortland/integrations-offered` and doesn't come back.
+**To skip every desktop change**, press **Not now**. Both **Not now** and
+**Set Up…** write `~/.local/state/cortland/integrations-offered` so the
+card won't return. Ignoring the card leaves it eligible to appear again.
+Opening Integrations alone doesn't change desktop settings.
 
 **Restart needs:**
 
@@ -179,10 +180,10 @@ AppImage. Then:
 
 ## 2. Ten-minute acceptance walkthrough
 
-Run it on a machine where Cortland is already installed, preferably as a
-**separate test user**, so your real agent accounts and `~/.claude` stay
-untouched. Inside a Cortland pane, a scratch `HOME=$(mktemp -d)` also works,
-because the pane's `CORTLAND_SOCKET_PATH` still points at the window. Keep a
+Use a **separate test user** with Cortland installed. Start the desktop
+session as that user before step A. Changing `HOME` inside
+a pane affects commands launched there, but Preferences still uses the
+home directory of the running application. Keep a
 second, non-Omarchy session ready (a VM or another machine) for step F. The
 times are targets. If a step runs over, note that as a finding, not a failure.
 
@@ -190,7 +191,7 @@ times are targets. If a step runs over, note that as a finding, not a failure.
 |---|---|---|---|
 | 0:00–1:30 | **A. Launch** | Start Cortland from the launcher. Wait 3 s. | The window opens. On Omarchy, the **Cortland works with your Omarchy desktop** card appears at the bottom right. |
 | 1:30–3:00 | **B. Skip / reopen** | Press **Not now**. Quit and reopen Cortland. Then use `Ctrl+Shift+P` → **Set Up Desktop Integrations**. | The card doesn't return. `~/.local/state/cortland/integrations-offered` exists. The palette opens **Preferences → Integrations**. No file under `~/.config/omarchy/plugins/` or `~/.config/xdg-terminals.list` has changed. |
-| 3:00–4:30 | **C. No CLI** | With no `~/.claude`, `~/.codex`, `~/.pi` or `~/.gemini/antigravity-cli` (test user or scratch HOME), open **Preferences → Agents** and run `cortland --install-agent-hooks`. | Every agent shows **Not detected on this machine.** with **Install** disabled. The command prints four `not detected, skipped` lines and exits 0. |
+| 3:00–4:30 | **C. No CLI** | With no `~/.claude`, `~/.codex`, `~/.pi` or `~/.gemini/antigravity-cli`, open **Preferences → Agents** and run `cortland --install-agent-hooks`. | Every agent shows **Not detected on this machine.** with **Install** disabled. The command prints four `not detected, skipped` lines and exits 0. |
 | 4:30–6:30 | **D. Signed-out CLI** | Run the agent CLI once without signing in (Ctrl+C at its login screen), then reopen **Preferences → Agents** and press **Install**. | The row now shows **Detected. Integration not installed.**, then **Integration installed.** and **Reinstall**. No sign-in was needed, and the CLI still asks you to log in when started. Nothing in Cortland asked for credentials. |
 | 6:30–8:30 | **E. Configured agent** | Use a signed-in agent with hooks, in a **new** session in a test repo. Ask for a one-line file edit. Open the **Agents** panel (`Ctrl+Shift+A`). | The row goes from working to done (or needs you) and shows cost and context. The changes pane opens beside the agent with the diff. Also record whether a session started *before* the hooks were installed reports live state. |
 | 8:30–10:00 | **F. Non-Omarchy** | In the prepared non-Omarchy session, launch Cortland and open **Preferences → Integrations**. | No first-launch card. Only the sections that apply are shown, or the **No Omarchy bar, Waybar, Hyprland, or xdg-terminal-exec was found on this machine.** line. Steps C–E behave the same. |
