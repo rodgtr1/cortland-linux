@@ -451,6 +451,19 @@ QString workerDoneWhen(const Item& item);
 
 // The failure sent back to the worker on its automatic round.
 QString failureMessage(const QString& checksDetail, const QString& outputTail);
+
+// What the checks' results (cortland-ctl verify's `checks`) say, split by
+// whose they are: `failed` (failed or timed out running) the worker's to
+// fix, `waited` (gave up waiting for a lock: a busy checkout) not; `tail`
+// the failed ones' output. Each entry is a line of checks_detail.
+struct ChecksOutcome {
+    QStringList failed;
+    QStringList waited;
+    QString tail;
+    // Nothing for the worker, though they didn't pass: the item is yours.
+    bool onlyWaited() const { return failed.isEmpty() && !waited.isEmpty(); }
+};
+ChecksOutcome checksOutcome(const QJsonArray& checks);
 // What a report with uncommitted changes gets back instead of its checks.
 QString uncommittedMessage(const QStringList& files);
 // The uncommitted files in a line (the first few, then how many more).

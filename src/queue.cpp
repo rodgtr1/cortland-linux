@@ -1428,6 +1428,26 @@ QString failureMessage(const QString& detail, const QString& tail) {
     return out;
 }
 
+ChecksOutcome checksOutcome(const QJsonArray& checks) {
+    ChecksOutcome out;
+    for (const QJsonValue& v : checks) {
+        const QJsonObject c = v.toObject();
+        const QString state = c.value(QStringLiteral("state")).toString();
+        if (state == QLatin1String("passed")) continue;
+        const QString name = c.value(QStringLiteral("name")).toString();
+        const QString why = c.value(QStringLiteral("reason")).toString();
+        if (state == QLatin1String("wait_timed_out")) {
+            out.waited << QStringLiteral("%1: %2").arg(name, why.isEmpty() ? QStringLiteral("gave up waiting for a lock") : why);
+            continue;
+        }
+        QString line = QStringLiteral("%1: %2 (exit %3)").arg(name, state).arg(c.value(QStringLiteral("exit_code")).toInt());
+        if (!why.isEmpty()) line += QStringLiteral(", ") + why;
+        out.failed << line;
+        out.tail += c.value(QStringLiteral("output_tail")).toString().right(1500) + QLatin1Char('\n');
+    }
+    return out;
+}
+
 QString uncommittedList(const QStringList& files) {
     constexpr int kShown = 20;
     QString out = files.mid(0, kShown).join(QStringLiteral(", "));

@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QJsonObject>
 #include <QList>
 #include <QObject>
 #include <QPointer>
@@ -28,7 +29,8 @@ class QTimer;
 // agent.
 //
 // Where the commands come from:
-//   - config.toml `[verify]`: commands, timeout_seconds, auto_send (panes),
+//   - config.toml `[verify]`: commands, timeout_seconds, lock_wait_seconds,
+//     auto_send (panes),
 //     headless_auto_send (headless workers, whose checks cortlandd runs),
 //     max_auto_rounds. These are the person's own and run without asking.
 //   - `.cortland/verify.toml` in the repository, with the same keys at the
@@ -58,6 +60,9 @@ struct Command {
 struct Settings {
     QList<Command> commands;
     int timeoutSeconds = 600;
+    // How long a command may wait, in all, for a lock it says it waits on
+    // (bin/checkout-lock): that time doesn't count against timeoutSeconds.
+    int lockWaitSeconds = 1800;
     bool autoSend = false;         // panes
     bool headlessAutoSend = true;  // headless workers
     int maxAutoRounds = 2;
@@ -65,6 +70,23 @@ struct Settings {
 };
 
 constexpr int kDefaultTimeoutSeconds = 600;
+constexpr int kDefaultLockWaitSeconds = 1800;
+
+// Waiting for a lock, told rather than guessed: each command runs with
+// CORTLAND_LOCK_FD naming the write end of a pipe. A command that waits for a
+// lock another process holds (bin/checkout-lock waits on build/.lock) writes
+// "waiting <lock>\n" there before it blocks and "acquired <lock>\n" once it
+// has it. While anything waits, the command's timeout stands still; the
+// waits together may last lockWaitSeconds, after which the command is
+// stopped as WaitTimedOut. Nothing it prints is read for this, and a
+// command that writes nothing is timed as it always was.
+constexpr const char* kLockFdVariable = "CORTLAND_LOCK_FD";
+struct LockEvent {
+    enum Kind { None, Waiting, Acquired } kind = None;
+    QString lock;
+};
+// One line written to the pipe; None for anything else.
+LockEvent parseLockLine(const QByteArray& line);
 constexpr int kTailLines = 200;
 constexpr int kPromptLines = 150;
 // Output kept per command while it runs (the tail is cut from this).
@@ -170,21 +192,39 @@ private:
 QString stripAnsi(const QString& text);
 QString tidyOutput(const QByteArray& raw, int maxLines = kTailLines);
 
-enum class State { Queued, Running, Passed, Failed, TimedOut, Cancelled };
+// TimedOut: it ran past timeoutSeconds (time it spent waiting for a lock
+// not counted). WaitTimedOut: it waited for a lock past lockWaitSeconds and
+// was stopped: a busy checkout, not something in the change to fix.
+enum class State { Queued, Running, Passed, Failed, TimedOut, Cancelled, WaitTimedOut };
 QString stateName(State s);
+// Whether a check that ended so says something about the code: failed or
+// ran too long. Waiting too long for a lock doesn't, so it isn't handed to
+// an agent to fix.
+bool repairable(State s);
+// Didn't pass: failed, timed out, or gave up waiting.
+bool failedState(State s);
 
 struct CheckResult {
     QString name;
     QString command;
     State state = State::Queued;
     int exitCode = -1;
-    qint64 durationMs = 0;
-    QString outputTail;
+    qint64 durationMs = 0;  // from start to end, waits included
+    QString outputTail = {};
+    qint64 lockWaitMs = 0;  // of durationMs, how long it waited for a lock
+    QString lockName = {};  // the lock it waited for last ("build/.lock")
+    bool waiting = false;   // running, and waiting for lockName now
+    QString reason = {};    // how it ended, when that needs saying (a timeout)
 };
+// How a check ended, in words, when that takes more than its state: a
+// timeout's budget and what of it was waiting, a wait that gave up.
+QString endReason(const CheckResult& c, int timeoutSeconds, int lockWaitSeconds);
 
 // The prompt that hands failures to an agent: each failed or timed-out
 // command with its exit code and the tail of its output, at most
 // `maxLines` lines of output across all of them. Empty when none failed.
+// A check that gave up waiting for a lock is left out: there's nothing in
+// the code to fix.
 QString failurePrompt(const QList<CheckResult>& checks, int timeoutSeconds, int maxLines = kPromptLines);
 
 // Whether a run whose checks failed is handed to the agent on its own,
@@ -199,6 +239,8 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
                           const QString& command, QString* error = nullptr);
 
 QVariantMap toVariant(const CheckResult& c);
+// A check as cortland-ctl verify prints it (snake_case keys), from toVariant.
+QJsonObject checkJson(const QVariantMap& check);
 
 } // namespace verify
 
@@ -290,7 +332,7 @@ public:
     QVariantMap paneStatus(const QString& paneId) const;
 
     // A root's checks: {root, status, reason, commands, file, checks, running,
-    // stale, passed, failed, pane, note, trigger, runs, source, inherited}.
+    // stale, passed, failed, repairable (of failed, those an agent can fix), pane, note, trigger, runs, source, inherited}.
     // `runs` names the commands Run checks runs; `source` is where they're
     // defined: "file" (`file`, which is the main checkout's when `inherited`)
     // or "config" (config.toml); empty with none. status is "off" (nothing

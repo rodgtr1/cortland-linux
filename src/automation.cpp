@@ -2423,13 +2423,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                 QJsonArray checks;
                 for (const QVariant& v : result.value("checks").toList()) {
                     const QVariantMap m = v.toMap();
-                    checks << QJsonObject{{"name", m.value("name").toString()},
-                                          {"command", m.value("command").toString()},
-                                          {"state", m.value("state").toString() == "timedOut" ? QStringLiteral("timed_out")
-                                                                                              : m.value("state").toString()},
-                                          {"exit_code", m.value("exitCode").toInt()},
-                                          {"duration_ms", m.value("durationMs").toLongLong()},
-                                          {"output_tail", m.value("outputTail").toString()}};
+                    checks << verify::checkJson(m);
                 }
                 out["checks"] = checks;
                 if (result.value("reused").toBool()) out["reused"] = true;

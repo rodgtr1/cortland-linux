@@ -227,7 +227,13 @@ commands = [
 - **Agents can run them too:** `cortland-ctl verify --wait` prints the results
   as JSON and exits 1 when a check fails.
 
-Each command has `timeout_seconds` (600 by default). Panes on a remote host
+Each command has `timeout_seconds` (600 by default). A command that waits for
+another build in the same checkout (this repository's `bin/build` and
+`bin/test` share `build/.lock`) can say so on `CORTLAND_LOCK_FD`
+(`bin/checkout-lock` shows how; see `docs/protocol.md`): the wait shows on the
+check, doesn't count against its timeout, and is bounded by
+`lock_wait_seconds` (1800 by default). A check that gives up waiting is shown
+as **lock busy** and isn't sent to the agent to fix. Panes on a remote host
 don't run checks; workers there with no pane do.
 
 ## Proof

@@ -860,6 +860,43 @@ private slots:
         QCOMPARE(back->worktreeNote, it.worktreeNote);
     }
 
+    // A check that only gave up waiting for a lock is nothing for the
+    // worker to fix: with no other failure the item is yours, and alongside
+    // one, only that one goes back.
+    void checksOutcome_keepsLockWaitsFromTheWorker() {
+        const QJsonObject passed{{"name", "lint"}, {"state", "passed"}, {"exit_code", 0}};
+        const QJsonObject waited{{"name", "test"},
+                                 {"state", "wait_timed_out"},
+                                 {"exit_code", -1},
+                                 {"reason", "gave up after waiting 1800 s for build/.lock"},
+                                 {"output_tail", "Waiting for another build in this checkout…"}};
+        const QJsonObject slow{{"name", "app"},
+                               {"state", "timed_out"},
+                               {"exit_code", -1},
+                               {"reason", "timed out after 600 s running, besides 40 s waiting for build/.lock"},
+                               {"output_tail", "PASS one\nslow two"}};
+        ChecksOutcome o = checksOutcome(QJsonArray{passed, waited});
+        QVERIFY(o.onlyWaited());
+        QVERIFY(o.tail.isEmpty());
+        QCOMPARE(o.waited, QStringList{"test: gave up after waiting 1800 s for build/.lock"});
+        // Waiting alone uses up no automatic round: the runner sets them all
+        // used before ChecksFail, which then makes it yours.
+        Item it = make(QStringLiteral("qab23"), State::Checking);
+        it.autoRounds = kMaxAutoRounds;
+        QVERIFY(apply(it, Event::ChecksFail, nullptr, "checks couldn't finish: " + o.waited.join("; ")));
+        QCOMPARE(it.state, State::Review);
+        QVERIFY(it.reason.contains("build/.lock"));
+
+        o = checksOutcome(QJsonArray{waited, slow});
+        QVERIFY(!o.onlyWaited());
+        QCOMPARE(o.failed.size(), 1);
+        QVERIFY(o.failed[0].startsWith("app: timed_out (exit -1), timed out after 600 s running"));
+        QVERIFY(!o.tail.contains("Waiting for another build"));
+        const QString message = failureMessage(o.failed.join("; "), o.tail);
+        QVERIFY(message.contains("app: timed_out"));
+        QVERIFY(!message.contains("test:"));
+    }
+
     void retry_clearsRunnerFields() {
         Item it = make(QStringLiteral("qab23"), State::Review);
         it.checked = it.checksDetail = it.finished = it.worktreeNote = QStringLiteral("x");

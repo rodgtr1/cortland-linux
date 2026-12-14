@@ -17,6 +17,8 @@ Column {
         delegate: Column {
             required property var modelData
             readonly property bool passed: modelData.state === "passed"
+            // Gave up waiting for a lock: the checkout was busy, not the change wrong.
+            readonly property bool busy: modelData.state === "wait_timed_out"
             width: checksList.width
             spacing: 4
             Row {
@@ -25,7 +27,7 @@ Column {
                 Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     width: checksList.qv.px(7); height: width; radius: width / 2
-                    color: passed ? checksList.qv.cDone : checksList.qv.cDanger
+                    color: passed ? checksList.qv.cDone : busy ? appTheme.warning : checksList.qv.cDanger
                 }
                 Text {
                     width: parent.width - checksList.qv.px(60)
@@ -36,11 +38,22 @@ Column {
                     font.pixelSize: checksList.qv.px(12)
                 }
                 Text {
-                    text: passed ? qsTr("pass") : qsTr("fail")
-                    color: passed ? checksList.qv.cDone : checksList.qv.cDanger
+                    text: passed ? qsTr("pass") : busy ? qsTr("lock busy") : qsTr("fail")
+                    color: passed ? checksList.qv.cDone : busy ? appTheme.warning : checksList.qv.cDanger
                     font.family: checksList.qv.mono
                     font.pixelSize: checksList.qv.px(12)
                 }
+            }
+            // How long it waited for a lock apart from running, or why it gave up.
+            Text {
+                visible: text.length > 0
+                width: parent.width
+                leftPadding: checksList.qv.px(17)
+                wrapMode: Text.WordWrap
+                text: modelData.reason || ""
+                color: checksList.qv.cSub
+                font.family: checksList.qv.mono
+                font.pixelSize: checksList.qv.px(11)
             }
             Rectangle {
                 visible: checksList.showOutput && (modelData.output_tail || "").length > 0

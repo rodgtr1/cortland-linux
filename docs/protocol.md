@@ -2496,9 +2496,23 @@ gets the restarted run's results.
             "duration_ms":2300,"output_tail":"…"}]}}
 ```
 
-`state` is `passed`, `failed` or `timed_out` (`[verify] timeout_seconds`,
-600 by default; `exit_code` is then -1). `output_tail` is the command's last
-200 lines of output, stdout and stderr together, ANSI escapes removed.
+`state` is `passed`, `failed`, `timed_out` (it ran past `[verify]
+timeout_seconds`, 600 by default; `exit_code` is then -1) or `wait_timed_out`
+(it waited for a lock past `lock_wait_seconds`, 1800 by default, and was
+stopped: a busy checkout, not a failure in the code). `output_tail` is the
+command's last 200 lines of output, stdout and stderr together, ANSI escapes
+removed. A check that waited for a lock also has `lock_wait_ms` (of
+`duration_ms`), `run_ms` (the rest) and `lock` (`"build/.lock"`); `reason`
+says in words how a timeout or wait ended.
+
+**Lock waits.** Each command runs with `CORTLAND_LOCK_FD`, the number of a
+pipe's write end. A command about to block on a lock another process holds
+writes the line `waiting <lock>` there, and `acquired <lock>` once it has it
+(`bin/checkout-lock` does, for `build/.lock`). While it waits, its
+`timeout_seconds` clock stands still; its waits together may last
+`lock_wait_seconds`. Nothing a command prints is read for this, and one that
+writes nothing to the pipe is timed as before. A queue worker whose checks
+only gave up waiting isn't sent them to fix: the item goes to the person.
 
 **Errors:** `"Terminal pane not found"`; `"That pane isn't in a git
 repository"`; `"No checks for this repository: …"` when no commands are

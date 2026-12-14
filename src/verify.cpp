@@ -16,10 +16,12 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScopeGuard>
+#include <QSocketNotifier>
 #include <QUrl>
 #include <QTimer>
 #include <algorithm>
 #include <csignal>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace verify {
@@ -59,6 +61,8 @@ Settings settingsFrom(const QVariantMap& table) {
     bool ok = false;
     const int t = table.value(QStringLiteral("timeout_seconds")).toInt(&ok);
     if (ok && t > 0) s.timeoutSeconds = std::min(t, 24 * 3600);
+    const int w = table.value(QStringLiteral("lock_wait_seconds")).toInt(&ok);
+    if (ok && w > 0) s.lockWaitSeconds = std::min(w, 24 * 3600);
     if (table.contains(QStringLiteral("auto_send"))) s.autoSend = table.value(QStringLiteral("auto_send")).toBool();
     if (table.contains(QStringLiteral("headless_auto_send")))
         s.headlessAutoSend = table.value(QStringLiteral("headless_auto_send")).toBool();
@@ -74,6 +78,7 @@ Settings merge(const Settings& global, const Settings& repo, const QVariantMap& 
         s.hasCommands = true;
     }
     if (repoTable.contains(QStringLiteral("timeout_seconds"))) s.timeoutSeconds = repo.timeoutSeconds;
+    if (repoTable.contains(QStringLiteral("lock_wait_seconds"))) s.lockWaitSeconds = repo.lockWaitSeconds;
     if (repoTable.contains(QStringLiteral("auto_send"))) s.autoSend = repo.autoSend;
     if (repoTable.contains(QStringLiteral("headless_auto_send"))) s.headlessAutoSend = repo.headlessAutoSend;
     if (repoTable.contains(QStringLiteral("max_auto_rounds"))) s.maxAutoRounds = repo.maxAutoRounds;
@@ -377,8 +382,48 @@ QString stateName(State s) {
     case State::Failed: return QStringLiteral("failed");
     case State::TimedOut: return QStringLiteral("timedOut");
     case State::Cancelled: return QStringLiteral("cancelled");
+    case State::WaitTimedOut: return QStringLiteral("waitTimedOut");
     }
     return {};
+}
+
+bool repairable(State s) { return s == State::Failed || s == State::TimedOut; }
+bool failedState(State s) { return repairable(s) || s == State::WaitTimedOut; }
+
+LockEvent parseLockLine(const QByteArray& raw) {
+    const QByteArray line = raw.trimmed();
+    const qsizetype space = line.indexOf(' ');
+    const QByteArray word = space < 0 ? line : line.left(space);
+    LockEvent e;
+    if (word == "waiting") e.kind = LockEvent::Waiting;
+    else if (word == "acquired") e.kind = LockEvent::Acquired;
+    else return {};
+    e.lock = space < 0 ? QString() : QString::fromUtf8(line.mid(space + 1)).trimmed().left(200);
+    return e;
+}
+
+namespace {
+QString seconds(qint64 ms) { return QString::number((ms + 500) / 1000); }
+QString lockOf(const CheckResult& c) { return c.lockName.isEmpty() ? QStringLiteral("a lock") : c.lockName; }
+}
+
+QString endReason(const CheckResult& c, int timeoutSeconds, int lockWaitSeconds) {
+    switch (c.state) {
+    case State::WaitTimedOut:
+        return QStringLiteral("gave up after waiting %1 s for %2, which something else held "
+                              "(lock_wait_seconds = %3); it had run %4 s")
+            .arg(seconds(c.lockWaitMs), lockOf(c))
+            .arg(lockWaitSeconds)
+            .arg(seconds(std::max<qint64>(0, c.durationMs - c.lockWaitMs)));
+    case State::TimedOut:
+        if (c.lockWaitMs < 1000) return QStringLiteral("timed out after %1 s").arg(timeoutSeconds);
+        return QStringLiteral("timed out after %1 s running, besides %2 s waiting for %3")
+            .arg(timeoutSeconds)
+            .arg(seconds(c.lockWaitMs), lockOf(c));
+    default:
+        if (c.lockWaitMs < 1000) return {};
+        return QStringLiteral("waited %1 s for %2 first").arg(seconds(c.lockWaitMs), lockOf(c));
+    }
 }
 
 // --- prompts -------------------------------------------------------------------------
@@ -386,7 +431,7 @@ QString stateName(State s) {
 QString failurePrompt(const QList<CheckResult>& checks, int timeoutSeconds, int maxLines) {
     QList<const CheckResult*> failed;
     for (const CheckResult& c : checks)
-        if (c.state == State::Failed || c.state == State::TimedOut) failed << &c;
+        if (repairable(c.state)) failed << &c;
     if (failed.isEmpty()) return {};
     const int each = std::max(1, maxLines / int(failed.size()));
     QStringList p;
@@ -494,7 +539,33 @@ QVariantMap toVariant(const CheckResult& c) {
             {QStringLiteral("state"), stateName(c.state)},
             {QStringLiteral("exitCode"), c.exitCode},
             {QStringLiteral("durationMs"), c.durationMs},
+            {QStringLiteral("lockWaitMs"), c.lockWaitMs},
+            {QStringLiteral("runMs"), std::max<qint64>(0, c.durationMs - c.lockWaitMs)},
+            {QStringLiteral("lockName"), c.lockName},
+            {QStringLiteral("waiting"), c.waiting},
+            {QStringLiteral("reason"), c.reason},
             {QStringLiteral("outputTail"), c.outputTail}};
+}
+
+QJsonObject checkJson(const QVariantMap& m) {
+    QString state = m.value(QStringLiteral("state")).toString();
+    if (state == QLatin1String("timedOut")) state = QStringLiteral("timed_out");
+    else if (state == QLatin1String("waitTimedOut")) state = QStringLiteral("wait_timed_out");
+    QJsonObject o{{QStringLiteral("name"), m.value(QStringLiteral("name")).toString()},
+                  {QStringLiteral("command"), m.value(QStringLiteral("command")).toString()},
+                  {QStringLiteral("state"), state},
+                  {QStringLiteral("exit_code"), m.value(QStringLiteral("exitCode")).toInt()},
+                  {QStringLiteral("duration_ms"), m.value(QStringLiteral("durationMs")).toLongLong()},
+                  {QStringLiteral("output_tail"), m.value(QStringLiteral("outputTail")).toString()}};
+    // Time spent waiting for a lock, apart from time spent running.
+    if (const qint64 wait = m.value(QStringLiteral("lockWaitMs")).toLongLong(); wait > 0) {
+        o[QStringLiteral("lock_wait_ms")] = wait;
+        o[QStringLiteral("run_ms")] = m.value(QStringLiteral("runMs")).toLongLong();
+        o[QStringLiteral("lock")] = m.value(QStringLiteral("lockName")).toString();
+    }
+    if (const QString why = m.value(QStringLiteral("reason")).toString(); !why.isEmpty())
+        o[QStringLiteral("reason")] = why;
+    return o;
 }
 
 } // namespace verify
@@ -511,6 +582,8 @@ class VerifyModel::Job : public QObject {
 public:
     // Called once, when it ends by itself or times out (not after stop()).
     std::function<void(State state, int exitCode)> done;
+    // It started or stopped waiting for a lock (waiting(), lockName()).
+    std::function<void()> waitChanged;
     int headCap = 0;  // bytes kept from the start of the output
     QByteArray head;  // the first headCap bytes
     QByteArray tail;  // the rest, its last kMaxOutputBytes
@@ -519,16 +592,42 @@ public:
 
     ~Job() override { stop(); }
 
-    void start(const Launch& how, const QString& root, const QString& command, const QProcessEnvironment& env,
-               int timeoutSeconds) {
+    // `timeoutSeconds` is how long it may run; time it says it spends waiting
+    // for a lock (verify.h, kLockFdVariable) doesn't count, and may add up to
+    // `lockWaitSeconds`.
+    void start(const Launch& how, const QString& root, const QString& command, QProcessEnvironment env,
+               int timeoutSeconds, int lockWaitSeconds = kDefaultLockWaitSeconds) {
         auto* p = new QProcess;
         m_process = p;
+        m_runLeftMs = qint64(timeoutSeconds) * 1000;
+        m_waitBudgetMs = qint64(std::max(1, lockWaitSeconds)) * 1000;
+        // The pipe a cooperating command says it waits on: the read end
+        // here, the write end in the command only (close-on-exec everywhere
+        // else, so no other process this one starts holds it).
+        int fds[2];
+        int writeEnd = -1;
+        if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) == 0) {
+            m_lockRead = fds[0];
+            writeEnd = fds[1];
+            m_lockNotifier = new QSocketNotifier(m_lockRead, QSocketNotifier::Read, this);
+            connect(m_lockNotifier, &QSocketNotifier::activated, this, [this] { readLock(); });
+            env.insert(QString::fromLatin1(kLockFdVariable), QString::number(writeEnd));
+            // Blocking for the writer: a line is never dropped (they're
+            // shorter than PIPE_BUF, and this end reads as they come).
+            ::fcntl(writeEnd, F_SETFL, ::fcntl(writeEnd, F_GETFL) & ~O_NONBLOCK);
+        } else {
+            env.remove(QString::fromLatin1(kLockFdVariable));
+        }
         p->setWorkingDirectory(root);
         p->setProcessChannelMode(QProcess::MergedChannels);
         p->setStandardInputFile(QProcess::nullDevice());
         p->setProcessEnvironment(env);
-        // Its own process group, so a timeout or a restart stops what it started too.
-        p->setChildProcessModifier([] { ::setpgid(0, 0); });
+        // Its own process group, so a timeout or a restart stops what it
+        // started too; the lock pipe's write end stays open across exec.
+        p->setChildProcessModifier([writeEnd] {
+            ::setpgid(0, 0);
+            if (writeEnd >= 0) ::fcntl(writeEnd, F_SETFD, 0);
+        });
         QStringList args;
         if (how.sandboxArgs.isEmpty()) args = {QStringLiteral("-c"), command};
         else args = sandboxedArgs(how.sandboxArgs, how.sandboxRoot, root, command);
@@ -538,7 +637,9 @@ public:
         connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus status) {
             if (m_process != p) return;
             take(p->readAll());
-            const State s = m_timedOut ? State::TimedOut
+            readLock();
+            const State s = m_waitExpired ? State::WaitTimedOut
+                            : m_timedOut  ? State::TimedOut
                             : status == QProcess::NormalExit && code == 0 ? State::Passed
                                                                           : State::Failed;
             finish(s, status == QProcess::NormalExit ? code : -1);
@@ -552,18 +653,28 @@ public:
         connect(&m_timer, &QTimer::timeout, this, [this, p] {
             if (m_process != p) return;
             m_timedOut = true;
-            const qint64 pid = p->processId();
-            if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
-            p->kill();
+            killGroup(p);
+        });
+        m_waitTimer.setSingleShot(true);
+        // Never early: a coarse timer may fire 5% before the budget is spent.
+        m_waitTimer.setTimerType(Qt::PreciseTimer);
+        connect(&m_waitTimer, &QTimer::timeout, this, [this, p] {
+            if (m_process != p) return;
+            m_waitExpired = true;
+            killGroup(p);
         });
         clock.start();
         p->start(how.program, args);
-        m_timer.start(timeoutSeconds * 1000);
+        // The command has its copy; with this one closed, the pipe ends when it does.
+        if (writeEnd >= 0) ::close(writeEnd);
+        m_timer.start(std::chrono::milliseconds(m_runLeftMs));
     }
 
     // Stops it (and what it started), without calling done.
     void stop() {
         m_timer.stop();
+        m_waitTimer.stop();
+        closeLock();
         if (!m_process) return;
         QProcess* p = m_process;
         m_process = nullptr;
@@ -575,8 +686,18 @@ public:
         if (p->state() == QProcess::NotRunning) p->deleteLater();
     }
     bool running() const { return m_process; }
+    // Waiting for a lock now.
+    bool waiting() const { return m_waits > 0; }
+    // How long it has waited for locks, in all, so far.
+    qint64 waitedMs() const { return m_waitedMs + (m_waits > 0 ? m_waitClock.elapsed() : 0); }
+    QString lockName() const { return m_lockName; }
 
 private:
+    static void killGroup(QProcess* p) {
+        const qint64 pid = p->processId();
+        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
+        p->kill();
+    }
     void take(QByteArray more) {
         if (head.size() < headCap) {
             const qsizetype n = std::min<qsizetype>(headCap - head.size(), more.size());
@@ -589,15 +710,82 @@ private:
             tail = tail.right(kMaxOutputBytes);
         }
     }
+    void readLock() {
+        if (m_lockRead < 0) return;
+        char buf[512];
+        for (;;) {
+            const ssize_t n = ::read(m_lockRead, buf, sizeof buf);
+            if (n > 0) {
+                m_lockBuffer.append(buf, n);
+                continue;
+            }
+            // Every writer gone (0), or nothing more for now.
+            if (n == 0) closeLock();
+            break;
+        }
+        qsizetype at;
+        while ((at = m_lockBuffer.indexOf('\n')) >= 0) {
+            const LockEvent e = parseLockLine(m_lockBuffer.left(at));
+            m_lockBuffer.remove(0, at + 1);
+            lockEvent(e);
+        }
+        // Not a line of the protocol, and growing: drop it.
+        if (m_lockBuffer.size() > 4096) m_lockBuffer.clear();
+    }
+    void lockEvent(const LockEvent& e) {
+        if (!m_process || e.kind == LockEvent::None) return;
+        if (e.kind == LockEvent::Waiting) {
+            if (!e.lock.isEmpty()) m_lockName = e.lock;
+            if (m_waits++ > 0) return;
+            // The run's clock stops; the wait's starts, with what's left of its budget.
+            m_runLeftMs = std::max(0, m_timer.remainingTime());
+            m_timer.stop();
+            m_waitClock.start();
+            m_waitTimer.start(std::chrono::milliseconds(std::max<qint64>(0, m_waitBudgetMs - m_waitedMs)));
+        } else {
+            if (m_waits == 0) return;
+            if (--m_waits > 0) return;
+            m_waitedMs += m_waitClock.elapsed();
+            m_waitTimer.stop();
+            m_timer.start(std::chrono::milliseconds(m_runLeftMs));
+        }
+        if (waitChanged) waitChanged();
+    }
+    void closeLock() {
+        // Possibly from its own signal: let it go once that's over.
+        if (m_lockNotifier) {
+            m_lockNotifier->setEnabled(false);
+            m_lockNotifier->deleteLater();
+        }
+        m_lockNotifier = nullptr;
+        if (m_lockRead >= 0) ::close(m_lockRead);
+        m_lockRead = -1;
+    }
     void finish(State s, int exitCode) {
+        // A wait it never ended is over with it.
+        if (m_waits > 0) {
+            m_waitedMs += m_waitClock.elapsed();
+            m_waits = 0;
+        }
         // Whatever it left behind in its group goes with it.
         stop();
         if (done) done(s, exitCode);
     }
 
     QPointer<QProcess> m_process;
-    QTimer m_timer;
+    QTimer m_timer;      // the run's budget, stopped while it waits
+    QTimer m_waitTimer;  // the waits' budget, running while it waits
     bool m_timedOut = false;
+    bool m_waitExpired = false;
+    qint64 m_runLeftMs = 0;
+    qint64 m_waitBudgetMs = 0;
+    qint64 m_waitedMs = 0;
+    QElapsedTimer m_waitClock;
+    int m_waits = 0;  // waits started and not yet ended
+    QString m_lockName;
+    int m_lockRead = -1;
+    QSocketNotifier* m_lockNotifier = nullptr;
+    QByteArray m_lockBuffer;
 };
 
 struct VerifyModel::Run {
@@ -779,11 +967,12 @@ QVariantMap VerifyModel::stateFor(const QString& root) {
 
 QVariantMap VerifyModel::stateOf(const Root& r) const {
     QVariantList checks;
-    int passed = 0, failed = 0;
+    int passed = 0, failed = 0, fixable = 0;
     for (const CheckResult& c : r.checks) {
         checks << toVariant(c);
         if (c.state == State::Passed) ++passed;
-        if (c.state == State::Failed || c.state == State::TimedOut) ++failed;
+        if (failedState(c.state)) ++failed;
+        if (repairable(c.state)) ++fixable;
     }
     QStringList runs;
     for (const Command& c : r.settings.commands) runs << c.name;
@@ -805,6 +994,8 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
             {QStringLiteral("finishedMs"), r.finishedMs},
             {QStringLiteral("passed"), passed},
             {QStringLiteral("failed"), failed},
+            // Of those, what an agent can fix (not a wait for a lock that gave up).
+            {QStringLiteral("repairable"), fixable},
             {QStringLiteral("timeoutSeconds"), r.checksTimeout},
             {QStringLiteral("pane"), r.pane},
             {QStringLiteral("note"), r.note},
@@ -940,7 +1131,7 @@ void VerifyModel::releaseHeld(const QString& paneId) {
     bool failed = false;
     for (const CheckResult& c : std::as_const(r->checks)) {
         // Cancelled since: those aren't the results of that run.
-        if (c.state != State::Passed && c.state != State::Failed && c.state != State::TimedOut)
+        if (c.state != State::Passed && !failedState(c.state))
             return checkTurn(paneId, root, false);
         if (c.state != State::Passed) failed = true;
     }
@@ -1181,7 +1372,10 @@ void VerifyModel::cancel(Root& r) {
     r.run.reset();
     checksEnded(r.root);
     for (CheckResult& c : r.checks)
-        if (c.state == State::Queued || c.state == State::Running) c.state = State::Cancelled;
+        if (c.state == State::Queued || c.state == State::Running) {
+            c.state = State::Cancelled;
+            c.waiting = false;
+        }
     r.status = r.checks.isEmpty() ? "idle" : "done";
 }
 
@@ -1216,7 +1410,17 @@ void VerifyModel::startNext(const QString& root) {
         if (!r || r->run.get() != run) return;
         finishCommand(root, index, s, exitCode);
     };
-    run->job->start(run->launch, root, run->commands[index].command, commandEnvironment(), r->settings.timeoutSeconds);
+    run->job->waitChanged = [this, root, run, index] {
+        Root* r = m_roots.value(root);
+        if (!r || r->run.get() != run || !run->job) return;
+        CheckResult& c = r->checks[index];
+        c.waiting = run->job->waiting();
+        c.lockName = run->job->lockName();
+        c.lockWaitMs = run->job->waitedMs();
+        bump();
+    };
+    run->job->start(run->launch, root, run->commands[index].command, commandEnvironment(), r->settings.timeoutSeconds,
+                    r->settings.lockWaitSeconds);
     bump();
 }
 
@@ -1268,13 +1472,17 @@ void VerifyModel::finishCommand(const QString& root, int index, State state, int
     CheckResult& c = r->checks[index];
     c.state = state;
     c.exitCode = exitCode;
+    c.waiting = false;
     if (run->job) {
         c.durationMs = run->job->clock.elapsed();
+        c.lockWaitMs = run->job->waitedMs();
+        c.lockName = run->job->lockName();
         c.outputTail = tidyOutput(run->job->tail, kTailLines);
         // Let it go once its signal is over.
         run->job->stop();
         run->job.release()->deleteLater();
     }
+    c.reason = endReason(c, r->settings.timeoutSeconds, r->settings.lockWaitSeconds);
     bump();
     QTimer::singleShot(0, this, [this, root] { startNext(root); });
 }
@@ -1375,6 +1583,13 @@ void VerifyModel::startProofCommand(const QString& paneId) {
         ran.exitCode = exitCode;
         ran.durationMs = job->clock.elapsed();
         ran.timeoutSeconds = run->timeoutSeconds;
+        if (s == State::WaitTimedOut) {
+            // Never got to run for the lock it waited on: not run, rather than failed.
+            ran.state = QStringLiteral("error");
+            ran.note = tr("gave up after waiting %1 s for %2")
+                           .arg((job->waitedMs() + 500) / 1000)
+                           .arg(job->lockName().isEmpty() ? tr("a lock") : job->lockName());
+        }
         // Capped first, so tidying never reads more than the card keeps.
         ran.output = tidyOutput(proof::capOutput(job->head, job->tail, job->dropped).toUtf8(), 0);
         // Some of the middle is gone: an expected text missing from what's
@@ -1690,7 +1905,7 @@ void VerifyModel::complete(Root& r) {
     r.status = "done";
     int failed = 0;
     for (const CheckResult& c : r.checks)
-        if (c.state == State::Failed || c.state == State::TimedOut) ++failed;
+        if (failedState(c.state)) ++failed;
     // A pass is kept for the next run on the same files; a failure keeps nothing.
     if (failed == 0 && !r.reused && !tree.isEmpty())
         r.lastPass = Root::LastPass{tree, commands, r.checks, r.checksTimeout};
@@ -1733,6 +1948,17 @@ void VerifyModel::record(Root& r, const QString& pane, bool failed) {
 
 void VerifyModel::autoSend(Root& r) {
     if (!r.settings.autoSend) return;
+    // Only a wait for a lock that gave up: nothing in the code to fix, and
+    // no round used up.
+    if (std::none_of(r.checks.cbegin(), r.checks.cend(), [](const CheckResult& c) { return repairable(c.state); })) {
+        const auto waited = std::find_if(r.checks.cbegin(), r.checks.cend(),
+                                         [](const CheckResult& c) { return c.state == State::WaitTimedOut; });
+        if (waited != r.checks.cend())
+            r.note = tr("Checks gave up waiting for %1, which something else in this checkout held; nothing was sent "
+                        "to the agent. Run them again once it's free.")
+                         .arg(waited->lockName.isEmpty() ? tr("a lock") : waited->lockName);
+        return;
+    }
     const int rounds = m_autoRounds.value(r.pane);
     if (shouldAutoSend(r.settings, rounds)) {
         m_autoRounds[r.pane] = rounds + 1;

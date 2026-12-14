@@ -1223,6 +1223,7 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
         if (!it || it->state != queue::State::Checking) return;
         it->checked = now();
         QString tail;
+        QString repairDetail;  // what goes back to the worker, when that's not all of checksDetail
         if (!resp.value(QStringLiteral("ok")).toBool()) {
             const QString error = resp.value(QStringLiteral("error")).toString();
             if (error.startsWith(QLatin1String("No checks"))) {
@@ -1238,23 +1239,27 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
             }
         } else {
             const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
-            QStringList failed;
-            for (const QJsonValue& v : res.value(QStringLiteral("checks")).toArray()) {
-                const QJsonObject c = v.toObject();
-                const QString state = c.value(QStringLiteral("state")).toString();
-                if (state == QLatin1String("passed")) continue;
-                failed << QStringLiteral("%1: %2 (exit %3)")
-                              .arg(c.value(QStringLiteral("name")).toString(), state)
-                              .arg(c.value(QStringLiteral("exit_code")).toInt());
-                tail += c.value(QStringLiteral("output_tail")).toString().right(1500) + QLatin1Char('\n');
-            }
-            const bool pass = res.value(QStringLiteral("failed")).toInt() == 0 && failed.isEmpty() &&
+            const queue::ChecksOutcome o = queue::checksOutcome(res.value(QStringLiteral("checks")).toArray());
+            const QStringList& failed = o.failed;  // the worker's to fix
+            const QStringList& waited = o.waited;  // gave up waiting for a lock: the checkout was busy
+            tail = o.tail;
+            const bool pass = res.value(QStringLiteral("failed")).toInt() == 0 && failed.isEmpty() && waited.isEmpty() &&
                               res.value(QStringLiteral("status")).toString() != QLatin1String("failed");
             if (pass) {
                 queue::apply(*it, queue::Event::ChecksPass);
                 it->checksDetail.clear();
+            } else if (o.onlyWaited()) {
+                // Only a wait for a lock gave up: nothing for the worker to
+                // change, so it's yours, as checks that couldn't run are.
+                it->autoRounds = queue::kMaxAutoRounds;
+                it->checksDetail = waited.join(QStringLiteral("; "));
+                queue::apply(*it, queue::Event::ChecksFail, nullptr,
+                             QStringLiteral("checks couldn't finish: %1").arg(it->checksDetail));
             } else {
-                it->checksDetail = failed.join(QStringLiteral("; "));
+                // The worker hears what it can fix; a wait that gave up is
+                // the review's and yours to see, not its.
+                it->checksDetail = (failed + waited).join(QStringLiteral("; "));
+                repairDetail = failed.join(QStringLiteral("; "));
                 queue::apply(*it, queue::Event::ChecksFail);
             }
         }
@@ -1277,7 +1282,8 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
         if (it->state == queue::State::Running && m_tasks.contains(it->task)) {
             taskboard::Task& t = m_tasks[it->task];
             if (taskboard::Worker* w = t.worker(it->workerId)) {
-                const QString text = queue::failureMessage(it->checksDetail, tail);
+                const QString text =
+                    queue::failureMessage(repairDetail.isEmpty() ? it->checksDetail : repairDetail, tail);
                 w->status = QStringLiteral("working");
                 deliverMail(w->paneId, agentmail::wrap(QStringLiteral("Cortland"), text,
                                                        {{QStringLiteral("task"), t.id},

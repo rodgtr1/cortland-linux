@@ -22,6 +22,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
+#include <QElapsedTimer>
+#include <QProcess>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -678,6 +680,29 @@ struct VerifyRig {
     }
 };
 
+
+// A check that runs bin/checkout-lock, as bin/build and bin/test do.
+static QString lockedCommand(const QString& then) {
+    return QString(". '%1/bin/checkout-lock'; checkout_lock \"$PWD\"; %2").arg(CORTLAND_SOURCE_DIR, then);
+}
+// Holds the checkout's build/.lock for `seconds`, as another build would.
+struct LockHolder {
+    QProcess p;
+    LockHolder(const QString& root, double seconds) {
+        QDir().mkpath(root + "/build");
+        const QString held = root + "/build/.held";
+        QFile::remove(held);
+        // Its own group, so ending it ends the sleep that holds the lock too.
+        p.setChildProcessModifier([] { ::setpgid(0, 0); });
+        p.start("flock", {root + "/build/.lock", "sh", "-c", QString("touch '%1'; sleep %2").arg(held).arg(seconds)});
+        QTest::qWaitFor([&] { return QFile::exists(held); }, 5000);
+    }
+    ~LockHolder() {
+        if (const qint64 pid = p.processId(); pid > 0) ::kill(-pid_t(pid), SIGKILL);
+        p.kill();
+        p.waitForFinished(2000);
+    }
+};
 
 // cortlandd's model: workers p1 and p2 with no pane, in one checkout. Its
 // check waits for the file `go`, then passes when `good` exists.
@@ -6072,6 +6097,139 @@ max_auto_rounds = 3
         QVERIFY(finished.wait(10000));
         QTest::qWait(2500);
         QVERIFY(!QFile::exists(marker));
+    }
+
+    void verifyLockLines() {
+        QCOMPARE(verify::parseLockLine("waiting build/.lock\n").kind, verify::LockEvent::Waiting);
+        QCOMPARE(verify::parseLockLine("waiting build/.lock").lock, QString("build/.lock"));
+        QCOMPARE(verify::parseLockLine("acquired build/.lock").kind, verify::LockEvent::Acquired);
+        QCOMPARE(verify::parseLockLine("Waiting for another build in this checkout…").kind, verify::LockEvent::None);
+        QCOMPARE(verify::parseLockLine("").kind, verify::LockEvent::None);
+        QCOMPARE(verify::settingsFrom({}).lockWaitSeconds, verify::kDefaultLockWaitSeconds);
+        QCOMPARE(verify::settingsFrom({{"lock_wait_seconds", 90}}).lockWaitSeconds, 90);
+        const verify::Settings merged = verify::merge(verify::settingsFrom({{"lock_wait_seconds", 90}}),
+                                                      verify::settingsFrom({{"lock_wait_seconds", 5}}),
+                                                      {{"lock_wait_seconds", 5}});
+        QCOMPARE(merged.lockWaitSeconds, 5);
+        // Gave up waiting: not the agent's to fix, so not in its prompt.
+        verify::CheckResult waited{"app", "bin/test app", verify::State::WaitTimedOut, -1, 30000, "Waiting…"};
+        waited.lockWaitMs = 30000;
+        waited.lockName = "build/.lock";
+        QVERIFY(verify::failurePrompt({waited}, 600).isEmpty());
+        QVERIFY(!verify::repairable(waited.state));
+        QVERIFY(verify::failedState(waited.state));
+        const QJsonObject o = verify::checkJson(verify::toVariant(waited));
+        QCOMPARE(o.value("state").toString(), QString("wait_timed_out"));
+        QCOMPARE(o.value("lock_wait_ms").toInteger(), 30000);
+        QCOMPARE(o.value("run_ms").toInteger(), 0);
+        QCOMPARE(o.value("lock").toString(), QString("build/.lock"));
+    }
+
+    // Another build holds the lock past the check's whole timeout and lets
+    // go: the check waits (observably), then runs on its own full budget.
+    void verifyLockWaitDoesntUseTheTimeout() {
+        VerifyRig rig;
+        LockHolder holder(rig.repo.path, 2.5);
+        rig.setCommands({lockedCommand("echo built")}, 1);
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->run(rig.repo.path);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.state_().value("checks").toList().value(0).toMap().value("waiting").toBool(), 5000);
+        const QVariantMap waiting = rig.state_().value("checks").toList().value(0).toMap();
+        QCOMPARE(waiting.value("state").toString(), QString("running"));
+        QCOMPARE(waiting.value("lockName").toString(), QString("build/.lock"));
+        QVERIFY(finished.wait(10000));
+        const QVariantMap c = rig.state_().value("checks").toList().value(0).toMap();
+        QCOMPARE(c.value("state").toString(), QString("passed"));
+        QVERIFY(!c.value("waiting").toBool());
+        QVERIFY2(c.value("lockWaitMs").toLongLong() >= 1500, qPrintable(c.value("lockWaitMs").toString()));
+        QVERIFY(c.value("runMs").toLongLong() < 1000);
+        QVERIFY(c.value("reason").toString().contains("waited"));
+        QVERIFY(c.value("outputTail").toString().endsWith("built"));
+    }
+
+    // Held past lock_wait_seconds: stopped as a wait that gave up, never
+    // handed to the agent, its rounds untouched.
+    void verifyLockWaitGivesUp() {
+        VerifyRig rig;
+        LockHolder holder(rig.repo.path, 30);
+        rig.setCommands({lockedCommand("echo built")}, 600);
+        rig.global["lock_wait_seconds"] = 1;
+        rig.global["auto_send"] = true;
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        QElapsedTimer clock;
+        clock.start();
+        rig.turn();
+        QVERIFY(finished.wait(10000));
+        QVERIFY(clock.elapsed() < 8000);
+        const QVariantMap s = rig.state_();
+        const QVariantMap c = s.value("checks").toList().value(0).toMap();
+        QCOMPARE(c.value("state").toString(), QString("waitTimedOut"));
+        QVERIFY(c.value("lockWaitMs").toLongLong() >= 900);
+        QVERIFY(c.value("reason").toString().contains("build/.lock"));
+        QVERIFY(c.value("reason").toString().contains("lock_wait_seconds = 1"));
+        QCOMPARE(s.value("failed").toInt(), 1);
+        QVERIFY(rig.sent.isEmpty());
+        QCOMPARE(rig.model->autoRounds("p1"), 0);
+        QVERIFY(s.value("note").toString().contains("nothing was sent"));
+    }
+
+    // A command that waited, then really ran too long, times out on its own
+    // budget, and that is for the agent.
+    void verifySlowCommandAfterAWaitTimesOut() {
+        VerifyRig rig;
+        LockHolder holder(rig.repo.path, 1.5);
+        rig.setCommands({lockedCommand("sleep 30")}, 1);
+        rig.global["auto_send"] = true;
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        QElapsedTimer clock;
+        clock.start();
+        rig.turn();
+        QVERIFY(finished.wait(10000));
+        const QVariantMap c = rig.state_().value("checks").toList().value(0).toMap();
+        QCOMPARE(c.value("state").toString(), QString("timedOut"));
+        // Its second of running came after the wait, not out of it.
+        QVERIFY(clock.elapsed() >= 2000);
+        QVERIFY(c.value("lockWaitMs").toLongLong() >= 1000);
+        QVERIFY(c.value("runMs").toLongLong() >= 900);
+        QVERIFY(c.value("reason").toString().contains("besides"));
+        QCOMPARE(rig.sent.size(), 1);
+        QVERIFY(rig.sent[0].contains("timed out after 1 s"));
+    }
+
+    // Stopped while it waits, or while it holds the lock: its processes go,
+    // and the lock is free for the next build.
+    void verifyCancelledLockWaitLetsGo() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString pid = scratch.filePath("pid");
+        rig.setCommands({QString("echo $$ > '%1'; ").arg(pid) + lockedCommand("sleep 30")}, 600);
+        auto alive = [&] {
+            QFile f(pid);
+            if (!f.open(QIODevice::ReadOnly)) return false;
+            return ::kill(pid_t(f.readAll().trimmed().toInt()), 0) == 0;
+        };
+        {
+            LockHolder holder(rig.repo.path, 30);
+            rig.model->run(rig.repo.path);
+            QTRY_VERIFY_WITH_TIMEOUT(rig.state_().value("checks").toList().value(0).toMap().value("waiting").toBool(), 5000);
+            QVERIFY(alive());
+            rig.model->stopAll("test");
+            QTRY_VERIFY_WITH_TIMEOUT(!alive(), 5000);
+            const QVariantMap c = rig.state_().value("checks").toList().value(0).toMap();
+            QCOMPARE(c.value("state").toString(), QString("cancelled"));
+            QVERIFY(!c.value("waiting").toBool());
+        }
+        // Now it gets the lock and runs; stopped then, the lock is let go.
+        QFile::remove(pid);
+        rig.model->run(rig.repo.path);
+        QTRY_VERIFY_WITH_TIMEOUT(alive(), 5000);
+        auto lockFree = [&] {
+            return QProcess::execute("flock", {"-n", rig.repo.path + "/build/.lock", "true"}) == 0;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!lockFree(), 5000);
+        rig.model->stopAll("test");
+        QTRY_VERIFY_WITH_TIMEOUT(!alive(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(lockFree(), 5000);
     }
 
     void verifyCoalescesAndMarksStale() {
