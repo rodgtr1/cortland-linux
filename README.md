@@ -236,6 +236,27 @@ check, doesn't count against its timeout, and is bounded by
 as **lock busy** and isn't sent to the agent to fix. Panes on a remote host
 don't run checks; workers there with no pane do.
 
+A command can say how to replay a failing test on its own, to tell a flaky
+test from a real failure:
+
+```toml
+commands = [{ name = "daemon", run = "bin/test daemon", tests = "qtest",
+              replay = "cd build/daemon-tests && ./daemon_tests \"${CORTLAND_REPLAY_TEST##*::}\"" }]
+```
+
+`tests` is the output format failing tests are read in (`qtest`: QtTest's
+`FAIL!  : Class::function()` lines, named `Class::function`; QtTest itself
+takes the function alone, hence `##*::`). When the command fails with exactly one
+such test, `replay` runs once, in the same sandbox, environment, timeout and
+lock budget, with the test's name in `CORTLAND_REPLAY_TEST` (a plain
+identifier, never put into the command line; nothing else from the output is
+used). If it passes, the check is a **suspected intermittent** failure: it
+still failed, and it isn't sent to the agent to fix. Otherwise each failed
+check says why it wasn't replayed. Each run also records what it ran on: the
+commit, the working tree before and after (a run whose files changed under it
+is stale and sent nowhere), and fingerprints of the commands and environment.
+Output is kept with secrets masked.
+
 ## Proof
 
 When an agent finishes, Cortland shows *that it works* instead of asking you to

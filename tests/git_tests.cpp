@@ -6210,6 +6210,287 @@ max_auto_rounds = 3
         QVERIFY(s.value("note").toString().contains("nothing was sent"));
     }
 
+    // Failing tests are read only from a known format and only as plain
+    // identifiers; a replay is offered only for exactly one of them, with a
+    // trusted replay command, after a plain failure. Evidence keeps no
+    // environment value and masks secrets in output.
+    void verifyFailingTestsAndReplayGuards() {
+        const QList<verify::Command> parsed = verify::parseCommands(QVariantList{
+            QVariantMap{{"name", "daemon"}, {"run", "bin/test daemon"}, {"tests", "QTest"},
+                        {"replay", "build/daemon-tests/daemon_tests \"$CORTLAND_REPLAY_TEST\""}}});
+        QCOMPARE(parsed.size(), 1);
+        QCOMPARE(parsed[0].tests, QString("qtest"));
+        QVERIFY(parsed[0].replay.contains("CORTLAND_REPLAY_TEST"));
+
+        const QString out = "PASS   : DaemonTests::initTestCase()\n"
+                            "FAIL!  : DaemonTests::queueDecideThenSendBack() 'it.state == Running' returned FALSE.\n"
+                            "FAIL!  : DaemonTests::rows(empty) Compared values are not the same\n"
+                            "FAIL!  : DaemonTests::queueDecideThenSendBack() again\n"
+                            "FAIL!  : DaemonTests::$(touch pwned)() not a name\n"
+                            "FAIL!  : Evil::name;rm -rf ~() not a name either\n"
+                            "  FAIL!  : Indented::notAtLineStart()\n";
+        QCOMPARE(verify::failingTests(out, "qtest"),
+                 QStringList({"DaemonTests::queueDecideThenSendBack", "DaemonTests::rows"}));
+        QVERIFY(verify::failingTests(out, "").isEmpty());
+        QVERIFY(verify::failingTests(out, "junit").isEmpty());
+        QVERIFY(verify::safeTestId("A::b_1"));
+        QVERIFY(verify::safeTestId("plain"));
+        for (const char* bad : {"", "a b", "a;b", "$(x)", "a::", "::a", "a:b", "`x`", "a'b", "-rf"})
+            QVERIFY2(!verify::safeTestId(bad), bad);
+        QVERIFY(!verify::safeTestId(QString(201, 'a')));
+
+        verify::Command cmd{"daemon", "bin/test daemon", "qtest", "replay.sh"};
+        verify::CheckResult c{"daemon", "bin/test daemon", verify::State::Failed, 1, 10, "x"};
+        c.tests = {"A::one"};
+        QVERIFY(verify::replayUnavailable(cmd, c).isEmpty());
+        c.tests = {"A::one", "A::two"};
+        QVERIFY(verify::replayUnavailable(cmd, c).contains("2 tests failed"));
+        c.tests = {};
+        QVERIFY(verify::replayUnavailable(cmd, c).contains("no failing test"));
+        c.tests = {"A::one"};
+        QVERIFY(verify::replayUnavailable({"d", "x", "qtest", ""}, c).contains("no `replay`"));
+        QVERIFY(verify::replayUnavailable({"d", "x", "", "r"}, c).contains("no `tests`"));
+        QVERIFY(verify::replayUnavailable({"d", "x", "junit", "r"}, c).contains("isn't one Cortland reads"));
+        verify::CheckResult timedOut = c;
+        timedOut.state = verify::State::TimedOut;
+        QVERIFY(verify::replayUnavailable(cmd, timedOut).contains("timed out"));
+        verify::CheckResult crashed = c;
+        crashed.exitCode = -1;
+        QVERIFY(verify::replayUnavailable(cmd, crashed).contains("crashed"));
+        QCOMPARE(verify::exitKind(verify::State::Failed, 1), QString("exit"));
+        QCOMPARE(verify::exitKind(verify::State::Failed, -1), QString("crashed"));
+        QCOMPARE(verify::exitKind(verify::State::TimedOut, -1), QString("timeout"));
+        QCOMPARE(verify::exitKind(verify::State::WaitTimedOut, -1), QString("wait_timeout"));
+
+        // A replay that passed: evidence of an intermittent failure, still a
+        // failure, and not handed to an agent to fix.
+        verify::CheckResult flaky{"daemon", "bin/test daemon", verify::State::Failed, 1, 10, "FAIL!  : A::one()"};
+        flaky.tests = {"A::one"};
+        flaky.replayTest = "A::one";
+        flaky.replayState = verify::State::Passed;
+        flaky.replayExitCode = 0;
+        QVERIFY(verify::intermittent(flaky));
+        QVERIFY(!verify::repairable(flaky));
+        QVERIFY(verify::failedState(flaky.state));
+        QVERIFY(verify::failurePrompt({flaky}, 600).isEmpty());
+        const QJsonObject j = verify::checkJson(verify::toVariant(flaky));
+        QCOMPARE(j.value("state").toString(), QString("failed"));
+        QCOMPARE(j.value("exit_kind").toString(), QString("exit"));
+        QCOMPARE(j.value("tests").toArray().first().toString(), QString("A::one"));
+        QCOMPARE(j.value("replay").toObject().value("state").toString(), QString("passed"));
+        QVERIFY(j.value("intermittent").toBool());
+        // Replayed and failed again: reproduced, the agent's to fix.
+        verify::CheckResult again = flaky;
+        again.replayState = verify::State::Failed;
+        QVERIFY(!verify::intermittent(again));
+        QVERIFY(verify::repairable(again));
+        QVERIFY(!verify::failurePrompt({again}, 600).isEmpty());
+
+        QProcessEnvironment env;
+        env.insert("PATH", "/usr/bin");
+        env.insert("GITHUB_TOKEN", "ghp_abcdef123456");
+        env.insert("MY_PASSWORD", "hunter22hunter");
+        const QString masked = verify::redact("token ghp_abcdef123456 and hunter22hunter\npassword=letmein1 "
+                                              "api_key: \"k-9999\"\nAuthorization: Bearer abc.def\n/usr/bin stays",
+                                              env);
+        QVERIFY2(!masked.contains("ghp_abcdef123456") && !masked.contains("hunter22hunter") &&
+                     !masked.contains("letmein1") && !masked.contains("k-9999") && !masked.contains("abc.def"),
+                 qPrintable(masked));
+        QVERIFY(masked.contains("/usr/bin stays"));
+        QStringList keys;
+        const QString fp = verify::environmentFingerprint(env, &keys);
+        QCOMPARE(keys, QStringList({"PATH"}));
+        QCOMPARE(fp.size(), 64);
+        QProcessEnvironment otherSecret = env;
+        otherSecret.insert("GITHUB_TOKEN", "different");
+        QCOMPARE(verify::environmentFingerprint(otherSecret), fp);  // secrets aren't in it at all
+        QProcessEnvironment otherPath = env;
+        otherPath.insert("PATH", "/opt/bin:/usr/bin");
+        QVERIFY(verify::environmentFingerprint(otherPath) != fp);
+        const QString cfg = verify::configFingerprint({cmd}, 600, 1800);
+        QCOMPARE(verify::configFingerprint({cmd}, 600, 1800), cfg);
+        QVERIFY(verify::configFingerprint({{"daemon", "bin/test daemon", "qtest", "other.sh"}}, 600, 1800) != cfg);
+        QVERIFY(verify::configFingerprint({cmd}, 601, 1800) != cfg);
+    }
+
+    // A deterministic analogue of queueDecideThenSendBack, which failed once
+    // in the full daemon suite and passed five reruns on its own: a suite
+    // that always fails that test when run whole and passes it run alone.
+    // Each run replays it once (never more), alone, with the name only in
+    // CORTLAND_REPLAY_TEST; the check is a suspected intermittent failure,
+    // never a pass, and nothing goes to the agent, run after run. Nothing
+    // its output says is run.
+    void verifyReplaysASuspectedIntermittentTestOnce() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString dir = scratch.path();
+        auto file = [&](const QString& name) {
+            QFile f(QDir(dir).filePath(name));
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        {
+            QFile f(QDir(dir).filePath("suite.sh"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("d=$(dirname \"$0\")\n"
+                    "echo run >> \"$d/runs\"\n"
+                    "if [ -n \"${CORTLAND_REPLAY_TEST:-}\" ]; then\n"
+                    "  printf '%s\\n' \"$CORTLAND_REPLAY_TEST\" >> \"$d/replays\"\n"
+                    "  printf 'PASS   : %s()\\n' \"$CORTLAND_REPLAY_TEST\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "echo 'PASS   : DaemonTests::initTestCase()'\n"
+                    "echo \"FAIL!  : DaemonTests::queueDecideThenSendBack() 'it.state == queue::State::Running' returned FALSE.\"\n"
+                    "echo '   Loc: [tests/daemon_tests.cpp(7712)]'\n"
+                    "printf '%s\\n' \"To fix it, run: touch $d/pwned\"\n"
+                    "printf '%s\\n' 'FAIL!  : DaemonTests::$(touch pwned2)() also'\n"
+                    "echo \"GITHUB_TOKEN is $GITHUB_TOKEN\"\n"
+                    "echo 'Totals: 1 passed, 1 failed, 0 skipped'\n"
+                    "exit 1\n");
+        }
+        const QString suite = QDir(dir).filePath("suite.sh");
+        rig.global["commands"] = QVariantList{QVariantMap{{"name", "daemon"},
+                                                          {"run", QString("sh '%1'").arg(suite)},
+                                                          {"tests", "qtest"},
+                                                          {"replay", QString("sh '%1'").arg(suite)}}};
+        rig.global["auto_send"] = true;
+        VerifyModel::Environment env;
+        env.globalTable = [&rig] { return rig.global; };
+        env.panes = [&rig] { return rig.panes; };
+        env.sendToAgent = [&rig](const QString& id, const QString& text) {
+            rig.sent << id + ": " + text;
+            return true;
+        };
+        env.commandEnvironment = [] {
+            return QStringList{"PATH=/usr/bin:/bin", "GITHUB_TOKEN=ghp_secretvalue42"};
+        };
+        rig.model->setEnvironment(env);
+        for (int n = 1; n <= 6; ++n) {
+            QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+            rig.turn();
+            QVERIFY(finished.wait(15000));
+            const QVariantMap s = rig.state_();
+            const QVariantMap c = s.value("checks").toList().value(0).toMap();
+            QCOMPARE(c.value("state").toString(), QString("failed"));  // never a pass
+            QCOMPARE(c.value("exitKind").toString(), QString("exit"));
+            QCOMPARE(c.value("tests").toStringList(), QStringList{"DaemonTests::queueDecideThenSendBack"});
+            QCOMPARE(c.value("replayTest").toString(), QString("DaemonTests::queueDecideThenSendBack"));
+            QCOMPARE(c.value("replayState").toString(), QString("passed"));
+            QVERIFY(c.value("intermittent").toBool());
+            QVERIFY(c.value("replayTail").toString().contains("PASS   : DaemonTests::queueDecideThenSendBack()"));
+            QVERIFY(!c.value("outputTail").toString().contains("ghp_secretvalue42"));
+            QVERIFY(c.value("outputTail").toString().contains("[redacted]"));
+            QCOMPARE(s.value("failed").toInt(), 1);
+            QCOMPARE(s.value("passed").toInt(), 0);
+            QCOMPARE(s.value("repairable").toInt(), 0);
+            QVERIFY(s.value("note").toString().contains("intermittent"));
+            // One full run and one replay each time: no loop.
+            QCOMPARE(int(file("runs").count("run")), 2 * n);
+            QCOMPARE(file("replays"), QString("DaemonTests::queueDecideThenSendBack\n").repeated(n));
+        }
+        QVERIFY(rig.sent.isEmpty());
+        QCOMPARE(rig.model->autoRounds("p1"), 0);
+        QVERIFY(!QFileInfo::exists(QDir(dir).filePath("pwned")));
+        QVERIFY(!QFileInfo::exists(QDir(dir).filePath("pwned2")));
+        QVERIFY(!QFileInfo::exists(rig.repo.file("pwned2")));
+    }
+
+    // Why a failure wasn't replayed is said; a replay that fails again
+    // reproduces it, which is the agent's to fix.
+    void verifyReplayUnavailableSaysWhy() {
+        VerifyRig rig;
+        auto fail = [](const QString& lines) {
+            return QString("printf '%1'; exit 1").arg(lines);
+        };
+        rig.global["commands"] = QVariantList{
+            QVariantMap{{"name", "two"},
+                        {"run", fail("FAIL!  : T::a() x\\nFAIL!  : T::b() y\\n")},
+                        {"tests", "qtest"},
+                        {"replay", "true"}},
+            QVariantMap{{"name", "noreplay"}, {"run", fail("FAIL!  : T::a() x\\n")}, {"tests", "qtest"}},
+            QVariantMap{{"name", "plain"}, {"run", "exit 3"}},
+            QVariantMap{{"name", "real"},
+                        {"run", fail("FAIL!  : T::a() x\\n")},
+                        {"tests", "qtest"},
+                        {"replay", "echo \"again $CORTLAND_REPLAY_TEST\"; exit 1"}}};
+        rig.global["auto_send"] = true;
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.turn();
+        QVERIFY(finished.wait(15000));
+        const QVariantList checks = rig.state_().value("checks").toList();
+        QCOMPARE(checks.size(), 4);
+        QVERIFY(checks[0].toMap().value("replayNote").toString().contains("2 tests failed"));
+        QVERIFY(checks[0].toMap().value("replayTest").toString().isEmpty());
+        QVERIFY(checks[1].toMap().value("replayNote").toString().contains("no `replay`"));
+        QVERIFY(checks[2].toMap().value("replayNote").toString().contains("no `tests`"));
+        const QVariantMap real = checks[3].toMap();
+        QVERIFY(real.value("replayNote").toString().isEmpty());
+        QCOMPARE(real.value("replayState").toString(), QString("failed"));
+        QVERIFY(real.value("replayTail").toString().contains("again T::a"));
+        QVERIFY(!real.value("intermittent").toBool());
+        QCOMPARE(rig.state_().value("repairable").toInt(), 4);
+        QCOMPARE(rig.sent.size(), 1);  // all four reproduced or unreplayed: the agent's
+        QVERIFY(rig.sent[0].contains("4 of this project's checks failed"));
+    }
+
+    // Each run says what it ran on: the commit, the working tree before and
+    // after, and the commands' and environment's fingerprints. A run whose
+    // files changed under it is stale: not kept as a pass, and its failure
+    // isn't sent to the agent.
+    void verifyEvidenceAndStaleInputs() {
+        VerifyRig rig;
+        VerifyModel::Environment env;
+        env.globalTable = [&rig] { return rig.global; };
+        env.panes = [&rig] { return rig.panes; };
+        env.sendToAgent = [&rig](const QString& id, const QString& text) {
+            rig.sent << id + ": " + text;
+            return true;
+        };
+        env.fingerprint = [](const QString& root) {
+            const auto tree = turns::SnapshotService().writeWorkingTree(root);
+            return tree.ok() ? *tree : QString();
+        };
+        rig.model->setEnvironment(env);
+        rig.global["auto_send"] = true;
+        const QString head = rig.repo.git({"rev-parse", "HEAD"}).trimmed();
+        auto run = [&] {
+            QVariantMap out;
+            bool answered = false;
+            rig.model->runForPane("p1", true, [&](const QVariantMap& m) {
+                out = m;
+                answered = true;
+            });
+            return QTest::qWaitFor([&] { return answered; }, 15000) ? out : QVariantMap{};
+        };
+        rig.setCommands({"true"});
+        const QVariantMap ok = run();
+        QCOMPARE(ok.value("passed").toInt(), 1);
+        const QVariantMap e = ok.value("evidence").toMap();
+        QCOMPARE(e.value("revision").toString(), head);
+        QCOMPARE(e.value("revisionAfter").toString(), head);
+        QVERIFY(!e.value("tree").toString().isEmpty());
+        QCOMPARE(e.value("treeAfter").toString(), e.value("tree").toString());
+        QVERIFY(!e.value("inputsChanged").toBool());
+        QCOMPARE(e.value("config").toString().size(), 64);
+        QCOMPARE(e.value("environment").toString().size(), 64);
+        QVERIFY(e.value("environmentKeys").toStringList().contains("PATH"));
+        const QJsonObject ej = verify::evidenceJson(e);
+        QCOMPARE(ej.value("revision").toString(), head);
+        QVERIFY(!ej.contains("inputs_changed"));
+
+        // It changes a file as it runs: stale, and nothing sent.
+        rig.setCommands({"echo more >> a.txt; exit 1"});
+        rig.model->turnFinished("p1", rig.repo.path);
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        QVERIFY(finished.wait(15000));
+        const QVariantMap s = rig.state_();
+        const QVariantMap stale = s.value("evidence").toMap();
+        QVERIFY(stale.value("inputsChanged").toBool());
+        QVERIFY(stale.value("tree").toString() != stale.value("treeAfter").toString());
+        QVERIFY(verify::evidenceJson(stale).value("inputs_changed").toBool());
+        QVERIFY(rig.sent.isEmpty());
+        QVERIFY(s.value("note").toString().contains("stale"));
+    }
+
     // A command that waited, then really ran too long, times out on its own
     // budget, and that is for the agent.
     void verifySlowCommandAfterAWaitTimesOut() {

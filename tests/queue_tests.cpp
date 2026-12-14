@@ -1116,6 +1116,107 @@ private slots:
         QVERIFY(!message.contains("test:"));
     }
 
+    // A check that failed and whose one test passed when replayed alone is
+    // a suspected intermittent failure: never a pass, never the worker's.
+    void checksOutcome_keepsIntermittentFromTheWorker() {
+        const QJsonObject flaky{{"name", "daemon"},
+                                {"state", "failed"},
+                                {"exit_code", 1},
+                                {"exit_kind", "exit"},
+                                {"tests", QJsonArray{"DaemonTests::queueDecideThenSendBack"}},
+                                {"replay", QJsonObject{{"test", "DaemonTests::queueDecideThenSendBack"}, {"state", "passed"}}},
+                                {"intermittent", true},
+                                {"output_tail", "FAIL!  : DaemonTests::queueDecideThenSendBack()"}};
+        const QJsonObject real{{"name", "app"}, {"state", "failed"}, {"exit_code", 2}, {"output_tail", "broken"}};
+        ChecksOutcome o = checksOutcome(QJsonArray{flaky});
+        QVERIFY(o.failed.isEmpty());
+        QVERIFY(o.nothingToFix());
+        QVERIFY(!o.onlyWaited());
+        QVERIFY(o.tail.isEmpty());
+        QCOMPARE(o.intermittent.size(), 1);
+        QVERIFY(o.intermittent[0].contains("queueDecideThenSendBack passed when run again alone"));
+        QVERIFY(o.intermittent[0].contains("not a pass"));
+        o = checksOutcome(QJsonArray{flaky, real});
+        QVERIFY(!o.nothingToFix());
+        QCOMPARE(o.failed.size(), 1);
+        QVERIFY(o.failed[0].startsWith("app: failed (exit 2)"));
+        QVERIFY(!o.tail.contains("queueDecideThenSendBack"));
+    }
+
+    // base_commit is kept in the item's file, and a retry clears it (the
+    // next start pins it again).
+    void baseCommit_persistsAndRetryClearsIt() {
+        QTemporaryDir tmp;
+        Item it = make(QStringLiteral("qbcab"), State::Review);
+        it.base = QStringLiteral("main");
+        it.baseCommit = QStringLiteral("0123456789abcdef0123456789abcdef01234567");
+        QVERIFY(saveItem(tmp.path(), it));
+        const auto back = loadItem(tmp.path(), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->baseCommit, it.baseCommit);
+        QCOMPARE(toJson(*back).value("base_commit").toString(), it.baseCommit);
+        Item retried = *back;
+        QVERIFY(apply(retried, Event::Retry));
+        QVERIFY(retried.baseCommit.isEmpty());
+    }
+
+    // Every attempt is kept, in order, across reloads (a restart reads the
+    // same file), with each check's output bounded; past kMaxAttempts the
+    // oldest after the first go.
+    void attempts_appendBoundedAndKept() {
+        QTemporaryDir tmp;
+        QDir().mkpath(tmp.filePath("reports"));
+        Item it = make(QStringLiteral("qatab"), State::Checking);
+        it.reported = QStringLiteral("2026-12-14T10:00:00Z");
+        it.branch = QStringLiteral("queue/qatab-x");
+        it.base = QStringLiteral("main");
+        it.baseCommit = QStringLiteral("abc123");
+        const QString huge = QString(kAttemptOutputBytes * 2, QLatin1Char('x')) + QStringLiteral("THE END");
+        const QJsonObject resp{
+            {"ok", true},
+            {"result", QJsonObject{{"status", "done"},
+                                   {"evidence", QJsonObject{{"revision", "def456"}, {"tree", "t1"}, {"config", "c"}}},
+                                   {"checks", QJsonArray{QJsonObject{{"name", "daemon"},
+                                                                     {"command", "bin/test daemon"},
+                                                                     {"state", "failed"},
+                                                                     {"exit_code", 1},
+                                                                     {"exit_kind", "exit"},
+                                                                     {"output_tail", huge},
+                                                                     {"replay", QJsonObject{{"test", "T::a"},
+                                                                                            {"state", "passed"},
+                                                                                            {"output_tail", huge}}},
+                                                                     {"intermittent", true}}}}}}};
+        const QJsonObject a = checkAttempt(it, resp, 1234, QStringLiteral("intermittent"));
+        QCOMPARE(a.value("outcome").toString(), QString("intermittent"));
+        QCOMPARE(a.value("base_commit").toString(), QString("abc123"));
+        QCOMPARE(a.value("report").toString(), it.reported);
+        QCOMPARE(a.value("wait_ms").toInteger(), 1234);
+        QCOMPARE(a.value("evidence").toObject().value("revision").toString(), QString("def456"));
+        const QJsonObject c = a.value("checks").toArray().first().toObject();
+        QVERIFY(c.value("output_tail").toString().toUtf8().size() <= kAttemptOutputBytes);
+        QVERIFY(c.value("output_tail").toString().endsWith("THE END"));
+        QVERIFY(c.value("output_cut").toBool());
+        QVERIFY(c.value("replay").toObject().value("output_tail").toString().toUtf8().size() <= kAttemptOutputBytes);
+        QVERIFY(appendAttempt(tmp.path(), it.id, a));
+        const QJsonObject couldnt = checkAttempt(it, QJsonObject{{"ok", false}, {"error", "Terminal pane not found"}}, 0,
+                                                 QStringLiteral("couldnt_run"));
+        QCOMPARE(couldnt.value("error").toString(), QString("Terminal pane not found"));
+        QVERIFY(appendAttempt(tmp.path(), it.id, couldnt));
+        QList<QJsonObject> kept = loadAttempts(tmp.path(), it.id);
+        QCOMPARE(kept.size(), 2);
+        QCOMPARE(kept[0].value("n").toInt(), 1);
+        QCOMPARE(kept[0].value("outcome").toString(), QString("intermittent"));
+        QCOMPARE(kept[1].value("n").toInt(), 2);
+        // Not in the evidence folder its worker's sandbox can write.
+        QVERIFY(!attemptsPath(tmp.path(), it.id).startsWith(evidenceDir(tmp.path(), it.id) + QLatin1Char('/')));
+        for (int i = 0; i < kMaxAttempts + 5; ++i)
+            QVERIFY(appendAttempt(tmp.path(), it.id, checkAttempt(it, resp, 0, QStringLiteral("fail"))));
+        kept = loadAttempts(tmp.path(), it.id);
+        QCOMPARE(kept.size(), kMaxAttempts);
+        QCOMPARE(kept.first().value("n").toInt(), 1);  // the first stays
+        QCOMPARE(kept.last().value("n").toInt(), kMaxAttempts + 7);
+    }
+
     void retry_clearsRunnerFields() {
         Item it = make(QStringLiteral("qab23"), State::Review);
         it.checked = it.checksDetail = it.finished = it.worktreeNote = QStringLiteral("x");

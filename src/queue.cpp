@@ -53,6 +53,7 @@ const QStringList kItemKeys = {
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
     QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"), QStringLiteral("checks_wait_ms"),
+    QStringLiteral("base_commit"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
@@ -252,6 +253,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("worker_id")) it.workerId = v;
     else if (key == QLatin1String("branch")) it.branch = v;
     else if (key == QLatin1String("base")) it.base = v;
+    else if (key == QLatin1String("base_commit")) it.baseCommit = v;
     else if (key == QLatin1String("worktree")) it.worktree = v;
     else if (key == QLatin1String("started")) it.started = v;
     else if (key == QLatin1String("reported")) it.reported = v;
@@ -329,6 +331,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("worker_id")) return formatString(it.workerId);
     if (key == QLatin1String("branch")) return formatString(it.branch);
     if (key == QLatin1String("base")) return formatString(it.base);
+    if (key == QLatin1String("base_commit")) return formatString(it.baseCommit);
     if (key == QLatin1String("worktree")) return formatString(it.worktree);
     if (key == QLatin1String("started")) return formatString(it.started);
     if (key == QLatin1String("reported")) return formatString(it.reported);
@@ -517,7 +520,7 @@ QStringList limitAgentItem(Item& it) {
     it.sandboxAllow.clear();
     // Cortland's own, as the item runs (a Retry's list, plus fix bookkeeping).
     const bool runtime = !it.task.isEmpty() || !it.workerId.isEmpty() || !it.branch.isEmpty() || !it.base.isEmpty() ||
-                         !it.worktree.isEmpty() || !it.started.isEmpty() || !it.reported.isEmpty() ||
+                         !it.baseCommit.isEmpty() || !it.worktree.isEmpty() || !it.started.isEmpty() || !it.reported.isEmpty() ||
                          !it.checks.isEmpty() || !it.checksDetail.isEmpty() || !it.checked.isEmpty() ||
                          !it.finished.isEmpty() || !it.worktreeNote.isEmpty() || !it.reason.isEmpty() ||
                          it.autoRounds != 0 || it.commitRounds != 0 || !it.uncommitted.isEmpty() || !it.commitNote.isEmpty() ||
@@ -722,6 +725,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.workerId.clear();
         it.branch.clear();
         it.base.clear();
+        it.baseCommit.clear();
         it.worktree.clear();
         it.started.clear();
         it.reported.clear();
@@ -1449,12 +1453,106 @@ ChecksOutcome checksOutcome(const QJsonArray& checks) {
             out.waited << QStringLiteral("%1: %2").arg(name, why.isEmpty() ? QStringLiteral("gave up waiting for a lock") : why);
             continue;
         }
+        if (c.value(QStringLiteral("intermittent")).toBool()) {
+            const QString test = c.value(QStringLiteral("replay")).toObject().value(QStringLiteral("test")).toString();
+            out.intermittent << QStringLiteral("%1: failed (exit %2), but %3 passed when run again alone: a suspected "
+                                               "intermittent failure, not a pass")
+                                    .arg(name)
+                                    .arg(c.value(QStringLiteral("exit_code")).toInt())
+                                    .arg(test);
+            continue;
+        }
         QString line = QStringLiteral("%1: %2 (exit %3)").arg(name, state).arg(c.value(QStringLiteral("exit_code")).toInt());
         if (!why.isEmpty()) line += QStringLiteral(", ") + why;
         out.failed << line;
         out.tail += c.value(QStringLiteral("output_tail")).toString().right(1500) + QLatin1Char('\n');
     }
     return out;
+}
+
+QString attemptsPath(const QString& dir, const QString& id) {
+    return QDir(dir).filePath(QStringLiteral("reports/") + id + QStringLiteral(".attempts.jsonl"));
+}
+
+QJsonObject checkAttempt(const Item& it, const QJsonObject& resp, qint64 waitedMs, const QString& outcome) {
+    QJsonObject a{{QStringLiteral("at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+                  {QStringLiteral("outcome"), outcome},
+                  {QStringLiteral("report"), it.reported},
+                  {QStringLiteral("branch"), it.branch},
+                  {QStringLiteral("base"), it.base},
+                  {QStringLiteral("base_commit"), it.baseCommit},
+                  {QStringLiteral("worktree"), it.worktree},
+                  {QStringLiteral("wait_ms"), waitedMs}};
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        a[QStringLiteral("error")] = resp.value(QStringLiteral("error")).toString().left(kAttemptOutputBytes);
+        return a;
+    }
+    const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+    if (res.contains(QStringLiteral("evidence"))) a[QStringLiteral("evidence")] = res.value(QStringLiteral("evidence"));
+    if (res.value(QStringLiteral("reused")).toBool()) a[QStringLiteral("reused")] = true;
+    // Bounded: the end of each output, which is where a failure shows.
+    auto bound = [](QJsonObject o) {
+        const QString tail = o.value(QStringLiteral("output_tail")).toString();
+        if (tail.toUtf8().size() > kAttemptOutputBytes) {
+            o[QStringLiteral("output_tail")] = QString::fromUtf8(tail.toUtf8().right(kAttemptOutputBytes));
+            o[QStringLiteral("output_cut")] = true;
+        }
+        return o;
+    };
+    QJsonArray checks;
+    for (const QJsonValue& v : res.value(QStringLiteral("checks")).toArray()) {
+        QJsonObject c = bound(v.toObject());
+        if (c.contains(QStringLiteral("replay"))) c[QStringLiteral("replay")] = bound(c.value(QStringLiteral("replay")).toObject());
+        checks << c;
+    }
+    a[QStringLiteral("checks")] = checks;
+    return a;
+}
+
+QList<QJsonObject> loadAttempts(const QString& dir, const QString& id) {
+    QList<QJsonObject> out;
+    QFile f(attemptsPath(dir, id));
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    for (const QByteArray& line : f.readAll().split('\n')) {
+        if (line.trimmed().isEmpty()) continue;
+        const QJsonDocument doc = QJsonDocument::fromJson(line);
+        if (doc.isObject()) out << doc.object();
+    }
+    return out;
+}
+
+bool appendAttempt(const QString& dir, const QString& id, QJsonObject attempt, QString* error) {
+    const QString path = attemptsPath(dir, id);
+    QDir().mkpath(QFileInfo(path).path());
+    QList<QJsonObject> have = loadAttempts(dir, id);
+    attempt[QStringLiteral("n")] = have.isEmpty() ? 1 : have.constLast().value(QStringLiteral("n")).toInt() + 1;
+    if (have.size() < kMaxAttempts) {
+        QFile f(path);
+        if (!f.open(QIODevice::Append)) {
+            if (error) *error = f.errorString();
+            return false;
+        }
+        const QByteArray line = QJsonDocument(attempt).toJson(QJsonDocument::Compact) + '\n';
+        if (f.write(line) != line.size()) {
+            if (error) *error = f.errorString();
+            return false;
+        }
+        return true;
+    }
+    // Full: the first attempt stays, the oldest after it go.
+    have << attempt;
+    while (have.size() > kMaxAttempts) have.removeAt(1);
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    for (const QJsonObject& o : std::as_const(have)) f.write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n');
+    if (!f.commit()) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    return true;
 }
 
 QString uncommittedList(const QStringList& files) {
@@ -1491,6 +1589,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("worker_id", it.workerId);
     put("branch", it.branch);
     put("base", it.base);
+    put("base_commit", it.baseCommit);
     put("worktree", it.worktree);
     put("started", it.started);
     put("reported", it.reported);

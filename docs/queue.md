@@ -667,6 +667,27 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   run again when it starts, in the order they reported. The wait is kept on
   the item (`checks_wait_ms`); `queue status` has the line, each wait and
   the peak (`heavy_checks`).
+- **Every check attempt is kept:** each time an item's checks end (passed,
+  failed, couldn't run, stale) a line is added to
+  `.cortland/queue/reports/<id>.attempts.jsonl`, beside its report and
+  outside the evidence folder its worker may write. It has what the result
+  was for: the commit and working tree checked (`evidence`), the item's
+  `base_commit` (the commit its base had when its branch was made, pinned
+  then), fingerprints of the commands and of the environment (a hash; no
+  value is kept), and each check's command, exit kind, failing tests,
+  replay and output (bounded, secrets masked). Nothing rewrites an attempt;
+  a retry, a restart or a refresh only adds (the oldest after the first go
+  past 200). `queue show` lists them as `check_attempts`.
+- **Suspected intermittent failures are yours:** when a check whose
+  `verify.toml` entry sets `tests` and `replay` fails with one test, that
+  test runs once more alone (README, Checks). If it passes there, the check
+  still failed: the item comes to you ("checks failed, suspected
+  intermittent"), with no automatic round to the worker and no agent review
+  or accept. Mixed with real failures, only the real ones go to the worker.
+- **Stale results are rejected:** when the working tree or its commit
+  changed while the checks ran, their result is for neither: it isn't
+  published as a pass or a failure, nothing goes to the worker, and the
+  item comes to you ("checks' result is stale").
 - **Where workers live:** one tab per queue, one pane per item, and nothing
   else: each stack has its own tab, `Queue · <stack title>`, and each item in
   no stack its own, `Queue · <item title>` (its fixes join it there). Two

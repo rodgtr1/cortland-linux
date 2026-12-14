@@ -89,6 +89,11 @@ struct Item {
     QString workerId;
     QString branch;
     QString base;
+    // base_commit: the commit `base` had when the branch was made from it,
+    // pinned then (or, for a branch that was there already, where it left
+    // `base`): what the item's checks compare against, whatever `base`
+    // becomes later. Cleared by a retry, which pins it again.
+    QString baseCommit;
     QString worktree;
     QString started;
     QString reported;
@@ -470,11 +475,40 @@ QString failureMessage(const QString& checksDetail, const QString& outputTail);
 struct ChecksOutcome {
     QStringList failed;
     QStringList waited;
-    QString tail;
+    // Failed, but the one failing test passed when replayed alone (verify's
+    // `intermittent`): a suspected intermittent failure. Never a pass, and
+    // not the worker's to fix: the review's and yours to see.
+    QStringList intermittent;
+    QString tail;  // of `failed` only: what the worker is shown
     // Nothing for the worker, though they didn't pass: the item is yours.
-    bool onlyWaited() const { return failed.isEmpty() && !waited.isEmpty(); }
+    bool onlyWaited() const { return failed.isEmpty() && !waited.isEmpty() && intermittent.isEmpty(); }
+    bool nothingToFix() const { return failed.isEmpty() && (!waited.isEmpty() || !intermittent.isEmpty()); }
 };
 ChecksOutcome checksOutcome(const QJsonArray& checks);
+
+// ---- Check attempts: every run of an item's checks, kept ----
+//
+// Each time an item's checks end (passed, failed, couldn't run, or stale),
+// one line of JSON is added to reports/<id>.attempts.jsonl, beside its
+// report and outside its evidence folder (which its worker's sandbox can
+// write). Nothing rewrites an attempt; a retry, a restart or a refresh adds
+// to them. They carry what the result is for (verify's evidence: the commit
+// and working tree, the commands' and environment's fingerprints, never an
+// environment value), the pinned base commit, and each check's command,
+// exit kind, failing tests, replay and output, bounded (kAttemptOutputBytes)
+// and already masked for secrets by verify.
+constexpr int kMaxAttempts = 200;
+constexpr int kAttemptOutputBytes = 16 * 1024;
+QString attemptsPath(const QString& queueDir, const QString& id);
+// One attempt from the checks' answer (verify_run's {ok, error, result});
+// `outcome` is how the runner took it: "pass", "fail", "intermittent",
+// "waited", "stale", "couldnt_run", "none".
+QJsonObject checkAttempt(const Item& item, const QJsonObject& response, qint64 waitedMs, const QString& outcome);
+// Adds it as the next attempt (its "n"). Past kMaxAttempts, the oldest go,
+// the first one always kept. False, with `error`, when it couldn't be written.
+bool appendAttempt(const QString& queueDir, const QString& id, QJsonObject attempt, QString* error = nullptr);
+// Every attempt kept, oldest first; lines that don't parse are skipped.
+QList<QJsonObject> loadAttempts(const QString& queueDir, const QString& id);
 // What a report with uncommitted changes gets back instead of its checks.
 QString uncommittedMessage(const QStringList& files);
 // The uncommitted files in a line (the first few, then how many more).

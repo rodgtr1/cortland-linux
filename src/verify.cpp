@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QtConcurrent/QtConcurrentRun>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
@@ -40,6 +41,8 @@ QList<Command> parseCommands(const QVariant& value) {
             const QVariantMap m = entry.toMap();
             c.command = m.value(QStringLiteral("run")).toString().trimmed();
             c.name = m.value(QStringLiteral("name")).toString().trimmed();
+            c.tests = m.value(QStringLiteral("tests")).toString().trimmed().toLower();
+            c.replay = m.value(QStringLiteral("replay")).toString().trimmed();
             if (c.name.isEmpty()) c.name = c.command.section(QRegularExpression(QStringLiteral("\\s+")), 0, 0);
         }
         if (c.command.isEmpty()) continue;
@@ -390,6 +393,155 @@ QString stateName(State s) {
 bool repairable(State s) { return s == State::Failed || s == State::TimedOut; }
 bool failedState(State s) { return repairable(s) || s == State::WaitTimedOut; }
 
+QString exitKind(State s, int exitCode) {
+    switch (s) {
+    case State::Passed: return QStringLiteral("passed");
+    case State::Failed: return exitCode >= 0 ? QStringLiteral("exit") : QStringLiteral("crashed");
+    case State::TimedOut: return QStringLiteral("timeout");
+    case State::WaitTimedOut: return QStringLiteral("wait_timeout");
+    case State::Cancelled: return QStringLiteral("cancelled");
+    default: return {};
+    }
+}
+
+bool intermittent(const CheckResult& c) {
+    return c.state == State::Failed && !c.replayTest.isEmpty() && c.replayState == State::Passed;
+}
+
+bool repairable(const CheckResult& c) { return repairable(c.state) && !intermittent(c); }
+
+// --- failing tests and their replay ------------------------------------------------------
+
+bool safeTestId(const QString& id) {
+    static const QRegularExpression re(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$"));
+    return !id.isEmpty() && id.size() <= 200 && re.match(id).hasMatch();
+}
+
+QStringList failingTests(const QString& output, const QString& format) {
+    QStringList out;
+    if (format != QLatin1String("qtest")) return out;
+    // QtTest: "FAIL!  : DaemonTests::queueDecideThenSendBack() Compared ..."
+    // (a data row: "...::name(row) ..."). Only the class and function are
+    // taken, and only when they're plain identifiers.
+    static const QRegularExpression re(QStringLiteral("^FAIL!\\s+:\\s+([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\\("),
+                                       QRegularExpression::MultilineOption);
+    for (auto it = re.globalMatch(output); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        const QString id = m.captured(1) + QStringLiteral("::") + m.captured(2);
+        if (safeTestId(id) && !out.contains(id)) out << id;
+        if (out.size() >= 50) break;
+    }
+    return out;
+}
+
+QString replayUnavailable(const Command& command, const CheckResult& c) {
+    if (c.state == State::Passed) return {};
+    if (c.state == State::TimedOut) return QStringLiteral("it timed out: a replay is only for a test that failed");
+    if (c.state == State::WaitTimedOut) return QStringLiteral("it gave up waiting for a lock: nothing ran to replay");
+    if (c.state == State::Cancelled) return QStringLiteral("it was stopped");
+    if (c.state != State::Failed) return QStringLiteral("it hasn't ended");
+    if (c.exitCode < 0) return QStringLiteral("it crashed or couldn't start: a replay is only for a test that failed");
+    if (command.tests.isEmpty())
+        return QStringLiteral("its failing tests can't be read: its entry in the checks sets no `tests` format");
+    if (command.tests != QLatin1String("qtest"))
+        return QStringLiteral("its `tests` format \"%1\" isn't one Cortland reads (qtest)").arg(command.tests);
+    if (c.tests.isEmpty()) return QStringLiteral("no failing test could be read from its output");
+    if (c.tests.size() > 1)
+        return QStringLiteral("%1 tests failed: a replay is for one suspected intermittent test").arg(c.tests.size());
+    if (command.replay.isEmpty()) return QStringLiteral("its entry in the checks sets no `replay` command");
+    return {};
+}
+
+// --- evidence ----------------------------------------------------------------------------
+
+namespace {
+bool secretName(const QString& name) {
+    static const QRegularExpression re(
+        QStringLiteral("(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIAL|AUTH|COOKIE|SESSION)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return re.match(name).hasMatch();
+}
+}  // namespace
+
+QString redact(const QString& text, const QProcessEnvironment& env) {
+    QString out = text;
+    QStringList values;
+    for (const QString& key : env.keys()) {
+        if (!secretName(key)) continue;
+        const QString v = env.value(key);
+        if (v.size() >= 6) values << v;
+    }
+    // Longest first, so one that contains another goes whole.
+    std::sort(values.begin(), values.end(), [](const QString& a, const QString& b) { return a.size() > b.size(); });
+    for (const QString& v : std::as_const(values)) out.replace(v, QStringLiteral("[redacted]"));
+    static const QRegularExpression pairs(
+        QStringLiteral("((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[\"']?\\s*[:=]\\s*)[\"']?[^\\s\"']+"),
+        QRegularExpression::CaseInsensitiveOption);
+    out.replace(pairs, QStringLiteral("\\1[redacted]"));
+    static const QRegularExpression auth(QStringLiteral("(Authorization:\\s*\\w+\\s+)\\S+"),
+                                         QRegularExpression::CaseInsensitiveOption);
+    out.replace(auth, QStringLiteral("\\1[redacted]"));
+    return out;
+}
+
+QString environmentFingerprint(const QProcessEnvironment& env, QStringList* keys) {
+    // What can change how a build or a test behaves; never a secret's name.
+    static const QStringList kKeys{
+        QStringLiteral("PATH"), QStringLiteral("LANG"), QStringLiteral("LC_ALL"), QStringLiteral("LC_CTYPE"),
+        QStringLiteral("TZ"), QStringLiteral("SHELL"), QStringLiteral("CC"), QStringLiteral("CXX"),
+        QStringLiteral("CFLAGS"), QStringLiteral("CXXFLAGS"), QStringLiteral("LDFLAGS"), QStringLiteral("MAKEFLAGS"),
+        QStringLiteral("QMAKESPEC"), QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("QT_QPA_PLATFORMTHEME"),
+        QStringLiteral("NO_COLOR"), QStringLiteral("CORTLAND_VERIFY"), QStringLiteral("CI")};
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    QStringList set;
+    for (const QString& k : kKeys) {
+        if (!env.contains(k)) continue;
+        set << k;
+        h.addData((k + QLatin1Char('=') + env.value(k)).toUtf8());
+        h.addData(QByteArrayView("\0", 1));
+    }
+    if (keys) *keys = set;
+    return QString::fromLatin1(h.result().toHex());
+}
+
+QString configFingerprint(const QList<Command>& commands, int timeoutSeconds, int lockWaitSeconds) {
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    for (const Command& c : commands)
+        for (const QString& part : {c.name, c.command, c.tests, c.replay}) {
+            h.addData(part.toUtf8());
+            h.addData(QByteArrayView("\0", 1));
+        }
+    h.addData(QStringLiteral("timeout=%1;lock_wait=%2").arg(timeoutSeconds).arg(lockWaitSeconds).toUtf8());
+    return QString::fromLatin1(h.result().toHex());
+}
+
+QVariantMap toVariant(const Evidence& e) {
+    return {{QStringLiteral("revision"), e.revision},
+            {QStringLiteral("tree"), e.tree},
+            {QStringLiteral("revisionAfter"), e.revisionAfter},
+            {QStringLiteral("treeAfter"), e.treeAfter},
+            {QStringLiteral("inputsChanged"), e.inputsChanged},
+            {QStringLiteral("config"), e.config},
+            {QStringLiteral("environment"), e.environment},
+            {QStringLiteral("environmentKeys"), e.environmentKeys},
+            {QStringLiteral("startedMs"), e.startedMs}};
+}
+
+QJsonObject evidenceJson(const QVariantMap& m) {
+    QJsonObject o{{QStringLiteral("revision"), m.value(QStringLiteral("revision")).toString()},
+                  {QStringLiteral("tree"), m.value(QStringLiteral("tree")).toString()},
+                  {QStringLiteral("config"), m.value(QStringLiteral("config")).toString()},
+                  {QStringLiteral("environment"), m.value(QStringLiteral("environment")).toString()},
+                  {QStringLiteral("environment_keys"),
+                   QJsonArray::fromStringList(m.value(QStringLiteral("environmentKeys")).toStringList())},
+                  {QStringLiteral("started_ms"), m.value(QStringLiteral("startedMs")).toLongLong()}};
+    if (const QString v = m.value(QStringLiteral("revisionAfter")).toString(); !v.isEmpty())
+        o[QStringLiteral("revision_after")] = v;
+    if (const QString v = m.value(QStringLiteral("treeAfter")).toString(); !v.isEmpty()) o[QStringLiteral("tree_after")] = v;
+    if (m.value(QStringLiteral("inputsChanged")).toBool()) o[QStringLiteral("inputs_changed")] = true;
+    return o;
+}
+
 LockEvent parseLockLine(const QByteArray& raw) {
     const QByteArray line = raw.trimmed();
     const qsizetype space = line.indexOf(' ');
@@ -431,7 +583,7 @@ QString endReason(const CheckResult& c, int timeoutSeconds, int lockWaitSeconds)
 QString failurePrompt(const QList<CheckResult>& checks, int timeoutSeconds, int maxLines) {
     QList<const CheckResult*> failed;
     for (const CheckResult& c : checks)
-        if (repairable(c.state)) failed << &c;
+        if (repairable(c)) failed << &c;
     if (failed.isEmpty()) return {};
     const int each = std::max(1, maxLines / int(failed.size()));
     QStringList p;
@@ -544,7 +696,16 @@ QVariantMap toVariant(const CheckResult& c) {
             {QStringLiteral("lockName"), c.lockName},
             {QStringLiteral("waiting"), c.waiting},
             {QStringLiteral("reason"), c.reason},
-            {QStringLiteral("outputTail"), c.outputTail}};
+            {QStringLiteral("outputTail"), c.outputTail},
+            {QStringLiteral("exitKind"), exitKind(c.state, c.exitCode)},
+            {QStringLiteral("tests"), c.tests},
+            {QStringLiteral("replayTest"), c.replayTest},
+            {QStringLiteral("replayState"), c.replayTest.isEmpty() ? QString() : stateName(c.replayState)},
+            {QStringLiteral("replayExitCode"), c.replayExitCode},
+            {QStringLiteral("replayDurationMs"), c.replayDurationMs},
+            {QStringLiteral("replayTail"), c.replayTail},
+            {QStringLiteral("replayNote"), c.replayNote},
+            {QStringLiteral("intermittent"), intermittent(c)}};
 }
 
 QJsonObject checkJson(const QVariantMap& m) {
@@ -565,6 +726,24 @@ QJsonObject checkJson(const QVariantMap& m) {
     }
     if (const QString why = m.value(QStringLiteral("reason")).toString(); !why.isEmpty())
         o[QStringLiteral("reason")] = why;
+    if (const QString kind = m.value(QStringLiteral("exitKind")).toString(); !kind.isEmpty())
+        o[QStringLiteral("exit_kind")] = kind;
+    if (const QStringList tests = m.value(QStringLiteral("tests")).toStringList(); !tests.isEmpty())
+        o[QStringLiteral("tests")] = QJsonArray::fromStringList(tests);
+    if (const QString test = m.value(QStringLiteral("replayTest")).toString(); !test.isEmpty()) {
+        QString rs = m.value(QStringLiteral("replayState")).toString();
+        if (rs == QLatin1String("timedOut")) rs = QStringLiteral("timed_out");
+        else if (rs == QLatin1String("waitTimedOut")) rs = QStringLiteral("wait_timed_out");
+        o[QStringLiteral("replay")] = QJsonObject{{QStringLiteral("test"), test},
+                                                  {QStringLiteral("state"), rs},
+                                                  {QStringLiteral("exit_code"), m.value(QStringLiteral("replayExitCode")).toInt()},
+                                                  {QStringLiteral("duration_ms"), m.value(QStringLiteral("replayDurationMs")).toLongLong()},
+                                                  {QStringLiteral("output_tail"), m.value(QStringLiteral("replayTail")).toString()}};
+    }
+    if (const QString note = m.value(QStringLiteral("replayNote")).toString(); !note.isEmpty())
+        o[QStringLiteral("replay_unavailable")] = note;
+    // Evidence of an intermittent failure: it still failed (state).
+    if (m.value(QStringLiteral("intermittent")).toBool()) o[QStringLiteral("intermittent")] = true;
     return o;
 }
 
@@ -802,13 +981,34 @@ struct VerifyModel::Run {
     quint64 id = 0;
     QList<Command> commands;
     bool reuse = false;          // may take the last pass's results
+    bool canFingerprint = false; // the tree's fingerprint can be taken (at the start and the end)
     bool fingerprinting = false; // the tree's fingerprint is being taken
+    bool closing = false;        // every command ran; the tree is being looked at again
     QString tree;                // the fingerprint; empty without one
     Launch launch;               // sh, or bwrap with the pane's arguments
+    QProcessEnvironment env;     // what every command (and replay) of the run gets
+    Evidence evidence;
     int index = -1;
     int seq = 0;
     std::unique_ptr<Job> job;
+    bool replaying = false;      // job is checks[index]'s replay
 };
+
+namespace {
+// The commit checked out in `root`; empty when there's none or no git.
+QString headRevision(const QString& root) {
+    QProcess p;
+    p.setWorkingDirectory(root);
+    p.start(QStringLiteral("git"), {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"),
+                                    QStringLiteral("HEAD")});
+    if (!p.waitForFinished(10000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return {};
+    return QString::fromLatin1(p.readAllStandardOutput()).trimmed();
+}
+struct Identity {
+    QString tree;
+    QString revision;
+};
+}  // namespace
 
 // A proof's commands for one pane, one after another.
 struct VerifyModel::ProofRun {
@@ -982,7 +1182,7 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
         checks << toVariant(c);
         if (c.state == State::Passed) ++passed;
         if (failedState(c.state)) ++failed;
-        if (repairable(c.state)) ++fixable;
+        if (repairable(c)) ++fixable;
     }
     QStringList runs;
     for (const Command& c : r.settings.commands) runs << c.name;
@@ -1013,7 +1213,8 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
             {QStringLiteral("hash"), r.fileHash},
             {QStringLiteral("asked"), m_askQueue.contains(r.root)},
             {QStringLiteral("trigger"), trigger},
-            {QStringLiteral("reused"), r.reused}};
+            {QStringLiteral("reused"), r.reused},
+            {QStringLiteral("evidence"), toVariant(r.evidence)}};
 }
 
 QVariantMap VerifyModel::paneChecks() const {
@@ -1328,6 +1529,10 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     run->commands = r.settings.commands;
     run->seq = r.changeSeq;
     run->launch = launch;
+    run->env = commandEnvironment();
+    run->evidence.config = configFingerprint(run->commands, r.settings.timeoutSeconds, r.settings.lockWaitSeconds);
+    run->evidence.environment = environmentFingerprint(run->env, &run->evidence.environmentKeys);
+    run->evidence.startedMs = QDateTime::currentMSecsSinceEpoch();
 
     r.reason.clear();
     r.reused = false;
@@ -1340,36 +1545,46 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     // Run checks always runs: the person asked. A sandboxed agent's checkout
     // isn't fingerprinted: git out here would read a config it can write.
     run->reuse = trigger != Trigger::Manual;
-    run->fingerprinting = bool(m_env.fingerprint) && run->launch.sandboxArgs.isEmpty();
+    run->canFingerprint = bool(m_env.fingerprint) && run->launch.sandboxArgs.isEmpty();
+    run->fingerprinting = run->canFingerprint;
     const quint64 id = run->id;
     const bool fingerprinting = run->fingerprinting;
     r.run = std::move(run);
+    r.evidence = r.run->evidence;
     r.status = "running";
     const QString root = r.root;
     if (!fingerprinting) {
         QTimer::singleShot(0, this, [this, root] { startNext(root); });
         return true;
     }
-    auto* watcher = new QFutureWatcher<QString>(this);
-    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, root, id] {
+    auto* watcher = new QFutureWatcher<Identity>(this);
+    connect(watcher, &QFutureWatcher<Identity>::finished, this, [this, watcher, root, id] {
         watcher->deleteLater();
-        fingerprinted(root, id, watcher->result());
+        const Identity got = watcher->result();
+        fingerprinted(root, id, got.tree, got.revision);
     });
-    watcher->setFuture(QtConcurrent::run([fingerprint = m_env.fingerprint, root] { return fingerprint(root); }));
+    watcher->setFuture(QtConcurrent::run([fingerprint = m_env.fingerprint, root] {
+        return Identity{fingerprint(root), headRevision(root)};
+    }));
     return true;
 }
 
-void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QString& tree) {
+void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QString& tree, const QString& revision) {
     Root* r = m_roots.value(root);
     if (!r || !r->run || r->run->id != runId) return;  // stopped, or another run since
     Run* run = r->run.get();
     run->fingerprinting = false;
     run->tree = tree;
+    run->evidence.tree = tree;
+    run->evidence.revision = revision;
+    r->evidence = run->evidence;
     if (run->reuse && !tree.isEmpty() && r->lastPass && r->lastPass->tree == tree &&
-        r->lastPass->commands == run->commands) {
+        r->lastPass->commands == run->commands && r->lastPass->evidence.config == run->evidence.config &&
+        r->lastPass->evidence.environment == run->evidence.environment) {
         // Nothing changed since they passed: that run is the answer.
         r->checks = r->lastPass->checks;
         r->checksTimeout = r->lastPass->timeoutSeconds;
+        r->evidence = r->lastPass->evidence;
         r->reused = true;
         complete(*r);
         return;
@@ -1377,15 +1592,45 @@ void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QStrin
     startNext(root);
 }
 
+void VerifyModel::finishRun(Root& r) {
+    Run* run = r.run.get();
+    if (!run->canFingerprint || run->tree.isEmpty()) {
+        complete(r);
+        return;
+    }
+    // What the results are for: the tree and commit as they are now, which
+    // must be what they were when the run started.
+    run->closing = true;
+    const quint64 id = run->id;
+    const QString root = r.root;
+    auto* watcher = new QFutureWatcher<Identity>(this);
+    connect(watcher, &QFutureWatcher<Identity>::finished, this, [this, watcher, root, id] {
+        watcher->deleteLater();
+        const Identity got = watcher->result();
+        Root* r = m_roots.value(root);
+        if (!r || !r->run || r->run->id != id) return;  // stopped, or another run since
+        Evidence& e = r->run->evidence;
+        e.treeAfter = got.tree;
+        e.revisionAfter = got.revision;
+        e.inputsChanged = got.tree != e.tree || got.revision != e.revision;
+        complete(*r);
+    });
+    watcher->setFuture(QtConcurrent::run([fingerprint = m_env.fingerprint, root] {
+        return Identity{fingerprint(root), headRevision(root)};
+    }));
+}
+
 void VerifyModel::cancel(Root& r) {
     if (!r.run) return;
     r.run.reset();
     checksEnded(r.root);
-    for (CheckResult& c : r.checks)
+    for (CheckResult& c : r.checks) {
         if (c.state == State::Queued || c.state == State::Running) {
             c.state = State::Cancelled;
             c.waiting = false;
         }
+        if (c.replayState == State::Running) c.replayState = State::Cancelled;
+    }
     r.status = r.checks.isEmpty() ? "idle" : "done";
 }
 
@@ -1393,7 +1638,7 @@ void VerifyModel::startNext(const QString& root) {
     Root* r = m_roots.value(root);
     if (!r || !r->run) return;
     Run* run = r->run.get();
-    if (run->job || run->fingerprinting) return;  // already started (a duplicate singleShot), or not yet
+    if (run->job || run->fingerprinting || run->closing) return;  // already started (a duplicate singleShot), or not yet
     // A proof run is going here: they'd share the build output. It starts
     // these when it ends (proofRunEnded).
     if (run->index < 0 && proofRunGoing(root)) return;
@@ -1408,7 +1653,7 @@ void VerifyModel::startNext(const QString& root) {
     }
     const int index = run->index + 1;
     if (index >= run->commands.size()) {
-        complete(*r);
+        finishRun(*r);
         return;
     }
     run->index = index;
@@ -1429,9 +1674,44 @@ void VerifyModel::startNext(const QString& root) {
         c.lockWaitMs = run->job->waitedMs();
         bump();
     };
-    run->job->start(run->launch, root, run->commands[index].command, commandEnvironment(), r->settings.timeoutSeconds,
+    run->job->start(run->launch, root, run->commands[index].command, run->env, r->settings.timeoutSeconds,
                     r->settings.lockWaitSeconds);
     bump();
+}
+
+bool VerifyModel::startReplay(Root& r, int index, const QString& test) {
+    Run* run = r.run.get();
+    const Command& command = run->commands[index];
+    // Never a name from the output in a command line: only in the variable,
+    // and only a plain identifier.
+    if (!safeTestId(test) || command.replay.isEmpty()) return false;
+    CheckResult& c = r.checks[index];
+    c.replayTest = test;
+    c.replayState = State::Running;
+    QProcessEnvironment env = run->env;
+    env.insert(QString::fromLatin1(kReplayTestVariable), test);
+    const QString root = r.root;
+    run->replaying = true;
+    run->job = std::make_unique<Job>();
+    run->job->done = [this, root, run, index](State s, int exitCode) {
+        Root* r = m_roots.value(root);
+        if (!r || r->run.get() != run) return;
+        CheckResult& c = r->checks[index];
+        c.replayState = s;
+        c.replayExitCode = exitCode;
+        if (run->job) {
+            c.replayDurationMs = run->job->clock.elapsed();
+            c.replayTail = redact(tidyOutput(run->job->tail, kTailLines), run->env);
+            run->job->stop();
+            run->job.release()->deleteLater();
+        }
+        run->replaying = false;
+        bump();
+        QTimer::singleShot(0, this, [this, root] { startNext(root); });
+    };
+    run->job->start(run->launch, root, command.replay, env, r.settings.timeoutSeconds, r.settings.lockWaitSeconds);
+    bump();
+    return true;
 }
 
 QProcessEnvironment VerifyModel::commandEnvironment() const {
@@ -1487,12 +1767,22 @@ void VerifyModel::finishCommand(const QString& root, int index, State state, int
         c.durationMs = run->job->clock.elapsed();
         c.lockWaitMs = run->job->waitedMs();
         c.lockName = run->job->lockName();
-        c.outputTail = tidyOutput(run->job->tail, kTailLines);
+        c.outputTail = redact(tidyOutput(run->job->tail, kTailLines), run->env);
+        // The failing tests, from all the output kept (its start and its end).
+        if (state == State::Failed && !run->commands[index].tests.isEmpty())
+            c.tests = failingTests(stripAnsi(QString::fromUtf8(run->job->head + run->job->tail)),
+                                   run->commands[index].tests);
         // Let it go once its signal is over.
         run->job->stop();
         run->job.release()->deleteLater();
     }
     c.reason = endReason(c, r->settings.timeoutSeconds, r->settings.lockWaitSeconds);
+    // A failure with one test named may be an intermittent one: that test
+    // runs once more, alone, before the next command. Otherwise, why not.
+    if (state != State::Passed) {
+        c.replayNote = replayUnavailable(run->commands[index], c);
+        if (c.replayNote.isEmpty() && startReplay(*r, index, c.tests.constFirst())) return;
+    }
     bump();
     QTimer::singleShot(0, this, [this, root] { startNext(root); });
 }
@@ -1908,6 +2198,7 @@ void VerifyModel::complete(Root& r) {
     const int seq = r.run ? r.run->seq : r.changeSeq;
     const QString tree = r.run ? r.run->tree : QString();
     const QList<Command> commands = r.run ? r.run->commands : QList<Command>{};
+    if (r.run && !r.reused) r.evidence = r.run->evidence;
     r.run.reset();
     checksEnded(r.root);
     r.ranSeq = seq;
@@ -1916,9 +2207,10 @@ void VerifyModel::complete(Root& r) {
     int failed = 0;
     for (const CheckResult& c : r.checks)
         if (failedState(c.state)) ++failed;
-    // A pass is kept for the next run on the same files; a failure keeps nothing.
-    if (failed == 0 && !r.reused && !tree.isEmpty())
-        r.lastPass = Root::LastPass{tree, commands, r.checks, r.checksTimeout};
+    // A pass is kept for the next run on the same files; a failure keeps
+    // nothing, and nor does a run whose files changed under it.
+    if (failed == 0 && !r.reused && !tree.isEmpty() && !r.evidence.inputsChanged)
+        r.lastPass = Root::LastPass{tree, commands, r.checks, r.checksTimeout, r.evidence};
     if (m_env.headless) {
         completeHeadless(r, failed > 0);
     } else {
@@ -1958,12 +2250,24 @@ void VerifyModel::record(Root& r, const QString& pane, bool failed) {
 
 void VerifyModel::autoSend(Root& r) {
     if (!r.settings.autoSend) return;
-    // Only a wait for a lock that gave up: nothing in the code to fix, and
-    // no round used up.
-    if (std::none_of(r.checks.cbegin(), r.checks.cend(), [](const CheckResult& c) { return repairable(c.state); })) {
+    // The files changed while they ran: they're about neither version.
+    if (r.evidence.inputsChanged) {
+        r.note = tr("The files changed while the checks ran, so their results are stale; nothing was sent to the "
+                    "agent. Run them again.");
+        return;
+    }
+    // Only a wait for a lock that gave up, or a suspected intermittent
+    // failure: nothing in the code to fix, and no round used up.
+    if (std::none_of(r.checks.cbegin(), r.checks.cend(), [](const CheckResult& c) { return repairable(c); })) {
+        const auto flaky = std::find_if(r.checks.cbegin(), r.checks.cend(),
+                                        [](const CheckResult& c) { return intermittent(c); });
         const auto waited = std::find_if(r.checks.cbegin(), r.checks.cend(),
                                          [](const CheckResult& c) { return c.state == State::WaitTimedOut; });
-        if (waited != r.checks.cend())
+        if (flaky != r.checks.cend())
+            r.note = tr("%1 failed, but %2 passed when run again alone: a suspected intermittent failure, not a pass. "
+                        "Nothing was sent to the agent.")
+                         .arg(flaky->name, flaky->replayTest);
+        else if (waited != r.checks.cend())
             r.note = tr("Checks gave up waiting for %1, which something else in this checkout held; nothing was sent "
                         "to the agent. Run them again once it's free.")
                          .arg(waited->lockName.isEmpty() ? tr("a lock") : waited->lockName);

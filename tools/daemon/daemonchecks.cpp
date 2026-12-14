@@ -233,6 +233,8 @@ void DaemonServer::runChecksFor(IpcConnection* connection, const DaemonSession* 
                 }
                 out[QStringLiteral("checks")] = checks;
                 if (result.value(QStringLiteral("reused")).toBool()) out[QStringLiteral("reused")] = true;
+                if (result.contains(QStringLiteral("evidence")))
+                    out[QStringLiteral("evidence")] = verify::evidenceJson(result.value(QStringLiteral("evidence")).toMap());
                 out[QStringLiteral("passed")] = result.value(QStringLiteral("passed")).toInt();
                 out[QStringLiteral("failed")] = result.value(QStringLiteral("failed")).toInt();
             }

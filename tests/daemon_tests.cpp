@@ -340,6 +340,8 @@ struct QueueWindow {
     // Where a pane opens (empty: cwd), as a window opens it in its worktree.
     std::function<QString(const QJsonObject&)> paneCwd;
     bool holdVerify = false;
+    // How verify_run is answered (the whole response) when set; else {ok: true}.
+    std::function<QJsonObject(const QJsonObject&)> verifyAnswer;
     QList<QPair<int, QJsonObject>> heldVerify;
     int verifyPeak = 0;
     void releaseVerify() {
@@ -372,6 +374,10 @@ struct QueueWindow {
                          });
     }
     void answer(int reqId, const QJsonObject& req) {
+        if (verifyAnswer && req.value(QStringLiteral("action")).toString() == QLatin1String("verify_run")) {
+            win.sendForwardResponse(reqId, verifyAnswer(req));
+            return;
+        }
         QJsonObject resp{{QStringLiteral("ok"), true}};
         const bool isSplit = req.value(QStringLiteral("action")).toString() == QLatin1String("pane_split");
         if (const QString refused = isSplit && refuseSplit ? refuseSplit(req) : QString(); !refused.isEmpty()) {
@@ -8463,6 +8469,104 @@ private slots:
         QCOMPARE(it.commitNote, note);
         QCOMPARE(r.show(QStringLiteral("quncc")).value(QStringLiteral("commit_note")).toString(), note);
         QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("brief-quncc.txt")).contains(("Cortland " + note).toUtf8()), 30000);
+    }
+
+    // Checks whose only failure is a suspected intermittent one (it failed
+    // in the run and passed replayed alone, as queueDecideThenSendBack once
+    // did) go to you, even with review: accept: no automatic round, no
+    // reviewer, no accept. A result whose worktree changed while it ran is
+    // stale and goes to you too. Every attempt is kept with what it was for
+    // (the pinned base commit among it), each one still there after the next.
+    void queueIntermittentAndStaleChecksAreKeptAndYours() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"accept\"\n"));
+        r.verdict("accept", "Fine.");
+        const QString mainCommit = QString::fromUtf8(r.q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("main")})).trimmed();
+        const QJsonObject flaky{
+            {QStringLiteral("name"), QStringLiteral("daemon")},
+            {QStringLiteral("command"), QStringLiteral("bin/test daemon")},
+            {QStringLiteral("state"), QStringLiteral("failed")},
+            {QStringLiteral("exit_code"), 1},
+            {QStringLiteral("exit_kind"), QStringLiteral("exit")},
+            {QStringLiteral("tests"), QJsonArray{QStringLiteral("DaemonTests::queueDecideThenSendBack")}},
+            {QStringLiteral("replay"), QJsonObject{{QStringLiteral("test"), QStringLiteral("DaemonTests::queueDecideThenSendBack")},
+                                                   {QStringLiteral("state"), QStringLiteral("passed")},
+                                                   {QStringLiteral("exit_code"), 0}}},
+            {QStringLiteral("intermittent"), true},
+            {QStringLiteral("output_tail"), QStringLiteral("FAIL!  : DaemonTests::queueDecideThenSendBack() returned FALSE.")}};
+        int answered = 0;
+        r.q.window->verifyAnswer = [&](const QJsonObject&) {
+            ++answered;
+            QJsonObject evidence{{QStringLiteral("revision"), QStringLiteral("1111111111111111")},
+                                 {QStringLiteral("tree"), QStringLiteral("aaaa")},
+                                 {QStringLiteral("config"), QStringLiteral("cfg")},
+                                 {QStringLiteral("environment"), QStringLiteral("env")}};
+            QJsonObject check = flaky;
+            if (answered == 2) {
+                // The second: the worktree changed under it.
+                evidence[QStringLiteral("revision_after")] = QStringLiteral("2222222222222222");
+                evidence[QStringLiteral("tree_after")] = QStringLiteral("bbbb");
+                evidence[QStringLiteral("inputs_changed")] = true;
+                check = {{QStringLiteral("name"), QStringLiteral("daemon")},
+                         {QStringLiteral("state"), QStringLiteral("passed")},
+                         {QStringLiteral("exit_code"), 0}};
+            }
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("result"),
+                                QJsonObject{{QStringLiteral("status"), QStringLiteral("done")},
+                                            {QStringLiteral("passed"), answered == 2 ? 1 : 0},
+                                            {QStringLiteral("failed"), answered == 2 ? 0 : 1},
+                                            {QStringLiteral("checks"), QJsonArray{check}},
+                                            {QStringLiteral("evidence"), evidence}}}};
+        };
+        const QString id = QStringLiteral("qflak");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review, 30000);
+        queue::Item it = *r.item(id);
+        QCOMPARE(it.checks, QStringLiteral("fail"));
+        QVERIFY2(it.reason.contains(QStringLiteral("suspected intermittent")), qPrintable(it.reason));
+        QVERIFY(it.reason.contains(QStringLiteral("queueDecideThenSendBack passed when run again alone")));
+        QCOMPARE(it.autoRounds, queue::kMaxAutoRounds);
+        QCOMPARE(it.baseCommit, mainCommit);
+        // No repair loop, no reviewer, no accept.
+        QTest::qWait(1500);
+        QCOMPARE(r.checksRun(), 1);
+        QVERIFY(r.reviewerSplits().isEmpty());
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+        QVERIFY(r.item(id)->acceptedBy.isEmpty());
+        QJsonArray attempts = r.show(id).value(QStringLiteral("check_attempts")).toArray();
+        QCOMPARE(attempts.size(), 1);
+        const QJsonObject first = attempts.first().toObject();
+        QCOMPARE(first.value(QStringLiteral("n")).toInt(), 1);
+        QCOMPARE(first.value(QStringLiteral("outcome")).toString(), QStringLiteral("intermittent"));
+        QCOMPARE(first.value(QStringLiteral("base_commit")).toString(), mainCommit);
+        QCOMPARE(first.value(QStringLiteral("evidence")).toObject().value(QStringLiteral("revision")).toString(),
+                 QStringLiteral("1111111111111111"));
+        QVERIFY(first.value(QStringLiteral("checks")).toArray().first().toObject().value(QStringLiteral("intermittent")).toBool());
+
+        // You send it back; it reports again; the worktree changes under its checks.
+        const QJsonObject back = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                              {QStringLiteral("id"), id},
+                                              {QStringLiteral("cwd"), r.q.root},
+                                              {QStringLiteral("text"), QStringLiteral("Look at the flaky test.")}});
+        QVERIFY2(back.value(QStringLiteral("ok")).toBool(), qPrintable(back.value(QStringLiteral("error")).toString()));
+        r.q.rig.write(QStringLiteral("again-") + id, "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.checksRun() == 2 && r.item(id)->state == queue::State::Review, 30000);
+        it = *r.item(id);
+        QVERIFY2(it.reason.contains(QStringLiteral("stale")), qPrintable(it.reason));
+        QCOMPARE(it.checks, QStringLiteral("fail"));  // never published as the pass it claimed
+        QTest::qWait(1000);
+        QCOMPARE(r.checksRun(), 2);
+        QVERIFY(r.reviewerSplits().isEmpty());
+        // Both attempts, the first as it was; read from the file, as after a restart.
+        const QList<QJsonObject> kept = queue::loadAttempts(r.q.qdir, id);
+        QCOMPARE(kept.size(), 2);
+        QCOMPARE(kept[0], first);
+        QCOMPARE(kept[1].value(QStringLiteral("outcome")).toString(), QStringLiteral("stale"));
+        QVERIFY(kept[1].value(QStringLiteral("evidence")).toObject().value(QStringLiteral("inputs_changed")).toBool());
     }
 
     // A reviewer that changes what it reviews (here: commits on the branch

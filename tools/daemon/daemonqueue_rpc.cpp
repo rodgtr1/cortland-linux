@@ -505,6 +505,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         const QJsonDocument checks = QJsonDocument::fromJson(
                             readText(queue::reportPath(qdir, it.id).chopped(3) + QStringLiteral(".checks.json")).toUtf8());
                         if (checks.isArray()) o[QStringLiteral("checks_results")] = checks.array();
+                        // Every run of its checks, oldest first, with what each was for.
+                        if (const QList<QJsonObject> attempts = queue::loadAttempts(qdir, it.id); !attempts.isEmpty()) {
+                            QJsonArray a;
+                            for (const QJsonObject& one : attempts) a << one;
+                            o[QStringLiteral("check_attempts")] = a;
+                        }
                         // Each agent review's verdict, its whole text.
                         if (const QJsonArray reviews = readReviews(qdir, it.id); !reviews.isEmpty())
                             o[QStringLiteral("reviews")] = reviews;

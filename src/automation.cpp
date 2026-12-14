@@ -2427,6 +2427,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                 }
                 out["checks"] = checks;
                 if (result.value("reused").toBool()) out["reused"] = true;
+                if (result.contains("evidence")) out["evidence"] = verify::evidenceJson(result.value("evidence").toMap());
                 out["passed"] = result.value("passed").toInt();
                 out["failed"] = result.value("failed").toInt();
             }
