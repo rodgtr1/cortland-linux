@@ -1601,7 +1601,14 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         if (!s->meta.isEmpty()) sObj[QStringLiteral("meta")] = s->meta;
         if (s->paneless) sObj[QStringLiteral("paneless")] = true;
         if (!s->sizeOwnerWindowToken.isEmpty()) sObj[QStringLiteral("sizeOwnerWindowToken")] = s->sizeOwnerWindowToken;
-        sObj[QStringLiteral("agentState")] = s->agentStateJson();
+        QJsonObject agentState = s->agentStateJson();
+        // Mail typed there and not yet taken may sit in its input box: the
+        // next cortlandd holds the pane's mail from the start, before any key
+        // the person presses can clear it.
+        if (const auto mail = m_outbox.constFind(s->paneId());
+            mail != m_outbox.cend() && !mail->isEmpty() && mail->first().stage != OutMail::Queued)
+            agentState[QStringLiteral("inputDraft")] = true;
+        sObj[QStringLiteral("agentState")] = agentState;
 
         const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);
         if (!writeAllFd(hfd, sFrame.constData(), sFrame.size(), 5000)) {

@@ -717,8 +717,10 @@ frames (`kProtocolVersion` remains `2`):
      permission prompt or menu on screen: typed text would answer one), no
      one typed there in the last 1.5 s, and its input box holds nothing
      unsent. The last is `DaemonSession::inputDraft`, from the keys
-     `handleInput` passes on (`agentmail::inputLeavesDraft`: text leaves a
-     draft; Enter, Ctrl-C and Ctrl-U clear it), kept across `--takeover`.
+     `handleInput` and `pane_send_text`/`pane_run`/`pane_send_key` pass on
+     (`agentmail::inputLeavesDraft`: text leaves a draft; Enter, Ctrl-C and
+     Ctrl-U clear it), kept across `--takeover`. Cortland's own paste sets
+     it too, until the agent takes the message.
      The envelope goes as one write, inside bracketed paste when the agent
      turned it on, so none of its newlines submits early. While the agent
      works it waits: it goes when the turn ends.
@@ -730,9 +732,9 @@ frames (`kProtocolVersion` remains `2`):
      `UserPromptSubmit` hook or the detector) within 5 s of Enter, before
      anyone types there.
   Nothing is retried. A paste never pressed or an Enter never confirmed may
-  sit in the box, so the pane counts as holding a draft (no more mail goes
+  sit in the box, so the pane goes on holding a draft (no more mail goes
   until someone presses Enter or Ctrl-C there, or says it's empty from the
-  Queue), and mail tied to a queue item (a lead's question, an answer,
+  Queue; a key pressed there meanwhile already settled it), and mail tied to a queue item (a lead's question, an answer,
   feedback, a proposal's notice) marks the item `unsent` with the pane and
   why: a Needs you card in Queue, with Go to pane. A question that can't go
   (waiting 20 s on the person's draft, typing or prompt, or unconfirmed)

@@ -1550,6 +1550,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
         const QByteArray bytes = text.toUtf8();
+        // Text typed into its box: agent mail never joins it (agentmail.h).
+        s->inputDraft = agentmail::inputLeavesDraft(bytes, s->inputDraft);
         if (s->agent) s->agent->handleInput(bytes);
         s->pty->write(bytes);
         if (action == QLatin1String("pane_send_text")) {
@@ -1560,6 +1562,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         const QString sid = s->id;
         QTimer::singleShot(150, this, [this, cptr, sid] {
             if (DaemonSession* target = m_sessions.value(sid, nullptr); target && !target->exited && target->pty) {
+                target->inputDraft = agentmail::inputLeavesDraft(QByteArrayLiteral("\r"), target->inputDraft);
                 if (target->agent) target->agent->handleInput(QByteArrayLiteral("\r"));
                 target->pty->write(QByteArrayLiteral("\r"));
             }
@@ -1583,8 +1586,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             conn->reply(ipcFail(QStringLiteral("Unsupported key: %1").arg(key)));
             return;
         }
+        const bool hadDraft = s->inputDraft;
+        s->inputDraft = agentmail::inputLeavesDraft(bytes, s->inputDraft);
         if (s->agent) s->agent->handleInput(bytes);
         s->pty->write(bytes);
+        if (hadDraft && !s->inputDraft) scheduleFlush(paneId, 0);  // its box cleared: held mail can go
         conn->reply(ipcOk());
         return;
     }

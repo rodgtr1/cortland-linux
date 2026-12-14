@@ -172,6 +172,20 @@ static QString mailLoop(const QString& sink, bool doneFirst = true) {
         .arg(doneFirst ? QStringLiteral("hook done; ") : QString(), sink);
 }
 
+// A fake agent whose turns the test plays (agent_status): keeps what it's
+// sent in `sink` as typed (Enter is \r), showing a dot for text (so a paste
+// shows, without words the agent heuristics read) and nothing for Enter.
+// Ctrl-C is kept like any key (an agent's box clears on it); Ctrl-D ends it.
+static QString playedAgent(const QString& sink) {
+    return QStringLiteral("stty -echo -icanon -icrnl -isig; exec python3 -c 'import os,sys\n"
+                          "f=open(sys.argv[1],\"ab\",0)\n"
+                          "while True:\n"
+                          " b=os.read(0,65536)\n"
+                          " if not b or b\"\\x04\" in b: break\n"
+                          " f.write(b)\n"
+                          " if b.strip(b\"\\r\"): os.write(1,b\".\")\n' ") + sink;
+}
+
 // Runs DaemonServer on its own QThread so synchronous client handshakes on the
 // test thread never deadlock against the server's QSocketNotifier event loop.
 struct TestDaemon {
@@ -457,18 +471,15 @@ struct HeadlessChecksRig {
               "commands = [{ name = \"good\", run = \"sh " + dir.filePath(QStringLiteral("check.sh")).toUtf8() + "\" }]\n" + more);
     }
     int runs() { return int(read(QStringLiteral("runs")).count("run")); }
-    // The checks' messages the worker got whole: submitted (Enter ends the
-    // last line), not just typed.
+    // The checks' messages the worker got and that were submitted (Enter
+    // right after the envelope: a \r, or the \n of a line-reading fake), not
+    // just typed.
     int sent() {
-        const QList<QByteArray> parts = read(QStringLiteral("inbox.log")).split('\n');
+        const QByteArray in = read(QStringLiteral("inbox.log"));
         int n = 0;
-        bool open = false;
-        for (const QByteArray& line : parts) {
-            if (line.contains("kind=\"checks\"")) open = true;
-            if (open && line.contains("</cortland>")) {
-                ++n;
-                open = false;
-            }
+        for (qsizetype at = in.indexOf("kind=\"checks\""); at >= 0; at = in.indexOf("kind=\"checks\"", at + 1)) {
+            const qsizetype end = in.indexOf("</cortland>", at);
+            if (end >= 0 && (in.mid(end + 11, 1) == "\r" || in.mid(end + 11, 1) == "\n")) ++n;
         }
         return n;
     }
@@ -506,9 +517,7 @@ struct HeadlessChecksRig {
                         {QStringLiteral("headless"), true},
                         {QStringLiteral("cwd"), repo},
                         {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("-c"),
-                             // Echo on, so a paste shows; the test plays its
-                             // turns (turn()), whose start confirms the mail.
-                             QStringLiteral("exec cat >> ") + dir.filePath(QStringLiteral("inbox.log"))}}};
+                             playedAgent(dir.filePath(QStringLiteral("inbox.log")))}}};
         for (auto it = more.begin(); it != more.end(); ++it) req[it.key()] = it.value();
         const QJsonObject made = ipc(req).value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject();
         pane = made.value(QStringLiteral("pane_id")).toString();
@@ -524,6 +533,15 @@ struct HeadlessChecksRig {
                         QStringLiteral("refs/worktree/cortland/turns/")}).count('x'));
     }
     // One turn that writes `text` to code.txt (nothing when empty).
+    // The person clears a message the agent didn't take (it may sit in the
+    // box, and holds the pane's next mail): once the n-th Enter is in, Ctrl-C.
+    bool clearUntaken(int enters) {
+        if (!QTest::qWaitFor([&] { return read(QStringLiteral("inbox.log")).count('\r') >= enters; }, 5000)) return false;
+        return ipc({{QStringLiteral("action"), QStringLiteral("pane_send_key")}, {QStringLiteral("pane_id"), pane},
+                    {QStringLiteral("key"), QStringLiteral("ctrl-c")}})
+            .value(QStringLiteral("ok"))
+            .toBool();
+    }
     bool turn(const QByteArray& text) {
         const int before = snapshots();
         report("busy");
@@ -12693,8 +12711,7 @@ private slots:
         const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
                                  "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
         rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
-        rig.write(QStringLiteral("worker.sh"), "stty -echo\n" + serve + "serve ../$1 &\nstty echo\n" + QByteArray(kHook) +
-                                                   mailLoop(QStringLiteral("../inbox.log"), false).toUtf8() + "\n");
+        rig.write(QStringLiteral("worker.sh"), "stty -echo\n" + serve + "serve ../$1 &\n" + playedAgent("../inbox.log").toUtf8() + "\n");
         if (!rig.listen()) return false;
         DaemonPty lead;
         lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
@@ -13309,13 +13326,9 @@ private slots:
         QVERIFY(rig.waitState("running", 1));
         rig.pane = w[0];
         QVERIFY(rig.waitState("running", 1));
-        // The mail each worker got is submitted before the takeover: one
-        // still being typed then never gets its Enter (and holds the pane).
-        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("inbox.log")).count("<cortland") >= 2 &&
-                                     rig.read(QStringLiteral("inbox.log")).count("<cortland") ==
-                                         rig.read(QStringLiteral("inbox.log")).count("</cortland>"),
-                                 5000);
-        QTest::qWait(300);  // and taken (the worker's turn starts)
+        // Each worker was asked for proof (typed, entered, not yet taken).
+        // (Both share inbox.log, so count their Enters: \r.)
+        QTRY_COMPARE_WITH_TIMEOUT(rig.read(QStringLiteral("inbox.log")).count('\r'), 2, 5000);
 
         auto next = std::make_unique<TestDaemon>(rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
                                                  cortlandd::kMaxRetainedExitedSessions, rig.ctrl,
@@ -13325,6 +13338,13 @@ private slots:
         QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
         rig.daemon = std::move(next);
         QVERIFY(ok);
+        // Mail entered but not taken before the takeover is never entered
+        // again, and may sit in its box: each pane holds its next mail until
+        // the person clears it there (Ctrl-C), as here.
+        for (const QString& p : w)
+            QVERIFY(rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_send_key")}, {QStringLiteral("pane_id"), p},
+                             {QStringLiteral("key"), QStringLiteral("ctrl-c")}})
+                        .value(QStringLiteral("ok")).toBool());
         rig.remove(QStringLiteral("slow"));
         QVERIFY(rig.waitState("failed", 1));
         rig.pane = w[1];
@@ -13364,7 +13384,11 @@ private slots:
         QVERIFY(tell(rig, "lead", verify).contains("not-good-yet"));
         rig.report("done");
         QVERIFY(rig.waitState("fixing", 1));
-        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+        // First the proof asked for (after the turn that changed files),
+        // which this played agent never takes: the person clears it.
+        QVERIFY(rig.clearUntaken(1));
+        // (Ctrl-C is someone typing there: mail waits that out first.)
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 10000);
         QCOMPARE(rig.runs(), 1);
 
         // Feedback before the turn ends: nothing runs.

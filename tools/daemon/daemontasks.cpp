@@ -620,8 +620,11 @@ void DaemonServer::flushOutbox(const QString& paneId) {
         if (m_outbox.contains(paneId)) scheduleFlush(paneId, kMailWaitMs);
     };
     auto leftInBox = [&](const QString& why) {
-        // It may sit in the input box: later mail must not land on it.
-        s->inputDraft = true;
+        // It may sit in the input box, which counts as holding a draft from
+        // the paste on: later mail never lands on it, and the person's keys
+        // there say what it holds now (Ctrl-C cleared it, Enter sent it). A
+        // box that isn't an agent's any more holds none.
+        if (!s->runsAgent()) s->inputDraft = false;
         finish(MailOutcome::Unconfirmed, why);
     };
     const QString state = s->agent ? s->agent->stateName() : QStringLiteral("idle");
@@ -671,6 +674,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
         // would take Cortland's own Enter for the agent starting its turn.
         const QByteArray bytes = agentmail::pasteBytes(m.envelope, agentmail::bracketedPasteOn(s->replay.snapshot()));
         s->pty->write(bytes);
+        s->inputDraft = true;  // its text is in the box until the agent takes it
         m.stage = OutMail::Pasted;
         m.sessionId = s->id;
         m.stageMs = nowMs;
@@ -712,10 +716,16 @@ void DaemonServer::flushOutbox(const QString& paneId) {
     const bool started = s->id == m.sessionId &&
                          (m.started || (s->agent && s->agent->state() == AgentStateDetector::Working &&
                                         s->agent->changedAt().toMSecsSinceEpoch() >= m.stageMs));
-    if (s->lastUserInputMs >= m.stageMs && !started)
-        return leftInBox(QStringLiteral("someone typed in the pane before the agent took the message"));
-    if (started) return finish(MailOutcome::Confirmed, {});
+    if (started) {
+        // Taken with its turn: the box is empty again, unless the person
+        // typed there since Cortland's Enter.
+        if (s->lastUserInputMs < m.stageMs) s->inputDraft = false;
+        return finish(MailOutcome::Confirmed, {});
+    }
     if (s->id != m.sessionId) return finish(MailOutcome::Unconfirmed, QStringLiteral("the pane restarted"));
+    if (s->lastUserInputMs >= m.stageMs)
+        return leftInBox(QStringLiteral("someone typed in the pane before the agent took the message"));
+    if (!s->runsAgent()) return leftInBox(QStringLiteral("the agent stopped before it took the message"));
     if (nowMs - m.stageMs >= m_mailConfirmMs)
         return leftInBox(QStringLiteral("the agent didn't start on it after Enter"));
     scheduleFlush(paneId, kMailPollMs);
@@ -2214,9 +2224,10 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
                     if (o.value(QStringLiteral("typed")).toBool()) {
                         // The old cortlandd typed it and never saw it taken: it
                         // may sit in the input box. Never Enter, never again.
+                        // (The pane's session came over marked as holding a
+                        // draft: the handoff carries it.)
                         const MailTag tag = m.tag;
                         QTimer::singleShot(0, this, [this, pane, tag] {
-                            if (DaemonSession* s = findSessionByPaneId(pane); s && !s->exited) s->inputDraft = true;
                             mailOutcome(pane, tag, MailOutcome::Unconfirmed,
                                         QStringLiteral("Cortland restarted before the agent took it"));
                         });
