@@ -2484,7 +2484,21 @@ A run already in progress for that root is joined rather than restarted. An
 agent turn that finishes while it runs restarts it; a waiting request then
 gets the restarted run's results.
 
-**Reply without `wait`:** `{"ok":true,"result":{"root":"/repo","status":"running"}}`.
+**Heavy checks.** `cortlandd` lets `[queue] heavy_checks` runs (1 by default)
+go at once per repository, its main checkout and every linked worktree
+together (the identity is the main checkout's canonical root); the rest wait
+their turn, first asked first run, and another repository isn't held up.
+This is apart from `[queue] max_running`. One worktree has one run at a time:
+a request for a worktree whose run waits joins it, and one whose run is going
+joins that run (as above). A wait that lasts `[queue] check_wait` (`1h`;
+`off`: no limit) gives up with the error `"gave up after waiting Ns for
+<repo>'s heavy checks (check_wait)"`; nothing ran. A waiting `wait` request
+whose client hangs up leaves the line; one without `wait` stays (the run was
+asked for). `queue_status`'s `heavy_checks` shows the line.
+
+**Reply without `wait`:** `{"ok":true,"result":{"root":"/repo","status":"running"}}`,
+or, while it waits its turn, `{"ok":true,"result":{"status":"waiting","reason":"waiting for heavy checks: 1 of 1 at once in repo running (q7k2m); 1 of 1 in line, 0s so far, gives up after 3600s"}}`;
+it starts when its turn comes.
 
 **Reply with `wait`:**
 
@@ -2496,6 +2510,7 @@ gets the restarted run's results.
             "duration_ms":2300,"output_tail":"…"}]}}
 ```
 
+`checks_wait_ms`: how long it waited for its heavy-check permit.
 `state` is `passed`, `failed`, `timed_out` (it ran past `[verify]
 timeout_seconds`, 600 by default; `exit_code` is then -1) or `wait_timed_out`
 (it waited for a lock past `lock_wait_seconds`, 1800 by default, and was
@@ -2662,7 +2677,7 @@ worker's session gone, and why it can't be resumed)}`. A stack file has `lead` a
 | `queue_stack_dismiss` | `id` (stack, or a loose item: its Ready for PR card) | A ready stack's card goes: the stack file records `dismissed: <branch>`. It's back (and a new `needs` event is sent) only when the stack's branch changes, a fix item accepted later. A loose item records `pr_dismissed: <branch>` instead. Fails unless the stack is ready. Replies `{id, dismissed (the branch)}`. Not from an agent's pane. |
 | `queue_stack_diff` | `id` (stack, or a loose item: its Ready for PR card) | For Open diff on the whole stack: a checkout of its branch, the worktree already on it or a new one (`worktree::ensure`, as `pane_split --worktree`). Replies `{worktree, base, branch}`; the window opens a changes pane on `worktree` against `base`. Fails unless the stack is ready and its branch exists. Not from an agent's pane. |
 | `queue_stack_pr` | `id` (stack, or a loose item: its Ready for PR card), `preview`?, `expect_remote`?, `expect_commit`? | For Open PR / Push to PR, which you clicked; never merges. It publishes the card's accepted commit (`ready.commit`), never the branch as it is later: first it checks that the branch still points at exactly that commit and that every other accepted phase and fix is in it, else it fails with why and what to do (commits added or rewritten under the same name; no accepted commit recorded: retry that item), nothing pushed. With no PR recorded: origin's branch of that name (`git ls-remote`) must be absent or an ancestor of the commit; the commit is pushed to it (leased on what origin had), read back, then an open PR for the branch (`gh pr view <branch>`) is answered (`existing: true`), else one is created onto the stack's base with `gh pr create` (title: the stack's; body: `queue::stackPrBody`, each phase with its verdict, who accepted it and its sign-off, then the fixes), `existing: false`. With a PR recorded (`pr_url`, `pr_branch`): Push to PR, which never creates: the PR is looked up by its head branch and must be the recorded one, open, from origin (not a fork) and onto the card's base; origin's head branch must be an ancestor of the commit and still the recorded `published_commit` (else "someone else pushed to it", unless a preview showed it); then that branch alone is fast-forwarded to the commit, leased. `preview: true` does every check, pushes and creates nothing, and replies `{preview: true, plan ("push_and_create_pr" \| "create_pr" \| "update" \| "none"), commit, remote_head, foreign_push?, foreign_note?, …}`. `expect_remote` (origin's head as the preview showed it; "" for none) and `expect_commit` make the push fail, with nothing pushed, if either changed since; `expect_base` (where the card showed the PR going: the next step's `expect_base`) makes it fail, nothing pushed, when the PR would go anywhere else ("the PR would go onto X now, not Y as shown"). Once a request that isn't a preview ends, succeeded or failed, origin's heads and the PR (recorded or just made) are looked up again in the background (the integration view's lookups), and a `queue` event follows if they tell something new. On success the stack (on a loose item, the item) keeps the PR's identity (`pr_url`, `pr_branch`, `pr_pushed`: the local branch whose commit its head got) and, once origin was read back with it, the confirmed `published_commit` and `published_at`; `ready` then has `pr_url`, `pr_number` (from the URL, when it has one), `published_commit` and `pr_current` (`published_commit` is `ready.commit`; for records from before commits were kept, `pr_branch` is the card's branch). Needs `gh` on `cortlandd`'s PATH. A failed push fails with "Couldn't push <branch>: <git's reason>" and creates nothing. Replies `{url, existing, pushed, branch, base, pr_branch, commit, remote_head, published? (the commit origin was read back with), unconfirmed? (why it couldn't be)}`. Not from an agent's pane. |
-| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, default_worker, review, reviewer, gh, why?, paused_why?}`. `gh`: the GitHub CLI is on `cortlandd`'s PATH (the panel shows Open PR only then). `review` is `[queue] review`, `reviewer` the default reviewer's command. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. |
+| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, default_worker, review, reviewer, gh, why?, paused_why?}`. `gh`: the GitHub CLI is on `cortlandd`'s PATH (the panel shows Open PR only then). `review` is `[queue] review`, `reviewer` the default reviewer's command. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. `busy` leaves out checking items whose checks wait for a permit. `heavy_checks`: `{repo, limit, check_wait_secs, active, waiting, peak, granted, expired, cancelled, total_wait_ms, longest_wait_ms, tickets: [{label, worktree, state ("running" \| "waiting"), waited_ms, position?, reason?}]}` for the repository's heavy checks (§13.7), since `cortlandd` started: `peak` is the most that ran at once. |
 
 `integration` (docs/queue.md, "Integration"): one Integration per stack with items, and per loose item that's
 done or has a PR (with `stack`: that stack's only), also on its `stacks[]` entry as `integration`. Read-only:
@@ -2724,7 +2739,9 @@ needs-you notices without a window.
 
 **The runner** (in `cortlandd`) starts the first ready item, in panel
 order, whose dependencies are met and whose base can be decided, while
-fewer than `[queue] max_running` hold a slot (running, checking, blocked).
+fewer than `[queue] max_running` hold a slot (running, checking, blocked; a
+checking item whose checks wait for their heavy-check permit, §13.7, holds
+none).
 It creates the branch `queue/<id>-<slug>` on the base (the default branch,
 or the one unmerged dependency's branch), a task whose `leadPane` is
 `queue:<repo root>` and whose request is the spec plus a handoff note per

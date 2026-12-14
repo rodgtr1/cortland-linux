@@ -52,7 +52,7 @@ const QStringList kItemKeys = {
     QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
-    QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"),
+    QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"), QStringLiteral("checks_wait_ms"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
@@ -306,6 +306,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_restarted")) it.reviewRestarted = v == QLatin1String("true");
     else if (key == QLatin1String("running_since")) it.runningSince = v;
     else if (key == QLatin1String("ran_secs")) it.ranSecs = qMax<qint64>(0, v.toLongLong());
+    else if (key == QLatin1String("checks_wait_ms")) it.checksWaitMs = qMax<qint64>(0, v.toLongLong());
     else if (key == QLatin1String("timed_out")) it.timedOut = v;
     return true;
 }
@@ -377,6 +378,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_restarted")) return it.reviewRestarted ? QStringLiteral("true") : QString();
     if (key == QLatin1String("running_since")) return formatString(it.runningSince);
     if (key == QLatin1String("ran_secs")) return it.ranSecs ? QString::number(it.ranSecs) : QString();
+    if (key == QLatin1String("checks_wait_ms")) return it.checksWaitMs ? QString::number(it.checksWaitMs) : QString();
     if (key == QLatin1String("timed_out")) return formatString(it.timedOut);
     return {};
 }
@@ -527,7 +529,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
                          !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted ||
-                         !it.runningSince.isEmpty() || it.ranSecs != 0 || !it.timedOut.isEmpty();
+                         !it.runningSince.isEmpty() || it.ranSecs != 0 || !it.timedOut.isEmpty() || it.checksWaitMs != 0;
     if (runtime) dropped << QStringLiteral("Cortland's run fields");
     const State state = it.state;
     it.state = State::Review;  // any state Retry leaves from
@@ -755,6 +757,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.reviewerWorkspace.clear();
         it.autoResumes = 0;
         it.reviewRestarted = false;
+        it.checksWaitMs = 0;
         break;
     case Event::Ask:
         it.reason = reason;
@@ -1071,13 +1074,19 @@ QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged
     return out;
 }
 
-Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch) {
+int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks) {
+    int busy = 0;
+    for (const Item& it : items)
+        if (holdsSlot(it.state) && !(it.state == State::Checking && waitingChecks.contains(it.id))) ++busy;
+    return busy;
+}
+
+Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch,
+              const QSet<QString>& waitingChecks) {
     Pick pick;
     const auto byId = index(items);
     const Lookup lookup = [&](const QString& id) { return byId.value(id, nullptr); };
-    int busy = 0;
-    for (const Item& it : items)
-        if (holdsSlot(it.state)) ++busy;
+    const int busy = slotsHeld(items, waitingChecks);
     const QList<const Item*> ordered = panelOrder(items);
     if (busy >= maxRunning) {
         for (const Item* it : ordered)
@@ -1528,6 +1537,7 @@ QJsonObject toJson(const Item& it, bool body) {
     if (it.reviewRestarted) o[QStringLiteral("review_restarted")] = true;
     put("running_since", it.runningSince);
     if (it.ranSecs) o[QStringLiteral("ran_secs")] = it.ranSecs;
+    if (it.checksWaitMs) o[QStringLiteral("checks_wait_ms")] = it.checksWaitMs;
     put("timed_out", it.timedOut);
     if (reviewing(it)) o[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
     if (body) o[QStringLiteral("spec")] = it.body;
@@ -2701,7 +2711,15 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                               : QStringLiteral(" · waiting on %1 background shells").arg(n);
             return out;
         }
-        if (st == QLatin1String("checking")) return QStringLiteral("Checking");
+        if (st == QLatin1String("checking")) {
+            // Its checks wait for the repository's heavy-check permit (cortlandd's "waiting").
+            const QString waiting = str(o, "waiting");
+            if (waiting.isEmpty()) return QStringLiteral("Checking");
+            static const QRegularExpression line(QStringLiteral("(\\d+) of (\\d+) in line"));
+            if (const auto m = line.match(waiting); m.hasMatch())
+                return QStringLiteral("Checking · waiting its turn, %1 of %2 in line").arg(m.captured(1), m.captured(2));
+            return QStringLiteral("Checking · waiting its turn");
+        }
         if (st == QLatin1String("review")) {
             const QString checks = str(o, "checks");
             // The agent review, once checks passed: running, or its verdict.
@@ -3317,6 +3335,15 @@ qint64 idleTimeoutSeconds(const QString& text) {
     return parsed && *parsed > 0 ? *parsed : 15 * 60;
 }
 
+qint64 checkWaitSeconds(const QString& text) {
+    const QString t = text.trimmed().toLower();
+    if (t == QLatin1String("0") || t == QLatin1String("off") || t == QLatin1String("none") ||
+        t == QLatin1String("false"))
+        return 0;
+    const auto parsed = durationSeconds(t);
+    return parsed && *parsed > 0 ? *parsed : 3600;
+}
+
 IdleClock::Due IdleClock::due(qint64 nowMs, qint64 limitSecs) const {
     if (limitSecs <= 0 || sinceMs <= 0 || nowMs - sinceMs < limitSecs * 1000) return Due::Nothing;
     return nudged ? Due::Block : Due::Nudge;
@@ -3890,6 +3917,217 @@ QString sandboxedRoot(const QString& workspace, QString* why) {
     if (named.isEmpty() || QFileInfo(QDir(admin).absoluteFilePath(named)).canonicalFilePath() != dotGit.canonicalFilePath())
         return fail(unconfirmed);
     return QFileInfo(main).canonicalFilePath();
+}
+
+// --- Heavy checks across worktrees ----------------------------------------------------
+
+QString repositoryIdentity(const QString& checkout) {
+    const QString root = QDir::cleanPath(checkout);
+    auto canonical = [](const QString& path) {
+        const QString c = QFileInfo(path).canonicalFilePath();
+        return c.isEmpty() ? QDir::cleanPath(path) : c;
+    };
+    const QFileInfo dotGit(root + QStringLiteral("/.git"));
+    if (!dotGit.isFile()) return canonical(root);
+    QFile f(dotGit.filePath());
+    if (!f.open(QIODevice::ReadOnly)) return canonical(root);
+    const QString line = QString::fromUtf8(f.readLine(4096)).trimmed();
+    if (!line.startsWith(QLatin1String("gitdir:"))) return canonical(root);
+    QString gitdir = line.mid(7).trimmed();
+    if (QDir::isRelativePath(gitdir)) gitdir = root + QLatin1Char('/') + gitdir;
+    gitdir = QDir::cleanPath(gitdir);
+    // <main>/.git/worktrees/<name>: its commondir is the main .git.
+    QString common = gitdir;
+    QFile cd(gitdir + QStringLiteral("/commondir"));
+    if (cd.open(QIODevice::ReadOnly)) {
+        const QString c = QString::fromUtf8(cd.readLine(4096)).trimmed();
+        if (!c.isEmpty()) common = QDir::cleanPath(QDir::isRelativePath(c) ? gitdir + QLatin1Char('/') + c : c);
+    }
+    const QFileInfo ci(common);
+    // A bare or unusual layout: the common git dir is the identity.
+    if (ci.fileName() != QLatin1String(".git")) return canonical(common);
+    return canonical(ci.path());
+}
+
+QString checkoutOf(const QString& dir) {
+    if (dir.isEmpty()) return {};
+    QString d = QDir::cleanPath(QDir(dir).absolutePath());
+    for (;;) {
+        if (QFileInfo::exists(d + QStringLiteral("/.git"))) return d;
+        const QString up = QFileInfo(d).path();
+        if (up == d) return {};
+        d = up;
+    }
+}
+
+CheckGate::Enter CheckGate::enter(const QString& repo, const QString& worktree, const QString& label, bool joinRunning,
+                                  qint64 nowMs) {
+    Enter out;
+    if (const quint64 have = ticketFor(worktree)) {
+        const Ticket& t = m_tickets[have];
+        if (!t.granted() || joinRunning) {
+            out.ticket = have;
+            out.granted = t.granted();
+            out.joined = true;
+            return out;
+        }
+        // Granted, and the caller wants a run of its own: a fresh ticket
+        // after it (grant() passes it over while that one holds).
+    }
+    Ticket t;
+    t.id = ++m_next;
+    t.repo = repo;
+    t.worktree = worktree;
+    t.label = label;
+    t.askedMs = nowMs;
+    m_tickets.insert(t.id, t);
+    m_lines[repo] << t.id;
+    ++m_stats[repo].waiting;
+    grant(repo, nowMs);
+    out.ticket = t.id;
+    out.granted = m_tickets.value(t.id).granted();
+    return out;
+}
+
+QList<quint64> CheckGate::grant(const QString& repo, qint64 nowMs) {
+    QList<quint64> out;
+    QList<quint64>& line = m_lines[repo];
+    QList<quint64>& holders = m_holders[repo];
+    Stats& st = m_stats[repo];
+    for (int i = 0; i < line.size() && holders.size() < m_limit;) {
+        Ticket& t = m_tickets[line.at(i)];
+        bool busy = false;  // its worktree's earlier ticket still runs
+        for (quint64 h : std::as_const(holders))
+            if (m_tickets.value(h).worktree == t.worktree) busy = true;
+        if (busy) {
+            ++i;
+            continue;
+        }
+        line.removeAt(i);
+        t.grantedMs = nowMs;
+        holders << t.id;
+        --st.waiting;
+        ++st.granted;
+        const qint64 waited = qMax<qint64>(0, nowMs - t.askedMs);
+        st.totalWaitMs += waited;
+        st.longestWaitMs = qMax(st.longestWaitMs, waited);
+        st.active = int(holders.size());
+        st.peak = qMax(st.peak, st.active);
+        out << t.id;
+    }
+    return out;
+}
+
+QList<quint64> CheckGate::leave(quint64 id, qint64 nowMs) {
+    const auto found = m_tickets.constFind(id);
+    if (found == m_tickets.cend()) return {};
+    const Ticket t = *found;
+    m_tickets.erase(found);
+    Stats& st = m_stats[t.repo];
+    if (t.granted()) {
+        m_holders[t.repo].removeAll(id);
+        st.active = int(m_holders[t.repo].size());
+    } else {
+        m_lines[t.repo].removeAll(id);
+        --st.waiting;
+        ++st.cancelled;
+    }
+    return grant(t.repo, nowMs);
+}
+
+QList<quint64> CheckGate::expire(qint64 nowMs, QList<quint64>* expired) {
+    QList<quint64> granted;
+    if (m_maxWaitMs <= 0) return granted;
+    for (const QString& repo : m_lines.keys()) {
+        const QList<quint64> line = m_lines.value(repo);
+        for (quint64 id : line) {
+            const Ticket& t = m_tickets[id];
+            if (nowMs - t.askedMs < m_maxWaitMs) continue;
+            if (expired) *expired << id;
+            m_tickets.remove(id);
+            m_lines[repo].removeAll(id);
+            Stats& st = m_stats[repo];
+            --st.waiting;
+            ++st.expired;
+        }
+        granted += grant(repo, nowMs);
+    }
+    return granted;
+}
+
+QList<quint64> CheckGate::regrant(qint64 nowMs) {
+    QList<quint64> out;
+    for (const QString& repo : m_lines.keys()) out += grant(repo, nowMs);
+    return out;
+}
+
+std::optional<CheckGate::Ticket> CheckGate::ticket(quint64 id) const {
+    const auto it = m_tickets.constFind(id);
+    if (it == m_tickets.cend()) return std::nullopt;
+    return *it;
+}
+
+quint64 CheckGate::ticketFor(const QString& worktree) const {
+    // The newest: a fresh one waits behind a granted one of the same worktree.
+    quint64 best = 0;
+    for (auto it = m_tickets.cbegin(); it != m_tickets.cend(); ++it)
+        if (it->worktree == worktree && it->id > best) best = it->id;
+    return best;
+}
+
+int CheckGate::position(quint64 id) const {
+    const auto it = m_tickets.constFind(id);
+    if (it == m_tickets.cend() || it->granted()) return 0;
+    return int(m_lines.value(it->repo).indexOf(id)) + 1;
+}
+
+QString CheckGate::reason(quint64 id, qint64 nowMs) const {
+    const auto it = m_tickets.constFind(id);
+    if (it == m_tickets.cend() || it->granted()) return {};
+    QStringList holders;
+    for (quint64 h : m_holders.value(it->repo)) {
+        const Ticket& o = m_tickets[h];
+        holders << (o.label.isEmpty() ? QFileInfo(o.worktree).fileName() : o.label);
+    }
+    const int pos = position(id);
+    const int ahead = int(m_lines.value(it->repo).size());
+    const QString who = holders.isEmpty() ? QStringLiteral("another worktree") : holders.join(QStringLiteral(", "));
+    const qint64 secs = qMax<qint64>(0, (nowMs - it->askedMs) / 1000);
+    QString text = QStringLiteral("waiting for heavy checks: %1 of %2 at once in %3 running (%4); %5 of %6 in line, %7s so far")
+                       .arg(m_holders.value(it->repo).size())
+                       .arg(m_limit)
+                       .arg(QFileInfo(it->repo).fileName(), who)
+                       .arg(pos)
+                       .arg(ahead)
+                       .arg(secs);
+    if (m_maxWaitMs > 0) text += QStringLiteral(", gives up after %1s").arg(m_maxWaitMs / 1000);
+    return text;
+}
+
+qint64 CheckGate::nextDeadline() const {
+    if (m_maxWaitMs <= 0) return -1;
+    qint64 best = -1;
+    for (auto it = m_lines.cbegin(); it != m_lines.cend(); ++it)
+        if (!it->isEmpty()) {
+            const qint64 d = m_tickets.value(it->first()).askedMs + m_maxWaitMs;
+            if (best < 0 || d < best) best = d;
+        }
+    return best;
+}
+
+CheckGate::Stats CheckGate::stats(const QString& repo) const { return m_stats.value(repo); }
+
+QStringList CheckGate::repos() const {
+    QStringList out = m_stats.keys();
+    out.sort();
+    return out;
+}
+
+QList<CheckGate::Ticket> CheckGate::tickets(const QString& repo) const {
+    QList<Ticket> out;
+    for (quint64 id : m_holders.value(repo)) out << m_tickets.value(id);
+    for (quint64 id : m_lines.value(repo)) out << m_tickets.value(id);
+    return out;
 }
 
 }  // namespace queue

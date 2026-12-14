@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QRandomGenerator>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -613,6 +614,224 @@ private slots:
         QVERIFY(pickNext({make("qaaaa", State::Draft), make("qbbbb", State::Stale)}, 2, {}, "main").id.isEmpty());
         QVERIFY(holdsSlot(State::Running) && holdsSlot(State::Checking) && holdsSlot(State::Blocked));
         QVERIFY(!holdsSlot(State::Review) && !holdsSlot(State::Ready) && !holdsSlot(State::Stale));
+    }
+
+    // ---- Heavy checks across worktrees (CheckGate) ----
+
+    // A checking item whose checks wait for the repository's permit holds no
+    // slot, so the next worker can start; once its checks run it holds one.
+    void pickNext_checksWaitingForAPermitHoldNoSlot() {
+        QList<Item> items{make("qaaaa", State::Running), make("qbbbb", State::Checking), make("qcccc", State::Ready)};
+        QVERIFY(pickNext(items, 2, {}, "main").id.isEmpty());
+        QCOMPARE(slotsHeld(items), 2);
+        QCOMPARE(slotsHeld(items, {"qbbbb"}), 1);
+        QCOMPARE(pickNext(items, 2, {}, "main", {"qbbbb"}).id, QStringLiteral("qcccc"));
+        // Only a checking item's wait counts: a running one named there still holds its slot.
+        QVERIFY(pickNext(items, 2, {}, "main", {"qaaaa"}).id.isEmpty());
+    }
+
+    // Three worktrees of one repository and a second repository: one heavy
+    // check at a time in the first, in the order asked; the second isn't held
+    // up by it. Each grant records how long it waited; the peak is one.
+    void checkGate_onePerRepositoryAcrossWorktrees() {
+        CheckGate g(1, 0);
+        const auto a1 = g.enter("/r/a", "/r/a", "qa1", false, 1000);
+        const auto a2 = g.enter("/r/a", "/w/a2", "qa2", false, 1100);
+        const auto a3 = g.enter("/r/a", "/w/a3", "qa3", false, 1200);
+        const auto b1 = g.enter("/r/b", "/r/b", "qb1", false, 1300);
+        QVERIFY(a1.granted && !a2.granted && !a3.granted);
+        QVERIFY(b1.granted);  // another repository goes at once
+        QCOMPARE(g.position(a2.ticket), 1);
+        QCOMPARE(g.position(a3.ticket), 2);
+        QCOMPARE(g.position(a1.ticket), 0);
+        const QString why = g.reason(a3.ticket, 4200);
+        QVERIFY2(why.contains("qa1") && why.contains("2 of 2 in line") && why.contains("1 of 1 at once in a") &&
+                     why.contains("3s so far"),
+                 qPrintable(why));
+        QVERIFY(g.reason(a1.ticket, 4200).isEmpty());
+        QCOMPARE(g.stats("/r/a").active, 1);
+        QCOMPARE(g.stats("/r/a").waiting, 2);
+        // a1 done: a2, then a3, in turn.
+        QCOMPARE(g.leave(a1.ticket, 5000), (QList<quint64>{a2.ticket}));
+        QCOMPARE(g.ticket(a2.ticket)->grantedMs, 5000);
+        QCOMPARE(g.leave(b1.ticket, 5500), QList<quint64>{});
+        QCOMPARE(g.leave(a2.ticket, 9000), (QList<quint64>{a3.ticket}));
+        QCOMPARE(g.leave(a3.ticket, 9500), QList<quint64>{});
+        const CheckGate::Stats a = g.stats("/r/a");
+        QCOMPARE(a.peak, 1);
+        QCOMPARE(a.granted, 3);
+        QCOMPARE(a.active, 0);
+        QCOMPARE(a.waiting, 0);
+        QCOMPARE(a.totalWaitMs, qint64(0 + 3900 + 7800));
+        QCOMPARE(a.longestWaitMs, qint64(7800));
+        QCOMPARE(g.stats("/r/b").peak, 1);
+        QVERIFY(g.tickets("/r/a").isEmpty());
+    }
+
+    // One writer per worktree: asking again joins the worktree's ticket while
+    // it waits, and while it runs when joining is wanted (cortland-ctl
+    // verify); a report's checks want a run of their own, after it. With room
+    // for two, a worktree's second run still waits for its first, and the
+    // line moves past it meanwhile.
+    void checkGate_oneWriterPerWorktreeAndJoining() {
+        CheckGate g(1, 0);
+        const auto a1 = g.enter("/r/a", "/w/1", "pane", true, 0);
+        const auto a2 = g.enter("/r/a", "/w/2", "qa2", false, 0);
+        const auto again = g.enter("/r/a", "/w/2", "verify", true, 10);  // joins the waiting one
+        QVERIFY(again.joined && !again.granted);
+        QCOMPARE(again.ticket, a2.ticket);
+        const auto join = g.enter("/r/a", "/w/1", "verify", true, 20);  // joins the run
+        QVERIFY(join.joined && join.granted);
+        QCOMPARE(join.ticket, a1.ticket);
+        const auto fresh = g.enter("/r/a", "/w/1", "qa1", false, 30);  // its own run, later
+        QVERIFY(!fresh.joined && !fresh.granted);
+        QVERIFY(fresh.ticket != a1.ticket);
+        QCOMPARE(g.ticketFor("/w/1"), fresh.ticket);
+        QCOMPARE(g.stats("/r/a").granted, 1);  // joining granted nothing new
+
+        CheckGate two(2, 0);
+        const auto t1 = two.enter("/r/a", "/w/1", "x", false, 0);
+        const auto t1b = two.enter("/r/a", "/w/1", "x2", false, 1);
+        const auto t2 = two.enter("/r/a", "/w/2", "y", false, 2);
+        QVERIFY(t1.granted && !t1b.granted && t2.granted);  // /w/2 passed /w/1's second
+        QCOMPARE(two.stats("/r/a").active, 2);
+        QCOMPARE(two.leave(t2.ticket, 3), QList<quint64>{});  // a free permit, but /w/1 still writes
+        QCOMPARE(two.leave(t1.ticket, 4), (QList<quint64>{t1b.ticket}));
+        QCOMPARE(two.stats("/r/a").peak, 2);
+    }
+
+    // Cancelling and giving up: a waiting ticket that leaves is gone from the
+    // line; a running one that leaves lets the next in; leaving twice, or an
+    // unknown ticket, changes nothing. A wait past maxWaitMs gives up, and
+    // what it frees goes on. No permit outlives its ticket.
+    void checkGate_cancelExpireAndNoLeaks() {
+        CheckGate g(1, 60000);
+        const auto a = g.enter("/r", "/w/a", "qa", false, 0);
+        const auto b = g.enter("/r", "/w/b", "qb", false, 1000);
+        const auto c = g.enter("/r", "/w/c", "qc", false, 2000);
+        QVERIFY(g.reason(b.ticket, 1000).contains("gives up after 60s"));
+        QCOMPARE(g.nextDeadline(), 61000);
+        QCOMPARE(g.leave(b.ticket, 3000), QList<quint64>{});  // cancelled while waiting
+        QCOMPARE(g.stats("/r").cancelled, 1);
+        QCOMPARE(g.position(c.ticket), 1);
+        QCOMPARE(g.leave(b.ticket, 3000), QList<quint64>{});  // again: nothing
+        QCOMPARE(g.leave(999, 3000), QList<quint64>{});
+        QList<quint64> expired;
+        QCOMPARE(g.expire(61999, &expired), QList<quint64>{});
+        QVERIFY(expired.isEmpty());
+        QCOMPARE(g.expire(62000, &expired), QList<quint64>{});
+        QCOMPARE(expired, QList<quint64>{c.ticket});
+        QCOMPARE(g.stats("/r").expired, 1);
+        QVERIFY(!g.ticket(c.ticket));
+        QCOMPARE(g.nextDeadline(), -1);
+        // The holder never waited, so it isn't given up.
+        QVERIFY(g.ticket(a.ticket)->granted());
+        const auto d = g.enter("/r", "/w/d", "qd", false, 70000);
+        QCOMPARE(g.leave(a.ticket, 80000), QList<quint64>{d.ticket});
+        QCOMPARE(g.leave(d.ticket, 81000), QList<quint64>{});
+        const CheckGate::Stats st = g.stats("/r");
+        QCOMPARE(st.active, 0);
+        QCOMPARE(st.waiting, 0);
+        QVERIFY(g.tickets("/r").isEmpty());
+        // A wait that expires while the permit is free can't happen (it'd
+        // have been granted), but an expiry that frees a worktree lets the
+        // line on: with limit 1 nothing more to show. Off (0): nothing expires.
+        CheckGate off(1, 0);
+        off.enter("/r", "/w/a", "a", false, 0);
+        const auto w = off.enter("/r", "/w/b", "b", false, 0);
+        QVERIFY(off.expire(1LL << 40, &expired).isEmpty());
+        QVERIFY(off.ticket(w.ticket));
+        QCOMPARE(off.nextDeadline(), -1);
+    }
+
+    // Many worktrees asking at random, each run taking a while: no more than
+    // the limit ever run at once per repository, every ticket is granted in
+    // the order asked (none starves), and the gate ends empty.
+    void checkGate_fairUnderLoad() {
+        for (int limit : {1, 2}) {
+            CheckGate g(limit, 0);
+            QRandomGenerator rng(42 + limit);
+            const QStringList repos{"/r/a", "/r/b"};
+            QHash<QString, QList<quint64>> asked, grantedOrder;
+            QList<quint64> running;
+            qint64 now = 0;
+            int made = 0;
+            auto noteGrant = [&](quint64 id) {
+                grantedOrder[g.ticket(id)->repo] << id;
+                running << id;
+            };
+            while (made < 200 || !running.isEmpty()) {
+                now += 10;
+                if (made < 200 && rng.bounded(2) == 0) {
+                    const QString repo = repos.at(int(rng.bounded(2)));
+                    const QString wt = repo + "/w" + QString::number(rng.bounded(3));
+                    const auto e = g.enter(repo, wt, "x", false, now);
+                    if (!e.joined) {
+                        asked[repo] << e.ticket;
+                        ++made;
+                        if (e.granted) noteGrant(e.ticket);
+                    }
+                } else if (!running.isEmpty()) {
+                    const quint64 done = running.takeAt(int(rng.bounded(int(running.size()))));
+                    for (quint64 id : g.leave(done, now)) noteGrant(id);
+                }
+                for (const QString& r : repos) QVERIFY(g.stats(r).active <= limit);
+            }
+            for (const QString& r : repos) {
+                // Every ticket ran; with limit 1, in exactly the order asked.
+                QCOMPARE(grantedOrder[r].size(), asked[r].size());
+                if (limit == 1) QCOMPARE(grantedOrder[r], asked[r]);
+                QCOMPARE(g.stats(r).peak, limit);
+                QCOMPARE(g.stats(r).active, 0);
+                QCOMPARE(g.stats(r).waiting, 0);
+                QVERIFY(g.tickets(r).isEmpty());
+            }
+        }
+    }
+
+    void checkWaitSeconds_parses() {
+        QCOMPARE(checkWaitSeconds("1h"), 3600);
+        QCOMPARE(checkWaitSeconds("90s"), 90);
+        QCOMPARE(checkWaitSeconds("off"), 0);
+        QCOMPARE(checkWaitSeconds("0"), 0);
+        QCOMPARE(checkWaitSeconds("nonsense"), 3600);
+    }
+
+    // The repository a checkout belongs to: one identity for the main
+    // checkout and each linked worktree, whatever path leads there; another
+    // repository has its own.
+    void repositoryIdentity_sharedByWorktrees() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        auto git = [](const QString& dir, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(dir);
+            p.start("git", QStringList{"-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"} + args);
+            return p.waitForFinished(20000) && p.exitCode() == 0;
+        };
+        const QString a = tmp.filePath("a"), b = tmp.filePath("b");
+        QDir().mkpath(a);
+        QDir().mkpath(b);
+        QVERIFY(git(a, {"init", "-q"}));
+        QVERIFY(git(a, {"commit", "-q", "--allow-empty", "-m", "x"}));
+        QVERIFY(git(b, {"init", "-q"}));
+        QVERIFY(git(a, {"worktree", "add", "-q", tmp.filePath("wt1"), "-b", "one"}));
+        QVERIFY(git(a, {"worktree", "add", "-q", tmp.filePath("nested/wt2"), "-b", "two"}));
+        QVERIFY(QFile::link(a, tmp.filePath("alias")));
+        const QString id = QFileInfo(a).canonicalFilePath();
+        QCOMPARE(repositoryIdentity(a), id);
+        QCOMPARE(repositoryIdentity(a + "/"), id);
+        QCOMPARE(repositoryIdentity(tmp.filePath("alias")), id);
+        QCOMPARE(repositoryIdentity(tmp.filePath("wt1")), id);
+        QCOMPARE(repositoryIdentity(tmp.filePath("nested/wt2")), id);
+        QCOMPARE(repositoryIdentity(b), QFileInfo(b).canonicalFilePath());
+        // A folder inside a checkout belongs to it.
+        QDir().mkpath(tmp.filePath("wt1/src/deep"));
+        QCOMPARE(checkoutOf(tmp.filePath("wt1/src/deep")), tmp.filePath("wt1"));
+        QCOMPARE(checkoutOf(a), a);
+        QCOMPARE(repositoryIdentity(checkoutOf(tmp.filePath("wt1/src/deep"))), id);
+        QVERIFY(checkoutOf(QStringLiteral("/")).isEmpty());
+        QVERIFY(repositoryIdentity(b) != id);
     }
 
     // ---- Stale rule ----
@@ -1808,6 +2027,25 @@ private slots:
     // Under agent review it isn't yours yet: no Needs you card, its station
     // says "Agent reviewing…" (a working dot, not a halo); once the verdict
     // lands, the card with the sign-off, naming the reviewer's model.
+    // A checking item whose checks wait for the repository's permit says so
+    // on its station, with where it stands in line.
+    void panelView_checkingWaitsItsTurn() {
+        QJsonObject item{{"id", "qchkw"}, {"title", "Checks"}, {"state", "checking"}};
+        auto status = [](const QJsonObject& it) {
+            return panelView({it}, {}, 0, QStringLiteral("claude"))["loose"].toArray().first().toObject()["status"].toString();
+        };
+        QCOMPARE(status(item), QStringLiteral("Checking"));
+        CheckGate g(1, 0);
+        g.enter("/r/repo", "/w/a", "qa", false, 0);
+        const auto b = g.enter("/r/repo", "/w/b", "qb", false, 0);
+        const auto c = g.enter("/r/repo", "/w/c", "qchkw", false, 0);
+        Q_UNUSED(b);
+        item["waiting"] = g.reason(c.ticket, 5000);
+        QCOMPARE(status(item), QStringLiteral("Checking · waiting its turn, 2 of 2 in line"));
+        item["waiting"] = "something else";
+        QCOMPARE(status(item), QStringLiteral("Checking · waiting its turn"));
+    }
+
     void panelView_showsTheVerdict() {
         QJsonObject item{{"id", "qrevb"}, {"title", "Reviewed"}, {"state", "review"}, {"checks", "pass"},
                          {"agent_review", "reviewing"}, {"review_model", "gemini-4-neon-medium"}};

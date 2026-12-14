@@ -387,12 +387,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     auto status = [this, root, qdir]() {
         const QueueRunner& q = m_queues[root];
         QJsonObject counts;
-        int busy = 0;
-        for (const queue::Item& it : queue::loadItems(qdir)) {
+        const QList<queue::Item> items = queue::loadItems(qdir);
+        for (const queue::Item& it : items) {
             const QString s = queue::stateName(it.state);
             counts[s] = counts.value(s).toInt() + 1;
-            if (queue::holdsSlot(it.state)) ++busy;
         }
+        // Checking items waiting for their heavy-check permit hold no slot.
+        const int busy = queue::slotsHeld(items, gateWaitingItems(root));
         QJsonObject o{{QStringLiteral("root"), root},
                       {QStringLiteral("running"), q.on},
                       {QStringLiteral("busy"), busy},
@@ -408,6 +409,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                                        : m_config->queueReviewer().trimmed()}};
         if (!q.why.isEmpty()) o[QStringLiteral("why")] = q.why;
         if (!q.paused.isEmpty()) o[QStringLiteral("paused_why")] = q.paused;
+        // The repository's heavy checks: permits, who waits, waits and the peak.
+        o[QStringLiteral("heavy_checks")] = gateStatus(root);
         return o;
     };
 
@@ -441,9 +444,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         // kept of origin's and GitHub's answers; refresh: asked first.
         const bool refresh = r.value(QStringLiteral("refresh")).toBool();
         const std::shared_ptr<IntegrationCache> cache = queueIntegrationCache();
+        // Checking items waiting for their heavy-check permit, and why.
+        const QHash<QString, QString> checkWaits = gateWaitReasons(root);
+        const QSet<QString> waitingChecks(checkWaits.keyBegin(), checkWaits.keyEnd());
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, max, refresh, cache]() -> QJsonObject {
+            [root, qdir, wantState, wantStack, id, show, max, refresh, cache, checkWaits, waitingChecks]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
@@ -458,7 +464,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                                                      QStringLiteral("--is-ancestor"), b, def}).ok);
                     return mergedCache.value(b);
                 };
-                const queue::Pick pick = queue::pickNext(items, max, isMerged, def);
+                const queue::Pick pick = queue::pickNext(items, max, isMerged, def, waitingChecks);
                 // Every ready item's own wait (pick-next stops at the first it
                 // starts), and whether it would start now, slots aside: what a
                 // paused runner holds back.
@@ -469,7 +475,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (it.state == queue::State::Review || it.state == queue::State::Blocked)
                         o[QStringLiteral("resume_blocker")] =
                             queue::resumeBlocker(it, !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir());
-                    const QString why = pick.waiting.value(it.id, held.value(it.id));
+                    const QString why = it.state == queue::State::Checking
+                                            ? checkWaits.value(it.id)
+                                            : pick.waiting.value(it.id, held.value(it.id));
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
                     if (it.state == queue::State::Ready && !held.contains(it.id)) o[QStringLiteral("startable")] = true;
                 };

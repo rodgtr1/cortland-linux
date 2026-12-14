@@ -65,6 +65,7 @@ SOURCES += \
     daemonqueue_review.cpp \
     daemonqueue_integration.cpp \
     daemonchecks.cpp \
+    daemongate.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
     headlessvt.cpp \

@@ -190,6 +190,9 @@ struct Item {
     // starts it at 0; time in checks, review or blocked never counts.
     QString runningSince;  // running_since
     qint64 ranSecs = 0;    // ran_secs
+    // How long its last checks waited for the repository's heavy-check
+    // permit (CheckGate) before they started, in ms (checks_wait_ms).
+    qint64 checksWaitMs = 0;
     // The limit it was stopped at ("3h") when its run timed out: a pause,
     // so Resume carries it on in the same conversation (cleared by a new run).
     QString timedOut;  // timed_out
@@ -351,7 +354,15 @@ struct Pick {
     Base base;
     QHash<QString, QString> waiting;
 };
-Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch);
+//
+// A checking item whose checks wait for the repository's heavy-check permit
+// (CheckGate; its id in `waitingChecks`) holds no slot: its worker has
+// nothing to do until they run, and the next item's worker can get on
+// meanwhile. Once its checks start it holds one again.
+Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch,
+              const QSet<QString>& waitingChecks = {});
+// The items holding a slot, as pickNext counts them.
+int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks = {});
 // Pick-next's rule for every ready item, slots aside: why each one that
 // couldn't start now waits (dependencies not met, or no base yet). A ready
 // item not in it would start if the runner were on with a free slot: what a
@@ -854,6 +865,9 @@ int backgroundShells(const QString& screen);
 // [queue] idle_timeout in seconds ("15m", as lead_timeout); 0 when it's off
 // ("0", "off"). Anything else that isn't a duration means 15m.
 qint64 idleTimeoutSeconds(const QString& text);
+// [queue] check_wait in seconds (CheckGate's bound); 0 when it's off. Anything
+// else that isn't a duration means 1h.
+qint64 checkWaitSeconds(const QString& text);
 // One worker's idle clock. Its turn ended without a report (and nothing
 // else, a limit or a denial, took the item): the clock starts. Working
 // again, a report, a question or its exit clears it. Once it has been idle
@@ -1051,5 +1065,109 @@ bool agentMay(const QString& action);
 // workspace's .git. The repository the workspace is in (its main checkout's
 // root, canonical), or empty with `why` set.
 QString sandboxedRoot(const QString& workspace, QString* why = nullptr);
+
+// --- Heavy checks across worktrees ---------------------------------------------------
+//
+// A repository's checks (build and test suites) are heavy, and its linked
+// worktrees share one machine: cortlandd lets `limit` of them run at once
+// per repository (1 by default), however many workers the queue runs. The
+// rest wait their turn in the order they asked.
+//
+// The repository a checkout belongs to, as one identity for all of its
+// worktrees: the main checkout's root, canonical. A linked worktree's .git
+// file names its gitdir (<main>/.git/worktrees/<name>), whose commondir
+// leads to the main .git. Without git files to read, the path itself
+// (canonical when it exists).
+QString repositoryIdentity(const QString& checkout);
+// The checkout `dir` is in: the nearest folder up from it with a .git (a
+// directory, or a linked worktree's file). Reads files only, no git; empty
+// when there's none.
+QString checkoutOf(const QString& dir);
+
+// The permits, by repository. Pure: time comes in as ms; cortlandd owns the
+// clock, the commands and the callers.
+//
+//  - One writer per worktree: a worktree has at most one ticket at a time,
+//    waiting or granted. Asking again for a worktree with a waiting ticket
+//    joins that ticket (the checks run once, for both). Asking for one whose
+//    ticket is granted joins it too when `joinRunning` (cortland-ctl verify
+//    joins checks in progress, as it always has); otherwise it waits for a
+//    fresh ticket, after that run, so a report never takes results that
+//    started before it.
+//  - Fair: waiting tickets are granted in the order they were made, per
+//    repository; a worktree whose earlier ticket still holds a permit is
+//    passed over until it lets go (only when limit > 1).
+//  - Bounded: a ticket that waits longer than maxWaitMs is given up
+//    (expire): its callers hear why; nothing ran.
+//  - No leaked permits: leave() ends a ticket in any state, once; ending a
+//    granted one grants the next. Unknown or ended tickets are ignored.
+class CheckGate {
+public:
+    struct Ticket {
+        quint64 id = 0;
+        QString repo;
+        QString worktree;
+        QString label;       // who asked first (an item id, a pane's name)
+        qint64 askedMs = 0;
+        qint64 grantedMs = -1;  // -1: waiting
+        bool granted() const { return grantedMs >= 0; }
+    };
+    struct Enter {
+        quint64 ticket = 0;
+        bool granted = false;  // holds a permit now (new, or joined a granted one)
+        bool joined = false;   // an existing ticket
+    };
+    // Per repository, since this gate was made.
+    struct Stats {
+        int active = 0;
+        int waiting = 0;
+        int peak = 0;        // most permits held at once
+        int granted = 0;     // tickets granted
+        int expired = 0;     // gave up waiting
+        int cancelled = 0;   // left while waiting
+        qint64 totalWaitMs = 0;  // of granted tickets
+        qint64 longestWaitMs = 0;
+    };
+
+    explicit CheckGate(int limit = 1, qint64 maxWaitMs = 3600 * 1000) : m_limit(qMax(1, limit)), m_maxWaitMs(maxWaitMs) {}
+    void setLimit(int limit) { m_limit = qMax(1, limit); }
+    int limit() const { return m_limit; }
+    void setMaxWaitMs(qint64 ms) { m_maxWaitMs = ms; }
+    qint64 maxWaitMs() const { return m_maxWaitMs; }
+
+    Enter enter(const QString& repo, const QString& worktree, const QString& label, bool joinRunning, qint64 nowMs);
+    // Ends a ticket (a granted one's checks ended, or a waiting one's callers
+    // went). The tickets granted because of it, in order.
+    QList<quint64> leave(quint64 ticket, qint64 nowMs);
+    // Gives up tickets that have waited past maxWaitMs (`expired`, in order)
+    // and grants what that frees, if anything (returned).
+    QList<quint64> expire(qint64 nowMs, QList<quint64>* expired);
+    // A raised limit: grants what it lets through.
+    QList<quint64> regrant(qint64 nowMs);
+
+    std::optional<Ticket> ticket(quint64 id) const;
+    // A worktree's ticket (0 for none).
+    quint64 ticketFor(const QString& worktree) const;
+    // Why a waiting ticket waits, for the panel and queue status: who holds
+    // the permit and where it stands in line. Empty unless it waits.
+    QString reason(quint64 ticket, qint64 nowMs) const;
+    // 1-based place in its repository's line; 0 unless waiting.
+    int position(quint64 ticket) const;
+    // When the next waiting ticket gives up (ms), or -1 when nothing waits.
+    qint64 nextDeadline() const;
+    Stats stats(const QString& repo) const;
+    QStringList repos() const;
+    QList<Ticket> tickets(const QString& repo) const;  // granted first, then waiting in order
+
+private:
+    QList<quint64> grant(const QString& repo, qint64 nowMs);
+    int m_limit;
+    qint64 m_maxWaitMs;
+    quint64 m_next = 0;
+    QHash<quint64, Ticket> m_tickets;
+    QHash<QString, QList<quint64>> m_lines;  // per repo: waiting tickets in order
+    QHash<QString, QList<quint64>> m_holders;  // per repo: granted tickets
+    QHash<QString, Stats> m_stats;
+};
 
 }  // namespace queue

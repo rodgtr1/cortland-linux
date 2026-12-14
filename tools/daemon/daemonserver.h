@@ -230,6 +230,7 @@ public:
     void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
     void setDisableTakeoverForTest(bool on) { m_disableTakeover = on; }
     QJsonObject checksForTest(const QString& paneId) const { return m_checks.value(paneId); }
+    const queue::CheckGate& checkGateForTest() const { return m_gate; }
     QJsonObject riskForTest(const QString& sessionId) const;
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
@@ -476,7 +477,16 @@ private:
         bool ticking = false;
         bool tickAgain = false;
         QSet<QString> starting;  // items being started (worktree, task, pane)
-        QSet<QString> checking;  // items whose checks are running
+        QSet<QString> checking;  // items whose checks are running (or waiting for their permit)
+        // Each checking item's current checks: a generation, and the report
+        // they're for. A result from older checks is dropped, never published.
+        struct CheckRun {
+            quint64 generation = 0;
+            QString reported;
+        };
+        QHash<QString, CheckRun> checkRuns;
+        quint64 checkGeneration = 0;
+        bool checksRecovered = false;  // items left checking by an earlier cortlandd were picked up
         QSet<QString> committing;  // items whose report is being checked for uncommitted changes
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
@@ -805,6 +815,61 @@ private:
     void updateChecks();
     QStringList checkSandboxArgs(DaemonSession* s);
     void runChecksFor(IpcConnection* conn, const DaemonSession* s, bool wait);
+
+    // --- Heavy checks across worktrees (daemongate.cpp) ---
+    // cortland-ctl verify and the queue's checks on a report run once their
+    // repository (every worktree of it together, queue::repositoryIdentity)
+    // has a free heavy-check permit ([queue] heavy_checks, 1 by default):
+    // queue::CheckGate decides who goes next, fairly, and how long one may
+    // wait ([queue] check_wait). One caller of a ticket:
+    struct GateCall {
+        QString pane;   // whose checks: they run as cortland-ctl verify --wait from it
+        QString item;   // a queue item's checks (its id), or empty
+        QString queueRoot;
+        // Still wants them (its client is still there); unset: always.
+        std::function<bool()> alive;
+        // The result, as cortland-ctl verify --wait gets it, and how long
+        // it waited for the permit.
+        std::function<void(const QJsonObject& resp, qint64 waitedMs)> done;
+    };
+    struct GateTicket {
+        QList<GateCall> calls;  // waiting for the permit, or running
+        int running = 0;        // calls whose checks were started and haven't answered
+        bool started = false;
+        QString loggedWait;     // a queue item's task was told it waits
+    };
+    // Asks for `pane`'s permit. `entered(granted, reason)` says at once (once
+    // its checkout is known) whether the checks start now or wait, and why.
+    // `joinRunning`: join checks already running in that worktree (cortland-ctl
+    // verify) rather than wait for a run of its own after them (a report).
+    void gatedChecks(GateCall call, const QString& label, bool joinRunning,
+                     std::function<void(bool granted, const QString& reason)> entered = {});
+    void gateEnter(GateCall call, const QString& worktree, const QString& label, bool joinRunning,
+                   std::function<void(bool granted, const QString& reason)> entered);
+    // Runs a granted ticket's calls that haven't started.
+    void gateStart(quint64 ticket);
+    void gateLaunch(quint64 ticket, const GateCall& call, qint64 waitedMs);
+    // A call's checks answered: the permit goes once none of its calls run.
+    void gateCallEnded(quint64 ticket);
+    void gateGranted(const QList<quint64>& tickets);
+    // Gives up waits past check_wait; timed by m_gateClock.
+    void gateExpire();
+    void gateArm();
+    // A queue item's checks aren't wanted any more (it left checking): its
+    // waiting calls go; a run already going finishes, and its result is
+    // dropped (queueRunChecks's generation).
+    void gateCancelItem(const QString& queueRoot, const QString& item);
+    // [queue] heavy_checks and check_wait, read again.
+    void gateConfigure();
+    // Checking items whose checks wait for a permit, by queue root.
+    QSet<QString> gateWaitingItems(const QString& queueRoot) const;
+    // Why each of them waits, by item id.
+    QHash<QString, QString> gateWaitReasons(const QString& queueRoot) const;
+    // queue_status's heavy_checks: the permit's use for root's repository.
+    QJsonObject gateStatus(const QString& queueRoot) const;
+    queue::CheckGate m_gate;
+    QHash<quint64, GateTicket> m_gateTickets;
+    QTimer* m_gateClock = nullptr;
     // Nothing is running or waiting to run. (A failure waiting to be delivered
     // has a session, which keeps the daemon by itself.)
     bool checksIdle() const;

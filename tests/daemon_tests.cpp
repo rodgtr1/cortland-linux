@@ -335,12 +335,32 @@ struct QueueWindow {
     // Refuses a pane_split with the error it returns (empty: opens it), as a
     // window that can't open the pane.
     std::function<QString(const QJsonObject&)> refuseSplit;
+    // verify_run is answered only once released (releaseVerify), as checks
+    // that take a while: what cortlandd lets run at once can be seen.
+    // Where a pane opens (empty: cwd), as a window opens it in its worktree.
+    std::function<QString(const QJsonObject&)> paneCwd;
+    bool holdVerify = false;
+    QList<QPair<int, QJsonObject>> heldVerify;
+    int verifyPeak = 0;
+    void releaseVerify() {
+        if (heldVerify.isEmpty()) return;
+        const auto [reqId, req] = heldVerify.takeFirst();
+        win.sendForwardResponse(reqId, {{QStringLiteral("ok"), true},
+                                        {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("done")},
+                                                                               {QStringLiteral("passed"), 1},
+                                                                               {QStringLiteral("failed"), 0}}}});
+    }
     QObject context;  // gone with it, so is the connection
 
     QueueWindow(DaemonControlClient& w, const QString& dir) : win(w), cwd(dir) {
         QObject::connect(&win, &DaemonControlClient::forwardRequest, &context,
                          [this](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
                              forwarded << req;
+                             if (holdVerify && req.value(QStringLiteral("action")).toString() == QLatin1String("verify_run")) {
+                                 heldVerify << qMakePair(reqId, req);
+                                 verifyPeak = qMax(verifyPeak, int(heldVerify.size()));
+                                 return;
+                             }
                              const int delay = splitDelay && req.value(QStringLiteral("action")).toString() ==
                                                                  QLatin1String("pane_split")
                                                    ? splitDelay(req)
@@ -359,6 +379,8 @@ struct QueueWindow {
             return;
         }
         if (isSplit) {
+            const QString where = paneCwd ? paneCwd(req) : QString();
+            const QString cwd = where.isEmpty() ? this->cwd : where;
             const QString paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             auto pty = std::make_unique<DaemonPty>();
             pty->setWindowToken(win.windowToken());
@@ -7969,6 +7991,382 @@ private slots:
         QVERIFY(queue::apply(it, queue::Event::Retry));
         QCOMPARE(it.commitRounds, 0);
         QVERIFY(it.uncommitted.isEmpty());
+    }
+
+    // ---- Heavy checks across worktrees (docs/queue.md, "Heavy checks") ----
+
+    // A check that counts how many run at once, per repository and in all,
+    // and logs when each starts and ends; it holds while hold-<checkout> exists.
+    static void writeHeavyCheck(HeadlessChecksRig& rig, const QByteArray& more = {}) {
+        const QByteArray d = rig.dir.path().toUtf8();
+        rig.write(QStringLiteral("heavy.sh"),
+                  "d=" + d + "\n"
+                  "key=$(basename \"$(cd \"$(git rev-parse --git-common-dir)/..\" && pwd -P)\")\n"
+                  "me=$(basename \"$PWD\")\n"
+                  "lock() { while ! mkdir \"$d/lk\" 2>/dev/null; do sleep 0.01; done; }\n"
+                  // Runs going now, by their live pids: a run killed when cancelled stops counting.
+                  "live() { n=0; for f in \"$d/run-$1\"/*; do [ -e \"$f\" ] || continue;"
+                  " if kill -0 \"$(basename \"$f\")\" 2>/dev/null; then n=$((n+1)); else rm -f \"$f\"; fi; done; echo $n; }\n"
+                  "enter() { mkdir -p \"$d/run-$1\"; : > \"$d/run-$1/$$\"; n=$(live \"$1\");"
+                  " [ \"$n\" -gt \"$(cat \"$d/peak-$1\" 2>/dev/null || echo 0)\" ] && echo $n > \"$d/peak-$1\"; true; }\n"
+                  "lock; enter \"$key\"; enter all; echo \"start $key $me\" >> \"$d/heavy.log\"; rmdir \"$d/lk\"\n"
+                  "sleep 0.4\n"
+                  "while [ -e \"$d/hold-$me\" ]; do sleep 0.05; done\n"
+                  "lock; rm -f \"$d/run-$key/$$\" \"$d/run-all/$$\"; echo \"end $key $me\" >> \"$d/heavy.log\"; rmdir \"$d/lk\"\n");
+        rig.write(QStringLiteral("config.toml"), "[verify]\ncommands = [{ name = \"heavy\", run = \"sh " + d +
+                                                     "/heavy.sh\" }]\n" + more);
+    }
+    // A headless pane in `cwd` (the rig's lead must exist: rig.spawn first).
+    static QString heavyPane(HeadlessChecksRig& rig, const QString& cwd) {
+        const QJsonObject made = rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_split")},
+                                          {QStringLiteral("pane_id"), rig.leadPane},
+                                          {QStringLiteral("direction"), QStringLiteral("right")},
+                                          {QStringLiteral("headless"), true},
+                                          {QStringLiteral("cwd"), cwd},
+                                          {QStringLiteral("command"),
+                                           QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("-c"), QStringLiteral("exec sleep 120")}}});
+        return made.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject()
+            .value(QStringLiteral("pane_id")).toString();
+    }
+    static queue::CheckGate::Stats gateStats(HeadlessChecksRig& rig, const QString& checkout) {
+        queue::CheckGate::Stats st;
+        const QString repo = queue::repositoryIdentity(checkout);
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { st = rig.daemon->server->checkGateForTest().stats(repo); },
+                                  Qt::BlockingQueuedConnection);
+        return st;
+    }
+    static QJsonObject replyOf(EventsFollower& f) {
+        const QList<QJsonObject>& got = f.lines();
+        return got.isEmpty() ? QJsonObject() : got.first();
+    }
+    static bool gitIn(const QString& dir, const QStringList& args) {
+        QProcess p;
+        p.setWorkingDirectory(dir);
+        p.start(QStringLiteral("git"), args);
+        return p.waitForFinished(20000) && p.exitCode() == 0;
+    }
+    // Repository "repo" with linked worktrees wt1 and wt2, and "other".
+    static bool heavyRepos(HeadlessChecksRig& rig) {
+        const QString other = rig.dir.filePath(QStringLiteral("other"));
+        QDir().mkpath(other);
+        return gitIn(other, {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")}) &&
+               gitIn(other, {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"), QStringLiteral("x")}) &&
+               gitIn(rig.repo, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"),
+                                rig.dir.filePath(QStringLiteral("wt1")), QStringLiteral("-b"), QStringLiteral("one")}) &&
+               gitIn(rig.repo, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"),
+                                rig.dir.filePath(QStringLiteral("wt2")), QStringLiteral("-b"), QStringLiteral("two")});
+    }
+    // Each queue pane opens in a worktree of its own branch, as a window
+    // opens it (the rig's window otherwise opens them all in the repository).
+    static void worktreePanes(ReviewRig& r) {
+        r.q.window->paneCwd = [&r](const QJsonObject& req) -> QString {
+            const QString branch = req.value(QStringLiteral("worktree")).toString();
+            if (branch.isEmpty()) return {};
+            const QString path = r.q.rig.dir.filePath(QStringLiteral("wt-") + QString(branch).replace(QLatin1Char('/'), QLatin1Char('-')));
+            if (!QFileInfo(path).isDir() &&
+                !gitIn(r.q.rig.repo, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), path, branch}))
+                gitIn(r.q.rig.repo, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                                     branch, path, QStringLiteral("main")});
+            return path;
+        };
+    }
+    static QJsonObject verifyReq(const QString& pane, bool wait = true) {
+        return {{QStringLiteral("action"), QStringLiteral("verify_run")}, {QStringLiteral("pane_id"), pane},
+                {QStringLiteral("wait"), wait}};
+    }
+
+    // Three worktrees of one repository and a second repository ask for
+    // their checks at once: one runs at a time in the first, in the order
+    // asked, while the second runs beside it. Every caller gets its own
+    // result after its turn, with how long it waited, and no permit is left.
+    void heavyChecksOnePerRepositoryAcrossWorktrees() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(heavyRepos(rig));
+        writeHeavyCheck(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        const QString pMain = heavyPane(rig, rig.repo), p1 = heavyPane(rig, rig.dir.filePath(QStringLiteral("wt1"))),
+                      p2 = heavyPane(rig, rig.dir.filePath(QStringLiteral("wt2"))),
+                      pOther = heavyPane(rig, rig.dir.filePath(QStringLiteral("other")));
+        QVERIFY(!pMain.isEmpty() && !p1.isEmpty() && !p2.isEmpty() && !pOther.isEmpty());
+
+        rig.write(QStringLiteral("hold-repo"), "");
+        EventsFollower fMain, f1, f2, fOther;
+        QVERIFY(fMain.follow(rig.ctrl, verifyReq(pMain)));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("heavy.log")).contains("start repo repo"), 10000);
+        // In turn: each is in line before the next asks.
+        QVERIFY(f1.follow(rig.ctrl, verifyReq(p1)));
+        QTRY_COMPARE_WITH_TIMEOUT(gateStats(rig, rig.repo).waiting, 1, 10000);
+        QVERIFY(f2.follow(rig.ctrl, verifyReq(p2)));
+        QTRY_COMPARE_WITH_TIMEOUT(gateStats(rig, rig.repo).waiting, 2, 10000);
+        // Another repository isn't held up: it runs while the first holds.
+        QVERIFY(fOther.follow(rig.ctrl, verifyReq(pOther)));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("heavy.log")).contains("end other other"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!replyOf(fOther).isEmpty(), 10000);
+        QVERIFY2(replyOf(fOther).value(QStringLiteral("ok")).toBool(), QJsonDocument(replyOf(fOther)).toJson());
+        QVERIFY(!rig.read(QStringLiteral("heavy.log")).contains("wt1"));
+        QVERIFY(!rig.read(QStringLiteral("heavy.log")).contains("wt2"));
+        QCOMPARE(gateStats(rig, rig.repo).active, 1);
+
+        rig.remove(QStringLiteral("hold-repo"));
+        for (EventsFollower* f : {&fMain, &f1, &f2})
+            QTRY_VERIFY_WITH_TIMEOUT(!replyOf(*f).isEmpty(), 20000);
+        QList<qint64> waits;
+        for (EventsFollower* f : {&fMain, &f1, &f2}) {
+            const QJsonObject r = replyOf(*f);
+            QVERIFY2(r.value(QStringLiteral("ok")).toBool(), QJsonDocument(r).toJson());
+            const QJsonObject res = r.value(QStringLiteral("result")).toObject();
+            QCOMPARE(res.value(QStringLiteral("passed")).toInt(), 1);
+            QCOMPARE(res.value(QStringLiteral("failed")).toInt(), 0);
+            QVERIFY(res.contains(QStringLiteral("checks_wait_ms")));
+            waits << qint64(res.value(QStringLiteral("checks_wait_ms")).toDouble());
+        }
+        QVERIFY2(waits[0] < 1000 && waits[1] > 400 && waits[2] > waits[1], qPrintable(QStringLiteral("%1 %2 %3").arg(waits[0]).arg(waits[1]).arg(waits[2])));
+        // One at a time in the repository, in the order asked; two at once in all.
+        const QList<QByteArray> lines = rig.read(QStringLiteral("heavy.log")).trimmed().split('\n');
+        QList<QByteArray> repoLines;
+        for (const QByteArray& l : lines)
+            if (l.contains(" repo ")) repoLines << l;
+        QCOMPARE(repoLines, (QList<QByteArray>{"start repo repo", "end repo repo", "start repo wt1", "end repo wt1",
+                                               "start repo wt2", "end repo wt2"}));
+        QCOMPARE(rig.read(QStringLiteral("peak-repo")).trimmed(), QByteArray("1"));
+        QCOMPARE(rig.read(QStringLiteral("peak-other")).trimmed(), QByteArray("1"));
+        QCOMPARE(rig.read(QStringLiteral("peak-all")).trimmed(), QByteArray("2"));
+        const queue::CheckGate::Stats st = gateStats(rig, rig.repo);
+        QCOMPARE(st.peak, 1);
+        QCOMPARE(st.granted, 3);
+        QCOMPARE(st.active, 0);
+        QCOMPARE(st.waiting, 0);
+        QVERIFY(st.longestWaitMs >= waits[2] - 50);
+        QCOMPARE(gateStats(rig, rig.dir.filePath(QStringLiteral("other"))).active, 0);
+        // A worktree's identity is its repository's.
+        QCOMPARE(queue::repositoryIdentity(rig.dir.filePath(QStringLiteral("wt2"))), QFileInfo(rig.repo).canonicalFilePath());
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // Leaving the line: a waiting caller that hangs up has nothing run for
+    // it, and the next goes; one without --wait hears it waits, and why, and
+    // its checks still run in turn. A pane closed while its checks run lets
+    // the next in. A wait past check_wait gives up, with why; nothing ran.
+    // No permit is left held.
+    void heavyChecksCancelAndGiveUp() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(heavyRepos(rig));
+        writeHeavyCheck(rig, "[queue]\ncheck_wait = \"4s\"\n");
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        const QString pMain = heavyPane(rig, rig.repo), p1 = heavyPane(rig, rig.dir.filePath(QStringLiteral("wt1"))),
+                      p2 = heavyPane(rig, rig.dir.filePath(QStringLiteral("wt2")));
+        QVERIFY(!pMain.isEmpty() && !p1.isEmpty() && !p2.isEmpty());
+
+        rig.write(QStringLiteral("hold-repo"), "");
+        EventsFollower fMain, f1;
+        QVERIFY(fMain.follow(rig.ctrl, verifyReq(pMain)));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("heavy.log")).contains("start repo repo"), 10000);
+        QVERIFY(f1.follow(rig.ctrl, verifyReq(p1)));
+        QTRY_COMPARE_WITH_TIMEOUT(gateStats(rig, rig.repo).waiting, 1, 10000);
+        // Without --wait: answered now, waiting, with where it stands.
+        const QJsonObject noWait = rig.ipc(verifyReq(p2, false));
+        QVERIFY2(noWait.value(QStringLiteral("ok")).toBool(), QJsonDocument(noWait).toJson());
+        const QJsonObject nw = noWait.value(QStringLiteral("result")).toObject();
+        QCOMPARE(nw.value(QStringLiteral("status")).toString(), QStringLiteral("waiting"));
+        QVERIFY2(nw.value(QStringLiteral("reason")).toString().contains(QStringLiteral("2 of 2 in line")),
+                 qPrintable(nw.value(QStringLiteral("reason")).toString()));
+        // wt1's caller hangs up.
+        ::close(f1.fd);
+        f1.fd = -1;
+        rig.remove(QStringLiteral("hold-repo"));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("heavy.log")).contains("end repo wt2"), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!replyOf(fMain).isEmpty(), 10000);
+        QVERIFY(replyOf(fMain).value(QStringLiteral("ok")).toBool());
+        QVERIFY2(!rig.read(QStringLiteral("heavy.log")).contains("wt1"), rig.read(QStringLiteral("heavy.log")).constData());
+        QTRY_COMPARE_WITH_TIMEOUT(gateStats(rig, rig.repo).active, 0, 10000);
+        QCOMPARE(gateStats(rig, rig.repo).waiting, 0);
+
+        // A pane closed while its checks run: the next goes. (Each run
+        // changes its checkout first: an unchanged one that passed is reused.)
+        rig.write(QStringLiteral("hold-repo"), "");
+        rig.write(QStringLiteral("repo/change-1"), "x");
+        rig.write(QStringLiteral("wt2/change-1"), "x");
+        EventsFollower fMain2, f2;
+        QVERIFY(fMain2.follow(rig.ctrl, verifyReq(pMain)));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.read(QStringLiteral("heavy.log")).count("start repo repo"), 2, 10000);
+        QVERIFY(f2.follow(rig.ctrl, verifyReq(p2)));
+        QTRY_COMPARE_WITH_TIMEOUT(gateStats(rig, rig.repo).waiting, 1, 10000);
+        const QJsonObject closed = rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_close")},
+                                            {QStringLiteral("pane_id"), pMain}});
+        QVERIFY2(closed.value(QStringLiteral("ok")).toBool(), QJsonDocument(closed).toJson());
+        QTRY_VERIFY_WITH_TIMEOUT(!replyOf(fMain2).isEmpty(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.read(QStringLiteral("heavy.log")).count("start repo wt2"), 2, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!replyOf(f2).isEmpty(), 10000);
+        QVERIFY(replyOf(f2).value(QStringLiteral("ok")).toBool());
+        rig.remove(QStringLiteral("hold-repo"));
+
+        // Waiting past check_wait (4s): it gives up, and nothing runs for it.
+        rig.write(QStringLiteral("hold-wt2"), "");
+        rig.write(QStringLiteral("wt2/change-2"), "x");
+        EventsFollower f3, f4;
+        QVERIFY(f3.follow(rig.ctrl, verifyReq(p2)));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.read(QStringLiteral("heavy.log")).count("start repo wt2"), 3, 10000);
+        QVERIFY(f4.follow(rig.ctrl, verifyReq(p1)));
+        QTRY_VERIFY_WITH_TIMEOUT(!replyOf(f4).isEmpty(), 15000);
+        const QJsonObject gaveUp = replyOf(f4);
+        QVERIFY(!gaveUp.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(gaveUp.value(QStringLiteral("error")).toString().contains(QStringLiteral("gave up after waiting")),
+                 QJsonDocument(gaveUp).toJson());
+        QCOMPARE(gateStats(rig, rig.repo).expired, 1);
+        rig.remove(QStringLiteral("hold-wt2"));
+        QTRY_VERIFY_WITH_TIMEOUT(!replyOf(f3).isEmpty(), 10000);
+        QVERIFY(!rig.read(QStringLiteral("heavy.log")).contains("wt1"));
+        const queue::CheckGate::Stats st = gateStats(rig, rig.repo);
+        QCOMPARE(st.active, 0);
+        QCOMPARE(st.waiting, 0);
+        QCOMPARE(st.peak, 1);
+        QCOMPARE(rig.read(QStringLiteral("peak-repo")).trimmed(), QByteArray("1"));
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // The queue: a reported item whose checks wait for the repository's
+    // permit says why, and frees its worker slot, so the next item starts
+    // meanwhile (max_running 2, three items). One check at a time; each item
+    // gets its own result, with its wait recorded.
+    void queueHeavyChecksWaitTheirTurn() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("max_running = 2\n"));
+        r.q.window->holdVerify = true;
+        worktreePanes(r);
+        r.verdict("accept", "Fine.");
+        r.add(QStringLiteral("qhvaa"));
+        r.add(QStringLiteral("qhvab"));
+        r.add(QStringLiteral("qhvac"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        // Two start; both report; one check runs, the other waits.
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+        auto stateOf = [&](const char* id) { return r.item(QString::fromLatin1(id))->state; };
+        QTRY_VERIFY_WITH_TIMEOUT(stateOf("qhvaa") == queue::State::Checking && stateOf("qhvab") == queue::State::Checking, 30000);
+        // The waiting one holds no slot: the third starts.
+        QTRY_VERIFY_WITH_TIMEOUT(stateOf("qhvac") != queue::State::Ready, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(stateOf("qhvac") == queue::State::Checking, 30000);
+        QCOMPARE(r.q.window->heldVerify.size(), 1);
+        // Why they wait, in queue list and status.
+        const QJsonArray items = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), r.q.root}})
+                                     .value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+        int waitingRows = 0;
+        for (const QJsonValue& v : items) {
+            const QJsonObject o = v.toObject();
+            if (o.value(QStringLiteral("waiting")).toString().startsWith(QStringLiteral("waiting for heavy checks"))) ++waitingRows;
+        }
+        QCOMPARE(waitingRows, 2);
+        const QJsonObject heavy = r.q.status().value(QStringLiteral("heavy_checks")).toObject();
+        QCOMPARE(heavy.value(QStringLiteral("active")).toInt(), 1);
+        QCOMPARE(heavy.value(QStringLiteral("waiting")).toInt(), 2);
+        QCOMPARE(heavy.value(QStringLiteral("limit")).toInt(), 1);
+        QCOMPARE(r.q.status().value(QStringLiteral("busy")).toInt(), 1);
+        // In turn, one at a time.
+        for (int n = 1; n <= 3; ++n) {
+            QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+            QTest::qWait(300);
+            QCOMPARE(r.q.window->heldVerify.size(), 1);
+            r.q.window->releaseVerify();
+        }
+        for (const char* id : {"qhvaa", "qhvab", "qhvac"})
+            QTRY_VERIFY_WITH_TIMEOUT(r.item(QString::fromLatin1(id))->checks == QLatin1String("pass"), 30000);
+        QCOMPARE(r.q.window->verifyPeak, 1);
+        QCOMPARE(r.checksRun(), 3);
+        int waited = 0;
+        for (const char* id : {"qhvaa", "qhvab", "qhvac"})
+            if (r.item(QString::fromLatin1(id))->checksWaitMs > 0) ++waited;
+        QVERIFY(waited >= 2);
+        const QJsonObject after = r.q.status().value(QStringLiteral("heavy_checks")).toObject();
+        QCOMPARE(after.value(QStringLiteral("peak")).toInt(), 1);
+        QCOMPARE(after.value(QStringLiteral("active")).toInt(), 0);
+        QCOMPARE(after.value(QStringLiteral("waiting")).toInt(), 0);
+        QCOMPARE(after.value(QStringLiteral("granted")).toInt(), 3);
+    }
+
+    // Dropped while its checks wait: they never run, and the next goes.
+    // Dropped while they run: their result, when it comes, is dropped (the
+    // item stays as you left it). No permit is left held.
+    void queueDroppedWhileCheckingPublishesNothing() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("max_running = 2\n"));
+        r.q.window->holdVerify = true;
+        worktreePanes(r);
+        r.verdict("accept", "Fine.");
+        r.add(QStringLiteral("qdraa"));
+        r.add(QStringLiteral("qdrab"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        auto stateOf = [&](const char* id) { return r.item(QString::fromLatin1(id))->state; };
+        QTRY_VERIFY_WITH_TIMEOUT(stateOf("qdraa") == queue::State::Checking && stateOf("qdrab") == queue::State::Checking, 30000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("waiting")).toInt(), 1, 10000);
+        auto drop = [&](const char* id) {
+            return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_drop")}, {QStringLiteral("id"), QString::fromLatin1(id)},
+                                {QStringLiteral("cwd"), r.q.root}});
+        };
+        // Which one runs, which waits (queue list says why it waits).
+        QString runId, waitId;
+        const QJsonArray rows = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), r.q.root}})
+                                    .value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+        for (const QJsonValue& v : rows) {
+            const QJsonObject o = v.toObject();
+            if (o.value(QStringLiteral("state")).toString() != QLatin1String("checking")) continue;
+            (o.value(QStringLiteral("waiting")).toString().isEmpty() ? runId : waitId) = o.value(QStringLiteral("id")).toString();
+        }
+        QVERIFY(!runId.isEmpty() && !waitId.isEmpty());
+
+        // The waiting one, dropped: out of the line at once.
+        QVERIFY(drop(waitId.toLatin1().constData()).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("waiting")).toInt(), 0, 10000);
+        // The running one, dropped; then its checks answer: nothing published.
+        QVERIFY(drop(runId.toLatin1().constData()).value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(runId)->state == queue::State::Dropped, 10000);
+        r.q.window->releaseVerify();
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0, 10000);
+        QTest::qWait(500);
+        QCOMPARE(r.q.window->heldVerify.size(), 0);
+        QCOMPARE(r.checksRun(), 1);  // the dropped waiting one never ran
+        for (const QString& id : {runId, waitId}) {
+            const queue::Item it = *r.item(id);
+            QCOMPARE(it.state, queue::State::Dropped);
+            QVERIFY2(it.checks.isEmpty() && it.checked.isEmpty(), qPrintable(id + QLatin1Char(' ') + it.checks));
+        }
+        const QJsonObject heavy = r.q.status().value(QStringLiteral("heavy_checks")).toObject();
+        QCOMPARE(heavy.value(QStringLiteral("cancelled")).toInt(), 1);
+        QCOMPARE(heavy.value(QStringLiteral("peak")).toInt(), 1);
+    }
+
+    // Cortland restarted while an item was checking: the new cortlandd asks
+    // for its checks again rather than leave it checking for good; with its
+    // worker gone they can't run, so it's yours, saying so, and no result
+    // from before is published.
+    void queueChecksLeftByARestartAreRecovered() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        queue::Item it;
+        it.id = QStringLiteral("qrcvr");
+        it.title = QStringLiteral("item qrcvr");
+        it.state = queue::State::Checking;
+        it.task = QStringLiteral("tgone");
+        it.workerId = QStringLiteral("tgone.1");
+        it.reported = QStringLiteral("2026-12-14T08:00:00Z");
+        QVERIFY(queue::saveItem(q.qdir, it));
+        q.status();  // the queue is looked at: what an earlier cortlandd left is picked up
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, it.id)->state == queue::State::Review, 10000);
+        const queue::Item after = *queue::loadItem(q.qdir, it.id);
+        QCOMPARE(after.checks, QStringLiteral("fail"));
+        QVERIFY2(after.reason.contains(QStringLiteral("checks couldn't run")) && after.reason.contains(QStringLiteral("pane is gone")),
+                 qPrintable(after.reason));
+        QCOMPARE(after.autoRounds, queue::kMaxAutoRounds);  // nothing went to a worker
+        QVERIFY(q.window->requests(QStringLiteral("verify_run")).isEmpty());
+        QCOMPARE(q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0);
     }
 
     // A report whose worktree is gone (here: never made, as this test's

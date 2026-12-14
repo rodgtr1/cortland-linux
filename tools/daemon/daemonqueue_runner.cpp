@@ -131,6 +131,23 @@ void DaemonServer::queuePrune(const QString& root) {
 
 void DaemonServer::queueRecoverReviews(const QString& root) {
     const QString qdir = queue::queueDir(root);
+    // Items an earlier cortlandd left checking: their checks (and any permit
+    // they held) went with it. They're asked for again, oldest report first,
+    // and wait their turn like any other; a worker gone meanwhile makes it
+    // yours ("checks couldn't run"), never a result from before.
+    if (QueueRunner& q = m_queues[root]; !q.checksRecovered) {
+        q.checksRecovered = true;
+        QList<queue::Item> left;
+        for (const queue::Item& it : queue::loadItems(qdir))
+            if (it.state == queue::State::Checking && !q.checking.contains(it.id)) left << it;
+        std::stable_sort(left.begin(), left.end(),
+                         [](const queue::Item& a, const queue::Item& b) { return a.reported < b.reported; });
+        for (const queue::Item& it : std::as_const(left)) {
+            qInfo("queue %s: %s was checking when Cortland stopped: its checks run again", qPrintable(root),
+                  qPrintable(it.id));
+            queueRunChecks(root, it.id);
+        }
+    }
     // Workers whose session didn't outlive the last cortlandd: review.
     queueSweepGoneWorkers(root);
     for (queue::Item& it : queue::loadItems(qdir)) {
@@ -262,6 +279,8 @@ void DaemonServer::queueTick(const QString& root) {
     run.tickAgain = false;
     const int max = m_config ? m_config->queueMaxRunning() : 2;
     const QSet<QString> starting = run.starting;
+    // Checking items whose checks wait for their permit hold no slot.
+    const QSet<QString> waitingChecks = gateWaitingItems(root);
     struct Next {
         queue::Pick pick;
         queue::Item item;
@@ -272,7 +291,7 @@ void DaemonServer::queueTick(const QString& root) {
     };
     inBackground(
         this,
-        [root, max, starting]() -> Next {
+        [root, max, starting, waitingChecks]() -> Next {
             Next n;
             const QString qdir = queue::queueDir(root);
             QList<queue::Item> items = queue::loadItems(qdir);
@@ -291,7 +310,7 @@ void DaemonServer::queueTick(const QString& root) {
                     if (!cache.contains(b)) cache.insert(b, merged(root, b, def));
                     return cache.value(b);
                 },
-                def);
+                def, waitingChecks);
             if (n.pick.id.isEmpty()) return n;
             for (const queue::Item& it : items)
                 if (it.id == n.pick.id) n.item = it;
@@ -355,6 +374,7 @@ void DaemonServer::queueTick(const QString& root) {
 // a lowered one stops nothing, it only holds new starts. The tick also
 // recomputes the status's why, so it never shows the old limit.
 void DaemonServer::queueConfigChanged() {
+    gateConfigure();  // [queue] heavy_checks and check_wait apply to cortland-ctl verify too
     if (!m_config || !m_config->queueEnabled()) return;
     QStringList on;
     for (auto it = m_queues.cbegin(); it != m_queues.cend(); ++it)
@@ -687,6 +707,12 @@ void DaemonServer::queueClosePane(const QString& paneId) {
 }
 
 void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool removeWorktree, bool force) {
+    // Its checks, if they wait for a permit, aren't wanted; if they run, what
+    // they find is dropped.
+    if (QueueRunner& q = m_queues[root]; q.checking.remove(run.id)) {
+        q.checkRuns.remove(run.id);
+        gateCancelItem(root, run.id);
+    }
     if (m_tasks.contains(run.task)) {
         taskboard::Task& t = m_tasks[run.task];
         // The worker's pane, and a reviewer's still open.
@@ -1210,18 +1236,33 @@ void DaemonServer::queueReportCommitted(const QString& root, const QString& id, 
 void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
     const QString qdir = queue::queueDir(root);
     auto item = queue::loadItem(qdir, id);
-    if (!item || !m_tasks.contains(item->task)) return;
-    const taskboard::Worker* w = m_tasks[item->task].worker(item->workerId);
+    if (!item) return;
+    // Its task unknown (left checking by an earlier cortlandd, and gone): no
+    // pane, so the checks can't run, and it's yours.
+    const taskboard::Worker* w = m_tasks.contains(item->task) ? m_tasks[item->task].worker(item->workerId) : nullptr;
     const QString pane = w ? w->paneId : QString();
     QueueRunner& run = m_queues[root];
+    // Checks for this report already asked for (waiting or running): not
+    // launched twice. A newer report replaces them: what they find is dropped.
+    if (const auto have = run.checkRuns.constFind(id);
+        have != run.checkRuns.cend() && run.checking.contains(id) && have->reported == item->reported)
+        return;
+    if (run.checking.contains(id)) gateCancelItem(root, id);
+    const quint64 generation = ++run.checkGeneration;
+    run.checkRuns.insert(id, {generation, item->reported});
     run.checking.insert(id);
-    auto done = [this, root, id](const QJsonObject& resp) {
+    auto done = [this, root, id, generation, reported = item->reported](const QJsonObject& resp, qint64 waitedMs) {
         QueueRunner& q = m_queues[root];
+        // Older checks than the item's now (a retry, a new report): their
+        // result isn't this report's.
+        if (q.checkRuns.value(id).generation != generation) return;
         q.checking.remove(id);
+        q.checkRuns.remove(id);
         const QString qdir = queue::queueDir(root);
         auto it = queue::loadItem(qdir, id);
-        if (!it || it->state != queue::State::Checking) return;
+        if (!it || it->state != queue::State::Checking || it->reported != reported) return;
         it->checked = now();
+        it->checksWaitMs = waitedMs;
         QString tail;
         QString repairDetail;  // what goes back to the worker, when that's not all of checksDetail
         if (!resp.value(QStringLiteral("ok")).toBool()) {
@@ -1293,19 +1334,35 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
         }
         queueTick(root);
     };
-    const DaemonSession* s = pane.isEmpty() ? nullptr : findSessionByPaneId(pane);
-    if (!s) return done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")));
-    if (ownsChecks(s)) {
-        auto* conn = new IpcConnection(done, this);
-        return runChecksFor(conn, s, true);
-    }
-    DaemonClient* win = windowForSession(s, false);
-    if (!win) win = activeWindowClient(false);
-    forwardToWindow(nullptr,
-                    {{QStringLiteral("action"), QStringLiteral("verify_run")},
-                     {QStringLiteral("pane_id"), pane},
-                     {QStringLiteral("wait"), true}},
-                    QString(), done, win);
+    // They run once the repository's heavy-check permit is free: a run of
+    // their own, after any already going in this worktree, so they see the
+    // reported work (gatedChecks).
+    GateCall call;
+    call.pane = pane;
+    call.item = id;
+    call.queueRoot = root;
+    call.done = done;
+    // Still wanted when its turn comes: the item still checking this report
+    // (not dropped, retried or stale meanwhile).
+    call.alive = [this, root, id, generation, reported = item->reported] {
+        if (m_queues[root].checkRuns.value(id).generation != generation) return false;
+        const auto it = queue::loadItem(queue::queueDir(root), id);
+        const bool wanted = it && it->state == queue::State::Checking && it->reported == reported;
+        if (!wanted) {
+            m_queues[root].checking.remove(id);
+            m_queues[root].checkRuns.remove(id);
+        }
+        return wanted;
+    };
+    gatedChecks(call, id, false, [this, root, id, generation](bool granted, const QString& reason) {
+        if (granted || reason.isEmpty()) return;
+        QueueRunner& q = m_queues[root];
+        if (q.checkRuns.value(id).generation != generation) return;
+        const auto it = queue::loadItem(queue::queueDir(root), id);
+        if (!it || !m_tasks.contains(it->task)) return;
+        logToTask(m_tasks[it->task], QStringLiteral("Cortland"), QString(), QStringLiteral("note"),
+                  QStringLiteral("%1's checks wait their turn: %2").arg(id, reason));
+    });
 }
 
 // --- Accept and send back ---------------------------------------------------------

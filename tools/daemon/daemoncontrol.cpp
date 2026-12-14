@@ -1883,10 +1883,53 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         req[QStringLiteral("pane_id")] = paneId;
         DaemonSession* s = findSessionByPaneId(paneId);
         if (s && restricted && !mayDrive(conn, s, callerSession)) return refuse();
-        if (ownsChecks(s)) return runChecksFor(conn, s, req.value(QStringLiteral("wait")).toBool());
-        DaemonClient* targetWin = s ? windowForSession(s, false) : nullptr;
-        if (!targetWin) targetWin = activeWindowClient(false);
-        forwardToWindow(conn, req, callerPaneId, {}, targetWin);
+        if (!s) {
+            // The window that has it says what it is.
+            forwardToWindow(conn, req, callerPaneId, {}, activeWindowClient(false));
+            return;
+        }
+        // Once its repository's heavy-check permit is free (gatedChecks):
+        // joining checks already running in its worktree, as before.
+        const bool wait = req.value(QStringLiteral("wait")).toBool();
+        QPointer<IpcConnection> c(conn);
+        QString label = senderLabel(paneId);
+        {
+            const taskboard::Worker* w = nullptr;
+            if (const taskboard::Task* t = taskOfWorkerConst(paneId, &w); t && w && isQueueLead(t->leadPane))
+                label = w->role;
+        }
+        GateCall call;
+        call.pane = paneId;
+        // Without --wait the run was asked for, whoever stays to hear about it.
+        if (wait) call.alive = [c] { return c && !c->closed() && !c->peerGone(); };
+        call.done = [c, wait](const QJsonObject& resp, qint64 waitedMs) {
+            if (!wait || !c || c->closed()) return;
+            QJsonObject out = resp;
+            if (out.value(QStringLiteral("ok")).toBool()) {
+                QJsonObject result = out.value(QStringLiteral("result")).toObject();
+                result[QStringLiteral("checks_wait_ms")] = waitedMs;
+                out[QStringLiteral("result")] = result;
+            }
+            c->reply(out);
+        };
+        gatedChecks(call, label, true, [this, c, wait, paneId](bool granted, const QString& reason) {
+            if (wait || !c || c->closed()) return;
+            if (!granted) {
+                // Answered now: they start when their turn comes.
+                c->reply({{QStringLiteral("ok"), true},
+                          {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("waiting")},
+                                                                 {QStringLiteral("reason"), reason}}}});
+                return;
+            }
+            // Started (or starting) now. Run here: answered as before, from
+            // the run. In a window: the run the permit waits on is the one
+            // asked of it, so it's said here that it runs (one request there).
+            const DaemonSession* now = findSessionByPaneId(paneId);
+            if (now && ownsChecks(now)) return runChecksFor(c, now, false);
+            QJsonObject result{{QStringLiteral("status"), QStringLiteral("running")}};
+            if (now && !now->repoRoot().isEmpty()) result[QStringLiteral("root")] = now->repoRoot();
+            c->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), result}});
+        });
         return;
     }
 

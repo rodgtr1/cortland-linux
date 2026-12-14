@@ -650,7 +650,23 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   panel. It's off by default, and off again whenever `cortlandd` restarts.
   Stopping starts nothing new; workers already at work carry on.
 - **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
-  checking and blocked items. Capped by the 16-pane tab limit.
+  checking and blocked items. Capped by the 16-pane tab limit. A checking
+  item whose checks wait for their turn (below) doesn't count.
+- **Heavy checks:** a report's checks, and `cortland-ctl verify`, build and
+  test the whole repository; its worktrees share one machine and its build
+  lock. So `cortlandd` runs `[queue] heavy_checks = 1` of them at once per
+  repository, every linked worktree together, whatever `max_running` says;
+  the rest wait in the order they asked (the item's row says what it waits
+  for and where it stands in line), and other repositories go on. A
+  worktree has one run at a time: a report's checks don't take a run that
+  started before the report, they run after it. A wait past
+  `[queue] check_wait = "1h"` gives up and the item is yours ("checks
+  couldn't run"), not the worker's to fix. Dropping, retrying or a stale
+  item leaves the line; checks already running finish and their result is
+  dropped. Items left checking when `cortlandd` stopped have their checks
+  run again when it starts, in the order they reported. The wait is kept on
+  the item (`checks_wait_ms`); `queue status` has the line, each wait and
+  the peak (`heavy_checks`).
 - **Where workers live:** one tab per queue, one pane per item, and nothing
   else: each stack has its own tab, `Queue · <stack title>`, and each item in
   no stack its own, `Queue · <item title>` (its fixes join it there). Two
