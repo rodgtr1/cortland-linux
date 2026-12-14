@@ -609,6 +609,16 @@ public:
         if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) == 0) {
             m_lockRead = fds[0];
             writeEnd = fds[1];
+            // Never below 10: bin/checkout-lock takes fd 9 for build/.lock
+            // (exec 9>), and in a process with few fds open the pipe could
+            // land there and be closed before the command says it waits.
+            if (writeEnd < 10) {
+                const int high = ::fcntl(writeEnd, F_DUPFD_CLOEXEC, 10);
+                if (high >= 0) {
+                    ::close(writeEnd);
+                    writeEnd = high;
+                }
+            }
             m_lockNotifier = new QSocketNotifier(m_lockRead, QSocketNotifier::Read, this);
             connect(m_lockNotifier, &QSocketNotifier::activated, this, [this] { readLock(); });
             env.insert(QString::fromLatin1(kLockFdVariable), QString::number(writeEnd));

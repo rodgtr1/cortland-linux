@@ -59,6 +59,7 @@
 #include <QTcpSocket>
 #include <csignal>
 #include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 #include "sandbox.h"
 #include "worktrees.h"
@@ -6145,6 +6146,42 @@ max_auto_rounds = 3
         QVERIFY(c.value("runMs").toLongLong() < 1000);
         QVERIFY(c.value("reason").toString().contains("waited"));
         QVERIFY(c.value("outputTail").toString().endsWith("built"));
+    }
+
+    // In a process with few fds open, the pipe could come out as fd 9, the
+    // one bin/checkout-lock takes for build/.lock: the command must get a
+    // higher one, and its wait must still be seen.
+    void verifyLockFdAvoidsTheLocksFd() {
+        VerifyRig rig;
+        LockHolder holder(rig.repo.path, 2);
+        QTemporaryDir scratch;
+        const QString seen = scratch.filePath("fd");
+        rig.setCommands({QString("echo \"$CORTLAND_LOCK_FD\" > '%1'; ").arg(seen) + lockedCommand("echo built")}, 30);
+        // Fill every free fd below 8, so the next pipe comes out low (8 and
+        // 9 where those are free): its number must still be 10 or more.
+        QList<int> filler;
+        for (;;) {
+            const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) break;
+            if (fd >= 8) {
+                ::close(fd);
+                break;
+            }
+            filler << fd;
+        }
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->run(rig.repo.path);
+        for (int fd : filler) ::close(fd);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.state_().value("checks").toList().value(0).toMap().value("waiting").toBool(), 5000);
+        QVERIFY(finished.wait(10000));
+        QFile f(seen);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const int fd = f.readAll().trimmed().toInt();
+        QVERIFY2(fd >= 10, qPrintable(QString("CORTLAND_LOCK_FD=%1").arg(fd)));
+        const QVariantMap c = rig.state_().value("checks").toList().value(0).toMap();
+        QCOMPARE(c.value("state").toString(), QString("passed"));
+        QVERIFY(c.value("lockWaitMs").toLongLong() >= 1000);
+        QCOMPARE(c.value("lockName").toString(), QString("build/.lock"));
     }
 
     // Held past lock_wait_seconds: stopped as a wait that gave up, never
