@@ -320,30 +320,24 @@ bool AgentInstaller::installCodex() {
     return writeIfChanged(path, config.toUtf8());
 }
 
-bool AgentInstaller::installPi() {
+QByteArray AgentInstaller::piExtension() const {
     QFile res(":/agents/cortland-status.ts");
-    if (!res.open(QIODevice::ReadOnly)) {
+    if (!res.open(QIODevice::ReadOnly)) return {};
+    QString telemetry = helper("cortland-telemetry");
+    telemetry.replace("\\", "\\\\").replace("\"", "\\\"");
+    return QString::fromUtf8(res.readAll()).replace("__CORTLAND_TELEMETRY_BIN__", telemetry).toUtf8();
+}
+
+bool AgentInstaller::installPi() {
+    const QByteArray source = piExtension();
+    if (source.isEmpty()) {
         m_lastError = tr("The Pi extension is missing from this build.");
         return false;
     }
-    QString telemetry = helper("cortland-telemetry");
-    telemetry.replace("\\", "\\\\").replace("\"", "\\\"");
-    const QByteArray source = QString::fromUtf8(res.readAll()).replace("__CORTLAND_TELEMETRY_BIN__", telemetry).toUtf8();
     return writeIfChanged(m_home + "/.pi/agent/extensions/cortland-status.ts", source);
 }
 
-bool AgentInstaller::installAgy() {
-    const QString path = m_home + "/.gemini/config/hooks.json";
-    QJsonObject file;
-    const QByteArray raw = readText(path).toUtf8();
-    if (!raw.trimmed().isEmpty()) {
-        const QJsonDocument doc = QJsonDocument::fromJson(raw);
-        if (!doc.isObject()) {
-            m_lastError = tr("~/.gemini/config/hooks.json is not a JSON object, so it was left alone.");
-            return false;
-        }
-        file = doc.object();
-    }
+QJsonObject AgentInstaller::agyHookSet() const {
     // agy's hooks (protocol §7.5): every event is a list of handlers, and the
     // tool events wrap theirs in a matcher group. There is no prompt-submit
     // hook, so PreInvocation, before each model call, marks the pane busy;
@@ -358,7 +352,7 @@ bool AgentInstaller::installAgy() {
     auto anyTool = [&](const QString& command) {
         return QJsonArray{QJsonObject{{"matcher", "*"}, {"hooks", QJsonArray{handler(command)}}}};
     };
-    file[kAgyHookSet] = QJsonObject{
+    return QJsonObject{
         {"SessionStart", QJsonArray{handler(telemetry)}},
         {"PreInvocation", QJsonArray{handler(status + " busy")}},
         {"PreToolUse", QJsonArray{anyTool(status + " busy").first(),
@@ -369,6 +363,21 @@ bool AgentInstaller::installAgy() {
         {"PostToolUse", anyTool(status + " busy")},
         {"Stop", QJsonArray{handler(status + " done"), handler(telemetry)}},
     };
+}
+
+bool AgentInstaller::installAgy() {
+    const QString path = m_home + "/.gemini/config/hooks.json";
+    QJsonObject file;
+    const QByteArray raw = readText(path).toUtf8();
+    if (!raw.trimmed().isEmpty()) {
+        const QJsonDocument doc = QJsonDocument::fromJson(raw);
+        if (!doc.isObject()) {
+            m_lastError = tr("~/.gemini/config/hooks.json is not a JSON object, so it was left alone.");
+            return false;
+        }
+        file = doc.object();
+    }
+    file[kAgyHookSet] = agyHookSet();
     if (!raw.trimmed().isEmpty() && QJsonDocument::fromJson(raw).object() == file) return true;
     return writeIfChanged(path, agenthooks::twoSpaceJson(file));
 }
@@ -414,6 +423,35 @@ void AgentInstaller::installSkill(const QString& agent, bool refreshOnly) {
     if (QFileInfo(legacy).isDir() && !QFileInfo(legacy).isSymLink()) QDir(legacy).removeRecursively();
 }
 
+// A familiar filename alone doesn't establish ownership. Allow partial
+// installs, but keep the whole directory if any remaining entry is unknown.
+static bool matchesBundledSkill(const QString& name, const QString& dir) {
+    if (!QFileInfo(dir).isReadable()) return false;
+    QDirIterator it(dir, QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot | QDir::System,
+                    QDirIterator::Subdirectories);
+    const QDir root(dir);
+    while (it.hasNext()) {
+        const QString rel = root.relativeFilePath(it.next());
+        const QFileInfo fi = it.fileInfo();
+        if (fi.isSymLink()) return false;
+        if (rel == "agents" && fi.isDir() && fi.isReadable()) continue;
+        if (!fi.isFile()) return false;
+        QByteArray expected;
+        if (name == "delegate" && rel == kManagedMarker) {
+            expected = kManagedMarkerContent;
+        } else {
+            if (rel != "SKILL.md" && rel != "agents/openai.yaml") return false;
+            QFile res(":/agents/" + name + "/" + rel);
+            if (!res.open(QIODevice::ReadOnly)) return false;
+            expected = res.readAll();
+        }
+        QFile file(fi.filePath());
+        if (fi.size() != expected.size() || !file.open(QIODevice::ReadOnly) ||
+            file.readAll() != expected || file.error() != QFileDevice::NoError) return false;
+    }
+    return true;
+}
+
 void AgentInstaller::syncDelegateSkill(const QString& agent) {
     const QString dir = skillRoot(agent) + "/delegate";
     const QFileInfo info(dir);
@@ -423,7 +461,7 @@ void AgentInstaller::syncDelegateSkill(const QString& agent) {
     if (info.exists() && !managed) return;
 
     if (!m_delegateSkillEnabled) {
-        if (managed) QDir(dir).removeRecursively();
+        if (managed && matchesBundledSkill("delegate", dir)) QDir(dir).removeRecursively();
         return;
     }
     // It goes with the integration: only beside cortland-panes, so an agent
@@ -743,12 +781,10 @@ void AgentInstaller::planPiRemoval(RemovalPlan& plan) const {
                          .arg(display(path), info.symLinkTarget());
         return;
     }
-    QFile res(":/agents/cortland-status.ts");
-    QByteArray firstLine;
-    if (res.open(QIODevice::ReadOnly)) firstLine = res.readLine().trimmed();
+    const QByteArray expected = piExtension();
     QFile f(path);
-    const QByteArray head = f.open(QIODevice::ReadOnly) ? f.readLine().trimmed() : QByteArray();
-    if (firstLine.isEmpty() || head != firstLine) {
+    if (expected.isEmpty() || !info.isFile() || !f.open(QIODevice::ReadOnly) ||
+        f.readAll() != expected || f.error() != QFileDevice::NoError) {
         plan.error = tr("%1 doesn't look like the extension Cortland writes, so nothing was changed. "
                         "Delete it yourself if it's yours to remove.")
                          .arg(display(path));
@@ -774,6 +810,11 @@ void AgentInstaller::planAgyRemoval(RemovalPlan& plan) const {
     QJsonObject file = doc.object();
     if (!file.contains(kAgyHookSet) && !mentionsHelper(QString::fromUtf8(raw))) return;
     const bool had = file.contains(kAgyHookSet);
+    if (had && file.value(kAgyHookSet) != agyHookSet()) {
+        plan.error = tr("The Cortland hook set in %1 differs from the installed template. "
+                        "Review your changes before removing it. Nothing was changed.").arg(display(path));
+        return;
+    }
     file.remove(kAgyHookSet);
     QStringList where;
     for (const QString& key : file.keys())
@@ -810,18 +851,7 @@ void AgentInstaller::planSkillRemoval(const QString& agent, RemovalPlan& plan) c
             plan.keeps << tr("%1: your own copy").arg(display(dir));
             continue;
         }
-        // Only the files Cortland writes; anything else is someone's work.
-        bool foreign = false;
-        QDirIterator it(dir, QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot | QDir::System,
-                        QDirIterator::Subdirectories);
-        while (it.hasNext()) {
-            const QString rel = QDir(dir).relativeFilePath(it.next());
-            const QFileInfo fi = it.fileInfo();
-            if (fi.isSymLink() || !(rel == "SKILL.md" || rel == "agents" || rel == "agents/openai.yaml" ||
-                                    rel == kManagedMarker))
-                foreign = true;
-        }
-        if (foreign) {
+        if (!matchesBundledSkill(name, dir)) {
             plan.keeps << tr("%1: it has files Cortland didn't write").arg(display(dir));
             continue;
         }

@@ -5620,6 +5620,33 @@ private slots:
         QCOMPARE(snapshot(home), removedState);
     }
 
+    void installerKeepsEditedSkillFiles() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        fakeHelpers(helpers);
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install("claude"));
+        const QString root = home + "/.claude/skills/";
+        const QStringList files{"cortland-panes/SKILL.md", "cortland-queue/agents/openai.yaml", "delegate/SKILL.md"};
+        QMap<QString, QByteArray> edits;
+        for (const QString& file : files) {
+            QByteArray bytes = slurp(root + file);
+            QVERIFY(!bytes.isEmpty());
+            bytes[0] = bytes[0] == 'x' ? 'y' : 'x';  // Same size, different contents.
+            edits.insert(file, bytes);
+            write(root + file, bytes);
+        }
+        const QVariantMap preview = installer.removalPreview("claude");
+        QVERIFY(preview.value("ok").toBool());
+        for (const QString& file : files)
+            QVERIFY(preview.value("keeps").toStringList().join("\n").contains(file.section('/', 0, 0)));
+        QVERIFY(installer.remove("claude"));
+        QVERIFY(!installer.installed("claude"));
+        installer.setDelegateSkillEnabled(false);
+        for (const QString& file : files) QCOMPARE(slurp(root + file), edits.value(file));
+    }
+
     // Settings removal can't read, or helpers run in ways Cortland didn't
     // write, make it refuse and change nothing.
     void installerRemovalRefusesAmbiguousOrBrokenConfig() {
@@ -5685,6 +5712,8 @@ private slots:
         // Pi: a link, then a file that isn't Cortland's extension.
         const QString pi = home + "/.pi/agent/extensions/cortland-status.ts";
         const QByteArray piInstalled = slurp(pi);
+        write(pi, piInstalled + "\n// locally edited below the original header\n");
+        QCOMPARE(refuses("pi", "doesn't look like the extension Cortland writes"), QString());
         QFile::remove(pi);
         write(dir.path() + "/dotfiles/cortland-status.ts", piInstalled);
         QVERIFY(QFile::link(dir.path() + "/dotfiles/cortland-status.ts", pi));
@@ -5699,6 +5728,14 @@ private slots:
         write(agy, "[]");
         QCOMPARE(refuses("agy", "isn't a valid JSON object"), QString());
         QJsonObject a = QJsonDocument::fromJson(agyInstalled).object();
+        QJsonObject edited = a.value("cortland").toObject();
+        QJsonArray handlers = edited.value("Stop").toArray();
+        handlers.append(QJsonObject{{"type", "command"}, {"command", "echo mine"}});
+        edited["Stop"] = handlers;
+        QJsonObject customized = a;
+        customized["cortland"] = edited;
+        write(agy, QJsonDocument(customized).toJson());
+        QCOMPARE(refuses("agy", "differs from the installed template"), QString());
         a["mine"] = QJsonObject{{"Stop", QJsonArray{QJsonObject{{"type", "command"}, {"command", "cortland-telemetry agy"}}}}};
         write(agy, QJsonDocument(a).toJson());
         QCOMPARE(refuses("agy", "The mine hook set"), QString());

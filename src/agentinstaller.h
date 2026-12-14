@@ -120,6 +120,8 @@ private:
 
     bool installClaude();
     bool installCodex();
+    QByteArray piExtension() const;
+    QJsonObject agyHookSet() const;
     bool installPi();
     bool installAgy();
     // The cortland-panes skill, which teaches the agent to drive panes
