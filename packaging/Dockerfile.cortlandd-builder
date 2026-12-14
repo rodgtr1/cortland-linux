@@ -1,9 +1,14 @@
 # Cached builder image for self-contained cortlandd tarballs (Step 3c/3d).
 # Base: Ubuntu 22.04 LTS (glibc 2.35), compatible with Ubuntu 22.04/24.04/26.04,
 # Debian 12+, Fedora 36+, and Arch Linux.
-# Builds Qt 6 Core + Concurrent statically WITHOUT ICU (-DFEATURE_icu=OFF) so
-# cortlandd and the three Qt-Core helpers (cortland-agent-status, cortland-ctl,
-# cortland-telemetry) have zero Qt/ICU runtime dependencies.
+# Builds Qt 6 Core + Concurrent + Network statically WITHOUT ICU
+# (-DFEATURE_icu=OFF) so cortlandd and the three Qt-Core helpers
+# (cortland-agent-status, cortland-ctl, cortland-telemetry) have zero Qt/ICU
+# runtime dependencies. cortlandd needs Qt Network for the proof site's
+# readiness wait (src/proofsite.cpp, QNetworkAccessManager). Its TLS backend
+# is OpenSSL loaded at run time (openssl_linked OFF): the image needs only the
+# headers, the binaries never link libssl/libcrypto, and https works on hosts
+# that have OpenSSL 3.
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -14,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     curl \
     git \
+    libssl-dev \
     ninja-build \
     perl \
     pkg-config \
@@ -47,9 +53,12 @@ RUN set -eux; \
       exit 1; \
     fi
 
-# Build Qt 6 Core + Concurrent statically, with ICU and all GUI/SQL/Network/DBus
-# modules disabled. Cached in this Docker image layer so rebuilding cortlandd
-# itself takes only a few seconds.
+# Build Qt 6 Core + Concurrent + Network statically, with ICU and all
+# GUI/SQL/DBus/XML modules disabled. Network's optional system libraries
+# (GSSAPI, brotli, libproxy) are off so it adds no runtime dependency.
+# Cached in this Docker image layer so rebuilding cortlandd itself takes only
+# a few seconds. Changing this file changes the image tag CI uses (a hash of
+# the Dockerfile), so the old Qt-without-Network image is never reused.
 # Uses permanent Qt archive URLs (official_releases moves old releases to archive);
 # downloads to a file and verifies the pinned SHA-256 before extracting.
 ARG QT_MAJOR_MINOR=6.7
@@ -87,14 +96,18 @@ RUN set -eux; \
       -DFEATURE_icu=OFF \
       -DFEATURE_gui=OFF \
       -DFEATURE_widgets=OFF \
-      -DFEATURE_network=OFF \
+      -DFEATURE_network=ON \
+      -DFEATURE_gssapi=OFF \
+      -DFEATURE_brotli=OFF \
+      -DFEATURE_libproxy=OFF \
       -DFEATURE_sql=OFF \
       -DFEATURE_dbus=OFF \
       -DFEATURE_xml=OFF \
       -DFEATURE_testlib=OFF \
       -DFEATURE_printsupport=OFF \
       -DFEATURE_opengl=OFF \
-      -DFEATURE_openssl=OFF \
+      -DFEATURE_openssl=ON \
+      -DFEATURE_openssl_linked=OFF \
       -DFEATURE_glib=OFF \
       -DFEATURE_zstd=OFF \
       -DFEATURE_journald=OFF \

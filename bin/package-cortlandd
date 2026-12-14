@@ -61,7 +61,7 @@ if [ -n "${BUILDER_IMAGE:-}" ]; then
     echo "==> Using prebuilt builder image ${IMAGE}"
 else
     IMAGE="cortland-cortlandd-builder:${ARCH}"
-    echo "==> Ensuring builder image ${IMAGE} (${DOCKER_PLATFORM}, Ubuntu 22.04 / glibc 2.35, Qt 6 Core static no-ICU)..."
+    echo "==> Ensuring builder image ${IMAGE} (${DOCKER_PLATFORM}, Ubuntu 22.04 / glibc 2.35, static Qt 6 Core/Network, no ICU)..."
     t0="$(date +%s)"
     # shellcheck disable=SC2086
     $DOCKER build \
@@ -142,6 +142,14 @@ $DOCKER run --rm \
             UNPACKED_BYTES=$((UNPACKED_BYTES + SZ))
             printf "%s: %s bytes\n" "$bin" "$SZ"
             ldd "/tmp/stage/$bin"
+        done
+        # Static packaging: no Qt, ICU or OpenSSL library may be needed at
+        # run time (Qt Network loads OpenSSL itself, when the host has it).
+        for bin in $ALL_BINS; do
+            if ldd "/tmp/stage/$bin" | grep -E "lib(Qt6|icu|ssl|crypto)"; then
+                echo "error: $bin links a library that must be static or run-time loaded" >&2
+                exit 1
+            fi
         done
         MAX_GLIBC="$(
             for bin in $ALL_BINS; do
