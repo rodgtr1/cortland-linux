@@ -6962,6 +6962,35 @@ private slots:
         QCOMPARE(lines.mid(lines.size() - 2), (QStringList{"cortland.desktop", "foot.desktop"}));
     }
 
+    // The confirmation names Omarchy's Super+Return only on Omarchy. PATH
+    // holds just a scratch bin, so neither the real omarchy-shell nor the
+    // real xdg-terminal-exec is found, and only the test home is written.
+    void defaultTerminalMessageFitsTheDesktop() {
+        QTemporaryDir home, bin;
+        QVERIFY(home.isValid());
+        QVERIFY(bin.isValid());
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", QFile::encodeName(bin.path()));
+        const auto restore = qScopeGuard([path] { qputenv("PATH", path); });
+        {
+            Integrations i(home.path(), "cortland-ctl");
+            QVERIFY(!i.omarchyShell());
+            QVERIFY(i.makeDefaultTerminal());
+            QCOMPARE(i.message(), QString("Cortland is the default terminal. Anything that opens a terminal through "
+                                          "xdg-terminal-exec now opens it."));
+            QVERIFY(!i.message().contains("Omarchy"));
+        }
+        write(bin.path() + "/omarchy-shell", "#!/bin/sh\nexit 0\n");
+        QFile::setPermissions(bin.path() + "/omarchy-shell", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        Integrations i(home.path(), "cortland-ctl");
+        QVERIFY(i.omarchyShell());
+        QVERIFY(i.makeDefaultTerminal());
+        QCOMPARE(i.message(), QString("Cortland is the default terminal. Omarchy's Super+Return now opens it."));
+        QFile list(i.terminalListPath());
+        QVERIFY(list.open(QIODevice::ReadOnly));
+        QVERIFY(list.readAll().contains("cortland.desktop"));
+    }
+
     // The Mac's SessionCostRecord line: sorted keys, ISO-8601 time, costUSD
     // left out for a model with no known rate, totals summed.
     void sessionCostLine() {
