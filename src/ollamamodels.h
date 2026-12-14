@@ -25,7 +25,7 @@ public:
     Q_INVOKABLE void refresh();
 
     // Model names from `ollama list` output, without embedding models, which
-    // can't write a title or a commit message.
+    // can't write a title.
     static QStringList textModels(const QString& listOutput);
 
 signals:

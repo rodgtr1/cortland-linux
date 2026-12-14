@@ -1219,8 +1219,10 @@ actions stay identical across both. Mac parity isn't part of this
 experiment.
 
 A `cortland-queue` skill (like `cortland-panes`) teaches a planning agent to
-write good specs and stacks and `queue add` them as drafts, and teaches a
-worker when to ask and when to add a fix item.
+write good specs and stacks and `queue propose` them for the person's preview,
+and teaches a worker when to ask and when to add a fix item. Cortland installs
+it beside `cortland-panes` for every agent integration (README, Shipped
+skills).
 
 ## Queue panel: the tracks view
 

@@ -31,8 +31,9 @@ and building from source.
   you, with a task's workers grouped under its lead (see [Agent
   inbox](#agent-inbox)). It shows each agent's state (working,
   waiting for you, done), context usage, and cost, under a title for the
-  session: the agent's own, or one made by your local Ollama (never a cloud
-  model). `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
+  session: the agent's own (Claude Code and Antigravity write one), or, when
+  it has none, one made by your local Ollama (never a cloud model).
+  `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
   notification focuses that pane when you click it. A command that fails in a
   pane you aren't looking at joins the same cycle. What each closed tab's
   agents cost is kept in `~/.config/cortland/session-costs.jsonl`.
@@ -99,7 +100,10 @@ and building from source.
 - **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
   Antigravity sessions, most recently used first. Each shows the last thing
   you asked; arrow through them to read their last few exchanges beside the
-  list, and resume one in the right directory.
+  list, and resume one in the right directory. A session is listed under the
+  agent's own title; one without (Codex never writes one) gets a short title
+  from your local Ollama if it is installed, and otherwise shows its first
+  prompt.
 
 `Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
 `Ctrl+Shift` here, since Hyprland owns Super; plain `Ctrl` keys go to the
@@ -684,9 +688,10 @@ CMD`) opens a new tab in the running window instead.
 
 Then hook up your agents in Preferences (`Ctrl+,`) → Agents, or run
 `cortland --install-agent-hooks`. That installs the status hooks and the
-`cortland-panes` skill for each agent CLI it finds (claude, codex, pi, agy),
-leaving the rest of their settings alone. Installed hooks are refreshed every
-time Cortland starts.
+`cortland-panes`, `cortland-queue` and `delegate` skills (see
+[Shipped skills](#shipped-skills)) for each agent CLI it finds (claude, codex,
+pi, agy), leaving the rest of their settings alone. Installed hooks and skills
+are refreshed every time Cortland starts.
 
 ### Shipped skills
 
@@ -694,19 +699,47 @@ time Cortland starts.
   the agent to open and read panes, run workers, and coordinate tasks through
   `cortland-ctl`. These are the low-level primitives (`pane`, `run`, `task`).
 - **`delegate`** (on by default, installed beside `cortland-panes`; turn off in
-  Preferences → Agents or with `[skills] delegate = false`): quick, in-place handoff: hands a task to one worker agent in a split pane
-  as a Cortland task, working in your current checkout, then independently reviews the diff and checks before
-  accepting. The worker runs the lead's own model unless you say "cheap" or
-  name another Claude, Codex or Gemini model (looked up in each CLI's model
-  list). Only runs when you ask; each delegation starts a second agent
-  session. Cortland marks the copies it installs and never overwrites or
-  removes a `delegate` skill directory you already have. For isolated
-  worktree/branch work, see the experimental [work queue](docs/queue.md).
+  Preferences → Agents or with `[skills] delegate = false`): quick, in-place
+  handoff: hands a task to one worker agent in a split pane as a Cortland
+  task, working in your current checkout, then independently reviews the diff
+  and checks before accepting. The worker runs the lead's own model unless you
+  say "cheap" or name another Claude, Codex or Gemini model (looked up in each
+  CLI's model list). Only runs when you ask; each delegation starts a second
+  agent session. Cortland marks the copies it installs and never overwrites or
+  removes a `delegate` skill directory you already have.
+- **`cortland-queue`** (always installed beside `cortland-panes`; it has no
+  switch of its own): drives the experimental [work queue](docs/queue.md).
+  It teaches a planning agent to turn a discussion into specs and stacked
+  phases and `cortland-ctl queue propose` them for your preview in the queue
+  panel ("add it to my queue", or **Plan work with an agent** from the panel),
+  answers queue workers' questions as the stack's lead, and tells a queue
+  worker when to ask and when to add a fix item. Cortland keeps it up to date
+  on every start; point the skill directory at your own copy with a symlink
+  and Cortland leaves it alone.
+
+  It differs from `delegate` in where and how the work runs. `delegate` is a
+  quick one-off in your current checkout, supervised and reviewed by the agent
+  you are talking to. The queue is tracked, isolated and asynchronous: each
+  item gets its own worktree and branch. Queue runs the repository's
+  configured checks and can request an independent review. By default,
+  you decide whether to accept each item. With `review: accept`, the
+  reviewer can accept work automatically, including in **Agent signs off**
+  and **Overnight** plans. Acceptance can unblock the next phase. Pushing
+  and merging still require your explicit action.
+
+  The skill is always there, but the queue is off by default. Turn it on with
+  Preferences → Agents → Work queue, or `[queue] enabled = true` in
+  `config.toml`; it takes effect at once, and the queue panel appears in the
+  sidebar. While it is off, every queue request fails with "The queue is
+  off", so the skill can plan but not propose.
 
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
-`bubblewrap` (sandboxed panes), `ollama` (local session titles), `qt6-svg`
-and `qt6-imageformats` (more image types in diffs), and Prettier, ruff,
-gofmt, or rustfmt for Format Document.
+`bubblewrap` (sandboxed panes), `ollama` (local titles in the Agents panel
+and Session Recall for sessions the agent didn't title; it uses
+`gemma4:12b` or the model picked in Preferences → Agents if installed, else
+the first installed model, and never downloads one), `qt6-svg` and
+`qt6-imageformats` (more image types in diffs), and Prettier, ruff, gofmt,
+or rustfmt for Format Document.
 
 ### Building without installing
 

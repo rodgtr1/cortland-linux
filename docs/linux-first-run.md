@@ -3,23 +3,19 @@
 From a clean install to a first visible agent result, on Omarchy and on other
 Wayland desktops, plus a ten-minute acceptance walkthrough.
 
-What's here was checked against the source on `main` (the README,
-[`install.sh`](../install.sh), [`aur/cortland/`](../aur/cortland/PKGBUILD),
-[`src/PreferencesDialog.qml`](../src/PreferencesDialog.qml),
-[`src/integrations.cpp`](../src/integrations.cpp),
-[`src/agentinstaller.cpp`](../src/agentinstaller.cpp) and
-[`src/main.cpp`](../src/main.cpp)). Labels in **bold** are the strings the
-app shows today. Parts 1–3 describe what ships now. Part 4 lists UI checks
-that are only proposals. Part 5 covers the website.
+This walkthrough targets the Linux build on `main`. The one-line installer
+downloads the latest release, which may have an earlier setup flow. For
+release testing, use the candidate build and record its version. If you
+don't see the setup dialog, follow the Preferences path in [§1.3](#13-connect-an-agent-sign-in-vs-hooks).
 
-## 1. Quickstart (shipped)
+## 1. Quickstart
 
 ### Before you start: what you need
 
 | | Required? | Notes |
 |---|---|---|
 | A Wayland session | Required | Built and tested on Omarchy (Arch + Hyprland). Other Wayland desktops should work, but nobody has tested them. |
-| `curl` or `wget`, `sha256sum` | Required for the one-line install | `install.sh` stops if it can't find them. |
+| `curl` | Required for the command below | The AppImage path also needs `sha256sum` or `shasum`. |
 | Arch: `git`, `base-devel` | Required on Arch | The one-line install builds the package with `makepkg`. Omarchy already has these. Anywhere else: `sudo pacman -S --needed base-devel git`. |
 | An agent CLI: `claude`, `codex`, `pi` or `agy` | Required for an agent result | You install it and sign in to it yourself. Cortland never installs one. Without one, Cortland is a plain terminal. |
 | `bubblewrap`, `ripgrep`, `fd`, `github-cli`, `ollama`, `qt6-svg`, `qt6-imageformats`, formatters | Optional | See "Optional extras" in the README's [Shipped skills](../README.md#shipped-skills) section and the PKGBUILD's `optdepends`. Nothing on the first run needs them. |
@@ -30,8 +26,8 @@ its own subscription or API key, and Cortland shows the cost the agent reports
 once hooks are installed. Some features start extra agent sessions, and each
 of those uses tokens: the delegate skill (on by default, but it only runs when
 you ask for it), tasks, and the work queue (off by default; its reviewer is
-another model). Session titles come only from a local Ollama, never a cloud
-model. The remote API is off by default.
+another model). Session titles are the agent's own or, when it has none,
+made by a local Ollama, never by a cloud model. The remote API is off by default.
 
 ### 1.1 Install
 
@@ -62,11 +58,17 @@ source (`bin/install` at a release tag).
 1. Open **Cortland** from the app launcher, or run `cortland`. Only one
    Cortland runs at a time: launching it again opens a new tab in the window
    that's already open.
-2. **Omarchy only:** after about 2.5 s, a card appears at the bottom right:
-   **Cortland works with your Omarchy desktop**, with the buttons **Not now**
-   and **Set Up…**. Either button dismisses it for good, and nothing changes
-   until you press a button on the Integrations page. See [§1.5](#15-desktop-extras-optional-skippable).
-3. Off Omarchy, no card appears.
+2. On a fresh local launch, choose **Get started** in **Welcome to
+   Cortland**, or **Skip setup** to go straight to the terminal. Reopen
+   setup with `Ctrl+Shift+P` → **Show First-Run Setup** or **Preferences →
+   General → Show first-run setup…**.
+3. In **Connect your agents**, **Found** means the settings folder exists.
+   Check **Hooks connected** separately. Select the agents you want and
+   press **Connect**, or continue without connecting any. If a CLI has
+   never run, follow §1.3 and use **Check again**.
+4. **Fit it into your desktop** appears only when desktop options apply.
+   **Next** leaves desktop settings alone. In **Start working**, open a
+   project, recall a session, start a detected agent or press **Done**.
 
 ### 1.3 Connect an agent: sign-in vs hooks
 
@@ -146,10 +148,9 @@ only where it applies, and nothing changes until you press its button:
 On a desktop with none of these, the page says **No Omarchy bar, Waybar,
 Hyprland, or xdg-terminal-exec was found on this machine.**
 
-**To skip every desktop change**, press **Not now**. Both **Not now** and
-**Set Up…** write `~/.local/state/cortland/integrations-offered` so the
-card won't return. Ignoring the card leaves it eligible to appear again.
-Opening Integrations alone doesn't change desktop settings.
+Opening **Preferences → Integrations** alone leaves desktop settings
+unchanged. If you skip setup, Omarchy may still offer its separate
+integrations card on a later launch. Choose **Not now** to dismiss it.
 
 **Restart needs:**
 
@@ -166,10 +167,11 @@ Opening Integrations alone doesn't change desktop settings.
 
 ### 1.6 Other Wayland desktops
 
-The same one-line install works. On distros other than Arch it uses the
-AppImage. Then:
+The same one-line install works. Without both pacman and makepkg it uses
+the AppImage. Then:
 
-- No first-launch card appears.
+- The same setup dialog appears on a fresh local launch. Without desktop
+  extras it goes straight from **Connect your agents** to **Start working**.
 - **Integrations** shows only what's present: Waybar, Hyprland, or the default
   terminal when `xdg-terminal-exec` is installed. On GNOME or KDE without
   these, it shows the "No Omarchy bar…" line.
@@ -189,12 +191,12 @@ times are targets. If a step runs over, note that as a finding, not a failure.
 
 | Time | Step | Do | Pass when |
 |---|---|---|---|
-| 0:00–1:30 | **A. Launch** | Start Cortland from the launcher. Wait 3 s. | The window opens. On Omarchy, the **Cortland works with your Omarchy desktop** card appears at the bottom right. |
-| 1:30–3:00 | **B. Skip / reopen** | Press **Not now**. Quit and reopen Cortland. Then use `Ctrl+Shift+P` → **Set Up Desktop Integrations**. | The card doesn't return. `~/.local/state/cortland/integrations-offered` exists. The palette opens **Preferences → Integrations**. No file under `~/.config/omarchy/plugins/` or `~/.config/xdg-terminals.list` has changed. |
-| 3:00–4:30 | **C. No CLI** | With no `~/.claude`, `~/.codex`, `~/.pi` or `~/.gemini/antigravity-cli`, open **Preferences → Agents** and run `cortland --install-agent-hooks`. | Every agent shows **Not detected on this machine.** with **Install** disabled. The command prints four `not detected, skipped` lines and exits 0. |
+| 0:00–1:30 | **A. Launch** | Start the candidate from the launcher with a fresh profile and no restored sessions. | **Welcome to Cortland** appears without a second desktop prompt. |
+| 1:30–3:00 | **B. Skip / reopen** | Press **Skip setup**. Quit and reopen. Use `Ctrl+Shift+P` → **Show First-Run Setup**, then **Get started**. | The terminal is usable after skipping. Setup stays closed until requested. No hooks, widget or default terminal changes were applied. **Connect your agents** opens with nothing selected. |
+| 3:00–4:30 | **C. No CLI** | With no `~/.claude`, `~/.codex`, `~/.pi` or `~/.gemini/antigravity-cli`, skip setup, open **Preferences → Agents**, then close Preferences and run `cortland --install-agent-hooks`. | Every agent shows **Not detected on this machine.** with **Install** disabled. The command prints four `not detected, skipped` lines and exits 0. |
 | 4:30–6:30 | **D. Signed-out CLI** | Run the agent CLI once without signing in (Ctrl+C at its login screen), then reopen **Preferences → Agents** and press **Install**. | The row now shows **Detected. Integration not installed.**, then **Integration installed.** and **Reinstall**. No sign-in was needed, and the CLI still asks you to log in when started. Nothing in Cortland asked for credentials. |
 | 6:30–8:30 | **E. Configured agent** | Use a signed-in agent with hooks, in a **new** session in a test repo. Ask for a one-line file edit. Open the **Agents** panel (`Ctrl+Shift+A`). | The row goes from working to done (or needs you) and shows cost and context. The changes pane opens beside the agent with the diff. Also record whether a session started *before* the hooks were installed reports live state. |
-| 8:30–10:00 | **F. Non-Omarchy** | In the prepared non-Omarchy session, launch Cortland and open **Preferences → Integrations**. | No first-launch card. Only the sections that apply are shown, or the **No Omarchy bar, Waybar, Hyprland, or xdg-terminal-exec was found on this machine.** line. Steps C–E behave the same. |
+| 8:30–10:00 | **F. Non-Omarchy** | In the prepared non-Omarchy session, launch Cortland and open **Preferences → Integrations**. | Setup works without Omarchy. Only the sections that apply are shown, or the **No Omarchy bar, Waybar, Hyprland, or xdg-terminal-exec was found on this machine.** line. Steps C–E behave the same. |
 
 Before step C, I checked the commands it uses offline, in a scratch HOME. In
 the evidence folder for queue item `qtgy9` (`.cortland/queue/reports/qtgy9/` in the main checkout), `install-agent-hooks-scratch-home.txt`
@@ -213,15 +215,6 @@ no sign-in), and `help-output.txt` has `install.sh --help` and
 - **"Detected" can mislead.** It checks for the config folder, not the
   binary. A leftover `~/.claude` from an uninstalled CLI shows as Detected,
   and a freshly installed CLI that hasn't run yet shows as not detected.
-- **The README's skill list is incomplete.** Its "Shipped skills" section
-  lists `cortland-panes` and `delegate`, but installing hooks also installs
-  `cortland-queue`.
-- **Ollama wording differs.** The PKGBUILD's `optdepends` says Ollama is for
-  "local commit messages and Session Recall titles". The README and
-  Preferences say it's for session titles.
-- **Off-Omarchy wording.** After **Make Cortland the Default Terminal**, the
-  message says "Omarchy's Super+Return now opens it", even on desktops that
-  aren't Omarchy.
 - **The README skips running the CLI once.** Its "After installing" section
   says to hook up agents but doesn't say the CLI must have run once before
   Cortland detects it.
@@ -235,15 +228,8 @@ them.
   Today both show as "Not detected".
 - Add a **Remove** button for agent hooks, matching install.sh's uninstall
   message.
-- Add a first-run hint in an empty window: "Run `claude` (or codex, pi, agy)
-  in a pane", with a link to Preferences → Agents when no integration is
-  installed.
 - Mark a session started before its hooks were installed as "restart to see
   live state" in the Agents panel.
-- Offer a first-launch card off Omarchy too, when Waybar, Hyprland or
-  `xdg-terminal-exec` is found.
-- Add a palette entry to show the first-launch card again, instead of
-  deleting `~/.local/state/cortland/integrations-offered`.
 
 ## 5. To verify on cortland.app before launch
 
@@ -259,10 +245,8 @@ now, and nothing was published.
       x86_64 only.
 - [ ] The site says agent CLIs are installed and signed into separately, and
       that agent usage is billed by the agent's provider, not by Cortland.
-- [ ] The latest version named on the site matches the newest
-      `cortland-linux` release tag (currently `v0.1.5` in the README).
-- [ ] Any screenshot of Preferences or the first-launch card matches the
-      current labels (**Integrations**, **Add to Bar**, **Make Cortland the
-      Default Terminal**, **Not now** / **Set Up…**).
+- [ ] The version on the site matches the newest Linux release tag.
+- [ ] Setup screenshots match the release, including **Get started**,
+      **Skip setup**, **Connect your agents** and the optional desktop step.
 - [ ] The site's links to the README, releases and issues resolve to
       `github.com/rodgtr1/cortland-linux`.
