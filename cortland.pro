@@ -78,6 +78,7 @@ HEADERS += \
     src/taskboard.h \
     src/queue.h \
     src/queuenext.h \
+    src/queueexplain.h \
     src/queuemodel.h \
     src/markdowntext.h \
     src/sessionstore.h \
@@ -173,6 +174,7 @@ SOURCES += \
     src/taskboard.cpp \
     src/queue.cpp \
     src/queuenext.cpp \
+    src/queueexplain.cpp \
     src/queuemodel.cpp \
     src/markdowntext.cpp \
     src/sessionstore.cpp \

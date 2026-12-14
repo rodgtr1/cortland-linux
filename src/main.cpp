@@ -707,6 +707,13 @@ int main(int argc, char* argv[]) {
                          [&] { automation.dropProofForwards(); });
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
                          [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
+                             // cortlandd's: a queue item's checks on its pinned
+                             // base, run here where its own checks ran.
+                             if (automation.forwardedBaseline(reqId, restricted, peerPid, req,
+                                                              [&daemonControl](int id, const QJsonObject& resp) {
+                                                                  daemonControl.sendForwardResponse(id, resp);
+                                                              }))
+                                 return;
                              // cortlandd's: a pane's proof commands, run here where
                              // its checks run so the two take turns (VerifyModel).
                              if (automation.forwardedProofRun(
@@ -974,11 +981,23 @@ int main(int argc, char* argv[]) {
         QObject::connect(&verifyModel, &VerifyModel::trustAnswered, &daemonControl, [&daemonControl] {
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("verify_answered")}});
         });
+        // A queue item's checks on its base run for the cortlandd that asked:
+        // with it gone (restarted, replaced), nobody waits for them, and the
+        // next removes their worktree.
+        QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &verifyModel,
+                         [&verifyModel] { verifyModel.stopBaselines(QStringLiteral("cortlandd went away")); });
+        QObject::connect(&daemonControl, &DaemonControlClient::reattached, &verifyModel,
+                         [&verifyModel] { verifyModel.stopBaselines(QStringLiteral("cortlandd went away")); });
     }
     automation.setVerifyHandler([&verifyModel](const QString& paneId, bool wait,
                                                std::function<void(const QVariantMap&)> done) {
         verifyModel.runForPane(paneId, wait, std::move(done));
     });
+    // A queue item's checks on its pinned base (verify_baseline, from cortlandd).
+    automation.setBaselineRunner([&verifyModel](const QString& paneId, const QString& dir, int through,
+                                                std::function<void(const QVariantMap&)> done) {
+        verifyModel.runBaseline(paneId, dir, through, std::move(done));
+    }, [&verifyModel](const QString& dir, const QString& why) { return verifyModel.stopBaseline(dir, why); });
     // A proof's "command" parts run as the checks do (proof.h).
     automation.setProofRunner([&verifyModel](const QString& paneId, const QString& root, const QStringList& commands,
                                              int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,

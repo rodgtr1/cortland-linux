@@ -5,6 +5,7 @@
 #include "../src/pathutil.h"
 #include "../src/proof.h"
 #include "../src/queuenext.h"
+#include "../src/queueexplain.h"
 #include "barstatus.h"
 #include "ipcclient.h"
 #if __has_include("cortland_build_id.h")
@@ -459,6 +460,55 @@ QJsonObject queueRequest(QStringList args) {
         }
         return r;
     }
+    // Why its checks came to what they did, and what to do next: the same
+    // checks_explain the queue panel shows (queueexplain.h), as text, or
+    // with --json the object itself.
+    if (sub == "why") {
+        r["action"] = "queue_show";
+        needId("an item id");
+        for (int i = 2; i < args.size(); ++i)
+            if (args[i] != "--json") throw CliError{"queue why supports only --json"};
+        return r;
+    }
+    if (sub == "recheck") {
+        r["action"] = "queue_recheck";
+        needId("an item id");
+        if (args.size() > 2) throw CliError{"queue recheck takes one id"};
+        return r;
+    }
+    // Update onto its base branch and recheck: only what `queue why` offers,
+    // with the commits it showed (--expect-head, --expect-onto); without
+    // them, those it shows now, read first.
+    if (sub == "update") {
+        r["action"] = "queue_update_base";
+        needId("an item id");
+        for (int i = 2; i < args.size(); ++i) {
+            if ((args[i] == "--expect-head" || args[i] == "--expect-onto") && i + 1 < args.size()) {
+                const QString key = args[i] == "--expect-head" ? QStringLiteral("expect_head") : QStringLiteral("expect_onto");
+                r[key] = args[i + 1];
+                ++i;
+            } else
+                throw CliError{"queue update supports only --expect-head <commit> and --expect-onto <commit>"};
+        }
+        if (!r.contains("expect_head") || !r.contains("expect_onto")) {
+            QJsonObject show{{"action", "queue_show"}, {"id", r.value("id")}, {"cwd", r.value("cwd")}};
+            if (r.contains("repo")) show["repo"] = r.value("repo");
+            const auto res = ipc::send(show);
+            if (!res || !res->value("ok").toBool())
+                throw CliError{res ? res->value("error").toString() : QStringLiteral("Cortland is not responding")};
+            const QJsonObject e =
+                res->value("result").toObject().value("item").toObject().value("checks_explain").toObject();
+            const QJsonObject u = e.value("update").toObject();
+            if (!u.value("offered").toBool())
+                throw CliError{QStringLiteral("No update is offered for %1: %2 (cortland-ctl queue why %1)")
+                                   .arg(r.value("id").toString(), e.value("headline").toString())};
+            if (!u.value("enabled").toBool())
+                throw CliError{QStringLiteral("%1 can't be updated now: %2").arg(r.value("id").toString(), u.value("why_not").toString())};
+            if (!r.contains("expect_head")) r["expect_head"] = u.value("expect_head");
+            if (!r.contains("expect_onto")) r["expect_onto"] = u.value("expect_onto");
+        }
+        return r;
+    }
     if (sub == "retry") {
         r["action"] = "queue_retry";
         needId("an item id");
@@ -576,7 +626,7 @@ QJsonObject queueRequest(QStringList args) {
         r["action"] = "queue_" + sub;
         return r;
     }
-    throw CliError{"queue requires a subcommand: add | propose | proposal | list | show | ready | accept | send-back | decide | retry | "
+    throw CliError{"queue requires a subcommand: add | propose | proposal | list | show | why | recheck | update | ready | accept | send-back | decide | retry | "
                    "resume | drop | order | new | start | stop | status | verdict | answer | escalate | overrule | draft | "
                    "set-lead"};
 }
@@ -827,6 +877,12 @@ QJsonObject makeRequest(const QStringList& args) {
                       what each stack's (or loose item's) accepted work still needs: its PR,
                       what remains, why, and the one next step (text; --json: the views
                       with their `next`)
+  queue why <id> [--json] why its checks came to what they did (wait and run time, each failure's class,
+                      the attempt) and what to do next: what the queue panel says
+  queue recheck <id>      in review: run its checks again as its worktree is (clean only)
+  queue update <id> [--expect-head <commit> --expect-onto <commit>]
+                      when queue why offers it: update its branch onto its base branch (rebase, nothing
+                      uncommitted, stopped with nothing changed on a conflict or if either moved), then recheck
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
   queue decide <id>       while the agent reviews it: stop the reviewer, and the item is yours
   queue resume <id>       yours: an item in review or blocked whose worker's session is gone: its
@@ -1154,6 +1210,22 @@ int main(int argc, char** argv) {
         } else if (a1 == "list") printJson(result.value("items").isArray() ? result.value("items") : QJsonValue(QJsonArray()));
         else if (a1 == "new") printLine(result.value("file").toString());
         else if (a1 == "show") printJson(result.value("item"));
+        else if (a1 == "why") {
+            const QJsonObject item = result.value("item").toObject();
+            const QJsonObject e = item.value("checks_explain").toObject();
+            if (args.contains("--json")) printJson(e);
+            else if (e.isEmpty())
+                printLine(QStringLiteral("%1 · Not checked yet").arg(item.value("id").toString()));
+            else
+                fputs(queue::checksExplainText(item.value("id").toString(), e).toUtf8().constData(), stdout);
+        } else if (a1 == "update" && result.contains("head_after")) {
+            printLine(QStringLiteral("%1 updated onto %2: its branch is at %3 (was %4); its checks run again (cortland-ctl "
+                                     "queue why %1).")
+                          .arg(result.value("id").toString(), result.value("base_commit").toString().left(12),
+                               result.value("head_after").toString().left(12), result.value("head_before").toString().left(12)));
+        } else if (a1 == "recheck") {
+            printLine(QStringLiteral("%1's checks run again (cortland-ctl queue why %1).").arg(result.value("id").toString()));
+        }
         else printJson(result);
         if (result.contains("errors"))
             for (const QJsonValue& e : result.value("errors").toArray()) warn(e.toString());

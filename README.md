@@ -231,8 +231,40 @@ commands = [
 - **Agents can run them too:** `cortland-ctl verify --wait` prints the results
   as JSON and exits 1 when a check fails.
 
-Each command has `timeout_seconds` (600 by default). Panes on a remote host
+Each command has `timeout_seconds` (600 by default). A command that waits for
+another build in the same checkout (this repository's `bin/build` and
+`bin/test` share `build/.lock`) can say so on `CORTLAND_LOCK_FD`
+(`bin/checkout-lock` shows how; see `docs/protocol.md`): the wait shows on the
+check, doesn't count against its timeout, and is bounded by
+`lock_wait_seconds` (1800 by default). A check that gives up waiting is shown
+as **lock busy** and isn't sent to the agent to fix. Panes on a remote host
 don't run checks; workers there with no pane do.
+
+A command can say how to replay a failing test on its own, to tell a flaky
+test from a real failure:
+
+```toml
+commands = [{ name = "daemon", run = "bin/test daemon", tests = "qtest",
+              replay = "cd build/daemon-tests && ./daemon_tests \"${CORTLAND_REPLAY_TEST##*::}\"" }]
+```
+
+`tests` is the output format failing tests are read in (`qtest`: QtTest's
+`FAIL!  : Class::function()` lines, named `Class::function`; QtTest itself
+takes the function alone, hence `##*::`). When the command fails with exactly one
+such test, `replay` runs once, in the same sandbox, environment, timeout and
+lock budget, with the test's name in `CORTLAND_REPLAY_TEST` (a plain
+identifier, never put into the command line; nothing else from the output is
+used). If it passes, the check is a **suspected intermittent** failure: it
+still failed, and it isn't sent to the agent to fix. Otherwise each failed
+check says why it wasn't replayed. Each run also records what it ran on: the
+commit, the working tree before and after (a run whose files changed under it
+is stale, never a pass, and sent nowhere), and fingerprints of the commands and environment.
+Output is kept with secrets masked.
+
+A queue item's failing checks are also run on the commit its branch started
+from, in a throwaway worktree, the same way: only a test that passes there is
+sent back to its worker; one that fails there too, or that can't be compared,
+is left for you (docs/queue.md, "The base").
 
 ## Proof
 

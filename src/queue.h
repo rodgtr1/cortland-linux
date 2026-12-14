@@ -41,6 +41,7 @@ enum class Event {
     DependencyChanged,  // started → stale (a dependency was retried or dropped)
     Drop,               // any → dropped
     Resume,             // review | blocked → running (its gone worker resumed in its conversation)
+    Recheck,            // review → checking (you run its checks again, or after updating it onto its base)
 };
 
 QString eventName(Event e);
@@ -89,6 +90,11 @@ struct Item {
     QString workerId;
     QString branch;
     QString base;
+    // base_commit: the commit `base` had when the branch was made from it,
+    // pinned then (or, for a branch that was there already, where it left
+    // `base`): what the item's checks compare against, whatever `base`
+    // becomes later. Cleared by a retry, which pins it again.
+    QString baseCommit;
     QString worktree;
     QString started;
     QString reported;
@@ -190,6 +196,9 @@ struct Item {
     // starts it at 0; time in checks, review or blocked never counts.
     QString runningSince;  // running_since
     qint64 ranSecs = 0;    // ran_secs
+    // How long its last checks waited for the repository's heavy-check
+    // permit (CheckGate) before they started, in ms (checks_wait_ms).
+    qint64 checksWaitMs = 0;
     // The limit it was stopped at ("3h") when its run timed out: a pause,
     // so Resume carries it on in the same conversation (cleared by a new run).
     QString timedOut;  // timed_out
@@ -351,7 +360,15 @@ struct Pick {
     Base base;
     QHash<QString, QString> waiting;
 };
-Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch);
+//
+// A checking item whose checks wait for the repository's heavy-check permit
+// (CheckGate; its id in `waitingChecks`) holds no slot: its worker has
+// nothing to do until they run, and the next item's worker can get on
+// meanwhile. Once its checks start it holds one again.
+Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch,
+              const QSet<QString>& waitingChecks = {});
+// The items holding a slot, as pickNext counts them.
+int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks = {});
 // Pick-next's rule for every ready item, slots aside: why each one that
 // couldn't start now waits (dependencies not met, or no base yet). A ready
 // item not in it would start if the runner were on with a free slot: what a
@@ -451,6 +468,131 @@ QString workerDoneWhen(const Item& item);
 
 // The failure sent back to the worker on its automatic round.
 QString failureMessage(const QString& checksDetail, const QString& outputTail);
+
+// What the checks' results (cortland-ctl verify's `checks`) say, split by
+// whose they are: `failed` (failed or timed out running) the worker's to
+// fix, `waited` (gave up waiting for a lock: a busy checkout) not; `tail`
+// the failed ones' output. Each entry is a line of checks_detail.
+struct ChecksOutcome {
+    QStringList failed;
+    QStringList waited;
+    // Failed, but the one failing test passed when replayed alone (verify's
+    // `intermittent`): a suspected intermittent failure. Never a pass, and
+    // not the worker's to fix: the review's and yours to see.
+    QStringList intermittent;
+    QString tail;  // of `failed` only: what the worker is shown
+    // Nothing for the worker, though they didn't pass: the item is yours.
+    bool onlyWaited() const { return failed.isEmpty() && !waited.isEmpty() && intermittent.isEmpty(); }
+    bool nothingToFix() const { return failed.isEmpty() && (!waited.isEmpty() || !intermittent.isEmpty()); }
+};
+ChecksOutcome checksOutcome(const QJsonArray& checks);
+
+// ---- Check attempts: every run of an item's checks, kept ----
+//
+// Each time an item's checks end (passed, failed, couldn't run, or stale),
+// one line of JSON is added to reports/<id>.attempts.jsonl, beside its
+// report and outside its evidence folder (which its worker's sandbox can
+// write). Nothing rewrites an attempt; a retry, a restart or a refresh adds
+// to them. They carry what the result is for (verify's evidence: the commit
+// and working tree, the commands' and environment's fingerprints, never an
+// environment value), the pinned base commit, and each check's command,
+// exit kind, failing tests, replay and output, bounded (kAttemptOutputBytes)
+// and already masked for secrets by verify.
+constexpr int kMaxAttempts = 200;
+constexpr int kAttemptOutputBytes = 16 * 1024;
+QString attemptsPath(const QString& queueDir, const QString& id);
+// One attempt from the checks' answer (verify_run's {ok, error, result});
+// `outcome` is how the runner took it: "pass", "fail", "intermittent",
+// "waited", "stale", "couldnt_run", "none".
+QJsonObject checkAttempt(const Item& item, const QJsonObject& response, qint64 waitedMs, const QString& outcome);
+// Adds it as the next attempt (its "n"). Past kMaxAttempts, the oldest go,
+// the first one always kept. False, with `error`, when it couldn't be written.
+bool appendAttempt(const QString& queueDir, const QString& id, QJsonObject attempt, QString* error = nullptr);
+// Every attempt kept, oldest first; lines that don't parse are skipped.
+QList<QJsonObject> loadAttempts(const QString& queueDir, const QString& id);
+// The last attempt kept ({} for none), and how many there are, read without
+// parsing every line (queue_list's checks_explain).
+QJsonObject lastAttempt(const QString& queueDir, const QString& id, int* count = nullptr);
+
+// Updates of an item onto its base branch (queue_update_base), each kept as
+// a line of reports/<id>.base-updates.jsonl: {at, by, branch, from, onto,
+// head_before, head_after?, outcome ("updated" | "conflict"), why?,
+// files?}; a refusal changes nothing and isn't kept. Never rewritten.
+QString baseUpdatesPath(const QString& queueDir, const QString& id);
+bool appendBaseUpdate(const QString& queueDir, const QString& id, const QJsonObject& entry, QString* error = nullptr);
+QJsonArray loadBaseUpdates(const QString& queueDir, const QString& id);
+// ---- Comparing failures with the pinned base (docs/queue.md, "The base") ----
+//
+// Checks that fail in a way the worker could fix are run again on the item's
+// pinned base commit (Item::baseCommit, never where its base branch is now),
+// in a disposable detached worktree, with the same commands, environment,
+// sandbox and heavy-check permit. Each failing test (or check, when its tests
+// can't be read) then gets a class:
+//   regression    fails here, and the base ran it and it passed there
+//   baseline      fails on the base too
+//   intermittent  failed in the run and passed alone (verify's replay)
+//   environment   never finished: gave up waiting for a lock, or was stopped
+//   unknown       nothing to compare it with (why says what was missing)
+// Only regressions go to the worker in an automatic round; everything else
+// is kept for the review and you.
+struct FailureVerdict {
+    QString check;  // the check's name
+    QString test;   // the failing test; empty: the check as a whole
+    QString kind;   // regression, baseline, intermittent, environment, unknown
+    QString why;
+    QString label() const { return test.isEmpty() ? check : check + QStringLiteral(": ") + test; }
+};
+struct BaseComparison {
+    // "compared" (the base ran now), "reused" (a stored base result for the
+    // same inputs), "unknown" (it couldn't be compared: `why`).
+    QString state;
+    QString commit;  // the pinned base commit
+    QString why;
+    QList<FailureVerdict> failures;
+    QJsonObject base;  // the base's result as kept (evidence, checks), when it ran or was reused
+    QStringList labels(const QString& kind) const;
+    bool hasRegression() const { return !labels(QStringLiteral("regression")).isEmpty(); }
+    // "1 new, 2 fail on the base too, 1 unknown (why)": for the item's reason.
+    QString summary() const;
+    QJsonObject toJson() const;
+};
+// How many of the checks, in order, the base must run: through the last one
+// that failed in a way the worker could fix (failed or timed out, not a
+// suspected intermittent failure). 0: none did, and nothing is compared.
+int baselineThrough(const QJsonArray& checks);
+// Why the item's own result can't be compared with any base: no pinned base
+// commit, or its checks ran with uncommitted changes in its worktree (dirty
+// inputs: not the commit). Empty when it can.
+QString baselineRefusal(const Item& it, const QJsonObject& evidence);
+// Why the base's answer (verify_baseline's {ok, error, result}) can't stand
+// for `baseCommit` with the item's inputs: it couldn't run, its checkout
+// wasn't that commit or wasn't clean or changed while it ran, its commands
+// or environment differ from the item's (`itemEvidence`), or it stopped
+// before `through` checks. Empty when it can.
+QString baselineIncomparable(const QJsonObject& itemEvidence, const QJsonObject& baseResponse,
+                             const QString& baseCommit, int through);
+// Each failing test of the item's checks, classed against the base's checks
+// (`baseResult`, verify_baseline's result). `unknownWhy` set: nothing was
+// compared, and every failure the base could have explained is unknown.
+BaseComparison compareWithBase(const QJsonArray& itemChecks, const QJsonObject& baseResult, const QString& baseCommit,
+                               const QString& unknownWhy = {});
+// What the worker is told: each regression, and its checks' output, only the
+// lines of the regressions' tests where a check also failed otherwise.
+QString regressionDetail(const BaseComparison& c);
+QString regressionTail(const QJsonArray& itemChecks, const BaseComparison& c);
+// Base results kept for reuse, by what they depend on: the commit, the
+// checks' commands and limits (verify's config fingerprint), the environment
+// fingerprint and whether they ran sandboxed. Kept only when comparable.
+QString baselineKey(const QString& baseCommit, const QString& config, const QString& environment, bool sandboxed);
+QString baselineCachePath(const QString& queueDir, const QString& key);
+// The kept result for `key` that ran at least `through` checks.
+std::optional<QJsonObject> loadBaseline(const QString& queueDir, const QString& key, int through);
+bool saveBaseline(const QString& queueDir, const QString& key, int through, const QJsonObject& result,
+                  QString* error = nullptr);
+// Where the disposable base worktrees go (<queue>/baseline-runs/), each
+// removed when its comparison ends, and all of them when cortlandd starts.
+QString baselineRunsDir(const QString& queueDir);
+
 // What a report with uncommitted changes gets back instead of its checks.
 QString uncommittedMessage(const QStringList& files);
 // The uncommitted files in a line (the first few, then how many more).
@@ -539,12 +681,17 @@ QStringList followupsOf(const Item& item, const Lookup& lookup);
 
 // ---- Stack ready (docs/queue.md, "Stack ready") ----
 
-// A stack's review as a whole, once every phase is accepted: the branch for
-// one PR (the newest accepted item's, which holds every phase before it),
-// what it goes onto, and its fix items. Open fix items don't hold it back:
-// they're listed as open, and aren't on `branch` until they're accepted.
+// A stack's review as a whole, once every phase and every fix is accepted:
+// the branch for one PR (the newest accepted item's, which holds every phase
+// before it), what it goes onto, and its fix items. Every fix not dropped
+// holds it back, a draft nobody marked ready included: with every phase
+// accepted and a fix still open the stack is `held`, never ready. A held
+// stack still has its branch, commits and PR filled in, to show its
+// progress; nothing may be published from it.
 struct StackReady {
-    bool ready = false;      // every phase and every fix in line done (draft fixes may be open), with a branch
+    bool ready = false;      // every phase and every fix (not dropped) done, with a branch
+    bool held = false;       // every phase done, with a branch, but a fix still open
+    QStringList pendingDrafts;  // open fixes that are drafts: yours to mark ready or drop
     QString branch;          // the newest done item's branch, in the stack's order
     QString base;            // what its first phase started from (else the default branch)
     QStringList phases;      // its phases (not fixes, not dropped), in order
@@ -611,10 +758,11 @@ PrOnto prOnto(const QString& base, const QString& defaultBranch, const BaseOwner
 // blank" consequence.
 QString ghFailure(const QString& output);
 
-// queue_list's stacks[].ready: {branch, base, dismissed, open_fixes,
+// queue_list's stacks[].ready (stacks[].held for a held stack, `held`
+// true): {branch, base, dismissed, open_fixes, held,
 // phases: [{id, title, label ("1 · title"), branch, verdict, verdict_label,
 // verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,
-// from_review, open}], uncommitted: [{id, label ("Phase 2 · title" or
+// from_review, open, and on a held stack's pending draft: pending, reason}], uncommitted: [{id, label ("Phase 2 · title" or
 // "Fix · title")}]}: uncommitted lists each phase and fix whose worktree was
 // left on accept with changes never committed, so not on `branch`. With a
 // PR opened from the card: pr_url, pr_number, pr_current (it has `branch`).
@@ -738,7 +886,11 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //   needs:  stacks ready for a PR (stacks[].ready, not dismissed or merged), then review,
 //           blocked and stale items, as cards {id, title, kind, role, where, meta,
 //           signoff? (the reviewer's sign-off or feedback, once it gave a verdict)}; a
-//           stack's card has role stack_ready, id and stack its id, and its `ready`
+//           stack's card has role stack_ready, id and stack its id, and its `ready`.
+//           A stack held by draft fixes (stacks[].held with a pending fix) gets,
+//           after them, a card of role stack_held: id and stack its id, `held`, and
+//           `drafts` [{id, title, fix_of, reason, from_review, station}], each to
+//           Mark ready or drop; counts.stack_held is how many drafts that is
 //   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
 //   loose:  items in no stack, not done or dropped, as stations
 //   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
@@ -748,7 +900,7 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           {kind: "stack", stack, title, finished, done, dropped, total, branch, pr, stations}
 //           (each phase a station, dropped ones too, with its fixes) or
 //           {kind: "item", id, title, finished, branch, pr, stations: [its station]}
-//   counts: {review, reviewing, blocked, stale, running, open, stack_ready, past}
+//   counts: {review, reviewing, blocked, stale, running, open, stack_ready, stack_held, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
 // a stack's stations carry their fix items as `fixes`. `nowMs` is for a
@@ -841,6 +993,9 @@ int backgroundShells(const QString& screen);
 // [queue] idle_timeout in seconds ("15m", as lead_timeout); 0 when it's off
 // ("0", "off"). Anything else that isn't a duration means 15m.
 qint64 idleTimeoutSeconds(const QString& text);
+// [queue] check_wait in seconds (CheckGate's bound); 0 when it's off. Anything
+// else that isn't a duration means 1h.
+qint64 checkWaitSeconds(const QString& text);
 // One worker's idle clock. Its turn ended without a report (and nothing
 // else, a limit or a denial, took the item): the clock starts. Working
 // again, a report, a question or its exit clears it. Once it has been idle
@@ -1038,5 +1193,109 @@ bool agentMay(const QString& action);
 // workspace's .git. The repository the workspace is in (its main checkout's
 // root, canonical), or empty with `why` set.
 QString sandboxedRoot(const QString& workspace, QString* why = nullptr);
+
+// --- Heavy checks across worktrees ---------------------------------------------------
+//
+// A repository's checks (build and test suites) are heavy, and its linked
+// worktrees share one machine: cortlandd lets `limit` of them run at once
+// per repository (1 by default), however many workers the queue runs. The
+// rest wait their turn in the order they asked.
+//
+// The repository a checkout belongs to, as one identity for all of its
+// worktrees: the main checkout's root, canonical. A linked worktree's .git
+// file names its gitdir (<main>/.git/worktrees/<name>), whose commondir
+// leads to the main .git. Without git files to read, the path itself
+// (canonical when it exists).
+QString repositoryIdentity(const QString& checkout);
+// The checkout `dir` is in: the nearest folder up from it with a .git (a
+// directory, or a linked worktree's file). Reads files only, no git; empty
+// when there's none.
+QString checkoutOf(const QString& dir);
+
+// The permits, by repository. Pure: time comes in as ms; cortlandd owns the
+// clock, the commands and the callers.
+//
+//  - One writer per worktree: a worktree has at most one ticket at a time,
+//    waiting or granted. Asking again for a worktree with a waiting ticket
+//    joins that ticket (the checks run once, for both). Asking for one whose
+//    ticket is granted joins it too when `joinRunning` (cortland-ctl verify
+//    joins checks in progress, as it always has); otherwise it waits for a
+//    fresh ticket, after that run, so a report never takes results that
+//    started before it.
+//  - Fair: waiting tickets are granted in the order they were made, per
+//    repository; a worktree whose earlier ticket still holds a permit is
+//    passed over until it lets go (only when limit > 1).
+//  - Bounded: a ticket that waits longer than maxWaitMs is given up
+//    (expire): its callers hear why; nothing ran.
+//  - No leaked permits: leave() ends a ticket in any state, once; ending a
+//    granted one grants the next. Unknown or ended tickets are ignored.
+class CheckGate {
+public:
+    struct Ticket {
+        quint64 id = 0;
+        QString repo;
+        QString worktree;
+        QString label;       // who asked first (an item id, a pane's name)
+        qint64 askedMs = 0;
+        qint64 grantedMs = -1;  // -1: waiting
+        bool granted() const { return grantedMs >= 0; }
+    };
+    struct Enter {
+        quint64 ticket = 0;
+        bool granted = false;  // holds a permit now (new, or joined a granted one)
+        bool joined = false;   // an existing ticket
+    };
+    // Per repository, since this gate was made.
+    struct Stats {
+        int active = 0;
+        int waiting = 0;
+        int peak = 0;        // most permits held at once
+        int granted = 0;     // tickets granted
+        int expired = 0;     // gave up waiting
+        int cancelled = 0;   // left while waiting
+        qint64 totalWaitMs = 0;  // of granted tickets
+        qint64 longestWaitMs = 0;
+    };
+
+    explicit CheckGate(int limit = 1, qint64 maxWaitMs = 3600 * 1000) : m_limit(qMax(1, limit)), m_maxWaitMs(maxWaitMs) {}
+    void setLimit(int limit) { m_limit = qMax(1, limit); }
+    int limit() const { return m_limit; }
+    void setMaxWaitMs(qint64 ms) { m_maxWaitMs = ms; }
+    qint64 maxWaitMs() const { return m_maxWaitMs; }
+
+    Enter enter(const QString& repo, const QString& worktree, const QString& label, bool joinRunning, qint64 nowMs);
+    // Ends a ticket (a granted one's checks ended, or a waiting one's callers
+    // went). The tickets granted because of it, in order.
+    QList<quint64> leave(quint64 ticket, qint64 nowMs);
+    // Gives up tickets that have waited past maxWaitMs (`expired`, in order)
+    // and grants what that frees, if anything (returned).
+    QList<quint64> expire(qint64 nowMs, QList<quint64>* expired);
+    // A raised limit: grants what it lets through.
+    QList<quint64> regrant(qint64 nowMs);
+
+    std::optional<Ticket> ticket(quint64 id) const;
+    // A worktree's ticket (0 for none).
+    quint64 ticketFor(const QString& worktree) const;
+    // Why a waiting ticket waits, for the panel and queue status: who holds
+    // the permit and where it stands in line. Empty unless it waits.
+    QString reason(quint64 ticket, qint64 nowMs) const;
+    // 1-based place in its repository's line; 0 unless waiting.
+    int position(quint64 ticket) const;
+    // When the next waiting ticket gives up (ms), or -1 when nothing waits.
+    qint64 nextDeadline() const;
+    Stats stats(const QString& repo) const;
+    QStringList repos() const;
+    QList<Ticket> tickets(const QString& repo) const;  // granted first, then waiting in order
+
+private:
+    QList<quint64> grant(const QString& repo, qint64 nowMs);
+    int m_limit;
+    qint64 m_maxWaitMs;
+    quint64 m_next = 0;
+    QHash<quint64, Ticket> m_tickets;
+    QHash<QString, QList<quint64>> m_lines;  // per repo: waiting tickets in order
+    QHash<QString, QList<quint64>> m_holders;  // per repo: granted tickets
+    QHash<QString, Stats> m_stats;
+};
 
 }  // namespace queue

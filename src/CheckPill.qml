@@ -34,7 +34,7 @@ Rectangle {
         switch (s) {
         case "passed": return appTheme.success
         case "failed": case "timedOut": return appTheme.error
-        case "running": return appTheme.warning
+        case "running": case "waitTimedOut": return appTheme.warning
         default: return appTheme.overlay0
         }
     }
@@ -42,6 +42,7 @@ Rectangle {
         switch (s) {
         case "passed": return "✓"
         case "failed": case "timedOut": return "✗"
+        case "waitTimedOut": return "!"
         case "running": return "●"
         case "queued": return "○"
         default: return "–"
@@ -49,6 +50,9 @@ Rectangle {
     }
     function duration(c) {
         if (c.state === "timedOut") return qsTr("timed out")
+        // Behind another build: the wait isn't the command's run time.
+        if (c.state === "waitTimedOut") return qsTr("lock busy")
+        if (c.state === "running" && c.waiting) return qsTr("waiting for %1").arg(c.lockName || qsTr("a lock"))
         if (c.state !== "passed" && c.state !== "failed") return ""
         const ms = c.durationMs || 0
         return ms < 10000 ? qsTr("%1s").arg((ms / 1000).toFixed(1))
@@ -56,7 +60,7 @@ Rectangle {
              : qsTr("%1m %2s").arg(Math.floor(ms / 60000)).arg(Math.round(ms / 1000) % 60)
     }
 
-    readonly property bool tinted: checkState === "passed" || checkState === "failed" || checkState === "timedOut" || checkState === "running"
+    readonly property bool tinted: checkState === "passed" || checkState === "failed" || checkState === "timedOut" || checkState === "waitTimedOut" || checkState === "running"
     readonly property real tintAlpha: open ? 0.34 : interactive && hover.hovered ? 0.28 : 0.18
 
     implicitWidth: content.implicitWidth + Math.round(fontSize * 1.6)

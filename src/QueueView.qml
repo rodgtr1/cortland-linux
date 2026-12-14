@@ -83,7 +83,7 @@ Rectangle {
 
     function tone(role) {
         if (role === "done") return cDone
-        if (role === "review" || role === "stack_ready") return cNeeds
+        if (role === "review" || role === "stack_ready" || role === "stack_held") return cNeeds
         if (role === "blocked" || role === "stale") return cBlocked
         if (role === "running") return cRunning
         return cSub
@@ -539,11 +539,21 @@ Rectangle {
         return ""
     }
     // The checks' result in a line, and its tone.
+    // A pass or failure that isn't cleared (a pass on an earlier commit,
+    // a failure) says why, as cortland-ctl queue why does (queueexplain.h).
+    function checksUnclear(item) {
+        const c = (item && item.checks) || ""
+        const e = item && item.checks_explain
+        return (c === "pass" || c === "fail") && !!e && !e.cleared && !!e.headline
+    }
     function checksLine(item) {
         const c = (item && item.checks) || ""
+        if (checksUnclear(item)) return item.checks_explain.headline
         if (c === "pass") return qsTr("All checks pass.")
         if (c === "none") return qsTr("No checks in this repo.")
         if (!c) return qsTr("Not checked yet.")
+        // Why, in the words cortland-ctl queue why uses (queueexplain.h).
+        if (item.checks_explain && item.checks_explain.headline) return item.checks_explain.headline
         return item.checks_detail || qsTr("Checks failed.")
     }
     // The agent review in a line (docs/queue.md, "The reviewer"):
@@ -552,7 +562,8 @@ Rectangle {
     function reviewLine(item) {
         if (!item) return ""
         const c = item.checks || ""
-        const head = c === "pass" ? qsTr("Checks passed") : c === "none" ? qsTr("No checks") : ""
+        const head = checksUnclear(item) ? item.checks_explain.headline
+                   : c === "pass" ? qsTr("Checks passed") : c === "none" ? qsTr("No checks") : ""
         let tail = ""
         if (item.agent_review === "reviewing")
             tail = item.review_model ? qsTr("agent (%1) reviewing\u2026").arg(item.review_model) : qsTr("agent reviewing\u2026")
@@ -648,6 +659,8 @@ Rectangle {
     }
     function checksTone(item) {
         const c = (item && item.checks) || ""
+        // A pass that isn't cleared is never green.
+        if (c === "pass" && checksUnclear(item)) return cNeeds
         return c === "pass" ? cDone : c === "fail" ? cDanger : cSub
     }
 
@@ -1229,6 +1242,8 @@ Rectangle {
                         text: {
                             const c = view.counts, parts = []
                             if (c.stack_ready) parts.push(qsTr("%1 ready for a PR").arg(c.stack_ready))
+                            if (c.stack_held) parts.push(c.stack_held === 1 ? qsTr("1 draft fix to decide")
+                                                                            : qsTr("%1 draft fixes to decide").arg(c.stack_held))
                             if (c.review) parts.push(qsTr("%1 to review").arg(c.review))
                             if (c.blocked) parts.push(qsTr("%1 blocked").arg(c.blocked))
                             if (c.stale) parts.push(qsTr("%1 stale").arg(c.stale))
@@ -1267,7 +1282,7 @@ Rectangle {
                             border.color: view.selected === n.id ? t : view.cLine
                             // A review card opens the review box; the rest, the drawer.
                             function open() {
-                                if (n.role === "stack_ready") return
+                                if (n.role === "stack_ready" || n.role === "stack_held") return
                                 if (n.role === "review") view.openReview(n.id)
                                 else view.select(n.id)
                             }
@@ -1324,6 +1339,23 @@ Rectangle {
                                     color: view.cSub
                                     wrapMode: Text.WordWrap
                                     maximumLineCount: 3
+                                    elide: Text.ElideRight
+                                    lineHeight: 1.15
+                                    font.pixelSize: view.px(12)
+                                }
+                                // Checks not cleared (failing, or a pass on an earlier
+                                // commit): why, and the one next step, as the drawer
+                                // and cortland-ctl queue why say them.
+                                Text {
+                                    objectName: "queueNeedsChecksWhy:" + card.n.id
+                                    readonly property var e: card.n.checks_explain || null
+                                    width: parent.width
+                                    visible: !!e && !e.cleared
+                                    text: !e ? "" : (e.reason || "") + ((e.next || {}).action && e.next.action !== "none"
+                                                    ? "\n" + qsTr("Next: %1").arg(e.next.label || e.next.text) : "")
+                                    color: view.cText
+                                    wrapMode: Text.WordWrap
+                                    maximumLineCount: 4
                                     elide: Text.ElideRight
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)
@@ -1476,6 +1508,112 @@ Rectangle {
                                             }
                                             HoverHandler { cursorShape: Qt.PointingHandCursor }
                                             Tap { onTapped: view.select(leftLine.modelData.id) }
+                                        }
+                                    }
+                                }
+                                // Stack not ready: every phase accepted, held by draft
+                                // fixes nobody marked ready. Its phases, PR and evidence
+                                // show; each draft has its id, why it holds the stack,
+                                // and Mark ready or Drop (a second click drops it).
+                                // Nothing here publishes.
+                                Column {
+                                    id: heldCol
+                                    objectName: "queueStackHeld:" + card.n.id
+                                    visible: card.n.role === "stack_held"
+                                    readonly property var h: card.n.held || ({})
+                                    property string confirmDrop: ""
+                                    Timer { id: heldDropLapse; interval: 4000; onTriggered: heldCol.confirmDrop = "" }
+                                    width: parent.width
+                                    spacing: view.px(6)
+                                    Text {
+                                        objectName: "queueStackHeldWhy:" + card.n.id
+                                        width: parent.width
+                                        text: qsTr("Not ready for a PR: every fix is accepted or dropped first. Open PR and Push to PR wait until then.")
+                                        color: view.cText
+                                        wrapMode: Text.WordWrap
+                                        font.pixelSize: view.px(12)
+                                    }
+                                    Text {
+                                        objectName: "queueStackHeldPr:" + card.n.id
+                                        width: parent.width
+                                        visible: !!heldCol.h.pr_url
+                                        text: qsTr("%1 is open, unchanged until then")
+                                              .arg(heldCol.h.pr_number ? qsTr("PR #%1").arg(heldCol.h.pr_number) : qsTr("Its PR"))
+                                        color: view.cSub
+                                        wrapMode: Text.WordWrap
+                                        font.pixelSize: view.px(12)
+                                        font.weight: Font.Medium
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                        Tap { onTapped: Qt.openUrlExternally(heldCol.h.pr_url) }
+                                    }
+                                    Repeater {
+                                        model: card.n.role === "stack_held" ? (heldCol.h.phases || []) : []
+                                        delegate: Text {
+                                            required property var modelData
+                                            objectName: "queueStackHeldPhase:" + modelData.id
+                                            width: parent.width
+                                            text: view.phaseLine(modelData)
+                                            color: view.cSub
+                                            elide: Text.ElideRight
+                                            font.pixelSize: view.px(12)
+                                        }
+                                    }
+                                    Repeater {
+                                        model: card.n.role === "stack_held" ? (card.n.drafts || []) : []
+                                        delegate: Column {
+                                            id: draftRow
+                                            required property var modelData
+                                            objectName: "queueStackHeldDraft:" + modelData.id
+                                            width: parent.width
+                                            spacing: view.px(4)
+                                            topPadding: view.px(4)
+                                            Text {
+                                                objectName: "queueStackHeldTitle:" + draftRow.modelData.id
+                                                width: parent.width
+                                                // Its id, then its title ("Fix: …" once).
+                                                text: draftRow.modelData.id + " · " + (/^fix\b/i.test(draftRow.modelData.title || "")
+                                                      ? draftRow.modelData.title : qsTr("Fix: %1").arg(draftRow.modelData.title))
+                                                color: view.cNeeds
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: view.px(12)
+                                                font.weight: Font.Medium
+                                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                Tap { onTapped: view.select(draftRow.modelData.id) }
+                                            }
+                                            Text {
+                                                objectName: "queueStackHeldReason:" + draftRow.modelData.id
+                                                width: parent.width
+                                                text: draftRow.modelData.reason || ""
+                                                color: view.cSub
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: view.px(12)
+                                            }
+                                            Flow {
+                                                width: parent.width
+                                                spacing: view.px(8)
+                                                QueueButton {
+                                                    objectName: "queueStackHeldReady:" + draftRow.modelData.id
+                                                    qv: view
+                                                    text: qsTr("Mark ready"); primary: true; size: 32
+                                                    onClicked: view.markReady(draftRow.modelData.id)
+                                                }
+                                                QueueButton {
+                                                    objectName: "queueStackHeldDrop:" + draftRow.modelData.id
+                                                    qv: view
+                                                    readonly property bool confirming: heldCol.confirmDrop === draftRow.modelData.id
+                                                    text: confirming ? qsTr("Click again to drop") : qsTr("Drop")
+                                                    primary: confirming; fill: view.cDanger; size: 32
+                                                    onClicked: {
+                                                        if (!confirming) {
+                                                            heldCol.confirmDrop = draftRow.modelData.id
+                                                            heldDropLapse.restart()
+                                                            return
+                                                        }
+                                                        heldCol.confirmDrop = ""
+                                                        view.act("queue_drop", draftRow.modelData.id)
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

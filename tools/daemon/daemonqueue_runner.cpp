@@ -131,6 +131,25 @@ void DaemonServer::queuePrune(const QString& root) {
 
 void DaemonServer::queueRecoverReviews(const QString& root) {
     const QString qdir = queue::queueDir(root);
+    // Items an earlier cortlandd left checking: their checks (and any permit
+    // they held) went with it. They're asked for again, oldest report first,
+    // and wait their turn like any other; a worker gone meanwhile makes it
+    // yours ("checks couldn't run"), never a result from before.
+    if (QueueRunner& q = m_queues[root]; !q.checksRecovered) {
+        q.checksRecovered = true;
+        // Their comparisons with the base went too: what they left is removed.
+        queueBaselineSweep(root);
+        QList<queue::Item> left;
+        for (const queue::Item& it : queue::loadItems(qdir))
+            if (it.state == queue::State::Checking && !q.checking.contains(it.id)) left << it;
+        std::stable_sort(left.begin(), left.end(),
+                         [](const queue::Item& a, const queue::Item& b) { return a.reported < b.reported; });
+        for (const queue::Item& it : std::as_const(left)) {
+            qInfo("queue %s: %s was checking when Cortland stopped: its checks run again", qPrintable(root),
+                  qPrintable(it.id));
+            queueRunChecks(root, it.id);
+        }
+    }
     // Workers whose session didn't outlive the last cortlandd: review.
     queueSweepGoneWorkers(root);
     for (queue::Item& it : queue::loadItems(qdir)) {
@@ -262,6 +281,8 @@ void DaemonServer::queueTick(const QString& root) {
     run.tickAgain = false;
     const int max = m_config ? m_config->queueMaxRunning() : 2;
     const QSet<QString> starting = run.starting;
+    // Checking items whose checks wait for their permit hold no slot.
+    const QSet<QString> waitingChecks = gateWaitingItems(root);
     struct Next {
         queue::Pick pick;
         queue::Item item;
@@ -272,7 +293,7 @@ void DaemonServer::queueTick(const QString& root) {
     };
     inBackground(
         this,
-        [root, max, starting]() -> Next {
+        [root, max, starting, waitingChecks]() -> Next {
             Next n;
             const QString qdir = queue::queueDir(root);
             QList<queue::Item> items = queue::loadItems(qdir);
@@ -291,7 +312,7 @@ void DaemonServer::queueTick(const QString& root) {
                     if (!cache.contains(b)) cache.insert(b, merged(root, b, def));
                     return cache.value(b);
                 },
-                def);
+                def, waitingChecks);
             if (n.pick.id.isEmpty()) return n;
             for (const queue::Item& it : items)
                 if (it.id == n.pick.id) n.item = it;
@@ -355,6 +376,7 @@ void DaemonServer::queueTick(const QString& root) {
 // a lowered one stops nothing, it only holds new starts. The tick also
 // recomputes the status's why, so it never shows the old limit.
 void DaemonServer::queueConfigChanged() {
+    gateConfigure();  // [queue] heavy_checks and check_wait apply to cortland-ctl verify too
     if (!m_config || !m_config->queueEnabled()) return;
     QStringList on;
     for (auto it = m_queues.cbegin(); it != m_queues.cend(); ++it)
@@ -499,6 +521,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
         QString error;
         QStringList identity;  // GIT_AUTHOR_* / GIT_COMMITTER_* from the host's git config
         QString trustLog;      // an agy worker's worktree trust (trustItemWorktree)
+        QString baseCommit;    // the commit the branch started from (Item::baseCommit)
     };
     // The rest, once the branch is made: deferred while another worker is
     // opening the queue's tab, so it splits beside that one rather than
@@ -535,6 +558,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             queue::Item planned = item;
             planned.branch = branch;
             planned.base = base.branch;
+            planned.baseCommit = prepared.baseCommit;
             QList<queue::Handoff> deps;
             for (const QString& p : packedDeps) {
                 const QStringList f = p.split(QChar(0x1f));
@@ -579,7 +603,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 spawn[QStringLiteral("split_from")] = splitFrom;
             }
             auto* conn = new IpcConnection(
-                [this, root, item, base, branch, taskId, opensTab, tab](const QJsonObject& resp) {
+                [this, root, item, base, branch, taskId, opensTab, tab, baseCommit = prepared.baseCommit](const QJsonObject& resp) {
                     QueueRunner& q = m_queues[root];
                     // The tab is open (or failed to): the workers waiting for
                     // it go on, beside this one once its session is here (the
@@ -614,6 +638,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                     run.workerId = pane.value(QStringLiteral("worker")).toString();
                     run.branch = branch;
                     run.base = base.branch;
+                    run.baseCommit = baseCommit;
                     run.worktree = worktree::pathForBranch(branch, root);
                     if (!fresh || !queue::apply(run, queue::Event::Start)) {
                         // Dropped (or changed by hand) while it was starting.
@@ -649,6 +674,14 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             if (!branchExists(root, branch)) {
                 const Git g = git(root, {QStringLiteral("branch"), branch, base.branch});
                 if (!g.ok) p.error = QStringLiteral("git branch failed: %1").arg(g.err.trimmed());
+                // Pinned now: the base is free to move on after this.
+                const Git c = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"),
+                                         branch + QStringLiteral("^{commit}")});
+                if (g.ok && c.ok) p.baseCommit = c.out.trimmed();
+            } else {
+                // There already (a retry): where it left its base.
+                const Git c = git(root, {QStringLiteral("merge-base"), base.branch, branch});
+                if (c.ok) p.baseCommit = c.out.trimmed();
             }
             p.identity = gitIdentityEnv(root);
             if (agy && p.error.isEmpty()) {
@@ -687,6 +720,13 @@ void DaemonServer::queueClosePane(const QString& paneId) {
 }
 
 void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool removeWorktree, bool force) {
+    // Its checks, if they wait for a permit, aren't wanted; if they run, what
+    // they find is dropped.
+    if (QueueRunner& q = m_queues[root]; q.checking.remove(run.id)) {
+        q.checkRuns.remove(run.id);
+        gateCancelItem(root, run.id);
+    }
+    queueBaselineCancel(root, run.id);
     if (m_tasks.contains(run.task)) {
         taskboard::Task& t = m_tasks[run.task];
         // The worker's pane, and a reviewer's still open.
@@ -739,6 +779,13 @@ void DaemonServer::queueMarkStale(const QString& root, const QString& id) {
                           QStringLiteral("base changed: %1 was retried or dropped").arg(id)))
             continue;
         queue::saveItem(qdir, *it);
+        // Its checks, if they wait for a permit, leave the line now; if they
+        // run, what they find is dropped (as queueEndRun does).
+        if (QueueRunner& q = m_queues[root]; q.checking.remove(sid)) {
+            q.checkRuns.remove(sid);
+            gateCancelItem(root, sid);
+        }
+        queueBaselineCancel(root, sid);
         // Its worker builds on work that's gone: it stops, and you retry or drop it.
         QString pane;
         if (m_tasks.contains(it->task)) {
@@ -1207,99 +1254,210 @@ void DaemonServer::queueReportCommitted(const QString& root, const QString& id, 
         });
 }
 
+void DaemonServer::queueSettleChecks(const QString& root, const QString& id, quint64 generation, const QString& reported,
+                                     const QJsonObject& resp, qint64 waitedMs, const queue::BaseComparison* base) {
+    QueueRunner& q = m_queues[root];
+    // Older checks than the item's now (a retry, a new report): their
+    // result isn't this report's.
+    if (q.checkRuns.value(id).generation != generation) return;
+    const QString trigger = q.checkRuns.value(id).trigger;
+    q.checking.remove(id);
+    q.checkRuns.remove(id);
+    const QString qdir = queue::queueDir(root);
+    auto it = queue::loadItem(qdir, id);
+    if (!it || it->state != queue::State::Checking || it->reported != reported) return;
+    it->checked = now();
+    it->checksWaitMs = waitedMs;
+    QString tail;
+    QString repairDetail;  // what goes back to the worker, when that's not all of checksDetail
+    QString outcome;       // how this attempt is kept (queue::checkAttempt)
+    QJsonObject comparison;  // how its failures compared with the pinned base
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        const QString error = resp.value(QStringLiteral("error")).toString();
+        if (error.startsWith(QLatin1String("No checks"))) {
+            // A repo with no checks: review shows the report alone.
+            queue::apply(*it, queue::Event::ChecksPass);
+            it->checks = QStringLiteral("none");
+            it->checksDetail.clear();
+            outcome = QStringLiteral("none");
+        } else {
+            // They couldn't run: that's for you to see, not the worker.
+            it->autoRounds = queue::kMaxAutoRounds;
+            queue::apply(*it, queue::Event::ChecksFail, nullptr, QStringLiteral("checks couldn't run: %1").arg(error));
+            it->checksDetail = error;
+            outcome = QStringLiteral("couldnt_run");
+        }
+    } else {
+        const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+        const QJsonObject evidence = res.value(QStringLiteral("evidence")).toObject();
+        const queue::ChecksOutcome o = queue::checksOutcome(res.value(QStringLiteral("checks")).toArray());
+        const QStringList& failed = o.failed;  // the worker's to fix
+        const QStringList& waited = o.waited;  // gave up waiting for a lock: the checkout was busy
+        const QStringList& flaky = o.intermittent;  // failed, then passed alone: evidence, not a pass
+        tail = o.tail;
+        const bool pass = res.value(QStringLiteral("failed")).toInt() == 0 && failed.isEmpty() && waited.isEmpty() &&
+                          flaky.isEmpty() && res.value(QStringLiteral("status")).toString() != QLatin1String("failed");
+        if (evidence.value(QStringLiteral("inputs_changed")).toBool()) {
+            // The worktree changed while they ran: the result is about
+            // neither version, so it's not published as a pass or a
+            // failure, and nothing goes to the worker. Yours, to run again.
+            it->autoRounds = queue::kMaxAutoRounds;
+            it->checksDetail = QStringLiteral("the worktree changed while the checks ran (commit %1 to %2); their "
+                                              "result is stale and wasn't used")
+                                   .arg(evidence.value(QStringLiteral("revision")).toString().left(12),
+                                        evidence.value(QStringLiteral("revision_after")).toString().left(12));
+            tail.clear();
+            queue::apply(*it, queue::Event::ChecksFail, nullptr,
+                         QStringLiteral("checks' result is stale: %1").arg(it->checksDetail));
+            outcome = QStringLiteral("stale");
+        } else if (pass) {
+            queue::apply(*it, queue::Event::ChecksPass);
+            it->checksDetail.clear();
+            outcome = QStringLiteral("pass");
+        } else if (o.nothingToFix()) {
+            // Only a wait for a lock gave up, or a test failed in the run
+            // and passed alone: nothing for the worker to change, so it's
+            // yours, as checks that couldn't run are. A replay that passed
+            // never makes the checks pass.
+            it->autoRounds = queue::kMaxAutoRounds;
+            it->checksDetail = (flaky + waited).join(QStringLiteral("; "));
+            queue::apply(*it, queue::Event::ChecksFail, nullptr,
+                         flaky.isEmpty() ? QStringLiteral("checks couldn't finish: %1").arg(it->checksDetail)
+                                         : QStringLiteral("checks failed, suspected intermittent: %1").arg(it->checksDetail));
+            outcome = flaky.isEmpty() ? QStringLiteral("waited") : QStringLiteral("intermittent");
+        } else {
+            // Failures the worker could fix, compared with the pinned base
+            // (queueCompareWithBase). Only new ones (regressions: they pass
+            // there) go back to it, in the bounded automatic round; the rest
+            // (failing on the base too, intermittent, couldn't finish,
+            // unknown) are the review's and yours. Nothing compared (no
+            // failure the base could explain): nothing is known to be new.
+            const QJsonArray checks = res.value(QStringLiteral("checks")).toArray();
+            const queue::BaseComparison cmp =
+                base ? *base
+                     : queue::compareWithBase(checks, {}, it->baseCommit,
+                                              QStringLiteral("none of its failures is one the base could explain"));
+            comparison = cmp.toJson();
+            QStringList detail;
+            for (const queue::FailureVerdict& f : cmp.failures)
+                detail << QStringLiteral("%1: %2 (%3)").arg(f.label(), f.kind, f.why);
+            it->checksDetail = (detail.isEmpty() ? failed + flaky + waited : detail).join(QStringLiteral("; "));
+            if (cmp.hasRegression()) {
+                repairDetail = queue::regressionDetail(cmp);
+                tail = queue::regressionTail(checks, cmp);
+                queue::apply(*it, queue::Event::ChecksFail);
+                outcome = QStringLiteral("fail");
+            } else {
+                it->autoRounds = queue::kMaxAutoRounds;
+                tail.clear();
+                queue::apply(*it, queue::Event::ChecksFail, nullptr,
+                             QStringLiteral("checks failed, nothing shown new against the base %1: %2")
+                                 .arg(it->baseCommit.isEmpty() ? QStringLiteral("(none pinned)") : it->baseCommit.left(12),
+                                      cmp.summary()));
+                outcome = cmp.labels(QStringLiteral("unknown")).isEmpty() ? QStringLiteral("not_new")
+                                                                          : QStringLiteral("unknown");
+            }
+        }
+    }
+    // Every attempt kept, whatever came of it (queue::appendAttempt).
+    QJsonObject attempt = queue::checkAttempt(*it, resp, waitedMs, outcome);
+    if (!comparison.isEmpty()) attempt[QStringLiteral("baseline")] = comparison;
+    // Why they ran: a report, or you (Recheck, Update and recheck).
+    attempt[QStringLiteral("trigger")] = trigger.isEmpty() ? QStringLiteral("report") : trigger;
+    if (QString why; !queue::appendAttempt(qdir, id, attempt, &why) &&
+                     m_tasks.contains(it->task))
+        logToTask(m_tasks[it->task], QStringLiteral("Cortland"), QString(), QStringLiteral("note"),
+                  QStringLiteral("%1's checks couldn't be kept: %2").arg(id, why));
+    // Each check's result, for the panel's Check output.
+    writeText(queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".checks.json"),
+              QString::fromUtf8(QJsonDocument(resp.value(QStringLiteral("result"))
+                                                  .toObject()
+                                                  .value(QStringLiteral("checks"))
+                                                  .toArray())
+                                    .toJson(QJsonDocument::Compact)));
+    // Passed (or nothing to check): the agent review. Reviewing from
+    // now, saved with the review state, so it's never yours (Needs you,
+    // Accept) while its reviewer starts.
+    const bool review = it->state == queue::State::Review &&
+                        (it->checks == QLatin1String("pass") || it->checks == QLatin1String("none"));
+    if (review && queueCanReview(*it)) it->reviewPending = now(true);
+    queue::saveItem(qdir, *it);
+    if (review) queueStartReview(root, id);
+    // The automatic round: the failure goes back to the same worker.
+    if (it->state == queue::State::Running && m_tasks.contains(it->task)) {
+        taskboard::Task& t = m_tasks[it->task];
+        if (taskboard::Worker* w = t.worker(it->workerId)) {
+            const QString text =
+                queue::failureMessage(repairDetail.isEmpty() ? it->checksDetail : repairDetail, tail);
+            w->status = QStringLiteral("working");
+            deliverMail(w->paneId, agentmail::wrap(QStringLiteral("Cortland"), text,
+                                                   {{QStringLiteral("task"), t.id},
+                                                    {QStringLiteral("kind"), QStringLiteral("checks")}}));
+            logToTask(t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("checks"), text);
+        }
+    }
+    queueTick(root);
+}
+
 void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
     const QString qdir = queue::queueDir(root);
     auto item = queue::loadItem(qdir, id);
-    if (!item || !m_tasks.contains(item->task)) return;
-    const taskboard::Worker* w = m_tasks[item->task].worker(item->workerId);
+    if (!item) return;
+    // Its task unknown (left checking by an earlier cortlandd, and gone): no
+    // pane, so the checks can't run, and it's yours.
+    const taskboard::Worker* w = m_tasks.contains(item->task) ? m_tasks[item->task].worker(item->workerId) : nullptr;
     const QString pane = w ? w->paneId : QString();
     QueueRunner& run = m_queues[root];
-    run.checking.insert(id);
-    auto done = [this, root, id](const QJsonObject& resp) {
-        QueueRunner& q = m_queues[root];
-        q.checking.remove(id);
-        const QString qdir = queue::queueDir(root);
-        auto it = queue::loadItem(qdir, id);
-        if (!it || it->state != queue::State::Checking) return;
-        it->checked = now();
-        QString tail;
-        if (!resp.value(QStringLiteral("ok")).toBool()) {
-            const QString error = resp.value(QStringLiteral("error")).toString();
-            if (error.startsWith(QLatin1String("No checks"))) {
-                // A repo with no checks: review shows the report alone.
-                queue::apply(*it, queue::Event::ChecksPass);
-                it->checks = QStringLiteral("none");
-                it->checksDetail.clear();
-            } else {
-                // They couldn't run: that's for you to see, not the worker.
-                it->autoRounds = queue::kMaxAutoRounds;
-                queue::apply(*it, queue::Event::ChecksFail, nullptr, QStringLiteral("checks couldn't run: %1").arg(error));
-                it->checksDetail = error;
-            }
-        } else {
-            const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
-            QStringList failed;
-            for (const QJsonValue& v : res.value(QStringLiteral("checks")).toArray()) {
-                const QJsonObject c = v.toObject();
-                const QString state = c.value(QStringLiteral("state")).toString();
-                if (state == QLatin1String("passed")) continue;
-                failed << QStringLiteral("%1: %2 (exit %3)")
-                              .arg(c.value(QStringLiteral("name")).toString(), state)
-                              .arg(c.value(QStringLiteral("exit_code")).toInt());
-                tail += c.value(QStringLiteral("output_tail")).toString().right(1500) + QLatin1Char('\n');
-            }
-            const bool pass = res.value(QStringLiteral("failed")).toInt() == 0 && failed.isEmpty() &&
-                              res.value(QStringLiteral("status")).toString() != QLatin1String("failed");
-            if (pass) {
-                queue::apply(*it, queue::Event::ChecksPass);
-                it->checksDetail.clear();
-            } else {
-                it->checksDetail = failed.join(QStringLiteral("; "));
-                queue::apply(*it, queue::Event::ChecksFail);
-            }
-        }
-        // Each check's result, for the panel's Check output.
-        writeText(queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".checks.json"),
-                  QString::fromUtf8(QJsonDocument(resp.value(QStringLiteral("result"))
-                                                      .toObject()
-                                                      .value(QStringLiteral("checks"))
-                                                      .toArray())
-                                        .toJson(QJsonDocument::Compact)));
-        // Passed (or nothing to check): the agent review. Reviewing from
-        // now, saved with the review state, so it's never yours (Needs you,
-        // Accept) while its reviewer starts.
-        const bool review = it->state == queue::State::Review &&
-                            (it->checks == QLatin1String("pass") || it->checks == QLatin1String("none"));
-        if (review && queueCanReview(*it)) it->reviewPending = now(true);
-        queue::saveItem(qdir, *it);
-        if (review) queueStartReview(root, id);
-        // The automatic round: the failure goes back to the same worker.
-        if (it->state == queue::State::Running && m_tasks.contains(it->task)) {
-            taskboard::Task& t = m_tasks[it->task];
-            if (taskboard::Worker* w = t.worker(it->workerId)) {
-                const QString text = queue::failureMessage(it->checksDetail, tail);
-                w->status = QStringLiteral("working");
-                deliverMail(w->paneId, agentmail::wrap(QStringLiteral("Cortland"), text,
-                                                       {{QStringLiteral("task"), t.id},
-                                                        {QStringLiteral("kind"), QStringLiteral("checks")}}));
-                logToTask(t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("checks"), text);
-            }
-        }
-        queueTick(root);
-    };
-    const DaemonSession* s = pane.isEmpty() ? nullptr : findSessionByPaneId(pane);
-    if (!s) return done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")));
-    if (ownsChecks(s)) {
-        auto* conn = new IpcConnection(done, this);
-        return runChecksFor(conn, s, true);
+    // Checks for this report already asked for (waiting or running): not
+    // launched twice. A newer report replaces them: what they find is dropped.
+    if (const auto have = run.checkRuns.constFind(id);
+        have != run.checkRuns.cend() && run.checking.contains(id) && have->reported == item->reported)
+        return;
+    if (run.checking.contains(id)) {
+        gateCancelItem(root, id);
+        queueBaselineCancel(root, id);
     }
-    DaemonClient* win = windowForSession(s, false);
-    if (!win) win = activeWindowClient(false);
-    forwardToWindow(nullptr,
-                    {{QStringLiteral("action"), QStringLiteral("verify_run")},
-                     {QStringLiteral("pane_id"), pane},
-                     {QStringLiteral("wait"), true}},
-                    QString(), done, win);
+    const quint64 generation = ++run.checkGeneration;
+    run.checkRuns.insert(id, {generation, item->reported, run.checkTrigger.take(id)});
+    run.checking.insert(id);
+    auto done = [this, root, id, generation, reported = item->reported](const QJsonObject& resp, qint64 waitedMs) {
+        // Older checks than the item's now (a retry, a new report): their
+        // result isn't this report's.
+        if (m_queues[root].checkRuns.value(id).generation != generation) return;
+        // Failures the worker could fix are compared with the pinned base
+        // first; the item stays checking meanwhile.
+        if (queueCompareWithBase(root, id, generation, reported, resp, waitedMs)) return;
+        queueSettleChecks(root, id, generation, reported, resp, waitedMs, nullptr);
+    };
+    // They run once the repository's heavy-check permit is free: a run of
+    // their own, after any already going in this worktree, so they see the
+    // reported work (gatedChecks).
+    GateCall call;
+    call.pane = pane;
+    call.item = id;
+    call.queueRoot = root;
+    call.done = done;
+    // Still wanted when its turn comes: the item still checking this report
+    // (not dropped, retried or stale meanwhile).
+    call.alive = [this, root, id, generation, reported = item->reported] {
+        if (m_queues[root].checkRuns.value(id).generation != generation) return false;
+        const auto it = queue::loadItem(queue::queueDir(root), id);
+        const bool wanted = it && it->state == queue::State::Checking && it->reported == reported;
+        if (!wanted) {
+            m_queues[root].checking.remove(id);
+            m_queues[root].checkRuns.remove(id);
+        }
+        return wanted;
+    };
+    gatedChecks(call, id, false, [this, root, id, generation](bool granted, const QString& reason) {
+        if (granted || reason.isEmpty()) return;
+        QueueRunner& q = m_queues[root];
+        if (q.checkRuns.value(id).generation != generation) return;
+        const auto it = queue::loadItem(queue::queueDir(root), id);
+        if (!it || !m_tasks.contains(it->task)) return;
+        logToTask(m_tasks[it->task], QStringLiteral("Cortland"), QString(), QStringLiteral("note"),
+                  QStringLiteral("%1's checks wait their turn: %2").arg(id, reason));
+    });
 }
 
 // --- Accept and send back ---------------------------------------------------------
@@ -1348,9 +1506,11 @@ void DaemonServer::queueStackReadyCheck(const QString& root, const QString& stac
         const queue::Stack& st = *after.stack;
         const queue::StackReady rd = queue::stackReady(st, after.items, def);
         if (!rd.ready || rd.dismissed || rd.branch == branchBefore) return;
-        QString reason = QStringLiteral("Every phase is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base);
-        if (!rd.openFixes.isEmpty())
-            reason += QStringLiteral(" Open fix items, not on it yet: %1.").arg(rd.openFixes.join(QStringLiteral(", ")));
+        // Ready only once every fix is accepted or dropped (a draft holds it):
+        // no event while one is open, and one when the last is settled.
+        QString reason = rd.fixes.isEmpty()
+                             ? QStringLiteral("Every phase is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base)
+                             : QStringLiteral("Every phase and fix is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base);
         queueChanged(root, {},
                      {{QStringLiteral("kind"), QStringLiteral("stack_ready")},
                       {QStringLiteral("id"), stack},

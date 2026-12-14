@@ -229,18 +229,12 @@ void DaemonServer::runChecksFor(IpcConnection* connection, const DaemonSession* 
                 QJsonArray checks;
                 for (const QVariant& v : result.value(QStringLiteral("checks")).toList()) {
                     const QVariantMap m = v.toMap();
-                    const QString state = m.value(QStringLiteral("state")).toString();
-                    checks << QJsonObject{
-                        {QStringLiteral("name"), m.value(QStringLiteral("name")).toString()},
-                        {QStringLiteral("command"), m.value(QStringLiteral("command")).toString()},
-                        {QStringLiteral("state"),
-                         state == QLatin1String("timedOut") ? QStringLiteral("timed_out") : state},
-                        {QStringLiteral("exit_code"), m.value(QStringLiteral("exitCode")).toInt()},
-                        {QStringLiteral("duration_ms"), m.value(QStringLiteral("durationMs")).toLongLong()},
-                        {QStringLiteral("output_tail"), m.value(QStringLiteral("outputTail")).toString()}};
+                    checks << verify::checkJson(m);
                 }
                 out[QStringLiteral("checks")] = checks;
                 if (result.value(QStringLiteral("reused")).toBool()) out[QStringLiteral("reused")] = true;
+                if (result.contains(QStringLiteral("evidence")))
+                    out[QStringLiteral("evidence")] = verify::evidenceJson(result.value(QStringLiteral("evidence")).toMap());
                 out[QStringLiteral("passed")] = result.value(QStringLiteral("passed")).toInt();
                 out[QStringLiteral("failed")] = result.value(QStringLiteral("failed")).toInt();
             }

@@ -123,6 +123,15 @@ public:
                                            int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
                                            std::function<void(bool waiting)> waiting)>;
     void setProofRunner(ProofRunner runner) { m_runProof = std::move(runner); }
+    // A queue item's checks on its pinned base (VerifyModel::runBaseline), and
+    // stopping them; without, verify_baseline says they can't run here.
+    using BaselineRunner = std::function<void(const QString& paneId, const QString& dir, int through,
+                                              std::function<void(const QVariantMap& result)> done)>;
+    using BaselineStopper = std::function<bool(const QString& dir, const QString& why)>;
+    void setBaselineRunner(BaselineRunner run, BaselineStopper stop) {
+        m_runBaseline = std::move(run);
+        m_stopBaseline = std::move(stop);
+    }
     // A proof's screenshot parts (VerifyModel::runProofShots), and Try it's
     // site (VerifyModel::startProofSite / stopProofSite, `stop`); without
     // them, they can't run, and the parts say so.
@@ -377,6 +386,8 @@ private:
     QString sessionTitleOf(const QString& tabId, const QList<TerminalView*>& views) const;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     VerifyHandler m_verify;
+    BaselineRunner m_runBaseline;
+    BaselineStopper m_stopBaseline;
     ProofRunner m_runProof;
     ShotRunner m_runShots;
     SiteRunner m_runSite;
@@ -402,6 +413,11 @@ public:
     // for a pane answers the one before it "A newer proof replaced it".
     // `answer` replies to cortlandd's request; `waiting` gets the
     // proof_waiting window updates. False when `req` isn't a proof_run.
+    // cortlandd's verify_baseline / verify_baseline_stop, answered through
+    // `answer`; false for any other request. Refused unless it's cortlandd's
+    // own (a client's request it forwards carries a restriction or a pid).
+    bool forwardedBaseline(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
+                           std::function<void(int, const QJsonObject&)> answer);
     bool forwardedProofRun(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
                            std::function<void(int reqId, const QJsonObject& resp)> answer,
                            std::function<void(const QJsonObject& update)> waiting);

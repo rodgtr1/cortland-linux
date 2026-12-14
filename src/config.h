@@ -132,6 +132,13 @@ public:
     // queue is reachable without it. max_running: workers at once per repo.
     bool queueEnabled() const { return flag("queue", "enabled", false); }
     int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
+    // [queue] heavy_checks: the checks (cortland-ctl verify, and the queue's
+    // on a report) that run at once per repository, its worktrees together;
+    // the rest wait their turn (queue::CheckGate). Not max_running: a worker
+    // whose checks wait holds no slot. check_wait: how long a turn may be
+    // waited for before the checks give up ("1h"; "0" or "off": no limit).
+    int queueHeavyChecks() const { return qBound(1, int(num("queue", "heavy_checks", 1)), 16); }
+    QString queueCheckWait() const { return span("queue", "check_wait", QStringLiteral("1h")); }
     // [queue] worker: the command an item without `worker:` runs.
     QString queueWorker() const { return str("queue", "worker", QStringLiteral("claude")); }
     // [queue] reviewer: the command that reviews an item once its checks

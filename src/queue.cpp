@@ -52,7 +52,8 @@ const QStringList kItemKeys = {
     QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
-    QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"),
+    QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"), QStringLiteral("checks_wait_ms"),
+    QStringLiteral("base_commit"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
@@ -252,6 +253,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("worker_id")) it.workerId = v;
     else if (key == QLatin1String("branch")) it.branch = v;
     else if (key == QLatin1String("base")) it.base = v;
+    else if (key == QLatin1String("base_commit")) it.baseCommit = v;
     else if (key == QLatin1String("worktree")) it.worktree = v;
     else if (key == QLatin1String("started")) it.started = v;
     else if (key == QLatin1String("reported")) it.reported = v;
@@ -306,6 +308,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_restarted")) it.reviewRestarted = v == QLatin1String("true");
     else if (key == QLatin1String("running_since")) it.runningSince = v;
     else if (key == QLatin1String("ran_secs")) it.ranSecs = qMax<qint64>(0, v.toLongLong());
+    else if (key == QLatin1String("checks_wait_ms")) it.checksWaitMs = qMax<qint64>(0, v.toLongLong());
     else if (key == QLatin1String("timed_out")) it.timedOut = v;
     return true;
 }
@@ -328,6 +331,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("worker_id")) return formatString(it.workerId);
     if (key == QLatin1String("branch")) return formatString(it.branch);
     if (key == QLatin1String("base")) return formatString(it.base);
+    if (key == QLatin1String("base_commit")) return formatString(it.baseCommit);
     if (key == QLatin1String("worktree")) return formatString(it.worktree);
     if (key == QLatin1String("started")) return formatString(it.started);
     if (key == QLatin1String("reported")) return formatString(it.reported);
@@ -377,6 +381,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_restarted")) return it.reviewRestarted ? QStringLiteral("true") : QString();
     if (key == QLatin1String("running_since")) return formatString(it.runningSince);
     if (key == QLatin1String("ran_secs")) return it.ranSecs ? QString::number(it.ranSecs) : QString();
+    if (key == QLatin1String("checks_wait_ms")) return it.checksWaitMs ? QString::number(it.checksWaitMs) : QString();
     if (key == QLatin1String("timed_out")) return formatString(it.timedOut);
     return {};
 }
@@ -435,6 +440,7 @@ QString eventName(Event e) {
     case Event::DependencyChanged: return QStringLiteral("go stale");
     case Event::Drop: return QStringLiteral("drop");
     case Event::Resume: return QStringLiteral("resume");
+    case Event::Recheck: return QStringLiteral("recheck");
     }
     return {};
 }
@@ -491,6 +497,9 @@ Transition next(State s, Event e, int autoRoundsUsed) {
     case Event::Resume:
         if (s == State::Review || s == State::Blocked) return to(State::Running);
         break;
+    case Event::Recheck:
+        if (s == State::Review) return to(State::Checking);
+        break;
     }
     return {std::nullopt, QStringLiteral("can't %1 an item that's %2").arg(eventName(e), stateName(s))};
 }
@@ -515,7 +524,7 @@ QStringList limitAgentItem(Item& it) {
     it.sandboxAllow.clear();
     // Cortland's own, as the item runs (a Retry's list, plus fix bookkeeping).
     const bool runtime = !it.task.isEmpty() || !it.workerId.isEmpty() || !it.branch.isEmpty() || !it.base.isEmpty() ||
-                         !it.worktree.isEmpty() || !it.started.isEmpty() || !it.reported.isEmpty() ||
+                         !it.baseCommit.isEmpty() || !it.worktree.isEmpty() || !it.started.isEmpty() || !it.reported.isEmpty() ||
                          !it.checks.isEmpty() || !it.checksDetail.isEmpty() || !it.checked.isEmpty() ||
                          !it.finished.isEmpty() || !it.worktreeNote.isEmpty() || !it.reason.isEmpty() ||
                          it.autoRounds != 0 || it.commitRounds != 0 || !it.uncommitted.isEmpty() || !it.commitNote.isEmpty() ||
@@ -527,7 +536,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
                          !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted ||
-                         !it.runningSince.isEmpty() || it.ranSecs != 0 || !it.timedOut.isEmpty();
+                         !it.runningSince.isEmpty() || it.ranSecs != 0 || !it.timedOut.isEmpty() || it.checksWaitMs != 0;
     if (runtime) dropped << QStringLiteral("Cortland's run fields");
     const State state = it.state;
     it.state = State::Review;  // any state Retry leaves from
@@ -715,11 +724,32 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.reviewerWorkspace.clear();
         it.reviewRestarted = false;
         break;
+    case Event::Recheck:
+        // The same report's checks again, as you asked (queue_recheck, or
+        // after queue_update_base): what they found stays until they end,
+        // and only their full pass clears it. Their result is yours: no
+        // automatic round to the worker. A review of an earlier pass is over.
+        it.reason.clear();
+        it.autoRounds = kMaxAutoRounds;
+        it.reviewer.clear();
+        it.reviewModel.clear();
+        it.reviewPending.clear();
+        it.reviewStarted.clear();
+        it.verdict.clear();
+        it.verdictText.clear();
+        it.followups.clear();
+        it.reviewHead.clear();
+        it.reviewTree.clear();
+        it.reviewerConversation.clear();
+        it.reviewerWorkspace.clear();
+        it.reviewRestarted = false;
+        break;
     case Event::Retry:
         it.task.clear();
         it.workerId.clear();
         it.branch.clear();
         it.base.clear();
+        it.baseCommit.clear();
         it.worktree.clear();
         it.started.clear();
         it.reported.clear();
@@ -755,6 +785,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.reviewerWorkspace.clear();
         it.autoResumes = 0;
         it.reviewRestarted = false;
+        it.checksWaitMs = 0;
         break;
     case Event::Ask:
         it.reason = reason;
@@ -1071,13 +1102,19 @@ QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged
     return out;
 }
 
-Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch) {
+int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks) {
+    int busy = 0;
+    for (const Item& it : items)
+        if (holdsSlot(it.state) && !(it.state == State::Checking && waitingChecks.contains(it.id))) ++busy;
+    return busy;
+}
+
+Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch,
+              const QSet<QString>& waitingChecks) {
     Pick pick;
     const auto byId = index(items);
     const Lookup lookup = [&](const QString& id) { return byId.value(id, nullptr); };
-    int busy = 0;
-    for (const Item& it : items)
-        if (holdsSlot(it.state)) ++busy;
+    const int busy = slotsHeld(items, waitingChecks);
     const QList<const Item*> ordered = panelOrder(items);
     if (busy >= maxRunning) {
         for (const Item* it : ordered)
@@ -1428,12 +1465,435 @@ QString failureMessage(const QString& detail, const QString& tail) {
     return out;
 }
 
+ChecksOutcome checksOutcome(const QJsonArray& checks) {
+    ChecksOutcome out;
+    for (const QJsonValue& v : checks) {
+        const QJsonObject c = v.toObject();
+        const QString state = c.value(QStringLiteral("state")).toString();
+        if (state == QLatin1String("passed")) continue;
+        const QString name = c.value(QStringLiteral("name")).toString();
+        const QString why = c.value(QStringLiteral("reason")).toString();
+        if (state == QLatin1String("wait_timed_out")) {
+            out.waited << QStringLiteral("%1: %2").arg(name, why.isEmpty() ? QStringLiteral("gave up waiting for a lock") : why);
+            continue;
+        }
+        if (c.value(QStringLiteral("intermittent")).toBool()) {
+            const QString test = c.value(QStringLiteral("replay")).toObject().value(QStringLiteral("test")).toString();
+            out.intermittent << QStringLiteral("%1: failed (exit %2), but %3 passed when run again alone: a suspected "
+                                               "intermittent failure, not a pass")
+                                    .arg(name)
+                                    .arg(c.value(QStringLiteral("exit_code")).toInt())
+                                    .arg(test);
+            continue;
+        }
+        QString line = QStringLiteral("%1: %2 (exit %3)").arg(name, state).arg(c.value(QStringLiteral("exit_code")).toInt());
+        if (!why.isEmpty()) line += QStringLiteral(", ") + why;
+        out.failed << line;
+        out.tail += c.value(QStringLiteral("output_tail")).toString().right(1500) + QLatin1Char('\n');
+    }
+    return out;
+}
+
+QString attemptsPath(const QString& dir, const QString& id) {
+    return QDir(dir).filePath(QStringLiteral("reports/") + id + QStringLiteral(".attempts.jsonl"));
+}
+
+QJsonObject checkAttempt(const Item& it, const QJsonObject& resp, qint64 waitedMs, const QString& outcome) {
+    QJsonObject a{{QStringLiteral("at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+                  {QStringLiteral("outcome"), outcome},
+                  {QStringLiteral("report"), it.reported},
+                  {QStringLiteral("branch"), it.branch},
+                  {QStringLiteral("base"), it.base},
+                  {QStringLiteral("base_commit"), it.baseCommit},
+                  {QStringLiteral("worktree"), it.worktree},
+                  {QStringLiteral("wait_ms"), waitedMs}};
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        a[QStringLiteral("error")] = resp.value(QStringLiteral("error")).toString().left(kAttemptOutputBytes);
+        return a;
+    }
+    const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+    if (res.contains(QStringLiteral("evidence"))) a[QStringLiteral("evidence")] = res.value(QStringLiteral("evidence"));
+    if (res.value(QStringLiteral("reused")).toBool()) a[QStringLiteral("reused")] = true;
+    // Bounded: the end of each output, which is where a failure shows.
+    auto bound = [](QJsonObject o) {
+        const QString tail = o.value(QStringLiteral("output_tail")).toString();
+        if (tail.toUtf8().size() > kAttemptOutputBytes) {
+            o[QStringLiteral("output_tail")] = QString::fromUtf8(tail.toUtf8().right(kAttemptOutputBytes));
+            o[QStringLiteral("output_cut")] = true;
+        }
+        return o;
+    };
+    QJsonArray checks;
+    for (const QJsonValue& v : res.value(QStringLiteral("checks")).toArray()) {
+        QJsonObject c = bound(v.toObject());
+        if (c.contains(QStringLiteral("replay"))) c[QStringLiteral("replay")] = bound(c.value(QStringLiteral("replay")).toObject());
+        checks << c;
+    }
+    a[QStringLiteral("checks")] = checks;
+    return a;
+}
+
+QList<QJsonObject> loadAttempts(const QString& dir, const QString& id) {
+    QList<QJsonObject> out;
+    QFile f(attemptsPath(dir, id));
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    for (const QByteArray& line : f.readAll().split('\n')) {
+        if (line.trimmed().isEmpty()) continue;
+        const QJsonDocument doc = QJsonDocument::fromJson(line);
+        if (doc.isObject()) out << doc.object();
+    }
+    return out;
+}
+
+QJsonObject lastAttempt(const QString& dir, const QString& id, int* count) {
+    if (count) *count = 0;
+    QFile f(attemptsPath(dir, id));
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QList<QByteArray> lines = f.readAll().split('\n');
+    QJsonObject last;
+    int n = 0;
+    for (const QByteArray& line : lines)
+        if (!line.trimmed().isEmpty()) ++n;
+    for (qsizetype i = lines.size() - 1; i >= 0; --i) {
+        if (lines[i].trimmed().isEmpty()) continue;
+        const QJsonDocument doc = QJsonDocument::fromJson(lines[i]);
+        if (doc.isObject()) {
+            last = doc.object();
+            break;
+        }
+    }
+    if (count) *count = n;
+    return last;
+}
+
+QString baseUpdatesPath(const QString& dir, const QString& id) {
+    return QDir(dir).filePath(QStringLiteral("reports/%1.base-updates.jsonl").arg(id));
+}
+
+bool appendBaseUpdate(const QString& dir, const QString& id, const QJsonObject& entry, QString* error) {
+    const QString path = baseUpdatesPath(dir, id);
+    QDir().mkpath(QFileInfo(path).path());
+    QFile f(path);
+    if (!f.open(QIODevice::Append)) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    QJsonObject e = entry;
+    if (!e.contains(QStringLiteral("at"))) e[QStringLiteral("at")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    const QByteArray line = QJsonDocument(e).toJson(QJsonDocument::Compact) + '\n';
+    if (f.write(line) != line.size()) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    return true;
+}
+
+QJsonArray loadBaseUpdates(const QString& dir, const QString& id) {
+    QJsonArray out;
+    QFile f(baseUpdatesPath(dir, id));
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    for (const QByteArray& line : f.readAll().split('\n')) {
+        const QJsonDocument doc = QJsonDocument::fromJson(line);
+        if (doc.isObject()) out << doc.object();
+    }
+    return out;
+}
+
+bool appendAttempt(const QString& dir, const QString& id, QJsonObject attempt, QString* error) {
+    const QString path = attemptsPath(dir, id);
+    QDir().mkpath(QFileInfo(path).path());
+    QList<QJsonObject> have = loadAttempts(dir, id);
+    attempt[QStringLiteral("n")] = have.isEmpty() ? 1 : have.constLast().value(QStringLiteral("n")).toInt() + 1;
+    if (have.size() < kMaxAttempts) {
+        QFile f(path);
+        if (!f.open(QIODevice::Append)) {
+            if (error) *error = f.errorString();
+            return false;
+        }
+        const QByteArray line = QJsonDocument(attempt).toJson(QJsonDocument::Compact) + '\n';
+        if (f.write(line) != line.size()) {
+            if (error) *error = f.errorString();
+            return false;
+        }
+        return true;
+    }
+    // Full: the first attempt stays, the oldest after it go.
+    have << attempt;
+    while (have.size() > kMaxAttempts) have.removeAt(1);
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    for (const QJsonObject& o : std::as_const(have)) f.write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n');
+    if (!f.commit()) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    return true;
+}
+
 QString uncommittedList(const QStringList& files) {
     constexpr int kShown = 20;
     QString out = files.mid(0, kShown).join(QStringLiteral(", "));
     if (files.size() > kShown) out += QStringLiteral(" and %1 more").arg(files.size() - kShown);
     return out;
 }
+
+// ---- Comparing failures with the pinned base ----
+
+namespace {
+QString shortSha(const QString& sha) { return sha.left(12); }
+// A check that failed or ran too long: what the base could explain.
+bool explainable(const QJsonObject& c) {
+    const QString state = c.value(QStringLiteral("state")).toString();
+    return (state == QLatin1String("failed") || state == QLatin1String("timed_out")) &&
+           !c.value(QStringLiteral("intermittent")).toBool();
+}
+}  // namespace
+
+QStringList BaseComparison::labels(const QString& kind) const {
+    QStringList out;
+    for (const FailureVerdict& f : failures)
+        if (f.kind == kind) out << f.label();
+    return out;
+}
+
+QString BaseComparison::summary() const {
+    QStringList parts;
+    auto add = [&](const QString& kind, const QString& words) {
+        if (const qsizetype n = labels(kind).size()) parts << QStringLiteral("%1 %2").arg(n).arg(words);
+    };
+    add(QStringLiteral("regression"), QStringLiteral("new"));
+    add(QStringLiteral("baseline"), QStringLiteral("failing on the base too"));
+    add(QStringLiteral("intermittent"), QStringLiteral("suspected intermittent"));
+    add(QStringLiteral("environment"), QStringLiteral("that couldn't finish"));
+    add(QStringLiteral("unknown"), QStringLiteral("unknown"));
+    QString out = parts.join(QStringLiteral(", "));
+    if (!why.isEmpty()) out += QStringLiteral(" (%1)").arg(why);
+    return out;
+}
+
+QJsonObject BaseComparison::toJson() const {
+    QJsonArray list;
+    for (const FailureVerdict& f : failures) {
+        QJsonObject o{{QStringLiteral("check"), f.check}, {QStringLiteral("class"), f.kind}, {QStringLiteral("why"), f.why}};
+        if (!f.test.isEmpty()) o[QStringLiteral("test")] = f.test;
+        list << o;
+    }
+    QJsonObject o{{QStringLiteral("state"), state}, {QStringLiteral("commit"), commit}, {QStringLiteral("failures"), list}};
+    if (!why.isEmpty()) o[QStringLiteral("why")] = why;
+    if (!base.isEmpty()) o[QStringLiteral("base")] = base;
+    return o;
+}
+
+int baselineThrough(const QJsonArray& checks) {
+    int through = 0;
+    for (qsizetype i = 0; i < checks.size(); ++i)
+        if (explainable(checks[i].toObject())) through = int(i) + 1;
+    return through;
+}
+
+QString baselineRefusal(const Item& it, const QJsonObject& evidence) {
+    if (it.baseCommit.isEmpty())
+        return QStringLiteral("no base commit was pinned when its branch was made, and the base branch as it is now "
+                              "isn't one");
+    if (!it.uncommitted.isEmpty())
+        return QStringLiteral("its checks ran with uncommitted changes (%1), so they weren't for a commit")
+            .arg(uncommittedList(it.uncommitted));
+    if (!it.commitNote.isEmpty())
+        return QStringLiteral("whether its checks ran on committed work isn't known (%1)").arg(it.commitNote);
+    if (evidence.value(QStringLiteral("config")).toString().isEmpty())
+        return QStringLiteral("what its checks ran isn't known (no fingerprint of their commands)");
+    return {};
+}
+
+QString baselineIncomparable(const QJsonObject& itemEvidence, const QJsonObject& resp, const QString& baseCommit,
+                             int through) {
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        const QString error = resp.value(QStringLiteral("error")).toString();
+        return QStringLiteral("the base's checks couldn't run: %1")
+            .arg(error.isEmpty() ? QStringLiteral("no reason given") : error);
+    }
+    const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+    const QJsonObject e = res.value(QStringLiteral("evidence")).toObject();
+    const QString revision = e.value(QStringLiteral("revision")).toString();
+    if (revision.isEmpty() || revision != baseCommit)
+        return QStringLiteral("the base's checks ran on %1, not the pinned base %2")
+            .arg(revision.isEmpty() ? QStringLiteral("an unknown commit") : shortSha(revision), shortSha(baseCommit));
+    if (!e.value(QStringLiteral("clean")).toBool())
+        return QStringLiteral("the base's checkout had changes before its checks ran");
+    if (e.value(QStringLiteral("inputs_changed")).toBool())
+        return QStringLiteral("the base's files changed while its checks ran");
+    const QString config = e.value(QStringLiteral("config")).toString();
+    if (config.isEmpty() || config != itemEvidence.value(QStringLiteral("config")).toString())
+        return QStringLiteral("the base ran other checks than the item's (their commands or limits differ)");
+    const QString env = e.value(QStringLiteral("environment")).toString();
+    if (env.isEmpty() || env != itemEvidence.value(QStringLiteral("environment")).toString())
+        return QStringLiteral("the base's checks ran in another environment than the item's");
+    if (res.value(QStringLiteral("checks")).toArray().size() < through)
+        return QStringLiteral("the base's checks stopped before the ones that failed here");
+    return {};
+}
+
+BaseComparison compareWithBase(const QJsonArray& itemChecks, const QJsonObject& baseResult, const QString& baseCommit,
+                               const QString& unknownWhy) {
+    BaseComparison out;
+    out.commit = baseCommit;
+    out.why = unknownWhy;
+    out.state = unknownWhy.isEmpty() ? QStringLiteral("compared") : QStringLiteral("unknown");
+    const QJsonArray baseChecks = baseResult.value(QStringLiteral("checks")).toArray();
+    auto baseCheck = [&](qsizetype i, const QString& name) -> QJsonObject {
+        if (i < baseChecks.size() && baseChecks[i].toObject().value(QStringLiteral("name")).toString() == name)
+            return baseChecks[i].toObject();
+        for (const QJsonValue& v : baseChecks)
+            if (v.toObject().value(QStringLiteral("name")).toString() == name) return v.toObject();
+        return {};
+    };
+    const QString at = shortSha(baseCommit);
+    for (qsizetype i = 0; i < itemChecks.size(); ++i) {
+        const QJsonObject c = itemChecks[i].toObject();
+        const QString name = c.value(QStringLiteral("name")).toString();
+        const QString state = c.value(QStringLiteral("state")).toString();
+        if (state == QLatin1String("passed")) continue;
+        if (c.value(QStringLiteral("intermittent")).toBool()) {
+            const QString test = c.value(QStringLiteral("replay")).toObject().value(QStringLiteral("test")).toString();
+            out.failures << FailureVerdict{name, test, QStringLiteral("intermittent"),
+                                           QStringLiteral("failed in the run, passed when run again alone")};
+            continue;
+        }
+        if (!explainable(c)) {
+            const QString why = c.value(QStringLiteral("reason")).toString();
+            out.failures << FailureVerdict{name, {}, QStringLiteral("environment"),
+                                           why.isEmpty() ? QStringLiteral("it didn't finish (%1)").arg(state) : why};
+            continue;
+        }
+        QStringList tests;
+        for (const QJsonValue& v : c.value(QStringLiteral("tests")).toArray()) tests << v.toString();
+        if (tests.isEmpty()) tests << QString();  // the check as a whole
+        const QJsonObject replay = c.value(QStringLiteral("replay")).toObject();
+        const bool reproduced = !replay.isEmpty() && replay.value(QStringLiteral("state")).toString() != QLatin1String("passed");
+        const QJsonObject base = unknownWhy.isEmpty() ? baseCheck(i, name) : QJsonObject{};
+        const QString baseState = base.value(QStringLiteral("state")).toString();
+        QStringList baseTests;
+        for (const QJsonValue& v : base.value(QStringLiteral("tests")).toArray()) baseTests << v.toString();
+        for (const QString& test : std::as_const(tests)) {
+            FailureVerdict f{name, test, QStringLiteral("unknown"), unknownWhy};
+            if (!unknownWhy.isEmpty()) {
+                // As said.
+            } else if (base.isEmpty()) {
+                f.why = QStringLiteral("the base didn't run %1").arg(name);
+            } else if (baseState == QLatin1String("passed")) {
+                f.kind = QStringLiteral("regression");
+                f.why = QStringLiteral("%1 passes on the base %2").arg(name, at);
+            } else if (baseState == QLatin1String("failed") || baseState == QLatin1String("timed_out")) {
+                if (test.isEmpty()) {
+                    f.kind = QStringLiteral("baseline");
+                    f.why = QStringLiteral("%1 fails on the base %2 too").arg(name, at);
+                } else if (baseTests.contains(test)) {
+                    f.kind = QStringLiteral("baseline");
+                    f.why = QStringLiteral("%1 fails on the base %2 too").arg(test, at);
+                } else if (base.value(QStringLiteral("exit_kind")).toString() == QLatin1String("exit") &&
+                           !baseTests.isEmpty()) {
+                    // The base's run got through its tests and named
+                    // others: this one passed there.
+                    f.kind = QStringLiteral("regression");
+                    f.why = QStringLiteral("%1 passes on the base %2 (its check fails there in other tests only)")
+                                .arg(test, at);
+                } else {
+                    f.why = QStringLiteral("%1 failed on the base %2 too, without naming %3").arg(name, at, test);
+                }
+            } else {
+                f.why = QStringLiteral("%1 didn't finish on the base %2 (%3)").arg(name, at, baseState);
+            }
+            if (f.kind == QLatin1String("regression") && reproduced) f.why += QStringLiteral(", and failed again alone");
+            out.failures << f;
+        }
+    }
+    return out;
+}
+
+QString regressionDetail(const BaseComparison& c) {
+    QStringList lines;
+    for (const FailureVerdict& f : c.failures)
+        if (f.kind == QLatin1String("regression")) lines << QStringLiteral("%1 (new: %2)").arg(f.label(), f.why);
+    return lines.join(QStringLiteral("; "));
+}
+
+QString regressionTail(const QJsonArray& itemChecks, const BaseComparison& c) {
+    QString out;
+    for (const QJsonValue& v : itemChecks) {
+        const QJsonObject check = v.toObject();
+        const QString name = check.value(QStringLiteral("name")).toString();
+        QStringList mine, others;
+        for (const FailureVerdict& f : c.failures) {
+            if (f.check != name) continue;
+            (f.kind == QLatin1String("regression") ? mine : others) << f.test;
+        }
+        if (mine.isEmpty()) continue;
+        const QString tail = check.value(QStringLiteral("output_tail")).toString();
+        if (others.isEmpty()) {
+            out += tail.right(1500) + QLatin1Char('\n');
+            continue;
+        }
+        // Mixed: only what its new failures printed (QtTest's FAIL! line for
+        // each, and the location line under it).
+        const QStringList lines = tail.split(QLatin1Char('\n'));
+        QStringList kept;
+        for (qsizetype i = 0; i < lines.size(); ++i) {
+            const bool hit = std::any_of(mine.cbegin(), mine.cend(), [&](const QString& t) {
+                return !t.isEmpty() && lines[i].contains(t + QLatin1Char('('));
+            });
+            if (!hit) continue;
+            kept << lines[i];
+            if (i + 1 < lines.size() && lines[i + 1].trimmed().startsWith(QLatin1String("Loc:"))) kept << lines[++i];
+        }
+        out += kept.join(QLatin1Char('\n')).right(1500) + QLatin1Char('\n');
+    }
+    return out;
+}
+
+QString baselineKey(const QString& baseCommit, const QString& config, const QString& environment, bool sandboxed) {
+    const QByteArray in = QStringList{baseCommit, config, environment, sandboxed ? QStringLiteral("sandboxed")
+                                                                                : QStringLiteral("host")}
+                              .join(QLatin1Char('\n'))
+                              .toUtf8();
+    return QString::fromLatin1(QCryptographicHash::hash(in, QCryptographicHash::Sha256).toHex());
+}
+
+QString baselineCachePath(const QString& dir, const QString& key) {
+    return QDir(dir).filePath(QStringLiteral("reports/baselines/") + key + QStringLiteral(".json"));
+}
+
+std::optional<QJsonObject> loadBaseline(const QString& dir, const QString& key, int through) {
+    static const QRegularExpression hex(QStringLiteral("^[0-9a-f]{64}$"));
+    if (!hex.match(key).hasMatch()) return std::nullopt;
+    QFile f(baselineCachePath(dir, key));
+    if (!f.open(QIODevice::ReadOnly)) return std::nullopt;
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    if (o.value(QStringLiteral("key")).toString() != key || o.value(QStringLiteral("through")).toInt() < through)
+        return std::nullopt;
+    const QJsonObject result = o.value(QStringLiteral("result")).toObject();
+    if (result.isEmpty()) return std::nullopt;
+    return result;
+}
+
+bool saveBaseline(const QString& dir, const QString& key, int through, const QJsonObject& result, QString* error) {
+    const QString path = baselineCachePath(dir, key);
+    QDir().mkpath(QFileInfo(path).path());
+    QSaveFile f(path);
+    const QJsonObject o{{QStringLiteral("key"), key},
+                        {QStringLiteral("through"), through},
+                        {QStringLiteral("at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+                        {QStringLiteral("result"), result}};
+    if (!f.open(QIODevice::WriteOnly) || f.write(QJsonDocument(o).toJson(QJsonDocument::Compact)) < 0 || !f.commit()) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    return true;
+}
+
+QString baselineRunsDir(const QString& dir) { return QDir(dir).filePath(QStringLiteral("baseline-runs")); }
 
 QString uncommittedMessage(const QStringList& files) {
     return QStringLiteral("You left uncommitted changes: %1. Commit them, or delete them if they're scratch, then "
@@ -1462,6 +1922,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("worker_id", it.workerId);
     put("branch", it.branch);
     put("base", it.base);
+    put("base_commit", it.baseCommit);
     put("worktree", it.worktree);
     put("started", it.started);
     put("reported", it.reported);
@@ -1508,6 +1969,7 @@ QJsonObject toJson(const Item& it, bool body) {
     if (it.reviewRestarted) o[QStringLiteral("review_restarted")] = true;
     put("running_since", it.runningSince);
     if (it.ranSecs) o[QStringLiteral("ran_secs")] = it.ranSecs;
+    if (it.checksWaitMs) o[QStringLiteral("checks_wait_ms")] = it.checksWaitMs;
     put("timed_out", it.timedOut);
     if (reviewing(it)) o[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
     if (body) o[QStringLiteral("spec")] = it.body;
@@ -1858,17 +2320,17 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
         return o && o->stack == stack.id;
     };
     const Item* newest = nullptr;
-    // A fix in line (marked ready, running, in review, …) holds the card back
-    // like a phase: the stack isn't finished while it's still to run. A draft
-    // nobody marked ready doesn't; it's listed open.
-    bool fixInLine = false;
+    // Every fix not dropped holds the card back like a phase, a draft
+    // included: the stack isn't finished while any fix is still to be
+    // accepted or dropped (docs/queue.md, "Stack ready"). A draft is never
+    // started, accepted or dropped for you: it's listed as pending.
     for (const Item* it : chain) {
         if (it->state == State::Dropped) continue;
         const bool fix = !it->fixOf.isEmpty() && inStack(it->fixOf);
         if (fix) {
             r.fixes << it->id;
             if (it->state != State::Done) r.openFixes << it->id;
-            if (it->state != State::Done && it->state != State::Draft) fixInLine = true;
+            if (it->state == State::Draft) r.pendingDrafts << it->id;
         } else {
             r.phases << it->id;
         }
@@ -1877,8 +2339,11 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     bool allDone = !r.phases.isEmpty();
     for (const QString& id : r.phases)
         if (byId.value(id)->state != State::Done) allDone = false;
-    if (!allDone || fixInLine || !newest) return r;
-    r.ready = true;
+    if (!allDone || !newest) return r;
+    // Every phase accepted, a fix still open: held. What it has so far (its
+    // branch, accepted commits, PR) is filled in to be shown, never to act on.
+    r.held = !r.openFixes.isEmpty();
+    r.ready = !r.held;
     r.branch = newest->branch;
     r.commitOf = newest->id;
     r.commit = newest->acceptedCommit;
@@ -2050,6 +2515,16 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
                       {QStringLiteral("fix_of"), it->fixOf},
                       {QStringLiteral("from_review"), fromReview.contains(id)},
                       {QStringLiteral("open"), r.openFixes.contains(id)}};
+        // A draft that holds the stack: what it's for, and what to do with it.
+        if (r.held && r.pendingDrafts.contains(id)) {
+            f[QStringLiteral("pending")] = true;
+            const QString of = byId.contains(it->fixOf) ? byId.value(it->fixOf)->title : QString();
+            f[QStringLiteral("reason")] =
+                QStringLiteral("A draft fix of %1%2%3, not marked ready: Mark ready to run it, or drop it. Until then "
+                               "nothing is published.")
+                    .arg(it->fixOf, of.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(of),
+                         fromReview.contains(id) ? QStringLiteral(" from its review") : QString());
+        }
         if (!it->acceptedCommit.isEmpty()) f[QStringLiteral("accepted_commit")] = it->acceptedCommit;
         fixes << f;
     }
@@ -2057,6 +2532,7 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
                     {QStringLiteral("base"), r.base},
                     {QStringLiteral("dismissed"), r.dismissed},
                     {QStringLiteral("open_fixes"), int(r.openFixes.size())},
+                    {QStringLiteral("held"), r.held},
                     {QStringLiteral("phases"), phases},
                     {QStringLiteral("fixes"), fixes},
                     {QStringLiteral("uncommitted"), uncommitted}};
@@ -2391,7 +2867,10 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             why = it->state == State::Draft ? QStringLiteral("a draft, not marked ready")
                                             : QStringLiteral("not accepted yet (%1)").arg(stateName(it->state));
             if (!fix && firstOpenPhase.isEmpty()) firstOpenPhase = id;
-            if (fix && it->state != State::Draft && inLineFix.isEmpty()) inLineFix = id;
+            // A stack's draft fix holds it like one in line (docs/queue.md,
+            // "Stack ready"): nothing to publish until it's accepted or
+            // dropped. A loose item's draft fix doesn't.
+            if (fix && (it->state != State::Draft || !u.loose) && inLineFix.isEmpty()) inLineFix = id;
             if (fix && it->state == State::Draft && draftFix.isEmpty()) draftFix = id;
         } else {
             anyDone = true;
@@ -2463,11 +2942,18 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                                   "commits were kept, or its branch couldn't be read then): retry it")
                        .arg(missingCommit.join(QStringLiteral(", "))),
                    QStringLiteral("retry"));
+    // How a fix that holds it stands: "is ready", or "is a draft, not marked
+    // ready (Mark ready or drop it)".
+    auto fixStands = [&](const QString& id) {
+        const State s = byId.value(id)->state;
+        return s == State::Draft ? QStringLiteral("is a draft, not marked ready (Mark ready or drop it)")
+                                 : QStringLiteral("is %1").arg(stateName(s));
+    };
     if (allMerged) {
         if (!inLineFix.isEmpty())
             return set(QStringLiteral("in_progress"),
-                       QStringLiteral("Everything accepted is in %1; fix %2 is %3: once accepted, it needs a new PR")
-                           .arg(f.defaultBranch, titled(inLineFix), stateName(byId.value(inLineFix)->state)),
+                       QStringLiteral("Everything accepted is in %1; fix %2 %3: once accepted, it needs a new PR")
+                           .arg(f.defaultBranch, titled(inLineFix), fixStands(inLineFix)),
                        QStringLiteral("wait"));
         QString reason = QStringLiteral("Everything accepted is in %1").arg(f.defaultBranch);
         if (!prMergedHead.isEmpty()) reason += QStringLiteral(" (%1 was merged)").arg(prName);
@@ -2476,8 +2962,8 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     }
     if (!inLineFix.isEmpty())
         return set(QStringLiteral("in_progress"),
-                   QStringLiteral("Fix %1 is %2: it isn't accepted yet%3")
-                       .arg(titled(inLineFix), stateName(byId.value(inLineFix)->state),
+                   QStringLiteral("Fix %1 %2: it isn't accepted yet%3")
+                       .arg(titled(inLineFix), fixStands(inLineFix),
                             hasPr ? QStringLiteral(" (%1 will need it)").arg(prName) : QString()),
                    QStringLiteral("wait"));
     if (!hasPr) {
@@ -2681,7 +3167,15 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                               : QStringLiteral(" · waiting on %1 background shells").arg(n);
             return out;
         }
-        if (st == QLatin1String("checking")) return QStringLiteral("Checking");
+        if (st == QLatin1String("checking")) {
+            // Its checks wait for the repository's heavy-check permit (cortlandd's "waiting").
+            const QString waiting = str(o, "waiting");
+            if (waiting.isEmpty()) return QStringLiteral("Checking");
+            static const QRegularExpression line(QStringLiteral("(\\d+) of (\\d+) in line"));
+            if (const auto m = line.match(waiting); m.hasMatch())
+                return QStringLiteral("Checking · waiting its turn, %1 of %2 in line").arg(m.captured(1), m.captured(2));
+            return QStringLiteral("Checking · waiting its turn");
+        }
         if (st == QLatin1String("review")) {
             const QString checks = str(o, "checks");
             // The agent review, once checks passed: running, or its verdict.
@@ -2749,7 +3243,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
                        {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0},
-                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0},
+                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0}, {QStringLiteral("stack_held"), 0},
                        {QStringLiteral("with_lead"), 0}, {QStringLiteral("reviewing"), 0}};
     QJsonArray needs;
     for (const QString& id : order) {
@@ -2787,15 +3281,24 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         if (r == QLatin1String("review")) {
             QStringList parts;
             const QString checks = str(o, "checks");
-            parts << (checks == QLatin1String("pass")   ? QStringLiteral("Checks pass")
+            // Failing, or a pass that isn't cleared (it was for an earlier
+            // commit): why, in the words the drawer and cortland-ctl queue why
+            // use (checks_explain), and the one thing to do next.
+            const QJsonObject explain = o.value(QStringLiteral("checks_explain")).toObject();
+            const bool explained = (checks == QLatin1String("fail") || checks == QLatin1String("pass")) &&
+                                   !explain.isEmpty() && !explain.value(QStringLiteral("cleared")).toBool() &&
+                                   !explain.value(QStringLiteral("headline")).toString().isEmpty();
+            parts << (explained                         ? explain.value(QStringLiteral("headline")).toString()
+                      : checks == QLatin1String("pass") ? QStringLiteral("Checks pass")
                       : checks == QLatin1String("fail") ? QStringLiteral("Checks failing")
                       : checks == QLatin1String("none") ? QStringLiteral("No checks")
                                                          : str(o, "reason"));
+            if (explained) card[QStringLiteral("checks_explain")] = explain;
             // "Checks passed · reviewed by agent (opus): approved"; the
             // sign-off or feedback is the card's `signoff`.
             const QString verdict = verdictLabel(str(o, "verdict"));
             if (!verdict.isEmpty()) {
-                if (checks == QLatin1String("pass")) parts.first() = QStringLiteral("Checks passed");
+                if (checks == QLatin1String("pass") && !explained) parts.first() = QStringLiteral("Checks passed");
                 const QString model = str(o, "review_model");
                 parts << (model.isEmpty() ? QStringLiteral("reviewed by agent: %1").arg(verdict)
                                           : QStringLiteral("reviewed by agent (%1): %2").arg(model, verdict));
@@ -2883,6 +3386,58 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         sortedNeeds << readyCard;
         counts[QStringLiteral("stack_ready")] = counts.value(QStringLiteral("stack_ready")).toInt() + 1;
+    }
+    // A stack whose phases are all accepted, held by a draft fix nobody
+    // marked ready: one card naming each draft, with Mark ready and Drop.
+    // Its progress, PR and evidence show; it's never called ready, and
+    // nothing on it publishes. Held by a fix that's running, in review or
+    // blocked: no card (its own station, or its own Needs you card).
+    for (const QJsonValue& v : stacks) {
+        const QJsonObject st = v.toObject();
+        const QJsonObject held = st.value(QStringLiteral("held")).toObject();
+        // Merged or not: the draft still waits for a decision.
+        if (held.isEmpty()) continue;
+        const QString sid = str(st, "id");
+        QJsonArray drafts;
+        for (const QJsonValue& fv : held.value(QStringLiteral("fixes")).toArray()) {
+            const QJsonObject f = fv.toObject();
+            if (!f.value(QStringLiteral("pending")).toBool()) continue;
+            const QString fid = str(f, "id");
+            QJsonObject d{{QStringLiteral("id"), fid},
+                          {QStringLiteral("title"), str(f, "title")},
+                          {QStringLiteral("fix_of"), str(f, "fix_of")},
+                          {QStringLiteral("reason"), str(f, "reason")},
+                          {QStringLiteral("from_review"), f.value(QStringLiteral("from_review")).toBool()}};
+            if (byId.contains(fid)) d[QStringLiteral("station")] = station(fid);
+            drafts << d;
+        }
+        if (drafts.isEmpty()) continue;
+        const int phases = int(held.value(QStringLiteral("phases")).toArray().size());
+        const int fixes = int(held.value(QStringLiteral("fixes")).toArray().size());
+        const int open = held.value(QStringLiteral("open_fixes")).toInt();
+        QStringList parts{phases == 1 ? QStringLiteral("1 phase accepted") : QStringLiteral("%1 phases accepted").arg(phases)};
+        parts << QStringLiteral("%1 of %2 %3 accepted")
+                     .arg(fixes - open)
+                     .arg(fixes)
+                     .arg(fixes == 1 ? QStringLiteral("fix") : QStringLiteral("fixes"));
+        if (const int ev = held.value(QStringLiteral("evidence")).toInt())
+            parts << (ev == 1 ? QStringLiteral("1 evidence file") : QStringLiteral("%1 evidence files").arg(ev));
+        if (!str(held, "pr_url").isEmpty()) {
+            const int n = held.value(QStringLiteral("pr_number")).toInt();
+            parts << QStringLiteral("%1 stays as it is until then").arg(n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("its PR"));
+        }
+        sortedNeeds << QJsonObject{
+            {QStringLiteral("id"), sid},
+            {QStringLiteral("stack"), sid},
+            {QStringLiteral("title"), stackTitle(sid)},
+            {QStringLiteral("role"), QStringLiteral("stack_held")},
+            {QStringLiteral("kind"), QStringLiteral("Stack not ready")},
+            {QStringLiteral("where"), drafts.size() == 1 ? QStringLiteral("a draft fix waits for you")
+                                                         : QStringLiteral("%1 draft fixes wait for you").arg(drafts.size())},
+            {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
+            {QStringLiteral("held"), held},
+            {QStringLiteral("drafts"), drafts}};
+        counts[QStringLiteral("stack_held")] = counts.value(QStringLiteral("stack_held")).toInt() + int(drafts.size());
     }
     // Then review, blocked, stale; panel order within each.
     for (const char* want : {"review", "blocked", "stale"})
@@ -3295,6 +3850,15 @@ qint64 idleTimeoutSeconds(const QString& text) {
         return 0;
     const auto parsed = durationSeconds(t);
     return parsed && *parsed > 0 ? *parsed : 15 * 60;
+}
+
+qint64 checkWaitSeconds(const QString& text) {
+    const QString t = text.trimmed().toLower();
+    if (t == QLatin1String("0") || t == QLatin1String("off") || t == QLatin1String("none") ||
+        t == QLatin1String("false"))
+        return 0;
+    const auto parsed = durationSeconds(t);
+    return parsed && *parsed > 0 ? *parsed : 3600;
 }
 
 IdleClock::Due IdleClock::due(qint64 nowMs, qint64 limitSecs) const {
@@ -3870,6 +4434,217 @@ QString sandboxedRoot(const QString& workspace, QString* why) {
     if (named.isEmpty() || QFileInfo(QDir(admin).absoluteFilePath(named)).canonicalFilePath() != dotGit.canonicalFilePath())
         return fail(unconfirmed);
     return QFileInfo(main).canonicalFilePath();
+}
+
+// --- Heavy checks across worktrees ----------------------------------------------------
+
+QString repositoryIdentity(const QString& checkout) {
+    const QString root = QDir::cleanPath(checkout);
+    auto canonical = [](const QString& path) {
+        const QString c = QFileInfo(path).canonicalFilePath();
+        return c.isEmpty() ? QDir::cleanPath(path) : c;
+    };
+    const QFileInfo dotGit(root + QStringLiteral("/.git"));
+    if (!dotGit.isFile()) return canonical(root);
+    QFile f(dotGit.filePath());
+    if (!f.open(QIODevice::ReadOnly)) return canonical(root);
+    const QString line = QString::fromUtf8(f.readLine(4096)).trimmed();
+    if (!line.startsWith(QLatin1String("gitdir:"))) return canonical(root);
+    QString gitdir = line.mid(7).trimmed();
+    if (QDir::isRelativePath(gitdir)) gitdir = root + QLatin1Char('/') + gitdir;
+    gitdir = QDir::cleanPath(gitdir);
+    // <main>/.git/worktrees/<name>: its commondir is the main .git.
+    QString common = gitdir;
+    QFile cd(gitdir + QStringLiteral("/commondir"));
+    if (cd.open(QIODevice::ReadOnly)) {
+        const QString c = QString::fromUtf8(cd.readLine(4096)).trimmed();
+        if (!c.isEmpty()) common = QDir::cleanPath(QDir::isRelativePath(c) ? gitdir + QLatin1Char('/') + c : c);
+    }
+    const QFileInfo ci(common);
+    // A bare or unusual layout: the common git dir is the identity.
+    if (ci.fileName() != QLatin1String(".git")) return canonical(common);
+    return canonical(ci.path());
+}
+
+QString checkoutOf(const QString& dir) {
+    if (dir.isEmpty()) return {};
+    QString d = QDir::cleanPath(QDir(dir).absolutePath());
+    for (;;) {
+        if (QFileInfo::exists(d + QStringLiteral("/.git"))) return d;
+        const QString up = QFileInfo(d).path();
+        if (up == d) return {};
+        d = up;
+    }
+}
+
+CheckGate::Enter CheckGate::enter(const QString& repo, const QString& worktree, const QString& label, bool joinRunning,
+                                  qint64 nowMs) {
+    Enter out;
+    if (const quint64 have = ticketFor(worktree)) {
+        const Ticket& t = m_tickets[have];
+        if (!t.granted() || joinRunning) {
+            out.ticket = have;
+            out.granted = t.granted();
+            out.joined = true;
+            return out;
+        }
+        // Granted, and the caller wants a run of its own: a fresh ticket
+        // after it (grant() passes it over while that one holds).
+    }
+    Ticket t;
+    t.id = ++m_next;
+    t.repo = repo;
+    t.worktree = worktree;
+    t.label = label;
+    t.askedMs = nowMs;
+    m_tickets.insert(t.id, t);
+    m_lines[repo] << t.id;
+    ++m_stats[repo].waiting;
+    grant(repo, nowMs);
+    out.ticket = t.id;
+    out.granted = m_tickets.value(t.id).granted();
+    return out;
+}
+
+QList<quint64> CheckGate::grant(const QString& repo, qint64 nowMs) {
+    QList<quint64> out;
+    QList<quint64>& line = m_lines[repo];
+    QList<quint64>& holders = m_holders[repo];
+    Stats& st = m_stats[repo];
+    for (int i = 0; i < line.size() && holders.size() < m_limit;) {
+        Ticket& t = m_tickets[line.at(i)];
+        bool busy = false;  // its worktree's earlier ticket still runs
+        for (quint64 h : std::as_const(holders))
+            if (m_tickets.value(h).worktree == t.worktree) busy = true;
+        if (busy) {
+            ++i;
+            continue;
+        }
+        line.removeAt(i);
+        t.grantedMs = nowMs;
+        holders << t.id;
+        --st.waiting;
+        ++st.granted;
+        const qint64 waited = qMax<qint64>(0, nowMs - t.askedMs);
+        st.totalWaitMs += waited;
+        st.longestWaitMs = qMax(st.longestWaitMs, waited);
+        st.active = int(holders.size());
+        st.peak = qMax(st.peak, st.active);
+        out << t.id;
+    }
+    return out;
+}
+
+QList<quint64> CheckGate::leave(quint64 id, qint64 nowMs) {
+    const auto found = m_tickets.constFind(id);
+    if (found == m_tickets.cend()) return {};
+    const Ticket t = *found;
+    m_tickets.erase(found);
+    Stats& st = m_stats[t.repo];
+    if (t.granted()) {
+        m_holders[t.repo].removeAll(id);
+        st.active = int(m_holders[t.repo].size());
+    } else {
+        m_lines[t.repo].removeAll(id);
+        --st.waiting;
+        ++st.cancelled;
+    }
+    return grant(t.repo, nowMs);
+}
+
+QList<quint64> CheckGate::expire(qint64 nowMs, QList<quint64>* expired) {
+    QList<quint64> granted;
+    if (m_maxWaitMs <= 0) return granted;
+    for (const QString& repo : m_lines.keys()) {
+        const QList<quint64> line = m_lines.value(repo);
+        for (quint64 id : line) {
+            const Ticket& t = m_tickets[id];
+            if (nowMs - t.askedMs < m_maxWaitMs) continue;
+            if (expired) *expired << id;
+            m_tickets.remove(id);
+            m_lines[repo].removeAll(id);
+            Stats& st = m_stats[repo];
+            --st.waiting;
+            ++st.expired;
+        }
+        granted += grant(repo, nowMs);
+    }
+    return granted;
+}
+
+QList<quint64> CheckGate::regrant(qint64 nowMs) {
+    QList<quint64> out;
+    for (const QString& repo : m_lines.keys()) out += grant(repo, nowMs);
+    return out;
+}
+
+std::optional<CheckGate::Ticket> CheckGate::ticket(quint64 id) const {
+    const auto it = m_tickets.constFind(id);
+    if (it == m_tickets.cend()) return std::nullopt;
+    return *it;
+}
+
+quint64 CheckGate::ticketFor(const QString& worktree) const {
+    // The newest: a fresh one waits behind a granted one of the same worktree.
+    quint64 best = 0;
+    for (auto it = m_tickets.cbegin(); it != m_tickets.cend(); ++it)
+        if (it->worktree == worktree && it->id > best) best = it->id;
+    return best;
+}
+
+int CheckGate::position(quint64 id) const {
+    const auto it = m_tickets.constFind(id);
+    if (it == m_tickets.cend() || it->granted()) return 0;
+    return int(m_lines.value(it->repo).indexOf(id)) + 1;
+}
+
+QString CheckGate::reason(quint64 id, qint64 nowMs) const {
+    const auto it = m_tickets.constFind(id);
+    if (it == m_tickets.cend() || it->granted()) return {};
+    QStringList holders;
+    for (quint64 h : m_holders.value(it->repo)) {
+        const Ticket& o = m_tickets[h];
+        holders << (o.label.isEmpty() ? QFileInfo(o.worktree).fileName() : o.label);
+    }
+    const int pos = position(id);
+    const int ahead = int(m_lines.value(it->repo).size());
+    const QString who = holders.isEmpty() ? QStringLiteral("another worktree") : holders.join(QStringLiteral(", "));
+    const qint64 secs = qMax<qint64>(0, (nowMs - it->askedMs) / 1000);
+    QString text = QStringLiteral("waiting for heavy checks: %1 of %2 at once in %3 running (%4); %5 of %6 in line, %7s so far")
+                       .arg(m_holders.value(it->repo).size())
+                       .arg(m_limit)
+                       .arg(QFileInfo(it->repo).fileName(), who)
+                       .arg(pos)
+                       .arg(ahead)
+                       .arg(secs);
+    if (m_maxWaitMs > 0) text += QStringLiteral(", gives up after %1s").arg(m_maxWaitMs / 1000);
+    return text;
+}
+
+qint64 CheckGate::nextDeadline() const {
+    if (m_maxWaitMs <= 0) return -1;
+    qint64 best = -1;
+    for (auto it = m_lines.cbegin(); it != m_lines.cend(); ++it)
+        if (!it->isEmpty()) {
+            const qint64 d = m_tickets.value(it->first()).askedMs + m_maxWaitMs;
+            if (best < 0 || d < best) best = d;
+        }
+    return best;
+}
+
+CheckGate::Stats CheckGate::stats(const QString& repo) const { return m_stats.value(repo); }
+
+QStringList CheckGate::repos() const {
+    QStringList out = m_stats.keys();
+    out.sort();
+    return out;
+}
+
+QList<CheckGate::Ticket> CheckGate::tickets(const QString& repo) const {
+    QList<Ticket> out;
+    for (quint64 id : m_holders.value(repo)) out << m_tickets.value(id);
+    for (quint64 id : m_lines.value(repo)) out << m_tickets.value(id);
+    return out;
 }
 
 }  // namespace queue
