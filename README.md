@@ -31,8 +31,9 @@ and building from source.
   you, with a task's workers grouped under its lead (see [Agent
   inbox](#agent-inbox)). It shows each agent's state (working,
   waiting for you, done), context usage, and cost, under a title for the
-  session: the agent's own, or one made by your local Ollama (never a cloud
-  model). `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
+  session: the agent's own (Claude Code and Antigravity write one), or, when
+  it has none, one made by your local Ollama (never a cloud model).
+  `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
   notification focuses that pane when you click it. A command that fails in a
   pane you aren't looking at joins the same cycle. What each closed tab's
   agents cost is kept in `~/.config/cortland/session-costs.jsonl`.
@@ -99,7 +100,10 @@ and building from source.
 - **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
   Antigravity sessions, most recently used first. Each shows the last thing
   you asked; arrow through them to read their last few exchanges beside the
-  list, and resume one in the right directory.
+  list, and resume one in the right directory. A session is listed under the
+  agent's own title; one without (Codex never writes one) gets a short title
+  from your local Ollama if it is installed, and otherwise shows its first
+  prompt.
 
 `Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
 `Ctrl+Shift` here, since Hyprland owns Super; plain `Ctrl` keys go to the
@@ -727,9 +731,12 @@ are refreshed every time Cortland starts.
   off", so the skill can plan but not propose.
 
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
-`bubblewrap` (sandboxed panes), `ollama` (local session titles), `qt6-svg`
-and `qt6-imageformats` (more image types in diffs), and Prettier, ruff,
-gofmt, or rustfmt for Format Document.
+`bubblewrap` (sandboxed panes), `ollama` (local titles in the Agents panel
+and Session Recall for sessions the agent didn't title; it uses
+`gemma4:12b` or the model picked in Preferences → Agents if installed, else
+the first installed model, and never downloads one), `qt6-svg` and
+`qt6-imageformats` (more image types in diffs), and Prettier, ruff, gofmt,
+or rustfmt for Format Document.
 
 ### Building without installing
 

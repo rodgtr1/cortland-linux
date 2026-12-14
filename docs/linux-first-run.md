@@ -30,8 +30,8 @@ its own subscription or API key, and Cortland shows the cost the agent reports
 once hooks are installed. Some features start extra agent sessions, and each
 of those uses tokens: the delegate skill (on by default, but it only runs when
 you ask for it), tasks, and the work queue (off by default; its reviewer is
-another model). Session titles come only from a local Ollama, never a cloud
-model. The remote API is off by default.
+another model). Session titles are the agent's own or, when it has none,
+made by a local Ollama, never by a cloud model. The remote API is off by default.
 
 ### 1.1 Install
 
@@ -216,9 +216,6 @@ no sign-in), and `help-output.txt` has `install.sh --help` and
 - **The README's skill list is incomplete.** Its "Shipped skills" section
   lists `cortland-panes` and `delegate`, but installing hooks also installs
   `cortland-queue`.
-- **Ollama wording differs.** The PKGBUILD's `optdepends` says Ollama is for
-  "local commit messages and Session Recall titles". The README and
-  Preferences say it's for session titles.
 - **Off-Omarchy wording.** After **Make Cortland the Default Terminal**, the
   message says "Omarchy's Super+Return now opens it", even on desktops that
   aren't Omarchy.
