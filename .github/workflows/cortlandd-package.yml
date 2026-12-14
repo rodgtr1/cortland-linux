@@ -6,9 +6,10 @@ name: Package cortlandd
 # one merged manifest.json go to the GitHub release, where the app's download
 # fallback looks (releases/download/v<version>/<file>).
 #
-# The builder image (Ubuntu 22.04 + static Qt Core) lives on ghcr.io, tagged
-# by a hash of its Dockerfile, and is used by digest. It is rebuilt only when
-# the Dockerfile changes, so a normal run never downloads or compiles Qt.
+# The builder image (Ubuntu 22.04 + static Qt Core, Concurrent and Network)
+# lives on ghcr.io, tagged by a hash of its Dockerfile, and is used by digest.
+# It is rebuilt only when the Dockerfile changes, so a normal run never
+# downloads or compiles Qt.
 # Only a run on the default branch or a tag may push it: a pull request or a
 # manual run on another branch builds it locally and uses it unpushed.
 #
