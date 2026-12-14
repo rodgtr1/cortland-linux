@@ -5051,6 +5051,8 @@ private slots:
     // launch's refresh, writes nothing and never runs the agent.
     void installerDiscoveryIsReadOnly() {
         QTemporaryDir dir, bin;
+        QVERIFY(dir.isValid());
+        QVERIFY(bin.isValid());
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
         QDir().mkpath(home);
         QDir().mkpath(helpers);
@@ -5126,6 +5128,7 @@ private slots:
     // stay byte for byte, and a repeat install changes nothing.
     void installerInstallsOnlyTheChosenAgent() {
         QTemporaryDir dir;
+        QVERIFY(dir.isValid());
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
         QDir().mkpath(helpers);
         for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
@@ -5175,6 +5178,7 @@ private slots:
     // clears it.
     void installerErrorsReachLastError() {
         QTemporaryDir dir;
+        QVERIFY(dir.isValid());
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
         QDir().mkpath(helpers);
         write(home + "/.claude/settings.json", "{}");
