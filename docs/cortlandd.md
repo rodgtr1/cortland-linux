@@ -1271,13 +1271,15 @@ build ID, and `dist/` file ownership as the invoking user via `--user
 - **Base image & glibc baseline:** `ubuntu:22.04` (**glibc 2.35**), which runs
   on Ubuntu 22.04 / 24.04 / 26.04, Debian 12+ (glibc 2.36), Fedora 36+, and
   Arch Linux.
-- **Qt 6 Core without ICU:** built from Qt 6 `qtbase` source inside a cached
-  Docker layer (`cortland-qt6core-noicu:<arch>`) with `-no-icu`, `-no-gui`,
-  `-no-widgets`, `-no-sql`, `-no-network`, `-no-dbus`, `-no-opengl`,
-  `-no-openssl`, `-release`, and `-static` (or shared `libQt6Core.so.6` +
-  `libQt6Concurrent.so.6` with `$ORIGIN/lib` RPATH—preferring static Qt if
-  size is smaller and build is clean, else shared + `$ORIGIN/lib`). The Qt
-  builder layer is cached in Docker so rebuilding `cortlandd` takes seconds.
+- **Qt 6 Core, Concurrent and Network without ICU:** built statically from
+  Qt 6 `qtbase` source inside a cached Docker layer
+  (`packaging/Dockerfile.cortlandd-builder`) with ICU, GUI, widgets, SQL,
+  D-Bus, XML and OpenGL off. Network is on because `cortlandd` waits for a
+  proof site's URL with `QNetworkAccessManager`; its TLS backend loads OpenSSL
+  at run time (not linked), and GSSAPI, brotli and libproxy are off, so no
+  Qt, ICU or OpenSSL library is needed at run time (`bin/package-cortlandd`
+  checks `ldd`). The Qt builder layer is cached in Docker so rebuilding
+  `cortlandd` takes seconds.
 - **Size budget:** ~5 MB gzipped download, ~12 MB unpacked on disk (avoiding
   ICU's ~39 MB of locale tables).
 - **Outputs:**
@@ -1559,7 +1561,7 @@ shell rc files on the remote host).
 ### 1. Remote Package (`bin/package-cortlandd` & `Dockerfile.cortlandd-builder`)
 
 - `bin/package-cortlandd` builds all four pure-Qt-Core helpers alongside
-  `cortlandd` using the same cached static ICU-free Qt 6 Core builder image
+  `cortlandd` using the same cached static ICU-free Qt 6 builder image
   (`packaging/Dockerfile.cortlandd-builder`):
   - `cortland-agent-status`
   - `cortland-ctl`
