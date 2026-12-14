@@ -62,12 +62,12 @@ struct Step {
     QString action;  // open, click, type, wait, shot, reload, expect, gone
     QString value;   // open: a path on the site; click, wait, expect, gone: a
                      // selector; type: the text; shot: the caption
-    QString into;    // type: the field's selector (empty: where the focus is)
+    QString into{};  // type: the field's selector (empty: where the focus is)
     int ms = -1;     // wait: milliseconds, when it's a number rather than a selector
     // expect: what the match must show, beyond being visible: its text
     // contains `text`; a form field's value is exactly `field` (JSON "value").
-    std::optional<QString> text;
-    std::optional<QString> field;
+    std::optional<QString> text{};
+    std::optional<QString> field{};
     bool operator==(const Step&) const = default;
 };
 // A step that checks the page rather than drives it: "expect" and "gone".
@@ -90,16 +90,16 @@ struct Ran {
     int exitCode = -1;
     qint64 durationMs = 0;
     int timeoutSeconds = 0;  // the limit it ran under
-    QString output;  // head and tail, with what was cut marked (capOutput)
+    QString output{};  // head and tail, with what was cut marked (capOutput)
     QString note;    // why it didn't run, or ran only partly; a failed step's error
-    QList<Shot> shots;    // screenshot parts: what was taken, in order
+    QList<Shot> shots{};  // screenshot parts: what was taken, in order
     int failedStep = -1;  // screenshot parts: the step that failed, from 0
     bool cut = false;     // command parts: `output` lost some of the middle (capOutput)
     // Command parts whose output was cut: what the process printed that was
     // kept, its head and its tail apart, without the "[… cut …]" mark that
     // `output` shows between them. Expected texts are looked for in each
     // (never across the two, nor in the mark); none kept means none found.
-    QStringList kept;
+    QStringList kept{};
     bool operator==(const Ran&) const = default;
 };
 
@@ -269,8 +269,8 @@ struct Config {
     QStringList never;   // these don't, even when interfaceGlobs() lists them
     int commandTimeout = kDefaultCommandTimeout;  // command_timeout, seconds per command part
     int maxCommands = kDefaultMaxCommands;        // max_commands, run per proof; the rest are skipped
-    QString serve;  // serve: the command that starts the site, for screenshots and Try it
-    QString url;    // url: where it answers (http or https); empty when not set or not a URL
+    QString serve{};  // serve: the command that starts the site, for screenshots and Try it
+    QString url{};    // url: where it answers (http or https); empty when not set or not a URL
     int serveTimeout = kDefaultServeTimeout;      // serve_timeout: seconds to wait for `url` to answer
     bool operator==(const Config&) const = default;
 };
