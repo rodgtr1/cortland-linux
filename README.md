@@ -720,9 +720,12 @@ are refreshed every time Cortland starts.
   It differs from `delegate` in where and how the work runs. `delegate` is a
   quick one-off in your current checkout, supervised and reviewed by the agent
   you are talking to. The queue is tracked, isolated and asynchronous: each
-  item gets its own worktree and branch, the repository's checks, an
-  independent reviewer and, for phases, a stack, and nothing is merged,
-  pushed or accepted until you accept it.
+  item gets its own worktree and branch. Queue runs the repository's
+  configured checks and can request an independent review. By default,
+  you decide whether to accept each item. With `review: accept`, the
+  reviewer can accept work automatically, including in **Agent signs off**
+  and **Overnight** plans. Acceptance can unblock the next phase. Pushing
+  and merging still require your explicit action.
 
   The skill is always there, but the queue is off by default. Turn it on with
   Preferences → Agents → Work queue, or `[queue] enabled = true` in
