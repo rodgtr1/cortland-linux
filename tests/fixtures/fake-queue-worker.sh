@@ -37,13 +37,19 @@ evidence=$(grep -o 'other evidence of your work in [^ ]*' <<<"$brief" | head -1 
 
 agent() { printf '\033]666;vte.ext.cortland.agent=%s\033\\' "$1"; }
 commit() { git commit -qam "$1" >/dev/null 2>&1 || { git add -A && git commit -qm "$1"; }; }
-# One message: its lines arrive together; wait for the first, then take the
-# rest. Like an agent, it stays at a prompt (or done) until input comes.
+# One message: like an agent, it waits at its prompt (done, as its Stop
+# hook says) until a message is submitted: Cortland types mail only then,
+# and Enter completes its last line. `await any`: at a prompt you answer in
+# the pane (it stays ready), any line will do.
 await() {
     local line
-    read -r line || exit 0
+    [ "${1:-}" = any ] || agent done
+    while :; do
+        read -r line || exit 0
+        [ "${1:-}" = any ] && break
+        case "$line" in *'</cortland>'*) break ;; esac
+    done
     agent busy
-    while read -r -t 1 line; do :; done
 }
 
 trusted=$(jq -r --arg p "$PWD" '.projects[$p].hasTrustDialogAccepted // false' ~/.claude.json 2>/dev/null)
@@ -75,13 +81,12 @@ case "$mode" in
     exit) echo "giving up"; exit 3 ;;
     hang) echo "working on it"; while true; do sleep 3600; done ;;
     ask) "$ctl" ask "Should $item touch the README too?" >/dev/null; echo "asked"; await ;;
-    prompt) echo "Allow this command? 1. Yes  2. No"; agent ready; await ;;
-    limit) echo "You've hit your limit · resets 3pm"; agent done; await ;;
+    prompt) echo "Allow this command? 1. Yes  2. No"; agent ready; await any ;;
+    limit) echo "You've hit your limit · resets 3pm"; await ;;
     denied:*)
         dir=${mode#denied:}
         if [ "${CORTLAND_SANDBOX:-}" = 1 ] && ! touch "$dir/written-by-$item" 2>/dev/null; then
             touch /usr/queue-denied-$item
-            agent done
             await
         fi
         ;;

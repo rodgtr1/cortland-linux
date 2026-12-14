@@ -708,16 +708,40 @@ frames (`kProtocolVersion` remains `2`):
   `repoRoot` and `sandboxGitConfigProtected` so daemon-side `task_new` and
   sandboxed `worktree_*` have exact repository metadata for window-spawned
   panes.
-- **Outbox delivery:** `cortlandd` maintains the per-pane mail outbox, pausing
-  briefly when `handleInput` saw recent user keystrokes, and writes envelopes +
-  150 ms `\r` directly to the target session's PTY. Mail is typed into the
-  pane, so it goes only to a pane the agent detector says runs an agent (a
-  running program in any state but `idle`): never into a shell prompt or a
-  program such as `python` or `psql`, which would run it line by line.
-  Otherwise it stays queued (and survives `--takeover`) and goes when the
-  detector next sees an agent there; `pane_message`, `task_ask` and
-  `task_report` answer `{queued: true, note}` so the sender knows. Mail for a
-  pane that closes is dropped.
+- **Outbox delivery:** `cortlandd` maintains the per-pane mail outbox. Mail is
+  typed into the agent's own input box, which is the person's too, so one
+  message at a time goes through three checked steps (`flushOutbox`):
+  1. **Typed** only when the pane runs an agent (never a shell prompt or a
+     program such as `python` or `psql`, which would run it line by line),
+     that agent is at its prompt (`done`, or `ready` from a hook with no
+     permission prompt or menu on screen: typed text would answer one), no
+     one typed there in the last 1.5 s, and its input box holds nothing
+     unsent. The last is `DaemonSession::inputDraft`, from the keys
+     `handleInput` passes on (`agentmail::inputLeavesDraft`: text leaves a
+     draft; Enter, Ctrl-C and Ctrl-U clear it), kept across `--takeover`.
+     The envelope goes as one write, inside bracketed paste when the agent
+     turned it on, so none of its newlines submits early. While the agent
+     works it waits: it goes when the turn ends.
+  2. **Enter** only once the pane has printed since the paste and gone quiet
+     (120 ms), within 3 s, and only if nothing changed meanwhile: the same
+     session, the same agent state, no keys typed, and (a lead's question)
+     still the lead's. Otherwise no Enter.
+  3. **Confirmed** when the agent starts its turn (`working`, from its
+     `UserPromptSubmit` hook or the detector) within 5 s of Enter, before
+     anyone types there.
+  Nothing is retried. A paste never pressed or an Enter never confirmed may
+  sit in the box, so the pane counts as holding a draft (no more mail goes
+  until someone presses Enter or Ctrl-C there, or says it's empty from the
+  Queue), and mail tied to a queue item (a lead's question, an answer,
+  feedback, a proposal's notice) marks the item `unsent` with the pane and
+  why: a Needs you card in Queue, with Go to pane. A question that can't go
+  (waiting 20 s on the person's draft, typing or prompt, or unconfirmed)
+  falls back to the person at once, so its lead never answers a stale copy;
+  one settled while it waits is never typed. Mail waiting on the agent
+  stays queued (and survives `--takeover`; one already typed when
+  `cortlandd` restarts counts as unconfirmed and is never entered).
+  `pane_message`, `task_ask` and `task_report` answer `{queued: true, note}`
+  while no agent runs there. Mail for a pane that closes is dropped.
 - **Task file writes:** a log entry (`task_note`, messages, questions,
   reports, exits, acceptances) marks the task dirty, and every dirty task file
   is written once, 250 ms after the first entry of a burst, instead of being

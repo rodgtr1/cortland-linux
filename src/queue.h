@@ -169,6 +169,16 @@ struct Item {
     // lead wasn't asked or didn't answer).
     QString leadAsked;  // lead_asked
     QString leadNote;   // lead_note
+    // Added by Cortland once the lead's agent took the question (started
+    // its turn on it); until then the question is still on its way.
+    QString leadDelivered;  // lead_delivered
+    // Added by Cortland: its message (unsent: question, answer, feedback,
+    // proposal) to an agent's pane (unsent_pane) that it couldn't confirm
+    // was sent, or that waits on the person, and why (unsent_note). The
+    // person clears it once they've looked at the pane (queue_unsent_clear).
+    QString unsent;      // unsent
+    QString unsentPane;  // unsent_pane
+    QString unsentNote;  // unsent_note
     // Added by Cortland once it knows them (docs/queue.md, "Resume"): the
     // worker's agent conversation ("claude:<session id>", "codex:<id>",
     // "agy:<id>", as lead_conversation) and, sandboxed, its workspace; the

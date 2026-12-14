@@ -1245,6 +1245,24 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
 
     if (action == QLatin1String("queue_ask_agent")) return queueAskAgent(conn, root, it);
 
+    if (action == QLatin1String("queue_unsent_clear")) {
+        // You looked at the pane Cortland's message may sit unsent in, and
+        // sent or cleared it there: the note goes, and so does what kept
+        // later mail out of that pane's input box.
+        if (it.unsent.isEmpty()) return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("cleared"), false}}));
+        if (DaemonSession* s = findSessionByPaneId(it.unsentPane); s && !s->exited) {
+            s->inputDraft = false;
+            if (m_outbox.contains(it.unsentPane)) flushOutbox(it.unsentPane);
+        }
+        it.unsent.clear();
+        it.unsentPane.clear();
+        it.unsentNote.clear();
+        QString error;
+        if (!queue::saveItem(qdir, it, &error)) return fail(error);
+        queueChanged(root);
+        return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("cleared"), true}}));
+    }
+
     if (action == QLatin1String("queue_overrule")) {
         // Your correction of the lead's answer, to the worker.
         const QString text = r.value(QStringLiteral("text")).toString().trimmed();
@@ -1269,7 +1287,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         taskboard::Task& t = m_tasks[it.task];
         const taskboard::Worker* w = t.worker(it.workerId);
         deliverMail(pane, agentmail::wrap(QStringLiteral("the person"), queue::overruleText(text),
-                                          {{QStringLiteral("task"), t.id}, {QStringLiteral("kind"), QStringLiteral("correction")}}));
+                                          {{QStringLiteral("task"), t.id}, {QStringLiteral("kind"), QStringLiteral("correction")}}),
+                    {root, it.id, QStringLiteral("answer"), {}});
         logToTask(t, QStringLiteral("you"), w ? taskboard::label(*w) : QStringLiteral("worker"), QStringLiteral("overrule"),
                   queue::overruleText(text));
         appendAnswer(qdir, it.id,
@@ -1585,10 +1604,13 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
     if (!p) return fail(why);
     const DaemonSession* s = p->pane.isEmpty() ? nullptr : findSessionByPaneId(p->pane);
     const bool live = s && !s->exited;
-    auto tellPane = [&](const QString& kind, const QString& text) {
+    // `item`: the first item it added, which the Queue flags if the message
+    // can't be confirmed (proposal_added).
+    auto tellPane = [&](const QString& kind, const QString& text, const QString& item = {}) {
         if (!live) return;
         deliverMail(p->pane, agentmail::wrap(QStringLiteral("the person"), text,
-                                             {{QStringLiteral("proposal"), p->id}, {QStringLiteral("kind"), kind}}));
+                                             {{QStringLiteral("proposal"), p->id}, {QStringLiteral("kind"), kind}}),
+                    item.isEmpty() ? MailTag{} : MailTag{root, item, QStringLiteral("proposal"), {}});
     };
 
     if (action == QLatin1String("queue_proposal_discard")) {
@@ -1690,7 +1712,8 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
                       idList.join(QStringLiteral(", ")) + (out.contains(QStringLiteral("stack")) ? QStringLiteral(")") : QString()),
                       out.value(QStringLiteral("lead")).toString() == p->pane
                           ? QStringLiteral(" You lead it: its workers' questions come to this pane first.")
-                          : QString()));
+                          : QString()),
+             idList.isEmpty() ? QString() : idList.first());
     queueChanged(root);
     reply(res);
 }

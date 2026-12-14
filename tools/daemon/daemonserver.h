@@ -158,6 +158,13 @@ struct DaemonSession {
     qint64 exitedAtMs = 0;
     quint64 totalOutputBytes = 0;
     qint64 lastUserInputMs = 0;
+    // When the pane last printed anything (agent mail waits for its paste
+    // to show before it presses Enter).
+    qint64 lastOutputMs = 0;
+    // The pane's input box may hold text nobody sent: the person typed
+    // without Enter, or Cortland's mail went unconfirmed. Mail waits rather
+    // than land on it (agentmail::inputLeavesDraft; daemontasks.cpp).
+    bool inputDraft = false;
     pid_t initialPid = 0;
 
     explicit DaemonSession(qsizetype replayCap);
@@ -236,6 +243,12 @@ public:
     // The queue's worktree snapshots (a review's start, a verdict's check)
     // take this long more; and how many a review's start has taken.
     void setQueueSnapDelayForTest(int ms) { m_queueSnapDelayMs = ms; }
+    // How long agent mail waits on the person before the Queue hears, and
+    // on the agent to start its turn after Enter (daemontasks.cpp).
+    void setMailWaitsForTest(int humanMs, int confirmMs) {
+        m_mailHumanMs = humanMs;
+        m_mailConfirmMs = confirmMs;
+    }
     int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
     // As if a pane were opening the queue tab `tab` (queueTabKey) of root's
     // queue (on), or had opened it (off).
@@ -391,8 +404,22 @@ private:
     void writeTaskFile(const taskboard::Task& task);
     QJsonObject taskJson(const taskboard::Task& task) const;
     QString closeBlocker(const taskboard::Worker& worker) const;
-    void deliverMail(const QString& paneId, const QString& envelope);
+    // Agent mail (daemontasks.cpp, "Agent mail outbox"). `tag` ties it to a
+    // queue item, so the Queue shows mail Cortland couldn't confirm.
+    struct MailTag {
+        QString root;   // the queue's repository
+        QString item;   // its item id
+        QString kind;   // question, answer, feedback, proposal
+        QString stamp;  // a question's lead_asked: a newer ask makes it stale
+    };
+    void deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag = {});
     void flushOutbox(const QString& paneId);
+    enum class MailOutcome { Confirmed, Unconfirmed, Held, Delivering };
+    void mailOutcome(const QString& paneId, const MailTag& tag, MailOutcome outcome, const QString& why);
+    bool mailStillWanted(const QString& paneId, const MailTag& tag) const;
+    void scheduleFlush(const QString& paneId, int ms);
+    // A queue worker's pane: its item, for mail to it (empty: not one).
+    MailTag workerMailTag(const QString& paneId, const QString& kind);
     void workerEvent(const QString& childId, QJsonObject event);
     void onWorkerSessionExited(DaemonSession* session, int exitCode);
     void handleTask(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& paneId,
@@ -939,8 +966,25 @@ private:
     // The last proof each pane that isn't a task's worker sent (proof::toJson);
     // windows get it as a `proof` state event.
     QHash<QString, QJsonObject> m_paneProofs;
-    QHash<QString, QStringList> m_outbox;
+    // One message on its way into a pane: typed only while its agent sits at
+    // its prompt with an empty input box, then Enter, then confirmed by the
+    // agent starting its turn (docs/protocol.md, "Agent mail").
+    struct OutMail {
+        QString envelope;
+        MailTag tag;
+        enum Stage { Queued, Pasted, Entered } stage = Queued;
+        QString sessionId;      // the session it was typed into
+        qint64 stageMs = 0;     // when it reached its stage
+        quint64 outputAt = 0;   // the pane's output bytes then
+        qint64 heldSinceMs = 0; // waiting on the person since
+        QString held;           // why it waits
+        bool heldReported = false;
+        bool started = false;   // the agent started its turn after Enter
+    };
+    QHash<QString, QList<OutMail>> m_outbox;
     QSet<QString> m_flushing;
+    int m_mailHumanMs = 20000;   // waiting on the person: the Queue hears
+    int m_mailConfirmMs = 5000;  // the agent must start its turn by then
     QHash<QString, QList<QJsonObject>> m_childEvents;
     QList<ChildWaiter> m_childWaiters;
     QStringList m_windowEnv;

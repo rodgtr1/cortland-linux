@@ -1,4 +1,6 @@
 #include "daemonserver.h"
+
+#include "agentmail.h"
 #include "shellintegration.h"
 
 #include "agentstate.h"
@@ -428,6 +430,8 @@ QJsonObject DaemonSession::agentStateJson() const {
         obj[QStringLiteral("hookAuthoritative")] = false;
     }
     obj[QStringLiteral("staleHelper")] = staleHelper;
+    // Survives a takeover: mail must not land on text nobody sent.
+    if (inputDraft) obj[QStringLiteral("inputDraft")] = true;
     if (!name().isEmpty()) obj[QStringLiteral("name")] = name();
     if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
     if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
@@ -448,6 +452,7 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
         }
     }
     staleHelper = obj.value(QStringLiteral("staleHelper")).toBool(false);
+    if (obj.value(QStringLiteral("inputDraft")).toBool()) inputDraft = true;
     if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
     if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
     if (obj.contains(QStringLiteral("tabTitle")))
@@ -1416,6 +1421,7 @@ void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) 
     if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) {
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         s->lastUserInputMs = nowMs;
+        s->inputDraft = agentmail::inputLeavesDraft(payload, s->inputDraft);
         if (s->agent) s->agent->handleInput(payload);
         s->pty->write(payload);
         if (PtyAttachment* att = s->findAttachment(client)) {
@@ -1696,6 +1702,7 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     if (!s || data.isEmpty()) return;
     s->replay.append(data);
     s->totalOutputBytes += quint64(data.size());
+    s->lastOutputMs = QDateTime::currentMSecsSinceEpoch();
     for (const StreamScanner::Event& ev : s->scanner.feed(data)) {
         if (ev.kind == StreamScanner::Event::AgentToken && s->agent) s->agent->handleToken(ev.value);
     }

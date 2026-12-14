@@ -501,6 +501,66 @@ Rectangle {
                 }
             }
 
+            // Cortland's message to an agent's pane that it couldn't confirm
+            // was sent (it may sit in that pane's input box, beside whatever
+            // the person types there), or that waits on the person: which
+            // message, which pane, a way there, and a way to say it's dealt with.
+            Rectangle {
+                objectName: "queueUnsent"
+                visible: !drawer.readOnly && !!drawer.it.unsent
+                width: parent.width
+                height: visible ? unsentCol.implicitHeight + 2 * unsentCol.y : 0
+                radius: 12
+                color: drawer.v.cLine
+                readonly property bool waiting: String(drawer.it.unsent_note || "").startsWith("Waiting")
+                Column {
+                    id: unsentCol
+                    x: drawer.v.px(16); y: drawer.v.px(14)
+                    width: parent.width - 2 * x
+                    spacing: drawer.v.px(10)
+                    Text {
+                        objectName: "queueUnsentHeading"
+                        text: parent.parent.waiting ? qsTr("Cortland's message waits on you")
+                                                    : qsTr("Cortland's message may be unsent")
+                        color: drawer.v.cBlocked
+                        font.pixelSize: drawer.v.px(12)
+                        font.weight: Font.DemiBold
+                    }
+                    Text {
+                        objectName: "queueUnsentNote"
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: drawer.it.unsent_note || ""
+                        color: drawer.v.cText
+                        font.pixelSize: drawer.v.px(13)
+                    }
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: qsTr("Cortland sends nothing more to that pane while its input box may hold text, and never presses Enter on what's there.")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(12)
+                    }
+                    Row {
+                        spacing: drawer.v.px(10)
+                        QueueButton {
+                            objectName: "queueUnsentGoToPane"
+                            qv: drawer.v
+                            text: qsTr("Go to pane")
+                            primary: true
+                            fill: drawer.v.cBlocked
+                            onClicked: drawer.v.goToPane(drawer.it.unsent_pane)
+                        }
+                        QueueButton {
+                            objectName: "queueUnsentClear"
+                            qv: drawer.v
+                            text: qsTr("Its input box is empty")
+                            onClicked: drawer.v.act("queue_unsent_clear", drawer.it.id, {}, () => {})
+                        }
+                    }
+                }
+            }
+
             // Blocked: what it waits on. A question gets an answer box; a
             // prompt in the pane can only be answered there (the box can't
             // pick a menu option), so it shows the pane's text and Go to pane;
@@ -522,6 +582,7 @@ Rectangle {
                               : drawer.blockedKind === "limit" ? qsTr("The worker hit a usage limit")
                               : drawer.blockedKind === "sandbox" ? qsTr("The sandbox denied something")
                               : drawer.blockedKind === "idle" ? qsTr("The worker went idle without reporting")
+                              : drawer.it.lead_asked && !drawer.it.lead_delivered ? qsTr("The worker asks · on its way to the lead")
                               : drawer.it.lead_asked ? qsTr("The worker asks · asked the lead")
                                                      : qsTr("The worker asks")
                         color: drawer.v.cBlocked
@@ -544,7 +605,9 @@ Rectangle {
                         visible: !!drawer.it.lead_asked
                         width: parent.width
                         wrapMode: Text.WordWrap
-                        text: qsTr("The stack's lead (the agent that planned it) has the question: it answers what the plan settles and hands you the rest. You can answer first.")
+                        text: drawer.it.lead_delivered
+                              ? qsTr("The stack's lead (the agent that planned it) has the question: it answers what the plan settles and hands you the rest. You can answer first.")
+                              : qsTr("The question goes to the stack's lead (the agent that planned it) once it's at its prompt with an empty input box; Cortland never types it over your text there. If it can't, the question comes to you. You can answer first.")
                         color: drawer.v.cSub
                         font.pixelSize: drawer.v.px(12)
                     }

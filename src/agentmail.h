@@ -49,4 +49,42 @@ QString paneForPid(qint64 pid, const QHash<qint64, QString>& panePids, const std
 // A process's parent from /proc/<pid>/stat; 0 when unknown.
 qint64 procParent(qint64 pid);
 
+// --- Typing mail into an agent's input box --------------------------------
+//
+// Mail is typed into the receiving agent's own input box, which is also the
+// person's. It goes only when nothing else is there and the agent can take a
+// prompt, and it counts as sent only once the agent starts on it.
+
+// Whether the pane's input box may hold unsent text after `input` (bytes the
+// person typed): printable text leaves some; Enter (outside a paste), Ctrl-C
+// and Ctrl-U clear it. Escape sequences (arrows, focus, mouse) change
+// nothing; text pasted with bracketed paste counts as typed.
+bool inputLeavesDraft(const QByteArray& input, bool draftBefore);
+
+// The pane as Cortland sees it just before typing mail into it.
+struct MailGate {
+    bool agent = false;             // an agent runs there (DaemonSession::runsAgent)
+    QString state;                  // its state: idle, working, ready, done
+    bool hookAuthoritative = false; // its hooks report that state
+    bool promptOnScreen = false;    // a question (permission, menu) shows on screen
+    bool draft = false;             // its input box may hold unsent text
+    qint64 msSinceInput = -1;       // since the person last typed there (-1: never)
+};
+
+// Why mail can't be typed into the pane yet (empty: it can). `human` says
+// whether it waits on the person (their text in the box, their typing, a
+// prompt only they can answer) rather than on the agent finishing its turn.
+struct MailHold {
+    QString why;
+    bool human = false;
+};
+MailHold mailHold(const MailGate& gate);
+
+// The bytes that type `envelope` into an agent: inside bracketed paste when
+// the agent asked for it, so none of its newlines can submit early.
+QByteArray pasteBytes(const QString& envelope, bool bracketed);
+
+// Whether a pane's output last turned bracketed paste on (CSI ? 2004 h).
+bool bracketedPasteOn(const QByteArray& output);
+
 }  // namespace agentmail

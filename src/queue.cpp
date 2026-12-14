@@ -49,6 +49,7 @@ const QStringList kItemKeys = {
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("accepted_commit"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_url"),
     QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"), QStringLiteral("published_commit"), QStringLiteral("published_at"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
+    QStringLiteral("lead_delivered"), QStringLiteral("unsent"), QStringLiteral("unsent_pane"), QStringLiteral("unsent_note"),
     QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
@@ -298,6 +299,10 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("lead_workspace")) it.leadWorkspace = v;
     else if (key == QLatin1String("lead_asked")) it.leadAsked = v;
     else if (key == QLatin1String("lead_note")) it.leadNote = v;
+    else if (key == QLatin1String("lead_delivered")) it.leadDelivered = v;
+    else if (key == QLatin1String("unsent")) it.unsent = v;
+    else if (key == QLatin1String("unsent_pane")) it.unsentPane = v;
+    else if (key == QLatin1String("unsent_note")) it.unsentNote = v;
     else if (key == QLatin1String("worker_conversation")) it.workerConversation = v;
     else if (key == QLatin1String("worker_workspace")) it.workerWorkspace = v;
     else if (key == QLatin1String("reviewer_conversation")) it.reviewerConversation = v;
@@ -369,6 +374,10 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("lead_workspace")) return formatString(it.leadWorkspace);
     if (key == QLatin1String("lead_asked")) return formatString(it.leadAsked);
     if (key == QLatin1String("lead_note")) return formatString(it.leadNote);
+    if (key == QLatin1String("lead_delivered")) return formatString(it.leadDelivered);
+    if (key == QLatin1String("unsent")) return formatString(it.unsent);
+    if (key == QLatin1String("unsent_pane")) return formatString(it.unsentPane);
+    if (key == QLatin1String("unsent_note")) return formatString(it.unsentNote);
     if (key == QLatin1String("worker_conversation")) return formatString(it.workerConversation);
     if (key == QLatin1String("worker_workspace")) return formatString(it.workerWorkspace);
     if (key == QLatin1String("reviewer_conversation")) return formatString(it.reviewerConversation);
@@ -524,6 +533,7 @@ QStringList limitAgentItem(Item& it) {
                          it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
                          !it.acceptedBy.isEmpty() || !it.acceptedCommit.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
+                         !it.leadDelivered.isEmpty() || !it.unsent.isEmpty() ||
                          !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
                          !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted ||
@@ -696,6 +706,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         if (e == Event::Resume) {
             it.leadAsked.clear();
             it.leadNote.clear();
+            it.leadDelivered.clear();
         }
         it.checks.clear();
         it.reason.clear();
@@ -749,6 +760,10 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.acceptedCommit.clear();
         it.leadAsked.clear();
         it.leadNote.clear();
+        it.leadDelivered.clear();
+        it.unsent.clear();
+        it.unsentPane.clear();
+        it.unsentNote.clear();
         it.workerConversation.clear();
         it.workerWorkspace.clear();
         it.reviewerConversation.clear();
@@ -760,12 +775,14 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.reason = reason;
         it.leadAsked.clear();
         it.leadNote.clear();
+        it.leadDelivered.clear();
         break;
     case Event::Answer:
     case Event::Start:
         it.reason.clear();
         it.leadAsked.clear();
         it.leadNote.clear();
+        it.leadDelivered.clear();
         break;
     case Event::Exit: it.reason = reason.isEmpty() ? QStringLiteral("worker exited") : reason; break;
     case Event::Timeout: it.reason = reason.isEmpty() ? QStringLiteral("timed out") : reason; break;
@@ -1499,6 +1516,12 @@ QJsonObject toJson(const Item& it, bool body) {
     if (it.state == State::Blocked) {
         put("lead_asked", it.leadAsked);
         put("lead_note", it.leadNote);
+        if (!it.leadAsked.isEmpty()) put("lead_delivered", it.leadDelivered);
+    }
+    put("unsent", it.unsent);
+    if (!it.unsent.isEmpty()) {
+        put("unsent_pane", it.unsentPane);
+        put("unsent_note", it.unsentNote);
     }
     put("worker_conversation", it.workerConversation);
     put("worker_workspace", it.workerWorkspace);
@@ -2704,7 +2727,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (kind == QLatin1String("sandbox")) return QStringLiteral("Blocked · sandbox denied");
             if (kind == QLatin1String("limit")) return QStringLiteral("Blocked · usage limit");
             if (kind == QLatin1String("idle")) return QStringLiteral("Blocked · idle without reporting");
-            if (!str(o, "lead_asked").isEmpty()) return QStringLiteral("Blocked · asked the lead");
+            if (!str(o, "lead_asked").isEmpty())
+                return str(o, "lead_delivered").isEmpty() ? QStringLiteral("Blocked · on its way to the lead")
+                                                          : QStringLiteral("Blocked · asked the lead");
             return QStringLiteral("Blocked · asks you");
         }
         if (st == QLatin1String("stale")) return QStringLiteral("Stale · base changed");
@@ -2750,7 +2775,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
                        {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0},
                        {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0},
-                       {QStringLiteral("with_lead"), 0}, {QStringLiteral("reviewing"), 0}};
+                       {QStringLiteral("with_lead"), 0}, {QStringLiteral("reviewing"), 0},
+                       {QStringLiteral("unsent"), 0}};
     QJsonArray needs;
     for (const QString& id : order) {
         const QJsonObject o = byId.value(id);
@@ -2768,6 +2794,20 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             && (o.contains(QStringLiteral("startable")) ? o.value(QStringLiteral("startable")).toBool()
                                                          : str(o, "waiting").isEmpty()))
             counts[QStringLiteral("startable")] = counts.value(QStringLiteral("startable")).toInt() + 1;
+        // Cortland's message to an agent's pane that it couldn't confirm, or
+        // that waits on you (unsent): yours to look at, whatever the item is
+        // doing. An item with a card of its own carries it on that card.
+        const bool unsent = !str(o, "unsent").isEmpty() && r != QLatin1String("done") &&
+                            st != QLatin1String("dropped");
+        if (unsent && r != QLatin1String("review") && r != QLatin1String("blocked") && r != QLatin1String("stale")) {
+            counts[QStringLiteral("unsent")] = counts.value(QStringLiteral("unsent")).toInt() + 1;
+            QJsonObject card = station(id);
+            card[QStringLiteral("kind")] = QStringLiteral("Unsent");
+            card[QStringLiteral("meta")] = str(o, "unsent_note");
+            card[QStringLiteral("unsent_pane")] = str(o, "unsent_pane");
+            needs << card;
+            continue;
+        }
         if (r != QLatin1String("review") && r != QLatin1String("blocked") && r != QLatin1String("stale")) continue;
         // Under agent review: not yours until its verdict lands, so no card
         // (its track says "Agent reviewing…").
@@ -2813,6 +2853,10 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (meta.isEmpty() && r == QLatin1String("stale")) meta = QStringLiteral("Its base changed: retry or drop it.");
         }
         card[QStringLiteral("meta")] = meta;
+        if (unsent) {
+            card[QStringLiteral("unsent_note")] = str(o, "unsent_note");
+            card[QStringLiteral("unsent_pane")] = str(o, "unsent_pane");
+        }
         needs << card;
     }
     // A stack whose phases are all accepted: one card for its PR (the review
@@ -2888,6 +2932,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     for (const char* want : {"review", "blocked", "stale"})
         for (const QJsonValue& v : needs)
             if (v.toObject().value(QStringLiteral("role")).toString() == QLatin1String(want)) sortedNeeds << v;
+    // Then Cortland's unsent messages (items otherwise at work or waiting).
+    for (const QJsonValue& v : needs)
+        if (v.toObject().value(QStringLiteral("kind")).toString() == QLatin1String("Unsent")) sortedNeeds << v;
 
     QJsonArray tracks, loose, units;
     QSet<QString> seenStacks;

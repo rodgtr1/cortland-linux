@@ -160,6 +160,18 @@ QString bwrapUnusable() {
     return {};
 }
 
+// A fake agent's shell (bash or sh), as its hooks would report it: mail is
+// typed only while it's at its prompt (done), and counts as sent once it
+// starts its turn (busy). hook <token> reports; mailLoop(sink) is done at
+// the prompt, then each line read goes to `sink`, and an envelope's last
+// line (Enter submits it) is a turn: busy, then done.
+static const char kHook[] = "hook() { printf '\\033]666;vte.ext.cortland.agent=%s\\033\\\\' \"$1\"; }; ";
+static QString mailLoop(const QString& sink, bool doneFirst = true) {
+    return QStringLiteral("%1while IFS= read -r line; do printf '%s\\n' \"$line\" >>%2; "
+                          "case \"$line\" in *'</cortland>'*) hook busy; hook done;; esac; done")
+        .arg(doneFirst ? QStringLiteral("hook done; ") : QString(), sink);
+}
+
 // Runs DaemonServer on its own QThread so synchronous client handshakes on the
 // test thread never deadlock against the server's QSocketNotifier event loop.
 struct TestDaemon {
@@ -445,7 +457,21 @@ struct HeadlessChecksRig {
               "commands = [{ name = \"good\", run = \"sh " + dir.filePath(QStringLiteral("check.sh")).toUtf8() + "\" }]\n" + more);
     }
     int runs() { return int(read(QStringLiteral("runs")).count("run")); }
-    int sent() { return int(read(QStringLiteral("inbox.log")).count("kind=\"checks\"")); }
+    // The checks' messages the worker got whole: submitted (Enter ends the
+    // last line), not just typed.
+    int sent() {
+        const QList<QByteArray> parts = read(QStringLiteral("inbox.log")).split('\n');
+        int n = 0;
+        bool open = false;
+        for (const QByteArray& line : parts) {
+            if (line.contains("kind=\"checks\"")) open = true;
+            if (open && line.contains("</cortland>")) {
+                ++n;
+                open = false;
+            }
+        }
+        return n;
+    }
     QJsonObject status() {
         QJsonObject o;
         QMetaObject::invokeMethod(daemon->server, [&] { o = daemon->server->checksForTest(pane); }, Qt::BlockingQueuedConnection);
@@ -480,7 +506,9 @@ struct HeadlessChecksRig {
                         {QStringLiteral("headless"), true},
                         {QStringLiteral("cwd"), repo},
                         {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("-c"),
-                             QStringLiteral("stty -echo; exec cat >> ") + dir.filePath(QStringLiteral("inbox.log"))}}};
+                             // Echo on, so a paste shows; the test plays its
+                             // turns (turn()), whose start confirms the mail.
+                             QStringLiteral("exec cat >> ") + dir.filePath(QStringLiteral("inbox.log"))}}};
         for (auto it = more.begin(); it != more.end(); ++it) req[it.key()] = it.value();
         const QJsonObject made = ipc(req).value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject();
         pane = made.value(QStringLiteral("pane_id")).toString();
@@ -766,17 +794,24 @@ struct LeadRig {
                     "  sandbox) \"$CTL\" ask 'sandbox denied: /usr/x is a read-only file system' >/dev/null ;;\n"
                     "  *) \"$CTL\" ask \"Should $id merge phase 1 from the card?\" >/dev/null ;;\n"
                     "esac\n"
-                    "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/worker-got\"; done\n");
+                    + QByteArray(kHook) + "[ \"$(cat \"$d/worker-mode\" 2>/dev/null)\" = prompt ] || hook done\n" +
+                    mailLoop(QStringLiteral("\"$d/worker-got\""), false).toUtf8() + "\n");
         q.rig.write(QStringLiteral("lead.sh"),
                     "d=$(dirname \"$0\")\n"
                     "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
                     "sleep 0.5\n"
                     "\"$CTL\" queue add --file \"$d/plan.md\" >\"$d/add.out\" 2>&1\n"
                     "[ -e \"$d/lead-die\" ] && exit 0\n"
+                    + QByteArray(kHook) + "hook done\n"
+                    // A message is taken once submitted (Enter ends its last
+                    // line): then its turn, and what its opening tag asks.
                     "while IFS= read -r line; do\n"
                     "  printf '%s\\n' \"$line\" >>\"$d/lead-got\"\n"
-                    "  case \"$line\" in *'kind=\"question\"'*)\n"
-                    "    id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$line\" | head -1 | cut -d'\"' -f2)\n"
+                    "  case \"$line\" in *'<cortland '*) head=$line ;; esac\n"
+                    "  case \"$line\" in *'</cortland>'*) ;; *) continue ;; esac\n"
+                    "  hook busy\n"
+                    "  case \"$head\" in *'kind=\"question\"'*)\n"
+                    "    id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$head\" | head -1 | cut -d'\"' -f2)\n"
                     "    ( while [ ! -e \"$d/lead-reply\" ]; do sleep 0.1; done\n"
                     "      verb=$(head -1 \"$d/lead-reply\"); text=$(tail -n +2 \"$d/lead-reply\")\n"
                     "      sock=$CORTLAND_SOCKET_PATH; [ \"$verb\" = escalate ] && sock=$SANDBOX_SOCK\n"
@@ -784,12 +819,13 @@ struct LeadRig {
                     // Asked to draft: each lead-draft<n> (answer, then why) is
                     // a queue draft, through the sandbox socket for n = 2.
                     "  *'kind=\"draft\"'*)\n"
-                    "    id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$line\" | head -1 | cut -d'\"' -f2)\n"
+                    "    id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$head\" | head -1 | cut -d'\"' -f2)\n"
                     "    ( for n in 1 2; do while [ ! -e \"$d/lead-draft$n\" ]; do sleep 0.1; done\n"
                     "      sock=$CORTLAND_SOCKET_PATH; [ $n = 2 ] && sock=$SANDBOX_SOCK\n"
                     "      CORTLAND_SOCKET_PATH=$sock \"$CTL\" queue draft \"$id\" \"$(head -1 \"$d/lead-draft$n\")\" "
                     "--why \"$(tail -n +2 \"$d/lead-draft$n\")\" >\"$d/draft$n.out\" 2>&1; done ) & ;;\n"
                     "  esac\n"
+                    "  hook done\n"
                     "done\n");
         q.rig.write(QStringLiteral("plan.md"),
                     "---\ntitle: Phase 2\ndone_when: The worker asks and gets its answer.\n---\nDo phase 2.\n");
@@ -817,13 +853,15 @@ struct LeadRig {
     // and it answers a question with the text of <name>-reply once there.
     QString agentPane(const QStringList& argv, const QString& name) {
         const QString d = q.rig.dir.path();
-        return pane(QStringLiteral("d=%1; printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; "
+        return pane(QStringLiteral("d=%1; %3hook done; "
                                    "while IFS= read -r line; do printf '%s\\n' \"$line\" >>$d/%2-got; "
-                                   "case \"$line\" in *'kind=\"question\"'*) "
-                                   "id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$line\" | head -1 | cut -d'\"' -f2); "
+                                   "case \"$line\" in *'<cortland '*) head=$line ;; esac; "
+                                   "case \"$line\" in *'</cortland>'*) hook busy; hook done ;; *) continue ;; esac; "
+                                   "case \"$head\" in *'kind=\"question\"'*) "
+                                   "id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$head\" | head -1 | cut -d'\"' -f2); "
                                    "( while [ ! -e $d/%2-reply ]; do sleep 0.1; done; "
                                    "\"$CTL\" queue answer \"$id\" \"$(cat $d/%2-reply)\" >$d/%2.out 2>&1 ) & ;; esac; done")
-                        .arg(d, name),
+                        .arg(d, name, QString::fromLatin1(kHook)),
                     QUuid::createUuid().toString(QUuid::WithoutBraces), argv);
     }
     // A stack of two phases from plan.md, added by a lead pane launched with
@@ -886,6 +924,62 @@ struct LeadRig {
                 return true;
         }
         return false;
+    }
+};
+
+// A fake agent (tests/fixtures/fake-agent.py) in panes of a LeadRig, for
+// agent mail (docs/cortlandd.md, "Outbox delivery").
+struct MailRig {
+    LeadRig r;
+    QHash<QString, DaemonPty*> ptys;  // pane -> its pty (to type as the person)
+    bool ready() {  // after wire(r.q.rig)
+        if (!r.ready("")) return false;
+        // Waiting on the person, and for the agent after Enter: short, for the test.
+        QMetaObject::invokeMethod(r.q.rig.daemon->server,
+                                  [this] { r.q.rig.daemon->server->setMailWaitsForTest(1500, 1500); },
+                                  Qt::BlockingQueuedConnection);
+        return QFileInfo::exists(fake());
+    }
+    static QString fake() {
+        return QDir::cleanPath(QCoreApplication::applicationDirPath() +
+                               QStringLiteral("/../../tests/fixtures/fake-agent.py"));
+    }
+    QString dir(const QString& name) const { return r.q.rig.dir.filePath(name); }
+    // A pane running the fake agent, its files in <name>/; `before`
+    // runs first (as the agent's own tool calls would), `id` its pane id.
+    QString agent(const QString& name, const QString& before = {},
+                  const QString& id = QUuid::createUuid().toString(QUuid::WithoutBraces)) {
+        QDir().mkpath(dir(name));
+        const QString script = QStringLiteral("d=%1; %2 exec python3 %3 %4")
+                                   .arg(r.q.rig.dir.path(), before, fake(), dir(name));
+        const QString pane = r.pane(script, id);
+        if (pane.isEmpty()) return {};
+        ptys.insert(pane, r.panes.back().get());
+        if (!QTest::qWaitFor([&] { return QFileInfo::exists(dir(name) + QStringLiteral("/box")); }, 10000)) return {};
+        QTest::qWait(300);  // its "done" reached cortlandd
+        return pane;
+    }
+    void type(const QString& pane, const QByteArray& keys) { ptys.value(pane)->write(keys); }
+    void mode(const QString& name, const QByteArray& m) { r.q.rig.write(name + QStringLiteral("/mode"), m); }
+    QByteArray raw(const QString& name) { return r.q.rig.read(name + QStringLiteral("/raw")); }
+    QStringList submitted(const QString& name) {
+        const QString s = QString::fromUtf8(r.q.rig.read(name + QStringLiteral("/submitted")));
+        return s.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    }
+    bool send(const QString& pane, const QString& text) {
+        return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                            {QStringLiteral("pane_id"), pane},
+                            {QStringLiteral("text"), text}})
+            .value(QStringLiteral("ok"))
+            .toBool();
+    }
+    bool status(const QString& pane, const QString& token) {
+        return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("agent_status")},
+                            {QStringLiteral("pane_id"), pane},
+                            {QStringLiteral("status"), token},
+                            {QStringLiteral("protocol_version"), 2}})
+            .value(QStringLiteral("ok"))
+            .toBool();
     }
 };
 
@@ -4215,14 +4309,25 @@ private slots:
         QTest::qWait(2000);
         QVERIFY2(!typedText().contains(QStringLiteral("rm-rf-would-run-here")), qPrintable(typedText()));
 
-        // The detector sees an agent: the queued message goes.
-        QVERIFY(sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("agent_status")},
-                                       {QStringLiteral("pane_id"), paneId},
-                                       {QStringLiteral("status"), QStringLiteral("busy")},
-                                       {QStringLiteral("protocol_version"), 2}})
-                    .value(QStringLiteral("ok"))
-                    .toBool());
+        auto status = [&](const char* token) {
+            return sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("agent_status")},
+                                          {QStringLiteral("pane_id"), paneId},
+                                          {QStringLiteral("status"), QString::fromLatin1(token)},
+                                          {QStringLiteral("protocol_version"), 2}})
+                .value(QStringLiteral("ok"))
+                .toBool();
+        };
+        // An agent, but busy: it waits for the turn to end.
+        QVERIFY(status("busy"));
+        QTest::qWait(1500);
+        QVERIFY2(!typedText().contains(QStringLiteral("rm-rf-would-run-here")), qPrintable(typedText()));
+        // At its prompt: the queued message goes, and its turn starting
+        // (as its UserPromptSubmit hook says) is what confirms it.
+        QVERIFY(status("done"));
         QTRY_VERIFY_WITH_TIMEOUT(typedText().contains(QStringLiteral("rm-rf-would-run-here")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(typedText().contains(QStringLiteral("\n")), 5000);  // Enter, once it showed
+        QVERIFY(status("busy"));
+        QVERIFY(status("done"));
 
         // Sent to an agent, it isn't queued.
         const QJsonObject direct = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("pane_message")},
@@ -4795,7 +4900,7 @@ private slots:
                     "printf 'Quick safety check\\r\\nIs\\033[4Gthis\\033[9Ga\\033[11Gproject\\033[19Gyou\\033[23Gcreated"
                     "\\033[31Gor\\033[34Gone\\033[38Gyou\\033[42Gtrust?\\r\\n 1. Yes, I trust this folder\\r\\n 2. No, exit\\r\\n'\n"
                     "'" + ctl + "' report 'hello lead' > '" + d + "/report.out' 2> '" + d + "/report.err'\n"
-                    "stty -echo\nexec cat >> '" + d + "/inbox.log'\n");
+                    + QByteArray(kHook) + mailLoop(QStringLiteral("'%1/inbox.log'").arg(QString::fromUtf8(d)), false).toUtf8() + "\n");
         writeScript("lead.sh",
                     "set -e\n"
                     "TID=$('" + ctl + "' task new trust | sed -n 's/.*\"task\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
@@ -4844,8 +4949,9 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(stateOf(), QStringLiteral("idle"), 3000);
         QTest::qWait(1000);
         QVERIFY(!read("inbox.log").contains(QStringLiteral("mail-for-the-worker")));
+        // Its hooks report it at its prompt (done): the mail goes.
         ipc({{QStringLiteral("action"), QStringLiteral("agent_status")}, {QStringLiteral("pane_id"), pane},
-             {QStringLiteral("status"), QStringLiteral("busy")}, {QStringLiteral("protocol_version"), 2}});
+             {QStringLiteral("status"), QStringLiteral("done")}, {QStringLiteral("protocol_version"), 2}});
         QTRY_VERIFY_WITH_TIMEOUT(read("inbox.log").contains(QStringLiteral("mail-for-the-worker")), 5000);
 
         // The Agents inbox's view attaches (it keeps the worker headless).
@@ -8234,7 +8340,7 @@ private slots:
                           "sleep 0.5\n"
                           "echo '> '\necho '  2 shells still running'\n"
                           "printf '\\033]666;vte.ext.cortland.agent=done\\033\\\\'\n"
-                          "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/worker-got\"; done\n");
+                          + QByteArray(kHook) + mailLoop(QStringLiteral("\"$d/worker-got\""), false).toUtf8() + "\n");
             const QString id = QStringLiteral("qidle");
             r.add(id);
             QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
@@ -8585,8 +8691,8 @@ private slots:
         const QString pane = r.pane(QStringLiteral("d=%1; printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
                                                    "\"$CTL\" queue propose --file $d/plan.md >$d/p1.out 2>$d/p1.err; "
                                                    "\"$CTL\" queue propose - <$d/plan2.md >$d/p2.out 2>/dev/null; "
-                                                   "while IFS= read -r line; do printf '%s\\n' \"$line\" >>$d/got; done")
-                                        .arg(d));
+                                                   "%2%3")
+                                        .arg(d, QString::fromLatin1(kHook), mailLoop(QStringLiteral("$d/got"))));
         QVERIFY(!pane.isEmpty());
         QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("p2.out")).contains("\"proposal\""),
                                   (r.q.rig.read(QStringLiteral("p1.out")) + " | " + r.q.rig.read(QStringLiteral("p1.err")) + " | " +
@@ -9001,6 +9107,237 @@ private slots:
     // After a restart: a review started before this cortlandd, whose reviewer
     // is gone, is yours ("the reviewer stopped"), not "reviewing" forever. One
     // started since is left alone.
+    // --- agent mail into an agent's input box (docs/cortlandd.md, "Outbox delivery") ---------
+    //
+    // A fake agent (tests/fixtures/fake-agent.py) in a pane: an input box in
+    // raw mode with bracketed paste, reporting done at its prompt and busy
+    // once a prompt is submitted, as its hooks would. Synthetic panes only.
+
+    // The person's unsent text in the agent's box: mail waits, never joins
+    // it, and goes on its own once they've sent theirs. It's one bracketed
+    // paste, then Enter, and counts as sent once the agent starts its turn.
+    void agentMailNeverJoinsTheirDraft() {
+        MailRig m;
+        if (!QFileInfo(m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString pane = m.agent(QStringLiteral("a"));
+        QVERIFY(!pane.isEmpty());
+        m.type(pane, "half a thought");
+        QTest::qWait(1700);  // past "someone is typing"
+        QVERIFY(m.send(pane, QStringLiteral("from the worker")));
+        QTest::qWait(2000);
+        QVERIFY2(!m.raw(QStringLiteral("a")).contains("from the worker"), m.raw(QStringLiteral("a")).constData());
+        QVERIFY(m.submitted(QStringLiteral("a")).isEmpty());
+        m.type(pane, "\r");  // they send theirs
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("a")).size(), 2, 10000);
+        const QStringList got = m.submitted(QStringLiteral("a"));
+        QCOMPARE(got[0], QStringLiteral("half a thought"));
+        QVERIFY2(got[1].startsWith(QStringLiteral("<cortland")) && got[1].endsWith(QStringLiteral("from the worker</cortland>")),
+                 qPrintable(got[1]));
+        const QByteArray raw = m.raw(QStringLiteral("a"));
+        QVERIFY2(raw.contains("\x1b[200~<cortland") && raw.contains("from the worker</cortland>\x1b[201~\r"), raw.constData());
+        QCOMPARE(raw.count("from the worker"), 1);
+    }
+
+    // An Enter the agent ignored: pressed once, never again, and the pane
+    // counts as holding unsent text, so later mail waits rather than land on
+    // it. Once the person clears the box, the next message goes on its own.
+    void agentMailIgnoredEnterIsNeverRetried() {
+        MailRig m;
+        if (!QFileInfo(m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString pane = m.agent(QStringLiteral("a"));
+        QVERIFY(!pane.isEmpty());
+        m.mode(QStringLiteral("a"), "ignore-enter");
+        QVERIFY(m.send(pane, QStringLiteral("one")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(QStringLiteral("a")).contains("one</cortland>\x1b[201~\r"), 5000);
+        QTest::qWait(2500);  // past the wait for its turn to start
+        QCOMPARE(m.raw(QStringLiteral("a")).count('\r'), 1);
+        QVERIFY(m.submitted(QStringLiteral("a")).isEmpty());
+        QVERIFY(m.send(pane, QStringLiteral("two")));
+        QTest::qWait(2000);
+        QVERIFY2(!m.raw(QStringLiteral("a")).contains("two"), m.raw(QStringLiteral("a")).constData());
+        // The person clears the box; Enter works again.
+        m.mode(QStringLiteral("a"), "");
+        m.type(pane, "\x03");
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("a")).size(), 1, 10000);
+        QVERIFY(m.submitted(QStringLiteral("a"))[0].endsWith(QStringLiteral("two</cortland>")));
+        QVERIFY(!m.submitted(QStringLiteral("a"))[0].contains(QStringLiteral("one")));
+        QCOMPARE(m.raw(QStringLiteral("a")).count("one</cortland>"), 1);
+    }
+
+    // A paste the pane doesn't show (it's still taking it in): no Enter,
+    // however late it shows. One that shows late, but in time, goes.
+    void agentMailDelayedPasteGetsNoBlindEnter() {
+        MailRig m;
+        if (!QFileInfo(m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString slow = m.agent(QStringLiteral("slow"));
+        const QString late = m.agent(QStringLiteral("late"));
+        QVERIFY(!slow.isEmpty() && !late.isEmpty());
+        m.mode(QStringLiteral("slow"), "slow-echo 6");
+        m.mode(QStringLiteral("late"), "slow-echo 1");
+        QVERIFY(m.send(slow, QStringLiteral("never shown")));
+        QVERIFY(m.send(late, QStringLiteral("shown late")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.submitted(QStringLiteral("late")).size() == 1, 8000);
+        QVERIFY(m.submitted(QStringLiteral("late"))[0].endsWith(QStringLiteral("shown late</cortland>")));
+        QTest::qWait(3000);  // past the 3 s a paste has to show
+        QVERIFY(m.raw(QStringLiteral("slow")).contains("never shown"));
+        QVERIFY2(!m.raw(QStringLiteral("slow")).contains('\r'), m.raw(QStringLiteral("slow")).constData());
+        QTest::qWait(3000);  // it shows now: still no Enter
+        QVERIFY(!m.raw(QStringLiteral("slow")).contains('\r'));
+        QVERIFY(m.submitted(QStringLiteral("slow")).isEmpty());
+    }
+
+    // Typing while the paste goes in, or a busy agent: no Enter, and no
+    // typing into a turn; the message goes once the turn is over.
+    void agentMailWaitsOutTypingAndBusyTurns() {
+        MailRig m;
+        if (!QFileInfo(m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString typed = m.agent(QStringLiteral("typed"));
+        const QString busy = m.agent(QStringLiteral("busy"));
+        QVERIFY(!typed.isEmpty() && !busy.isEmpty());
+
+        m.mode(QStringLiteral("typed"), "slow-echo 2");
+        QVERIFY(m.send(typed, QStringLiteral("mid")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(QStringLiteral("typed")).contains("mid</cortland>"), 5000);
+        m.type(typed, "x");
+        QTest::qWait(3500);
+        QVERIFY2(!m.raw(QStringLiteral("typed")).contains('\r'), m.raw(QStringLiteral("typed")).constData());
+
+        m.mode(QStringLiteral("busy"), "busy");
+        m.type(busy, "go\r");
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("busy")).size(), 1, 5000);
+        QTest::qWait(1700);  // past their typing
+        m.mode(QStringLiteral("busy"), "");
+        QVERIFY(m.send(busy, QStringLiteral("after your turn")));
+        QTest::qWait(2000);
+        QVERIFY(!m.raw(QStringLiteral("busy")).contains("after your turn"));
+        QVERIFY(m.status(busy, QStringLiteral("done")));  // its Stop hook
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("busy")).size(), 2, 8000);
+        QVERIFY(m.submitted(QStringLiteral("busy"))[1].endsWith(QStringLiteral("after your turn</cortland>")));
+    }
+
+    // A worker's question to its lead (a fake agent that added the item):
+    // on its way until the lead's agent takes it (lead_delivered), then
+    // asked; never typed into a busy lead (awaiting the lead, not you);
+    // held by your text in the lead's box, it's yours at once ("Not sent to
+    // the lead"); an Enter the lead ignores makes it yours too, with the
+    // item's unsent note naming the lead's pane, until you clear it.
+    void agentMailQuestionToTheLead() {
+        for (const QString& how : {QStringLiteral("taken"), QStringLiteral("busy"), QStringLiteral("draft"),
+                                   QStringLiteral("ignored")}) {
+            MailRig m;
+            if (!QFileInfo(m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+            wire(m.r.q.rig);
+        QVERIFY(m.ready());
+            const QString lead = m.agent(QStringLiteral("lead"),
+                                         QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; "
+                                                        "\"$CTL\" queue add --file $d/plan.md >$d/add.out 2>&1;"),
+                                         m.r.leadPane);
+            QVERIFY2(!lead.isEmpty(), qPrintable(how));
+            QString id;
+            QVERIFY(QTest::qWaitFor([&] {
+                const QList<queue::Item> items = queue::loadItems(m.r.q.qdir);
+                if (!items.isEmpty()) id = items.first().id;
+                return !id.isEmpty();
+            }, 10000));
+            QCOMPARE(m.r.item(id)->lead, lead);
+            if (how == QLatin1String("busy")) {
+                m.mode(QStringLiteral("lead"), "busy");
+                m.type(lead, "plan more\r");
+                QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("lead")).size(), 1, 5000);
+            } else if (how == QLatin1String("draft")) {
+                m.type(lead, "the person's own words");
+            } else if (how == QLatin1String("ignored")) {
+                m.mode(QStringLiteral("lead"), "ignore-enter");
+            }
+            QVERIFY(m.r.run(id));
+            QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadAsked.isEmpty() || !m.r.item(id)->leadNote.isEmpty(),
+                                      qPrintable(how), 20000);
+
+            if (how == QLatin1String("taken")) {
+                QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), qPrintable(how), 10000);
+                QCOMPARE(m.submitted(QStringLiteral("lead")).size(), 1);
+                QVERIFY(m.submitted(QStringLiteral("lead"))[0].contains(QStringLiteral("kind=\"question\"")));
+                QCOMPARE(m.r.show(id).value(QStringLiteral("lead_delivered")).toString(), m.r.item(id)->leadDelivered);
+                QVERIFY(!m.r.needsYou(id));
+                QVERIFY(m.r.item(id)->unsent.isEmpty());
+            } else if (how == QLatin1String("busy")) {
+                QTest::qWait(3000);
+                QVERIFY(!m.r.item(id)->leadAsked.isEmpty());
+                QVERIFY(m.r.item(id)->leadDelivered.isEmpty());  // on its way, not yours
+                QVERIFY(!m.r.needsYou(id));
+                QVERIFY(!m.raw(QStringLiteral("lead")).contains("kind=\"question\""));
+                // Its turn ends: the question goes, and is taken.
+                m.mode(QStringLiteral("lead"), "");
+                QVERIFY(m.status(lead, QStringLiteral("done")));
+                QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), qPrintable(how), 10000);
+                QCOMPARE(m.submitted(QStringLiteral("lead")).size(), 2);
+            } else if (how == QLatin1String("draft")) {
+                QTRY_VERIFY2_WITH_TIMEOUT(m.r.item(id)->leadNote.startsWith(QStringLiteral("Not sent to the lead")),
+                                          qPrintable(m.r.item(id)->leadNote), 10000);
+                QVERIFY(m.r.item(id)->leadAsked.isEmpty());
+                QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(id), 5000);
+                QVERIFY(m.r.item(id)->unsent.isEmpty());  // never typed: nothing left in the box
+                QVERIFY(!m.raw(QStringLiteral("lead")).contains("kind=\"question\""));
+                // Sending their own words later sends only theirs: the question stays yours.
+                m.type(lead, "\r");
+                QTest::qWait(2500);
+                QCOMPARE(m.submitted(QStringLiteral("lead")), QStringList{QStringLiteral("the person's own words")});
+            } else {
+                QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("question"), 10000);
+                const queue::Item it = *m.r.item(id);
+                QCOMPARE(it.unsentPane, lead);
+                QVERIFY(it.leadAsked.isEmpty());
+                QVERIFY2(it.leadNote.contains(QStringLiteral("couldn't confirm the question to the lead was sent")),
+                         qPrintable(it.leadNote));
+                QVERIFY2(it.unsentNote.contains(QStringLiteral("input box")), qPrintable(it.unsentNote));
+                QVERIFY(m.r.needsYou(id));
+                QCOMPARE(m.raw(QStringLiteral("lead")).count('\r'), 1);  // one Enter, never another
+                QCOMPARE(m.r.show(id).value(QStringLiteral("unsent_pane")).toString(), lead);
+                // Not from an agent's pane; from you, it clears.
+                const QJsonObject cleared = m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_unsent_clear")},
+                                                           {QStringLiteral("id"), id}, {QStringLiteral("cwd"), m.r.q.root}});
+                QVERIFY2(cleared.value(QStringLiteral("ok")).toBool(), qPrintable(cleared.value(QStringLiteral("error")).toString()));
+                QVERIFY(m.r.item(id)->unsent.isEmpty());
+                QVERIFY(m.r.item(id)->unsentPane.isEmpty());
+            }
+        }
+    }
+
+    // proposal_added to a planning agent that ignores Enter: the first item
+    // it added says the notice may sit unsent in that pane.
+    void agentMailUnconfirmedProposalNotice() {
+        MailRig m;
+        if (!QFileInfo(m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString pane = m.agent(QStringLiteral("p"),
+                                     QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; "
+                                                    "\"$CTL\" queue propose --file $d/plan.md >$d/propose.out 2>&1;"));
+        QVERIFY(!pane.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadProposals(m.r.q.qdir).size(), 1, 10000);
+        m.mode(QStringLiteral("p"), "ignore-enter");
+        const QJsonObject add = m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_proposal_add")},
+                                               {QStringLiteral("cwd"), m.r.q.root},
+                                               {QStringLiteral("id"), queue::loadProposals(m.r.q.qdir).first().id}});
+        QVERIFY2(add.value(QStringLiteral("ok")).toBool(), qPrintable(add.value(QStringLiteral("error")).toString()));
+        const QString id = add.value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray().isEmpty()
+                               ? add.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString()
+                               : add.value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray()[0].toString();
+        QVERIFY(!id.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("proposal"), 10000);
+        QCOMPARE(m.r.item(id)->unsentPane, pane);
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(id, QStringLiteral("unsent")), 5000);
+        QCOMPARE(m.raw(QStringLiteral("p")).count("proposal_added"), 1);
+    }
+
     // --- the lead (docs/queue.md, "The lead") --------------------------------------------
 
     // The planning agent's pane that adds an item leads it. Its worker's
@@ -9330,6 +9667,8 @@ private slots:
         QVERIFY2(!id.isEmpty(), r.q.rig.read(QStringLiteral("add.out")).constData());
         QVERIFY(r.run(id));
         QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
+        // Taken by the lead (not still being typed into its box).
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 10000);
         const QString worker = r.show(id).value(QStringLiteral("pane")).toString();
         QVERIFY(!worker.isEmpty());
         const QJsonObject byWorker = setLead(r, id, worker);
@@ -9400,6 +9739,7 @@ private slots:
         QVERIFY(!id.isEmpty());
         QVERIFY(r.run(id));
         QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 10000);  // the lead has it
         QVERIFY(!r.needsYou(id));
         const QJsonObject set = setLead(r, id, QStringLiteral("NONE"));
         QVERIFY2(set.value(QStringLiteral("ok")).toBool(), qPrintable(set.value(QStringLiteral("error")).toString()));
@@ -9951,9 +10291,8 @@ private slots:
         q.rig.write(QStringLiteral("bin/") + name,
                     QStringLiteral("#!/bin/bash\nd=%1\nn=1; while [ -e \"$d/%2-args-$n\" ]; do n=$((n+1)); done\n"
                                    "printf '%s\\n' \"$@\" >\"$d/%2-args-$n\"\n"
-                                   "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
-                                   "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/%2-got\"; done\n")
-                        .arg(d, name)
+                                   "%3%4\n")
+                        .arg(d, name, QString::fromLatin1(kHook), mailLoop(QStringLiteral("\"$d/%1-got\"").arg(name)))
                         .toUtf8());
         const QString path = q.rig.dir.filePath(QStringLiteral("bin/") + name);
         QFile::setPermissions(path, QFile::permissions(path) | QFileDevice::ExeOwner | QFileDevice::ExeUser);
@@ -10386,8 +10725,8 @@ private slots:
                                    "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
                                    "case \" $* \" in *\" --resume \"*) sleep 0.5; \"$CTL\" report 'Resumed and done.' "
                                    ">>\"$d/report.out\" 2>&1;; esac\n"
-                                   "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/claude-got\"; done\n")
-                        .arg(d)
+                                   "%2%3\n")
+                        .arg(d, QString::fromLatin1(kHook), mailLoop(QStringLiteral("\"$d/claude-got\"")))
                         .toUtf8());
         q.window->env << QStringLiteral("CTL=") + ctl;
         return bin;
@@ -11510,7 +11849,6 @@ private slots:
         // The agent: a turn that breaks the check without reporting, one that
         // reports, then one that fixes it once the failure arrives.
         rig.write(QStringLiteral("agent.sh"),
-                  "stty -echo\n"
                   "say() { printf '\\033]666;vte.ext.cortland.agent=%s\\033\\\\' \"$1\"; }\n"
                   "say busy; sleep 1; echo worse > code.txt; say done\n"
                   "while [ ! -e ../go ]; do sleep 0.1; done\n"
@@ -12355,7 +12693,8 @@ private slots:
         const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
                                  "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
         rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
-        rig.write(QStringLiteral("worker.sh"), "stty -echo\n" + serve + "serve ../$1 &\nexec cat >> ../inbox.log\n");
+        rig.write(QStringLiteral("worker.sh"), "stty -echo\n" + serve + "serve ../$1 &\nstty echo\n" + QByteArray(kHook) +
+                                                   mailLoop(QStringLiteral("../inbox.log"), false).toUtf8() + "\n");
         if (!rig.listen()) return false;
         DaemonPty lead;
         lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
@@ -12970,6 +13309,13 @@ private slots:
         QVERIFY(rig.waitState("running", 1));
         rig.pane = w[0];
         QVERIFY(rig.waitState("running", 1));
+        // The mail each worker got is submitted before the takeover: one
+        // still being typed then never gets its Enter (and holds the pane).
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("inbox.log")).count("<cortland") >= 2 &&
+                                     rig.read(QStringLiteral("inbox.log")).count("<cortland") ==
+                                         rig.read(QStringLiteral("inbox.log")).count("</cortland>"),
+                                 5000);
+        QTest::qWait(300);  // and taken (the worker's turn starts)
 
         auto next = std::make_unique<TestDaemon>(rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
                                                  cortlandd::kMaxRetainedExitedSessions, rig.ctrl,
@@ -13028,8 +13374,11 @@ private slots:
         rig.write(QStringLiteral("repo/code.txt"), "bad 2\n");
         tell(rig, "w1", report);
         tell(rig, "lead", feedback);
-        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("inbox.log")).contains("more please"), 5000);
+        // Never typed into a busy agent: it goes once the turn is over.
+        QTest::qWait(800);
+        QVERIFY(!rig.read(QStringLiteral("inbox.log")).contains("more please"));
         rig.report("done");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("inbox.log")).contains("more please"), 5000);
         QTest::qWait(1200);
         QCOMPARE(rig.runs(), 1);
         // Reports again, and feedback comes during the run: not sent back.

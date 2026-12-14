@@ -94,4 +94,68 @@ qint64 procParent(qint64 pid) {
     return fields.size() > 1 ? fields[1].toLongLong() : 0;
 }
 
+bool inputLeavesDraft(const QByteArray& input, bool draftBefore) {
+    bool draft = draftBefore;
+    bool inPaste = false;
+    for (qsizetype i = 0; i < input.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(input.at(i));
+        if (c == 0x1b) {
+            if (i + 1 >= input.size()) break;
+            const char next = input.at(i + 1);
+            if (next == '[') {
+                qsizetype j = i + 2;
+                while (j < input.size() && !(input.at(j) >= 0x40 && input.at(j) <= 0x7e)) ++j;
+                const QByteArray seq = input.mid(i, j - i + 1);
+                if (seq == "\x1b[200~") inPaste = true;
+                else if (seq == "\x1b[201~") inPaste = false;
+                i = j;
+            } else if (next == 'O') {
+                i += 2;  // SS3: one more byte (F1-F4, keypad arrows)
+            } else {
+                i += 1;  // Alt+key or a lone Esc
+            }
+            continue;
+        }
+        if (inPaste) {
+            if (c >= 0x20 || c == '\n' || c == '\r' || c == '\t') draft = true;
+            continue;
+        }
+        if (c == '\r' || c == 0x03 || c == 0x15) draft = false;
+        else if ((c >= 0x20 && c != 0x7f) || c == '\t') draft = true;
+    }
+    return draft;
+}
+
+MailHold mailHold(const MailGate& g) {
+    if (!g.agent) return {QStringLiteral("no agent runs there"), false};
+    if (g.draft)
+        return {QStringLiteral("its input box has text nobody sent (Enter sends it there, Ctrl-C clears it)"), true};
+    if (g.msSinceInput >= 0 && g.msSinceInput < 1500) return {QStringLiteral("someone is typing there"), true};
+    if (g.state == QLatin1String("done")) return {};
+    if (g.state == QLatin1String("ready")) {
+        // Ready from a hook: at its prompt (an idle notice) unless the
+        // screen shows a question, which typed text would answer.
+        if (g.hookAuthoritative && !g.promptOnScreen) return {};
+        return {QStringLiteral("it waits at a prompt only you can answer"), true};
+    }
+    if (g.state == QLatin1String("working"))
+        return {QStringLiteral("it is busy: the message goes once it finishes its turn"), false};
+    return {QStringLiteral("no agent runs there"), false};
+}
+
+QByteArray pasteBytes(const QString& envelope, bool bracketed) {
+    const QByteArray body = envelope.toUtf8();
+    if (!bracketed) return body;
+    QByteArray safe = body;
+    // The envelope never carries escapes (clean()), but never let one end the paste.
+    safe.replace("\x1b", "");
+    return QByteArrayLiteral("\x1b[200~") + safe + QByteArrayLiteral("\x1b[201~");
+}
+
+bool bracketedPasteOn(const QByteArray& output) {
+    const qsizetype on = output.lastIndexOf("\x1b[?2004h");
+    const qsizetype off = output.lastIndexOf("\x1b[?2004l");
+    return on >= 0 && on > off;
+}
+
 }  // namespace agentmail
