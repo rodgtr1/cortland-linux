@@ -218,7 +218,8 @@ Dialog {
                 id: pages
                 x: 24
                 width: scroll.availableWidth - 48
-                currentIndex: dialog.step
+                // By name: without the Desktop step, step 2 is Start (child 3).
+                currentIndex: ["welcome", "agents", "desktop", "start"].indexOf(dialog.stepName)
                 // The current step's own height, not the tallest step's, with
                 // room below its last row.
                 height: children[currentIndex] ? children[currentIndex].implicitHeight + 24 : 0
