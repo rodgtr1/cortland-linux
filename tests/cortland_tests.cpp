@@ -1,5 +1,6 @@
 #include <functional>
 #include <QDir>
+#include <QDirIterator>
 #include <QPainter>
 #include <QFile>
 #include <QQuickWindow>
@@ -5043,6 +5044,167 @@ private slots:
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/usr/bin/x"), QString("/usr/bin/x"));
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/home/a b/x"), QString("'/home/a b/x'"));
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/it's"), QString("'/it'\\''s'"));
+    }
+
+    // First run reads agents() before the person opts in to anything. Being
+    // on PATH is not detection (the config directory is), and asking, or a
+    // launch's refresh, writes nothing and never runs the agent.
+    void installerDiscoveryIsReadOnly() {
+        QTemporaryDir dir, bin;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(home);
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        // A fake of each CLI that leaves a mark if anything runs it.
+        const QString ran = bin.path() + "/ran";
+        for (const char* name : {"claude", "codex", "pi", "agy"}) {
+            const QString path = bin.path() + "/" + name;
+            write(path, QStringLiteral("#!/bin/sh\necho %1 >> '%2'\n").arg(name, ran).toUtf8());
+            QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", QFile::encodeName(bin.path()) + ":/usr/bin:/bin");
+        const auto restore = qScopeGuard([path] { qputenv("PATH", path); });
+
+        auto snapshot = [&home] {
+            QStringList out;
+            QDirIterator it(home, QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot | QDir::System,
+                            QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                const QString p = it.next();
+                QFile f(p);
+                const QByteArray body = QFileInfo(p).isFile() && f.open(QIODevice::ReadOnly) ? f.readAll() : "<dir>";
+                out << p + "=" + QString::fromUtf8(body.toHex()) + "@" +
+                           QString::number(QFileInfo(p).lastModified().toMSecsSinceEpoch());
+            }
+            out.sort();
+            return out;
+        };
+        auto row = [](const QVariantList& agents, int i) { return agents.value(i).toMap(); };
+
+        // Absent: each CLI on PATH, but no config directory.
+        AgentInstaller installer(home, helpers);
+        QVariantList agents = installer.agents();
+        QCOMPARE(agents.size(), AgentInstaller::agentIds().size());
+        const QStringList names{"Claude Code", "Codex", "Pi", "Antigravity (Gemini)"};
+        for (int i = 0; i < agents.size(); ++i) {
+            QCOMPARE(row(agents, i).value("id").toString(), AgentInstaller::agentIds()[i]);
+            QCOMPARE(row(agents, i).value("name").toString(), names[i]);
+            QCOMPARE(row(agents, i).value("detected").toBool(), false);
+            QCOMPARE(row(agents, i).value("installed").toBool(), false);
+        }
+        QVERIFY(!installer.detected("nope"));
+        QVERIFY(!installer.installed("nope"));
+
+        // Detected but unconfigured: the person's own settings, no hooks.
+        write(home + "/.claude/settings.json", "{\n  \"theme\": \"dark\"\n}\n");
+        write(home + "/.codex/config.toml", "model = \"o3\"\n");
+        QDir().mkpath(home + "/.pi");
+        QDir().mkpath(home + "/.gemini/antigravity-cli");
+        write(home + "/.gemini/config/hooks.json", R"({"mine": {}})");
+        const QStringList before = snapshot();
+        QTest::qWait(20);
+
+        QSignalSpy changed(&installer, &AgentInstaller::changed);
+        agents = installer.agents();
+        for (int i = 0; i < agents.size(); ++i) {
+            QVERIFY2(row(agents, i).value("detected").toBool(), qPrintable(AgentInstaller::agentIds()[i]));
+            QVERIFY2(!row(agents, i).value("installed").toBool(), qPrintable(AgentInstaller::agentIds()[i]));
+        }
+        installer.refresh();  // a launch with nothing integrated yet
+        AgentInstaller launch(home, helpers);
+        launch.refresh();
+        QCOMPARE(snapshot(), before);
+        QVERIFY(!QFileInfo::exists(home + "/.local/bin"));
+        QCOMPARE(changed.count(), 0);
+        QVERIFY(installer.lastError().isEmpty());
+        QVERIFY2(!QFileInfo::exists(ran), "discovery ran an agent CLI");
+    }
+
+    // Opting in to one agent wires that agent alone: the others' settings
+    // stay byte for byte, and a repeat install changes nothing.
+    void installerInstallsOnlyTheChosenAgent() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        const QMap<QString, QByteArray> theirs{
+            {home + "/.claude/settings.json", "{\n  \"theme\": \"dark\"\n}\n"},
+            {home + "/.codex/config.toml", "model = \"o3\"\n"},
+            {home + "/.gemini/config/hooks.json", R"({"mine": {}})"},
+            {home + "/.pi/agent/settings.json", R"({"defaultModel": "x"})"},
+        };
+        for (auto it = theirs.begin(); it != theirs.end(); ++it) write(it.key(), it.value());
+        QDir().mkpath(home + "/.gemini/antigravity-cli");
+        auto read = [](const QString& p) {
+            QFile f(p);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+
+        AgentInstaller installer(home, helpers);
+        QSignalSpy changed(&installer, &AgentInstaller::changed);
+        QVERIFY(installer.install("pi"));
+        QCOMPARE(changed.count(), 1);
+        QVERIFY(installer.lastError().isEmpty());
+        const QString extension = home + "/.pi/agent/extensions/cortland-status.ts";
+        QVERIFY(read(extension).contains((home + "/.local/bin/cortland-telemetry").toUtf8()));
+        QVERIFY(!read(extension).contains("__CORTLAND_TELEMETRY_BIN__"));
+        QVERIFY(QFileInfo::exists(home + "/.pi/agent/skills/cortland-panes/SKILL.md"));
+        for (const QVariant& v : installer.agents()) {
+            const QVariantMap a = v.toMap();
+            QVERIFY(a.value("detected").toBool());
+            QCOMPARE(a.value("installed").toBool(), a.value("id").toString() == "pi");
+        }
+        for (auto it = theirs.begin(); it != theirs.end(); ++it) QCOMPARE(read(it.key()), it.value());
+        for (const char* other : {"/.claude/skills", "/.codex/skills", "/.gemini/config/skills"})
+            QVERIFY2(!QFileInfo::exists(home + other), other);
+
+        // Again: same files, untouched.
+        const QDateTime stamp = QFileInfo(extension).lastModified();
+        QTest::qWait(20);
+        QVERIFY(installer.install("pi"));
+        QCOMPARE(QFileInfo(extension).lastModified(), stamp);
+        QVERIFY(installer.installed("pi"));
+        QVERIFY(!installer.installed("claude"));
+    }
+
+    // Preferences shows lastError under the list; a failed install must say
+    // why and leave the person's files as they were, and the next success
+    // clears it.
+    void installerErrorsReachLastError() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(helpers);
+        write(home + "/.claude/settings.json", "{}");
+        write(helpers + "/cortland-agent-status", "#!/bin/sh\n");
+        write(helpers + "/cortland-telemetry", "#!/bin/sh\n");  // cortland-ctl missing
+
+        AgentInstaller installer(home, helpers);
+        QSignalSpy changed(&installer, &AgentInstaller::changed);
+        QVERIFY(!installer.install("claude"));
+        QVERIFY2(installer.lastError().contains("cortland-ctl"), qPrintable(installer.lastError()));
+        QCOMPARE(changed.count(), 1);  // Preferences hears about the failure
+        QVERIFY(!installer.installed("claude"));
+        QFile settings(home + "/.claude/settings.json");
+        QVERIFY(settings.open(QIODevice::ReadOnly));
+        QCOMPARE(settings.readAll(), QByteArray("{}"));
+        settings.close();
+
+        write(helpers + "/cortland-ctl", "#!/bin/sh\n");
+        QVERIFY(!installer.install("gemini"));
+        QVERIFY2(installer.lastError().contains("gemini"), qPrintable(installer.lastError()));
+
+        // A config path that can't be written.
+        QDir().mkpath(home + "/.codex/config.toml");
+        QVERIFY(!installer.install("codex"));
+        QVERIFY2(installer.lastError().contains("config.toml"), qPrintable(installer.lastError()));
+        QVERIFY(!installer.installed("codex"));
+
+        QVERIFY(installer.install("claude"));
+        QVERIFY(installer.lastError().isEmpty());
+        QVERIFY(installer.installed("claude"));
     }
 
     void remoteAgentHooksMatchLocalInstaller() {
