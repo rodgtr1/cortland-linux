@@ -213,9 +213,6 @@ no sign-in), and `help-output.txt` has `install.sh --help` and
 - **"Detected" can mislead.** It checks for the config folder, not the
   binary. A leftover `~/.claude` from an uninstalled CLI shows as Detected,
   and a freshly installed CLI that hasn't run yet shows as not detected.
-- **The README's skill list is incomplete.** Its "Shipped skills" section
-  lists `cortland-panes` and `delegate`, but installing hooks also installs
-  `cortland-queue`.
 - **Off-Omarchy wording.** After **Make Cortland the Default Terminal**, the
   message says "Omarchy's Super+Return now opens it", even on desktops that
   aren't Omarchy.
