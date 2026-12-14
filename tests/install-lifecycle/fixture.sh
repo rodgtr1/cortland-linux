@@ -303,11 +303,7 @@ simulate_start "0.1.5-cccccccccccc-333333333333" cortland-mcp
 check "the 0.1.5-style start put cortland-mcp in ~/.local/bin" [ -x "$BIN/cortland-mcp" ]
 inst --uninstall --yes
 check "uninstall removed the rest" removed_ok
-if [ -e "$BIN/cortland-mcp" ]; then
-    defect "install.sh --uninstall leaves ~/.local/bin/cortland-mcp, which v0.1.x builds installed (HELPERS no longer lists it)"
-else
-    pass "cortland-mcp removed"
-fi
+check "cortland-mcp, identical to the v0.1.5 build's own copy, removed" absent "$BIN/cortland-mcp"
 check "  ...and said what it removed" has "removed from $BIN: cortland-ctl cortland-agent-status cortland-telemetry cortland-mcp"
 rm -f "$BIN/cortland-mcp"
 
@@ -320,6 +316,35 @@ check "removed the rest" sh -c "[ $RC = 0 ]" && check "  ...helpers gone" helper
 check "kept the cortland-mcp link to $H/my-mcp" [ "$(readlink "$BIN/cortland-mcp")" = "$H/my-mcp" ]
 check "  ...and said so" has "kept $BIN/cortland-mcp"
 rm -f "$BIN/cortland-mcp" "$H/my-mcp"
+
+section "Uninstall keeps a custom plain cortland-mcp beside helpers linked into the runtime"
+# The reproduction for PR 56: a recognised helper next to it once made any
+# plain cortland-mcp count as Cortland's.
+inst --version "v$NEW" >/dev/null
+simulate_start "$NEW_BUILD"
+ln -sfn "$RT/current/cortland-ctl" "$BIN/cortland-ctl"
+printf '#!/bin/sh\n# my own mcp server, plain file\n' >"$BIN/cortland-mcp"; chmod 755 "$BIN/cortland-mcp"
+inst --uninstall --yes
+check "exits 0" [ "$RC" = 0 ]
+check "removed the cortland-ctl link into the runtime" absent "$BIN/cortland-ctl"
+check "  ...and the other helpers" helpers_absent
+check "kept the custom cortland-mcp, contents unchanged" grep -q "my own mcp server, plain file" "$BIN/cortland-mcp"
+check "  ...said so" has "kept $BIN/cortland-mcp: no copy or link Cortland made matches it"
+check "  ...and didn't claim to remove it" sh -c "! printf '%s' \"\$0\" | grep 'removed from' | grep -q cortland-mcp" "$OUT"
+rm -f "$BIN/cortland-mcp"
+
+section "Uninstall keeps a v0.1.x cortland-mcp once the build it came from is pruned"
+inst --version v0.1.5 >/dev/null
+simulate_start "0.1.5-cccccccccccc-333333333333" cortland-mcp
+inst --version "v$NEW" >/dev/null
+simulate_start "$NEW_BUILD"
+check "v0.1.5's app and runtime folders are gone (pruned)" sh -c "[ ! -e '$APPS/0.1.5-cccccccccccc-333333333333' ] && [ ! -e '$RT/0.1.5-cccccccccccc-333333333333' ]"
+check "  ...and its cortland-mcp is still in ~/.local/bin" [ -f "$BIN/cortland-mcp" ]
+inst --uninstall --yes
+check "exits 0, helpers removed" sh -c "[ $RC = 0 ]" && check "  ...helpers gone" helpers_absent
+check "kept cortland-mcp: nothing left to compare it with" [ -f "$BIN/cortland-mcp" ]
+check "  ...said so, naming v0.1.x" has "kept $BIN/cortland-mcp: no copy or link Cortland made matches it (v0.1.x builds installed one"
+rm -f "$BIN/cortland-mcp"
 
 # ------------------------------------------------------ Arch (simulated)
 section "Arch (SIMULATED makepkg, pacman and sudo): install pinned, from the release tag's PKGBUILD"
@@ -347,34 +372,77 @@ check "uses main's when it builds the pinned version" sh -c "[ $RC = 0 ]" && che
 section "Arch: uninstall the package (hooks present, helpers copied into ~/.local/bin by Install hooks)"
 seed_hooks
 # As Install copies them: the package's own (the fake package keeps its
-# files in $T/pkgroot), plus a v0.1.x-era cortland-mcp and one helper that
-# isn't Cortland's.
+# files in $T/pkgroot), plus a same-name cortland-mcp that matches nothing
+# Cortland has and one helper that isn't Cortland's.
 for h in cortland-ctl cortland-agent-status; do cp "$T/pkgroot/usr/bin/$h" "$BIN/$h"; done
-printf '#!/bin/sh\n# copy of the old /usr/bin/cortland-mcp\n' >"$BIN/cortland-mcp"
+printf '#!/bin/sh\n# my own mcp server, beside package copies\n' >"$BIN/cortland-mcp"
 printf '#!/bin/sh\n# my own telemetry wrapper\n' >"$BIN/cortland-telemetry"
 chmod 755 "$BIN"/cortland-*
 inst --uninstall --yes
 check "exits 0, removed with sudo pacman -R --noconfirm cortland" sh -c "[ $RC = 0 ] && grep -q 'sudo pacman -R --noconfirm cortland' '$T/log/sudo.log' && [ ! -f '$T/pacman/cortland' ]"
 check "warned about the hooks before and after" sh -c "printf '%s' \"\$0\" | grep -q 'still installed in:' && printf '%s' \"\$0\" | grep -q 'stay in:'" "$OUT"
 check "hooks untouched" [ "$(hooks_sum)" = "$HOOKS_SUM" ]
-if [ -e "$BIN/cortland-agent-status" ]; then
-    defect "Arch uninstall (pacman -R) leaves the helper copies Cortland made in ~/.local/bin (cortland-ctl, cortland-agent-status, cortland-telemetry)"
-else
-    pass "Arch uninstall removed the helper copies in ~/.local/bin"
-fi
-check "  ...cortland-ctl and the v0.1.x cortland-mcp removed too" sh -c "[ ! -e '$BIN/cortland-ctl' ] && [ ! -e '$BIN/cortland-mcp' ]"
+check "Arch uninstall removed the package's helper copies in ~/.local/bin" sh -c "[ ! -e '$BIN/cortland-agent-status' ] && [ ! -e '$BIN/cortland-ctl' ]"
+check "kept the cortland-mcp that matches nothing, beside the package's copies" grep -q "my own mcp server, beside package copies" "$BIN/cortland-mcp"
+check "  ...and said so" has "kept $BIN/cortland-mcp: no copy or link Cortland made matches it"
 check "kept the helper that isn't the package's, and said so" sh -c "grep -q 'my own telemetry wrapper' '$BIN/cortland-telemetry' && printf '%s' \"\$0\" | grep -qF 'kept $BIN/cortland-telemetry'" "$OUT"
 if [ -x /usr/bin/cortlandd ]; then
     note "this host has /usr/bin/cortlandd: uninstall ran '/usr/bin/cortlandd --stop', aimed at $T/run/d.sock by CORTLAND_DAEMON_SOCKET (no daemon there)"
 fi
 rm -f "$BIN"/cortland-*
 
+section "Arch: a v0.1.x package's genuine cortland-mcp copy is removed"
+mkdir -p "$T/net/raw/v0.1.5/aur/cortland"
+printf 'pkgname=cortland\npkgver=0.1.5\n' >"$T/net/raw/v0.1.5/aur/cortland/PKGBUILD"
+printf 'post_install() { :; }\n' >"$T/net/raw/v0.1.5/aur/cortland/cortland.install"
+inst --version v0.1.5 --yes >/dev/null
+check "the simulated v0.1.5 package ships cortland-mcp" [ -f "$T/pkgroot/usr/bin/cortland-mcp" ]
+for h in cortland-ctl cortland-agent-status cortland-telemetry cortland-mcp; do cp "$T/pkgroot/usr/bin/$h" "$BIN/$h"; done
+inst --uninstall --yes
+check "exits 0" [ "$RC" = 0 ]
+check "removed every copy, cortland-mcp included" sh -c "for h in cortland-ctl cortland-agent-status cortland-telemetry cortland-mcp; do [ ! -e '$BIN/'\$h ] || exit 1; done"
+check "  ...and said so" has "removed from $BIN: cortland-ctl cortland-agent-status cortland-telemetry cortland-mcp"
+
+section "Arch: helpers replaced while pacman -R runs are kept (ownership rechecked)"
+inst --version "v$NEW" --yes >/dev/null
+for h in cortland-ctl cortland-agent-status cortland-telemetry; do cp "$T/pkgroot/usr/bin/$h" "$BIN/$h"; done
+printf '#!/bin/sh\n# my own script\n' >"$H/my-script"; chmod 755 "$H/my-script"
+# While pacman -R waits, the person puts their own cortland-ctl in place and
+# turns cortland-agent-status into a link to their own script.
+{
+    echo '#!/bin/sh'
+    echo "printf '#!/bin/sh\\n# my replacement cortland-ctl\\n' >'$BIN/cortland-ctl'"
+    echo "rm -f '$BIN/cortland-agent-status'; ln -s '$H/my-script' '$BIN/cortland-agent-status'"
+} >"$T/during-pacman-R"
+chmod 755 "$T/during-pacman-R"
+inst --uninstall --yes
+rm -f "$T/during-pacman-R"
+check "exits 0, package removed" sh -c "[ $RC = 0 ] && [ ! -f '$T/pacman/cortland' ]"
+check "kept the cortland-ctl written during pacman -R" grep -q "my replacement cortland-ctl" "$BIN/cortland-ctl"
+check "kept the cortland-agent-status link made during pacman -R" [ "$(readlink "$BIN/cortland-agent-status")" = "$H/my-script" ]
+check "  ...said so for cortland-ctl" has "kept $BIN/cortland-ctl: it changed during the uninstall"
+check "  ...and for cortland-agent-status" has "kept $BIN/cortland-agent-status: it changed during the uninstall"
+check "removed the untouched copy (cortland-telemetry)" absent "$BIN/cortland-telemetry"
+check "  ...and reported only that one removed" has "removed from $BIN: cortland-telemetry"
+rm -f "$BIN"/cortland-* "$H/my-script"
+
 section "Arch with an AppImage install too"
 inst --version "v$NEW" --appimage >/dev/null
 inst --version "v$NEW" --yes
 check "notes the AppImage install and how to remove it" has "remove it with: sh install.sh --uninstall --appimage"
+# Mixed: cortland-ctl a copy of the package's, cortland-agent-status the
+# AppImage install's link, cortland-telemetry a copy of the AppImage build's,
+# and a custom cortland-mcp beside them all.
+rm -f "$BIN/cortland-ctl"; cp "$T/pkgroot/usr/bin/cortland-ctl" "$BIN/cortland-ctl"
+rm -f "$BIN/cortland-telemetry"; cp "$APPS/current/usr/bin/cortland-telemetry" "$BIN/cortland-telemetry"
+printf '#!/bin/sh\n# my own mcp server, mixed install\n' >"$BIN/cortland-mcp"; chmod 755 "$BIN/cortland-mcp"
+check "cortland-agent-status is the AppImage install's link" [ "$(readlink "$BIN/cortland-agent-status")" = "$APPS/current/usr/bin/cortland-agent-status" ]
 inst --uninstall --yes
 check "uninstall removes the package and the AppImage install" sh -c "[ $RC = 0 ] && [ ! -f '$T/pacman/cortland' ]" && check "  ...AppImage files gone" removed_ok
+check "  ...and every helper of either install" helpers_absent
+check "kept the custom cortland-mcp" grep -q "my own mcp server, mixed install" "$BIN/cortland-mcp"
+check "  ...reported once, not by both passes" [ "$(printf '%s\n' "$OUT" | grep -cF "kept $BIN/cortland-mcp")" = 1 ]
+rm -f "$BIN/cortland-mcp"
 arch_off
 
 section "Nothing escaped the world"

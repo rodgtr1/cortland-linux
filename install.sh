@@ -316,12 +316,13 @@ stop_daemon() {
 # --------------------------------------------- helpers in ~/.local/bin ---
 # The app copies its helpers into ~/.local/bin at every start (install.sh
 # links them until then). v0.1.x builds also put cortland-mcp there, which
-# no release ships any more. Uninstall removes only the ones Cortland wrote.
+# no release ships any more. Uninstall removes only the ones Cortland wrote,
+# each judged on its own: being next to Cortland's helpers proves nothing.
 OLD_HELPERS="cortland-mcp"
 PKG_FILES=""
 HELPERS_OURS=""
 HELPERS_KEPT=""
-HELPERS_SEEN=""
+HELPERS_PRINTS=""
 
 # True if ~/.local/bin/$1 is Cortland's: a link into its folders, or a file
 # byte-identical to a copy in them, or (Arch) to the package's, listed in
@@ -340,31 +341,58 @@ cortland_wrote() { # helper name
     [ -n "$_r" ] && [ -f "$_r" ] && cmp -s "$_f" "$_r"
 }
 
+# What ~/.local/bin/$1 is now: a link's target, or a file's checksum. Taken
+# when it's judged Cortland's and again just before it's removed, so one
+# replaced in between (say while pacman -R waits for an answer) stays.
+helper_print() { # helper name
+    _f="$BIN/$1"
+    if [ -L "$_f" ]; then printf 'link %s' "$(readlink "$_f")"
+    elif [ -f "$_f" ]; then
+        if command -v sha256sum >/dev/null 2>&1; then printf 'file %s' "$(sha256sum <"$_f" | cut -d' ' -f1)"
+        elif command -v shasum >/dev/null 2>&1; then printf 'file %s' "$(shasum -a 256 <"$_f" | cut -d' ' -f1)"
+        else printf 'file %s' "$(cksum <"$_f")"; fi
+    else printf 'gone'; fi
+}
+
 # Splits the helpers present in ~/.local/bin into HELPERS_OURS and
-# HELPERS_KEPT. A cortland-mcp no release has a copy of left to compare
-# with counts as Cortland's when it's a plain file beside helpers that are.
+# HELPERS_KEPT, and notes what each of HELPERS_OURS was.
 sort_helpers() {
-    HELPERS_OURS=""; HELPERS_KEPT=""
+    HELPERS_OURS=""; HELPERS_KEPT=""; HELPERS_PRINTS=""
     for h in $HELPERS $OLD_HELPERS; do
         [ -e "$BIN/$h" ] || [ -L "$BIN/$h" ] || continue
         if cortland_wrote "$h"; then
             HELPERS_OURS="$HELPERS_OURS $h"
-            case " $HELPERS " in *" $h "*) HELPERS_SEEN=1 ;; esac
-        elif [ "$h" = cortland-mcp ] && [ -n "$HELPERS_SEEN" ] && [ -f "$BIN/$h" ] && [ ! -L "$BIN/$h" ]; then
-            HELPERS_OURS="$HELPERS_OURS $h"
+            HELPERS_PRINTS="$HELPERS_PRINTS
+$h $(helper_print "$h")"
         else
             HELPERS_KEPT="$HELPERS_KEPT $h"
         fi
     done
 }
 
-# Removes HELPERS_OURS; says which stay (unless "quiet": another pass will).
+# Removes those of HELPERS_OURS that are still what sort_helpers saw; says
+# which stay (unless "quiet": another pass will).
 remove_helpers() {
-    for h in $HELPERS_OURS; do rm -f "$BIN/$h"; done
-    [ -n "$HELPERS_OURS" ] && say "    removed from $BIN:$HELPERS_OURS"
+    _gone=""; _changed=""
+    for h in $HELPERS_OURS; do
+        if [ "$(printf '%s\n' "$HELPERS_PRINTS" | grep "^$h " | head -n1)" = "$h $(helper_print "$h")" ]; then
+            rm -f "$BIN/$h"; _gone="$_gone $h"
+        else
+            _changed="$_changed $h"
+        fi
+    done
+    [ -n "$_gone" ] && say "    removed from $BIN:$_gone"
     [ "${1:-}" = quiet ] && return 0
+    for h in $_changed; do
+        [ -e "$BIN/$h" ] || [ -L "$BIN/$h" ] || continue
+        say "    kept $BIN/$h: it changed during the uninstall, so it may not be Cortland's any more (delete it yourself if you don't use it)"
+    done
     for h in $HELPERS_KEPT; do
-        say "    kept $BIN/$h: not a copy or link Cortland made (delete it yourself if you don't use it)"
+        if [ "$h" = cortland-mcp ]; then
+            say "    kept $BIN/$h: no copy or link Cortland made matches it (v0.1.x builds installed one; delete it yourself if it's that and you don't use it)"
+        else
+            say "    kept $BIN/$h: not a copy or link Cortland made (delete it yourself if you don't use it)"
+        fi
     done
     return 0
 }

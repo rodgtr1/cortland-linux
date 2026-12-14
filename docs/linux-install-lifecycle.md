@@ -30,7 +30,7 @@ absolute path, otherwise `~/.local/share`.
 | `$DATA/cortland/runtime/<build id>/` (`cortlandd`, `cortland-ctl`, `cortland-agent-status`, `cortland-telemetry`, `.complete`) | the app, at every start | the app | Yes |
 | `$DATA/cortland/runtime/current` → `<build id>` | the app, at every start | the app | Yes |
 | `~/.local/bin/cortland-ctl`, `cortland-agent-status`, `cortland-telemetry` | install.sh links them into `app/current/usr/bin/` if nothing is there; the app copies its own there at start if the content differs | install.sh or the app | Links into `$DATA/cortland/`, and copies identical to one in `runtime/*/` or `app/*/usr/bin/`; anything else stays, and uninstall names it |
-| `~/.local/bin/cortland-mcp` (v0.1.x builds only; no release ships it now) | the v0.1.x app, at start | nothing since `038438e` | A link into `$DATA/cortland/`, a copy identical to one there, or a plain file beside helpers that were Cortland's; anything else stays, and uninstall names it |
+| `~/.local/bin/cortland-mcp` (v0.1.x builds only; no release ships it now) | the v0.1.x app, at start | nothing since `038438e` | A link into `$DATA/cortland/`, or a copy identical to one there (a v0.1.x `app/*/usr/bin/` or `runtime/*/`) or to the Arch package's; anything else stays, and uninstall names it. Once the v0.1.x build it came from is pruned there is nothing to compare it with, so it stays |
 | `~/.config/cortland/` (config, sockets, shims) | the app | you | **No** (settings stay) |
 | `$DATA/cortland/` other than `app/` and `runtime/` (sessions and the like) | the app | you | **No** |
 | `~/.local/state/cortland/` | the app | you | **No** |
@@ -61,9 +61,13 @@ There is no runtime folder: the window starts `/usr/bin/cortlandd`. Pressing
 and `sudo pacman -R cortland`, then removes an AppImage install too if there
 is one. Before `pacman -R` it compares the helpers in `~/.local/bin` with
 the package's (`pacman -Qlq cortland`); once the package is gone it removes
-the byte-identical copies (and a v0.1.x `cortland-mcp` beside them) and names
-any it keeps. If the package is still installed afterwards (pacman refused),
-it leaves them.
+the byte-identical copies (a `cortland-mcp` too, if a v0.1.x package shipped
+an identical one) and names any it keeps. Each file is judged on its own: a
+`cortland-mcp` that matches nothing stays even when the helpers beside it are
+the package's. Just before removing a copy it checks the file is still the
+one it compared (same link target, or same SHA-256), so a helper you replace
+while `pacman -R` waits for an answer stays. If the package is still
+installed afterwards (pacman refused), it leaves them.
 Running `pacman -R cortland` yourself skips the hook warning and the daemon
 stop: the package has no `pre_remove`, so a running `cortlandd` keeps running
 from the deleted binary until it exits.
@@ -167,9 +171,14 @@ curl -fsSL https://cortland.app/install.sh | sh -s -- --uninstall
    daemon holds, agents included.** A window that's still open keeps running
    until you quit it. Quit Cortland first.
 3. Removes what the table in §1 marks yes, including the helpers in
-   `~/.local/bin` that Cortland wrote (`removed from ~/.local/bin: …`) and a
-   v0.1.x `cortland-mcp`; a helper it didn't write stays, with a
-   `kept ~/.local/bin/<name>: not a copy or link Cortland made` line. Then it
+   `~/.local/bin` that Cortland wrote (`removed from ~/.local/bin: …`),
+   among them a v0.1.x `cortland-mcp` that is still a link into, or identical
+   to a copy in, an installed build. Every other helper stays, with a
+   `kept ~/.local/bin/<name>: not a copy or link Cortland made` line (for
+   `cortland-mcp`: `no copy or link Cortland made matches it (v0.1.x builds
+   installed one; …)`). That includes a v0.1.x `cortland-mcp` whose build has
+   since been pruned: nothing is left to prove it's Cortland's, so you
+   decide. Then it
    lists the hook files that still mention Cortland and how to clear them by
    hand.
 
@@ -184,7 +193,7 @@ and exits 0.
 | Repeat install | the same | makepkg builds again (minutes); `--needed` then makes pacman skip reinstalling the same version. |
 | Pinned rollback | `… \| sh -s -- --version v0.9.0` | Builds that tag's PKGBUILD; pacman reports a downgrade. Tags older than `aur/cortland/` are refused unless `main`'s PKGBUILD builds that version (`no PKGBUILD for vX (main's builds vY). Use --version vY, or --appimage.`). Faster alternative: `sudo pacman -U /var/cache/pacman/pkg/cortland-<old>-*.pkg.tar.zst` if makepkg's package is still around (makepkg builds in a temporary folder, so usually it isn't). |
 | Failed build or download | — | makepkg's own error, then `error: makepkg failed`; nothing installed. makepkg checks every source's checksum or signature from the PKGBUILD. |
-| Uninstall | `… \| sh -s -- --uninstall` | Hook warning, `/usr/bin/cortlandd --stop`, `sudo pacman -R cortland`, then the `~/.local/bin` helper copies identical to the package's (compared before `pacman -R`), then an AppImage install if there is one. Leaves an enabled `cortland-api.service` user unit's enablement link. |
+| Uninstall | `… \| sh -s -- --uninstall` | Hook warning, `/usr/bin/cortlandd --stop`, `sudo pacman -R cortland`, then the `~/.local/bin` helper copies identical to the package's (compared before `pacman -R`, rechecked unchanged just before removal), then an AppImage install if there is one. Leaves an enabled `cortland-api.service` user unit's enablement link. |
 
 Running windows and the daemon on Arch: pacman replaces `/usr/bin/*` under a
 running window and daemon. The daemon keeps running the old (deleted) binary
@@ -381,27 +390,44 @@ root on Arch, or a published release. Do them on a **spare user account**
 Both were filed as queue fix item qn6us and are fixed in `install.sh`
 (`sort_helpers`, `remove_helpers` and `cortland_wrote`, used by
 `uninstall_appimage` and `uninstall_arch`). `fixture.sh --strict` exits 0
-(106 passed, 0 defects) and `real.sh` with the v0.1.4 and v0.1.5 AppImages
-ends with an empty `~/.local/bin` (52 passed, 0 defects). Both scripts still
-print a `DEFECT:` line if either comes back.
+(106 passed, 0 defects; 134 since qd9ma's checks, which fail hard rather than
+print `DEFECT:`) and `real.sh` with the v0.1.4 and v0.1.5 AppImages
+ends with an empty `~/.local/bin` (52 passed, 0 defects; run before qd9ma).
+`fixture.sh` now fails outright if either comes back; `real.sh` prints a
+`DEFECT:` line for anything left in `~/.local/bin`.
+
+`fixture.sh` covers, as hard failures: a custom plain `cortland-mcp` beside
+helpers linked into the runtime (AppImage) and beside the package's copies
+(Arch), kept and named; a v0.1.x `cortland-mcp` removed while its build is
+installed, and kept and named once that build is pruned; a v0.1.x Arch
+package's genuine `cortland-mcp` copy removed; helpers replaced (a file, and
+a link) while `pacman -R` runs, kept; and a mixed Arch and AppImage install
+with a custom `cortland-mcp`, kept and named once.
 
 - **D1. Upgrading from v0.1.x left `~/.local/bin/cortland-mcp` for good.**
   v0.1.4 and v0.1.5 starts put `cortland-mcp` in `~/.local/bin` (they listed
   it as a helper; `038438e` removed the binary and dropped it from
   `install.sh`'s `HELPERS`). Neither a newer app nor `install.sh --uninstall`
   removed it. **Fixed:** uninstall (both paths) removes a `cortland-mcp` that
-  is a link into `$DATA/cortland/`, a copy identical to one under
-  `$DATA/cortland/` (or the Arch package's), or a plain file beside other
-  helpers uninstall found to be Cortland's. Anything else (a link elsewhere,
-  a lone file) stays and is named. The app's own helper refresh still doesn't
-  remove it, so it stays until uninstall.
+  is a link into `$DATA/cortland/`, or a copy identical to one under
+  `$DATA/cortland/` (or the Arch package's). Anything else (a link elsewhere,
+  a plain file that matches nothing) stays and is named, whatever sits
+  beside it. qn6us also removed a plain `cortland-mcp` whenever another
+  helper next to it was Cortland's; qd9ma (PR 56) dropped that, since it
+  deleted people's own `cortland-mcp`. So a genuine v0.1.x copy whose build
+  has been pruned (any later install or start prunes it) now stays, with a
+  `kept` line naming v0.1.x. The app's own helper refresh still doesn't
+  remove it.
 - **D2. Arch uninstall left the helper copies in `~/.local/bin`.**
   **Install** (and the hook refresh at every start) copies `/usr/bin`'s
   `cortland-ctl`, `cortland-agent-status` and `cortland-telemetry` into
   `~/.local/bin`; `uninstall_arch` ran only `pacman -R`. **Fixed:** before
   `pacman -R`, `uninstall_arch` compares each with the package's file
   (`pacman -Qlq cortland`); after the package is gone it removes the
-  byte-identical ones and names the rest. With an AppImage install too, the
+  byte-identical ones and names the rest. Each is removed only if it is
+  still what was compared (same link target or SHA-256); one replaced while
+  `pacman -R` waited (it can prompt) stays, with `kept …: it changed during
+  the uninstall`. With an AppImage install too, the
   AppImage pass then handles what's left and reports what it keeps. Tested
   with the simulated Arch tier (the fake package keeps its files in
   `$T/pkgroot`); not yet on a real Arch package.

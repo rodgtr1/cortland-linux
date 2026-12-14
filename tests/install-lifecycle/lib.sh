@@ -121,9 +121,13 @@ echo "pacman \$*" >>"$T/log/pacman.log"
 case "\$1" in
     -Qq) [ -f "\$DB/\$2" ] ;;
     -Qlq) [ -f "\$DB/\$2" ] && find "\$PKGROOT" -type f | sort ;;
-    -R) for a; do case "\$a" in -*) ;; *) [ "\$a" = -R ] || { rm -f "\$DB/\$a"; rm -rf "\$PKGROOT"; } ;; esac; done ;;
-    -U) mkdir -p "\$DB" "\$PKGROOT/usr/bin"; cp "\$2" "\$DB/cortland"
-        for h in cortland cortlandd cortland-ctl cortland-agent-status cortland-telemetry; do
+    -R) # A test's stand-in for what happens while pacman -R waits for an answer.
+        [ -x "$T/during-pacman-R" ] && "$T/during-pacman-R"
+        for a; do case "\$a" in -*) ;; *) [ "\$a" = -R ] || { rm -f "\$DB/\$a"; rm -rf "\$PKGROOT"; } ;; esac; done ;;
+    -U) mkdir -p "\$DB" "\$PKGROOT/usr/bin"; cp "\$2" "\$DB/cortland"; rm -f "\$PKGROOT/usr/bin/cortland-mcp"
+        # v0.1.x packages also shipped /usr/bin/cortland-mcp.
+        extra=""; grep -q ' 0\.1\.' "\$2" && extra=cortland-mcp
+        for h in cortland cortlandd cortland-ctl cortland-agent-status cortland-telemetry \$extra; do
             printf '#!/bin/sh\\n# package %s, %s\\n' "\$h" "\$(cat "\$2")" >"\$PKGROOT/usr/bin/\$h"
         done ;;
     *) exit 1 ;;
