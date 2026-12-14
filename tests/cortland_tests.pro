@@ -3,6 +3,8 @@ CONFIG += c++20 testcase
 include(../cortland_build_id.pri)
 # Tests build structs from just the fields a case is about.
 QMAKE_CXXFLAGS += -Wno-missing-field-initializers
+# Tests that check the docs against install.sh read both from the source tree.
+DEFINES += CORTLAND_SOURCE_DIR=\\\"$$PWD/..\\\"
 TARGET = cortland_tests
 TEMPLATE = app
 
@@ -70,6 +72,7 @@ HEADERS += \
     ../src/worktrees.h \
     ../src/integrations.h \
     ../src/doctor.h \
+    ../src/diagnostics.h \
     ../src/sessioncosts.h \
     ../src/editor/editortext.h \
     ../src/reviewcomments.h \
@@ -136,6 +139,7 @@ SOURCES += \
     ../tools/ipcclient.cpp \
     ../src/integrations.cpp \
     ../src/doctor.cpp \
+    ../src/diagnostics.cpp \
     ../src/sessioncosts.cpp \
     ../src/editor/editortext.cpp \
     ../src/reviewcomments.cpp \

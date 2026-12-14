@@ -47,7 +47,8 @@ Dialog {
         { title: qsTr("Approvals"), icon: '<path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>' },
         { title: qsTr("Notifications"), icon: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>' },
         { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' },
-        { title: qsTr("Remote"), icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>' }
+        { title: qsTr("Remote"), icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>' },
+        { title: qsTr("About"), icon: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>' }
     ]
     // The agent whose removal preview is open, and that preview
     // (AgentInstaller.removalPreview: ok, error, changes, keeps).
@@ -77,7 +78,30 @@ Dialog {
     // Pages others open directly (their places in `pages`).
     readonly property int agentsPage: 3
     readonly property int integrationsPage: 6
+    readonly property int aboutPage: 8
     onAboutToShow: { integrations.refresh(); ollama.refresh(); riskCenter.refreshIgnored() }
+
+    // About: the doctor report runs only while its page is shown, once per
+    // visit (diagnostics ignores a refresh while one is running), never in
+    // the background. The window passed in tells it the renderer in use.
+    function refreshDiagnostics() {
+        copyFeedback = ""
+        diagnostics.refresh(contentItem.Window.window)
+    }
+    onOpened: if (page === aboutPage) refreshDiagnostics()
+    onPageChanged: if (opened && page === aboutPage) refreshDiagnostics()
+    // What the Copy diagnostics button last said; cleared after a while.
+    property string copyFeedback: ""
+    function copyDiagnostics() {
+        copyFeedback = diagnostics.copy()
+            ? qsTr("Copied the report above (%1 lines) to the clipboard. Nothing was sent anywhere.")
+                  .arg(diagnostics.report.split("\n").length - 1)
+            : qsTr("Couldn't copy: the clipboard didn't take it. Select the text above and copy it instead.")
+        copyFeedbackTimer.restart()
+    }
+    Timer { id: copyFeedbackTimer; interval: 6000; onTriggered: dialog.copyFeedback = "" }
+    // The installer line for each channel, as install.sh takes it.
+    readonly property string installCommand: "curl -fsSL https://cortland.app/install.sh | sh"
 
     OllamaModels { id: ollama }
 
@@ -336,7 +360,32 @@ Dialog {
                             color: navItem.current ? appTheme.foreground : appTheme.subtext0
                         }
                         HoverHandler { id: navHover; cursorShape: Qt.PointingHandCursor }
-                        TapHandler { onTapped: { dialog.page = navItem.index; pageScroll.contentItem.contentY = 0 } }
+                        TapHandler { onTapped: navItem.choose() }
+                        // Keyboard: Tab reaches the list, Up/Down move through
+                        // it and open each page, Enter or Space opens the one
+                        // focused.
+                        objectName: "prefsNav-" + index
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.PageTab
+                        Accessible.name: modelData.title
+                        Accessible.onPressAction: choose()
+                        border.width: activeFocus ? 1 : 0
+                        border.color: appTheme.accent
+                        function choose() { dialog.page = navItem.index; pageScroll.contentItem.contentY = 0 }
+                        function step(by) {
+                            const next = (navItem.index + by + dialog.pages.length) % dialog.pages.length
+                            dialog.page = next
+                            pageScroll.contentItem.contentY = 0
+                            for (let i = 0; i < parent.children.length; ++i) {
+                                const c = parent.children[i]
+                                if (c.objectName === "prefsNav-" + next) { c.forceActiveFocus(Qt.TabFocusReason); break }
+                            }
+                        }
+                        Keys.onUpPressed: step(-1)
+                        Keys.onDownPressed: step(1)
+                        Keys.onReturnPressed: choose()
+                        Keys.onEnterPressed: choose()
+                        Keys.onSpacePressed: choose()
                     }
                 }
             }
@@ -1136,6 +1185,175 @@ Dialog {
                                 }
                             }
                         }
+                    }
+
+                    // --- About -----------------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Heading { text: qsTr("Build"); Layout.topMargin: 0 }
+                        Label {
+                            objectName: "aboutVersion"
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            text: qsTr("Cortland %1, build %2").arg(diagnostics.version).arg(diagnostics.buildId)
+                        }
+                        Label {
+                            objectName: "aboutInstall"
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: 12
+                            text: diagnostics.installKind === "appimage"
+                                  ? qsTr("Installed as: AppImage (in ~/.local/share/cortland/app)")
+                                  : diagnostics.installKind === "package"
+                                    ? qsTr("Installed as: Arch package (pacman)")
+                                    : qsTr("Installed as: a build directory or a copy made by hand")
+                        }
+                        Label {
+                            objectName: "aboutRenderer"
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: 12
+                            text: diagnostics.renderer.length > 0
+                                  ? qsTr("Renderer: %1 (in use by this window)").arg(diagnostics.renderer)
+                                  : qsTr("Renderer: not known yet")
+                        }
+                        Help { text: qsTr("In a terminal, cortland --version prints the version, and cortland doctor prints the report below.") }
+
+                        Heading { text: qsTr("Diagnostics") }
+                        Help {
+                            text: qsTr("A read-only report of what Cortland can see: versions, what's installed, and whether cortlandd answers. It leaves out paths, user names, keys, settings and pane text, so it's safe to paste into a bug report. Nothing is sent anywhere; Copy diagnostics puts exactly this text on the clipboard.")
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 4
+                            Layout.preferredHeight: 230
+                            radius: Math.min(4, appTheme.radius)
+                            color: appTheme.mantle
+                            border.color: reportView.activeFocus ? appTheme.accent : appTheme.surface0
+                            ScrollView {
+                                anchors.fill: parent
+                                anchors.margins: 1
+                                clip: true
+                                TextArea {
+                                    id: reportView
+                                    objectName: "aboutReport"
+                                    readOnly: true
+                                    selectByMouse: true
+                                    selectByKeyboard: true
+                                    activeFocusOnTab: true
+                                    // Columns stay lined up; long lines scroll sideways.
+                                    wrapMode: TextEdit.NoWrap
+                                    textFormat: TextEdit.PlainText
+                                    background: null
+                                    color: appTheme.foreground
+                                    font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+                                    font.pixelSize: 11
+                                    Accessible.name: qsTr("Diagnostics report")
+                                    // Exactly what Copy diagnostics copies.
+                                    text: diagnostics.report
+                                    placeholderText: diagnostics.running ? qsTr("Checking…") : ""
+                                }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Button {
+                                objectName: "aboutCopy"
+                                text: qsTr("Copy diagnostics")
+                                // Not while a run may replace the text shown.
+                                enabled: diagnostics.report.length > 0 && !diagnostics.running
+                                highlighted: true
+                                onClicked: dialog.copyDiagnostics()
+                                Keys.onReturnPressed: dialog.copyDiagnostics()
+                                Keys.onEnterPressed: dialog.copyDiagnostics()
+                            }
+                            Button {
+                                objectName: "aboutRefresh"
+                                text: diagnostics.running ? qsTr("Checking…") : qsTr("Check again")
+                                enabled: !diagnostics.running
+                                flat: true
+                                onClicked: dialog.refreshDiagnostics()
+                                Keys.onReturnPressed: dialog.refreshDiagnostics()
+                                Keys.onEnterPressed: dialog.refreshDiagnostics()
+                            }
+                            Label {
+                                objectName: "aboutSummary"
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                font.pixelSize: 12
+                                opacity: 0.7
+                                visible: !diagnostics.running && diagnostics.report.length > 0
+                                text: qsTr("%1 failed, %2 to look at").arg(diagnostics.failures).arg(diagnostics.warnings)
+                            }
+                        }
+                        Label {
+                            objectName: "aboutCopied"
+                            Layout.fillWidth: true
+                            visible: dialog.copyFeedback.length > 0
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: 12
+                            color: appTheme.accent
+                            text: dialog.copyFeedback
+                            Accessible.role: Accessible.AlertMessage
+                            Accessible.name: text
+                        }
+
+                        Heading { text: qsTr("Upgrade and roll back") }
+                        Help {
+                            objectName: "aboutUpgradeIntro"
+                            text: qsTr("Upgrade the way you installed, so you keep one copy. install.sh chooses the channel itself: on Arch (pacman and makepkg found) it builds the Arch package; anywhere else, or with --appimage, it installs the AppImage. An AppImage install on Arch needs --appimage every time, or the next run adds the package beside it.")
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: diagnostics.installKind === "package" ? qsTr("Arch package (this copy)") : qsTr("Arch package")
+                        }
+                        Help { text: qsTr("Upgrade to the latest release (makepkg builds it, then asks for sudo to install):") }
+                        Snippet { text: dialog.installCommand }
+                        Help { text: qsTr("Roll back, or install a given release, with --version and that release's tag. If the installer says there's no PKGBUILD for it, that release can't be built as a package this way.") }
+                        Snippet { text: dialog.installCommand + " -s -- --version vX.Y.Z" }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: diagnostics.installKind === "appimage" ? qsTr("AppImage (this copy)") : qsTr("AppImage")
+                        }
+                        Help { text: qsTr("Upgrade (downloads the release, checks its SHA-256 and unpacks it into ~/.local/share/cortland/app):") }
+                        Snippet { text: dialog.installCommand + " -s -- --appimage" }
+                        Help { text: qsTr("Roll back with --version. Older builds are deleted once nothing runs from them, so rolling back downloads that release again.") }
+                        Snippet { text: dialog.installCommand + " -s -- --appimage --version vX.Y.Z" }
+                        Help {
+                            visible: diagnostics.installKind === "build"
+                            text: qsTr("Running from a checkout: check out the release tag (git checkout vX.Y.Z) and run bin/install again.")
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: qsTr("Sessions and cortlandd")
+                        }
+                        Help {
+                            objectName: "aboutSessions"
+                            text: qsTr("Installing while Cortland is open is safe; quit and reopen it to switch builds. On reopening, the new build takes over cortlandd and keeps your panes. If the hand-over fails, Cortland keeps the cortlandd that is running and this report shows it as a different build. A cortlandd from before protocol v2 asks whether to keep or end its sessions. Rolling back to a release with an older cortlandd protocol may not keep panes: finish or save the work in them first.")
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: qsTr("Before you switch")
+                        }
+                        Help {
+                            objectName: "aboutBackup"
+                            text: qsTr("Back up your settings first: an older build may not understand settings a newer one added. Settings live in ~/.config/cortland and the saved layout in ~/.local/state/cortland; --uninstall keeps both. Agent hooks stay in each agent's own settings.")
+                        }
+                        Snippet { text: "cp -a ~/.config/cortland ~/.config/cortland.bak" }
                     }
                 }
             }

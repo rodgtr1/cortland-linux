@@ -12,6 +12,7 @@
 #include <QQmlEngine>
 #include <QAbstractItemModelTester>
 #include <QSignalSpy>
+#include <QClipboard>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -54,6 +55,7 @@
 #include "droppaths.h"
 #include "ipcserver.h"
 #include "daemonpty.h"
+#include "diagnostics.h"
 #include "doctor.h"
 #include "ptyprocess.h"
 #include "streamscanner.h"
@@ -13175,6 +13177,294 @@ private slots:
         QCOMPARE(QDir(home).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
         QCOMPARE(QDir(run).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
     }
+    // --- Preferences > About: diagnostics -----------------------------------------------
+    // The window's report is doctor's, run off the UI thread, once at a time,
+    // with the renderer the window shows. What Copy diagnostics copies is
+    // exactly that text: nothing seeded in HOME, the environment or the
+    // daemon's answer gets in. Optional pieces that aren't there are
+    // "optional", not failures.
+    void diagnosticsReportIsWhatIsCopied() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-SEEDPATHX-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home"), bin = dir.filePath("bin");
+        const QByteArray secret = "sk-ant-api03-SEEDEDSECRET0123456789";
+        doctortest::writeFile(home + "/.claude/settings.json", "{\"env\":{\"ANTHROPIC_API_KEY\":\"" + secret + "\"}}");
+        doctortest::writeFile(home + "/.config/cortland/config.toml", "[sandbox]\nenv = [\"TOKEN=" + secret + "\"]\n");
+        doctortest::writeFile(bin + "/git", "#!/bin/sh\necho 'git version 2.47.1'\n", true);
+        doctortest::writeFile(bin + "/claude", "#!/bin/sh\necho " + secret + "\n", true);
+        doctortest::writeFile(dir.filePath("cortlandd"), "#!/bin/sh\n", true);
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin));
+        env.set("ANTHROPIC_API_KEY", secret);
+        env.set("GITHUB_TOKEN", "ghp_SEEDEDSECRETTOKEN");
+        for (const char* v : {"QSG_RHI_BACKEND", "QT_QUICK_BACKEND", "CORTLAND_DAEMON_BIN", "HYPRLAND_INSTANCE_SIGNATURE"})
+            env.unset(v);
+        Sandbox::setBwrapPathOverride(QString());
+
+        doctor::Options o;
+        o.home = home;
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        // A daemon of another build whose id carries the secret and a path.
+        doctortest::FakeDaemon fake;
+        QVERIFY(fake.listen(o.daemonSocket, cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {},
+                                                                       QString::fromUtf8("/home/someone " + secret))));
+
+        Diagnostics d(o);
+        QCOMPARE(d.version(), QString::fromLatin1(doctor::kAppVersion));
+        QCOMPARE(d.buildId(), doctor::safeToken(cortlandd::buildId()));
+        QCOMPARE(d.installKind(), QString("build"));
+        QVERIFY(!d.copy());  // nothing to copy yet
+        QSignalSpy changed(&d, &Diagnostics::changed);
+        d.refresh();
+        d.refresh();  // ignored: one run at a time, nothing queued
+        QVERIFY(d.running());
+        QTRY_VERIFY_WITH_TIMEOUT(!d.running(), 15000);
+        QCOMPARE(changed.count(), 2);  // started, finished: one run
+
+        const QString report = d.report();
+        QVERIFY2(report.startsWith("Cortland doctor (read-only; nothing was changed)"), qPrintable(report));
+        QVERIFY2(report.contains(QStringLiteral("version %1, build %2").arg(d.version(), d.buildId())), qPrintable(report));
+        // Missing optional components are named as optional, not failures.
+        for (const char* row : {"GitHub CLI", "Sandbox", "Codex CLI", "Pi CLI"}) {
+            const QString line = report.section('\n', 0, -1).split('\n').filter(QString::fromLatin1(row)).value(0);
+            QVERIFY2(line.trimmed().startsWith("optional"), qPrintable(QString::fromLatin1(row) + ": " + line));
+        }
+        QVERIFY2(d.failures() == 0, qPrintable(report));
+        QVERIFY(d.warnings() >= 1);  // the other build's daemon
+        // No window yet: the renderer is doctor's "chosen when a window opens".
+        QVERIFY2(report.contains("chosen when a window opens"), qPrintable(report));
+        for (const QString& leak : {QString("SEEDEDSECRET"), QString("SEEDPATHX"), QString("ghp_"), QString("sk-ant"),
+                                    home, dir.path(), QString("/home/"), QString("/tmp/")})
+            QVERIFY2(!report.contains(leak), qPrintable(leak + " leaked:\n" + report));
+        const QString user = qEnvironmentVariable("USER");
+        if (user.size() > 3) QVERIFY2(!report.contains(user), qPrintable(report));
+
+        // Copy diagnostics: the clipboard holds exactly the report.
+        QSignalSpy copied(&d, &Diagnostics::copied);
+        QVERIFY(d.copy());
+        QCOMPARE(QGuiApplication::clipboard()->text(), report);
+        QCOMPARE(d.copies(), 1);
+        QCOMPARE(copied.count(), 1);
+
+        // The renderer row, once a window tells it: a fixed name, never raw.
+        const QList<doctor::Check> seen = Diagnostics::withRenderer(doctor::run(o), "opengl");
+        QCOMPARE(doctortest::find(seen, "display.renderer")->status, doctor::Status::Ok);
+        QCOMPARE(doctortest::find(seen, "display.renderer")->detail, QString("opengl (in use by this window)"));
+        QCOMPARE(doctortest::find(Diagnostics::withRenderer(doctor::run(o), "a b/../x"), "display.renderer")->detail,
+                 QString("unrecognized (in use by this window)"));
+        QVERIFY(Diagnostics::observedRenderer(nullptr).isEmpty());
+        QVERIFY(Diagnostics::observedRenderer(&d).isEmpty());
+        QCOMPARE(Diagnostics::installKindFor(true, "/usr/bin"), QString("appimage"));
+        QCOMPARE(Diagnostics::installKindFor(false, "/usr/bin/"), QString("package"));
+        QCOMPARE(Diagnostics::installKindFor(false, "/home/x/cortland/build"), QString("build"));
+    }
+
+    // Preferences > About in a window: reachable from the page list with the
+    // keyboard, shows the version, build id, renderer and the report, and
+    // Copy diagnostics (pressed with Space) copies exactly the text shown and
+    // says so. Every install.sh option the upgrade help names is one the
+    // installer takes. CORTLAND_ABOUT_SHOT_DIR saves screenshots.
+    void preferencesAboutShowsAndCopiesDiagnostics() {
+        static const bool registered = [] {
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (!msg.contains(QLatin1String("PreferencesDialog.qml"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-about-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home"), bin = dir.filePath("bin");
+        doctortest::writeFile(bin + "/git", "#!/bin/sh\necho 'git version 2.47.1'\n", true);
+        doctortest::writeFile(home + "/.claude/settings.json", "{\"env\":{\"ANTHROPIC_API_KEY\":\"sk-ant-SEEDEDSECRET\"}}");
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin));
+        env.set("ANTHROPIC_API_KEY", "sk-ant-SEEDEDSECRET");
+        for (const char* v : {"QSG_RHI_BACKEND", "QT_QUICK_BACKEND", "CORTLAND_DAEMON_BIN", "HYPRLAND_INSTANCE_SIGNATURE"})
+            env.unset(v);
+        Sandbox::setBwrapPathOverride(QString());
+        doctor::Options o;
+        o.home = home;
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        Diagnostics diagnostics(o);
+
+        const QString shots = qEnvironmentVariable("CORTLAND_ABOUT_SHOT_DIR");
+        if (!shots.isEmpty()) QDir().mkpath(shots);
+        AgentInstaller installer(home, dir.filePath("helpers"));
+        QTemporaryDir configDir, themeDir;
+        Config config(configDir.path() + "/config.toml");
+        write(themeDir.path() + "/theme/colors.toml",
+              "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+              "red = \"#f7768e\"\ngreen = \"#9ece6a\"\nyellow = \"#e0af68\"\nblue = \"#7aa2f7\"\n"
+              "muted = \"#565f89\"\nselection = \"#283457\"\n");
+        Theme theme(themeDir.path());
+        FakeIntegrations integrations;
+        QQmlPropertyMap stub;
+        stub.insert("ignored", QVariantList());
+        stub.insert("ignoredError", QString());
+
+        QQuickView window;
+        for (const char* n : {"riskCenter", "desktop", "automation", "daemonControl", "remoteHelper", "approvals"})
+            window.rootContext()->setContextProperty(n, &stub);
+        window.rootContext()->setContextProperty("agentInstaller", &installer);
+        window.rootContext()->setContextProperty("integrations", &integrations);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("diagnostics", &diagnostics);
+        const QUrl url("qrc:/AboutHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\nimport QtQuick.Controls.Material\n"
+                   "Rectangle { width: 900; height: 760; color: appTheme.background\n"
+                   "  Material.theme: appTheme.dark ? Material.Dark : Material.Light\n"
+                   "  Material.accent: appTheme.accent; Material.background: appTheme.surface\n"
+                   "  Material.foreground: appTheme.foreground\n"
+                   "  PreferencesDialog { objectName: \"prefs\"; page: 0 } }",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(900, 760);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        std::function<QQuickItem*(QQuickItem*, const QString&)> walk = [&](QQuickItem* in, const QString& name) -> QQuickItem* {
+            if (in->objectName() == name) return in;
+            for (QQuickItem* ch : in->childItems())
+                if (QQuickItem* hit = walk(ch, name)) return hit;
+            return nullptr;
+        };
+        auto item = [&](const QString& name) { return walk(window.contentItem(), name); };
+        QObject* prefs = root->findChild<QObject*>("prefs");
+        QVERIFY(prefs);
+        QMetaObject::invokeMethod(prefs, "open");
+        QTRY_VERIFY(prefs->property("opened").toBool());
+        QVERIFY(!diagnostics.running() && diagnostics.report().isEmpty());  // nothing runs off its page
+
+        // Keyboard: the page list takes focus, Up from General wraps to About.
+        const int aboutPage = prefs->property("aboutPage").toInt();
+        QQuickItem* nav = nullptr;
+        QTRY_VERIFY((nav = item("prefsNav-0")) != nullptr);
+        nav->forceActiveFocus(Qt::TabFocusReason);
+        QTRY_VERIFY(nav->hasActiveFocus());
+        QTest::keyClick(&window, Qt::Key_Up);
+        QTRY_COMPARE(prefs->property("page").toInt(), aboutPage);
+        QVERIFY(item(QStringLiteral("prefsNav-%1").arg(aboutPage))->hasActiveFocus());
+        QTest::keyClick(&window, Qt::Key_Down);
+        QTRY_COMPARE(prefs->property("page").toInt(), 0);
+        QTest::keyClick(&window, Qt::Key_Up);
+        QTRY_COMPARE(prefs->property("page").toInt(), aboutPage);
+
+        QTRY_VERIFY_WITH_TIMEOUT(!diagnostics.report().isEmpty() && !diagnostics.running(), 15000);
+        QQuickItem* preview = item("aboutReport");
+        QVERIFY(preview);
+        QCOMPARE(preview->property("text").toString(), diagnostics.report());
+        QVERIFY(!diagnostics.report().contains("SEEDEDSECRET") && !diagnostics.report().contains(dir.path()));
+        QCOMPARE(item("aboutVersion")->property("text").toString(),
+                 QStringLiteral("Cortland %1, build %2").arg(QString::fromLatin1(doctor::kAppVersion), diagnostics.buildId()));
+        QCOMPARE(item("aboutInstall")->property("text").toString(),
+                 QString("Installed as: a build directory or a copy made by hand"));
+        // The window has a scene graph: its renderer is observed and is what
+        // the report says, not "chosen when a window opens".
+        if (!diagnostics.renderer().isEmpty()) {
+            QCOMPARE(item("aboutRenderer")->property("text").toString(),
+                     QStringLiteral("Renderer: %1 (in use by this window)").arg(diagnostics.renderer()));
+            QVERIFY2(diagnostics.report().contains(diagnostics.renderer() + " (in use by this window)"),
+                     qPrintable(diagnostics.report()));
+        }
+        QVERIFY(!item("aboutCopied")->isVisible());
+        QTest::qWait(200);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-about.png"));
+
+        // Copy diagnostics from the keyboard.
+        QGuiApplication::clipboard()->setText("something else");
+        QQuickItem* copyButton = item("aboutCopy");
+        QVERIFY(copyButton && copyButton->isEnabled());
+        copyButton->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(&window, Qt::Key_Space);
+        QTRY_COMPARE(diagnostics.copies(), 1);
+        QCOMPARE(QGuiApplication::clipboard()->text(), preview->property("text").toString());
+        QTRY_VERIFY(item("aboutCopied")->isVisible());
+        QVERIFY2(item("aboutCopied")->property("text").toString().startsWith("Copied the report above"),
+                 qPrintable(item("aboutCopied")->property("text").toString()));
+        QTest::qWait(200);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-about-copied.png"));
+
+        // The upgrade help: every install.sh option it names is one the
+        // installer parses, and the help says the channel and the limits.
+        QFile installer_sh(QStringLiteral(CORTLAND_SOURCE_DIR "/install.sh"));
+        QVERIFY(installer_sh.open(QIODevice::ReadOnly));
+        const QString script = QString::fromUtf8(installer_sh.readAll());
+        QStringList commands;
+        std::function<void(QQuickItem*)> collect = [&](QQuickItem* in) {
+            const QString t = in->property("text").toString();
+            if (t.contains("install.sh |")) commands << t;
+            for (QQuickItem* ch : in->childItems()) collect(ch);
+        };
+        collect(window.contentItem());
+        commands.removeDuplicates();
+        QCOMPARE(commands.size(), 4);
+        static const QRegularExpression opt(QStringLiteral("(--[a-z]+)"));
+        QStringList options;
+        for (const QString& cmd : commands) {
+            QVERIFY2(cmd.startsWith("curl -fsSL https://cortland.app/install.sh | sh"), qPrintable(cmd));
+            QVERIFY2(script.contains("curl -fsSL https://cortland.app/install.sh | sh"), "installer's own usage line");
+            for (auto it = opt.globalMatch(cmd.section("| sh", 1)); it.hasNext();) options << it.next().captured(1);
+        }
+        options.removeDuplicates();
+        options.sort();
+        QCOMPARE(options, QStringList({"--appimage", "--version"}));
+        for (const QString& o : options)
+            QVERIFY2(script.contains("        " + o + ")"), qPrintable(o + " isn't an install.sh option"));
+        QVERIFY(script.contains("--uninstall)"));
+        QVERIFY(script.contains("is_arch() { [ \"$force_appimage\" = 0 ] && command -v pacman"));
+        const QString intro = item("aboutUpgradeIntro")->property("text").toString();
+        QVERIFY(intro.contains("Arch") && intro.contains("--appimage every time"));
+        QVERIFY(item("aboutSessions")->property("text").toString().contains("cortlandd"));
+        QVERIFY(item("aboutBackup")->property("text").toString().contains("~/.config/cortland"));
+        // So is the README's.
+        QFile readme(QStringLiteral(CORTLAND_SOURCE_DIR "/README.md"));
+        QVERIFY(readme.open(QIODevice::ReadOnly));
+        const QString readmeText = QString::fromUtf8(readme.readAll());
+        const QString upgrade = readmeText.section("### Upgrade and roll back", 1).section("\n### ", 0, 0);
+        QVERIFY(!upgrade.isEmpty());
+        // Its installer commands: what follows `sh -s --`, up to the code span's end.
+        static const QRegularExpression args(QStringLiteral("sh -s -- ([^`]*)`"));
+        int readmeCommands = 0;
+        for (auto it = args.globalMatch(upgrade); it.hasNext();) {
+            ++readmeCommands;
+            const QString line = it.next().captured(1);
+            for (auto o = opt.globalMatch(line); o.hasNext();) {
+                const QString name = o.next().captured(1);
+                QVERIFY2(script.contains("        " + name + ")"), qPrintable(name + " in the README isn't an install.sh option"));
+            }
+        }
+        QCOMPARE(readmeCommands, 3);
+        QVERIFY(upgrade.contains("curl -fsSL https://cortland.app/install.sh \\| sh"));
+
+        // The help, scrolled into view, for the screenshot.
+        if (!shots.isEmpty()) {
+            QQuickItem* backup = item("aboutBackup");
+            QObject* flick = nullptr;
+            for (QQuickItem* p = backup; p && !flick; p = p->parentItem())
+                if (p->inherits("QQuickFlickable")) flick = p;
+            if (flick) {
+                flick->setProperty("contentY", flick->property("contentHeight").toReal() - flick->property("height").toReal());
+                QTest::qWait(200);
+                QVERIFY(window.grabWindow().save(shots + "/preferences-about-upgrade.png"));
+                flick->setProperty("contentY", 520);
+                QTest::qWait(200);
+                QVERIFY(window.grabWindow().save(shots + "/preferences-about-upgrade-top.png"));
+            }
+        }
+    }
+
 };
 
 QTEST_MAIN(CortlandTests)

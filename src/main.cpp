@@ -43,6 +43,7 @@
 #include "remotetransport.h"
 #include "remoteworkspacebackend.h"
 #include "desktop.h"
+#include "diagnostics.h"
 #include "doctor.h"
 #include "droppaths.h"
 #include "editor/editordocument.h"
@@ -1134,6 +1135,7 @@ int main(int argc, char* argv[]) {
     // Preferences → Integrations. An installed Omarchy bar widget follows
     // this build, as the agent hooks do (never installed from here).
     Integrations integrations;
+    Diagnostics diagnostics;
     if (!parser.isSet(scriptOpt)) integrations.refreshBarWidget();
     // `[editor] show_hidden_files`, as on the Mac; the palette toggles it.
     auto applyEditor = [&] { fileTree.setShowHidden(config.value("editor", "show_hidden_files", false).toBool()); };
@@ -1218,6 +1220,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("multiWindow", &multiWindow);
     engine.rootContext()->setContextProperty("queueEvents", QueueEvents::instance());
     engine.rootContext()->setContextProperty("integrations", &integrations);
+    engine.rootContext()->setContextProperty("diagnostics", &diagnostics);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
