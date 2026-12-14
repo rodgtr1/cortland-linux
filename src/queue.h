@@ -632,6 +632,84 @@ QString compareUrl(const QString& repoUrl, const QString& base, const QString& b
 QString stackPrTitle(const Stack& stack);
 QString stackPrBody(const Stack& stack, const StackReady& ready, const QList<Item>& items);
 
+// ---- Integration (docs/queue.md, "Integration") ----
+//
+// One read-only view of where a stack's (or a loose item's) accepted work
+// stands against origin and its PR, the same in queue_list and queue_show:
+// what was accepted, what Cortland published, which PR and what it goes
+// onto, what origin and GitHub said and how long ago, what isn't on the PR
+// or merged yet, and one next action. Nothing here changes git or publishes.
+
+// A stack, or a loose item and its fix items: what a PR would hold.
+struct IntegrationUnit {
+    QString id;  // the stack's id, else the loose item's
+    bool loose = false;
+    QString title;
+    QStringList phases;  // its phases (a loose unit: the item), not dropped, in order
+    QStringList fixes;   // its fix items, not dropped, in order
+    QStringList order;   // both, in the stack's order (the newest accepted is the last done)
+    QString base;        // what its first phase started from (else the default branch)
+    QString prUrl;       // the recorded PR: pr_url, pr_branch,
+    QString prBranch;
+    QString publishedCommit;  // and what origin was confirmed to have (published_commit/_at)
+    QString publishedAt;
+};
+std::optional<IntegrationUnit> stackUnit(const Stack& stack, const QList<Item>& items, const QString& defaultBranch);
+// A loose item (no stack, not a fix) and its fixes; nullopt for any other.
+std::optional<IntegrationUnit> looseUnit(const Item& item, const QList<Item>& items, const QString& defaultBranch);
+// The unit an item belongs to: its stack, else the loose item it (or the fix
+// it's a fix of, and so on) fixes; empty when there's none.
+QString unitIdOf(const Item& item, const QList<Item>& items);
+
+// What a lookup off the event loop found, and when (ms since the epoch).
+struct RemoteLook {
+    bool asked = false;  // a lookup has finished
+    bool ok = false;     // and was answered
+    QString error;       // else why not
+    qint64 at = 0;
+};
+// origin's branches (git ls-remote --heads origin): branch → commit.
+struct RemoteHeads : RemoteLook {
+    QHash<QString, QString> heads;
+};
+// The recorded PR as GitHub has it (gh pr view <url>).
+struct RemotePr : RemoteLook {
+    QString url;
+    int number = 0;
+    QString state;        // OPEN | CLOSED | MERGED
+    QString headRefName;
+    QString headRefOid;   // the head's commit (at merge, for a merged PR)
+    QString baseRefName;
+    bool crossRepository = false;
+};
+// gh pr view's --json answer; not ok when it isn't a pull request.
+RemotePr remotePrFromJson(const QByteArray& json, qint64 at);
+// git ls-remote --heads's output.
+RemoteHeads remoteHeadsFrom(const QString& lsRemote, qint64 at);
+
+// Evidence older than this is stale: shown, never trusted for a status.
+constexpr qint64 kIntegrationFreshMs = 2 * 60 * 1000;
+
+struct IntegrationFacts {
+    QString defaultBranch;
+    PrOnto onto;          // where Open PR aims, from git's record of origin
+    QString targetLocal;  // this repository's copy of the default branch (origin/<it>, else it)
+    RemoteHeads heads;
+    RemotePr pr;          // asked only when the unit records a PR
+    qint64 now = 0;
+    qint64 freshMs = kIntegrationFreshMs;
+    // Whether commit `a` is in commit `b` (the same, or an ancestor); nullopt
+    // when this repository doesn't have one of them.
+    std::function<std::optional<bool>(const QString& a, const QString& b)> contains;
+};
+// The view: {unit, kind, title, status, reason, next_action, accepted,
+// published, pr, base, target, remote_head, evidence, outstanding, items}
+// (docs/protocol.md, "integration"). status: in_progress, waiting,
+// not_published, published, outstanding, merged, closed, diverged or
+// unknown; next_action: none, wait, refresh, open_pr, push_to_pr,
+// open_new_pr, retry or resolve.
+QJsonObject integration(const IntegrationUnit& unit, const QList<Item>& items, const IntegrationFacts& facts);
+
 // ---- The panel and the folder (phase 3) ----
 
 // The spec "+ Add" and "Queue: Add item" open in the editor, for the

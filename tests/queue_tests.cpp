@@ -3518,6 +3518,230 @@ private slots:
         QVERIFY(queue::sandboxedRoot(linked, &why).isEmpty());
         QVERIFY2(why.contains(QStringLiteral("link")), qPrintable(why));
     }
+    // The integration view (docs/queue.md, "Integration"): one status, reason
+    // and next action per stack or loose item, from recorded commits, git's
+    // ancestry and what origin and GitHub said (and how long ago).
+    void integrationViewDerivesStatusFromEvidence() {
+        // A history: m ← a ← x ← f (a phase, someone's push, a fix), and y
+        // off a (pushed from elsewhere), s a squash of it all on main.
+        const QString m = QString(40, QLatin1Char('0')), a = QString(40, QLatin1Char('a')), x = QString(40, QLatin1Char('b')),
+                      f = QString(40, QLatin1Char('f')), y = QString(40, QLatin1Char('e')), s = QString(40, QLatin1Char('5')),
+                      gone = QString(40, QLatin1Char('9'));
+        const QHash<QString, QString> parent{{a, m}, {x, a}, {f, x}, {y, a}, {s, m}};
+        auto contains = [&](const QString& c, const QString& tip) -> std::optional<bool> {
+            if (!parent.contains(c) && c != m) return std::nullopt;
+            if (!parent.contains(tip) && tip != m) return std::nullopt;
+            for (QString t = tip; !t.isEmpty(); t = parent.value(t))
+                if (t == c) return true;
+            return false;
+        };
+        const qint64 now = 1'000'000'000'000;
+        Item lone = make(QStringLiteral("qlone"), State::Done, {}, QStringLiteral("queue/qlone-x"));
+        lone.title = QStringLiteral("Lone");
+        lone.base = QStringLiteral("main");
+        lone.acceptedCommit = a;
+        Item fix = make(QStringLiteral("qlfix"), State::Done, {}, QStringLiteral("queue/qlfix-f"));
+        fix.fixOf = lone.id;
+        fix.acceptedCommit = f;
+        QList<Item> items{lone};
+        auto facts = [&] {
+            IntegrationFacts fa;
+            fa.defaultBranch = QStringLiteral("main");
+            fa.onto.onto = QStringLiteral("main");
+            fa.targetLocal = m;
+            fa.now = now;
+            fa.contains = contains;
+            fa.heads.asked = fa.heads.ok = true;
+            fa.heads.at = now - 1000;
+            fa.heads.heads.insert(QStringLiteral("main"), m);
+            return fa;
+        };
+        auto view = [&](const IntegrationFacts& fa) {
+            const Item* root = nullptr;
+            for (const Item& it : items)
+                if (it.id == lone.id) root = &it;
+            return integration(*looseUnit(*root, items, QStringLiteral("main")), items, fa);
+        };
+        auto status = [](const QJsonObject& v) {
+            return v.value("status").toString() + QLatin1Char('/') + v.value("next_action").toString();
+        };
+        auto outstandingIds = [](const QJsonObject& v) {
+            QStringList ids;
+            for (const QJsonValue& o : v.value("outstanding").toArray()) ids << o.toObject().value("id").toString();
+            return ids;
+        };
+
+        // Accepted, no PR: Open PR is next; parent unpublished: it waits.
+        IntegrationFacts fa = facts();
+        QJsonObject v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("not_published/open_pr"));
+        QCOMPARE(v.value("accepted").toObject().value("commit").toString(), a);
+        QCOMPARE(v.value("target").toObject().value("head").toString(), m);
+        QCOMPARE(v.value("evidence").toObject().value("state").toString(), QStringLiteral("fresh"));
+        fa.onto = {};
+        fa.onto.waits = QStringLiteral("Waits for Parent to have a PR: this builds on it");
+        QCOMPARE(status(view(fa)), QStringLiteral("waiting/wait"));
+        QCOMPARE(view(fa).value("reason").toString(), fa.onto.waits);
+        // Merged by ancestry (main has it), PR or not.
+        fa = facts();
+        fa.targetLocal = x;
+        QCOMPARE(status(view(fa)), QStringLiteral("merged/none"));
+
+        // Published as Open PR left it.
+        items[0].prUrl = QStringLiteral("https://github.com/o/r/pull/7");
+        items[0].prBranch = lone.branch;
+        items[0].publishedCommit = a;
+        auto openPr = [&](const QString& head) {
+            IntegrationFacts o = facts();
+            o.heads.heads.insert(lone.branch, head);
+            o.pr.asked = o.pr.ok = true;
+            o.pr.at = now - 1000;
+            o.pr.url = QStringLiteral("https://github.com/o/r/pull/7");
+            o.pr.number = 7;
+            o.pr.state = QStringLiteral("OPEN");
+            o.pr.headRefName = lone.branch;
+            o.pr.headRefOid = head;
+            o.pr.baseRefName = QStringLiteral("main");
+            return o;
+        };
+        v = view(openPr(a));
+        QCOMPARE(status(v), QStringLiteral("published/none"));
+        QCOMPARE(v.value("pr").toObject().value("number").toInt(), 7);
+        QCOMPARE(v.value("pr").toObject().value("base").toString(), QStringLiteral("main"));
+        QCOMPARE(v.value("remote_head").toString(), a);
+        QVERIFY(outstandingIds(v).isEmpty());
+
+        // Evidence not had, offline or stale: unknown, with a refresh.
+        fa = openPr(a);
+        fa.pr = {};
+        fa.heads = {};
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(v.value("evidence").toObject().value("state").toString(), QStringLiteral("missing"));
+        fa = openPr(a);
+        fa.heads = {};
+        fa.heads.asked = true;
+        fa.heads.at = now;
+        fa.heads.error = QStringLiteral("Could not read from remote repository.");
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(v.value("evidence").toObject().value("state").toString(), QStringLiteral("offline"));
+        QVERIFY2(v.value("reason").toString().contains(QStringLiteral("Couldn't ask origin about PR #7: Could not read")),
+                 qPrintable(v.value("reason").toString()));
+        QVERIFY(!v.value("evidence").toObject().value("complete").toBool());
+        fa = openPr(a);
+        fa.now = now + kIntegrationFreshMs + 60000;
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(v.value("evidence").toObject().value("state").toString(), QStringLiteral("stale"));
+
+        // A fix accepted later: never hidden, Push to PR is next.
+        items << fix;
+        v = view(openPr(a));
+        QCOMPARE(status(v), QStringLiteral("outstanding/push_to_pr"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+        QCOMPARE(v.value("accepted").toObject().value("commit").toString(), f);
+        QVERIFY(!v.contains("external_push"));
+        // By the record alone (offline), it's still listed as outstanding.
+        fa = openPr(a);
+        fa.pr = {};
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+        QVERIFY2(v.value("reason").toString().contains(QStringLiteral("without qlfix")), qPrintable(v.value("reason").toString()));
+        // Pushed from elsewhere, within the fix: outstanding, flagged.
+        v = view(openPr(x));
+        QCOMPARE(status(v), QStringLiteral("outstanding/push_to_pr"));
+        QVERIFY(v.value("external_push").toBool());
+        // Off it, or a commit this repository lacks: never pushed over.
+        v = view(openPr(y));
+        QCOMPARE(status(v), QStringLiteral("diverged/resolve"));
+        QCOMPARE(status(view(openPr(gone))), QStringLiteral("unknown/resolve"));
+        // Its base changed, or it was closed.
+        fa = openPr(a);
+        fa.pr.baseRefName = QStringLiteral("develop");
+        QCOMPARE(status(view(fa)), QStringLiteral("diverged/resolve"));
+        fa = openPr(a);
+        fa.pr.state = QStringLiteral("CLOSED");
+        QCOMPARE(status(view(fa)), QStringLiteral("closed/resolve"));
+
+        // Squash-merged: main has s, no ancestry of a or f.
+        auto mergedPr = [&](const QString& headOid) {
+            IntegrationFacts o = openPr(QString());
+            o.heads.heads.remove(lone.branch);
+            o.targetLocal = s;
+            o.heads.heads.insert(QStringLiteral("main"), s);
+            o.pr.state = QStringLiteral("MERGED");
+            o.pr.headRefOid = headOid;
+            return o;
+        };
+        // With proof (the PR had f when it merged): merged, and stays so.
+        fa = mergedPr(f);
+        fa.now = now + 10 * kIntegrationFreshMs;
+        fa.heads.at = now;
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("merged/none"));
+        QCOMPARE(v.value("items").toArray()[1].toObject().value("in").toString(), QStringLiteral("merged"));
+        // Merged with a only, the fix accepted later: a new PR, never hidden.
+        v = view(mergedPr(a));
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(outstandingIds(v), QStringList{fix.id});
+        // Without proof (no commit said): unknown, never "merged".
+        QCOMPARE(status(view(mergedPr(QString()))), QStringLiteral("unknown/refresh"));
+        // A merge commit this repository lacks: unknown.
+        QCOMPARE(status(view(mergedPr(gone))), QStringLiteral("unknown/resolve"));
+
+        // A late fix still running after the merge: in progress, listed.
+        Item late = make(QStringLiteral("qlate"), State::Running, {}, QStringLiteral("queue/qlate-l"));
+        late.fixOf = fix.id;  // a fix of the fix: still the loose item's
+        items << late;
+        v = view(mergedPr(f));
+        QCOMPARE(status(v), QStringLiteral("in_progress/wait"));
+        QCOMPARE(outstandingIds(v), QStringList{late.id});
+        QCOMPARE(unitIdOf(late, items), lone.id);
+        items.removeLast();
+
+        // Accepted before commits were kept: retry it.
+        items[1].acceptedCommit.clear();
+        QCOMPARE(status(view(openPr(a))), QStringLiteral("unknown/retry"));
+
+        // A stack whose second phase still runs.
+        Stack st;
+        st.id = QStringLiteral("sintg");
+        st.title = QStringLiteral("S");
+        Item p1 = make(QStringLiteral("qint1"), State::Done, {}, QStringLiteral("queue/qint1"));
+        p1.stack = st.id;
+        p1.acceptedCommit = a;
+        Item p2 = make(QStringLiteral("qint2"), State::Running, {p1.id}, QStringLiteral("queue/qint2"));
+        p2.stack = st.id;
+        st.items = {p1.id, p2.id};
+        const QList<Item> stackItems{p1, p2};
+        const auto su = stackUnit(st, stackItems, QStringLiteral("main"));
+        QVERIFY(su);
+        QCOMPARE(su->phases, (QStringList{p1.id, p2.id}));
+        v = integration(*su, stackItems, facts());
+        QCOMPARE(status(v), QStringLiteral("in_progress/wait"));
+        QCOMPARE(v.value("kind").toString(), QStringLiteral("stack"));
+        QCOMPARE(unitIdOf(p2, stackItems), st.id);
+    }
+
+    // What gh and git ls-remote answer, read.
+    void integrationReadsLookups() {
+        const RemotePr p = remotePrFromJson(
+            "{\"url\":\"https://github.com/o/r/pull/7\",\"number\":7,\"state\":\"MERGED\",\"headRefName\":\"queue/x\","
+            "\"headRefOid\":\"abc\",\"baseRefName\":\"main\",\"isCrossRepository\":false}",
+            5);
+        QVERIFY(p.ok && p.asked);
+        QCOMPARE(p.number, 7);
+        QCOMPARE(p.state, QStringLiteral("MERGED"));
+        QCOMPARE(p.headRefOid, QStringLiteral("abc"));
+        QCOMPARE(p.at, 5);
+        QVERIFY(!remotePrFromJson("no pull requests found", 5).ok);
+        const RemoteHeads h = remoteHeadsFrom(QStringLiteral("abc\trefs/heads/main\ndef\trefs/heads/queue/x\n"), 3);
+        QVERIFY(h.ok);
+        QCOMPARE(h.heads.value(QStringLiteral("queue/x")), QStringLiteral("def"));
+        QCOMPARE(h.heads.size(), 2);
+    }
 };
 
 QTEST_GUILESS_MAIN(QueueTests)

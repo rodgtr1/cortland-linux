@@ -414,11 +414,13 @@ QJsonObject queueRequest(QStringList args) {
         r["action"] = "queue_list";
         for (int i = 1; i < args.size(); ++i) {
             if (args[i] == "--json") continue;
-            if ((args[i] == "--state" || args[i] == "--stack") && i + 1 < args.size()) {
+            if (args[i] == "--refresh") {
+                r["refresh"] = true;
+            } else if ((args[i] == "--state" || args[i] == "--stack") && i + 1 < args.size()) {
                 const QString key = args[i].mid(2);
                 r[key] = args[++i];
             } else {
-                throw CliError{"queue list supports only --state S, --stack s… and --json"};
+                throw CliError{"queue list supports only --state S, --stack s…, --refresh and --json"};
             }
         }
         return r;
@@ -426,6 +428,10 @@ QJsonObject queueRequest(QStringList args) {
     if (sub == "show") {
         r["action"] = "queue_show";
         needId("an item id");
+        for (int i = 2; i < args.size(); ++i) {
+            if (args[i] == "--refresh") r["refresh"] = true;
+            else throw CliError{"queue show supports only --refresh"};
+        }
         return r;
     }
     if (sub == "retry") {
@@ -789,7 +795,9 @@ QJsonObject makeRequest(const QStringList& args) {
                      [--review mode] [--after-mode accept|checks] [--unsandboxed] [--ready]
   queue proposal change <p…> [what to change] | queue proposal discard <p…>
                       yours, as the panel's Add, Change and Discard
-  queue list [--state S] [--stack s…] [--json] | queue show <id>     items as JSON
+  queue list [--state S] [--stack s…] [--refresh] [--json] | queue show <id> [--refresh]
+                      items as JSON, with each stack's integration (what's on its PR or merged);
+                      --refresh asks origin and GitHub first
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
   queue decide <id>       while the agent reviews it: stop the reviewer, and the item is yours
   queue resume <id>       yours: an item in review or blocked whose worker's session is gone: its

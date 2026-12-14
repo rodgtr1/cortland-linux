@@ -89,7 +89,7 @@ QString now(bool ms) {
                                                       : QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"));
 }
 
-Git git(const QString& dir, const QStringList& args) {
+Git git(const QString& dir, const QStringList& args, int timeoutMs) {
     offTheEventLoop("git", args);
     {
         const QMutexLocker lock(&gitRunsMutex);
@@ -101,13 +101,14 @@ Git git(const QString& dir, const QStringList& args) {
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     p.setProcessEnvironment(env);
     p.start(QStringLiteral("git"), args);
-    if (!p.waitForFinished(60000)) {
+    if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
         return {false, {}, QStringLiteral("git timed out")};
     }
-    return {p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
-            QString::fromUtf8(p.readAllStandardError())};
+    const bool normal = p.exitStatus() == QProcess::NormalExit;
+    return {normal && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
+            QString::fromUtf8(p.readAllStandardError()), normal ? p.exitCode() : -1};
 }
 
 // The main checkout of the repository holding `dir` (a worktree's too), so
@@ -170,7 +171,7 @@ Refs loadRefs(const QString& root) {
 
 // The GitHub CLI, with no prompts, colour or update notices; not ok when
 // there's no gh.
-Git gh(const QString& dir, const QStringList& args) {
+Git gh(const QString& dir, const QStringList& args, int timeoutMs) {
     const QString program = QStandardPaths::findExecutable(QStringLiteral("gh"));
     offTheEventLoop("gh", args);
     if (program.isEmpty()) return {false, {}, QStringLiteral("no gh")};
@@ -181,13 +182,14 @@ Git gh(const QString& dir, const QStringList& args) {
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     p.setProcessEnvironment(env);
     p.start(program, args);
-    if (!p.waitForFinished(60000)) {
+    if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
         return {false, {}, QStringLiteral("gh timed out")};
     }
-    return {p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
-            QString::fromUtf8(p.readAllStandardError())};
+    const bool normal = p.exitStatus() == QProcess::NormalExit;
+    return {normal && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
+            QString::fromUtf8(p.readAllStandardError()), normal ? p.exitCode() : -1};
 }
 
 queue::BaseFacts baseFacts(const QString& root, const QString& branch, const QString& base, const QString& def, const queue::BaseOwner& owner,

@@ -63,6 +63,7 @@ SOURCES += \
     daemonqueue_rpc.cpp \
     daemonqueue_runner.cpp \
     daemonqueue_review.cpp \
+    daemonqueue_integration.cpp \
     daemonchecks.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \

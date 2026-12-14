@@ -429,6 +429,58 @@ Dismiss records `pr_dismissed:
 <branch>` on the item. The card goes once the branch is merged into the
 default branch.
 
+### Integration
+
+`queue_list` and `queue_show` also say where each stack's (and each loose
+item's) accepted work stands against origin and its PR: one read-only view
+per unit, the same in both (`integration`; `cortland-ctl queue list` and
+`queue show <id>`, which gives its stack's or loose item's view). It's
+derived on each request from what the queue files recorded (`accepted_commit`,
+`published_commit`, `pr_url`, `pr_branch`), git's ancestry in this
+repository, and the last answers of `git ls-remote --heads origin` and `gh
+pr view <pr_url>`. Producing it never fetches, pushes, creates or edits a
+PR, or writes a queue file. Worker states (`state`) are unchanged by it.
+
+It has: the accepted revision (the newest accepted item's commit, which is
+what a PR publishes), the published head (Cortland's record), the PR's
+identity and GitHub's answer (state, head branch, base, the head's commit),
+where Open PR aims (`base.onto`, or what it waits for), the target (the
+default branch: this repository's copy, and origin's head when known),
+origin's PR head branch, how fresh the evidence is, every phase and fix
+with where its accepted commit is (`merged`, `on_pr`, `published` by
+record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
+`status`, `reason` and `next_action`:
+
+| status | when | next action |
+|---|---|---|
+| `in_progress` | a phase isn't accepted, or a fix in line isn't | `wait` |
+| `waiting` | no PR yet, and its base has no PR (an unpublished parent) | `wait` |
+| `not_published` | accepted, no PR recorded | `open_pr` |
+| `published` | origin's PR head is exactly the accepted commit | `none` |
+| `outstanding` | an open PR lacks later accepts (Push to PR), or a merged PR did (a new PR) | `push_to_pr`, `open_new_pr` |
+| `merged` | every accepted commit is in the default branch, or in what a merged PR had | `none` |
+| `closed` | the PR was closed unmerged | `resolve` |
+| `diverged` | the PR's head, base or identity changed, or origin's branch has commits that weren't accepted | `resolve` |
+| `unknown` | evidence is missing, stale, offline or incomplete; or an accepted commit wasn't recorded | `refresh`, `resolve`, `retry` |
+
+Merged is only ever said with proof covering the accepted commit: ancestry
+(the default branch, here or on origin, contains it), or a merged PR whose
+head commit, as GitHub reports it, contains it. A squash merge leaves no
+ancestry, so without that PR evidence it isn't called merged; a fix
+accepted after the PR merged is outstanding (`open_new_pr`), never hidden.
+Fix items, fixes of fixes included, are always listed, accepted or not.
+
+**Evidence.** Each answer is kept per repository and reused while fresh
+(2 minutes). `evidence.state` is `fresh`, `stale`, `missing` (not asked
+yet, as after a restart) or `offline` (git or gh couldn't answer; `error`
+says why). A merged PR's answer doesn't go stale. A PR's status needs
+fresh answers: otherwise it's `unknown` with `refresh`, and the reason
+gives Cortland's record. When an answer is due, the request that noticed
+it starts the lookup in the background, on two shared threads, each
+bounded (20 seconds, at most 8 PRs a round), never on the event loop; when
+it tells something new, a `queue` event follows so the panel refreshes.
+`refresh` (`--refresh`) asks first, on the request's own background thread.
+
 The card comes with one desktop notification, "Queue: stack <title> is
 ready for a PR" (with `[notifications] needs_input` on). Loose items (no
 stack) have no such card: their own review is the whole review.

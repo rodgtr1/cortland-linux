@@ -43,6 +43,10 @@ namespace gitwatch { class RepositoryWatcher; }
 namespace cortlandd {
 
 class DaemonServer;
+namespace daemonqueue {
+struct IntegrationCache;
+struct IntegrationLookups;
+}  // namespace daemonqueue
 
 class DaemonClient : public QObject {
     Q_OBJECT
@@ -535,6 +539,12 @@ private:
     // `needs`: an item that just came to need you ({id, title, kind, reason,
     // pane}), for the window's desktop notification.
     void queueChanged(const QString& root, const QJsonArray& renamed = {}, const QJsonObject& needs = {});
+    // The integration view's lookups (daemonqueue_integration.cpp): what
+    // origin and GitHub said, kept for every repository; and a lookup of
+    // what's due, in the background, a few at a time, queueChanged once it
+    // tells something new.
+    std::shared_ptr<daemonqueue::IntegrationCache> queueIntegrationCache();
+    void queueIntegrationLookUp(const QString& root, const daemonqueue::IntegrationLookups& what);
     // `kind` and `reason` override the item's (a review's: "review" and the
     // verdict).
     void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId, const QString& kind = {},
@@ -777,6 +787,7 @@ private:
     // in the answers as yours, drafted by the agent.
     void queueDraftSent(const QString& workerPane, const QString& id, const QString& text);
     QHash<QString, QueueRunner> m_queues;
+    std::shared_ptr<daemonqueue::IntegrationCache> m_integration;
     const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 
     // Checks for sessions with no pane (daemonchecks.cpp): the project's

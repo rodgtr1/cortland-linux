@@ -437,9 +437,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         const bool show = action == QLatin1String("queue_show");
         if (show && !queue::isItemId(id)) return fail(QStringLiteral("queue show needs an item id (q…)"));
         const int max = m_config->queueMaxRunning();
+        // The integration view (docs/queue.md, "Integration"): from what's
+        // kept of origin's and GitHub's answers; refresh: asked first.
+        const bool refresh = r.value(QStringLiteral("refresh")).toBool();
+        const std::shared_ptr<IntegrationCache> cache = queueIntegrationCache();
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, max]() -> QJsonObject {
+            [root, qdir, wantState, wantStack, id, show, max, refresh, cache]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
@@ -469,11 +473,24 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
                     if (it.state == queue::State::Ready && !held.contains(it.id)) o[QStringLiteral("startable")] = true;
                 };
+                // What to look up next, for the reply to start (cortlandd's own key).
+                IntegrationLookups next;
+                auto withLookups = [&next](QJsonObject res) {
+                    if (!next.empty())
+                        res[QStringLiteral("_lookups")] = QJsonObject{
+                            {QStringLiteral("heads"), next.heads}, {QStringLiteral("prs"), QJsonArray::fromStringList(next.prUrls)}};
+                    return res;
+                };
                 if (show) {
                     for (const queue::Item& it : items) {
                         if (it.id != id) continue;
                         QJsonObject o = itemWithGit(root, it, def, true);
                         annotate(o, it);
+                        // Its stack's (or loose item's) integration view, as queue_list has it.
+                        if (const QString unit = queue::unitIdOf(it, items); !unit.isEmpty()) {
+                            const QJsonArray views = integrationViews(root, items, def, nullptr, *cache, unit, refresh, &next);
+                            if (!views.isEmpty()) o[QStringLiteral("integration")] = views.first();
+                        }
                         const QString report = readText(queue::reportPath(qdir, it.id));
                         if (!report.isEmpty()) o[QStringLiteral("report")] = report;
                         // The last checks, one entry each (name, state, exit_code, output_tail).
@@ -494,7 +511,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         // What the worker saved to show its work.
                         if (const QJsonArray ev = queue::evidence(qdir, it.id); !ev.isEmpty())
                             o[QStringLiteral("evidence")] = ev;
-                        return {{QStringLiteral("item"), o}};
+                        return withLookups({{QStringLiteral("item"), o}});
                     }
                     return {{QStringLiteral("error"), QStringLiteral("No queue item %1 in %2").arg(id, root)}};
                 }
@@ -586,6 +603,19 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                               {QStringLiteral("items"), QJsonArray{it.id}}, {QStringLiteral("loose"), true},
                                               {QStringLiteral("ready"), ro}};
                     }
+                // Every stack's and loose item's integration view, also on
+                // its stacks[] entry when it has one.
+                const QJsonArray views = integrationViews(root, items, def, &*refs, *cache, wantStack, refresh, &next);
+                QHash<QString, QJsonObject> viewOf;
+                for (const QJsonValue& v : views) viewOf.insert(v.toObject().value(QStringLiteral("unit")).toString(), v.toObject());
+                for (qsizetype i = 0; i < stacks.size(); ++i) {
+                    QJsonObject so = stacks[i].toObject();
+                    if (const auto v = viewOf.constFind(so.value(QStringLiteral("id")).toString()); v != viewOf.cend()) {
+                        so[QStringLiteral("integration")] = *v;
+                        stacks[i] = so;
+                    }
+                }
+                if (!views.isEmpty()) res[QStringLiteral("integration")] = views;
                 res[QStringLiteral("stacks")] = stacks;
                 // Plans agents proposed, waiting for the person's Add.
                 QJsonArray proposals;
@@ -593,9 +623,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (auto preview = queue::proposalPreview(p)) proposals << *preview;
                 if (!proposals.isEmpty()) res[QStringLiteral("proposals")] = proposals;
                 if (!errors.isEmpty()) res[QStringLiteral("errors")] = QJsonArray::fromStringList(errors);
-                return res;
+                return withLookups(res);
             },
             [this, c, root](QJsonObject res) {
+                // What's due is looked up in the background, the reply or not.
+                if (const QJsonObject l = res.take(QStringLiteral("_lookups")).toObject(); !l.isEmpty()) {
+                    IntegrationLookups what;
+                    what.heads = l.value(QStringLiteral("heads")).toBool();
+                    for (const QJsonValue& u : l.value(QStringLiteral("prs")).toArray()) what.prUrls << u.toString();
+                    queueIntegrationLookUp(root, what);
+                }
                 if (!c || c->closed()) return;
                 if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
                 // The worker's pane, for the panel's Go to pane; and the
