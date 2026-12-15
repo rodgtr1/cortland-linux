@@ -1218,10 +1218,19 @@ questions; the reviewer checks the work.
   (`unsent`: which message, `unsent_pane`, `unsent_note`: why) and shows a
   Needs you card, "Unsent", naming the item and the pane, with Go to pane.
   Cortland sends nothing more to that pane and never presses Enter on what's
-  there; once you've sent or cleared it there, "Its input box is empty"
-  (`queue_unsent_clear`) clears the note and lets mail go to that pane again.
-  Feedback or an answer that waits 20 s on you shows the same card ("Waiting
-  to type …"), which goes once it's typed.
+  there, nor types that message again: if the agent never got it, send it
+  yourself.
+- **Messages not typed yet:** feedback or an answer that waits 20 s on you
+  shows the same card ("Waiting to type … It hasn't been typed yet"), which
+  goes once it's typed or waits only on the agent.
+- **When the pane's input box looks empty:** Cortland doesn't read the box; it
+  goes by the keys pressed in the pane, and counts text as left there when it
+  can't be sure (you deleted it a word at a time, say). For an unconfirmed
+  message, the agent may also have taken it late: check its conversation.
+  **Its input box is empty** (`queue_unsent_clear`) clears the note and lets
+  mail go to that pane again: a message not typed yet is typed, once, when the
+  agent is at its prompt. If text may have come into the box since you opened
+  the drawer or pressed Go to pane, Cortland asks you to look again instead.
 - **Logged and shown:** every answer, escalation and fallback goes in the
   task file and in `.cortland/queue/reports/<id>.answers.json` (`queue
   show`'s `answers`: `{by, kind, text, question, at}`); a retry starts the

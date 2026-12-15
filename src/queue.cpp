@@ -2010,6 +2010,7 @@ QJsonObject toJson(const Item& it, bool body) {
     if (!it.unsent.isEmpty()) {
         put("unsent_pane", it.unsentPane);
         put("unsent_note", it.unsentNote);
+        put("unsent_stage", unsentStage(it.unsentNote));
     }
     put("worker_conversation", it.workerConversation);
     put("worker_workspace", it.workerWorkspace);
@@ -4051,6 +4052,11 @@ QString idleBlockedReason(const QString& shortPane) {
 }
 
 // ---- The lead ----
+
+QString unsentStage(const QString& note) {
+    if (note.isEmpty()) return {};
+    return note.startsWith(QLatin1String("Waiting")) ? QStringLiteral("held") : QStringLiteral("unconfirmed");
+}
 
 QString leadOf(const Item& it) {
     const QString l = it.lead.trimmed();

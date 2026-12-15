@@ -1209,7 +1209,7 @@ private slots:
         QVERIFY(agentmail::inputLeavesDraft("half a thought", false));
         QVERIFY(!agentmail::inputLeavesDraft("sent it\r", false));
         QVERIFY(agentmail::inputLeavesDraft("sent\rand more", false));
-        // Ctrl-C and Ctrl-U clear the box; Backspace can't be told apart from editing.
+        // Ctrl-C and Ctrl-U clear the box; Backspace may leave some of it.
         QVERIFY(!agentmail::inputLeavesDraft("x\x03", false));
         QVERIFY(!agentmail::inputLeavesDraft("x\x15", false));
         QVERIFY(agentmail::inputLeavesDraft("\x7f", true));
@@ -1219,6 +1219,93 @@ private slots:
         // A paste is text, and Enter inside it is a newline, not a send.
         QVERIFY(agentmail::inputLeavesDraft("\x1b[200~line one\rline two\x1b[201~", false));
         QVERIFY(!agentmail::inputLeavesDraft("\x1b[200~pasted\x1b[201~\r", false));
+    }
+
+    // Each (after "reset"): keys, one write a string, and whether the box may
+    // hold text then.
+    void agentMailInputBoxFollowsKeys_data() {
+        QTest::addColumn<QList<QByteArray>>("writes");
+        QTest::addColumn<bool>("draft");
+        auto row = [](const char* name, const QList<QByteArray>& writes, bool draft) { QTest::newRow(name) << writes << draft; };
+        row("typed and deleted", {"a", "b", "\x7f", "\x7f"}, false);
+        row("one left", {"a", "b", "\x7f"}, true);
+        row("UTF-8 deleted", {"\xc3\xa9", "\x7f"}, false);
+        row("deleted after a cursor move", {"ab", "\x1b[D", "\x7f", "\x7f"}, true);
+        row("deleted after Escape (vim)", {"ab", "\x1b", "\x7f", "\x7f"}, true);
+        row("a completion deleted", {"a", "\t", "\x7f", "\x7f"}, true);
+        row("cut and put back", {"ab", "\x15", "\x19"}, true);
+        row("an image pasted", {"\x16"}, true);
+        row("Ctrl-U on one line", {"ab", "\x15"}, false);
+        row("Ctrl-U on two", {"ab", "\x1b\r", "cd", "\x15"}, true);
+        row("backslash Enter", {"ab\\", "\r"}, true);
+        row("Shift+Enter", {"ab", "\x1b[13;2u"}, true);
+        row("kitty Enter", {"ab", "\x1b[13u"}, false);
+        row("kitty Ctrl-C", {"ab", "\x1b[99;5u"}, false);
+        row("kitty Ctrl-C, Num Lock on", {"ab", "\x1b[99;133u"}, false);
+        row("kitty Ctrl-C let go", {"ab", "\x1b[99;5:3u"}, true);
+        row("kitty letter", {"\x1b[97;;97u"}, true);
+        row("kitty Backspace", {"a", "\x1b[127u"}, false);
+        row("xterm Ctrl-C", {"ab", "\x1b[27;5;99~"}, false);
+        row("Shift+Tab", {"\x1b[Z"}, false);
+        row("color reply, split", {"\x1b]11;rgb:1e1e", "/1e1e/2e2e\x1b", "\\"}, false);
+        row("color reply, BEL", {"\x1b]11;rgb:1e1e/1e1e/2e2e\x07"}, false);
+        row("version reply", {"\x1bP>|cortland 1.0\x1b\\"}, false);
+        row("device reply", {"\x1b[?62;22c\x1b[?2026;2$y\x1b[1;1R"}, false);
+        row("legacy mouse", {"\x1b[M !!", "\x1b[M", "#!!"}, false);
+        row("a reply, then text", {"\x1b]11;rgb:0/0/0\x1b\\hi"}, true);
+        row("Alt+] then text", {"\x1b]", "hi"}, true);
+        row("paste, split", {"\x1b[200~one\r", "two\x1b[20", "1~"}, true);
+        row("paste, split, sent", {"\x1b[200~one\r", "two\x1b[20", "1~", "\r"}, false);
+    }
+    void agentMailInputBoxFollowsKeys() {
+        QFETCH(QList<QByteArray>, writes);
+        QFETCH(bool, draft);
+        agentmail::InputBox box;
+        for (const QByteArray& w : writes) box.feed(w);
+        QCOMPARE(box.draft(), draft);
+        // Enter and Ctrl-C at the prompt always settle it.
+        box.feed("x");
+        box.feed("\x03");
+        QVERIFY(!box.draft());
+    }
+
+    void agentMailInputBoxKeepsWhatIsUnderneath() {
+        using Box = agentmail::InputBox;
+        // Busy: Ctrl-C stops the turn, the box stays; Enter sends it.
+        Box busy;
+        busy.feed("mine", Box::Busy);
+        busy.feed("\x03", Box::Busy);
+        QVERIFY(busy.draft());
+        busy.feed("\r", Box::Busy);
+        QVERIFY(!busy.draft());
+        // A menu's answer isn't the box's, with or without text under it.
+        Box menu;
+        menu.feed("1", Box::AtMenu);
+        QVERIFY(!menu.draft());
+        menu.feed("mine");
+        menu.feed("no, wait", Box::AtMenu);
+        menu.feed("\r", Box::AtMenu);
+        QVERIFY(menu.draft() && menu.typed());
+        menu.feed("\r");
+        QVERIFY(!menu.draft());
+        // Cortland's message: taken, only what was typed after it is left.
+        Box mail;
+        mail.setUnknown();
+        QVERIFY(mail.draft() && !mail.typed());
+        mail.entered();
+        QVERIFY(mail.draft());
+        mail.feed("x");
+        mail.taken();
+        QVERIFY(mail.draft() && mail.typed());
+        mail.feed("\x7f");
+        QVERIFY(!mail.draft());
+        // Text that came in since is noticed; reports and deletions aren't text.
+        const quint64 seen = mail.changes();
+        QVERIFY(!mail.feed("\x1b[I\x1b[<0;1;1M"));
+        QVERIFY(mail.feed("\x7f"));
+        QCOMPARE(mail.changes(), seen);
+        mail.feed("y");
+        QVERIFY(mail.changes() != seen);
     }
 
     // When mail may be typed into a pane, and whether it waits on the
@@ -12628,7 +12715,14 @@ private slots:
         card["kind"] = "Unsent";
         card["where"] = "Loose item";
         card["meta"] = note;
-        FakeQueueModel::s_loose = {item,
+        // Held: never typed, so the guidance is another.
+        const QString heldNote = "Waiting to type the lead's answer to the worker into pane 7c3e: its input box may hold "
+                                 "text nobody sent. It hasn't been typed yet.";
+        QVariantMap held{{"id", "q13"}, {"title", "Draw the chart"}, {"state", "running"}, {"role", "running"},
+                         {"dot", "filled"}, {"status", "Running · 9m"}, {"pane", "p9"}, {"unsent", "answer"},
+                         {"unsent_pane", "7c3e0000-0000-4000-8000-000000000000"}, {"unsent_note", heldNote},
+                         {"unsent_stage", "held"}};
+        FakeQueueModel::s_loose = {item, held,
                                    QVariantMap{{"id", "q10"}, {"title", "Ask about the cache"}, {"state", "blocked"},
                                                {"role", "blocked"}, {"dot", "halo"},
                                                {"status", "Blocked · on its way to the lead"}, {"reason", "Which cache?"},
@@ -12660,12 +12754,38 @@ private slots:
         QMetaObject::invokeMethod(h.find("queueUnsentGoToPane"), "clicked");
         QTRY_COMPARE(went.size(), 1);
         QCOMPARE(went.first().first().toString(), QString("7c3e0000-0000-4000-8000-000000000000"));
+        // Going to the pane notes what Cortland knows of its box, and saying
+        // it's empty carries that; refused (text since), it says so and looks again.
+        QVERIFY(h.find("queueUnsentHelp")->property("text").toString().contains("Cortland never types it again"));
+        auto ok = qScopeGuard([] { FakeQueueModel::s_requestOk = false; FakeQueueModel::s_result.clear(); });
+        FakeQueueModel::s_requestOk = true;
+        FakeQueueModel::s_result = {{"seen", "1:s:7"}};
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(h.find("queueUnsentGoToPane"), "clicked");
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("look").toBool(), true);
+        FakeQueueModel::s_requestOk = false;
         FakeQueueModel::s_requests.clear();
         QMetaObject::invokeMethod(h.find("queueUnsentClear"), "clicked");
-        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 2);
         const QVariantMap req = FakeQueueModel::s_requests.first().toMap();
         QCOMPARE(req.value("action").toString(), QString("queue_unsent_clear"));
         QCOMPARE(req.value("id").toString(), QString("q9"));
+        QCOMPARE(req.value("seen").toString(), QString("1:s:7"));
+        QVERIFY(!req.contains("look"));
+        QCOMPARE(FakeQueueModel::s_requests.last().toMap().value("look").toBool(), true);
+        QCOMPARE(h.view->property("notice").toString(), QString("fake"));
+        QVERIFY(h.view->property("noticeIsError").toBool());
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q13"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q13"}, {"state", "running"}, {"spec", "Draw it."}});
+        QTRY_COMPARE(h.find("queueUnsentHeading")->property("text").toString(), QString("Cortland hasn't typed its message yet"));
+        QCOMPARE(h.find("queueUnsentNote")->property("text").toString(), heldNote);
+        QVERIFY(h.find("queueUnsentHelp")->property("text").toString().contains("not by what the box shows"));
+        QVERIFY(h.find("queueUnsentHelp")->property("text").toString().contains("types the message, once"));
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-held-drawer.png"));
 
         // On its way to the lead: not yet the lead's, and never typed over your text.
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q10"));

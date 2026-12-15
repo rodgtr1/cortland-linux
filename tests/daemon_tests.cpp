@@ -30,6 +30,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "agentmail.h"
 #include "agentstate.h"
 #include "agytrust.h"
 #include "approvals.h"
@@ -1031,6 +1032,34 @@ struct MailRig {
                             {QStringLiteral("text"), text}})
             .value(QStringLiteral("ok"))
             .toBool();
+    }
+    QString box(const QString& name) { return QString::fromUtf8(r.q.rig.read(name + QStringLiteral("/box"))); }
+    // A queue item, and mail to `pane` for it (its lead's answer).
+    void item(const QString& id) {
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("item ") + id;
+        it.state = queue::State::Review;
+        queue::saveItem(r.q.qdir, it);
+    }
+    void answer(const QString& pane, const QString& id, const QString& text) {
+        auto* server = r.q.rig.daemon->server;
+        const QString root = r.q.root;
+        QMetaObject::invokeMethod(server, [=] {
+            server->deliverMailForTest(pane, agentmail::wrap(QStringLiteral("lead"), text), root, id, QStringLiteral("answer"));
+        }, Qt::BlockingQueuedConnection);
+    }
+    // "Its input box is empty" from the Queue; `look`: only what Cortland
+    // knows of the box now, for a later confirm's `seen`.
+    QJsonObject clear(const QString& id, const QJsonObject& extra = {}) {
+        QJsonObject req{{QStringLiteral("action"), QStringLiteral("queue_unsent_clear")},
+                        {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root}};
+        for (auto it = extra.begin(); it != extra.end(); ++it) req[it.key()] = it.value();
+        return r.q.rig.ipc(req);
+    }
+    QString look(const QString& id) {
+        return clear(id, {{QStringLiteral("look"), true}}).value(QStringLiteral("result")).toObject()
+            .value(QStringLiteral("seen")).toString();
     }
     bool status(const QString& pane, const QString& token) {
         return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("agent_status")},
@@ -11353,6 +11382,244 @@ private slots:
         QVERIFY(m.status(busy, QStringLiteral("done")));  // its Stop hook
         QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("busy")).size(), 2, 8000);
         QVERIFY(m.submitted(QStringLiteral("busy"))[1].endsWith(QStringLiteral("after your turn</cortland>")));
+    }
+
+    // An input box that only looks used: text typed and deleted, Ctrl-C as
+    // the kitty keyboard protocol sends it, the terminal's own replies and
+    // reports, a digit that answered a menu. Each is empty, so mail goes.
+    void agentMailEmptyBoxIsNoDraft_data() {
+        QTest::addColumn<QByteArray>("keys");
+        QTest::addColumn<bool>("menu");
+        QTest::newRow("typed and deleted") << QByteArray("abc\x7f\x7f\x7f") << false;
+        QTest::newRow("kitty Ctrl-C") << QByteArray("half\x1b[99;5u") << false;
+        QTest::newRow("color reply") << QByteArray("\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\") << false;
+        QTest::newRow("version reply") << QByteArray("\x1bP>|cortland 1.0\x1b\\") << false;
+        QTest::newRow("mouse report") << QByteArray("\x1b[M !!") << false;
+        QTest::newRow("menu digit") << QByteArray("1") << true;
+    }
+    void agentMailEmptyBoxIsNoDraft() {
+        QFETCH(QByteArray, keys);
+        QFETCH(bool, menu);
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString pane = m.agent(QStringLiteral("a"));
+        QVERIFY(!pane.isEmpty());
+        if (menu) {
+            m.mode(QStringLiteral("a"), "menu");
+            QTest::qWait(700);
+        }
+        m.type(pane, keys);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.raw(QStringLiteral("a")).isEmpty(), 5000);
+        if (menu) {
+            QTRY_COMPARE_WITH_TIMEOUT(m.r.q.rig.read(QStringLiteral("a/mode")), QByteArray("busy"), 5000);
+            m.mode(QStringLiteral("a"), "");
+            QVERIFY(m.status(pane, QStringLiteral("done")));
+        }
+        QTest::qWait(300);
+        QCOMPARE(m.box(QStringLiteral("a")), QString());  // what you'd see there
+        QVERIFY(m.send(pane, QStringLiteral("held?")));
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("a")).size(), 1, 6000);
+        QVERIFY(m.submitted(QStringLiteral("a"))[0].endsWith(QStringLiteral("held?</cortland>")));
+    }
+
+    // Text still in the box after keys that look like they send or clear it:
+    // mail never joins it.
+    void agentMailRealDraftIsKept_data() {
+        QTest::addColumn<QString>("how");
+        for (const char* how : {"ctrl-c while busy", "menu answered over it", "partly deleted"})
+            QTest::newRow(how) << QString::fromLatin1(how);
+    }
+    void agentMailRealDraftIsKept() {
+        QFETCH(QString, how);
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        qsizetype sent = 0;
+        if (how == QLatin1String("partly deleted")) {
+            m.type(pane, "my words\x7f\x7f");
+        } else {
+            m.mode(a, "busy");
+            m.type(pane, "go\r");
+            QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 5000);
+            sent = 1;
+            QTest::qWait(300);
+            m.type(pane, "my words");
+            QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("my words"), 5000);
+            if (how == QLatin1String("menu answered over it")) {
+                m.mode(a, "menu");
+                QTest::qWait(700);
+                m.type(pane, "\r");
+                QTRY_COMPARE_WITH_TIMEOUT(m.r.q.rig.read(QStringLiteral("a/mode")), QByteArray("busy"), 5000);
+            } else {
+                m.type(pane, "\x03");
+            }
+            QTest::qWait(300);
+            m.mode(a, "");
+            QVERIFY(m.status(pane, QStringLiteral("done")));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(m.box(a).startsWith(QStringLiteral("my wor")), 5000);
+        QVERIFY(m.send(pane, QStringLiteral("not here")));
+        QTest::qWait(3500);
+        QVERIFY2(!m.raw(a).contains("not here"), m.raw(a).constData());
+        QCOMPARE(m.submitted(a).size(), sent);
+    }
+
+    // An answer held behind a person's draft was never typed. Saying the box
+    // is empty is refused for text typed since you looked (or with no look at
+    // all), and then lets the answer go, once.
+    void agentMailHeldAnswerGoesOnceConfirmed() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qhxld");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        m.item(id);
+        // Deleted after a cursor move: the box is empty, and Cortland can't tell.
+        m.type(pane, "draft");
+        m.type(pane, "\x1b[D");
+        m.type(pane, "\x7f\x7f\x7f\x7f\x7f");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QString(), 5000);
+        m.answer(pane, id, QStringLiteral("use the stack"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("answer"), 10000);
+        QCOMPARE(m.r.item(id)->unsentPane, pane);
+        QVERIFY2(m.r.item(id)->unsentNote.contains(QStringLiteral("hasn't been typed yet")), qPrintable(m.r.item(id)->unsentNote));
+        QCOMPARE(m.r.show(id).value(QStringLiteral("unsent_stage")).toString(), QStringLiteral("held"));
+        QVERIFY(!m.raw(a).contains("use the stack"));
+
+        const auto refused = [&](const QJsonObject& r) {
+            return !r.value(QStringLiteral("ok")).toBool() &&
+                   r.value(QStringLiteral("error")).toString().contains(QStringLiteral("Look again"));
+        };
+        QVERIFY(refused(m.clear(id)));  // no look, and the person's typing may be there
+        const QString seen = m.look(id);
+        QVERIFY(!seen.isEmpty());
+        m.type(pane, "new words");  // between the look and the confirm
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("new words"), 5000);
+        QVERIFY(refused(m.clear(id, {{QStringLiteral("seen"), seen}})));
+        QCOMPARE(m.r.item(id)->unsent, QStringLiteral("answer"));
+        QTest::qWait(2500);
+        QVERIFY(!m.raw(a).contains("use the stack"));
+
+        m.type(pane, "\x1b[D");
+        m.type(pane, QByteArray(9, '\x7f'));
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QString(), 5000);
+        const QJsonObject done = m.clear(id, {{QStringLiteral("seen"), m.look(id)}});
+        QVERIFY2(done.value(QStringLiteral("ok")).toBool(), qPrintable(done.value(QStringLiteral("error")).toString()));
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 8000);
+        QVERIFY(m.submitted(a)[0].endsWith(QStringLiteral("use the stack</cortland>")));
+        QTest::qWait(2500);
+        QCOMPARE(m.raw(a).count("use the stack"), 1);
+        QVERIFY(m.r.item(id)->unsent.isEmpty());
+    }
+
+    // An answer typed but not taken stays unconfirmed when a later one waits
+    // behind it. A look from before it was typed confirms nothing; confirmed
+    // after, the later one goes and the first is never typed again.
+    void agentMailUnconfirmedAnswerIsNeverRetyped() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qvncf");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        m.item(id);
+        // Held first, so the Queue has a note to look at before any is typed.
+        m.type(pane, "mine");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("mine"), 5000);
+        m.answer(pane, id, QStringLiteral("first"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("answer"), 10000);
+        const QString before = m.look(id);
+        m.mode(a, "ignore-enter");
+        m.type(pane, "\x03");
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(id)->unsentNote.contains(QStringLiteral("couldn't confirm")), 10000);
+        QCOMPARE(m.r.show(id).value(QStringLiteral("unsent_stage")).toString(), QStringLiteral("unconfirmed"));
+        const QString note = m.r.item(id)->unsentNote;
+        // A confirm from the old look doesn't take the new note, nor free the box.
+        QVERIFY(!m.clear(id, {{QStringLiteral("seen"), before}}).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(m.r.item(id)->unsentNote, note);
+        m.answer(pane, id, QStringLiteral("second"));
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(id)->unsentNote.contains(QStringLiteral("waits behind it")), 10000);
+        QVERIFY(m.r.item(id)->unsentNote.startsWith(note));
+        QVERIFY(!m.raw(a).contains("second"));
+        // The box emptied where Cortland can't see it (the agent's own doing).
+        m.mode(a, "drop-box");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QString(), 5000);
+        m.mode(a, "");
+        QVERIFY(m.clear(id, {{QStringLiteral("seen"), m.look(id)}}).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 8000);
+        QVERIFY(m.submitted(a)[0].endsWith(QStringLiteral("second</cortland>")));
+        QTest::qWait(2500);
+        QCOMPARE(m.raw(a).count("first</cortland>"), 1);
+        QCOMPARE(m.raw(a).count("second</cortland>"), 1);
+        QVERIFY(m.r.item(id)->unsent.isEmpty());
+    }
+
+    // Confirmed empty, then the answer typed and not taken: what the confirm
+    // saves never covers the new note.
+    void agentMailConfirmKeepsWhatFollows() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qsvnw");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        m.item(id);
+        m.type(pane, "mine");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("mine"), 5000);
+        m.answer(pane, id, QStringLiteral("the answer"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("answer"), 10000);
+        m.mode(a, "drop-box");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QString(), 5000);
+        m.mode(a, "ignore-enter");
+        QVERIFY(m.clear(id, {{QStringLiteral("seen"), m.look(id)}}).value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(id)->unsentNote.contains(QStringLiteral("couldn't confirm")), 10000);
+        QTest::qWait(1500);
+        QVERIFY(m.r.item(id)->unsentNote.contains(QStringLiteral("couldn't confirm")));
+        QCOMPARE(m.raw(a).count("the answer"), 1);
+    }
+
+    // The note goes once the answer waits on the agent, not on the person.
+    void agentMailHeldNoteGoesWithTheDraft() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qbvsy");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        m.item(id);
+        m.type(pane, "mine");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("mine"), 5000);
+        m.answer(pane, id, QStringLiteral("later"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("answer"), 10000);
+        m.mode(a, "busy");
+        m.type(pane, "\r");  // theirs goes, and the agent works on it
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(id)->unsent.isEmpty(), 10000);
+        QVERIFY(!m.raw(a).contains("later"));
+        m.mode(a, "");
+        QVERIFY(m.status(pane, QStringLiteral("done")));
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 2, 8000);
+        QVERIFY(m.submitted(a)[1].endsWith(QStringLiteral("later</cortland>")));
+    }
+
+    // A focus or mouse report (clicking into the pane) while Cortland types
+    // isn't someone typing: the message is entered and confirmed.
+    void agentMailFocusIsNotTyping() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        m.mode(a, "slow-echo 1");
+        QVERIFY(m.send(pane, QStringLiteral("clicked")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("clicked</cortland>"), 5000);
+        m.type(pane, "\x1b[I\x1b[<0;10;5M\x1b[<0;10;5m");
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 6000);
     }
 
     // A worker's question to its lead (a fake agent that added the item):

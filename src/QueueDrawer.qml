@@ -515,14 +515,32 @@ Rectangle {
             // was sent (it may sit in that pane's input box, beside whatever
             // the person types there), or that waits on the person: which
             // message, which pane, a way there, and a way to say it's dealt with.
+            // Held (never typed) and unconfirmed (typed, not seen taken) are
+            // told apart: what an empty box means, and what saying so does,
+            // differ.
             Rectangle {
+                id: unsentBox
                 objectName: "queueUnsent"
                 visible: !drawer.readOnly && !!drawer.it.unsent
                 width: parent.width
                 height: visible ? unsentCol.implicitHeight + 2 * unsentCol.y : 0
                 radius: 12
                 color: drawer.v.cLine
-                readonly property bool waiting: String(drawer.it.unsent_note || "").startsWith("Waiting")
+                readonly property bool waiting: drawer.it.unsent_stage ? drawer.it.unsent_stage === "held"
+                                                                       : String(drawer.it.unsent_note || "").startsWith("Waiting")
+                // What cortlandd knew of the box when you last looked: as this
+                // opened, or Go to pane. It refuses "empty" for text since.
+                property string seen: ""
+                readonly property string subject: visible ? drawer.it.id + " " + drawer.it.unsent_pane : ""
+                onSubjectChanged: look()
+                function look() {
+                    const of = subject
+                    seen = ""
+                    if (!of) return
+                    drawer.v.ask("queue_unsent_clear", drawer.it.id, { look: true }, res => {
+                        if (of === unsentBox.subject) unsentBox.seen = String((res && res.seen) || "")
+                    })
+                }
                 Column {
                     id: unsentCol
                     x: drawer.v.px(16); y: drawer.v.px(14)
@@ -530,8 +548,8 @@ Rectangle {
                     spacing: drawer.v.px(10)
                     Text {
                         objectName: "queueUnsentHeading"
-                        text: parent.parent.waiting ? qsTr("Cortland's message waits on you")
-                                                    : qsTr("Cortland's message may be unsent")
+                        text: unsentBox.waiting ? qsTr("Cortland hasn't typed its message yet")
+                                                : qsTr("Cortland's message may be unsent")
                         color: drawer.v.cBlocked
                         font.pixelSize: drawer.v.px(12)
                         font.weight: Font.DemiBold
@@ -545,9 +563,12 @@ Rectangle {
                         font.pixelSize: drawer.v.px(13)
                     }
                     Text {
+                        objectName: "queueUnsentHelp"
                         width: parent.width
                         wrapMode: Text.WordWrap
-                        text: qsTr("Cortland sends nothing more to that pane while its input box may hold text, and never presses Enter on what's there.")
+                        text: unsentBox.waiting
+                              ? qsTr("The message isn't in the pane. Cortland goes by the keys pressed there, not by what the box shows, so the box can look empty while Cortland still counts text in it. If there's text, send or clear it. If it's empty, say so: Cortland then types the message, once, when the agent is at its prompt.")
+                              : qsTr("The box may look empty: the agent may have taken the message late, or someone cleared it. Check the agent's conversation for it. Cortland never types it again, so if it didn't arrive, send it yourself. Saying the box is empty only clears this note and lets later messages through.")
                         color: drawer.v.cSub
                         font.pixelSize: drawer.v.px(12)
                     }
@@ -559,13 +580,20 @@ Rectangle {
                             text: qsTr("Go to pane")
                             primary: true
                             fill: drawer.v.cBlocked
-                            onClicked: drawer.v.goToPane(drawer.it.unsent_pane)
+                            onClicked: {
+                                unsentBox.look()
+                                drawer.v.goToPane(drawer.it.unsent_pane)
+                            }
                         }
                         QueueButton {
                             objectName: "queueUnsentClear"
                             qv: drawer.v
                             text: qsTr("Its input box is empty")
-                            onClicked: drawer.v.act("queue_unsent_clear", drawer.it.id, {}, () => {})
+                            onClicked: drawer.v.act("queue_unsent_clear", drawer.it.id, { seen: unsentBox.seen }, () => {},
+                                                    err => {
+                                                        drawer.v.say(err || qsTr("That didn't work."), true)
+                                                        unsentBox.look()
+                                                    })
                         }
                     }
                 }

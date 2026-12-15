@@ -1532,19 +1532,47 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     if (action == QLatin1String("queue_ask_agent")) return queueAskAgent(conn, root, it);
 
     if (action == QLatin1String("queue_unsent_clear")) {
-        // You looked at the pane Cortland's message may sit unsent in, and
-        // sent or cleared it there: the note goes, and so does what kept
-        // later mail out of that pane's input box.
+        // You looked at the pane and its input box is empty: the note goes,
+        // and so does what kept later mail out of that box. `look` comes
+        // first and changes nothing: what Cortland knows of the box as you
+        // look (`seen`), so text that came in since, yours or a message of
+        // Cortland's own, isn't taken for empty too.
+        const QString pane = it.unsentPane;
+        DaemonSession* s = findSessionByPaneId(pane);
+        if (s && s->exited) s = nullptr;
+        const QString seen = s ? QStringLiteral("%1:%2:%3").arg(QCoreApplication::applicationPid())
+                                     .arg(s->id).arg(s->inputBox.changes())
+                               : QString();
+        if (r.value(QStringLiteral("look")).toBool())
+            return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("seen"), seen},
+                              {QStringLiteral("draft"), s && s->inputBox.draft()}}));
         if (it.unsent.isEmpty()) return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("cleared"), false}}));
-        if (DaemonSession* s = findSessionByPaneId(it.unsentPane); s && !s->exited) {
-            s->inputDraft = false;
-            if (m_outbox.contains(it.unsentPane)) flushOutbox(it.unsentPane);
+        if (s && s->inputBox.draft()) {
+            const bool looked = r.contains(QStringLiteral("seen"));
+            if (looked ? r.value(QStringLiteral("seen")).toString() != seen : s->inputBox.typed())
+                return fail(QStringLiteral("Text may have come into pane %1's input box since you looked at it. Look again, "
+                                           "then say it's empty.").arg(shortIdOf(pane)));
         }
         it.unsent.clear();
         it.unsentPane.clear();
         it.unsentNote.clear();
         QString error;
+        // Saved before any mail goes: what becomes of that mail is saved
+        // after it, never under it.
         if (!queue::saveItem(qdir, it, &error)) return fail(error);
+        if (s) {
+            auto box = m_outbox.find(pane);
+            // A message being typed right now is in the box: not cleared.
+            const bool typing = box != m_outbox.end() && !box->isEmpty() && box->first().stage != OutMail::Queued;
+            if (!typing) s->inputBox.clear();
+            if (box != m_outbox.end() && !typing) {
+                // Still waiting on you after this (a prompt, say): said anew.
+                OutMail& next = box->first();
+                next.heldReported = false;
+                next.heldSinceMs = 0;
+                flushOutbox(pane);
+            }
+        }
         queueChanged(root);
         return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("cleared"), true}}));
     }

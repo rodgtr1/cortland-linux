@@ -12,10 +12,18 @@
 # <out>/mode changes how it behaves, read at each key:
 #   ignore-enter  Enter is taken as a newline: nothing is submitted
 #   slow-echo N   the box is drawn only N s after a key (a delayed paste)
-#   busy          it reports busy and stays busy (a long turn)
+#   busy          it reports busy and stays busy (a long turn); Ctrl-C there
+#                 stops the turn and leaves the box, as Claude Code does
+#   drop-box      it empties its box by itself, with no key pressed
+#   menu          it shows a permission prompt over the box and reports ready:
+#                 keys go to the prompt until a digit or Enter answers it
+#
+# Ctrl-C also comes as the kitty keyboard protocol sends it (CSI 99;5u), and
+# the terminal's own replies and reports (OSC, DCS, CSI) are never text.
 #
 #   fake-agent.py <out>
 import os
+import re
 import select
 import sys
 import termios
@@ -49,6 +57,15 @@ def draw(box):
     sys.stdout.flush()
 
 
+# A whole escape sequence: a string reply, an X10 mouse report, CSI, SS3, Alt+key.
+ESCAPE = re.compile(rb"\033(?:[\]P_^X].*?(?:\007|\033\\)|\[M...|\[[0-?]*[ -/]*[@-LN-~]|\[[0-?]+M|O.|[^\[\]OP_^X])", re.S)
+
+
+def menu():
+    sys.stdout.write("\r\n\033[2K Do you want to proceed?\r\n 1. Yes\r\n 2. No\r\n")
+    state("ready")
+
+
 fd = sys.stdin.fileno()
 old = termios.tcgetattr(fd)
 tty.setraw(fd)
@@ -60,12 +77,20 @@ try:
     pasting = False
     pending = b""
     redraw_at = None
+    asking = False
     while True:
-        timeout = None if redraw_at is None else max(0.0, redraw_at - time.time())
+        timeout = 0.1 if redraw_at is None else max(0.0, redraw_at - time.time())
         ready, _, _ = select.select([fd], [], [], timeout)
         if not ready:
-            draw(box)
-            redraw_at = None
+            if redraw_at is not None:
+                draw(box)
+                redraw_at = None
+            elif mode() == "drop-box" and box:
+                box = ""
+                draw(box)
+            elif mode() == "menu" and not asking:
+                asking = True
+                menu()
             continue
         data = os.read(fd, 4096)
         if not data:
@@ -80,9 +105,23 @@ try:
             if pending.startswith(b"\033[201~"):
                 pasting, pending = False, pending[6:]
                 continue
-            if pending.startswith(b"\033") and len(pending) < 6:
-                break  # the rest of an escape sequence comes next
+            if pending.startswith(b"\033"):
+                seq = ESCAPE.match(pending)
+                if not seq:
+                    break  # the rest of an escape sequence comes next
+                pending = pending[seq.end():]
+                if seq.group() != b"\033[99;5u":
+                    continue
+                pending = b"\003" + pending
             ch, pending = pending[:1], pending[1:]
+            if asking:  # the prompt's, not the box's
+                if ch in b"\r123":
+                    asking = False
+                    with open(path("mode"), "w") as f:
+                        f.write("busy")
+                    sys.stdout.write("\033[2J\033[H")
+                    state("busy")
+                continue
             if ch == b"\r" and not pasting and mode() != "ignore-enter":
                 with open(path("submitted"), "a") as f:
                     f.write(box.replace("\n", "\\n") + "\n")
@@ -94,10 +133,13 @@ try:
             elif ch in (b"\r", b"\n"):
                 box += "\n"
             elif ch == b"\x03":
-                box = ""
+                if mode() == "busy":
+                    state("done")
+                else:
+                    box = ""
             elif ch == b"\x7f":
                 box = box[:-1]
-            elif ch != b"\033":
+            else:
                 box += ch.decode("utf-8", "replace")
         if mode().startswith("slow-echo"):
             if redraw_at is None:
