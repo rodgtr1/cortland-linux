@@ -13925,7 +13925,7 @@ private slots:
         QVERIFY(dir.isValid());
         const QString home = dir.filePath("home");
         const QString bin = dir.filePath("bin");
-        const QByteArray secret = "sk-ant-api03-SEEDEDSECRET0123456789";
+        const QByteArray secret = QByteArray("sk-") + "ant-" + "api03-SEEDEDSECRET0123456789";
         doctortest::writeFile(home + "/.claude/settings.json",
                               "{\"env\":{\"ANTHROPIC_API_KEY\":\"" + secret + "\"},"
                               "\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"/x/cortland-agent-status " + secret + "\"}]}]}}");
@@ -14045,7 +14045,7 @@ private slots:
         QTemporaryDir dir(QStringLiteral("/tmp/cd-SEEDPATHX-XXXXXX"));
         QVERIFY(dir.isValid());
         const QString home = dir.filePath("home"), bin = dir.filePath("bin");
-        const QByteArray secret = "sk-ant-api03-SEEDEDSECRET0123456789";
+        const QByteArray secret = QByteArray("sk-") + "ant-" + "api03-SEEDEDSECRET0123456789";
         doctortest::writeFile(home + "/.claude/settings.json", "{\"env\":{\"ANTHROPIC_API_KEY\":\"" + secret + "\"}}");
         doctortest::writeFile(home + "/.config/cortland/config.toml", "[sandbox]\nenv = [\"TOKEN=" + secret + "\"]\n");
         doctortest::writeFile(bin + "/git", "#!/bin/sh\necho 'git version 2.47.1'\n", true);
