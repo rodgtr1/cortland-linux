@@ -5507,6 +5507,17 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!rig.model->isRunning(rig.repo.path), 10000);
         QCOMPARE(ran("full"), 2);
         QCOMPARE(ran("narrow"), 4);
+
+        // Stopping everything starts nothing that waited behind it.
+        rig.repo.write(".git/slow", "");
+        narrow(&got);
+        QTRY_COMPARE_WITH_TIMEOUT(ran("narrow"), 5, 10000);
+        rig.model->runForPane("p1", true, [](const QVariantMap&) {});
+        rig.model->stopAll("ending");
+        QVERIFY(!got.value("ok").toBool());
+        QTest::qWait(300);
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QCOMPARE(ran("full"), 2);
     }
 
     // A pass is kept for the same files and the same check only.

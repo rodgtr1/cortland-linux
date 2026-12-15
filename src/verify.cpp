@@ -2978,6 +2978,7 @@ void VerifyModel::stopAll(const QString& why) {
         if (proofsite::Server* site = m_sites.take(pane)) delete site;
     }
     for (Root* r : std::as_const(m_roots)) {
+        r->afterNarrow.clear();  // before cancel, which would start them
         cancel(*r);
         r->pendingTurn = false;
         r->pendingRun = false;
