@@ -656,8 +656,11 @@ phase 1 has started, it goes before phase 2. If phase 3 found it and 1 to 3
 have started, it goes before phase 4, built on phase 3's branch. If
 everything has started, it stays at the end. Fixes already moved up keep
 their place, so a second fix for phase 1 runs after the first. On the
-track a fix still hangs off the phase it fixes; its tooltip says what it
-runs before, and the panel says where it went when it moves.
+track a fix still hangs off what it fixes; its tooltip says what it runs
+before, and the panel says where it went when it moves. A draft fix says
+when it runs on a line of its own, as its place under its parent doesn't:
+"Waits for the phase 4 fix q… (running)", from `after`, or "Once marked
+ready, runs before phase 4" when Mark ready would move it up.
 
 ## States
 
@@ -1531,8 +1534,16 @@ sketched below where they differ.
 - **Tracks:** one quiet line per stack, with stations for items. A filled
   green dot is done, a ring is review or blocked, a pulsing blue dot is
   running, a hollow dot is waiting or ready, and a dashed dot is draft. A fix
-  item branches off the station it fixes on a dashed spur. Each track's
-  header has a progress bar. Loose items get their own row. A loose item's
+  item branches off the station it fixes on a dashed spur, and a fix of a fix
+  off that fix, at any depth, each once. A fix of a dropped fix hangs off what
+  that one fixed; with its phase dropped (or fixes that fix each other), it's
+  a stop of its own, without a phase number. Each track's header has a
+  progress bar over phases and fixes, counted as the stack's card counts them
+  (Stack ready): fixes at any depth, dropped ones left out. The track stays
+  while any of them is open, a fix of a fix alone included. A fix titled only
+  after its owner ("Fix: <title>", "Fix: Fix: …") shows the first sentence of
+  its spec instead, or, without one, which fix it's for; its record keeps its
+  title. Loose items get their own row. A loose item's
   fixes hang right under it on dashed spurs, at any depth (a fix of a fix
   under that fix), each with its title, status, drawer and Mark ready or
   Move to draft, and nowhere else. An accepted item stays there, not yet in

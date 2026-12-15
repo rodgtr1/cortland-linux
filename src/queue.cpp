@@ -1982,6 +1982,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("commit_note", it.commitNote);
     if (!it.fixes.isEmpty()) o[QStringLiteral("fixes")] = QJsonArray::fromStringList(it.fixes);
     put("fix_of", it.fixOf);
+    if (!it.fixOf.isEmpty()) put("fix_summary", fixSummary(it.body));
     if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;
     put("review_by", it.reviewBy);
     put("review", it.review);
@@ -2258,16 +2259,67 @@ QString withoutTemplateNote(const QString& text) {
     return t;
 }
 
-QString titleFromSpec(const QString& body) {
+// The template's headings, which a spec's first line may start with.
+static const QStringList& specHeadings() {
     static const QStringList headings{QStringLiteral("What to build:"), QStringLiteral("Files it may touch:"),
                                       QStringLiteral("What not to touch:"), QStringLiteral("How to tell it's done:"),
                                       QStringLiteral("If stuck:")};
+    return headings;
+}
+
+QString titleFromSpec(const QString& body) {
     for (QString line : body.split(QLatin1Char('\n'))) {
         line = line.simplified();
-        for (const QString& h : headings)
+        for (const QString& h : specHeadings())
             if (line.startsWith(h)) line = line.mid(h.size()).trimmed();
         if (line.startsWith(QLatin1String("<!--")) || line.isEmpty()) continue;
         return line.left(80);
+    }
+    return {};
+}
+
+QString withoutFix(const QString& title, int* prefixes) {
+    static const QRegularExpression prefix(QStringLiteral("^\\s*fix\\s*:\\s*"), QRegularExpression::CaseInsensitiveOption);
+    QString t = title.trimmed();
+    int n = 0;
+    for (auto m = prefix.match(t); m.hasMatch(); m = prefix.match(t)) {
+        t = t.mid(m.capturedLength());
+        ++n;
+    }
+    if (prefixes) *prefixes = n;
+    return t;
+}
+
+QString fixSummary(const QString& body) {
+    static const QRegularExpression comment(QStringLiteral("<!--.*?(-->|$)"), QRegularExpression::DotMatchesEverythingOption);
+    static const QRegularExpression fence(QStringLiteral("^\\s*(```|~~~)"));
+    static const QRegularExpression heading(QStringLiteral("^\\s*#{1,6}\\s"));
+    static const QRegularExpression marker(QStringLiteral("^\\s*(?:[-*+>]|\\d+[.)])\\s+"));
+    static const QRegularExpression sentence(QStringLiteral("[.!?](?=\\s)"));
+    constexpr int kMax = 100;
+    QString text = body;
+    text.remove(comment);
+    bool code = false;
+    for (QString line : text.split(QLatin1Char('\n'))) {
+        if (line.contains(fence)) {
+            code = !code;
+            continue;
+        }
+        if (code || line.contains(heading)) continue;
+        line.remove(marker);
+        line.remove(QLatin1Char('`')).remove(QStringLiteral("**"));
+        line = line.simplified();
+        for (const QString& h : specHeadings())
+            if (line.startsWith(h)) line = line.mid(h.size());
+        line = withoutFix(line);
+        if (line.isEmpty()) continue;
+        // Its first sentence, unless that's only an "e.g." or the like.
+        if (const auto m = sentence.match(line, 20); m.hasMatch()) line = line.left(m.capturedStart());
+        if (line.endsWith(QLatin1Char('.'))) line.chop(1);
+        if (line.size() <= kMax) return line;
+        line = line.left(kMax);
+        if (const auto sp = line.lastIndexOf(QLatin1Char(' ')); sp > kMax / 2) line = line.left(sp);
+        return line + QChar(0x2026);
     }
     return {};
 }
@@ -2363,7 +2415,7 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     // The stack's items in its order: those it lists, then others naming it.
     QList<const Item*> chain;
     for (const QString& id : stack.items)
-        if (const Item* it = byId.value(id); it && it->stack == stack.id) chain << it;
+        if (const Item* it = byId.value(id); it && it->stack == stack.id && !chain.contains(it)) chain << it;
     for (const Item* it : panelOrder(items))
         if (it->stack == stack.id && !chain.contains(it)) chain << it;
     auto inStack = [&](const QString& id) {
@@ -2641,7 +2693,9 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         // A draft that holds the stack: what it's for, and what to do with it.
         if (r.held && r.pendingDrafts.contains(id)) {
             f[QStringLiteral("pending")] = true;
-            const QString of = byId.contains(it->fixOf) ? byId.value(it->fixOf)->title : QString();
+            int prefixes = 0;
+            QString of = byId.contains(it->fixOf) ? byId.value(it->fixOf)->title : QString();
+            if (const QString bare = withoutFix(of, &prefixes); prefixes > 1) of = QStringLiteral("Fix: %1").arg(bare);
             f[QStringLiteral("reason")] =
                 QStringLiteral("A draft fix of %1%2%3, not marked ready: Mark ready to run it, or drop it. Until then "
                                "nothing is published.")
@@ -3237,33 +3291,162 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         const QString t = str(stackById.value(sid), "title");
         return t.isEmpty() ? sid : t;
     };
-    // A stack's main items (not fixes), in the stack's order.
-    auto mainOf = [&](const QString& sid) {
+    auto isDropped = [&](const QString& id) { return str(byId.value(id), "state") == QLatin1String("dropped"); };
+    // A stack's items as queue::stackReady has them: those it lists, then
+    // others naming it, each once.
+    auto membersOf = [&](const QString& sid) {
         QStringList ids;
-        QStringList listed;
-        for (const QJsonValue& v : stackById.value(sid).value(QStringLiteral("items")).toArray()) listed << v.toString();
+        for (const QJsonValue& v : stackById.value(sid).value(QStringLiteral("items")).toArray())
+            if (str(byId.value(v.toString()), "stack") == sid && !ids.contains(v.toString())) ids << v.toString();
         for (const QString& id : order)
-            if (str(byId.value(id), "stack") == sid && !listed.contains(id)) listed << id;
-        for (const QString& id : listed) {
-            const QJsonObject o = byId.value(id);
-            if (o.isEmpty() || str(o, "state") == QLatin1String("dropped")) continue;
-            const QString fixOf = str(o, "fix_of");
-            // A fix whose owner is a station here hangs off it on a spur.
-            if (!fixOf.isEmpty() && str(byId.value(fixOf), "stack") == sid) continue;
-            ids << id;
-        }
+            if (str(byId.value(id), "stack") == sid && !ids.contains(id)) ids << id;
         return ids;
     };
-    QHash<QString, int> numberOf;  // an item's phase number in its stack
+    // A fix is one whose owner is in its stack, dropped or not (stackReady's
+    // rule too); one whose owner is gone or elsewhere counts as a phase.
+    auto isStackFix = [&](const QString& id) {
+        const QJsonObject o = byId.value(id);
+        const QString sid = str(o, "stack"), f = str(o, "fix_of");
+        return !sid.isEmpty() && !f.isEmpty() && str(byId.value(f), "stack") == sid;
+    };
+    // A stack as trees: its phases, and under each what fixes it, at any
+    // depth. Dropped items only `withDropped` (a past run); without, a fix of
+    // a dropped one hangs off what that one fixed. A fix with nothing left to
+    // hang off (its phase dropped, or fixes hand edited into a circle) is a
+    // root itself, so every fix stackReady counts shows exactly once.
+    struct Tree {
+        QStringList roots;
+        QHash<QString, QString> parent;
+        QHash<QString, QStringList> kids;
+        // What hangs under `id`, each right after what it fixes, with its depth (1: a fix of `id`).
+        QList<std::pair<QString, int>> under(const QString& id) const {
+            QList<std::pair<QString, int>> out, todo;
+            auto push = [&](const QString& at, int depth) {
+                const QStringList its = kids.value(at);
+                for (auto f = its.crbegin(); f != its.crend(); ++f) todo << std::pair(*f, depth);
+            };
+            push(id, 1);
+            while (!todo.isEmpty()) {
+                const auto next = todo.takeLast();
+                out << next;
+                push(next.first, next.second + 1);
+            }
+            return out;
+        }
+    };
+    auto treeOf = [&](const QString& sid, bool withDropped) {
+        Tree t;
+        QStringList members = membersOf(sid);
+        if (!withDropped) members.removeIf(isDropped);
+        for (const QString& id : std::as_const(members)) {
+            if (!isStackFix(id)) continue;
+            QSet<QString> seen{id};
+            QString at = str(byId.value(id), "fix_of");
+            while (!withDropped && isDropped(at) && isStackFix(at) && !seen.contains(at)) {
+                seen.insert(at);
+                at = str(byId.value(at), "fix_of");
+            }
+            if (members.contains(at) && !seen.contains(at)) t.parent.insert(id, at);
+        }
+        // A circle is cut at its first item.
+        for (const QString& id : std::as_const(members)) {
+            QSet<QString> seen;
+            QString at = t.parent.value(id);
+            while (!at.isEmpty() && at != id && !seen.contains(at)) {
+                seen.insert(at);
+                at = t.parent.value(at);
+            }
+            if (at == id) t.parent.remove(id);
+        }
+        for (const QString& id : std::as_const(members))
+            if (!t.parent.contains(id)) t.roots << id;
+        for (const QString& id : withDropped ? members : order)
+            if (t.parent.contains(id)) t.kids[t.parent.value(id)] << id;
+        return t;
+    };
+    QHash<QString, Tree> treeById;
+    QHash<QString, int> numberOf;     // a phase's number in its stack
+    QHash<QString, int> fixedPhase;   // a fix (at any depth) → its phase's number
     for (auto it = stackById.cbegin(); it != stackById.cend(); ++it) {
-        const QStringList ids = mainOf(it.key());
-        for (int i = 0; i < ids.size(); ++i) numberOf.insert(ids[i], i + 1);
+        const Tree t = treeOf(it.key(), false);
+        int n = 0;
+        for (const QString& id : t.roots) {
+            if (isStackFix(id)) continue;
+            numberOf.insert(id, ++n);
+            for (const auto& [fid, depth] : t.under(id)) fixedPhase.insert(fid, n);
+        }
+        treeById.insert(it.key(), t);
     }
+    // A fix's name in its row. "Fix: <its owner's title>", made for it, says
+    // nothing of the fix (and of a fix of a fix, "Fix: Fix: …"): the first
+    // line of its spec does. Without one (a legacy item), which fix it's for.
+    auto fixLabel = [&](const QString& id) -> QString {
+        const QJsonObject o = byId.value(id);
+        const QString title = str(o, "title"), ownerId = str(o, "fix_of");
+        const QJsonObject owner = byId.value(ownerId);
+        int n = 0;
+        const QString bare = withoutFix(title, &n);
+        const bool generated = n > 1 || (n == 1 && (bare == str(owner, "title") || bare == ownerId));
+        if (title.isEmpty() || generated)
+            if (const QString s = str(o, "fix_summary"); !s.isEmpty()) return s;
+        if (title.isEmpty()) return id;
+        if (n <= 1) return title;
+        if (owner.isEmpty()) return QStringLiteral("Fix: %1").arg(bare);
+        const QString of = str(owner, "fix_summary");
+        return QStringLiteral("Fix for %1: %2").arg(ownerId, of.isEmpty() ? bare : of);
+    };
     auto shortName = [&](const QString& id) {
         const QJsonObject o = byId.value(id);
         if (o.isEmpty()) return id;
+        if (isStackFix(id)) {
+            if (isDropped(id)) return QStringLiteral("the dropped fix %1").arg(id);
+            return fixedPhase.contains(id) ? QStringLiteral("the phase %1 fix %2").arg(fixedPhase.value(id)).arg(id)
+                                           : QStringLiteral("the fix %1").arg(id);
+        }
+        if (!str(o, "stack").isEmpty() && isDropped(id)) return QStringLiteral("the dropped phase %1").arg(id);
         if (numberOf.contains(id) && !str(o, "stack").isEmpty()) return QStringLiteral("phase %1").arg(numberOf.value(id));
-        return str(o, "title");
+        return str(o, "fix_of").isEmpty() ? str(o, "title") : fixLabel(id);
+    };
+    // When a draft fix of a stack runs, which its place under what it fixes
+    // doesn't say: from `after`, or, when Mark ready would move it up
+    // (placeFix), from where it would go.
+    auto timingOf = [&](const QString& id) -> QString {
+        const QJsonObject o = byId.value(id);
+        if (str(o, "state") != QLatin1String("draft") || !isStackFix(id)) return {};
+        auto stateOf = [&](const QString& x) { return stateFromName(str(byId.value(x), "state")).value_or(State::Draft); };
+        QStringList after;
+        for (const QJsonValue& v : o.value(QStringLiteral("after")).toArray()) after << v.toString();
+        QStringList listed;
+        for (const QJsonValue& v : stackById.value(str(o, "stack")).value(QStringLiteral("items")).toArray())
+            listed << v.toString();
+        QString before;
+        const qsizetype owner = listed.indexOf(str(o, "fix_of")), from = listed.indexOf(id);
+        for (qsizetype i = owner + 1; owner >= 0 && i < from && before.isEmpty(); ++i) {
+            if (!byId.contains(listed[i])) continue;
+            const State st = stateOf(listed[i]);
+            if (st == State::Done || st == State::Dropped || started(st)) continue;
+            if (st == State::Ready && !str(byId.value(listed[i]), "fix_of").isEmpty()) continue;  // in line already
+            before = listed[i];
+            for (qsizetype j = i - 1; j >= 0; --j) {
+                if (isDropped(listed[j])) continue;
+                after = {listed[j]};
+                break;
+            }
+        }
+        const bool checksDo = str(o, "after_mode") == QLatin1String("checks");
+        QStringList waits;
+        for (const QString& a : std::as_const(after)) {
+            if (!byId.contains(a)) return QStringLiteral("Can't start: %1 isn't in the queue").arg(a);
+            const QJsonObject d = byId.value(a);
+            const State st = stateOf(a);
+            if (st == State::Dropped) return QStringLiteral("Can't start: %1 was dropped").arg(a);
+            if (st == State::Done || (checksDo && st == State::Review && str(d, "checks") == QLatin1String("pass"))) continue;
+            waits << QStringLiteral("%1 (%2)").arg(shortName(a), st == State::Review ? QStringLiteral("in review") : stateName(st));
+        }
+        const QString wait = QStringLiteral("aits for ") + waits.join(QStringLiteral(" and "));
+        if (before.isEmpty()) return waits.isEmpty() ? QStringLiteral("Can run once marked ready") : QStringLiteral("W") + wait;
+        return QStringLiteral("Once marked ready, ") + (waits.isEmpty() ? QString() : QStringLiteral("w") + wait + QStringLiteral(", then ")) +
+               QStringLiteral("runs before ") + shortName(before);
     };
     auto workerOf = [&](const QJsonObject& o) {
         const QString w = str(o, "worker");
@@ -3378,8 +3561,25 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         QString label = str(s, "title");
         if (numberOf.contains(id) && !str(s, "stack").isEmpty())
             label = QStringLiteral("%1 · %2").arg(numberOf.value(id)).arg(withoutPhase(label));
+        if (!str(s, "fix_of").isEmpty() && !numberOf.contains(id)) {
+            label = fixLabel(id);
+            s[QStringLiteral("fix_label")] = label;
+            if (const QString t = timingOf(id); !t.isEmpty()) s[QStringLiteral("timing")] = t;
+        }
         s[QStringLiteral("label")] = label;
         return s;
+    };
+
+    // A card's fixes (stackReadyJson's), each with its name in its row.
+    auto withFixLabels = [&](QJsonObject card) {
+        QJsonArray fixes;
+        for (const QJsonValue& v : card.value(QStringLiteral("fixes")).toArray()) {
+            QJsonObject f = v.toObject();
+            if (byId.contains(str(f, "id"))) f[QStringLiteral("fix_label")] = fixLabel(str(f, "id"));
+            fixes << f;
+        }
+        if (!fixes.isEmpty()) card[QStringLiteral("fixes")] = fixes;
+        return card;
     };
 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
@@ -3483,7 +3683,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     QJsonArray sortedNeeds;
     for (const QJsonValue& v : stacks) {
         const QJsonObject st = v.toObject();
-        const QJsonObject ready = st.value(QStringLiteral("ready")).toObject();
+        const QJsonObject ready = withFixLabels(st.value(QStringLiteral("ready")).toObject());
         if (ready.isEmpty() || ready.value(QStringLiteral("dismissed")).toBool() ||
             ready.value(QStringLiteral("merged")).toBool())
             continue;
@@ -3554,7 +3754,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     // blocked: no card (its own station, or its own Needs you card).
     for (const QJsonValue& v : stacks) {
         const QJsonObject st = v.toObject();
-        const QJsonObject held = st.value(QStringLiteral("held")).toObject();
+        const QJsonObject held = withFixLabels(st.value(QStringLiteral("held")).toObject());
         // Merged or not: the draft still waits for a decision.
         if (held.isEmpty()) continue;
         const QString sid = str(st, "id");
@@ -3565,6 +3765,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             const QString fid = str(f, "id");
             QJsonObject d{{QStringLiteral("id"), fid},
                           {QStringLiteral("title"), str(f, "title")},
+                          {QStringLiteral("fix_label"), str(f, "fix_label")},
+                          {QStringLiteral("timing"), timingOf(fid)},
                           {QStringLiteral("fix_of"), str(f, "fix_of")},
                           {QStringLiteral("reason"), str(f, "reason")},
                           {QStringLiteral("from_review"), f.value(QStringLiteral("from_review")).toBool()}};
@@ -3677,47 +3879,57 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         if (seenStacks.contains(sid)) continue;
         seenStacks.insert(sid);
-        const QStringList main = mainOf(sid);
+        const Tree tree = treeById.contains(sid) ? treeById.value(sid) : treeOf(sid, false);
+        const QStringList listed = membersOf(sid);
         QJsonArray stations;
-        int done = 0;
-        bool open = false;
+        // Counted as stackReady does: fixes at any depth, dropped items not at all.
+        int phases = 0, phasesDone = 0, fixCount = 0, fixesDone = 0;
         QStringList all;
-        for (const QString& mid : main) {
+        auto count = [&](const QString& at) {
+            all << at;
+            const bool done = str(byId.value(at), "state") == QLatin1String("done");
+            (isStackFix(at) ? fixCount : phases) += 1;
+            if (done) (isStackFix(at) ? fixesDone : phasesDone) += 1;
+        };
+        // When a fix runs: in front of the next open item in the stack's order.
+        auto runsBefore = [&](const QString& fid) -> QString {
+            for (qsizetype i = listed.indexOf(fid) + 1; i < listed.size(); ++i)
+                if (const QString ns = str(byId.value(listed[i]), "state");
+                    ns != QLatin1String("dropped") && ns != QLatin1String("done"))
+                    return shortName(listed[i]);
+            return {};
+        };
+        for (const QString& mid : tree.roots) {
             QJsonObject s = station(mid);
-            all << mid;
-            if (str(s, "state") == QLatin1String("done")) ++done;
-            else open = true;
+            count(mid);
+            // A fix on its own (what it fixed was dropped): no phase, no number.
+            if (isStackFix(mid)) s[QStringLiteral("is_fix")] = true;
+            else if (numberOf.contains(mid)) s[QStringLiteral("number")] = numberOf.value(mid);
             QJsonArray fixes;
-            for (const QString& fid : order) {
-                const QJsonObject f = byId.value(fid);
-                if (str(f, "fix_of") != mid || str(f, "stack") != sid || str(f, "state") == QLatin1String("dropped"))
-                    continue;
-                if (str(f, "state") != QLatin1String("done")) open = true;
+            for (const auto& [fid, depth] : tree.under(mid)) {
                 QJsonObject fs = station(fid);
-                // When it runs: in front of the next open item in the stack's order.
-                const QJsonArray listed = stackById.value(sid).value(QStringLiteral("items")).toArray();
-                bool past = false;
-                for (const QJsonValue& lv : listed) {
-                    const QString nid = lv.toString();
-                    if (nid == fid) { past = true; continue; }
-                    const QString ns = str(byId.value(nid), "state");
-                    if (!past || ns.isEmpty() || ns == QLatin1String("dropped") || ns == QLatin1String("done")) continue;
-                    fs[QStringLiteral("runs_before")] = shortName(nid);
-                    break;
-                }
+                const QString of = str(fs, "fix_of");
+                fs[QStringLiteral("depth")] = depth;
+                fs[QStringLiteral("fix_for")] = shortName(of);
+                // Its owner was dropped: it hangs off what that one fixed.
+                if (tree.parent.value(fid) != of) fs[QStringLiteral("moved_up")] = true;
+                if (const QString b = runsBefore(fid); !b.isEmpty()) fs[QStringLiteral("runs_before")] = b;
                 fixes << fs;
-                all << fid;
+                count(fid);
             }
             s[QStringLiteral("fixes")] = fixes;
             stations << s;
         }
-        if (!open || main.isEmpty()) continue;
-        const QJsonObject first = byId.value(main.first());
+        const int total = phases + fixCount, done = phasesDone + fixesDone;
+        if (done == total) continue;  // nothing open
+        const QJsonObject first = byId.value(tree.roots.first());
         tracks << QJsonObject{{QStringLiteral("stack"), sid},
                               {QStringLiteral("title"), stackTitle(sid)},
-                              {QStringLiteral("done"), done},
-                              {QStringLiteral("total"), int(main.size())},
-                              {QStringLiteral("progress"), main.isEmpty() ? 0.0 : double(done) / main.size()},
+                              {QStringLiteral("done"), phasesDone},
+                              {QStringLiteral("total"), phases},
+                              {QStringLiteral("fixes_done"), fixesDone},
+                              {QStringLiteral("fixes_total"), fixCount},
+                              {QStringLiteral("progress"), double(done) / total},
                               {QStringLiteral("worker"), workerOf(first)},
                               {QStringLiteral("stations"), stations}};
         units << QJsonObject{{QStringLiteral("stack"), sid}, {QStringLiteral("items"), QJsonArray::fromStringList(all)}};
@@ -3759,12 +3971,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         if (pastStacks.contains(sid)) continue;
         pastStacks.insert(sid);
-        // Its items: those the stack lists, then any other naming it.
-        QStringList members;
-        for (const QJsonValue& v : stackById.value(sid).value(QStringLiteral("items")).toArray())
-            if (byId.contains(v.toString()) && str(byId.value(v.toString()), "stack") == sid) members << v.toString();
-        for (const QString& mid : order)
-            if (str(byId.value(mid), "stack") == sid && !members.contains(mid)) members << mid;
+        const QStringList members = membersOf(sid);
         if (!std::all_of(members.cbegin(), members.cend(), [&](const QString& m) { return over(byId.value(m)); })) continue;
         QJsonArray stations;
         int done = 0, dropped = 0;
@@ -3773,14 +3980,20 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             const QJsonObject m = byId.value(mid);
             newest(finished, str(m, "finished"));
             if (str(m, "state") == QLatin1String("done") && !str(m, "branch").isEmpty()) branch = str(m, "branch");
-            // A fix hangs off the phase it fixes.
-            if (const QString f = str(m, "fix_of"); !f.isEmpty() && members.contains(f)) continue;
+        }
+        // Each fix hangs off what it fixes, dropped ones too.
+        const Tree tree = treeOf(sid, true);
+        for (const QString& mid : tree.roots) {
             QJsonObject s = pastStation(mid);
-            if (str(m, "state") == QLatin1String("done")) ++done;
+            if (isStackFix(mid)) s[QStringLiteral("is_fix")] = true;
+            else if (str(s, "state") == QLatin1String("done")) ++done;
             else ++dropped;
             QJsonArray fixes;
-            for (const QString& fid : members)
-                if (str(byId.value(fid), "fix_of") == mid) fixes << pastStation(fid);
+            for (const auto& [fid, depth] : tree.under(mid)) {
+                QJsonObject f = pastStation(fid);
+                f[QStringLiteral("depth")] = depth;
+                fixes << f;
+            }
             s[QStringLiteral("fixes")] = fixes;
             stations << s;
         }

@@ -303,7 +303,7 @@ Rectangle {
     function afterOf() {
         const ids = it.after || []
         if (ids.length === 0) return qsTr("nothing")
-        return ids.map(id => { const x = v.itemById(id); return x ? x.title : id }).join(", ")
+        return ids.map(id => { const x = v.itemById(id); return x ? v.titleOf(x) : id }).join(", ")
     }
     function baseText() {
         if (it.base) return it.base
@@ -426,7 +426,8 @@ Rectangle {
                     }
                     Text {
                         width: parent.width
-                        text: drawer.it.title || ""
+                        text: drawer.v.titleOf(drawer.it)
+                        textFormat: Text.PlainText
                         color: drawer.v.cText
                         wrapMode: Text.WordWrap
                         font.pixelSize: drawer.v.px(19)
@@ -499,13 +500,14 @@ Rectangle {
                 Field { label: qsTr("Branch"); value: drawer.it.branch || qsTr("made at start") }
                 Field { label: qsTr("Base"); value: drawer.baseText() }
                 Field { label: qsTr("After"); value: drawer.afterOf(); mono: false }
+                Field { objectName: "queueDrawerTiming"; visible: value.length > 0; label: qsTr("Runs"); value: drawer.it.timing || ""; mono: false }
                 Field {
                     visible: !!drawer.it.behind_text && drawer.it.behind > 0
                     label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false
                 }
                 Field {
-                    // Its own: a loose item's `fixes` also hold the fixes of those.
-                    readonly property var own: (drawer.it.fixes || []).filter(f => !(f.depth > 1))
+                    // Its own: an item's `fixes` here also hold the fixes of those.
+                    readonly property var own: (drawer.it.fixes || []).filter(f => !(f.depth > 1) && !f.moved_up)
                     visible: own.length > 0
                     label: qsTr("Fixes"); value: own.map(f => f.id || f).join(", ")
                 }

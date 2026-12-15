@@ -900,6 +900,12 @@ bool isUnchangedTemplate(const QString& text, const QString& repoName);
 // template's headings.
 QString withoutTemplateNote(const QString& text);
 QString titleFromSpec(const QString& body);
+// A title without its leading "Fix:"s ("Fix: Fix: Parser" → "Parser");
+// `prefixes` gets how many there were.
+QString withoutFix(const QString& title, int* prefixes = nullptr);
+// A fix item's spec in a line, for its row in the panel (queue_list's
+// `fix_summary`): its first sentence of prose, without markup, cut at a word.
+QString fixSummary(const QString& body);
 // The file name "+ Add" writes the template to, `n` making it unique.
 QString templateFileName(int n);
 
@@ -919,9 +925,15 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           stack's card has role stack_ready, id and stack its id, and its `ready`.
 //           A stack held by draft fixes (stacks[].held with a pending fix) gets,
 //           after them, a card of role stack_held: id and stack its id, `held`, and
-//           `drafts` [{id, title, fix_of, reason, from_review, station}], each to
+//           `drafts` [{id, title, fix_label, timing, fix_of, reason, from_review, station}], each to
 //           Mark ready or drop; counts.stack_held is how many drafts that is
-//   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
+//   tracks: one per stack with an open item, a fix of a fix included {stack, title,
+//           done, total (phases), fixes_done, fixes_total, progress (of both), worker,
+//           stations}. Phases and fixes are stackReady's: dropped ones aren't counted or
+//           shown. Every other fix is in its phase's `fixes` once, a flat list like a
+//           loose item's, with `depth`, `fix_for` (what it fixes, "phase 3" or "the phase
+//           3 fix q…"), `runs_before` and, under what its dropped owner fixed, `moved_up`.
+//           One with nothing to hang off is a station with `is_fix`; a phase has its `number`
 //   loose:  items in no stack, as stations. A fix of one isn't an entry of its
 //           own: it's in that item's `fixes`, a flat list in display order (each
 //           right after what it fixes) of stations with `depth` (1: a fix of the
@@ -939,7 +951,9 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //   counts: {review, reviewing, blocked, stale, running, open, stack_ready, stack_held, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
-// a stack's and a loose item's stations carry their fix items as `fixes`. `nowMs` is for a
+// a stack's and a loose item's stations carry their fix items as `fixes`. A fix
+// also has `fix_label`, its name in a row, and a stack's draft fix `timing`, when
+// it runs (from `after`, or where Mark ready would move it). `nowMs` is for a
 // running item's elapsed time.
 // `runnerOn` false: a ready item with nothing else to wait for says "Waiting
 // for the runner"; counts.startable is how many ready items would start now
