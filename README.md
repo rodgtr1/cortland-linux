@@ -570,7 +570,10 @@ could fake to hide the other kinds of change: this catches mistakes, not an
 agent set on getting around it.
 
 - **Click the line** (or press `W` in the inbox) to list the warnings, with
-  **Show change** and **Ignore**.
+  **Show change** and **Ignore**. Each says its file and line; **Show change**
+  (or `S`, `Enter`) opens that turn's changes at the line and highlights it.
+  For a warning about a whole file, a line the diff doesn't show, or a file
+  that isn't changed any more, the changes pane says so instead.
 - **Ignore** this one, the rule in this file, or the rule in this project.
   **Preferences > Agents** lists what you ignore, and **Remove** undoes it.
   Agents can't ignore a warning.

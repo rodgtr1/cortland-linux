@@ -84,6 +84,8 @@
 #include "ipcclient.h"
 #include "multiwindow.h"
 #include "agentinbox.h"
+#include "changesmodel.h"
+#include "riskcenter.h"
 #include <QLocalServer>
 #include <QLocalSocket>
 #include "sizeclaim.h"
@@ -233,6 +235,23 @@ class FakeDesktop : public QObject {
 public:
     QStringList copied;
     Q_INVOKABLE void copyText(const QString& text) { copied << text; }
+};
+
+// The window's `verifyModel` for a changes pane: no checks configured.
+class FakeVerifyModel : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(int revision READ revision CONSTANT)
+public:
+    int revision() const { return 0; }
+    Q_INVOKABLE QVariantMap stateFor(const QString&) const { return {}; }
+    Q_INVOKABLE void refresh(const QString&) {}
+};
+
+// The window's `automation` for a changes pane's review bar: no agents.
+class FakeAgentRows : public QObject {
+    Q_OBJECT
+signals:
+    void agentRowsChanged();
 };
 
 // The queue panel in a window, over a stack of three with phase 3 running.
@@ -14266,6 +14285,280 @@ private slots:
                 QVERIFY(window.grabWindow().save(shots + "/preferences-about-upgrade-top.png"));
             }
         }
+    }
+
+
+    // Show change on a risk warning lands on the warning's line, as the
+    // Agents panel's RiskDialog and a changes pane do it: a disposable repo
+    // whose second file is long (it starts collapsed, and its line is past
+    // the rows a diff draws at first), two warnings in it, and the
+    // fallbacks for a whole-file warning, a line the diff doesn't show and
+    // a file no longer changed. The warnings are restored as cortlandd sends
+    // them, with lines only: nothing in them is a key, and the files hold none.
+    // CORTLAND_RISK_SHOT_DIR saves screenshots.
+    void riskShowChangeRevealsTheWarningsLine() {
+        static const bool registered = [] {
+            qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        const QString shots = qEnvironmentVariable("CORTLAND_RISK_SHOT_DIR");
+        if (!shots.isEmpty()) QDir().mkpath(shots);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString repo = QFileInfo(dir.path()).canonicalFilePath() + "/repo";
+        QVERIFY(QDir().mkpath(repo + "/src"));
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", QStringList{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"} + args);
+            return p.waitForFinished(15000) && p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        write(repo + "/a.txt", "one\n");
+        QVERIFY(git({"add", "-A"}));
+        QVERIFY(git({"commit", "-q", "-m", "start"}));
+        // The agent's changes: a.txt, then a long new src/pay.ts.
+        write(repo + "/a.txt", "two\n");
+        QByteArray pay;
+        for (int i = 1; i <= 6000; ++i)
+            pay += i == 150 || i == 5800 ? QByteArray("const token = settings.payToken(); // line ") + QByteArray::number(i) + "\n"
+                                         : QByteArray("const v") + QByteArray::number(i) + " = " + QByteArray::number(i) + ";\n";
+        write(repo + "/src/pay.ts", pay);
+        write(repo + "/.github/workflows/ci.yml", "on: push\n");
+        QVERIFY(git({"add", "-A"}));
+
+        const QString pane = "11111111-2222-3333-4444-555555555555";
+        auto finding = [&](const char* rule, const QString& path, int line, const QString& message) {
+            return QJsonObject{{"rule", rule}, {"path", path}, {"line", line}, {"message", message},
+                               {"fingerprint", QString(QCryptographicHash::hash((QString(rule) + path + QString::number(line)).toUtf8(),
+                                                                                QCryptographicHash::Sha256).toHex())},
+                               {"root", repo}, {"repository", repo}, {"commit", "0000000000000000000000000000000000000000"},
+                               {"head", ""}, {"headMoves", -1}};
+        };
+        const QJsonArray warnings{finding("secret-stripe", "src/pay.ts", 5800, "possible Stripe key in pay.ts:5800"),
+                                  finding("secret-stripe", "src/pay.ts", 150, "possible Stripe key in pay.ts:150"),
+                                  finding("secret-slack", "gone.ts", 3, "possible Slack token in gone.ts:3"),
+                                  finding("secret-aws", "a.txt", 40, "possible AWS key in a.txt:40"),
+                                  finding("ci-config", ".github/workflows/ci.yml", 0, "CI file added: .github/workflows/ci.yml")};
+        QTemporaryDir state;
+        RiskCenter center(nullptr, state.filePath("ignores.json"));
+        center.applySnapshot({{"sessions", QJsonObject{{"s1", QJsonObject{{"paneId", pane}, {"risk", QJsonObject{{"warnings", warnings}}}}}}}});
+        const QVariantList shown = center.warnings(pane);
+        QCOMPARE(shown.size(), 5);
+        // What a warning carries: where, never what.
+        const QStringList keys{"id", "message", "path", "location", "file", "line", "root", "counts", "showsChange", "lastTurn"};
+        for (const QVariant& v : shown) {
+            QStringList got = v.toMap().keys(), want = keys;
+            got.sort();
+            want.sort();
+            QCOMPARE(got, want);
+            QVERIFY(!QJsonDocument(QJsonObject::fromVariantMap(v.toMap())).toJson().contains("payToken"));
+        }
+
+        QTemporaryDir themeDir;
+        write(themeDir.path() + "/theme/colors.toml",
+              "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+              "red = \"#f7768e\"\ngreen = \"#9ece6a\"\nyellow = \"#e0af68\"\nblue = \"#7aa2f7\"\n"
+              "muted = \"#565f89\"\nselection = \"#283457\"\n");
+        Theme theme(themeDir.path());
+        QQmlPropertyMap config, pr;
+        config.insert("fontFamily", QString());
+        config.insert("diffFontSize", 12);
+        config.insert("path", QString());
+        for (const char* k : {"repositoryRoot", "state", "operation", "url"}) pr.insert(k, QString());
+        pr.insert("number", 0);
+        FakeVerifyModel verify;
+        FakeDesktop desktop;
+        FakeAgentRows automation;
+        QQuickView window;
+        window.rootContext()->setContextProperty("automation", &automation);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("prModel", &pr);
+        window.rootContext()->setContextProperty("verifyModel", &verify);
+        window.rootContext()->setContextProperty("desktop", &desktop);
+        window.rootContext()->setContextProperty("riskCenter", &center);
+        const QUrl url("qrc:/RiskShowChangeHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        // onShowChange as Main.qml's: the dialog closes, and the changes
+        // pane already open on that checkout focuses the warning's file and
+        // line (openChanges with focusLine; a new pane does the same on
+        // creation, PaneGrid's Component.onCompleted).
+        c->setData("import QtQuick\nimport QtQuick.Controls.Material\n"
+                   "Rectangle { id: win; width: 1000; height: 760; color: appTheme.background\n"
+                   "  Material.theme: Material.Dark; Material.accent: appTheme.accent\n"
+                   "  Material.background: appTheme.surface; Material.foreground: appTheme.foreground\n"
+                   "  property int opened: 0\n"
+                   "  ChangesPane { id: changes; objectName: \"changes\"; anchors.fill: parent; paneId: \"c1\" }\n"
+                   "  RiskDialog { id: dialog; objectName: \"risk\"\n"
+                   "    onShowChange: (w) => { close(); win.opened++\n"
+                   "      changes.model.focusFile(w.file, w.line || 0); changes.forceActiveFocus() } }\n"
+                   "}",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(1000, 760);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        auto* changesPane = root->findChild<QQuickItem*>("changes");
+        auto* model = qvariant_cast<ChangesModel*>(changesPane->property("model"));
+        QVERIFY(model);
+        QObject* dialog = root->findChild<QObject*>("risk");
+        QVERIFY(dialog);
+        model->setRepositoryRoot(repo);
+        QTRY_COMPARE_WITH_TIMEOUT(model->fileCount(), 3, 10000);
+        QTRY_VERIFY(!model->loading());
+        // Long: it starts collapsed, as a large diff does.
+        QVERIFY(model->data(model->index(model->fileRow("src/pay.ts")), ChangesModel::CollapsedRole).toBool());
+
+        std::function<void(QQuickItem*, const QString&, QList<QQuickItem*>&)> walk =
+            [&](QQuickItem* in, const QString& name, QList<QQuickItem*>& out) {
+                if (in->objectName() == name) out << in;
+                for (QQuickItem* ch : in->childItems()) walk(ch, name, out);
+            };
+        auto items = [&](const QString& name) {
+            QList<QQuickItem*> out;
+            walk(window.contentItem(), name, out);
+            return out;
+        };
+        auto list = [&] { return items("changesList").value(0); };
+        // The highlighted rows on screen, inside the list's viewport.
+        auto targetsInView = [&] {
+            int n = 0;
+            for (QQuickItem* t : items("targetLine")) {
+                if (!t->isVisible() || !t->parentItem() || !t->parentItem()->isVisible()) continue;
+                const QPointF at = t->mapToItem(list(), QPointF(0, t->height() / 2));
+                if (at.y() >= 0 && at.y() <= list()->height()) ++n;
+            }
+            return n;
+        };
+        auto targetNumber = [&] {
+            int found = 0, count = 0;
+            for (int i = 0; i < model->rowCount(); ++i)
+                if (model->data(model->index(i), ChangesModel::TargetRole).toBool()) {
+                    found = model->data(model->index(i), ChangesModel::NumberRole).toInt();
+                    ++count;
+                }
+            return count == 1 ? found : -count;
+        };
+        auto note = [&] { return model->note(); };
+        // Opens the dialog and picks the warning whose location ends so, with
+        // the keyboard as a person does (Down, then Enter or S).
+        auto choose = [&](const QString& location, int key) {
+            QMetaObject::invokeMethod(dialog, "show", Q_ARG(QVariant, pane), Q_ARG(QVariant, QString("Claude")));
+            QTRY_VERIFY(dialog->property("visible").toBool());
+            QQuickItem* riskList = items("riskList").value(0);
+            QVERIFY(riskList);
+            const QVariantList ws = dialog->property("warnings").toList();
+            int want = -1;
+            for (int i = 0; i < ws.size(); ++i)
+                if (ws[i].toMap().value("location").toString().endsWith(location)) want = i;
+            QVERIFY2(want >= 0, qPrintable(location));
+            QTRY_COMPARE(riskList->property("currentIndex").toInt(), 0);
+            for (int i = 0; i < want; ++i) QTest::keyClick(&window, Qt::Key_Down);
+            QTRY_COMPARE(riskList->property("currentIndex").toInt(), want);
+            const int before = root->property("opened").toInt();
+            QTest::keyClick(&window, Qt::Key(key));
+            QTRY_COMPARE(root->property("opened").toInt(), before + 1);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+        };
+
+        // The dialog says file:line, and just the file for a whole-file one.
+        QMetaObject::invokeMethod(dialog, "show", Q_ARG(QVariant, pane), Q_ARG(QVariant, QString("Claude")));
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        auto locationTexts = [&] {
+            QStringList out;
+            for (QQuickItem* l : items("riskLocation")) out << l->property("text").toString();
+            return out;
+        };
+        QTRY_COMPARE(locationTexts().size(), 5);
+        const QStringList locations = locationTexts();
+        QVERIFY2(locations.contains(repo + "/src/pay.ts:5800"), qPrintable(locations.join('\n')));
+        QVERIFY(locations.contains(repo + "/src/pay.ts:150"));
+        QVERIFY(locations.contains(repo + "/.github/workflows/ci.yml"));
+        QTest::qWait(150);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/risk-dialog-file-line.png"));
+        QMetaObject::invokeMethod(dialog, "close");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+
+        // Enter on the far one: expanded, drawn past the first rows' cap,
+        // and that row highlighted in the middle of the view.
+        choose("pay.ts:5800", Qt::Key_Return);
+        QTRY_COMPARE(targetNumber(), 5800);
+        QVERIFY(!model->data(model->index(model->fileRow("src/pay.ts")), ChangesModel::CollapsedRole).toBool());
+        QTRY_COMPARE(targetsInView(), 1);
+        QCOMPARE(note(), QString());
+        QTest::qWait(150);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/changes-line-5800-highlighted.png"));
+
+        // The other one in the same file, with S, in the pane already open.
+        choose("pay.ts:150", Qt::Key_S);
+        QTRY_COMPARE(targetNumber(), 150);
+        QTRY_COMPARE(targetsInView(), 1);
+
+        // Collapsed again by the person: Show change opens it again.
+        model->toggleCollapsed("src/pay.ts");
+        QCOMPARE(targetsInView(), 0);
+        choose("pay.ts:5800", Qt::Key_Return);
+        QTRY_COMPARE(targetNumber(), 5800);
+        QTRY_COMPARE(targetsInView(), 1);
+
+        // A load still running when it's asked (a refresh): it lands after.
+        model->refresh();
+        QVERIFY(model->loading());
+        choose("pay.ts:150", Qt::Key_Return);
+        QTRY_VERIFY(!model->loading());
+        QTRY_COMPARE(targetNumber(), 150);
+        QTRY_COMPARE(targetsInView(), 1);
+
+        // A whole-file warning: its file at the top, nothing highlighted, and why.
+        choose("ci.yml", Qt::Key_Return);
+        QTRY_VERIFY(note().contains("all of .github/workflows/ci.yml"));
+        QCOMPARE(targetNumber(), 0);
+        QCOMPARE(targetsInView(), 0);
+        QTRY_COMPARE(changesPane->property("cursor").toInt(), model->fileRow(".github/workflows/ci.yml"));
+        QTest::qWait(150);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/changes-whole-file-fallback.png"));
+
+        // A line the diff doesn't show (a.txt has one): the file, not other
+        // code, and the note says so.
+        choose("a.txt:40", Qt::Key_Return);
+        QTRY_VERIFY(note().contains("Line 40 of a.txt isn't in this diff"));
+        QCOMPARE(targetNumber(), 0);
+        QTRY_COMPARE(changesPane->property("cursor").toInt(), model->fileRow("a.txt"));
+        QTest::qWait(150);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/changes-line-not-in-diff-fallback.png"));
+
+        // A file that isn't changed now: the view stays, and says why.
+        const qreal y = list()->property("contentY").toReal();
+        choose("gone.ts:3", Qt::Key_Return);
+        QTRY_VERIFY(note().contains("gone.ts isn't in these changes now"));
+        QCOMPARE(targetNumber(), 0);
+        QTest::qWait(100);
+        QCOMPARE(list()->property("contentY").toReal(), y);
+        QTest::qWait(150);
+        if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/changes-stale-file-fallback.png"));
+        QVERIFY(!note().contains("payToken"));
+
+        // Ignoring still works as it did, by the warning's id: the dialog
+        // loses it, and the others keep their lines.
+        QString farId;
+        for (const QVariant& v : shown)
+            if (v.toMap().value("line").toInt() == 5800) farId = v.toMap().value("id").toString();
+        QVERIFY(!farId.isEmpty());
+        QSignalSpy ignored(&center, &RiskCenter::ignoreDone);
+        center.ignore(pane, farId, "warning");
+        QTRY_COMPARE(ignored.size(), 1);
+        QCOMPARE(ignored.first().at(1).toString(), QString());
+        QCOMPARE(center.warnings(pane).size(), 4);
+        for (const QVariant& v : center.warnings(pane)) {
+            QVERIFY(v.toMap().value("id").toString() != farId);
+            if (v.toMap().value("file").toString() == "src/pay.ts") QCOMPARE(v.toMap().value("line").toInt(), 150);
+        }
+        QVERIFY(!slurp(state.filePath("ignores.json")).contains("payToken"));
     }
 
 };

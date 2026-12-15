@@ -1343,8 +1343,11 @@ ApplicationWindow {
     }
 
     // A changes pane on `root` ({sourceKind, defaultBranch, focusPath,
-    // followedPane}): the one already open for that checkout and source, or
-    // a new tab beside the current one.
+    // focusLine, followedPane, scope}): the one already open for that
+    // checkout and source, or a new tab beside the current one. focusLine:
+    // one-based in the file as it is now (a risk warning's), 0 for the whole
+    // file; it's revealed and highlighted once the pane has loaded.
+    // Returns the pane's id.
     function openChanges(root, opts) {
         opts = opts || {}
         const kind = opts.sourceKind || "uncommitted"
@@ -1357,17 +1360,18 @@ ApplicationWindow {
                         || (kind === "branch" && m.defaultBranch !== (opts.defaultBranch || ""))) continue
                 win.selectTab(i)
                 g.focusPane(v.paneId)
-                if (opts.followedPane) {
-                    m.showTurn(opts.followedPane, opts.focusPath || "")
-                    if (opts.scope !== undefined) m.scope = opts.scope
-                } else if (opts.focusPath) m.focusFile(opts.focusPath)
-                return
+                const line = opts.focusLine === undefined ? -1 : opts.focusLine
+                if (opts.followedPane)
+                    m.showTurn(opts.followedPane, opts.focusPath || "", line, opts.scope === undefined ? -1 : opts.scope)
+                else if (opts.focusPath) m.focusFile(opts.focusPath, line)
+                return v.paneId
             }
         }
         const paneId = newPaneId()
         const panes = {}
         panes[paneId] = { changes: Object.assign({ root: root }, opts) }
         openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
+        return paneId
     }
 
     // The queue full width for the repository holding `root` (docs/queue.md):
@@ -1596,7 +1600,8 @@ ApplicationWindow {
         id: riskDialog
         onShowChange: (w) => {
             close()
-            win.openChanges(w.root, { followedPane: paneId, focusPath: w.file, scope: w.lastTurn ? 1 : 2 })
+            win.openChanges(w.root, { followedPane: paneId, focusPath: w.file, focusLine: w.line || 0,
+                                      scope: w.lastTurn ? 1 : 2 })
         }
         // The keys go back to the inbox it was opened from.
         onClosed: if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
