@@ -4890,6 +4890,53 @@ private slots:
         // A merge commit this repository lacks: unknown.
         QCOMPARE(status(view(mergedPr(gone))), QStringLiteral("unknown/resolve"));
 
+        // Merged into its parent's branch, main without any of it: never
+        // "merged", and it says where it went.
+        auto mergedInto = [&](const QString& base, const QString& headOid) {
+            IntegrationFacts o = mergedPr(headOid);
+            o.targetLocal = m;
+            o.heads.heads.insert(QStringLiteral("main"), m);
+            o.pr.baseRefName = base;
+            return o;
+        };
+        const QString parentBranch = QStringLiteral("queue/qpar-p");
+        fa = mergedInto(parentBranch, f);
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("waiting/wait"));
+        QCOMPARE(outstandingIds(v), (QStringList{lone.id, fix.id}));
+        for (const QJsonValue& o : v.value("items").toArray()) {
+            QCOMPARE(o.toObject().value("in").toString(), QStringLiteral("other_branch"));
+            QCOMPARE(o.toObject().value("why").toString(), QStringLiteral("in PR #7, merged into queue/qpar-p, not main"));
+        }
+        QCOMPARE(v.value("reason").toString(),
+                 QStringLiteral("PR #7 was merged into queue/qpar-p, not main: main gets qlone, qlfix once queue/qpar-p is "
+                                "merged into it"));
+        QJsonObject step = nextStep(v);
+        QCOMPARE(step.value("headline").toString(), QStringLiteral("PR #7 was merged into queue/qpar-p, not main"));
+        QCOMPARE(step.value("action").toString(), QStringLiteral("wait"));
+        QVERIFY(step.value("label").toString().isEmpty());
+        QCOMPARE(step.value("remains").toArray()[0].toObject().value("line").toString(),
+                 QStringLiteral("qlone · Lone: in PR #7, merged into queue/qpar-p, not main"));
+        // GitHub didn't say into what: not merged either.
+        v = view(mergedInto(QString(), f));
+        QCOMPARE(status(v), QStringLiteral("waiting/wait"));
+        QVERIFY2(v.value("reason").toString().contains(QStringLiteral("merged into an unknown branch, not main")),
+                 qPrintable(v.value("reason").toString()));
+        // Without the late fix: that needs a new PR, and only it is missing.
+        v = view(mergedInto(parentBranch, a));
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(v.value("reason").toString(),
+                 QStringLiteral("PR #7 was merged into queue/qpar-p, not main, without qlfix: it needs a new PR"));
+        QCOMPARE(nextStep(v).value("headline").toString(), QStringLiteral("PR #7 merged without 1 accepted item"));
+        QCOMPARE(status(view(mergedInto(parentBranch, gone))), QStringLiteral("unknown/resolve"));
+        // The parent's branch then merged into main: by ancestry, and not
+        // credited to the PR.
+        fa = mergedInto(parentBranch, f);
+        fa.targetLocal = f;
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("merged/none"));
+        QCOMPARE(v.value("reason").toString(), QStringLiteral("Everything accepted is in main"));
+
         // Closed or merged, its head branch still on origin (and holding
         // everything): that's no longer on a PR, so nothing is hidden.
         auto reasonOf = [](const QJsonObject& vv) { return vv.value("reason").toString(); };

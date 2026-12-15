@@ -52,6 +52,7 @@
 #include "gitwatch.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
+#include "ptyprocess.h"
 #include "remotemux.h"
 #include "shellintegration.h"
 #include "remoteinstaller.h"
@@ -13604,6 +13605,26 @@ private slots:
         DaemonPty::killAllSessions(rig.sock);
     }
 
+    // A pane's folder is its own from the moment it starts: until the forked
+    // child has changed into it, /proc still shows this process's folder,
+    // which a split's reply must not give as the new pane's.
+    void ptyFolderIsItsOwnFromTheStart() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString start = QFileInfo(dir.path()).canonicalFilePath();
+        QVERIFY(QDir(start).mkdir(QStringLiteral("sub")));
+        for (int i = 0; i < 50; ++i) {
+            Pty pty;
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("read x; cd sub; read x")},
+                              start, {}, 80, 24, 0, 0));
+            QCOMPARE(pty.foregroundWorkingDirectory(), start);
+            if (i > 0) continue;
+            // And live after that: it follows the program's own cd.
+            pty.write("\n");
+            QTRY_COMPARE_WITH_TIMEOUT(pty.foregroundWorkingDirectory(), start + QStringLiteral("/sub"), 5000);
+        }
+    }
+
     // The queue's spawns beside a worker pin the repository its worktree is
     // made in (worktree_repo, the queue's root): the worker, sandboxed, may
     // have moved into a folder with a repository of its own and a hook,
@@ -15698,13 +15719,17 @@ private slots:
         QVERIFY(rig.turn("bad 2\n"));
         QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
         const QList<pid_t> old = rig.pids();
-        rig.remove(QStringLiteral("slow"));
-        rig.write(QStringLiteral("slow"), "");
+        // `slow` stays throughout: without it even briefly, the old check
+        // could end by itself before the takeover.
         QVERIFY(takeOver(QStringLiteral("mid-build")));
         for (pid_t p : old) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(rig.runs(), 3, 10000);  // again, in the new daemon
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2 && rig.pids() != old, 10000);
+        const QList<pid_t> again = rig.pids();
         rig.remove(QStringLiteral("slow"));
-        QVERIFY(rig.waitState("fixing", 2));
+        QVERIFY2(rig.waitState("fixing", 2), QJsonDocument(rig.status()).toJson().constData());
+        // It ended by itself; the child it left behind goes too.
+        for (pid_t p : again) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 2, 5000);
 
         // Mid-turn: the turn that began before it is still checked after.

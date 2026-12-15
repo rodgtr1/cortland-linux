@@ -70,7 +70,9 @@ run() {  # suite dir pro binary
         return
     fi
     rm -f .last-pass
-    "./$bin"
+    # Without the lock (fd 9): this script holds it while the suite runs, but a
+    # process a killed suite leaves behind must not keep it.
+    "./$bin" 9>&-
     echo "$stamp" > .last-pass
 }
 
