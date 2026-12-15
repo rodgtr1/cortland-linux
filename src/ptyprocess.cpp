@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <pty.h>
+#include <sys/eventfd.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <linux/landlock.h>
@@ -236,6 +237,7 @@ Pty::~Pty() {
     delete m_notifier;
     delete m_exitNotifier;
     if (m_pidfd >= 0) close(m_pidfd);
+    if (m_inFolderFd >= 0) close(m_inFolderFd);
     if (m_fd >= 0) close(m_fd);
 }
 
@@ -249,6 +251,10 @@ void Pty::release() {
     if (m_pidfd >= 0) {
         close(m_pidfd);
         m_pidfd = -1;
+    }
+    if (m_inFolderFd >= 0) {
+        close(m_inFolderFd);
+        m_inFolderFd = -1;
     }
     if (m_fd >= 0) {
         close(m_fd);
@@ -326,12 +332,22 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
     argv.push_back(nullptr);
     const QByteArray cwd = workingDirectory.toLocal8Bit();
 
+    // Nothing to wait for without a folder: the child stays in this one.
+    const int inFolder = cwd.isEmpty() ? -1 : eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+
     pid_t pid = forkpty(&m_fd, nullptr, nullptr, &ws);
-    if (pid < 0) return false;
+    if (pid < 0) {
+        if (inFolder >= 0) close(inFolder);
+        return false;
+    }
     if (pid == 0) {
         if (!cwd.isEmpty() && chdir(cwd.constData()) != 0) {
             // Where the shell starts if even home is gone doesn't matter.
             if (!home.isEmpty()) [[maybe_unused]] const int ignored = chdir(home.constData());
+        }
+        if (inFolder >= 0) {
+            const uint64_t one = 1;
+            [[maybe_unused]] const ssize_t ignored = ::write(inFolder, &one, sizeof one);
         }
         // Children start with default signal handling, whatever Qt set up.
         signal(SIGPIPE, SIG_DFL);
@@ -345,6 +361,8 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
         _exit(127);
     }
     m_pid = pid;
+    m_inFolderFd = inFolder;
+    m_startFolder = workingDirectory;
     // Other panes' children must not inherit this master: it would keep the
     // pty open after this pane closes and let them read and type into it.
     fcntl(m_fd, F_SETFD, fcntl(m_fd, F_GETFD) | FD_CLOEXEC);
@@ -530,6 +548,14 @@ pid_t Pty::foregroundPgrp() const {
 
 QString Pty::foregroundWorkingDirectory() const {
     if (m_fd < 0) return {};
+    if (m_inFolderFd >= 0) {
+        // Asked, not waited for: a folder on a hung mount must not hold up
+        // the daemon.
+        pollfd p{m_inFolderFd, POLLIN, 0};
+        if (poll(&p, 1, 0) <= 0) return m_startFolder;
+        close(m_inFolderFd);
+        m_inFolderFd = -1;
+    }
     return ptyutil::workingDirectoryForPgrp(tcgetpgrp(m_fd), m_pid);
 }
 
