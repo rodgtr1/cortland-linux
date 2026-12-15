@@ -2083,6 +2083,10 @@ private slots:
             sid1 = c1.sessionId();
             sid2 = c2.sessionId();
         }
+        // cortlandd runs in this process, so a shell it has just forked holds
+        // a copy of its client's socket until it closes what it inherited, and
+        // the session stays attached until then.
+        QTRY_COMPARE_WITH_TIMEOUT(detachedSessionCount(sock), 2, 3000);
 
         SessionStore store(dir.filePath(QStringLiteral("session.json")));
         // When restore_session claims sid1, only sid2 is reopened (no duplicate for sid1).
