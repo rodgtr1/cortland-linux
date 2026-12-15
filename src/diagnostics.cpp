@@ -5,7 +5,6 @@
 
 #include <QClipboard>
 #include <QCoreApplication>
-#include <QDir>
 #include <QGuiApplication>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
@@ -25,12 +24,10 @@ Diagnostics::~Diagnostics() = default;
 
 QString Diagnostics::version() const { return QString::fromLatin1(doctor::kAppVersion); }
 
-QString Diagnostics::buildId() const { return doctor::safeToken(cortlandd::buildId()); }
+QString Diagnostics::buildId() const { return doctor::safeBuildId(cortlandd::buildId()); }
 
 QString Diagnostics::installKindFor(bool portable, const QString& appDirectory) {
-    if (portable) return QStringLiteral("appimage");
-    if (QDir::cleanPath(appDirectory) == QLatin1String("/usr/bin")) return QStringLiteral("package");
-    return QStringLiteral("build");
+    return doctor::installKind(portable, appDirectory);
 }
 
 QString Diagnostics::observedRenderer(QObject* window) {

@@ -62,10 +62,11 @@ QString readProc(const QString& path) {
     return QString::fromLatin1(f.read(64)).trimmed();
 }
 
-// `git --version`, bounded. Empty version when it didn't answer in time.
+// `git --version`, bounded.
 struct ToolVersion {
     bool found = false;
-    bool answered = false;
+    bool answered = false;  // it finished, and with exit code 0
+    bool timedOut = false;
     QString version;
 };
 
@@ -84,6 +85,7 @@ ToolVersion gitVersion(int timeoutMs) {
     p.setStandardInputFile(QProcess::nullDevice());
     p.start(git, {QStringLiteral("--version")});
     if (!p.waitForFinished(timeoutMs)) {
+        out.timedOut = p.error() == QProcess::Timedout;
         p.kill();
         p.waitForFinished(500);
         return out;
@@ -104,13 +106,15 @@ QString agentName(const QString& id) {
     return QStringLiteral("agent");
 }
 
-void appChecks(QList<Check>& out) {
+void appChecks(QList<Check>& out, const QString& appDir) {
     out << make(QStringLiteral("app.version"), QStringLiteral("Cortland"), Status::Ok,
                 QStringLiteral("version %1, build %2")
-                    .arg(QString::fromLatin1(kAppVersion), safeToken(cortlandd::buildId())));
-    const bool bundle = portableruntime::active();
+                    .arg(QString::fromLatin1(kAppVersion), safeBuildId(cortlandd::buildId())));
+    const QString kind = installKind(portableruntime::active(), appDir);
     out << make(QStringLiteral("app.install"), QStringLiteral("Install"), Status::Ok,
-                bundle ? QStringLiteral("AppImage or portable bundle") : QStringLiteral("installed build"));
+                kind == QLatin1String("appimage")  ? QStringLiteral("AppImage or portable bundle")
+                : kind == QLatin1String("package") ? QStringLiteral("package")
+                                                   : QStringLiteral("a build directory or a copy made by hand"));
 }
 
 void configChecks(QList<Check>& out, const QString& home) {
@@ -143,8 +147,7 @@ QString daemonBinary(const QString& appDir) {
     return QStandardPaths::findExecutable(QStringLiteral("cortlandd"));
 }
 
-void daemonChecks(QList<Check>& out, const Options& o) {
-    const QString appDir = o.appDirectory.isEmpty() ? QCoreApplication::applicationDirPath() : o.appDirectory;
+void daemonChecks(QList<Check>& out, const Options& o, const QString& appDir) {
     if (daemonBinary(appDir).isEmpty()) {
         if (portableruntime::active())
             out << make(QStringLiteral("daemon.binary"), QStringLiteral("cortlandd binary"), Status::Unavailable,
@@ -163,6 +166,8 @@ void daemonChecks(QList<Check>& out, const Options& o) {
 
     const DaemonProbeResult probe = DaemonPty::probeDaemon(daemon, /*quiet=*/true);
     const QString version = QStringLiteral("protocol v%1").arg(probe.protocolVersion);
+    const QString restart = QStringLiteral("Quit Cortland, then run `pkill -x cortlandd` (this ends any sessions it "
+                                           "is running) and open Cortland again.");
     if (!probe.running) {
         if (probe.error.isEmpty())
             out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Unavailable,
@@ -170,7 +175,7 @@ void daemonChecks(QList<Check>& out, const Options& o) {
         else
             out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Fail,
                         QStringLiteral("its socket exists but can't be reached"),
-                        QStringLiteral("Quit Cortland, then run `pkill -x cortlandd` and open Cortland again."));
+                        restart);
     } else if (probe.legacyV1) {
         out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Warn,
                     QStringLiteral("running an older protocol (v1)"),
@@ -178,11 +183,14 @@ void daemonChecks(QList<Check>& out, const Options& o) {
     } else if (probe.protocolVersion < cortlandd::kMinProtocolVersion || !probe.error.isEmpty()) {
         out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Fail,
                     QStringLiteral("running but didn't complete the handshake"),
-                    QStringLiteral("Quit Cortland, then run `pkill -x cortlandd` and open Cortland again."));
+                    restart);
     } else if (probe.buildMismatch) {
         out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Warn,
-                    QStringLiteral("running, %1, a different build (%2)").arg(version, safeToken(probe.buildId)),
+                    QStringLiteral("running, %1, a different build (%2)").arg(version, safeBuildId(probe.buildId)),
                     QStringLiteral("Open Cortland: it replaces cortlandd with this build and keeps sessions."));
+    } else if (probe.buildId.isEmpty()) {
+        out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Unknown,
+                    QStringLiteral("running, %1, but it didn't say which build it is").arg(version));
     } else {
         out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Ok,
                     QStringLiteral("running, %1, same build").arg(version));
@@ -223,7 +231,8 @@ void displayChecks(QList<Check>& out) {
     // forced in the environment can be told.
     static const QStringList knownBackends = {QStringLiteral("opengl"), QStringLiteral("vulkan"),
                                               QStringLiteral("software"), QStringLiteral("null")};
-    const QString rhi = qEnvironmentVariable("QSG_RHI_BACKEND").trimmed().toLower();
+    QString rhi = qEnvironmentVariable("QSG_RHI_BACKEND").trimmed().toLower();
+    if (rhi == QLatin1String("gl") || rhi == QLatin1String("gles2")) rhi = QStringLiteral("opengl");  // Qt's other names for it
     const bool softwareQuick = qEnvironmentVariable("QT_QUICK_BACKEND").trimmed().toLower() == QLatin1String("software");
     if (softwareQuick)
         out << make(QStringLiteral("display.renderer"), QStringLiteral("Renderer"), Status::Ok,
@@ -282,9 +291,15 @@ void agentChecks(QList<Check>& out, const QString& home) {
                         QStringLiteral("not installed"));
     }
 
-    // Installed hooks run the helper from ~/.local/bin.
+    // Installed hooks run the helpers from ~/.local/bin: cortland-agent-status
+    // for status and approvals, cortland-telemetry for token usage.
     const bool helper = QFileInfo(installer.binDirectory() + QStringLiteral("/cortland-agent-status")).isExecutable();
-    if (helper)
+    const bool telemetry = QFileInfo(installer.binDirectory() + QStringLiteral("/cortland-telemetry")).isExecutable();
+    if (helper && anyHooks && !telemetry)
+        out << make(QStringLiteral("agent.helper"), QStringLiteral("Hook helper"), Status::Warn,
+                    QStringLiteral("cortland-telemetry is missing: token usage won't show"),
+                    QStringLiteral("Run `cortland --install-agent-hooks` to put the helpers back."));
+    else if (helper)
         out << make(QStringLiteral("agent.helper"), QStringLiteral("Hook helper"), Status::Ok,
                     QStringLiteral("cortland-agent-status installed"));
     else if (anyHooks)
@@ -303,7 +318,8 @@ void toolChecks(QList<Check>& out, int timeoutMs) {
                     QStringLiteral("Install git: changes, worktrees and the queue need it."));
     else if (!git.answered)
         out << make(QStringLiteral("git"), QStringLiteral("Git"), Status::Unknown,
-                    QStringLiteral("found, but `git --version` didn't answer in time"));
+                    git.timedOut ? QStringLiteral("found, but `git --version` didn't answer in time")
+                                 : QStringLiteral("found, but `git --version` failed"));
     else
         out << make(QStringLiteral("git"), QStringLiteral("Git"), Status::Ok,
                     QStringLiteral("version %1").arg(safeToken(git.version)));
@@ -365,6 +381,9 @@ void desktopChecks(QList<Check>& out, const Options& o) {
     if (!in.terminalChooser())
         out << make(QStringLiteral("desktop.terminal"), QStringLiteral("Default terminal"), Status::Optional,
                     QStringLiteral("xdg-terminal-exec not installed"));
+    else if (in.defaultTerminal().isEmpty())
+        out << make(QStringLiteral("desktop.terminal"), QStringLiteral("Default terminal"), Status::Unknown,
+                    QStringLiteral("xdg-terminal-exec didn't name one"));
     else
         out << make(QStringLiteral("desktop.terminal"), QStringLiteral("Default terminal"),
                     in.isDefaultTerminal() ? Status::Ok : Status::Optional,
@@ -387,8 +406,19 @@ void desktopChecks(QList<Check>& out, const Options& o) {
 } // namespace
 
 QString safeToken(const QString& value, const QString& fallback) {
-    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"));
+    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\\z"));
     return re.match(value).hasMatch() ? value : fallback;
+}
+
+QString safeBuildId(const QString& value) {
+    static const QRegularExpression re(QStringLiteral("^[0-9]+\\.[0-9]+"));
+    return re.match(value).hasMatch() ? safeToken(value) : QStringLiteral("unrecognized");
+}
+
+QString installKind(bool portable, const QString& appDirectory) {
+    if (portable) return QStringLiteral("appimage");
+    if (QDir::cleanPath(appDirectory) == QLatin1String("/usr/bin")) return QStringLiteral("package");
+    return QStringLiteral("build");
 }
 
 QString statusName(Status status) {
@@ -406,9 +436,10 @@ QString statusName(Status status) {
 QList<Check> run(const Options& options) {
     const QString home = options.home.isEmpty() ? QDir::homePath() : options.home;
     QList<Check> out;
-    appChecks(out);
+    const QString appDir = options.appDirectory.isEmpty() ? QCoreApplication::applicationDirPath() : options.appDirectory;
+    appChecks(out, appDir);
     configChecks(out, home);
-    daemonChecks(out, options);
+    daemonChecks(out, options, appDir);
     displayChecks(out);
     agentChecks(out, home);
     toolChecks(out, options.probeTimeoutMs);
