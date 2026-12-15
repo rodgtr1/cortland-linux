@@ -198,6 +198,11 @@ ApplicationWindow {
         // Its agents' spending goes in the cost history before it's gone
         // (the last tab's at quit, which follows).
         const closing = grids.itemAt(i)
+        // The tab showing stays shown, by identity, when another closes (a
+        // queue worker's, closed by cortlandd after Accept in the background):
+        // only closing the tab showing falls back to its neighbour.
+        const shown = i === stack.currentIndex ? "" : tabs.get(stack.currentIndex).entryTabId
+        const focused = shown.length > 0 ? win.activeFocusItem : null
         if (closing && win.recordsCosts && tabs.count > 1) automation.recordTabCosts(closing.tabId)
         if (closing) {
             closing.closeAllSessions()
@@ -215,7 +220,10 @@ ApplicationWindow {
             openTab(null, expandHome(config.defaultCwd), "")
             return
         }
-        stack.currentIndex = Math.min(i, tabs.count - 1)
+        const back = shown.length > 0 ? tabIndexOf(shown) : -1
+        stack.currentIndex = back >= 0 ? back : Math.min(i, tabs.count - 1)
+        // The keys stay where they were (the full Queue's Open PR, a pane).
+        if (back >= 0 && focused && focused.activeFocus === false) focused.forceActiveFocus()
     }
 
     // Asks first when closing would interrupt something running, or lose

@@ -5413,6 +5413,169 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(!live(workerPane) && (!reviewer || !live(reviewerPane)), qPrintable(sessions()), 15000);
     }
 
+    // Accept on a loose item switched the window away from the full Queue
+    // it was clicked in: cortlandd closes the worker's tab in the background,
+    // and removeTab then showed whatever tab took the closed one's index
+    // (another Queue tab, here), not the one showing. The tab showing stays
+    // shown, by identity, whether the worker's tab was after or before it;
+    // only when the worker's tab itself is showing does its neighbour take over.
+    void queueAcceptKeepsTheTabShowing_data() {
+        QTest::addColumn<bool>("workerFirst");  // the worker's tab before the full Queue's
+        QTest::addColumn<bool>("onWorker");     // the worker's tab showing at Accept
+        QTest::newRow("worker after the queue") << false << false;
+        QTest::newRow("worker before the queue") << true << false;
+        QTest::newRow("worker's tab showing") << false << true;
+    }
+    void queueAcceptKeepsTheTabShowing() {
+        QFETCH(bool, workerFirst);
+        QFETCH(bool, onWorker);
+        const QString guiBin = findBuiltCortlandGuiBin();
+        if (guiBin.isEmpty()) QSKIP("built cortland GUI binary not found");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"),
+                  "[queue]\nenabled = true\n\n[behavior]\nconfirm_close = false\nrestore_session = false\n");
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        QVERIFY(QDir().mkpath(rig.dir.filePath(QStringLiteral("repo.worktrees/qkeep"))));
+        const QString wt = QFileInfo(rig.dir.filePath(QStringLiteral("repo.worktrees/qkeep"))).canonicalFilePath();
+        QVERIFY(QDir().mkpath(rig.dir.filePath(QStringLiteral("home"))));
+        rig.write(QStringLiteral("home/.bashrc"), ": # the test's\n");
+
+        // The first tab, the worker's and the full Queue (in either order),
+        // then a second Queue tab last, as Open Full Width from another view
+        // makes; then the tab the person is looking at.
+        const QByteArray worker = QStringLiteral("eval win.openTab(null, \"%1\", \"\")\nsleep 1500\n").arg(wt).toUtf8();
+        const QByteArray full = QStringLiteral("eval win.openQueue(\"%1\")\nsleep 1000\n").arg(root).toUtf8();
+        QByteArray script = "sleep 2500\n";
+        script += workerFirst ? worker + full : full + worker;
+        script += QStringLiteral("eval (() => { const id = newPaneId(); const p = {}; p[id] = { queue: { root: \"%1\" } }; "
+                                 "win.openTab({ tree: paneLayout.leaf(id), activePane: id, title: \"\", panes: p }, \"\", "
+                                 "\"\") })()\nsleep 1000\n")
+                      .arg(root)
+                      .toUtf8();
+        // The worker's tab, or the first Queue tab: each a tab holding one kind.
+        script += QStringLiteral("eval win.selectTab(Array.from({ length: grids.count }, (_, i) => grids.itemAt(i))"
+                                 ".findIndex(g => paneLayout.panes(g.tree).some(id => g.views[id] && %1)))\n")
+                      .arg(onWorker ? QStringLiteral("g.views[id].isTerminal && g.views[id].workingDirectory === \"%1\"").arg(wt)
+                                    : QStringLiteral("g.views[id].isQueuePane"))
+                      .toUtf8();
+        const QByteArray dump =
+            "eval 'TABS ' + JSON.stringify({ current: stack.currentIndex, tabs: Array.from({ length: grids.count }, "
+            "(_, i) => grids.itemAt(i)).map(g => ({ tab: g.tabId, panes: paneLayout.panes(g.tree).map(id => ({ id: id, "
+            "kind: g.views[id] ? (g.views[id].isQueuePane ? 'queue' : g.views[id].isTerminal ? 'terminal' : 'other') "
+            ": 'none' })) })) })\n";
+        for (int i = 0; i < 120; ++i) script += dump + "sleep 250\n";
+        rig.write(QStringLiteral("script.txt"), script);
+
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        for (const QString& key : env.keys())
+            if (key.startsWith(QLatin1String("CORTLAND_"))) env.remove(key);
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QString());
+        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+        env.insert(QStringLiteral("CORTLAND_SKIP_AGENT_REFRESH"), QStringLiteral("1"));
+        env.insert(QStringLiteral("CORTLAND_CONFIG_FILE"), rig.dir.filePath(QStringLiteral("config.toml")));
+        env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), rig.ctrl);
+        env.insert(QStringLiteral("CORTLAND_DAEMON_SOCKET"), rig.sock);
+        env.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), cortlandd::buildId());
+        env.insert(QStringLiteral("HOME"), rig.dir.filePath(QStringLiteral("home")));
+        env.insert(QStringLiteral("XDG_STATE_HOME"), rig.dir.filePath(QStringLiteral("state")));
+        QProcess gui;
+        gui.setProcessEnvironment(env);
+        gui.setProcessChannelMode(QProcess::MergedChannels);
+        QByteArray out;
+        connect(&gui, &QProcess::readyRead, this, [&] { out += gui.readAll(); });
+        gui.start(guiBin, {QStringLiteral("--script"), rig.dir.filePath(QStringLiteral("script.txt"))});
+        QVERIFY2(gui.waitForStarted(5000), qPrintable(gui.errorString()));
+        auto stop = qScopeGuard([&] {
+            if (gui.state() != QProcess::NotRunning) {
+                gui.kill();
+                gui.waitForFinished(3000);
+            }
+            DaemonPty::killAllSessions(rig.sock);
+        });
+        // The latest dump: the tab showing, and each tab's id and panes.
+        auto state = [&] {
+            const int at = int(out.lastIndexOf("=> TABS "));
+            if (at < 0) return QJsonObject();
+            const int end = int(out.indexOf('\n', at));
+            return QJsonDocument::fromJson(out.mid(at + 8, end < 0 ? -1 : end - at - 8)).object();
+        };
+        auto tabs = [&] { return state().value(QStringLiteral("tabs")).toArray(); };
+        auto kind = [](const QJsonValue& tab) {
+            const QJsonArray panes = tab.toObject().value(QStringLiteral("panes")).toArray();
+            return panes.size() == 1 ? panes.first().toObject().value(QStringLiteral("kind")).toString() : QString();
+        };
+        auto showing = [&] {
+            const QJsonObject s = state();
+            return s.value(QStringLiteral("tabs")).toArray().at(s.value(QStringLiteral("current")).toInt()).toObject();
+        };
+        // Four tabs, the second Queue tab last, the chosen tab showing.
+        QTRY_VERIFY2_WITH_TIMEOUT(tabs().size() == 4 && kind(tabs().at(3)) == QLatin1String("queue") &&
+                                      kind(showing()) == (onWorker ? QLatin1String("terminal") : QLatin1String("queue")) &&
+                                      showing().value(QStringLiteral("tab")) != tabs().at(3).toObject().value(QStringLiteral("tab")),
+                                  out.right(2000).constData(), 30000);
+        const int workerAt = workerFirst ? 1 : 2;
+        QCOMPARE(kind(tabs().at(workerAt)), QStringLiteral("terminal"));
+        const QString workerPane =
+            tabs().at(workerAt).toObject().value(QStringLiteral("panes")).toArray().first().toObject().value(QStringLiteral("id")).toString();
+        const QString shownTab = showing().value(QStringLiteral("tab")).toString();
+        const QString lastQueueTab = tabs().at(3).toObject().value(QStringLiteral("tab")).toString();
+        auto live = [&](const QString& pane) {
+            bool on = false;
+            QMetaObject::invokeMethod(rig.daemon->server, [&] { on = rig.daemon->server->paneLiveForTest(pane); },
+                                      Qt::BlockingQueuedConnection);
+            return on;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(live(workerPane), 10000);
+
+        taskboard::Task t;
+        t.id = QStringLiteral("tqkeep");
+        t.title = QStringLiteral("Queue qkeep: accept me");
+        t.leadPane = QStringLiteral("queue:") + root;
+        t.file = rig.dir.filePath(QStringLiteral("tqkeep.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tqkeep.1");
+        w.paneId = workerPane;
+        w.status = QStringLiteral("reported");
+        t.workers << w;
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        queue::Item it;
+        it.id = QStringLiteral("qkeep");
+        it.title = QStringLiteral("accept me");
+        it.state = queue::State::Review;
+        it.task = t.id;
+        it.workerId = w.id;
+        it.branch = QStringLiteral("queue/qkeep-accept-me");
+        it.base = QStringLiteral("main");
+        it.worktree = wt;
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        const QJsonObject accepted = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")},
+                                              {QStringLiteral("id"), it.id},
+                                              {QStringLiteral("cwd"), root}});
+        QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(accepted.value(QStringLiteral("error")).toString()));
+        // The worker's tab goes in the background.
+        QTRY_VERIFY2_WITH_TIMEOUT(tabs().size() == 3, out.right(2000).constData(), 10000);
+        if (onWorker) {
+            // Its own tab closed: the tab after it shows, as any close does.
+            QCOMPARE(showing().value(QStringLiteral("tab")).toString(), lastQueueTab);
+        } else {
+            // The full Queue it was accepted from still shows, not the other Queue tab.
+            QCOMPARE(showing().value(QStringLiteral("tab")).toString(), shownTab);
+            QCOMPARE(kind(showing()), QStringLiteral("queue"));
+            // And still does once cleanup (the worktree's removal) is over.
+            QTest::qWait(2500);
+            QCOMPARE(showing().value(QStringLiteral("tab")).toString(), shownTab);
+        }
+    }
+
     // A blocked item's question comes back whole from queue_show (its
     // "question"), though the reason is cut short: a long question of several
     // numbered points, the latest one the worker asked.
