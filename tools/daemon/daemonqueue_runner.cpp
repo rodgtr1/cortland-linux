@@ -1619,7 +1619,8 @@ QString DaemonServer::queueSendBackItem(const QString& root, queue::Item& it, co
     if (!queue::saveItem(qdir, it, &error)) return error;
     w->status = QStringLiteral("working");
     deliverMail(w->paneId, agentmail::wrap(by, text,
-                                           {{QStringLiteral("task"), t->id}, {QStringLiteral("kind"), QStringLiteral("feedback")}}));
+                                           {{QStringLiteral("task"), t->id}, {QStringLiteral("kind"), QStringLiteral("feedback")}}),
+                {root, it.id, QStringLiteral("feedback"), {}});
     logToTask(*t, by, taskboard::label(*w), QStringLiteral("feedback"), text);
     if (done) done({});
     return {};
@@ -1822,7 +1823,8 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                 // record says: once resumed, it's never dropped.
                 if (!feedback.isEmpty()) {
                     deliverMail(paneId, agentmail::wrap(by, feedback,
-                                                        {{QStringLiteral("task"), taskId}, {QStringLiteral("kind"), QStringLiteral("feedback")}}));
+                                                        {{QStringLiteral("task"), taskId}, {QStringLiteral("kind"), QStringLiteral("feedback")}}),
+                                {root, id, QStringLiteral("feedback"), {}});
                     if (t) logToTask(*t, by, who, QStringLiteral("feedback"), feedback);
                 }
                 if (w) w->status = QStringLiteral("working");

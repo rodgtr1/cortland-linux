@@ -16,8 +16,17 @@ sleep 0.5
 "$ctl" queue add --title "Asks its lead" --worker "$worker" "Ask your lead first, then write a file." |
     jq -r '.id' >"$out/lead-item.tmp" && mv "$out/lead-item.tmp" "$out/lead-item"
 echo "leading $(cat "$out/lead-item")"
+# At its prompt, as its Stop hook says: Cortland types mail only then. A
+# message's last line comes with Enter: its turn starts (busy), then ends.
+printf '\033]666;vte.ext.cortland.agent=done\033\\'
 while IFS= read -r line; do
     printf '%s\n' "$line" >>"$out/lead-got"
+    case "$line" in
+        *'</cortland>'*)
+            printf '\033]666;vte.ext.cortland.agent=busy\033\\'
+            printf '\033]666;vte.ext.cortland.agent=done\033\\'
+            ;;
+    esac
     case "$line" in
         *'kind="question"'*)
             id=$(grep -o 'queue="q[a-z0-9]*"' <<<"$line" | head -1 | cut -d'"' -f2)

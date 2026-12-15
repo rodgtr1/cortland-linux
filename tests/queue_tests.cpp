@@ -3995,7 +3995,14 @@ private slots:
         QVERIFY(view["needs"].toArray().isEmpty());
         QCOMPARE(view["counts"].toObject()["blocked"].toInt(), 0);
         QCOMPARE(view["counts"].toObject()["with_lead"].toInt(), 1);
+        QCOMPARE(view["loose"].toArray().first().toObject()["status"].toString(),
+                 QStringLiteral("Blocked · on its way to the lead"));
+        // Taken by the lead's agent: asked, still no card (awaiting the lead).
+        it["lead_delivered"] = "2026-12-10T10:00:02Z";
+        view = panelView({it}, {}, 0, QStringLiteral("claude"));
+        QVERIFY(view["needs"].toArray().isEmpty());
         QCOMPARE(view["loose"].toArray().first().toObject()["status"].toString(), QStringLiteral("Blocked · asked the lead"));
+        it.remove("lead_delivered");
         // Yours once it isn't the lead's: the card, with the lead's note.
         it.remove("lead_asked");
         it["lead_note"] = "The lead escalated: a product choice";
@@ -4004,6 +4011,107 @@ private slots:
         QCOMPARE(view["needs"].toArray().first().toObject()["lead_note"].toString(),
                  QStringLiteral("The lead escalated: a product choice"));
         QCOMPARE(view["loose"].toArray().first().toObject()["status"].toString(), QStringLiteral("Blocked · asks you"));
+    }
+
+    // Cortland's message it couldn't confirm was sent (or that waits on
+    // you): a card naming the pane, whatever the item is doing; an item with
+    // a card of its own carries it there. Done and dropped items, none.
+    void panelView_unsentMessageIsYours() {
+        QJsonObject it{{"id", "qun2a"}, {"title", "Runs"}, {"state", "running"},
+                       {"unsent", "feedback"}, {"unsent_pane", "11111111-2222-4333-8444-555555555555"},
+                       {"unsent_note", "Cortland couldn't confirm the feedback to the worker was sent: the agent didn't "
+                                       "start on it after Enter. It may sit unsent in pane 1111's input box: go to the "
+                                       "pane, then send or clear it there."}};
+        QJsonObject view = panelView({it}, {}, 0, QStringLiteral("claude"));
+        QCOMPARE(view["needs"].toArray().size(), 1);
+        QJsonObject card = view["needs"].toArray().first().toObject();
+        QCOMPARE(card["kind"].toString(), QStringLiteral("Unsent"));
+        QCOMPARE(card["id"].toString(), QStringLiteral("qun2a"));
+        QCOMPARE(card["unsent_pane"].toString(), QStringLiteral("11111111-2222-4333-8444-555555555555"));
+        QVERIFY(card["meta"].toString().contains(QStringLiteral("pane 1111's input box")));
+        QCOMPARE(view["counts"].toObject()["unsent"].toInt(), 1);
+        // A question that fell back to you: its own card carries it.
+        it["state"] = "blocked";
+        it["blocked_kind"] = "question";
+        it["reason"] = "Which?";
+        it["unsent"] = "question";
+        it["lead_note"] = it["unsent_note"];
+        view = panelView({it}, {}, 0, QStringLiteral("claude"));
+        QCOMPARE(view["needs"].toArray().size(), 1);
+        card = view["needs"].toArray().first().toObject();
+        QCOMPARE(card["kind"].toString(), QStringLiteral("Blocked"));
+        QCOMPARE(card["unsent_pane"].toString(), QStringLiteral("11111111-2222-4333-8444-555555555555"));
+        QVERIFY(!card["unsent_note"].toString().isEmpty());
+        // Finished: nothing to look at.
+        for (const char* st : {"done", "dropped"}) {
+            it["state"] = st;
+            view = panelView({it}, {}, 0, QStringLiteral("claude"));
+            QVERIFY2(view["needs"].toArray().isEmpty(), st);
+        }
+    }
+
+    // An item with no card of its own (under agent review, or a question
+    // the lead has) still shows its unsent message, once.
+    void panelView_unsentShowsWhileReviewingOrWithLead() {
+        const QString pane = QStringLiteral("11111111-2222-4333-8444-555555555555");
+        QJsonObject reviewing{{"id", "qun4a"}, {"title", "Reviewed"}, {"state", "review"},
+                              {"agent_review", "reviewing"}, {"unsent", "feedback"},
+                              {"unsent_pane", pane}, {"unsent_note", "It may sit unsent in pane 1111's input box."}};
+        QJsonObject withLead{{"id", "qun4b"}, {"title", "Asked"}, {"state", "blocked"},
+                             {"blocked_kind", "question"}, {"reason", "Which?"},
+                             {"lead_asked", "2026-12-10T10:00:00Z"}, {"unsent", "question"},
+                             {"unsent_pane", pane}, {"unsent_note", "It may sit unsent in the lead's input box."}};
+        for (const QJsonObject& it : {reviewing, withLead}) {
+            const QJsonObject view = panelView({it}, {}, 0, QStringLiteral("claude"));
+            const QJsonArray needs = view["needs"].toArray();
+            QVERIFY2(needs.size() == 1, qPrintable(it["id"].toString()));
+            const QJsonObject card = needs.first().toObject();
+            QCOMPARE(card["kind"].toString(), QStringLiteral("Unsent"));
+            QCOMPARE(card["id"].toString(), it["id"].toString());
+            QCOMPARE(card["unsent_pane"].toString(), pane);
+            QCOMPARE(card["meta"].toString(), it["unsent_note"].toString());
+            const QJsonObject counts = view["counts"].toObject();
+            QCOMPARE(counts["unsent"].toInt(), 1);
+            QCOMPARE(counts["review"].toInt(), 0);
+            QCOMPARE(counts["blocked"].toInt(), 0);
+            QCOMPARE(counts["reviewing"].toInt(), it == reviewing ? 1 : 0);
+            QCOMPARE(counts["with_lead"].toInt(), it == withLead ? 1 : 0);
+        }
+        // Both at once: one card each, no duplicates.
+        const QJsonObject view = panelView({reviewing, withLead}, {}, 0, QStringLiteral("claude"));
+        QCOMPARE(view["needs"].toArray().size(), 2);
+        QCOMPARE(view["counts"].toObject()["unsent"].toInt(), 2);
+    }
+
+    // The fields round-trip, and a retry starts clean.
+    void unsentFieldsRoundTripAndRetryClears() {
+        QTemporaryDir dir;
+        Item it = make(QStringLiteral("qun3b"), State::Blocked);
+        it.leadAsked = QStringLiteral("2026-12-10T10:00:00Z");
+        it.leadDelivered = QStringLiteral("2026-12-10T10:00:02Z");
+        it.unsent = QStringLiteral("question");
+        it.unsentPane = QStringLiteral("11111111-2222-4333-8444-555555555555");
+        it.unsentNote = QStringLiteral("Cortland couldn't confirm …");
+        QVERIFY(saveItem(dir.path(), it));
+        const auto back = loadItem(dir.path(), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->leadDelivered, it.leadDelivered);
+        QCOMPARE(back->unsent, it.unsent);
+        QCOMPARE(back->unsentPane, it.unsentPane);
+        QCOMPARE(back->unsentNote, it.unsentNote);
+        const QJsonObject o = toJson(*back);
+        QCOMPARE(o["lead_delivered"].toString(), it.leadDelivered);
+        QCOMPARE(o["unsent"].toString(), QStringLiteral("question"));
+        QCOMPARE(o["unsent_pane"].toString(), it.unsentPane);
+        // A new question isn't delivered yet; a retry clears all of it.
+        Item asked = *back;
+        QVERIFY(apply(asked, Event::Answer));
+        QVERIFY(asked.leadDelivered.isEmpty());
+        Item retried = *back;
+        retried.state = State::Review;
+        QVERIFY(apply(retried, Event::Retry));
+        QVERIFY(retried.unsent.isEmpty() && retried.unsentPane.isEmpty() && retried.unsentNote.isEmpty());
+        QVERIFY(retried.leadDelivered.isEmpty());
     }
 
     // The Stack ready card's PR: the stack's title, each phase with its

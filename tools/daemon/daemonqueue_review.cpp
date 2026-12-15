@@ -715,10 +715,14 @@ void DaemonServer::queueRouteQuestion(const QString& root, queue::Item& item, co
     const QString askPane = queue::leadOf(item);
     // The lead's turn: no card, no notification; the item says so.
     item.leadAsked = now();
+    item.leadDelivered.clear();
     queue::saveItem(qdir, item);
     QList<QPair<QString, QString>> attrs{{QStringLiteral("queue"), item.id}, {QStringLiteral("kind"), QStringLiteral("question")}};
     if (!item.task.isEmpty()) attrs.prepend({QStringLiteral("task"), item.task});
-    deliverMail(askPane, agentmail::wrap(senderLabel(workerPane), queue::leadQuestion(item, question), attrs));
+    // Typed in once the lead is at its prompt with nothing in its input box;
+    // until its agent takes it, the item says it's on its way (lead_delivered).
+    deliverMail(askPane, agentmail::wrap(senderLabel(workerPane), queue::leadQuestion(item, question), attrs),
+                {root, item.id, QStringLiteral("question"), item.leadAsked});
     if (m_tasks.contains(item.task))
         logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QStringLiteral("lead"), QStringLiteral("note"),
                   QStringLiteral("The question went to the stack's lead (pane %1) first.").arg(shortIdOf(askPane)));
@@ -930,6 +934,7 @@ void DaemonServer::queueLeadFallback(const QString& root, queue::Item& item, con
                                      const QString& by, const QString& text) {
     const QString qdir = queue::queueDir(root);
     item.leadAsked.clear();
+    item.leadDelivered.clear();
     item.leadNote = note;
     queue::saveItem(qdir, item);
     appendAnswer(qdir, item.id,
@@ -1018,7 +1023,8 @@ void DaemonServer::queueLeadReplyIn(IpcConnection* conn, const QString& action, 
     // As the person's answer box sends it: to the worker's input, logged, and
     // the item running again.
     deliverMail(pane, agentmail::wrap(QStringLiteral("lead"), text,
-                                      {{QStringLiteral("task"), t.id}, {QStringLiteral("kind"), QStringLiteral("answer")}}));
+                                      {{QStringLiteral("task"), t.id}, {QStringLiteral("kind"), QStringLiteral("answer")}}),
+                {root, id, QStringLiteral("answer"), {}});
     logToTask(t, QStringLiteral("lead"), w ? taskboard::label(*w) : QStringLiteral("worker"), QStringLiteral("answer"), text);
     appendAnswer(qdir, id,
                  {{QStringLiteral("by"), QStringLiteral("lead")}, {QStringLiteral("kind"), QStringLiteral("answer")},

@@ -370,7 +370,18 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
                     {QStringLiteral("sessionId"), sessionId},
                     {QStringLiteral("paneId"), pid},
                     {QStringLiteral("agentState"), s->agentStateJson()}});
-    // Mail held while no agent ran here goes now that one does.
+    // No agent any more (its program ended): whatever its box held went with it.
+    if (s->agent->state() == AgentStateDetector::Idle) s->inputDraft = false;
+    // Mail Cortland just pressed Enter on: the agent starting its turn is
+    // what says it was sent. Noted now, as the turn may be over by the
+    // outbox's next look.
+    if (auto box = m_outbox.find(pid); box != m_outbox.end() && !box->isEmpty()) {
+        OutMail& head = box->first();
+        if (head.stage == OutMail::Entered && head.sessionId == sessionId &&
+            s->agent->state() == AgentStateDetector::Working)
+            head.started = true;
+    }
+    // Mail held while no agent ran here, or while it was busy, goes now.
     // Deferred: delivery feeds the detector, which must not re-enter here.
     if (s->agent->state() != AgentStateDetector::Idle && m_outbox.contains(pid)) {
         QTimer::singleShot(0, this, [this, pid] { flushOutbox(pid); });
@@ -1544,6 +1555,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         const QByteArray bytes = action == QLatin1String("pane_run")
                                      ? headlessvt::encodePaste(text, s->pasteMode.enabled())
                                      : text.toUtf8();
+        // Text typed into its box: agent mail never joins it (agentmail.h).
+        s->inputDraft = agentmail::inputLeavesDraft(bytes, s->inputDraft);
         if (s->agent && !bytes.isEmpty()) s->agent->handleInput(bytes);
         if (!bytes.isEmpty()) s->pty->write(bytes);
         if (action == QLatin1String("pane_send_text")) {
@@ -1554,6 +1567,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         const QString sid = s->id;
         QTimer::singleShot(150, this, [this, cptr, sid] {
             if (DaemonSession* target = m_sessions.value(sid, nullptr); target && !target->exited && target->pty) {
+                target->inputDraft = agentmail::inputLeavesDraft(QByteArrayLiteral("\r"), target->inputDraft);
                 if (target->agent) target->agent->handleInput(QByteArrayLiteral("\r"));
                 target->pty->write(QByteArrayLiteral("\r"));
             }
@@ -1577,8 +1591,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             conn->reply(ipcFail(QStringLiteral("Unsupported key: %1").arg(key)));
             return;
         }
+        const bool hadDraft = s->inputDraft;
+        s->inputDraft = agentmail::inputLeavesDraft(bytes, s->inputDraft);
         if (s->agent) s->agent->handleInput(bytes);
         s->pty->write(bytes);
+        if (hadDraft && !s->inputDraft) scheduleFlush(paneId, 0);  // its box cleared: held mail can go
         conn->reply(ipcOk());
         return;
     }
@@ -1822,7 +1839,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_proposal_change"), QStringLiteral("queue_proposal_discard"),
         QStringLiteral("queue_ask_agent"), QStringLiteral("queue_draft"), QStringLiteral("queue_resume"),
         QStringLiteral("queue_set_lead"), QStringLiteral("queue_lead_panes"), QStringLiteral("queue_recheck"),
-        QStringLiteral("queue_update_base"), QStringLiteral("queue_unready"),
+        QStringLiteral("queue_update_base"), QStringLiteral("queue_unready"), QStringLiteral("queue_unsent_clear"),
     };
     if (kQueueActions.contains(action)) {
         handleQueue(conn, action, req, callerPaneId, callerSession);

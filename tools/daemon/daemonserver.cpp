@@ -1,4 +1,6 @@
 #include "daemonserver.h"
+
+#include "agentmail.h"
 #include "shellintegration.h"
 
 #include "agentstate.h"
@@ -428,6 +430,8 @@ QJsonObject DaemonSession::agentStateJson() const {
         obj[QStringLiteral("hookAuthoritative")] = false;
     }
     obj[QStringLiteral("staleHelper")] = staleHelper;
+    // Survives a takeover: mail must not land on text nobody sent.
+    if (inputDraft) obj[QStringLiteral("inputDraft")] = true;
     if (!name().isEmpty()) obj[QStringLiteral("name")] = name();
     if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
     if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
@@ -448,6 +452,7 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
         }
     }
     staleHelper = obj.value(QStringLiteral("staleHelper")).toBool(false);
+    if (obj.value(QStringLiteral("inputDraft")).toBool()) inputDraft = true;
     if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
     if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
     if (obj.contains(QStringLiteral("tabTitle")))
@@ -1419,6 +1424,7 @@ void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) 
     if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) {
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         s->lastUserInputMs = nowMs;
+        s->inputDraft = agentmail::inputLeavesDraft(payload, s->inputDraft);
         if (s->agent) s->agent->handleInput(payload);
         s->pty->write(payload);
         if (PtyAttachment* att = s->findAttachment(client)) {
@@ -1598,7 +1604,14 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         if (!s->meta.isEmpty()) sObj[QStringLiteral("meta")] = s->meta;
         if (s->paneless) sObj[QStringLiteral("paneless")] = true;
         if (!s->sizeOwnerWindowToken.isEmpty()) sObj[QStringLiteral("sizeOwnerWindowToken")] = s->sizeOwnerWindowToken;
-        sObj[QStringLiteral("agentState")] = s->agentStateJson();
+        QJsonObject agentState = s->agentStateJson();
+        // Mail typed there and not yet taken may sit in its input box: the
+        // next cortlandd holds the pane's mail from the start, before any key
+        // the person presses can clear it.
+        if (const auto mail = m_outbox.constFind(s->paneId());
+            mail != m_outbox.cend() && !mail->isEmpty() && mail->first().stage != OutMail::Queued)
+            agentState[QStringLiteral("inputDraft")] = true;
+        sObj[QStringLiteral("agentState")] = agentState;
 
         const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);
         if (!writeAllFd(hfd, sFrame.constData(), sFrame.size(), 5000)) {
@@ -1700,6 +1713,7 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     s->replay.append(data);
     s->pasteMode.feed(data);
     s->totalOutputBytes += quint64(data.size());
+    s->lastOutputMs = QDateTime::currentMSecsSinceEpoch();
     for (const StreamScanner::Event& ev : s->scanner.feed(data)) {
         if (ev.kind == StreamScanner::Event::AgentToken && s->agent) s->agent->handleToken(ev.value);
     }

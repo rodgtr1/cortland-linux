@@ -1293,16 +1293,21 @@ Rectangle {
                             color: view.cCard
                             border.width: 1
                             border.color: view.selected === n.id ? t : view.cLine
+                            // Cortland's unsent message on an item that is also under
+                            // agent review or with the lead: its role is review or
+                            // blocked, but it's the Unsent card, so the drawer and no
+                            // review/blocked/stale actions.
+                            readonly property bool unsent: n.kind === "Unsent"
                             // A review card opens the review box; the rest, the drawer.
                             function open() {
                                 if (n.role === "stack_ready" || n.role === "stack_held") return
-                                if (n.role === "review") view.openReview(n.id)
+                                if (n.role === "review" && !unsent) view.openReview(n.id)
                                 else view.select(n.id)
                             }
                             objectName: "queueNeedsCard:" + n.id
                             // Anywhere on a review card (its buttons keep their own taps).
-                            HoverHandler { enabled: card.n.role === "review"; cursorShape: Qt.PointingHandCursor }
-                            Tap { enabled: card.n.role === "review"; onTapped: card.open() }
+                            HoverHandler { enabled: card.n.role === "review" && !card.unsent; cursorShape: Qt.PointingHandCursor }
+                            Tap { enabled: card.n.role === "review" && !card.unsent; onTapped: card.open() }
                             Column {
                                 id: cardCol
                                 x: view.px(view.narrow ? 14 : 18)
@@ -1705,7 +1710,7 @@ Rectangle {
                                     }
                                     QueueButton {
                                         qv: view
-                                        visible: card.n.role === "review"
+                                        visible: card.n.role === "review" && !card.unsent
                                         objectName: "queueNeedsAccept:" + card.n.id
                                         // Filled unless the reviewer said otherwise.
                                         readonly property string v: card.n.verdict || ""
@@ -1715,7 +1720,7 @@ Rectangle {
                                     }
                                     QueueButton {
                                         qv: view
-                                        visible: card.n.role === "review"
+                                        visible: card.n.role === "review" && !card.unsent
                                         objectName: "queueNeedsSendBack:" + card.n.id
                                         text: qsTr("Send back"); size: 32
                                         primary: card.n.verdict === "send_back"; fill: view.cDanger
@@ -1723,19 +1728,22 @@ Rectangle {
                                     }
                                     QueueButton {
                                         qv: view
-                                        visible: card.n.role === "review" && !!card.n.worktree
+                                        visible: card.n.role === "review" && !card.unsent && !!card.n.worktree
+                                        objectName: "queueNeedsDiff:" + card.n.id
                                         text: qsTr("Diff"); size: 32
                                         onClicked: view.openItemDiff(card.n)
                                     }
                                     QueueButton {
                                         qv: view
-                                        visible: card.n.role === "blocked"
+                                        visible: card.n.role === "blocked" && !card.unsent
+                                        objectName: "queueNeedsAnswer:" + card.n.id
                                         text: qsTr("Answer…"); primary: true; fill: view.cBlocked; size: 32
                                         onClicked: { view.select(card.n.id); drawer.focusAnswer() }
                                     }
                                     QueueButton {
                                         qv: view
-                                        visible: card.n.role === "stale"
+                                        visible: card.n.role === "stale" && !card.unsent
+                                        objectName: "queueNeedsRetry:" + card.n.id
                                         text: qsTr("Retry"); primary: true; fill: view.cBlocked; size: 32
                                         onClicked: view.act("queue_retry", card.n.id)
                                     }

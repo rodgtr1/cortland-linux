@@ -1181,8 +1181,16 @@ questions; the reviewer checks the work.
   item has a lead whose pane is open and runs an agent. It's typed into the
   lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`
   with the item, the spec's title, the whole question, and how to reply. The
-  item is blocked and says "Blocked · asked the lead": no Needs you card, no
-  notification (you can still answer it from the drawer first). Prompts in
+  item is blocked and says "Blocked · on its way to the lead" until the
+  lead's agent takes it (it starts its turn on it: `lead_delivered`), then
+  "Blocked · asked the lead": no Needs you card, no notification (you can
+  still answer it from the drawer first). It's typed only while the lead's
+  agent sits at its prompt with nothing in its input box, never over text you
+  typed there and never into a busy agent (see docs/cortlandd.md, "Outbox
+  delivery"). If it waits 20 s on you (your unsent text in that box, your
+  typing, a prompt there) or Cortland can't confirm the lead took it, it
+  comes to you at once with why ("Not sent to the lead (pane …): …", or
+  "Cortland couldn't confirm the question to the lead was sent: …"). Prompts in
   the worker's pane, sandbox denials ("sandbox denied: …" questions too) and
   usage limits are always yours.
 - **Its reply,** from the lead's own pane only (the item's recorded lead; its
@@ -1201,6 +1209,17 @@ questions; the reviewer checks the work.
   have its conversation": Cortland can't tell which leads), when its pane closes before it answers, or when it doesn't answer
   within `[queue] lead_timeout` (default `10m`: "The lead didn't answer within
   10m"). Once it's yours the lead can't answer it any more.
+- **Unsent messages:** a message Cortland types into an agent's pane for an
+  item (the question to its lead, the lead's or your answer to the worker,
+  Send back's feedback, the notice that a proposal was added) that it can't
+  confirm was sent may sit in that pane's input box. The item records it
+  (`unsent`: which message, `unsent_pane`, `unsent_note`: why) and shows a
+  Needs you card, "Unsent", naming the item and the pane, with Go to pane.
+  Cortland sends nothing more to that pane and never presses Enter on what's
+  there; once you've sent or cleared it there, "Its input box is empty"
+  (`queue_unsent_clear`) clears the note and lets mail go to that pane again.
+  Feedback or an answer that waits 20 s on you shows the same card ("Waiting
+  to type …"), which goes once it's typed.
 - **Logged and shown:** every answer, escalation and fallback goes in the
   task file and in `.cortland/queue/reports/<id>.answers.json` (`queue
   show`'s `answers`: `{by, kind, text, question, at}`); a retry starts the

@@ -4,6 +4,7 @@
 #include "turnsnapshots.h"
 
 #include "agentmail.h"
+#include "queue.h"
 #include "agytrust.h"
 #include "agentstate.h"
 #include "config.h"
@@ -543,54 +544,260 @@ QString DaemonServer::closeBlocker(const taskboard::Worker& w) const {
 
 // --- Agent mail outbox & child events ---------------------------------------
 
-void DaemonServer::deliverMail(const QString& paneId, const QString& envelope) {
-    m_outbox[paneId] << envelope;
+// Mail is typed into the receiving agent's input box, which is the person's
+// too. So it is never typed while anything else may be there (the person's
+// unsent text, or earlier mail nobody confirmed), while someone types, at a
+// prompt typed text would answer, or into anything but an agent. It goes as
+// one paste; Enter follows only once the pane has shown it and nothing has
+// changed since (the same session, the same agent state, no typing), and it
+// counts as sent only when the agent starts its turn. Nothing is retried:
+// mail Cortland can't confirm is left where it is and its queue item says so
+// (unsent), naming the pane, for the person to look at.
+namespace {
+constexpr int kMailPollMs = 50;       // while a paste or an Enter is checked
+constexpr int kMailWaitMs = 500;      // while mail waits for the pane
+constexpr int kMailShowMs = 3000;     // a paste must show by then
+constexpr int kMailQuietMs = 120;     // and the pane go quiet after it
+}  // namespace
+
+void DaemonServer::deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag) {
+    OutMail m;
+    m.envelope = envelope;
+    m.tag = tag;
+    m_outbox[paneId] << m;
     flushOutbox(paneId);
+}
+
+void DaemonServer::scheduleFlush(const QString& paneId, int ms) {
+    if (m_flushing.contains(paneId)) return;
+    m_flushing.insert(paneId);
+    QTimer::singleShot(ms, this, [this, paneId] {
+        m_flushing.remove(paneId);
+        flushOutbox(paneId);
+    });
+}
+
+DaemonServer::MailTag DaemonServer::workerMailTag(const QString& paneId, const QString& kind) {
+    const QString root = queueRootOf(m_parentOf.value(paneId));
+    if (root.isEmpty()) return {};
+    taskboard::Worker* w = nullptr;
+    if (!taskOfWorker(paneId, &w) || !w || !queue::isItemId(w->role)) return {};
+    return {root, w->role, kind, {}};
+}
+
+bool DaemonServer::mailStillWanted(const QString& paneId, const MailTag& tag) const {
+    if (tag.kind != QLatin1String("question") || tag.root.isEmpty()) return true;
+    // A question the lead no longer has (answered, yours, asked again, or
+    // the lead moved): typing it now would only ask a stale question.
+    const std::optional<queue::Item> it = queue::loadItem(queue::queueDir(tag.root), tag.item);
+    return it && it->state == queue::State::Blocked && it->leadAsked == tag.stamp && queue::leadOf(*it) == paneId;
 }
 
 void DaemonServer::flushOutbox(const QString& paneId) {
     if (m_flushing.contains(paneId)) return;
+    auto box = m_outbox.find(paneId);
+    if (box == m_outbox.end()) return;
+    if (box->isEmpty()) {
+        m_outbox.erase(box);
+        return;
+    }
     DaemonSession* s = findSessionByPaneId(paneId);
-    if (!s || s->exited || !s->pty) {
-        m_outbox.remove(paneId);  // nobody left to read it
-        return;
-    }
-    // Mail is typed into the pane, so only an agent may receive it: into a
-    // shell, python or psql it would run line by line. It stays queued, and
-    // goes when the detector sees an agent there (onSessionAgentStateChanged).
-    if (!s->runsAgent()) {
-        if (m_outbox.value(paneId).isEmpty()) m_outbox.remove(paneId);
-        return;
-    }
-    QStringList& queue = m_outbox[paneId];
-    if (queue.isEmpty()) {
-        m_outbox.remove(paneId);
-        return;
-    }
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    const bool typing = (s->lastUserInputMs > 0 && (nowMs - s->lastUserInputMs) < 1500);
-    if (!typing) {
-        const QString msg = queue.takeFirst();
-        const QByteArray bytes = msg.toUtf8();
-        if (s->agent) s->agent->handleInput(bytes);
-        s->pty->write(bytes);
-        const QString sid = s->id;
-        QTimer::singleShot(150, this, [this, sid] {
-            if (DaemonSession* target = m_sessions.value(sid, nullptr); target && !target->exited && target->pty) {
-                if (target->agent) target->agent->handleInput(QByteArrayLiteral("\r"));
-                target->pty->write(QByteArrayLiteral("\r"));
-            }
-        });
-    }
-    if (queue.isEmpty() && !typing) {
-        m_outbox.remove(paneId);
+    if (!s || s->exited || !s->pty) {
+        // Nobody left to read it. Mail already in the box went with the pane.
+        const QList<OutMail> gone = m_outbox.take(paneId);
+        for (const OutMail& m : gone)
+            if (m.stage != OutMail::Queued) mailOutcome(paneId, m.tag, MailOutcome::Unconfirmed, QStringLiteral("its pane closed"));
         return;
     }
-    m_flushing.insert(paneId);
-    QTimer::singleShot(typing ? 500 : 800, this, [this, paneId] {
-        m_flushing.remove(paneId);
-        flushOutbox(paneId);
-    });
+    OutMail& m = box->first();
+    auto finish = [&](MailOutcome outcome, const QString& why) {
+        const MailTag tag = m.tag;
+        box->removeFirst();
+        if (box->isEmpty()) m_outbox.erase(box);
+        mailOutcome(paneId, tag, outcome, why);
+        // The next one waits for the agent to be back at its prompt.
+        if (m_outbox.contains(paneId)) scheduleFlush(paneId, kMailWaitMs);
+    };
+    auto leftInBox = [&](const QString& why) {
+        // It may sit in the input box, which counts as holding a draft from
+        // the paste on: later mail never lands on it, and the person's keys
+        // there say what it holds now (Ctrl-C cleared it, Enter sent it). A
+        // box that isn't an agent's any more holds none.
+        if (!s->runsAgent()) s->inputDraft = false;
+        finish(MailOutcome::Unconfirmed, why);
+    };
+    const QString state = s->agent ? s->agent->stateName() : QStringLiteral("idle");
+
+    if (m.stage == OutMail::Queued) {
+        if (!mailStillWanted(paneId, m.tag)) {
+            box->removeFirst();
+            if (box->isEmpty()) m_outbox.erase(box);
+            else scheduleFlush(paneId, 0);
+            return;
+        }
+        agentmail::MailGate gate;
+        gate.agent = s->runsAgent();
+        gate.state = state;
+        gate.hookAuthoritative = s->agent && s->agent->hookAuthoritative();
+        gate.draft = s->inputDraft;
+        gate.msSinceInput = s->lastUserInputMs > 0 ? nowMs - s->lastUserInputMs : -1;
+        if (gate.agent && state == QLatin1String("ready")) {
+            const QString screen = headlessvt::readVisible(s->replay.snapshot(), s->lastCols, s->lastRows).toLower();
+            gate.promptOnScreen = !AgentStateDetector::promptMarkers(screen, true).isEmpty();
+        }
+        const agentmail::MailHold hold = agentmail::mailHold(gate);
+        if (!hold.why.isEmpty()) {
+            // (Reported once: the Queue's note stays until it's typed.)
+            if (m.heldSinceMs == 0 || m.held != hold.why) {
+                m.heldSinceMs = nowMs;
+                m.held = hold.why;
+            }
+            // Waiting on the person: the Queue says so, once, and a question
+            // goes to the person rather than wait on them for its lead.
+            if (hold.human && !m.heldReported && nowMs - m.heldSinceMs >= m_mailHumanMs && !m.tag.root.isEmpty()) {
+                m.heldReported = true;
+                if (m.tag.kind == QLatin1String("question")) {
+                    finish(MailOutcome::Held, hold.why);
+                    return;
+                }
+                mailOutcome(paneId, m.tag, MailOutcome::Held, hold.why);
+            }
+            // No agent there: it goes when the detector sees one
+            // (onSessionAgentStateChanged). Anything else: look again soon.
+            if (gate.agent) scheduleFlush(paneId, kMailWaitMs);
+            else if (m.tag.kind == QLatin1String("question")) scheduleFlush(paneId, kMailWaitMs);
+            return;
+        }
+        if (m.heldReported) mailOutcome(paneId, m.tag, MailOutcome::Delivering, {});
+        // Straight to the pty, not through the detector: its answer-key rule
+        // would take Cortland's own Enter for the agent starting its turn.
+        const QByteArray bytes = agentmail::pasteBytes(m.envelope, agentmail::bracketedPasteOn(s->replay.snapshot()));
+        s->pty->write(bytes);
+        s->inputDraft = true;  // its text is in the box until the agent takes it
+        m.stage = OutMail::Pasted;
+        m.sessionId = s->id;
+        m.stageMs = nowMs;
+        m.outputAt = s->totalOutputBytes;
+        scheduleFlush(paneId, kMailPollMs);
+        return;
+    }
+
+    if (m.stage == OutMail::Pasted) {
+        if (s->id != m.sessionId) {
+            // The session it was typed into is gone, and the text with it:
+            // nothing was sent, so it waits for the new one.
+            m.stage = OutMail::Queued;
+            m.heldSinceMs = 0;
+            scheduleFlush(paneId, kMailWaitMs);
+            return;
+        }
+        if (s->lastUserInputMs >= m.stageMs)
+            return leftInBox(QStringLiteral("someone typed in the pane while Cortland typed the message, so it didn't press Enter"));
+        if (!s->runsAgent() || (s->agent && s->agent->changedAt().toMSecsSinceEpoch() > m.stageMs))
+            return leftInBox(QStringLiteral("the agent changed state before Cortland pressed Enter"));
+        if (!mailStillWanted(paneId, m.tag))
+            return leftInBox(QStringLiteral("the question was settled before Cortland pressed Enter"));
+        const bool shown = s->totalOutputBytes > m.outputAt;
+        if (!shown || nowMs - s->lastOutputMs < kMailQuietMs) {
+            if (nowMs - m.stageMs >= kMailShowMs)
+                return leftInBox(QStringLiteral("the pane didn't show the message, so Cortland didn't press Enter"));
+            scheduleFlush(paneId, kMailPollMs);
+            return;
+        }
+        s->pty->write(QByteArrayLiteral("\r"));
+        m.stage = OutMail::Entered;
+        m.stageMs = QDateTime::currentMSecsSinceEpoch();
+        scheduleFlush(paneId, kMailPollMs);
+        return;
+    }
+
+    // Entered: sent once the agent starts its turn, and not before.
+    const bool started = s->id == m.sessionId &&
+                         (m.started || (s->agent && s->agent->state() == AgentStateDetector::Working &&
+                                        s->agent->changedAt().toMSecsSinceEpoch() >= m.stageMs));
+    if (started) {
+        // Taken with its turn: the box is empty again, unless the person
+        // typed there since Cortland's Enter.
+        if (s->lastUserInputMs < m.stageMs) s->inputDraft = false;
+        return finish(MailOutcome::Confirmed, {});
+    }
+    if (s->id != m.sessionId) return finish(MailOutcome::Unconfirmed, QStringLiteral("the pane restarted"));
+    if (s->lastUserInputMs >= m.stageMs)
+        return leftInBox(QStringLiteral("someone typed in the pane before the agent took the message"));
+    if (!s->runsAgent()) return leftInBox(QStringLiteral("the agent stopped before it took the message"));
+    if (nowMs - m.stageMs >= m_mailConfirmMs)
+        return leftInBox(QStringLiteral("the agent didn't start on it after Enter"));
+    scheduleFlush(paneId, kMailPollMs);
+}
+
+void DaemonServer::mailOutcome(const QString& paneId, const MailTag& tag, MailOutcome outcome, const QString& why) {
+    if (outcome != MailOutcome::Confirmed)
+        logMessage(QStringLiteral("cortlandd"), QStringLiteral("agent mail to pane %1%2: %3")
+                                                    .arg(shortIdOf(paneId),
+                                                         tag.item.isEmpty() ? QString() : QStringLiteral(" (") + tag.item + QLatin1Char(')'),
+                                                         outcome == MailOutcome::Delivering ? QStringLiteral("typed now") : why));
+    if (tag.root.isEmpty() || tag.item.isEmpty()) return;
+    const QString qdir = queue::queueDir(tag.root);
+    std::optional<queue::Item> it = queue::loadItem(qdir, tag.item);
+    if (!it) return;
+    const bool question = tag.kind == QLatin1String("question");
+    const bool asked = question && it->state == queue::State::Blocked && it->leadAsked == tag.stamp &&
+                       queue::leadOf(*it) == paneId;
+    const QString pane = QStringLiteral("pane %1").arg(shortIdOf(paneId));
+    const QString what = question                                   ? QStringLiteral("question to the lead")
+                         : tag.kind == QLatin1String("answer")      ? QStringLiteral("lead's answer to the worker")
+                         : tag.kind == QLatin1String("feedback")    ? QStringLiteral("feedback to the worker")
+                         : tag.kind == QLatin1String("proposal")    ? QStringLiteral("message to the planning agent")
+                                                                    : QStringLiteral("message");
+    switch (outcome) {
+    case MailOutcome::Confirmed:
+    case MailOutcome::Delivering: {
+        bool changed = false;
+        if (outcome == MailOutcome::Confirmed && asked && it->leadDelivered.isEmpty()) {
+            it->leadDelivered = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+            changed = true;
+        }
+        // It waited on the person; it's typed now, so the Queue's note is over.
+        if (it->unsent == tag.kind && it->unsentPane == paneId && it->unsentNote.startsWith(QStringLiteral("Waiting"))) {
+            it->unsent.clear();
+            it->unsentPane.clear();
+            it->unsentNote.clear();
+            changed = true;
+        }
+        if (!changed) return;
+        queue::saveItem(qdir, *it);
+        queueChanged(tag.root);
+        return;
+    }
+    case MailOutcome::Held:
+        if (asked) {
+            queueLeadFallback(tag.root, *it,
+                              QStringLiteral("Not sent to the lead (%1): %2").arg(pane, why), QStringLiteral("fallback"),
+                              QStringLiteral("Cortland"));
+            return;
+        }
+        if (question) return;
+        it->unsent = tag.kind;
+        it->unsentPane = paneId;
+        it->unsentNote = QStringLiteral("Waiting to type the %1 into %2: %3.").arg(what, pane, why);
+        queue::saveItem(qdir, *it);
+        queueNeedsYou(tag.root, *it, paneId, QStringLiteral("unsent"), it->unsentNote);
+        return;
+    case MailOutcome::Unconfirmed:
+        it->unsent = tag.kind;
+        it->unsentPane = paneId;
+        it->unsentNote = QStringLiteral("Cortland couldn't confirm the %1 was sent: %2. It may sit unsent in %3's input "
+                                        "box: go to the pane, then send or clear it there.")
+                             .arg(what, why, pane);
+        queue::saveItem(qdir, *it);
+        if (asked) {
+            queueLeadFallback(tag.root, *it, it->unsentNote, QStringLiteral("fallback"), QStringLiteral("Cortland"));
+            return;
+        }
+        queueNeedsYou(tag.root, *it, paneId, QStringLiteral("unsent"), it->unsentNote);
+        return;
+    }
 }
 
 void DaemonServer::workerEvent(const QString& childId, QJsonObject event) {
@@ -1147,7 +1354,8 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
     taskboard::Task* task = fromTask ? fromTask : toTask;
     QString label = findSessionByPaneId(sender) ? senderLabel(sender) : QStringLiteral("outside Cortland");
     if (task && !sender.isEmpty() && sender == task->leadPane) label = task->id + QStringLiteral(" lead");
-    deliverMail(paneId, agentmail::wrap(label, text, {{QStringLiteral("task"), task ? task->id : QString()}}));
+    deliverMail(paneId, agentmail::wrap(label, text, {{QStringLiteral("task"), task ? task->id : QString()}}),
+                workerMailTag(paneId, QStringLiteral("answer")));
     if (task) {
         const QString to = (toWorker && toTask == task) ? taskboard::label(*toWorker)
                            : (paneId == task->leadPane) ? QStringLiteral("lead")
@@ -1929,7 +2137,20 @@ QJsonObject DaemonServer::serializeHandoffState() const {
 
     QJsonObject outbox;
     for (auto it = m_outbox.cbegin(); it != m_outbox.cend(); ++it) {
-        outbox[it.key()] = QJsonArray::fromStringList(it.value());
+        QJsonArray mails;
+        for (const OutMail& m : it.value()) {
+            QJsonObject o{{QStringLiteral("envelope"), m.envelope}};
+            if (!m.tag.root.isEmpty()) {
+                o[QStringLiteral("root")] = m.tag.root;
+                o[QStringLiteral("item")] = m.tag.item;
+                o[QStringLiteral("kind")] = m.tag.kind;
+                if (!m.tag.stamp.isEmpty()) o[QStringLiteral("stamp")] = m.tag.stamp;
+            }
+            // Typed, but not confirmed: the next cortlandd never presses Enter on it.
+            if (m.stage != OutMail::Queued) o[QStringLiteral("typed")] = true;
+            mails.append(o);
+        }
+        outbox[it.key()] = mails;
     }
     obj[QStringLiteral("outbox")] = outbox;
     if (const QJsonObject checks = serializeChecks(); !checks.isEmpty()) obj[QStringLiteral("checks")] = checks;
@@ -1989,11 +2210,35 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
     if (!onlyIfEmpty && state.value(QStringLiteral("outbox")).isObject()) {
         const QJsonObject ob = state.value(QStringLiteral("outbox")).toObject();
         for (auto it = ob.constBegin(); it != ob.constEnd(); ++it) {
-            QStringList msgs;
-            for (const QJsonValue& mv : it.value().toArray()) msgs << mv.toString();
-            if (!msgs.isEmpty()) {
-                m_outbox.insert(it.key(), msgs);
-                flushOutbox(it.key());
+            const QString pane = it.key();
+            QList<OutMail> mails;
+            for (const QJsonValue& mv : it.value().toArray()) {
+                OutMail m;
+                if (mv.isString()) {
+                    m.envelope = mv.toString();  // an older cortlandd's: untagged
+                } else {
+                    const QJsonObject o = mv.toObject();
+                    m.envelope = o.value(QStringLiteral("envelope")).toString();
+                    m.tag = {o.value(QStringLiteral("root")).toString(), o.value(QStringLiteral("item")).toString(),
+                             o.value(QStringLiteral("kind")).toString(), o.value(QStringLiteral("stamp")).toString()};
+                    if (o.value(QStringLiteral("typed")).toBool()) {
+                        // The old cortlandd typed it and never saw it taken: it
+                        // may sit in the input box. Never Enter, never again.
+                        // (The pane's session came over marked as holding a
+                        // draft: the handoff carries it.)
+                        const MailTag tag = m.tag;
+                        QTimer::singleShot(0, this, [this, pane, tag] {
+                            mailOutcome(pane, tag, MailOutcome::Unconfirmed,
+                                        QStringLiteral("Cortland restarted before the agent took it"));
+                        });
+                        continue;
+                    }
+                }
+                if (!m.envelope.isEmpty()) mails << m;
+            }
+            if (!mails.isEmpty()) {
+                m_outbox.insert(pane, mails);
+                flushOutbox(pane);
             }
         }
     }

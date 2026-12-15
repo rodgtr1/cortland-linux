@@ -1201,6 +1201,78 @@ private slots:
         QVERIFY(big.endsWith("cut at 16000 characters]"));
     }
 
+    // Mail is typed into the agent's own input box, which is the person's
+    // too: what the person typed decides whether something unsent sits there.
+    void agentMailTracksUnsentInput() {
+        QVERIFY(!agentmail::inputLeavesDraft("", false));
+        QVERIFY(agentmail::inputLeavesDraft("", true));
+        QVERIFY(agentmail::inputLeavesDraft("half a thought", false));
+        QVERIFY(!agentmail::inputLeavesDraft("sent it\r", false));
+        QVERIFY(agentmail::inputLeavesDraft("sent\rand more", false));
+        // Ctrl-C and Ctrl-U clear the box; Backspace can't be told apart from editing.
+        QVERIFY(!agentmail::inputLeavesDraft("x\x03", false));
+        QVERIFY(!agentmail::inputLeavesDraft("x\x15", false));
+        QVERIFY(agentmail::inputLeavesDraft("\x7f", true));
+        // Arrows, focus reports and mouse wheel leave it as it was.
+        QVERIFY(!agentmail::inputLeavesDraft("\x1b[A\x1b[B\x1b[I\x1b[O\x1bOP", false));
+        QVERIFY(agentmail::inputLeavesDraft("\x1b[A\x1b[<64;10;5M", true));
+        // A paste is text, and Enter inside it is a newline, not a send.
+        QVERIFY(agentmail::inputLeavesDraft("\x1b[200~line one\rline two\x1b[201~", false));
+        QVERIFY(!agentmail::inputLeavesDraft("\x1b[200~pasted\x1b[201~\r", false));
+    }
+
+    // When mail may be typed into a pane, and whether it waits on the
+    // person or on the agent.
+    void agentMailWaitsForAnEmptyPrompt() {
+        agentmail::MailGate g;
+        g.agent = true;
+        g.state = "done";
+        g.hookAuthoritative = true;
+        QVERIFY(agentmail::mailHold(g).why.isEmpty());
+        // Not an agent (a shell, python): never typed there.
+        g.agent = false;
+        QVERIFY(!agentmail::mailHold(g).why.isEmpty());
+        QVERIFY(!agentmail::mailHold(g).human);
+        g.agent = true;
+        // Busy: it waits for the turn to end (the agent, not the person).
+        g.state = "working";
+        QVERIFY(agentmail::mailHold(g).why.contains("busy"));
+        QVERIFY(!agentmail::mailHold(g).human);
+        // Ready from a hook with nothing on screen: an idle notice, at its prompt.
+        g.state = "ready";
+        QVERIFY(agentmail::mailHold(g).why.isEmpty());
+        // A permission prompt or menu on screen: typed text would answer it.
+        g.promptOnScreen = true;
+        QVERIFY(agentmail::mailHold(g).human);
+        g.promptOnScreen = false;
+        g.hookAuthoritative = false;
+        QVERIFY(agentmail::mailHold(g).human);
+        g.hookAuthoritative = true;
+        g.state = "done";
+        // The person's unsent text, or their typing: never typed over.
+        g.draft = true;
+        QVERIFY(agentmail::mailHold(g).human);
+        QVERIFY(agentmail::mailHold(g).why.contains("input box"));
+        g.draft = false;
+        g.msSinceInput = 300;
+        QVERIFY(agentmail::mailHold(g).human);
+        g.msSinceInput = 5000;
+        QVERIFY(agentmail::mailHold(g).why.isEmpty());
+    }
+
+    void agentMailPastesWhenAsked() {
+        const QString env = agentmail::wrap("w", "line one\nline two");
+        QCOMPARE(agentmail::pasteBytes(env, false), env.toUtf8());
+        const QByteArray b = agentmail::pasteBytes(env, true);
+        QVERIFY(b.startsWith("\x1b[200~"));
+        QVERIFY(b.endsWith("\x1b[201~"));
+        QVERIFY(!b.contains('\r'));
+        QVERIFY(!agentmail::bracketedPasteOn("plain output"));
+        QVERIFY(agentmail::bracketedPasteOn("x\x1b[?2004hprompt"));
+        QVERIFY(!agentmail::bracketedPasteOn("x\x1b[?2004hrun\x1b[?2004l"));
+        QVERIFY(agentmail::bracketedPasteOn("\x1b[?2004l\x1b[?2004h"));
+    }
+
     void agentMailExitReports() {
         const QString screen = "$ bun test\n\n ok one\n 95 pass\n 0 fail\nRan 95 tests across 5 files.\n\n\n";
         QCOMPARE(agentmail::lastLines(screen), QString("95 pass \u00b7 0 fail \u00b7 Ran 95 tests across 5 files."));
@@ -12506,6 +12578,7 @@ private slots:
         QVariantMap asked = blocked;
         asked["status"] = "Blocked · asked the lead";
         asked["lead_asked"] = "2026-12-10T10:00:00Z";
+        asked["lead_delivered"] = "2026-12-10T10:00:02Z";
         QVariantMap escalated = blocked;
         escalated["status"] = "Blocked · asks you";
         escalated["lead_note"] = "The lead escalated: a product choice";
@@ -12532,6 +12605,163 @@ private slots:
             }
             // You can still answer it yourself.
             QVERIFY(h.find("queueAnswer")->isVisible());
+        }
+    }
+
+    // Cortland's message it couldn't confirm was sent: a Needs you card
+    // ("Unsent") naming the item and the pane, and in the drawer the note,
+    // Go to pane (to that pane) and "Its input box is empty", which clears
+    // it. A question still on its way to the lead says so.
+    void queueDrawerUnsentMessage() {
+        auto reset = qScopeGuard([] {
+            FakeQueueModel::s_loose.clear();
+            FakeQueueModel::s_needs.clear();
+        });
+        const QString note = "Cortland couldn't confirm the feedback to the worker was sent: the agent didn't start "
+                             "on it after Enter. It may sit unsent in pane 7c3e's input box: go to the pane, then "
+                             "send or clear it there.";
+        const QVariantMap item{{"id", "q9"}, {"title", "Retry the upload"}, {"state", "running"}, {"role", "running"},
+                               {"dot", "filled"}, {"status", "Running · 4m"}, {"pane", "p9"},
+                               {"unsent", "feedback"}, {"unsent_pane", "7c3e0000-0000-4000-8000-000000000000"},
+                               {"unsent_note", note}};
+        QVariantMap card = item;
+        card["kind"] = "Unsent";
+        card["where"] = "Loose item";
+        card["meta"] = note;
+        FakeQueueModel::s_loose = {item,
+                                   QVariantMap{{"id", "q10"}, {"title", "Ask about the cache"}, {"state", "blocked"},
+                                               {"role", "blocked"}, {"dot", "halo"},
+                                               {"status", "Blocked · on its way to the lead"}, {"reason", "Which cache?"},
+                                               {"blocked_kind", "question"}, {"pane", "p10"},
+                                               {"lead_asked", "2026-12-14T15:00:00Z"}}};
+        FakeQueueModel::s_needs = {card};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* unsentCard = nullptr;
+        QTRY_VERIFY((unsentCard = h.find("queueNeedsCard:q9")) && unsentCard->isVisible());
+        QTRY_VERIFY(h.findText(note));
+        QTRY_VERIFY(h.findText("Blocked · on its way to the lead"));
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-unsent-panel.png"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q9"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q9"}, {"state", "running"}, {"spec", "Retry it."}});
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QQuickItem* box = nullptr;
+        QTRY_VERIFY((box = h.find("queueUnsent")) && box->isVisible());
+        QCOMPARE(h.find("queueUnsentHeading")->property("text").toString(), QString("Cortland's message may be unsent"));
+        QCOMPARE(h.find("queueUnsentNote")->property("text").toString(), note);
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-unsent-drawer.png"));
+        QSignalSpy went(h.view, SIGNAL(goToPane(QString)));
+        QMetaObject::invokeMethod(h.find("queueUnsentGoToPane"), "clicked");
+        QTRY_COMPARE(went.size(), 1);
+        QCOMPARE(went.first().first().toString(), QString("7c3e0000-0000-4000-8000-000000000000"));
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(h.find("queueUnsentClear"), "clicked");
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        const QVariantMap req = FakeQueueModel::s_requests.first().toMap();
+        QCOMPARE(req.value("action").toString(), QString("queue_unsent_clear"));
+        QCOMPARE(req.value("id").toString(), QString("q9"));
+
+        // On its way to the lead: not yet the lead's, and never typed over your text.
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q10"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q10"}, {"state", "blocked"}, {"blocked_kind", "question"},
+                                                 {"question", "Which cache?"}, {"spec", "Cache it."}});
+        QQuickItem* heading = nullptr;
+        QTRY_VERIFY((heading = h.find("queueBlockedHeading")) && heading->isVisible());
+        QCOMPARE(heading->property("text").toString(), QString("The worker asks · on its way to the lead"));
+        QVERIFY(!h.find("queueUnsent")->isVisible());
+        QTRY_VERIFY(h.findText("The question goes to the stack's lead (the agent that planned it) once it's at its "
+                               "prompt with an empty input box; Cortland never types it over your text there. If it "
+                               "can't, the question comes to you. You can answer first."));
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-on-its-way.png"));
+    }
+
+    // An Unsent card on an item the agent reviews (role review) or whose
+    // question the lead has (role blocked) is still the Unsent card: a tap
+    // opens the drawer (with queueUnsent), never the review box, and it has
+    // no Accept, Send back, Diff, Answer… or Retry.
+    void queueUnsentCardOnReviewingOrBlocked() {
+        auto reset = qScopeGuard([] {
+            FakeQueueModel::s_loose.clear();
+            FakeQueueModel::s_needs.clear();
+        });
+        const QString note = "Cortland couldn't confirm the feedback to the worker was sent. It may sit unsent in "
+                             "pane 7c3e's input box: go to the pane, then send or clear it there.";
+        const QVariantMap reviewing{{"id", "q11"}, {"title", "Tidy the cache"}, {"state", "review"}, {"role", "review"},
+                                    {"dot", "filled"}, {"status", "Review · the agent reviews it"}, {"pane", "p11"},
+                                    {"agent_review", "reviewing"}, {"worktree", "/tmp/wt-q11"}, {"verdict", ""},
+                                    {"unsent", "feedback"}, {"unsent_pane", "7c3e0000-0000-4000-8000-000000000000"},
+                                    {"unsent_note", note}};
+        const QVariantMap asked{{"id", "q12"}, {"title", "Pick the cache"}, {"state", "blocked"}, {"role", "blocked"},
+                                {"dot", "halo"}, {"status", "Blocked · asked the lead"}, {"reason", "Which cache?"},
+                                {"blocked_kind", "question"}, {"pane", "p12"}, {"lead_asked", "2026-12-14T15:00:00Z"},
+                                {"unsent", "answer"}, {"unsent_pane", "7c3e0000-0000-4000-8000-000000000000"},
+                                {"unsent_note", note}};
+        QVariantMap c1 = reviewing, c2 = asked;
+        for (QVariantMap* c : {&c1, &c2}) {
+            (*c)["kind"] = "Unsent";
+            (*c)["where"] = "Loose item";
+            (*c)["meta"] = note;
+        }
+        FakeQueueModel::s_loose = {reviewing, asked};
+        FakeQueueModel::s_needs = {c1, c2};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        h.window.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&h.window));
+        for (const char* id : {"q11", "q12"}) {
+            QQuickItem* card = nullptr;
+            QTRY_VERIFY((card = h.find(QString("queueNeedsCard:") + id)) && card->isVisible() && card->width() > 0);
+            for (const char* button : {"queueNeedsAccept:", "queueNeedsSendBack:", "queueNeedsDiff:",
+                                       "queueNeedsAnswer:", "queueNeedsRetry:"}) {
+                QQuickItem* b = h.find(QString(button) + id);
+                QVERIFY2(b, button);
+                QVERIFY2(!b->isVisible(), qPrintable(QString(button) + id));
+            }
+        }
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-unsent-reviewing-blocked.png"));
+
+        const QList<std::pair<QString, QString>> cards{{"q11", "Tidy the cache"}, {"q12", "Pick the cache"}};
+        for (const auto& [id, title] : cards) {
+            h.view->setProperty("selected", QString());
+            QQuickItem* card = h.find("queueNeedsCard:" + id);
+            // Laid out again in the full width, once the drawer has gone.
+            QTRY_VERIFY(card->mapToScene(QPointF(card->width(), 0)).x() <= h.window.width());
+            // The card's own space: not the review box.
+            QTest::mouseClick(&h.window, Qt::LeftButton, {}, card->mapToScene(QPointF(card->width() / 2, 5)).toPoint());
+            QTest::qWait(100);
+            QVERIFY(!h.view->property("reviewing").toBool());
+            QVERIFY(!h.view->property("reviewOpen").toBool());
+            // Its title: the drawer, with the unsent message.
+            QQuickItem* t = nullptr;
+            QTRY_VERIFY((t = h.findText(title)));
+            h.tap(t);
+            QTRY_COMPARE(h.view->property("selected").toString(), id);
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QVERIFY(!h.view->property("reviewing").toBool());
+            QVERIFY(!h.view->property("reviewOpen").toBool());
+            QVariantMap detail = id == "q11" ? reviewing : asked;
+            detail["spec"] = "Do it.";
+            h.view->setProperty("detail", detail);
+            QQuickItem* box = nullptr;
+            QTRY_VERIFY((box = h.find("queueUnsent")) && box->isVisible());
+            QCOMPARE(h.find("queueUnsentNote")->property("text").toString(), note);
+            if (id == "q11") {
+                QTest::qWait(300);
+                if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+                    h.window.grabWindow().save(QString(shot).replace(".png", "-unsent-reviewing-drawer.png"));
+            }
+            QMetaObject::invokeMethod(h.view, "closeDrawer");
+            QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
         }
     }
 
