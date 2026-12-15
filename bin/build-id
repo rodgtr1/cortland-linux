@@ -3,6 +3,10 @@
 # cortlandd. Used by cortland_build_id.pri and bin/package-cortlandd so the
 # two can never hash different file lists.
 set -eu
+# Byte order everywhere: sort (and grep's ranges) follow the caller's locale,
+# and the order decides the hash, so one tree would get a different id under
+# en_US.UTF-8 than under C.
+export LC_ALL=C
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 VERSION="${1:-0.1.5}"
 # Tags excluded: the commit hash alone, so an annotated tag (which describe

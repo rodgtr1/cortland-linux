@@ -1,3 +1,4 @@
+#include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -22359,6 +22360,96 @@ private slots:
             const QByteArray script = QByteArray::fromBase64(m.captured(1).toLatin1());
             QVERIFY2(script.contains('\n'), script.left(200).constData());  // multi-line scripts, one-line command
         }
+    }
+
+    // 7. One tree has one build id, whatever the locale of the machine or
+    //    shell that computes it: a package built under C and an app built
+    //    under en_US.UTF-8 must agree, or the remote update never matches.
+    void buildIdIsTheSameInEveryLocale() {
+        const QString script = QFINDTESTDATA("../bin/build-id");
+        QVERIFY2(!script.isEmpty(), "bin/build-id not found");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-buildid-XXXXXX"));
+        QVERIFY(dir.isValid());
+        auto write = [&](const QString& rel, const QByteArray& data) {
+            const QString path = dir.filePath(rel);
+            QFile f(path);
+            return QDir().mkpath(QFileInfo(path).path()) && f.open(QIODevice::WriteOnly) &&
+                   f.write(data) == data.size();
+        };
+        // A small tree whose names sort differently by bytes (Z < _ < a) and
+        // by en_US rules, in the order `LC_ALL=C sort` gives.
+        const QByteArray daemonPro = "SOURCES += a_b.cpp ab.cpp Zeta.cpp alpha.cpp ../../src/Shared.c\n";
+        const QByteArray helperPro = "SOURCES += ../src/Shared.c\n";
+        QList<QPair<QString, QByteArray>> files{
+            {QStringLiteral("src/Shared.c"), "shared\n"},
+            {QStringLiteral("tools/cortland-agent-status.pro"), helperPro},
+            {QStringLiteral("tools/cortland-ctl.pro"), helperPro},
+            {QStringLiteral("tools/cortland-telemetry.pro"), helperPro},
+            {QStringLiteral("tools/daemon/Zeta.cpp"), "zeta\n"},
+            {QStringLiteral("tools/daemon/a_b.cpp"), "a_b\n"},
+            {QStringLiteral("tools/daemon/ab.cpp"), "ab\n"},
+            {QStringLiteral("tools/daemon/alpha.cpp"), "alpha\n"},
+            {QStringLiteral("tools/daemon/cortlandd.pro"), daemonPro},
+        };
+        for (const auto& f : files) QVERIFY(write(f.first, f.second));
+        QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("bin"))));
+        const QString copy = dir.filePath(QStringLiteral("bin/build-id"));
+        QVERIFY(QFile::copy(script, copy));
+
+        auto buildId = [](const QString& path, const QString& locale, bool viaLang = false) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            for (const QString& key : env.keys())
+                if (key.startsWith(QLatin1String("LC_")) || key.startsWith(QLatin1String("GIT_"))) env.remove(key);
+            env.insert(viaLang ? QStringLiteral("LANG") : QStringLiteral("LC_ALL"), locale);
+            p.setProcessEnvironment(env);
+            p.start(QStringLiteral("sh"), {path, QStringLiteral("9.9.9")});
+            if (!p.waitForFinished(30000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0)
+                return QStringLiteral("failed: ") + QString::fromUtf8(p.readAllStandardError());
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+        // The id the files give, read in byte order.
+        auto expected = [&] {
+            QByteArray all;
+            for (const auto& f : files) all += f.second;
+            return QStringLiteral("9.9.9-") +
+                   QString::fromLatin1(QCryptographicHash::hash(all, QCryptographicHash::Sha256).toHex().left(12));
+        };
+
+        QProcess list;
+        list.start(QStringLiteral("locale"), {QStringLiteral("-a")});
+        QVERIFY(list.waitForFinished(10000));
+        QStringList locales{QStringLiteral("C")};
+        bool linguistic = false;  // one whose sort order isn't byte order
+        for (const QString& l : QString::fromUtf8(list.readAllStandardOutput()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            const bool bytes = l == QLatin1String("C") || l == QLatin1String("POSIX") || l.startsWith(QLatin1String("C."));
+            // Any few will do where a machine has hundreds installed.
+            if (!bytes && locales.size() >= 8) continue;
+            linguistic = linguistic || !bytes;
+            if (!locales.contains(l)) locales << l;
+        }
+
+        const QString treeId = buildId(script, QStringLiteral("C"));
+        QVERIFY2(treeId.startsWith(QLatin1String("9.9.9-")), qPrintable(treeId));
+        for (const QString& l : std::as_const(locales)) {
+            for (bool viaLang : {false, true}) {
+                QCOMPARE(buildId(copy, l, viaLang), expected());
+                QCOMPARE(buildId(script, l, viaLang), treeId);
+            }
+        }
+
+        // Still a hash of the sources: an edit to any one of them changes it.
+        QStringList seen{expected()};
+        for (auto& f : files) {
+            f.second += "# edited\n";
+            QVERIFY(write(f.first, f.second));
+            const QString id = buildId(copy, locales.last());
+            QCOMPARE(id, expected());
+            QVERIFY2(!seen.contains(id), qPrintable(f.first));
+            seen << id;
+        }
+
+        if (!linguistic) QSKIP("only byte-order locales installed: the rest passed, the sort order wasn't put to the test");
     }
 };
 
