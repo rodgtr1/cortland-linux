@@ -11987,6 +11987,88 @@ private slots:
             h.window.grabWindow().save(QString(shot).replace(".png", "-on-its-way.png"));
     }
 
+    // An Unsent card on an item the agent reviews (role review) or whose
+    // question the lead has (role blocked) is still the Unsent card: a tap
+    // opens the drawer (with queueUnsent), never the review box, and it has
+    // no Accept, Send back, Diff, Answer… or Retry.
+    void queueUnsentCardOnReviewingOrBlocked() {
+        auto reset = qScopeGuard([] {
+            FakeQueueModel::s_loose.clear();
+            FakeQueueModel::s_needs.clear();
+        });
+        const QString note = "Cortland couldn't confirm the feedback to the worker was sent. It may sit unsent in "
+                             "pane 7c3e's input box: go to the pane, then send or clear it there.";
+        const QVariantMap reviewing{{"id", "q11"}, {"title", "Tidy the cache"}, {"state", "review"}, {"role", "review"},
+                                    {"dot", "filled"}, {"status", "Review · the agent reviews it"}, {"pane", "p11"},
+                                    {"agent_review", "reviewing"}, {"worktree", "/tmp/wt-q11"}, {"verdict", ""},
+                                    {"unsent", "feedback"}, {"unsent_pane", "7c3e0000-0000-4000-8000-000000000000"},
+                                    {"unsent_note", note}};
+        const QVariantMap asked{{"id", "q12"}, {"title", "Pick the cache"}, {"state", "blocked"}, {"role", "blocked"},
+                                {"dot", "halo"}, {"status", "Blocked · asked the lead"}, {"reason", "Which cache?"},
+                                {"blocked_kind", "question"}, {"pane", "p12"}, {"lead_asked", "2026-12-14T15:00:00Z"},
+                                {"unsent", "answer"}, {"unsent_pane", "7c3e0000-0000-4000-8000-000000000000"},
+                                {"unsent_note", note}};
+        QVariantMap c1 = reviewing, c2 = asked;
+        for (QVariantMap* c : {&c1, &c2}) {
+            (*c)["kind"] = "Unsent";
+            (*c)["where"] = "Loose item";
+            (*c)["meta"] = note;
+        }
+        FakeQueueModel::s_loose = {reviewing, asked};
+        FakeQueueModel::s_needs = {c1, c2};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        h.window.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&h.window));
+        for (const char* id : {"q11", "q12"}) {
+            QQuickItem* card = nullptr;
+            QTRY_VERIFY((card = h.find(QString("queueNeedsCard:") + id)) && card->isVisible() && card->width() > 0);
+            for (const char* button : {"queueNeedsAccept:", "queueNeedsSendBack:", "queueNeedsDiff:",
+                                       "queueNeedsAnswer:", "queueNeedsRetry:"}) {
+                QQuickItem* b = h.find(QString(button) + id);
+                QVERIFY2(b, button);
+                QVERIFY2(!b->isVisible(), qPrintable(QString(button) + id));
+            }
+        }
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-unsent-reviewing-blocked.png"));
+
+        const QList<std::pair<QString, QString>> cards{{"q11", "Tidy the cache"}, {"q12", "Pick the cache"}};
+        for (const auto& [id, title] : cards) {
+            h.view->setProperty("selected", QString());
+            QQuickItem* card = h.find("queueNeedsCard:" + id);
+            // Laid out again in the full width, once the drawer has gone.
+            QTRY_VERIFY(card->mapToScene(QPointF(card->width(), 0)).x() <= h.window.width());
+            // The card's own space: not the review box.
+            QTest::mouseClick(&h.window, Qt::LeftButton, {}, card->mapToScene(QPointF(card->width() / 2, 5)).toPoint());
+            QTest::qWait(100);
+            QVERIFY(!h.view->property("reviewing").toBool());
+            QVERIFY(!h.view->property("reviewOpen").toBool());
+            // Its title: the drawer, with the unsent message.
+            QQuickItem* t = nullptr;
+            QTRY_VERIFY((t = h.findText(title)));
+            h.tap(t);
+            QTRY_COMPARE(h.view->property("selected").toString(), id);
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QVERIFY(!h.view->property("reviewing").toBool());
+            QVERIFY(!h.view->property("reviewOpen").toBool());
+            QVariantMap detail = id == "q11" ? reviewing : asked;
+            detail["spec"] = "Do it.";
+            h.view->setProperty("detail", detail);
+            QQuickItem* box = nullptr;
+            QTRY_VERIFY((box = h.find("queueUnsent")) && box->isVisible());
+            QCOMPARE(h.find("queueUnsentNote")->property("text").toString(), note);
+            if (id == "q11") {
+                QTest::qWait(300);
+                if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+                    h.window.grabWindow().save(QString(shot).replace(".png", "-unsent-reviewing-drawer.png"));
+            }
+            QMetaObject::invokeMethod(h.view, "closeDrawer");
+            QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
+        }
+    }
+
     // An item blocked idle without reporting: the drawer says so, shows the
     // reason, Go to pane and a box to message the worker (no Ask an agent).
     // A running item waiting on background shells says so on its line.
