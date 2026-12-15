@@ -295,9 +295,17 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
         if (q.candidates.value(unit).dir != dir) return;  // cancelled: nothing it found counts
         const QueueRunner::Candidate run = q.candidates.take(unit);
         queueCandidateState(root, unit, {});
-        queueCandidateRemove(root, dir);
         QString why;
         const QString outcome = queue::candidateOutcome(commit, resp, &why);
+        if (m_shuttingDown) {
+            // Stopped by close(), so it says nothing about the commits: no
+            // result. Its checkout is left to the next start's sweep, as a
+            // removal begun now could be cut off half-way.
+            qInfo("queue %s: %s's merge check stopped: %s", qPrintable(root), qPrintable(unit), qPrintable(why));
+            for (const auto& w : run.waiters) w(qFail(QStringLiteral("%1's merge check was stopped: %2").arg(unit, why)));
+            return;
+        }
+        queueCandidateRemove(root, dir);
         QJsonObject kept{{QStringLiteral("head"), head},
                          {QStringLiteral("target"), target},
                          {QStringLiteral("target_branch"), targetBranch},

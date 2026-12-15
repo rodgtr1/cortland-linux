@@ -10317,7 +10317,10 @@ private slots:
         QVERIFY(m.rig.listen());
         m.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_status")}, {QStringLiteral("cwd"), m.root}});
         QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
-        QCOMPARE(m.state(), QStringLiteral("unchecked"));
+        c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        // One that couldn't finish is "unchecked" too, but with its time.
+        QVERIFY2(!c.contains(QStringLiteral("checked_at")), qPrintable(str(c, "reason")));
         // Let through, and it's ready; a restart remembers for which commits.
         m.rig.remove(QStringLiteral("slow"));
         QCOMPARE(str(m.checked(), "outcome"), QStringLiteral("passed"));
