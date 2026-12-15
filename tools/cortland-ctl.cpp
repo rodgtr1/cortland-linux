@@ -525,7 +525,7 @@ QJsonObject queueRequest(QStringList args) {
         r["path"] = QFileInfo(args[2]).absoluteFilePath();
         return r;
     }
-    if (sub == "ready" || sub == "accept" || sub == "decide" || sub == "resume") {
+    if (sub == "ready" || sub == "accept" || sub == "decide" || sub == "resume" || sub == "unready") {
         r["action"] = "queue_" + sub;
         needId(sub == "ready" ? "an item or stack id" : "an item id");
         if (args.size() > 2) throw CliError{"queue " + sub + " takes one id"};
@@ -884,6 +884,9 @@ QJsonObject makeRequest(const QStringList& args) {
                       when queue why offers it: update its branch onto its base branch (rebase, nothing
                       uncommitted, stopped with nothing changed on a conflict or if either moved), then recheck
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
+  queue unready <id>      yours: Move to draft. A ready item that hasn't started (no worker, worktree or
+                          launch under way) goes back to draft and waits; the runner and the rest go
+                          on. queue ready <id> lets it run again. Refused, with why, once it's starting
   queue decide <id>       while the agent reviews it: stop the reviewer, and the item is yours
   queue resume <id>       yours: an item in review or blocked whose worker's session is gone: its
                           worker again, in its own conversation, worktree and sandbox; it runs again

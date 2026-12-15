@@ -722,6 +722,12 @@ private:
     // `automatic` (queueWorkerGone's): a running item whose worker is gone,
     // resumed without leaving running; `gone` says why, for its prompt.
     QString queueResumeError(const QString& root, const queue::Item& item, bool automatic = false) const;
+    // Move to draft (docs/queue.md, "Move to draft"): why `item`, as it is
+    // now, can't go back to draft, or empty. queue::unreadyBlocker, then what
+    // only this cortlandd knows: the runner starting it (its launch has won),
+    // or anything of a run of it still live (checks, a review, a task).
+    QString queueUnreadyError(const QString& root, const queue::Item& item) const;
+    QString queueUnreadyLiveError(const QString& root, const QString& id) const;
     // An item's task, as the queue left it: this cortlandd's, else read back
     // from its task file in `root`'s tasks folder (it started before a
     // restart) and taken in. Null when the file's missing, not that task's,

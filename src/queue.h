@@ -42,6 +42,7 @@ enum class Event {
     Drop,               // any → dropped
     Resume,             // review | blocked → running (its gone worker resumed in its conversation)
     Recheck,            // review → checking (you run its checks again, or after updating it onto its base)
+    Unready,            // ready → draft (you hold an item that hasn't started: Move to draft)
 };
 
 QString eventName(Event e);
@@ -330,6 +331,13 @@ bool privilegedTrusted(const TrustStore& store, const QString& root, const Item&
 // Ready rule: an item can be marked ready only from draft, and in a repo with
 // no checks only if its done_when is a sentence (not "verify").
 bool canMarkReady(const Item& item, bool repoHasChecks, QString* why = nullptr);
+
+// Move to draft (docs/queue.md, "Move to draft"): a ready item that has never
+// started (no task, worker, branch, worktree, start or report of this run)
+// may go back to draft, a hold you lift with Mark ready. Empty when it may;
+// otherwise why not. What only cortlandd knows (the runner starting it, a
+// live task) it checks on top of this, at the moment it acts.
+QString unreadyBlocker(const Item& item);
 
 using Lookup = std::function<const Item*(const QString& id)>;
 using IsMerged = std::function<bool(const QString& branch)>;

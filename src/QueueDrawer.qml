@@ -1124,6 +1124,14 @@ Rectangle {
                     // draft and ready
                     QueueButton { qv: drawer.v; shown: !drawer.readOnly && drawer.state_ === "draft"; text: qsTr("Mark ready"); primary: true
                         onClicked: drawer.v.markReady(drawer.it.id) }
+                    // A ready item that hasn't started: hold it as a draft
+                    // (cortlandd checks again, and says why if it's too late).
+                    QueueButton { objectName: "queueDrawerUnready"; qv: drawer.v; text: qsTr("Move to draft")
+                        shown: !drawer.readOnly && drawer.state_ === "ready" && !!drawer.it.unready
+                        onClicked: drawer.v.moveToDraft(drawer.it.id)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Hold it: back to draft before it starts. The runner and other items go on; Mark ready lets it run") }
                     QueueButton { qv: drawer.v; shown: !drawer.readOnly && (drawer.state_ === "draft" || drawer.state_ === "ready"); text: qsTr("Edit spec")
                         onClicked: drawer.v.openFile(drawer.it.file) }
                     // stale
