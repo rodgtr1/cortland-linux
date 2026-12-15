@@ -295,8 +295,8 @@ Stack ready, and its Open PR, wait for every phase. In a stack plan, put
 `after_mode: merged` under the first phase's heading, not at the top, where
 it would be every phase's.
 
-**Why a ready item waits** is on its station and in its drawer (**Waits**),
-and in `cortland-ctl queue show` and `queue list` (`waiting`). What won't
+**Why a ready item waits** is on its station (the start of it) and whole at the
+top of its drawer, and in `cortland-ctl queue show` and `queue list` (`waiting`). What won't
 clear by itself comes first: every item in `after` that's missing or was
 dropped, then a cycle, written out (`qa → qb → qa`). Otherwise it's what it
 waits for; in `merged` mode, each item not merged yet with its reason.

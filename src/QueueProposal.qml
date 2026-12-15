@@ -397,7 +397,7 @@ Rectangle {
                     visible: phase.modelData.after_mode === "merged"
                     width: parent.width
                     wrapMode: Text.WordWrap
-                    text: qsTr("Starts once what it's after is merged, whichever way you choose below.")
+                    text: qsTr("Starts once what it's after is merged, whichever hands-off mode you choose.")
                     color: qv.cSub
                     font.pixelSize: qv.px(12)
                 }

@@ -386,12 +386,6 @@ Rectangle {
                 Field { label: qsTr("Branch"); value: drawer.it.branch || qsTr("made at start") }
                 Field { label: qsTr("Base"); value: drawer.baseText() }
                 Field { label: qsTr("After"); value: drawer.afterOf(); mono: false }
-                // The whole reason: its row in the panel has room for the start of it.
-                Field {
-                    objectName: "queueDrawerWaits"
-                    visible: drawer.state_ === "ready" && !!drawer.it.waiting
-                    label: qsTr("Waits"); value: drawer.it.waiting || ""; mono: false
-                }
                 Field {
                     visible: !!drawer.it.behind_text && drawer.it.behind > 0
                     label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false
