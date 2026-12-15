@@ -339,7 +339,8 @@ QJsonArray readReviews(const QString& qdir, const QString& id) {
 // The lead's answers and escalations, the fallbacks to you, and your
 // overrules, in order: reports/<id>.answers.json, entries {by ("lead",
 // "you", "Cortland"), kind (answer, escalate, fallback, overrule), text,
-// question (what was asked), at}.
+// question (what was asked), question_at (when, from its task's log: which
+// question it is), reply (an escalation's proposed reply), at}.
 QString answersPath(const QString& qdir, const QString& id) {
     return queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".answers.json");
 }

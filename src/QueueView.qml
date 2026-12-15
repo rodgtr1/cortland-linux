@@ -876,13 +876,13 @@ Rectangle {
         })
     }
     // `drafted`: the item whose agent-drafted answer this is (Ask an agent),
-    // logged in its answers as yours, drafted by the agent.
-    function qmMessage(pane, text, then, drafted) {
+    // logged in its answers as yours, drafted by the agent (`draftedBy`).
+    function qmMessage(pane, text, then, drafted, draftedBy) {
         qm.message(pane, text, (ok, res) => {
             if (!ok) { view.say(String(res), true); return }
             view.say(qsTr("Sent to the worker."), false)
             if (then) then(res)
-        }, drafted || "")
+        }, drafted || "", draftedBy || "")
     }
     // "Set up checks →": the repository's verify.toml (a starter when it has
     // none), in the editor.

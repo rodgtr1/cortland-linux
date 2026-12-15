@@ -1248,10 +1248,32 @@ questions; the reviewer checks the work.
   - `cortland-ctl queue answer <id> "<answer>"`: what the plan settles. It
     goes to the worker as the drawer's answer box sends it (`from="lead"`),
     and the item runs again.
-  - `cortland-ctl queue escalate <id> "<why>"`: scope changes, product
-    choices and anything the plan doesn't settle. The question is yours (a
-    Needs you card and notification, as before), with "The lead escalated:
-    <why>" above it.
+  - `cortland-ctl queue escalate <id> "<why>" [--reply "<reply>"]`: scope
+    changes, product choices and anything the plan doesn't settle. The
+    question is yours (a Needs you card and notification, as before; the card
+    has "The lead escalated: <why>", cut short). `--reply` is the answer the
+    lead proposes you send, apart from its reasons. Neither reaches the
+    worker, and escalating approves nothing.
+  - The question's message gives both commands with `--for <key>`, the
+    question's own key: a reply that comes once the worker has asked another
+    question is refused, not taken as that one's. Without `--for` (an older
+    skill) the reply is for the question waiting now, as before.
+- **Deciding in the drawer:** the question, **The lead's advice** (the whole of
+  it, what it recommends for each decision), and then your answer box, in that
+  order. What the lead put after a line that says only `Background:` is behind
+  **Show the background**. The advice is matched to the question by when it was
+  asked, so an earlier question's never shows, not even when the worker asks
+  the same words again.
+  - **With a proposed reply:** it goes into the box once, if you haven't
+    touched it, labeled "Proposed by the lead, not sent: edit it, then send".
+    If you had typed something, yours stays and the reply shows above the box
+    with **Use this reply** (**Put mine back** undoes that).
+  - **With advice only:** **Edit the advice** copies it into the box to edit,
+    and **Ask for a draft** asks for a reply (below).
+  - Nothing goes to the worker until you press **Send answer**.
+  - Your edits stay through refreshes, and when you open another item and come
+    back (until Cortland closes). On a new question, a proposal you didn't
+    change goes; what you wrote stays, marked as written for an earlier one.
 - **Falls back to you** with the reason above the question when the lead's
   pane is closed and no other pane has its conversation, or runs no agent
   ("Not asked the lead: its pane is closed"), when more than one pane has
@@ -1281,7 +1303,7 @@ questions; the reviewer checks the work.
   the drawer or pressed Go to pane, Cortland asks you to look again instead.
 - **Logged and shown:** every answer, escalation and fallback goes in the
   task file and in `.cortland/queue/reports/<id>.answers.json` (`queue
-  show`'s `answers`: `{by, kind, text, question, at}`); a retry starts the
+  show`'s `answers`: `{by, kind, text, question, question_at, reply?, at}`); a retry starts the
   file over (the task file keeps them). The drawer lists them, "Answered by
   lead: …" with what was asked, and **Overrule…** sends your correction to the
   worker as "Correction from the person, overruling the lead: …"
@@ -1315,9 +1337,21 @@ pane of any task (the drawer lists only those that may lead, and None).
 ### Ask an agent
 
 A question that's yours (no lead, the lead escalated, or it fell back to you)
-can still be one an agent could settle. **Ask an agent**, beside the answer
-box in the drawer, gets a draft of your answer; you edit it and send it with
-Send answer as usual. Nothing reaches the worker until you do.
+can still be one an agent could settle. The drawer offers it by what there is
+to go on; whatever you ask for, you edit the draft and send it with Send answer
+as usual. Nothing reaches the worker until you do.
+
+- **Ask an agent**, beside the answer box: when there's no advice or draft for
+  the question (no lead, or it couldn't be asked or didn't answer).
+- **Ask for a draft**: when the lead gave advice but no reply to send.
+- **Get a second opinion**, in the row's ⋯ menu: once there's advice or a
+  draft. It always asks a new agent, never the lead; the advice, the earlier
+  drafts and what's in your box stay, and its draft shows beside them.
+- While the lead has the question, or an agent drafts, none of these: the
+  drawer says who has it. When the lead answers the worker itself, the item
+  runs again and there's nothing to do.
+
+How it works:
 
 - **Who drafts:** the stack's lead, when its pane is live and runs an agent,
   or the one pane its conversation moved to (as for a question, above: `lead:`
@@ -1339,12 +1373,12 @@ Send answer as usual. Nothing reaches the worker until you do.
   item is still blocked on that same question and it's yours, and only once.
   It doesn't unblock the item and doesn't reach the worker.
 - **In the drawer:** while it drafts, "Asked <agent> to draft an answer"; a
-  pane that closes without drafting says so, and Ask an agent is back. The
+  pane that closes without drafting says so, and you can ask again. The
   draft goes into the answer box (an empty one; what you typed stays, and
-  **Use the draft** swaps it in), labeled "Drafted by <agent>: edit it, then
+  **Use this draft** swaps it in), labeled "Drafted by <agent>: edit it, then
   send", with its reasoning below ("Why: …"). A `--yours` reply puts nothing
   in the box: "<Agent> says it's yours to decide: …". A pane Cortland opened
-  closes once its draft is in. **Ask again** asks for another.
+  closes once its draft is in.
 - **Logged:** the draft goes in the task file. Sent with the draft in the box
   (edited or not), your answer goes in the answers as `{by: "you", kind:
   "answer", drafted_by: "<agent>", text, question}` ("lead", or the worker
@@ -1462,7 +1496,8 @@ cortland-ctl queue start | stop | status
 cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
                                            # the item's reviewer only, from its pane
 cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
-cortland-ctl queue escalate <id> "<why>"   # the item's lead only: the question is yours
+cortland-ctl queue escalate <id> "<why>" [--reply "<reply>"]   # the item's lead only: the question is yours,
+                                           # with the reply it proposes (both take --for <key> after the id)
 cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
 cortland-ctl queue draft <id> "<answer>" --why "<why>"   # the pane asked to draft only (Ask an agent)
 cortland-ctl queue draft <id> --yours "<why it's yours>"  # …: it's the person's to decide

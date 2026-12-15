@@ -1423,7 +1423,7 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
     if (const QString drafted = r.value(QStringLiteral("queue_draft")).toString().trimmed().toLower();
         !drafted.isEmpty() && !conn->restricted() && !(callerSession && (callerSession->runsAgent() || callerSession->isSandboxed())) &&
         !fromTask)
-        queueDraftSent(paneId, drafted, text);
+        queueDraftSent(paneId, drafted, text, r.value(QStringLiteral("queue_draft_by")).toString().trimmed());
     queueMessaged(paneId);  // a blocked queue item's answer
     QJsonObject result{{QStringLiteral("from"), label}};
     if (queued) {

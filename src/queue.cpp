@@ -4304,15 +4304,54 @@ QString leadTimeoutReason(const Item& it, const QDateTime& now, const QString& t
         .arg(parsed && *parsed > 0 ? timeout.trimmed() : QStringLiteral("10m"));
 }
 
-QString leadQuestion(const Item& it, const QString& question) {
+QString leadQuestion(const Item& it, const QString& question, const QString& key) {
+    const QString forIt = key.isEmpty() ? QString() : QStringLiteral(" --for ") + key;
     return QStringLiteral(
                "%1's worker asks (queue item %1, \"%2\"; you added it, so you're its lead):\n\n%3\n\n"
-               "Answer what your plan and what you know of the work settle: cortland-ctl queue answer %1 "
+               "Answer what your plan and what you know of the work settle: cortland-ctl queue answer %1%4 "
                "\"<answer>\" (it goes to the worker, and the person sees it on the item). Escalate scope changes, "
-               "product choices and anything the plan doesn't settle: cortland-ctl queue escalate %1 \"<why>\" "
-               "(the question goes to the person, with your note). Don't answer from a guess. The queue never "
+               "product choices and anything the plan doesn't settle: cortland-ctl queue escalate %1%4 \"<why>\" "
+               "--reply \"<the reply you propose>\" (the question goes to the person with your whole note: each "
+               "decision it needs and what you recommend; put long evidence last, after a line \"Background:\". "
+               "--reply is optional: a short answer, written to the worker and covering every question it asked, for "
+               "the person to edit and send; leave it out when you recommend nothing). Don't answer from a guess. The queue never "
                "merges: earlier phases of a stack are on the branch this one stacks on.")
-        .arg(it.id, it.title, question.trimmed());
+        .arg(it.id, it.title, question.trimmed(), forIt);
+}
+
+QString questionKey(const QString& questionAt) {
+    const QDateTime at = QDateTime::fromString(questionAt, Qt::ISODateWithMs);
+    return at.isValid() ? QString::number(at.toMSecsSinceEpoch(), 36) : QString();
+}
+
+QJsonObject leadAdvice(const QJsonArray& answers, const QString& questionAt) {
+    const QDateTime asked = QDateTime::fromString(questionAt, Qt::ISODateWithMs);
+    if (!asked.isValid()) return {};
+    for (auto v = answers.end(); v != answers.begin();) {
+        const QJsonObject a = (--v)->toObject();
+        if (a.value(QStringLiteral("kind")).toString() != QLatin1String("escalate")) continue;
+        const QString at = a.value(QStringLiteral("at")).toString();
+        // One logged before question_at was: the question open then is this
+        // one if it was asked first (`at` has whole seconds).
+        const QString of = a.value(QStringLiteral("question_at")).toString();
+        const bool same = of.isEmpty() ? QDateTime::fromString(at, Qt::ISODate).toSecsSinceEpoch() >= asked.toSecsSinceEpoch()
+                                       : of == questionAt;
+        if (!same) return {};
+        QString text = a.value(QStringLiteral("text")).toString().trimmed(), background;
+        static const QRegularExpression mark(QStringLiteral("^[ \\t]*(?:#+[ \\t]*)?(?:\\*\\*)?Background:?(?:\\*\\*)?:?[ \\t]*$"),
+                                             QRegularExpression::MultilineOption | QRegularExpression::CaseInsensitiveOption);
+        // Only after some advice: a note that is all background shows whole.
+        if (const auto m = mark.match(text); m.hasMatch() && !text.left(m.capturedStart()).trimmed().isEmpty()) {
+            background = text.mid(m.capturedEnd()).trimmed();
+            text = text.left(m.capturedStart()).trimmed();
+        }
+        QJsonObject out{{QStringLiteral("text"), text}, {QStringLiteral("at"), at}};
+        if (!background.isEmpty()) out[QStringLiteral("background")] = background;
+        if (const QString reply = a.value(QStringLiteral("reply")).toString().trimmed(); !reply.isEmpty())
+            out[QStringLiteral("reply")] = reply;
+        return out;
+    }
+    return {};
 }
 
 QString overruleText(const QString& correction) {
@@ -4351,6 +4390,8 @@ QString answersText(const QJsonArray& answers) {
             who = QStringLiteral("Cortland");
         }
         out += QStringLiteral("- %1: %2\n").arg(who, draftCut(text, 2000));
+        if (const QString reply = a.value(QStringLiteral("reply")).toString().simplified(); !reply.isEmpty())
+            out += QStringLiteral("  (the lead's proposed reply, not sent: %1)\n").arg(draftCut(reply, 2000));
         const QString q = a.value(QStringLiteral("question")).toString().simplified();
         if (!q.isEmpty()) out += QStringLiteral("  (asked: %1)\n").arg(shortReason(q, 300));
     }

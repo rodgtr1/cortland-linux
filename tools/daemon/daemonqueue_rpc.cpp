@@ -726,19 +726,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 };
                 // The task's latest question, when the item's reason is cut from it
                 // (an older one, or a reason from elsewhere, isn't what it waits on).
-                auto latestQuestion = [this](const QJsonObject& o) {
-                    const QString task = o.value(QStringLiteral("task")).toString();
-                    if (task.isEmpty() || !m_tasks.contains(task)) return QString();
-                    const auto& log = m_tasks[task].log;
-                    for (auto e = log.crbegin(); e != log.crend(); ++e) {
-                        if (e->kind != QLatin1String("question")) continue;
-                        // The item file keeps the reason on one line.
-                        const QString full = e->text.trimmed();
-                        QString reason = o.value(QStringLiteral("reason")).toString().simplified();
-                        if (reason.endsWith(QChar(0x2026))) reason.chop(1);
-                        return full.simplified().startsWith(reason.trimmed()) ? full : QString();
-                    }
-                    return QString();
+                auto latestQuestion = [](const QJsonObject& o, const QString& asked) {
+                    // The item file keeps the reason on one line.
+                    const QString full = asked.trimmed();
+                    QString reason = o.value(QStringLiteral("reason")).toString().simplified();
+                    if (reason.endsWith(QChar(0x2026))) reason.chop(1);
+                    return full.simplified().startsWith(reason.trimmed()) ? full : QString();
                 };
                 if (res.contains(QStringLiteral("item"))) {
                     QJsonObject item = withPane(res.value(QStringLiteral("item")).toObject());
@@ -747,15 +740,25 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     const QString kind = item.value(QStringLiteral("blocked_kind")).toString();
                     // Blocked on the worker's question (or a denial it asked
                     // about): the whole latest question, which the reason cuts short.
-                    if (kind == QLatin1String("question") || kind == QLatin1String("sandbox")) {
-                        const QString question = latestQuestion(item);
+                    const QString qdir = queue::queueDir(root);
+                    const auto cur = kind == QLatin1String("question") || kind == QLatin1String("sandbox")
+                                         ? queue::loadItem(qdir, item.value(QStringLiteral("id")).toString())
+                                         : std::nullopt;
+                    if (cur) {
+                        const auto [asked, askedAt] = queueOpenQuestion(*cur, qdir);
+                        const QString question = latestQuestion(item, asked);
                         if (!question.isEmpty()) item[QStringLiteral("question")] = question;
-                    }
-                    // An agent's draft of your answer (Ask an agent), asked for or in.
-                    if (kind == QLatin1String("question"))
-                        if (const auto cur = queue::loadItem(queue::queueDir(root), item.value(QStringLiteral("id")).toString()))
-                            if (const QJsonObject d = queueDraftJson(queue::queueDir(root), *cur); !d.isEmpty())
+                        if (kind == QLatin1String("question")) {
+                            // Which question it is: the same words asked again are another.
+                            if (!askedAt.isEmpty()) item[QStringLiteral("question_at")] = askedAt;
+                            // The lead's escalation of it, and an agent's draft
+                            // of your answer (Ask an agent), asked for or in.
+                            if (const QJsonObject a = queueLeadAdvice(qdir, *cur); !a.isEmpty())
+                                item[QStringLiteral("lead_advice")] = a;
+                            if (const QJsonObject d = queueDraftJson(qdir, *cur); !d.isEmpty())
                                 item[QStringLiteral("draft")] = d;
+                        }
+                    }
                     if (!kind.isEmpty() && kind != QLatin1String("question")) {
                         if (const DaemonSession* s = findSessionByPaneId(item.value(QStringLiteral("pane")).toString()))
                             item[QStringLiteral("screen")] =
@@ -1597,7 +1600,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)}}));
     }
 
-    if (action == QLatin1String("queue_ask_agent")) return queueAskAgent(conn, root, it);
+    if (action == QLatin1String("queue_ask_agent"))
+        return queueAskAgent(conn, root, it, r.value(QStringLiteral("another")).toBool());
 
     if (action == QLatin1String("queue_unsent_clear")) {
         // You looked at the pane and its input box is empty: the note goes,

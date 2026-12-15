@@ -4076,8 +4076,59 @@ private slots:
                                  "cortland-ctl queue answer qto01", "cortland-ctl queue escalate qto01",
                                  "scope changes, product choices", "never merges"})
             QVERIFY2(brief.contains(QLatin1String(want)), want);
+        // The reply it may propose, and the question's key in both commands.
+        QVERIFY(brief.contains(QStringLiteral("--reply")));
+        QVERIFY(!brief.contains(QStringLiteral("--for")));
+        const QString key = questionKey(QStringLiteral("2026-12-10T10:00:00.123Z"));
+        QVERIFY(!key.isEmpty());
+        QVERIFY(key != questionKey(QStringLiteral("2026-12-10T10:00:00.124Z")));
+        QVERIFY(questionKey(QStringLiteral("soon")).isEmpty());
+        const QString keyed = leadQuestion(it, QStringLiteral("Which?"), key);
+        QVERIFY(keyed.contains(QStringLiteral("queue answer qto01 --for %1 ").arg(key)));
+        QVERIFY(keyed.contains(QStringLiteral("queue escalate qto01 --for %1 ").arg(key)));
         QCOMPARE(overruleText(QStringLiteral(" Merge it. ")),
                  QStringLiteral("Correction from the person, overruling the lead: Merge it."));
+    }
+
+    // The advice on the question open now: the escalation of that question,
+    // never an earlier one's, with its background and proposed reply apart.
+    void lead_adviceIsForTheOpenQuestion() {
+        const QString t1 = QStringLiteral("2026-12-10T10:00:00.123Z"), t2 = QStringLiteral("2026-12-10T11:00:00.456Z");
+        const QString longText = QStringLiteral("1. ") + QString(2000, QLatin1Char('x')) + QStringLiteral("\n2. The second decision.");
+        QJsonObject e{{"by", "lead"}, {"kind", "escalate"}, {"text", longText}, {"question", "Which?"},
+                      {"question_at", t1}, {"at", "2026-12-10T10:01:00Z"}};
+        QVERIFY(leadAdvice({}, t1).isEmpty());
+        QJsonObject a = leadAdvice({e}, t1);
+        QCOMPARE(a["text"].toString(), longText);
+        QVERIFY(!a.contains("reply") && !a.contains("background"));
+        // The same words asked again: another question, with no advice.
+        QVERIFY(leadAdvice({e}, t2).isEmpty());
+        QVERIFY(leadAdvice({e}, QString()).isEmpty());
+        // What else is in the answers doesn't hide it.
+        const QJsonObject moved{{"by", "you"}, {"kind", "lead_moved"}, {"text", "lead moved"}, {"at", "2026-12-10T10:02:00Z"}};
+        QCOMPARE(leadAdvice({e, moved}, t1)["text"].toString(), longText);
+        QJsonObject e2 = e;
+        e2["question_at"] = t2;
+        e2["text"] = "Yours: the order.\n\nBackground:\nThe API sorts by id.";
+        e2["reply"] = " Newest first. ";
+        a = leadAdvice({e, moved, e2}, t2);
+        QCOMPARE(a["text"].toString(), QStringLiteral("Yours: the order."));
+        QCOMPARE(a["background"].toString(), QStringLiteral("The API sorts by id."));
+        QCOMPARE(a["reply"].toString(), QStringLiteral("Newest first."));
+        for (const char* heading : {"## Background", "**Background:**", "background:"}) {
+            e2["text"] = QStringLiteral("Yours.\n%1\nWhy.").arg(QLatin1String(heading));
+            QVERIFY2(leadAdvice({e2}, t2)["background"].toString() == QLatin1String("Why."), heading);
+        }
+        // Not a heading, or nothing above it: all of it is the advice.
+        for (const char* text : {"Background: the API sorts by id.", "Background:\nThe API sorts by id."}) {
+            e2["text"] = text;
+            QCOMPARE(leadAdvice({e2}, t2)["text"].toString(), QString::fromLatin1(text));
+            QVERIFY(!leadAdvice({e2}, t2).contains("background"));
+        }
+        // Logged before question_at was: the question asked before it.
+        e.remove("question_at");
+        QCOMPARE(leadAdvice({e}, t1)["text"].toString(), longText);
+        QVERIFY(leadAdvice({e}, t2).isEmpty());
     }
 
     void panelView_aQuestionTheLeadHasIsNoCard() {

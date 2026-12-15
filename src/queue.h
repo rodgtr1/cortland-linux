@@ -1128,7 +1128,18 @@ QString leadMovedText(const QString& from, const QString& to, const QString& why
 QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString& timeout);
 // What the lead reads: the item, the spec's title, the worker's whole question,
 // what to answer and what to escalate, and how to reply.
-QString leadQuestion(const Item& item, const QString& question);
+// `key` (questionKey) goes in the commands it's given, so a late reply can't
+// land on the next question.
+QString leadQuestion(const Item& item, const QString& question, const QString& key = {});
+// A short name for the question asked at `questionAt` (ISO with ms): what
+// queue answer and escalate --for take. Empty for a bad time.
+QString questionKey(const QString& questionAt);
+// The lead's escalation of the question asked at `questionAt` (the task log's
+// time, ISO with ms), from the item's answers: {text (its advice, whole),
+// background? (what follows a line "Background:"), reply? (what it proposes
+// you send), at}. Empty when that question has none: an earlier question's
+// escalation never stands in, not even when the same words are asked again.
+QJsonObject leadAdvice(const QJsonArray& answers, const QString& questionAt);
 // What the worker gets when you overrule the lead's answer.
 QString overruleText(const QString& correction);
 

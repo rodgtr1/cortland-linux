@@ -926,6 +926,9 @@ struct LeadRig {
                     "  sandbox) \"$CTL\" ask 'sandbox denied: /usr/x is a read-only file system' >/dev/null ;;\n"
                     "  *) \"$CTL\" ask \"Should $id merge phase 1 from the card?\" >/dev/null ;;\n"
                     "esac\n"
+                    // asks-twice: another question, once the test writes ask-again.
+                    "[ -e \"$d/asks-twice\" ] && ( while [ ! -e \"$d/ask-again\" ]; do sleep 0.1; done\n"
+                    "  \"$CTL\" ask \"$(cat \"$d/ask-again\")\" >/dev/null ) &\n"
                     + QByteArray(kHook) + "[ \"$(cat \"$d/worker-mode\" 2>/dev/null)\" = prompt ] || hook done\n" +
                     mailLoop(QStringLiteral("\"$d/worker-got\""), false).toUtf8() + "\n");
         q.rig.write(QStringLiteral("lead.sh"),
@@ -947,7 +950,11 @@ struct LeadRig {
                     "    ( while [ ! -e \"$d/lead-reply\" ]; do sleep 0.1; done\n"
                     "      verb=$(head -1 \"$d/lead-reply\"); text=$(tail -n +2 \"$d/lead-reply\")\n"
                     "      sock=$CORTLAND_SOCKET_PATH; [ \"$verb\" = escalate ] && sock=$SANDBOX_SOCK\n"
-                    "      CORTLAND_SOCKET_PATH=$sock \"$CTL\" queue \"$verb\" \"$id\" \"$text\" >\"$d/lead.out\" 2>&1 ) & ;;\n"
+                    // lead-for: the question's key; lead-proposes: the reply it proposes.
+                    "      key=(); [ -e \"$d/lead-for\" ] && key=(--for \"$(cat \"$d/lead-for\")\")\n"
+                    "      prop=(); [ -e \"$d/lead-proposes\" ] && prop=(--reply \"$(cat \"$d/lead-proposes\")\")\n"
+                    "      CORTLAND_SOCKET_PATH=$sock \"$CTL\" queue \"$verb\" \"$id\" \"${key[@]}\" \"$text\" \"${prop[@]}\" "
+                    ">\"$d/lead.out\" 2>&1 ) & ;;\n"
                     // Asked to draft: each lead-draft<n> (answer, then why) is
                     // a queue draft, through the sandbox socket for n = 2.
                     "  *'kind=\"draft\"'*)\n"
@@ -12129,6 +12136,125 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("(escalate)")), 5000);
         // Yours now: the lead can't answer it any more.
         QVERIFY(!r.q.rig.read(QStringLiteral("worker-got")).contains("from=\"lead\""));
+    }
+
+    // The lead escalates two decisions with the reply it proposes: you get
+    // all of both with the question, the worker nothing. A second opinion
+    // opens another agent and leaves them. Sent, it's logged as drafted by
+    // the lead. The same words asked again are another question: no advice
+    // carries over, and the lead's late reply to the first is refused.
+    void queueLeadProposesAReplyToTheOpenQuestion() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString advice = QStringLiteral("1. The layout: I recommend the grid. ") + QStringLiteral("It fits. ").repeated(60) +
+                               QStringLiteral("2. The order: I recommend newest first.");
+        r.q.rig.write(QStringLiteral("asks-twice"), "");
+        r.q.rig.write(QStringLiteral("lead-proposes"), "The grid, newest first.");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        // The question's key, from the command the lead is given.
+        static const QRegularExpression keyed(QStringLiteral("queue escalate q[a-z0-9]+ --for ([a-z0-9]+)"));
+        auto keys = [&] {
+            QStringList out;
+            for (auto m = keyed.globalMatch(QString::fromUtf8(r.q.rig.read(QStringLiteral("lead-got")))); m.hasNext();)
+                out << m.next().captured(1);
+            return out;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(int(keys().size()), 1, 20000);
+        const QString first = keys().first();
+        r.q.rig.write(QStringLiteral("lead-for"), first.toUtf8());
+        r.q.rig.write(QStringLiteral("lead-reply"), "escalate\n" + advice.toUtf8());
+        QTRY_VERIFY2_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), r.q.rig.read(QStringLiteral("lead.out")).constData(), 20000);
+        QVERIFY(r.item(id)->leadNote.size() < 340);  // the card's, cut
+        QJsonObject shown = r.show(id);
+        const QString askedAt = shown.value(QStringLiteral("question_at")).toString();
+        QCOMPARE(queue::questionKey(askedAt), first);
+        QCOMPARE(shown.value(QStringLiteral("lead_advice")).toObject().value(QStringLiteral("text")).toString(), advice);
+        QCOMPARE(shown.value(QStringLiteral("lead_advice")).toObject().value(QStringLiteral("reply")).toString(),
+                 QStringLiteral("The grid, newest first."));
+        QVERIFY(shown.value(QStringLiteral("draft")).isUndefined());
+        QTest::qWait(1000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QVERIFY(!r.q.rig.read(QStringLiteral("worker-got")).contains("newest first"));
+
+        // Second opinions: another agent each time, though the lead is there.
+        for (int n = 1; n <= 2; ++n) {
+            r.q.rig.write(QStringLiteral("drafter-go"), "The list, take " + QByteArray::number(n) + ".\nIt's denser.");
+            auto asking = std::async(std::launch::async, [&] {
+                return sendIpcSync(r.q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("queue_ask_agent")},
+                                                  {QStringLiteral("id"), id}, {QStringLiteral("another"), true},
+                                                  {QStringLiteral("cwd"), r.q.root}}, 15000);
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(asking.wait_for(std::chrono::seconds(0)) == std::future_status::ready, 15000);
+            const QJsonObject asked = asking.get();
+            QVERIFY2(asked.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(asked).toJson()));
+            QCOMPARE(asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("asked")).toString(), QStringLiteral("bash"));
+            QTRY_COMPARE_WITH_TIMEOUT(r.show(id).value(QStringLiteral("draft")).toObject().value(QStringLiteral("text")).toString(),
+                                      QStringLiteral("The list, take %1.").arg(n), 10000);
+        }
+        QVERIFY(r.q.rig.read(QStringLiteral("drafter-brief.md")).contains("proposed reply, not sent: The grid, newest first."));
+        QVERIFY(!r.q.rig.read(QStringLiteral("lead-got")).contains("kind=\"draft\""));
+        shown = r.show(id);
+        const QJsonArray earlier = shown.value(QStringLiteral("draft")).toObject().value(QStringLiteral("earlier")).toArray();
+        QCOMPARE(int(earlier.size()), 1);
+        QCOMPARE(earlier.first().toObject().value(QStringLiteral("text")).toString(), QStringLiteral("The list, take 1."));
+        QCOMPARE(shown.value(QStringLiteral("lead_advice")).toObject().value(QStringLiteral("text")).toString(), advice);
+
+        // Your Send, with the lead's reply edited.
+        const QJsonObject sent = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                              {QStringLiteral("pane_id"), shown.value(QStringLiteral("pane"))},
+                                              {QStringLiteral("text"), QStringLiteral("The grid, oldest first.")},
+                                              {QStringLiteral("queue_draft"), id}, {QStringLiteral("queue_draft_by"), QStringLiteral("lead")}});
+        QVERIFY2(sent.value(QStringLiteral("ok")).toBool(), qPrintable(sent.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("The grid, oldest first."), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Running, 5000);
+        shown = r.show(id);
+        const QJsonObject mine = shown.value(QStringLiteral("answers")).toArray().last().toObject();
+        QCOMPARE(mine.value(QStringLiteral("by")).toString(), QStringLiteral("you"));
+        QCOMPARE(mine.value(QStringLiteral("drafted_by")).toString(), QStringLiteral("lead"));
+        QVERIFY(shown.value(QStringLiteral("lead_advice")).isUndefined());
+
+        // The same words again: the lead's late reply to the first isn't this one's.
+        QFile::remove(r.q.rig.dir.filePath(QStringLiteral("lead.out")));
+        r.q.rig.write(QStringLiteral("ask-again"), "Should " + id.toUtf8() + " merge phase 1 from the card?");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead.out")).contains("has asked another question since"),
+                                  r.q.rig.read(QStringLiteral("lead.out")).constData(), 20000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QVERIFY(!r.item(id)->leadAsked.isEmpty());
+        shown = r.show(id);
+        QVERIFY(shown.value(QStringLiteral("question_at")).toString() != askedAt);
+        QVERIFY(shown.value(QStringLiteral("lead_advice")).isUndefined());
+        QVERIFY(shown.value(QStringLiteral("draft")).isUndefined());
+        QCOMPARE(int(keys().size()), 2);
+        QVERIFY(keys().last() != first);
+    }
+
+    // After a restart the advice and the proposed reply are still there, for
+    // the question they're for (the item, its answers and its task on disk).
+    void queueLeadAdviceOutlastsARestart() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-proposes"), "The grid.");
+        r.q.rig.write(QStringLiteral("lead-reply"), "escalate\nWhich layout ships: I recommend the grid.");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        const QJsonObject before = r.show(id);
+        QVERIFY(!before.value(QStringLiteral("lead_advice")).toObject().isEmpty());
+        r.q.rig.daemon.reset();
+        QVERIFY(r.q.rig.listen());
+        const QJsonObject after = r.show(id);
+        QCOMPARE(after.value(QStringLiteral("state")).toString(), QStringLiteral("blocked"));
+        QCOMPARE(after.value(QStringLiteral("question_at")), before.value(QStringLiteral("question_at")));
+        QCOMPARE(after.value(QStringLiteral("question")), before.value(QStringLiteral("question")));
+        QCOMPARE(after.value(QStringLiteral("lead_advice")), before.value(QStringLiteral("lead_advice")));
+        QCOMPARE(after.value(QStringLiteral("lead_advice")).toObject().value(QStringLiteral("reply")).toString(), QStringLiteral("The grid."));
     }
 
     // A lead that doesn't answer within lead_timeout: the question is yours.
