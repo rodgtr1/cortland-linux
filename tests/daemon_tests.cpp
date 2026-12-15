@@ -21225,6 +21225,13 @@ private slots:
         if (!DaemonPty::listSessions(sessions, sock, nullptr, &layouts)) return {};
         return layouts;
     }
+    static int detachedSessionCount(const QString& sock) {
+        QJsonArray sessions;
+        if (!DaemonPty::listSessions(sessions, sock)) return -1;
+        return int(std::count_if(sessions.begin(), sessions.end(), [](const QJsonValue& v) {
+            return !v.toObject().value(QStringLiteral("attached")).toBool(true);
+        }));
+    }
     static QJsonObject tabLayoutById(const QJsonArray& layouts, const QString& tabId) {
         for (const QJsonValue& v : layouts)
             if (v.toObject().value(QStringLiteral("tabId")).toString() == tabId) return v.toObject();
@@ -21264,6 +21271,10 @@ private slots:
             sids << pty.sessionId();
         }
         auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(sock); });
+        // cortlandd runs in this process, so a shell it has just forked holds
+        // a copy of its client's socket until it closes what it inherited, and
+        // the session stays attached until then.
+        QTRY_COMPARE_WITH_TIMEOUT(detachedSessionCount(sock), 4, 3000);
 
         // No layout stored (SessionList as from an older daemon): every
         // session reopens in a tab of its own.
