@@ -2264,6 +2264,9 @@ Rectangle {
                                     width: parent.width
                                     spacing: view.px(6)
                                     readonly property real readyWidth: looseReady.visible ? looseReady.width + spacing : 0
+                                    // What the title and status share. A long status (why it waits)
+                                    // leaves the title up to half, and elides in the rest.
+                                    readonly property real textWidth: Math.max(0, width - view.px(30) - readyWidth)
                                     Dot {
                                         anchors.verticalCenter: parent.verticalCenter
                                         role: line.isStack ? "waiting" : line.r.t.role
@@ -2273,8 +2276,9 @@ Rectangle {
                                     }
                                     Text {
                                         id: looseTitle
+                                        objectName: line.isStack ? "" : "queueLooseTitle:" + line.r.t.id
                                         anchors.verticalCenter: parent.verticalCenter
-                                        width: Math.min(implicitWidth, parent.width - looseStatus.implicitWidth - view.px(30) - parent.readyWidth)
+                                        width: Math.min(implicitWidth, Math.max(parent.textWidth / 2, parent.textWidth - looseStatus.implicitWidth))
                                         text: line.isStack ? "" : line.r.t.title
                                         elide: Text.ElideRight
                                         color: view.cText
@@ -2282,8 +2286,9 @@ Rectangle {
                                     }
                                     Text {
                                         id: looseStatus
+                                        objectName: line.isStack ? "" : "queueLooseStatus:" + line.r.t.id
                                         anchors.verticalCenter: parent.verticalCenter
-                                        width: parent.width - looseTitle.width - view.px(30) - parent.readyWidth
+                                        width: parent.textWidth - looseTitle.width
                                         horizontalAlignment: Text.AlignRight
                                         elide: Text.ElideRight
                                         text: line.isStack ? "" : line.r.t.status.split(" · ")[0]

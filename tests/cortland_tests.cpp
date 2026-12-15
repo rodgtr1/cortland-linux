@@ -13687,6 +13687,19 @@ private slots:
             QueueHarness h(width);
             QVERIFY(h.view && QTest::qWaitForWindowExposed(&h.window));
             if (!shots.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QStringLiteral("%1/panel-%2.png").arg(shots).arg(width)); }
+            if (width == 360) {
+                // The reason is far wider than the row: it elides, beside the title.
+                QQuickItem* title = h.find("queueLooseTitle:qerrs");
+                QQuickItem* status = h.find("queueLooseStatus:qerrs");
+                QVERIFY(title && title->isVisible() && status && status->isVisible());
+                QQuickItem* row = title->parentItem();
+                QVERIFY(status->implicitWidth() > row->width());
+                QVERIFY2(title->width() >= qMin(title->implicitWidth(), row->width() / 3), qPrintable(QString::number(title->width())));
+                QVERIFY(status->width() >= row->width() / 3);
+                QVERIFY(status->property("truncated").toBool());
+                QVERIFY(title->x() >= 0 && status->x() >= title->x() + title->width());
+                QVERIFY(status->x() + status->width() <= row->width());
+            }
             QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qerrs"));
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(QStringLiteral("%1/drawer-%2.png").arg(shots).arg(width)); }
