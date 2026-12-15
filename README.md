@@ -231,8 +231,40 @@ commands = [
 - **Agents can run them too:** `cortland-ctl verify --wait` prints the results
   as JSON and exits 1 when a check fails.
 
-Each command has `timeout_seconds` (600 by default). Panes on a remote host
+Each command has `timeout_seconds` (600 by default). A command that waits for
+another build in the same checkout (this repository's `bin/build` and
+`bin/test` share `build/.lock`) can say so on `CORTLAND_LOCK_FD`
+(`bin/checkout-lock` shows how; see `docs/protocol.md`): the wait shows on the
+check, doesn't count against its timeout, and is bounded by
+`lock_wait_seconds` (1800 by default). A check that gives up waiting is shown
+as **lock busy** and isn't sent to the agent to fix. Panes on a remote host
 don't run checks; workers there with no pane do.
+
+A command can say how to replay a failing test on its own, to tell a flaky
+test from a real failure:
+
+```toml
+commands = [{ name = "daemon", run = "bin/test daemon", tests = "qtest",
+              replay = "cd build/daemon-tests && ./daemon_tests \"${CORTLAND_REPLAY_TEST##*::}\"" }]
+```
+
+`tests` is the output format failing tests are read in (`qtest`: QtTest's
+`FAIL!  : Class::function()` lines, named `Class::function`; QtTest itself
+takes the function alone, hence `##*::`). When the command fails with exactly one
+such test, `replay` runs once, in the same sandbox, environment, timeout and
+lock budget, with the test's name in `CORTLAND_REPLAY_TEST` (a plain
+identifier, never put into the command line; nothing else from the output is
+used). If it passes, the check is a **suspected intermittent** failure: it
+still failed, and it isn't sent to the agent to fix. Otherwise each failed
+check says why it wasn't replayed. Each run also records what it ran on: the
+commit, the working tree before and after (a run whose files changed under it
+is stale, never a pass, and sent nowhere), and fingerprints of the commands and environment.
+Output is kept with secrets masked.
+
+A queue item's failing checks are also run on the commit its branch started
+from, in a throwaway worktree, the same way: only a test that passes there is
+sent back to its worker; one that fails there too, or that can't be compared,
+is left for you (docs/queue.md, "The base").
 
 ## Proof
 
@@ -698,6 +730,44 @@ Cortland refreshes installed hooks and skills at startup. Use
 **Preferences → Agents → Remove…** to preview removal before uninstalling.
 See the [Linux walkthrough](docs/linux-first-run.md) for details.
 
+### Upgrade and roll back
+
+Upgrade the way you installed, so you keep one copy. `install.sh` picks the
+channel itself: on Arch (pacman and makepkg found) it builds the Arch
+package, anywhere else (or with `--appimage`) it installs the AppImage. An
+AppImage install on Arch needs `--appimage` every time, or the next run adds
+the package beside it. **Preferences → About** shows which one you have.
+
+| | Upgrade to the latest | Roll back to a release |
+|---|---|---|
+| Arch package | `curl -fsSL https://cortland.app/install.sh \| sh` | `… \| sh -s -- --version vX.Y.Z` |
+| AppImage | `… \| sh -s -- --appimage` | `… \| sh -s -- --appimage --version vX.Y.Z` |
+| `bin/install` checkout | `git fetch --tags && git checkout vX.Y.Z`, then `bin/install` | the same, with the older tag |
+
+- **Arch:** `--version` builds that release's PKGBUILD. If the installer says
+  there's no PKGBUILD for it, that release can't be built as a package this
+  way.
+- **AppImage:** older builds in `~/.local/share/cortland/app/` are deleted
+  once nothing runs from them, so rolling back downloads that release again.
+- **Which version you have:** `cortland --version`, or `cortland doctor` and
+  **Preferences → About**, which add the build id.
+- **Sessions:** installing while Cortland is open is safe; quit and reopen it
+  to switch. On reopening, the new build takes over `cortlandd` and keeps
+  your panes. If the hand-over fails, Cortland keeps the running `cortlandd`
+  and `cortland doctor` reports it as a different build. A `cortlandd` from
+  before protocol v2 asks whether to keep or end its sessions. Rolling back
+  to a release with an older `cortlandd` protocol may not keep panes: finish
+  or save the work in them first.
+- **Back up first:** an older build may not understand settings a newer one
+  added. Settings are in `~/.config/cortland` and the saved layout in
+  `~/.local/state/cortland`; `--uninstall` keeps both, and agent hooks stay
+  in each agent's own settings.
+  `cp -a ~/.config/cortland ~/.config/cortland.bak` is enough for settings.
+
+Something wrong after an upgrade? **Preferences → About → Copy diagnostics**
+(or `cortland doctor`) gives a report that's safe to paste into an issue: no
+paths, names, keys or logs, and nothing is sent anywhere.
+
 ### Shipped skills
 
 - **`cortland-panes`** (always installed with an agent integration): teaches
@@ -774,7 +844,8 @@ launch):
 - **A global shortcut** to the agent needing you, as a line to add to your
   Hyprland bindings (Super+Shift+J, say). Cortland doesn't edit your config.
 - **Default terminal.** Makes Super+Return open Cortland, through
-  `~/.config/xdg-terminals.list`.
+  `~/.config/xdg-terminals.list`. It records the list first, and
+  **Restore …** undoes only Cortland's line, keeping your later edits.
 
 Off Omarchy, the same page offers a Waybar module (`cortland-ctl status
 --follow`) and the Hyprland shortcut where they apply.

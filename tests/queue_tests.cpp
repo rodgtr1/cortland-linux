@@ -3,11 +3,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QRandomGenerator>
 #include <QTemporaryDir>
 #include <QtTest>
 
 #include "queue.h"
 #include "queuenext.h"
+#include "queueexplain.h"
 
 using namespace queue;
 
@@ -615,6 +617,224 @@ private slots:
         QVERIFY(!holdsSlot(State::Review) && !holdsSlot(State::Ready) && !holdsSlot(State::Stale));
     }
 
+    // ---- Heavy checks across worktrees (CheckGate) ----
+
+    // A checking item whose checks wait for the repository's permit holds no
+    // slot, so the next worker can start; once its checks run it holds one.
+    void pickNext_checksWaitingForAPermitHoldNoSlot() {
+        QList<Item> items{make("qaaaa", State::Running), make("qbbbb", State::Checking), make("qcccc", State::Ready)};
+        QVERIFY(pickNext(items, 2, {}, "main").id.isEmpty());
+        QCOMPARE(slotsHeld(items), 2);
+        QCOMPARE(slotsHeld(items, {"qbbbb"}), 1);
+        QCOMPARE(pickNext(items, 2, {}, "main", {"qbbbb"}).id, QStringLiteral("qcccc"));
+        // Only a checking item's wait counts: a running one named there still holds its slot.
+        QVERIFY(pickNext(items, 2, {}, "main", {"qaaaa"}).id.isEmpty());
+    }
+
+    // Three worktrees of one repository and a second repository: one heavy
+    // check at a time in the first, in the order asked; the second isn't held
+    // up by it. Each grant records how long it waited; the peak is one.
+    void checkGate_onePerRepositoryAcrossWorktrees() {
+        CheckGate g(1, 0);
+        const auto a1 = g.enter("/r/a", "/r/a", "qa1", false, 1000);
+        const auto a2 = g.enter("/r/a", "/w/a2", "qa2", false, 1100);
+        const auto a3 = g.enter("/r/a", "/w/a3", "qa3", false, 1200);
+        const auto b1 = g.enter("/r/b", "/r/b", "qb1", false, 1300);
+        QVERIFY(a1.granted && !a2.granted && !a3.granted);
+        QVERIFY(b1.granted);  // another repository goes at once
+        QCOMPARE(g.position(a2.ticket), 1);
+        QCOMPARE(g.position(a3.ticket), 2);
+        QCOMPARE(g.position(a1.ticket), 0);
+        const QString why = g.reason(a3.ticket, 4200);
+        QVERIFY2(why.contains("qa1") && why.contains("2 of 2 in line") && why.contains("1 of 1 at once in a") &&
+                     why.contains("3s so far"),
+                 qPrintable(why));
+        QVERIFY(g.reason(a1.ticket, 4200).isEmpty());
+        QCOMPARE(g.stats("/r/a").active, 1);
+        QCOMPARE(g.stats("/r/a").waiting, 2);
+        // a1 done: a2, then a3, in turn.
+        QCOMPARE(g.leave(a1.ticket, 5000), (QList<quint64>{a2.ticket}));
+        QCOMPARE(g.ticket(a2.ticket)->grantedMs, 5000);
+        QCOMPARE(g.leave(b1.ticket, 5500), QList<quint64>{});
+        QCOMPARE(g.leave(a2.ticket, 9000), (QList<quint64>{a3.ticket}));
+        QCOMPARE(g.leave(a3.ticket, 9500), QList<quint64>{});
+        const CheckGate::Stats a = g.stats("/r/a");
+        QCOMPARE(a.peak, 1);
+        QCOMPARE(a.granted, 3);
+        QCOMPARE(a.active, 0);
+        QCOMPARE(a.waiting, 0);
+        QCOMPARE(a.totalWaitMs, qint64(0 + 3900 + 7800));
+        QCOMPARE(a.longestWaitMs, qint64(7800));
+        QCOMPARE(g.stats("/r/b").peak, 1);
+        QVERIFY(g.tickets("/r/a").isEmpty());
+    }
+
+    // One writer per worktree: asking again joins the worktree's ticket while
+    // it waits, and while it runs when joining is wanted (cortland-ctl
+    // verify); a report's checks want a run of their own, after it. With room
+    // for two, a worktree's second run still waits for its first, and the
+    // line moves past it meanwhile.
+    void checkGate_oneWriterPerWorktreeAndJoining() {
+        CheckGate g(1, 0);
+        const auto a1 = g.enter("/r/a", "/w/1", "pane", true, 0);
+        const auto a2 = g.enter("/r/a", "/w/2", "qa2", false, 0);
+        const auto again = g.enter("/r/a", "/w/2", "verify", true, 10);  // joins the waiting one
+        QVERIFY(again.joined && !again.granted);
+        QCOMPARE(again.ticket, a2.ticket);
+        const auto join = g.enter("/r/a", "/w/1", "verify", true, 20);  // joins the run
+        QVERIFY(join.joined && join.granted);
+        QCOMPARE(join.ticket, a1.ticket);
+        const auto fresh = g.enter("/r/a", "/w/1", "qa1", false, 30);  // its own run, later
+        QVERIFY(!fresh.joined && !fresh.granted);
+        QVERIFY(fresh.ticket != a1.ticket);
+        QCOMPARE(g.ticketFor("/w/1"), fresh.ticket);
+        QCOMPARE(g.stats("/r/a").granted, 1);  // joining granted nothing new
+
+        CheckGate two(2, 0);
+        const auto t1 = two.enter("/r/a", "/w/1", "x", false, 0);
+        const auto t1b = two.enter("/r/a", "/w/1", "x2", false, 1);
+        const auto t2 = two.enter("/r/a", "/w/2", "y", false, 2);
+        QVERIFY(t1.granted && !t1b.granted && t2.granted);  // /w/2 passed /w/1's second
+        QCOMPARE(two.stats("/r/a").active, 2);
+        QCOMPARE(two.leave(t2.ticket, 3), QList<quint64>{});  // a free permit, but /w/1 still writes
+        QCOMPARE(two.leave(t1.ticket, 4), (QList<quint64>{t1b.ticket}));
+        QCOMPARE(two.stats("/r/a").peak, 2);
+    }
+
+    // Cancelling and giving up: a waiting ticket that leaves is gone from the
+    // line; a running one that leaves lets the next in; leaving twice, or an
+    // unknown ticket, changes nothing. A wait past maxWaitMs gives up, and
+    // what it frees goes on. No permit outlives its ticket.
+    void checkGate_cancelExpireAndNoLeaks() {
+        CheckGate g(1, 60000);
+        const auto a = g.enter("/r", "/w/a", "qa", false, 0);
+        const auto b = g.enter("/r", "/w/b", "qb", false, 1000);
+        const auto c = g.enter("/r", "/w/c", "qc", false, 2000);
+        QVERIFY(g.reason(b.ticket, 1000).contains("gives up after 60s"));
+        QCOMPARE(g.nextDeadline(), 61000);
+        QCOMPARE(g.leave(b.ticket, 3000), QList<quint64>{});  // cancelled while waiting
+        QCOMPARE(g.stats("/r").cancelled, 1);
+        QCOMPARE(g.position(c.ticket), 1);
+        QCOMPARE(g.leave(b.ticket, 3000), QList<quint64>{});  // again: nothing
+        QCOMPARE(g.leave(999, 3000), QList<quint64>{});
+        QList<quint64> expired;
+        QCOMPARE(g.expire(61999, &expired), QList<quint64>{});
+        QVERIFY(expired.isEmpty());
+        QCOMPARE(g.expire(62000, &expired), QList<quint64>{});
+        QCOMPARE(expired, QList<quint64>{c.ticket});
+        QCOMPARE(g.stats("/r").expired, 1);
+        QVERIFY(!g.ticket(c.ticket));
+        QCOMPARE(g.nextDeadline(), -1);
+        // The holder never waited, so it isn't given up.
+        QVERIFY(g.ticket(a.ticket)->granted());
+        const auto d = g.enter("/r", "/w/d", "qd", false, 70000);
+        QCOMPARE(g.leave(a.ticket, 80000), QList<quint64>{d.ticket});
+        QCOMPARE(g.leave(d.ticket, 81000), QList<quint64>{});
+        const CheckGate::Stats st = g.stats("/r");
+        QCOMPARE(st.active, 0);
+        QCOMPARE(st.waiting, 0);
+        QVERIFY(g.tickets("/r").isEmpty());
+        // A wait that expires while the permit is free can't happen (it'd
+        // have been granted), but an expiry that frees a worktree lets the
+        // line on: with limit 1 nothing more to show. Off (0): nothing expires.
+        CheckGate off(1, 0);
+        off.enter("/r", "/w/a", "a", false, 0);
+        const auto w = off.enter("/r", "/w/b", "b", false, 0);
+        QVERIFY(off.expire(1LL << 40, &expired).isEmpty());
+        QVERIFY(off.ticket(w.ticket));
+        QCOMPARE(off.nextDeadline(), -1);
+    }
+
+    // Many worktrees asking at random, each run taking a while: no more than
+    // the limit ever run at once per repository, every ticket is granted in
+    // the order asked (none starves), and the gate ends empty.
+    void checkGate_fairUnderLoad() {
+        for (int limit : {1, 2}) {
+            CheckGate g(limit, 0);
+            QRandomGenerator rng(42 + limit);
+            const QStringList repos{"/r/a", "/r/b"};
+            QHash<QString, QList<quint64>> asked, grantedOrder;
+            QList<quint64> running;
+            qint64 now = 0;
+            int made = 0;
+            auto noteGrant = [&](quint64 id) {
+                grantedOrder[g.ticket(id)->repo] << id;
+                running << id;
+            };
+            while (made < 200 || !running.isEmpty()) {
+                now += 10;
+                if (made < 200 && rng.bounded(2) == 0) {
+                    const QString repo = repos.at(int(rng.bounded(2)));
+                    const QString wt = repo + "/w" + QString::number(rng.bounded(3));
+                    const auto e = g.enter(repo, wt, "x", false, now);
+                    if (!e.joined) {
+                        asked[repo] << e.ticket;
+                        ++made;
+                        if (e.granted) noteGrant(e.ticket);
+                    }
+                } else if (!running.isEmpty()) {
+                    const quint64 done = running.takeAt(int(rng.bounded(int(running.size()))));
+                    for (quint64 id : g.leave(done, now)) noteGrant(id);
+                }
+                for (const QString& r : repos) QVERIFY(g.stats(r).active <= limit);
+            }
+            for (const QString& r : repos) {
+                // Every ticket ran; with limit 1, in exactly the order asked.
+                QCOMPARE(grantedOrder[r].size(), asked[r].size());
+                if (limit == 1) QCOMPARE(grantedOrder[r], asked[r]);
+                QCOMPARE(g.stats(r).peak, limit);
+                QCOMPARE(g.stats(r).active, 0);
+                QCOMPARE(g.stats(r).waiting, 0);
+                QVERIFY(g.tickets(r).isEmpty());
+            }
+        }
+    }
+
+    void checkWaitSeconds_parses() {
+        QCOMPARE(checkWaitSeconds("1h"), 3600);
+        QCOMPARE(checkWaitSeconds("90s"), 90);
+        QCOMPARE(checkWaitSeconds("off"), 0);
+        QCOMPARE(checkWaitSeconds("0"), 0);
+        QCOMPARE(checkWaitSeconds("nonsense"), 3600);
+    }
+
+    // The repository a checkout belongs to: one identity for the main
+    // checkout and each linked worktree, whatever path leads there; another
+    // repository has its own.
+    void repositoryIdentity_sharedByWorktrees() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        auto git = [](const QString& dir, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(dir);
+            p.start("git", QStringList{"-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"} + args);
+            return p.waitForFinished(20000) && p.exitCode() == 0;
+        };
+        const QString a = tmp.filePath("a"), b = tmp.filePath("b");
+        QDir().mkpath(a);
+        QDir().mkpath(b);
+        QVERIFY(git(a, {"init", "-q"}));
+        QVERIFY(git(a, {"commit", "-q", "--allow-empty", "-m", "x"}));
+        QVERIFY(git(b, {"init", "-q"}));
+        QVERIFY(git(a, {"worktree", "add", "-q", tmp.filePath("wt1"), "-b", "one"}));
+        QVERIFY(git(a, {"worktree", "add", "-q", tmp.filePath("nested/wt2"), "-b", "two"}));
+        QVERIFY(QFile::link(a, tmp.filePath("alias")));
+        const QString id = QFileInfo(a).canonicalFilePath();
+        QCOMPARE(repositoryIdentity(a), id);
+        QCOMPARE(repositoryIdentity(a + "/"), id);
+        QCOMPARE(repositoryIdentity(tmp.filePath("alias")), id);
+        QCOMPARE(repositoryIdentity(tmp.filePath("wt1")), id);
+        QCOMPARE(repositoryIdentity(tmp.filePath("nested/wt2")), id);
+        QCOMPARE(repositoryIdentity(b), QFileInfo(b).canonicalFilePath());
+        // A folder inside a checkout belongs to it.
+        QDir().mkpath(tmp.filePath("wt1/src/deep"));
+        QCOMPARE(checkoutOf(tmp.filePath("wt1/src/deep")), tmp.filePath("wt1"));
+        QCOMPARE(checkoutOf(a), a);
+        QCOMPARE(repositoryIdentity(checkoutOf(tmp.filePath("wt1/src/deep"))), id);
+        QVERIFY(checkoutOf(QStringLiteral("/")).isEmpty());
+        QVERIFY(repositoryIdentity(b) != id);
+    }
+
     // ---- Stale rule ----
     void staleRule() {
         const QList<Item> items{make("qaaaa", State::Review),
@@ -858,6 +1078,331 @@ private slots:
         QCOMPARE(back->checksDetail, it.checksDetail);
         QCOMPARE(back->finished, it.finished);
         QCOMPARE(back->worktreeNote, it.worktreeNote);
+    }
+
+    // A check that only gave up waiting for a lock is nothing for the
+    // worker to fix: with no other failure the item is yours, and alongside
+    // one, only that one goes back.
+    void checksOutcome_keepsLockWaitsFromTheWorker() {
+        const QJsonObject passed{{"name", "lint"}, {"state", "passed"}, {"exit_code", 0}};
+        const QJsonObject waited{{"name", "test"},
+                                 {"state", "wait_timed_out"},
+                                 {"exit_code", -1},
+                                 {"reason", "gave up after waiting 1800 s for build/.lock"},
+                                 {"output_tail", "Waiting for another build in this checkout…"}};
+        const QJsonObject slow{{"name", "app"},
+                               {"state", "timed_out"},
+                               {"exit_code", -1},
+                               {"reason", "timed out after 600 s running, besides 40 s waiting for build/.lock"},
+                               {"output_tail", "PASS one\nslow two"}};
+        ChecksOutcome o = checksOutcome(QJsonArray{passed, waited});
+        QVERIFY(o.onlyWaited());
+        QVERIFY(o.tail.isEmpty());
+        QCOMPARE(o.waited, QStringList{"test: gave up after waiting 1800 s for build/.lock"});
+        // Waiting alone uses up no automatic round: the runner sets them all
+        // used before ChecksFail, which then makes it yours.
+        Item it = make(QStringLiteral("qab23"), State::Checking);
+        it.autoRounds = kMaxAutoRounds;
+        QVERIFY(apply(it, Event::ChecksFail, nullptr, "checks couldn't finish: " + o.waited.join("; ")));
+        QCOMPARE(it.state, State::Review);
+        QVERIFY(it.reason.contains("build/.lock"));
+
+        o = checksOutcome(QJsonArray{waited, slow});
+        QVERIFY(!o.onlyWaited());
+        QCOMPARE(o.failed.size(), 1);
+        QVERIFY(o.failed[0].startsWith("app: timed_out (exit -1), timed out after 600 s running"));
+        QVERIFY(!o.tail.contains("Waiting for another build"));
+        const QString message = failureMessage(o.failed.join("; "), o.tail);
+        QVERIFY(message.contains("app: timed_out"));
+        QVERIFY(!message.contains("test:"));
+    }
+
+    // A check that failed and whose one test passed when replayed alone is
+    // a suspected intermittent failure: never a pass, never the worker's.
+    void checksOutcome_keepsIntermittentFromTheWorker() {
+        const QJsonObject flaky{{"name", "daemon"},
+                                {"state", "failed"},
+                                {"exit_code", 1},
+                                {"exit_kind", "exit"},
+                                {"tests", QJsonArray{"DaemonTests::queueDecideThenSendBack"}},
+                                {"replay", QJsonObject{{"test", "DaemonTests::queueDecideThenSendBack"}, {"state", "passed"}}},
+                                {"intermittent", true},
+                                {"output_tail", "FAIL!  : DaemonTests::queueDecideThenSendBack()"}};
+        const QJsonObject real{{"name", "app"}, {"state", "failed"}, {"exit_code", 2}, {"output_tail", "broken"}};
+        ChecksOutcome o = checksOutcome(QJsonArray{flaky});
+        QVERIFY(o.failed.isEmpty());
+        QVERIFY(o.nothingToFix());
+        QVERIFY(!o.onlyWaited());
+        QVERIFY(o.tail.isEmpty());
+        QCOMPARE(o.intermittent.size(), 1);
+        QVERIFY(o.intermittent[0].contains("queueDecideThenSendBack passed when run again alone"));
+        QVERIFY(o.intermittent[0].contains("not a pass"));
+        o = checksOutcome(QJsonArray{flaky, real});
+        QVERIFY(!o.nothingToFix());
+        QCOMPARE(o.failed.size(), 1);
+        QVERIFY(o.failed[0].startsWith("app: failed (exit 2)"));
+        QVERIFY(!o.tail.contains("queueDecideThenSendBack"));
+    }
+
+    // base_commit is kept in the item's file, and a retry clears it (the
+    // next start pins it again).
+    // ---- Comparing failures with the pinned base ----
+
+    static QJsonObject check(const QString& name, const QString& state, const QStringList& tests = {},
+                             const QString& tail = {}, const QString& exitKind = QStringLiteral("exit")) {
+        QJsonObject c{{QStringLiteral("name"), name},
+                      {QStringLiteral("state"), state},
+                      {QStringLiteral("exit_code"), state == QLatin1String("passed") ? 0 : 1},
+                      {QStringLiteral("exit_kind"), state == QLatin1String("passed") ? QStringLiteral("passed") : exitKind},
+                      {QStringLiteral("output_tail"), tail}};
+        if (!tests.isEmpty()) c[QStringLiteral("tests")] = QJsonArray::fromStringList(tests);
+        return c;
+    }
+    static QJsonObject baseEvidence(const QString& commit, const QString& config = QStringLiteral("cfg"),
+                                    const QString& env = QStringLiteral("env")) {
+        return {{QStringLiteral("revision"), commit},
+                {QStringLiteral("clean"), true},
+                {QStringLiteral("config"), config},
+                {QStringLiteral("environment"), env}};
+    }
+    static QString kindOf(const queue::BaseComparison& c, const QString& label) {
+        for (const queue::FailureVerdict& f : c.failures)
+            if (f.label() == label) return f.kind;
+        return QStringLiteral("(none)");
+    }
+
+    void baseline_throughCoversTheLastFailureTheBaseCouldExplain() {
+        QJsonObject flaky = check("app", "failed", {"A::x"});
+        flaky[QStringLiteral("intermittent")] = true;
+        QCOMPARE(queue::baselineThrough({check("build", "passed"), check("git", "passed")}), 0);
+        QCOMPARE(queue::baselineThrough({check("build", "passed"), flaky}), 0);
+        QCOMPARE(queue::baselineThrough({check("build", "wait_timed_out")}), 0);
+        QCOMPARE(queue::baselineThrough({check("build", "passed"), check("git", "failed"), check("app", "passed")}), 2);
+        QCOMPARE(queue::baselineThrough({check("build", "timed_out"), check("git", "passed"), check("app", "failed")}), 3);
+    }
+
+    // The same failure on both: not the worker's. One that passes on the
+    // base: a regression. A test the base's run named no failure for, where
+    // the base got through its tests: a regression too. Without that
+    // evidence: unknown.
+    void baseline_classifiesEachFailingTest() {
+        const QString base = QStringLiteral("0123456789abcdef0123456789abcdef01234567");
+        // Same failure on both.
+        {
+            const QJsonArray mine{check("build", "passed"), check("app", "failed", {"A::x"})};
+            const QJsonObject theirs{{"checks", QJsonArray{check("build", "passed"), check("app", "failed", {"A::x"})}}};
+            const queue::BaseComparison c = queue::compareWithBase(mine, theirs, base);
+            QCOMPARE(c.state, QStringLiteral("compared"));
+            QCOMPARE(c.failures.size(), 1);
+            QCOMPARE(kindOf(c, "app: A::x"), QStringLiteral("baseline"));
+            QVERIFY(!c.hasRegression());
+            QVERIFY2(c.failures[0].why.contains(base.left(12)), qPrintable(c.failures[0].why));
+        }
+        // Changed-only failure: passes on the base.
+        {
+            const QJsonArray mine{check("build", "passed"), check("app", "failed", {"A::x"})};
+            const QJsonObject theirs{{"checks", QJsonArray{check("build", "passed"), check("app", "passed")}}};
+            const queue::BaseComparison c = queue::compareWithBase(mine, theirs, base);
+            QCOMPARE(kindOf(c, "app: A::x"), QStringLiteral("regression"));
+            QVERIFY(c.hasRegression());
+            QCOMPARE(c.labels("regression"), QStringList{"app: A::x"});
+        }
+        // Mixed: A::x fails on both, A::y only here, B the check as a whole
+        // (no tests read) fails on both, C is intermittent, D gave up waiting.
+        {
+            QJsonObject flaky = check("c", "failed", {"C::z"});
+            flaky[QStringLiteral("intermittent")] = true;
+            flaky[QStringLiteral("replay")] = QJsonObject{{"test", "C::z"}, {"state", "passed"}};
+            const QJsonArray mine{check("app", "failed", {"A::x", "A::y"},
+                                        "PASS   : A::w()\nFAIL!  : A::x() boom\n   Loc: [a.cpp(1)]\nFAIL!  : A::y() bang\n"
+                                        "   Loc: [a.cpp(2)]\nTotals: 1 passed, 2 failed"),
+                                  check("b", "failed"), flaky, check("d", "wait_timed_out", {}, {}, "wait_timeout")};
+            const QJsonObject theirs{{"checks", QJsonArray{check("app", "failed", {"A::x"}), check("b", "failed")}}};
+            const queue::BaseComparison c = queue::compareWithBase(mine, theirs, base);
+            QCOMPARE(kindOf(c, "app: A::x"), QStringLiteral("baseline"));
+            QCOMPARE(kindOf(c, "app: A::y"), QStringLiteral("regression"));
+            QCOMPARE(kindOf(c, "b"), QStringLiteral("baseline"));
+            QCOMPARE(kindOf(c, "c: C::z"), QStringLiteral("intermittent"));
+            QCOMPARE(kindOf(c, "d"), QStringLiteral("environment"));
+            QCOMPARE(c.labels("regression"), QStringList{"app: A::y"});
+            // The worker hears A::y only: not A::x's lines, nor b, c or d.
+            const QString detail = queue::regressionDetail(c);
+            QVERIFY2(detail.contains("app: A::y") && !detail.contains("A::x") && !detail.contains("b:"), qPrintable(detail));
+            const QString tail = queue::regressionTail(mine, c);
+            QVERIFY2(tail.contains("FAIL!  : A::y() bang") && tail.contains("a.cpp(2)"), qPrintable(tail));
+            QVERIFY2(!tail.contains("A::x") && !tail.contains("a.cpp(1)") && !tail.contains("A::w"), qPrintable(tail));
+            QVERIFY2(c.summary().contains("1 new") && c.summary().contains("2 failing on the base too"), qPrintable(c.summary()));
+            const QJsonObject json = c.toJson();
+            QCOMPARE(json.value("failures").toArray().size(), 5);
+            QCOMPARE(json.value("commit").toString(), base);
+        }
+        // The base got through its tests and named only another: regression.
+        // The base failed without naming any (it didn't build): unknown.
+        {
+            const QJsonArray mine{check("app", "failed", {"A::y"})};
+            const queue::BaseComparison named =
+                queue::compareWithBase(mine, {{"checks", QJsonArray{check("app", "failed", {"A::x"})}}}, base);
+            QCOMPARE(kindOf(named, "app: A::y"), QStringLiteral("regression"));
+            const queue::BaseComparison silent =
+                queue::compareWithBase(mine, {{"checks", QJsonArray{check("app", "failed")}}}, base);
+            QCOMPARE(kindOf(silent, "app: A::y"), QStringLiteral("unknown"));
+            const queue::BaseComparison crashed =
+                queue::compareWithBase(mine, {{"checks", QJsonArray{check("app", "failed", {"A::x"}, {}, "crashed")}}}, base);
+            QCOMPARE(kindOf(crashed, "app: A::y"), QStringLiteral("unknown"));
+            const queue::BaseComparison stopped =
+                queue::compareWithBase(mine, {{"checks", QJsonArray{check("app", "wait_timed_out")}}}, base);
+            QCOMPARE(kindOf(stopped, "app: A::y"), QStringLiteral("unknown"));
+            const queue::BaseComparison missing = queue::compareWithBase(mine, {{"checks", QJsonArray{}}}, base);
+            QCOMPARE(kindOf(missing, "app: A::y"), QStringLiteral("unknown"));
+        }
+        // Nothing compared: everything the base could have explained is unknown.
+        {
+            const QJsonArray mine{check("app", "failed", {"A::x"}), check("b", "failed")};
+            const queue::BaseComparison c = queue::compareWithBase(mine, {}, base, QStringLiteral("trust refused"));
+            QCOMPARE(c.state, QStringLiteral("unknown"));
+            QCOMPARE(kindOf(c, "app: A::x"), QStringLiteral("unknown"));
+            QCOMPARE(kindOf(c, "b"), QStringLiteral("unknown"));
+            QVERIFY(!c.hasRegression());
+            QVERIFY(c.summary().contains("trust refused"));
+        }
+    }
+
+    // Dirty inputs or no pinned base: nothing is compared.
+    void baseline_refusedForDirtyInputsOrNoBase() {
+        const QJsonObject evidence{{"config", "cfg"}, {"environment", "env"}};
+        queue::Item it;
+        it.id = QStringLiteral("q1");
+        QVERIFY(queue::baselineRefusal(it, evidence).contains("no base commit"));
+        it.baseCommit = QStringLiteral("abc");
+        QVERIFY(queue::baselineRefusal(it, evidence).isEmpty());
+        it.uncommitted = QStringList{"a.txt"};
+        QVERIFY2(queue::baselineRefusal(it, evidence).contains("uncommitted changes (a.txt)"),
+                 qPrintable(queue::baselineRefusal(it, evidence)));
+        it.uncommitted.clear();
+        it.commitNote = QStringLiteral("couldn't check");
+        QVERIFY(queue::baselineRefusal(it, evidence).contains("isn't known"));
+        it.commitNote.clear();
+        QVERIFY(queue::baselineRefusal(it, {}).contains("isn't known"));
+    }
+
+    // The base's result stands for the pinned commit with the item's inputs,
+    // or it's unknown: its own commit (not where main is now), clean before
+    // and after, the same commands and environment, through the failures.
+    void baseline_incomparableResultsAreUnknown() {
+        const QString base = QStringLiteral("1111111111111111111111111111111111111111");
+        const QJsonObject mine{{"config", "cfg"}, {"environment", "env"}};
+        auto resp = [](const QJsonObject& evidence, int checks = 2) {
+            QJsonArray list;
+            for (int i = 0; i < checks; ++i) list << check(QString::number(i), "passed");
+            return QJsonObject{{"ok", true}, {"result", QJsonObject{{"evidence", evidence}, {"checks", list}}}};
+        };
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence(base)), base, 2).isEmpty());
+        QVERIFY(queue::baselineIncomparable(mine, {{"ok", false}, {"error", "untrusted"}}, base, 2).contains("untrusted"));
+        // Moving main: a result for another commit never stands for the base.
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence("2222222222222222222222222222222222222222")), base, 2)
+                    .contains("not the pinned base 111111111111"));
+        QJsonObject dirty = baseEvidence(base);
+        dirty["clean"] = false;
+        QVERIFY(queue::baselineIncomparable(mine, resp(dirty), base, 2).contains("had changes"));
+        QJsonObject changed = baseEvidence(base);
+        changed["inputs_changed"] = true;
+        QVERIFY(queue::baselineIncomparable(mine, resp(changed), base, 2).contains("changed while"));
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence(base, "other")), base, 2).contains("other checks"));
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence(base, "cfg", "other")), base, 2).contains("environment"));
+        QVERIFY(queue::baselineIncomparable(mine, resp(baseEvidence(base), 1), base, 2).contains("stopped before"));
+    }
+
+    // Kept base results are reused only for the same key, and only when they
+    // ran far enough.
+    void baseline_keptResultsNeedIdenticalInputs() {
+        QTemporaryDir tmp;
+        const QString base = QStringLiteral("1111111111111111111111111111111111111111");
+        const QString key = queue::baselineKey(base, "cfg", "env", true);
+        QCOMPARE(key.size(), 64);
+        QVERIFY(key != queue::baselineKey(base, "cfg", "env", false));
+        QVERIFY(key != queue::baselineKey(base, "cfg2", "env", true));
+        QVERIFY(key != queue::baselineKey(base, "cfg", "env2", true));
+        QVERIFY(key != queue::baselineKey("2222222222222222222222222222222222222222", "cfg", "env", true));
+        const QJsonObject result{{"checks", QJsonArray{check("a", "passed"), check("b", "failed")}}};
+        QVERIFY(!queue::loadBaseline(tmp.path(), key, 1));
+        QVERIFY(queue::saveBaseline(tmp.path(), key, 2, result));
+        QCOMPARE(*queue::loadBaseline(tmp.path(), key, 2), result);
+        QCOMPARE(*queue::loadBaseline(tmp.path(), key, 1), result);
+        QVERIFY(!queue::loadBaseline(tmp.path(), key, 3));
+        QVERIFY(!queue::loadBaseline(tmp.path(), queue::baselineKey(base, "cfg", "env", false), 1));
+        QVERIFY(!queue::loadBaseline(tmp.path(), QStringLiteral("../x"), 1));
+    }
+
+    void baseCommit_persistsAndRetryClearsIt() {
+        QTemporaryDir tmp;
+        Item it = make(QStringLiteral("qbcab"), State::Review);
+        it.base = QStringLiteral("main");
+        it.baseCommit = QStringLiteral("0123456789abcdef0123456789abcdef01234567");
+        QVERIFY(saveItem(tmp.path(), it));
+        const auto back = loadItem(tmp.path(), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->baseCommit, it.baseCommit);
+        QCOMPARE(toJson(*back).value("base_commit").toString(), it.baseCommit);
+        Item retried = *back;
+        QVERIFY(apply(retried, Event::Retry));
+        QVERIFY(retried.baseCommit.isEmpty());
+    }
+
+    // Every attempt is kept, in order, across reloads (a restart reads the
+    // same file), with each check's output bounded; past kMaxAttempts the
+    // oldest after the first go.
+    void attempts_appendBoundedAndKept() {
+        QTemporaryDir tmp;
+        QDir().mkpath(tmp.filePath("reports"));
+        Item it = make(QStringLiteral("qatab"), State::Checking);
+        it.reported = QStringLiteral("2026-12-14T10:00:00Z");
+        it.branch = QStringLiteral("queue/qatab-x");
+        it.base = QStringLiteral("main");
+        it.baseCommit = QStringLiteral("abc123");
+        const QString huge = QString(kAttemptOutputBytes * 2, QLatin1Char('x')) + QStringLiteral("THE END");
+        const QJsonObject resp{
+            {"ok", true},
+            {"result", QJsonObject{{"status", "done"},
+                                   {"evidence", QJsonObject{{"revision", "def456"}, {"tree", "t1"}, {"config", "c"}}},
+                                   {"checks", QJsonArray{QJsonObject{{"name", "daemon"},
+                                                                     {"command", "bin/test daemon"},
+                                                                     {"state", "failed"},
+                                                                     {"exit_code", 1},
+                                                                     {"exit_kind", "exit"},
+                                                                     {"output_tail", huge},
+                                                                     {"replay", QJsonObject{{"test", "T::a"},
+                                                                                            {"state", "passed"},
+                                                                                            {"output_tail", huge}}},
+                                                                     {"intermittent", true}}}}}}};
+        const QJsonObject a = checkAttempt(it, resp, 1234, QStringLiteral("intermittent"));
+        QCOMPARE(a.value("outcome").toString(), QString("intermittent"));
+        QCOMPARE(a.value("base_commit").toString(), QString("abc123"));
+        QCOMPARE(a.value("report").toString(), it.reported);
+        QCOMPARE(a.value("wait_ms").toInteger(), 1234);
+        QCOMPARE(a.value("evidence").toObject().value("revision").toString(), QString("def456"));
+        const QJsonObject c = a.value("checks").toArray().first().toObject();
+        QVERIFY(c.value("output_tail").toString().toUtf8().size() <= kAttemptOutputBytes);
+        QVERIFY(c.value("output_tail").toString().endsWith("THE END"));
+        QVERIFY(c.value("output_cut").toBool());
+        QVERIFY(c.value("replay").toObject().value("output_tail").toString().toUtf8().size() <= kAttemptOutputBytes);
+        QVERIFY(appendAttempt(tmp.path(), it.id, a));
+        const QJsonObject couldnt = checkAttempt(it, QJsonObject{{"ok", false}, {"error", "Terminal pane not found"}}, 0,
+                                                 QStringLiteral("couldnt_run"));
+        QCOMPARE(couldnt.value("error").toString(), QString("Terminal pane not found"));
+        QVERIFY(appendAttempt(tmp.path(), it.id, couldnt));
+        QList<QJsonObject> kept = loadAttempts(tmp.path(), it.id);
+        QCOMPARE(kept.size(), 2);
+        QCOMPARE(kept[0].value("n").toInt(), 1);
+        QCOMPARE(kept[0].value("outcome").toString(), QString("intermittent"));
+        QCOMPARE(kept[1].value("n").toInt(), 2);
+        // Not in the evidence folder its worker's sandbox can write.
+        QVERIFY(!attemptsPath(tmp.path(), it.id).startsWith(evidenceDir(tmp.path(), it.id) + QLatin1Char('/')));
+        for (int i = 0; i < kMaxAttempts + 5; ++i)
+            QVERIFY(appendAttempt(tmp.path(), it.id, checkAttempt(it, resp, 0, QStringLiteral("fail"))));
+        kept = loadAttempts(tmp.path(), it.id);
+        QCOMPARE(kept.size(), kMaxAttempts);
+        QCOMPARE(kept.first().value("n").toInt(), 1);  // the first stays
+        QCOMPARE(kept.last().value("n").toInt(), kMaxAttempts + 7);
     }
 
     void retry_clearsRunnerFields() {
@@ -1771,6 +2316,25 @@ private slots:
     // Under agent review it isn't yours yet: no Needs you card, its station
     // says "Agent reviewing…" (a working dot, not a halo); once the verdict
     // lands, the card with the sign-off, naming the reviewer's model.
+    // A checking item whose checks wait for the repository's permit says so
+    // on its station, with where it stands in line.
+    void panelView_checkingWaitsItsTurn() {
+        QJsonObject item{{"id", "qchkw"}, {"title", "Checks"}, {"state", "checking"}};
+        auto status = [](const QJsonObject& it) {
+            return panelView({it}, {}, 0, QStringLiteral("claude"))["loose"].toArray().first().toObject()["status"].toString();
+        };
+        QCOMPARE(status(item), QStringLiteral("Checking"));
+        CheckGate g(1, 0);
+        g.enter("/r/repo", "/w/a", "qa", false, 0);
+        const auto b = g.enter("/r/repo", "/w/b", "qb", false, 0);
+        const auto c = g.enter("/r/repo", "/w/c", "qchkw", false, 0);
+        Q_UNUSED(b);
+        item["waiting"] = g.reason(c.ticket, 5000);
+        QCOMPARE(status(item), QStringLiteral("Checking · waiting its turn, 2 of 2 in line"));
+        item["waiting"] = "something else";
+        QCOMPARE(status(item), QStringLiteral("Checking · waiting its turn"));
+    }
+
     void panelView_showsTheVerdict() {
         QJsonObject item{{"id", "qrevb"}, {"title", "Reviewed"}, {"state", "review"}, {"checks", "pass"},
                          {"agent_review", "reviewing"}, {"review_model", "gemini-4-neon-medium"}};
@@ -1813,6 +2377,46 @@ private slots:
         QJsonObject failing{{"id", "qrev2"}, {"title", "F"}, {"state", "review"}, {"checks", "fail"}};
         QCOMPARE(card(failing)["meta"].toString(), QStringLiteral("Checks failing · claude"));
         QVERIFY(!card(failing).contains("signoff"));
+    }
+
+    // A pass that isn't cleared (it was for an earlier commit; the branch
+    // moved since): the Needs you card says why, as checks_explain does,
+    // with its Recheck, never "Checks pass". A cleared pass stays green.
+    void panelView_stalePassSaysWhy() {
+        const QString old = QStringLiteral("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        const QString head = QStringLiteral("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        QJsonObject item{{"id", "qstal"}, {"title", "Moved"}, {"state", "review"}, {"checks", "pass"},
+                         {"base", "main"}, {"base_commit", old}, {"branch", "queue/qstal"}};
+        auto passOn = [](const QString& revision) {
+            return QJsonObject{{"n", 1}, {"at", "2026-12-14T10:00:00Z"}, {"outcome", "pass"}, {"trigger", "report"},
+                               {"evidence", QJsonObject{{"revision", revision}}},
+                               {"checks", QJsonArray{QJsonObject{{"name", "app"}, {"state", "passed"}, {"duration_ms", 1000}}}}};
+        };
+        const QJsonObject facts{{"head", head}, {"worktree", true}, {"dirty", QJsonArray{}}, {"worker_pane", true},
+                                {"builds_on", QJsonArray{}}};
+        const QJsonObject stale = checksExplain(item, passOn(old), 1, facts);
+        QVERIFY(!stale.value("cleared").toBool());
+        QCOMPARE(stale.value("headline").toString(), QStringLiteral("Checks passed on an earlier commit"));
+        QCOMPARE(stale.value("next").toObject().value("action").toString(), QStringLiteral("recheck"));
+        auto card = [](const QJsonObject& it) {
+            return panelView({it}, {}, 0, QStringLiteral("claude"))["needs"].toArray().first().toObject();
+        };
+        item["checks_explain"] = stale;
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed on an earlier commit · claude"));
+        QCOMPARE(card(item)["checks_explain"].toObject(), stale);
+        // With a verdict: still the headline, not "Checks passed".
+        item["verdict"] = "accept";
+        QCOMPARE(card(item)["meta"].toString(),
+                 QStringLiteral("Checks passed on an earlier commit · reviewed by agent: approved · claude"));
+        item.remove("verdict");
+        // Cleared (a pass of the branch as it is): "Checks pass", no why.
+        const QJsonObject cleared = checksExplain(item, passOn(head), 1, facts);
+        QVERIFY(cleared.value("cleared").toBool());
+        item["checks_explain"] = cleared;
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks pass · claude"));
+        // No explanation at all (an older cortlandd): as before.
+        item.remove("checks_explain");
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks pass · claude"));
     }
 
     void agentMay_onlyDraftsAndReads() {
@@ -2470,11 +3074,10 @@ private slots:
 
     // ---- Stack ready ----
 
-    // A stack of three phases with a fix: ready once every phase is done,
-    // with the newest done item's branch (which holds the whole stack) onto
-    // the first phase's base. A draft fix doesn't hold it back: it's listed
-    // open, and the branch stays the last phase's until the fix is done. A
-    // fix in line (ready on) does.
+    // A stack of three phases with a fix: ready once every phase and every
+    // fix is done, with the newest done item's branch (which holds the whole
+    // stack) onto the first phase's base. A draft fix holds it back like one
+    // in line: the stack is held (not ready) and the draft listed pending.
     void stackReadyOnceEveryPhaseIsDone() {
         Stack st;
         st.id = QStringLiteral("sstak");
@@ -2500,21 +3103,26 @@ private slots:
         // A loose done item (no stack) never counts.
         items << make("qlose", State::Done, {}, QStringLiteral("queue/qlose-x"));
 
-        // Phase 3 in review: not ready.
+        // Phase 3 in review: not ready, nor held (a phase is open).
         QVERIFY(!stackReady(st, items, "main").ready);
+        QVERIFY(!stackReady(st, items, "main").held);
         items[2].state = State::Done;
+        // Every phase done, the draft fix open: held, never ready.
         StackReady r = stackReady(st, items, "main");
-        QVERIFY(r.ready);
+        QVERIFY(!r.ready);
+        QVERIFY(r.held);
         QCOMPARE(r.branch, QStringLiteral("queue/qcccc-c"));
         QCOMPARE(r.base, QStringLiteral("main"));
         QCOMPARE(r.phases, (QStringList{"qaaaa", "qbbbb", "qcccc"}));
         QCOMPARE(r.fixes, QStringList{"qfixa"});
         QCOMPARE(r.openFixes, QStringList{"qfixa"});
+        QCOMPARE(r.pendingDrafts, QStringList{"qfixa"});
         QVERIFY(!r.dismissed);
 
         const QJsonObject j = stackReadyJson(r, items);
         QCOMPARE(j["branch"].toString(), QStringLiteral("queue/qcccc-c"));
         QCOMPARE(j["open_fixes"].toInt(), 1);
+        QVERIFY(j["held"].toBool());
         const QJsonArray phases = j["phases"].toArray();
         QCOMPARE(phases.size(), 3);
         QCOMPARE(phases[0].toObject()["label"].toString(), QStringLiteral("1 · tokens"));
@@ -2531,20 +3139,32 @@ private slots:
         QCOMPARE(fix["fix_of"].toString(), QStringLiteral("qbbbb"));
         QVERIFY(fix["open"].toBool());
         QVERIFY(fix["from_review"].toBool());
+        // The pending draft says what it's for and what to do with it.
+        QVERIFY(fix["pending"].toBool());
+        QVERIFY2(fix["reason"].toString().contains("draft fix of qbbbb"), qPrintable(fix["reason"].toString()));
+        QVERIFY(fix["reason"].toString().contains("Mark ready"));
+        QVERIFY(fix["reason"].toString().contains("drop it"));
 
         // The fix marked ready (or running, or in review): the stack isn't
-        // finished, so no card, however many times a phase or fix lands.
+        // finished, so no card, however many times a phase or fix lands;
+        // held, with no draft pending.
         for (State in : {State::Ready, State::Running, State::Review, State::Blocked}) {
             items[3].state = in;
-            QVERIFY2(!stackReady(st, items, "main").ready, qPrintable(stateName(in)));
+            const StackReady h = stackReady(st, items, "main");
+            QVERIFY2(!h.ready, qPrintable(stateName(in)));
+            QVERIFY2(h.held, qPrintable(stateName(in)));
+            QVERIFY(h.pendingDrafts.isEmpty());
+            QVERIFY(!stackReadyJson(h, items)["fixes"].toArray().first().toObject().contains("pending"));
         }
         // The fix accepted: its branch (built on phase 3's) is the PR's.
         items[3].state = State::Done;
         items[3].branch = QStringLiteral("queue/qfixa-f");
         r = stackReady(st, items, "main");
         QVERIFY(r.ready);
+        QVERIFY(!r.held);
         QCOMPARE(r.branch, QStringLiteral("queue/qfixa-f"));
         QVERIFY(r.openFixes.isEmpty());
+        QVERIFY(!stackReadyJson(r, items)["held"].toBool());
 
         // Dismissed for that branch; a newer branch brings it back.
         st.dismissed = QStringLiteral("queue/qfixa-f");
@@ -2566,6 +3186,247 @@ private slots:
         s1.id = st.id;
         s1.items = {"qaaaa"};
         QCOMPARE(stackReady(s1, one, "trunk").base, QStringLiteral("trunk"));
+    }
+
+    // sruqy replayed: five phases, the reviewer adds draft fix qqs2w of the
+    // fifth before it's accepted. Once the fifth is accepted the stack is
+    // held, never ready: no Stack ready card, a Stack not ready card naming
+    // the draft with its reason, its progress, PR and evidence kept. More
+    // fixes (a draft, a running one) and a reload from disk (a restart) keep
+    // it held; dropping one draft and accepting the other makes it ready on
+    // the accepted fix's branch and commit (the newest), and its PR then
+    // lacks that commit (Push to PR, from the ready card only).
+    void stackHeldByDraftFixUntilAcceptedOrDropped() {
+        QTemporaryDir tmp;
+        const QString dir = queueDir(tmp.path());
+        Stack st;
+        st.id = QStringLiteral("sruqy");
+        st.title = QStringLiteral("Explain results");
+        QList<Item> items;
+        const QStringList ids{"qphaa", "qphbb", "qphcc", "qphdd", "qksku"};
+        for (int i = 0; i < ids.size(); ++i) {
+            Item it = make(ids[i], i < 4 ? State::Done : State::Review, i ? QStringList{ids[i - 1]} : QStringList{},
+                           QStringLiteral("queue/%1").arg(ids[i]));
+            it.stack = st.id;
+            it.title = QStringLiteral("Phase %1: part %1").arg(i + 1);
+            it.acceptedCommit = i < 4 ? QString(40, QChar('a' + i)) : QString();
+            it.acceptedBy = QStringLiteral("agent");
+            items << it;
+            st.items << it.id;
+        }
+        items[4].followups = {QStringLiteral("qqs2w")};
+        Item draft = make(QStringLiteral("qqs2w"), State::Draft);
+        draft.stack = st.id;
+        draft.fixOf = QStringLiteral("qksku");
+        draft.title = QStringLiteral("Fix: Phase 5 — Explain results in Queue and CLI");
+        items << draft;
+        st.items << draft.id;
+        // A PR opened earlier, from an older card: it had phase 4.
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/7");
+        st.prBranch = QStringLiteral("queue/qphdd");
+        st.publishedCommit = items[3].acceptedCommit;
+
+        // The draft added before the last acceptance: not ready, not held.
+        StackReady r = stackReady(st, items, "main");
+        QVERIFY(!r.ready);
+        QVERIFY(!r.held);
+        // The last phase accepted: held by the draft.
+        items[4].state = State::Done;
+        items[4].acceptedCommit = QString(40, 'e');
+        r = stackReady(st, items, "main");
+        QVERIFY(!r.ready);
+        QVERIFY(r.held);
+        QCOMPARE(r.pendingDrafts, QStringList{"qqs2w"});
+        QCOMPARE(r.branch, QStringLiteral("queue/qksku"));
+        QCOMPARE(r.prUrl, st.prUrl);
+
+        // The panel: a Stack not ready card, never Stack ready.
+        auto panel = [&](const StackReady& sr) {
+            QJsonArray rows;
+            for (const Item& it : items) rows << toJson(it);
+            QJsonObject j = stackReadyJson(sr, items);
+            j["evidence"] = 4;
+            QJsonObject so{{"id", st.id}, {"title", st.title}, {"items", QJsonArray::fromStringList(st.items)},
+                           {"pr_url", st.prUrl}};
+            if (sr.ready) so["ready"] = j;
+            else if (sr.held) so["held"] = j;
+            return panelView(rows, QJsonArray{so}, 0);
+        };
+        QJsonObject v = panel(r);
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 0);
+        QCOMPARE(v["counts"].toObject()["stack_held"].toInt(), 1);
+        QJsonArray needs = v["needs"].toArray();
+        QCOMPARE(needs.size(), 1);
+        QJsonObject card = needs[0].toObject();
+        QCOMPARE(card["role"].toString(), QStringLiteral("stack_held"));
+        QCOMPARE(card["id"].toString(), st.id);
+        QCOMPARE(card["kind"].toString(), QStringLiteral("Stack not ready"));
+        QCOMPARE(card["where"].toString(), QStringLiteral("a draft fix waits for you"));
+        QCOMPARE(card["meta"].toString(),
+                 QStringLiteral("5 phases accepted · 0 of 1 fix accepted · 4 evidence files · PR #7 stays as it is until then"));
+        QVERIFY(!card.contains("next"));  // no Open PR or Push to PR from it
+        QJsonArray drafts = card["drafts"].toArray();
+        QCOMPARE(drafts.size(), 1);
+        QJsonObject d = drafts[0].toObject();
+        QCOMPARE(d["id"].toString(), QStringLiteral("qqs2w"));
+        QCOMPARE(d["fix_of"].toString(), QStringLiteral("qksku"));
+        QVERIFY(d["from_review"].toBool());
+        QVERIFY2(d["reason"].toString().startsWith("A draft fix of qksku (Phase 5: part 5) from its review, not marked ready"),
+                 qPrintable(d["reason"].toString()));
+        QCOMPARE(d["station"].toObject()["state"].toString(), QStringLiteral("draft"));
+        QCOMPARE(card["held"].toObject()["pr_url"].toString(), st.prUrl);
+        QCOMPARE(card["held"].toObject()["phases"].toArray().size(), 5);
+        // Its track stays: progress shown, not finished.
+        QCOMPARE(v["tracks"].toArray().size(), 1);
+        QVERIFY(v["past"].toArray().isEmpty());
+
+        // More fixes: another draft and one running. Both drafts pending;
+        // the running one holds it too, with no card of its own here.
+        Item draft2 = make(QStringLiteral("qdrf2"), State::Draft);
+        draft2.stack = st.id;
+        draft2.fixOf = QStringLiteral("qphbb");
+        Item running = make(QStringLiteral("qrun3"), State::Running, {}, QStringLiteral("queue/qrun3"));
+        running.stack = st.id;
+        running.fixOf = QStringLiteral("qphcc");
+        items << draft2 << running;
+        st.items << draft2.id << running.id;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.held && !r.ready);
+        QCOMPARE(r.openFixes, (QStringList{"qqs2w", "qdrf2", "qrun3"}));
+        QCOMPARE(r.pendingDrafts, (QStringList{"qqs2w", "qdrf2"}));
+        v = panel(r);
+        QCOMPARE(v["counts"].toObject()["stack_held"].toInt(), 2);
+        card = v["needs"].toArray()[0].toObject();
+        QCOMPARE(card["where"].toString(), QStringLiteral("2 draft fixes wait for you"));
+        QCOMPARE(card["drafts"].toArray().size(), 2);
+        // Running, in review, blocked: held, still no Stack ready.
+        for (State in : {State::Running, State::Review, State::Blocked, State::Ready}) {
+            items.last().state = in;
+            QVERIFY2(stackReady(st, items, "main").held, qPrintable(stateName(in)));
+            QVERIFY2(!stackReady(st, items, "main").ready, qPrintable(stateName(in)));
+        }
+
+        // A restart: what's on disk says the same.
+        QString err;
+        QVERIFY2(createStack(dir, st, &err), qPrintable(err));
+        for (const Item& it : items) QVERIFY2(createItem(dir, it, &err), qPrintable(err));
+        {
+            const QList<Item> back = loadItems(dir);
+            const std::optional<Stack> sback = loadStack(dir, st.id);
+            QVERIFY(sback);
+            const StackReady rb = stackReady(*sback, back, "main");
+            QVERIFY(rb.held && !rb.ready);
+            QCOMPARE(rb.pendingDrafts, (QStringList{"qqs2w", "qdrf2"}));
+            QCOMPARE(rb.prUrl, st.prUrl);
+        }
+
+        // The running fix dropped, one draft dropped explicitly: still held
+        // by the other draft.
+        items[items.size() - 1].state = State::Dropped;
+        items[items.size() - 2].state = State::Dropped;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.held && !r.ready);
+        QCOMPARE(r.pendingDrafts, QStringList{"qqs2w"});
+        // qqs2w marked ready, run, accepted on top of phase 5: ready, on its
+        // branch and its accepted commit, the newest; the PR lacks it.
+        items[5].state = State::Done;
+        items[5].branch = QStringLiteral("queue/qqs2w");
+        items[5].base = QStringLiteral("queue/qksku");
+        items[5].acceptedCommit = QString(40, 'f');
+        r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QVERIFY(!r.held);
+        QCOMPARE(r.branch, QStringLiteral("queue/qqs2w"));
+        QCOMPARE(r.commit, QString(40, 'f'));
+        QCOMPARE(r.commitOf, QStringLiteral("qqs2w"));
+        QCOMPARE(r.accepted.value("qksku"), QString(40, 'e'));
+        QVERIFY(r.openFixes.isEmpty());
+        QVERIFY(!r.prCurrent);
+        v = panel(r);
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 1);
+        QCOMPARE(v["counts"].toObject()["stack_held"].toInt(), 0);
+        QCOMPARE(v["needs"].toArray()[0].toObject()["role"].toString(), QStringLiteral("stack_ready"));
+
+        // A late draft after readiness takes the card away again.
+        Item late = make(QStringLiteral("qlate"), State::Draft);
+        late.stack = st.id;
+        late.fixOf = QStringLiteral("qqs2w");
+        items << late;
+        st.items << late.id;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.held && !r.ready);
+        QCOMPARE(r.pendingDrafts, QStringList{"qlate"});
+        v = panel(r);
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 0);
+        QCOMPARE(v["needs"].toArray()[0].toObject()["role"].toString(), QStringLiteral("stack_held"));
+        // Dropped: ready again, on the newest accepted branch.
+        items.last().state = State::Dropped;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, QStringLiteral("queue/qqs2w"));
+    }
+
+    // The integration view: a stack's draft fix holds it like one in line
+    // (in_progress / wait, never open_pr or push_to_pr), with a PR or
+    // without; a loose item's draft fix doesn't.
+    void integrationWaitsForAStacksDraftFix() {
+        const QString a(40, 'a'), b(40, 'b'), m(40, 'm');
+        Stack st;
+        st.id = QStringLiteral("sdrft");
+        st.title = QStringLiteral("S");
+        Item p1 = make(QStringLiteral("qdpaa"), State::Done, {}, QStringLiteral("queue/qdpaa"));
+        p1.stack = st.id;
+        p1.acceptedCommit = a;
+        Item fx = make(QStringLiteral("qdfxx"), State::Draft);
+        fx.stack = st.id;
+        fx.fixOf = p1.id;
+        fx.title = QStringLiteral("Cover it");
+        st.items = {p1.id, fx.id};
+        const QList<Item> items{p1, fx};
+        IntegrationFacts fa;
+        fa.defaultBranch = QStringLiteral("main");
+        fa.onto.onto = QStringLiteral("main");
+        fa.targetLocal = m;
+        fa.now = 1'000'000'000'000;
+        fa.contains = [&](const QString& c, const QString& t) -> std::optional<bool> { return c == t; };
+        fa.heads.asked = fa.heads.ok = true;
+        fa.heads.at = fa.now - 1000;
+        fa.heads.heads.insert(QStringLiteral("main"), m);
+        QJsonObject v = integration(*stackUnit(st, items, QStringLiteral("main")), items, fa);
+        QCOMPARE(v["status"].toString(), QStringLiteral("in_progress"));
+        QCOMPARE(v["next_action"].toString(), QStringLiteral("wait"));
+        QVERIFY2(v["reason"].toString().contains("qdfxx (Cover it) is a draft, not marked ready (Mark ready or drop it)"),
+                 qPrintable(v["reason"].toString()));
+        QCOMPARE(nextStep(v, true)["action"].toString(), QStringLiteral("wait"));
+        // With a PR open on origin at the accepted commit: still wait, never Push to PR.
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/9");
+        st.prBranch = p1.branch;
+        st.publishedCommit = a;
+        fa.heads.heads.insert(p1.branch, a);
+        fa.pr.asked = fa.pr.ok = true;
+        fa.pr.at = fa.now - 1000;
+        fa.pr.url = st.prUrl;
+        fa.pr.number = 9;
+        fa.pr.state = QStringLiteral("OPEN");
+        fa.pr.headRefName = p1.branch;
+        fa.pr.baseRefName = QStringLiteral("main");
+        fa.pr.headRefOid = a;
+        v = integration(*stackUnit(st, items, QStringLiteral("main")), items, fa);
+        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("in_progress/wait"));
+        QVERIFY2(v["reason"].toString().contains("PR #9 will need it"), qPrintable(v["reason"].toString()));
+        QVERIFY(nextStep(v, true).contains("pr"));  // the PR still shows
+        // The same draft of a loose item: Open PR as before.
+        Item lone = p1;
+        lone.stack.clear();
+        Item lf = fx;
+        lf.stack.clear();
+        lf.fixOf = lone.id;
+        const QList<Item> loose{lone, lf};
+        fa.pr = {};
+        v = integration(*looseUnit(lone, loose, QStringLiteral("main")), loose, fa);
+        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("not_published/open_pr"));
+        // A loose item's draft fix doesn't hold its Ready for PR card either.
+        QVERIFY(looseReady(lone, loose, "main").ready);
     }
 
     // The stack file keeps `dismissed`, the item file `accepted_by`; a retry
@@ -2594,17 +3455,24 @@ private slots:
     }
 
     // The panel: one Stack ready card first in Needs you, from stacks[].ready,
-    // until it's dismissed or merged; loose items never get one.
+    // until it's dismissed or merged; loose items never get one. A fix not
+    // done (here a running one) keeps its track; its count says it's open.
     void panelShowsStackReadyCard() {
         Stack st;
         st.id = QStringLiteral("sstak");
         st.title = QStringLiteral("Parser");
         st.items = {"qaaaa", "qbbbb", "qfixa"};
         QList<Item> items{make("qaaaa", State::Done, {}, "queue/qaaaa-a"), make("qbbbb", State::Done, {}, "queue/qbbbb-b"),
-                          make("qfixa", State::Draft), make("qrevw", State::Review, {}, "queue/qrevw-r")};
+                          make("qfixa", State::Running), make("qrevw", State::Review, {}, "queue/qrevw-r")};
         for (int i = 0; i < 3; ++i) items[i].stack = st.id;
         items[2].fixOf = QStringLiteral("qbbbb");
-        QJsonObject ready = stackReadyJson(stackReady(st, items, "main"), items);
+        // A card shown from a ready that went stale (the fix was open): what
+        // the panel draws is what stacks[].ready says.
+        StackReady sr = stackReady(st, items, "main");
+        QVERIFY(sr.held);
+        sr.held = false;
+        sr.ready = true;
+        QJsonObject ready = stackReadyJson(sr, items);
         ready["evidence"] = 3;
         QJsonArray rows;
         for (const Item& it : items) rows << toJson(it);
@@ -3258,6 +4126,145 @@ private slots:
         QVERIFY(!looseReady(nb, {nb}, "main").ready);  // no branch
     }
 
+    // The loose chain with a nested fix (synthetic: a loose item, its fix
+    // published on a PR and its card dismissed, then a fix of that fix
+    // accepted): the card follows the whole chain to the newest accept,
+    // keeps every earlier accept, and the dismissal holds only for what was
+    // dismissed. In line, draft, dropped, stacked and out-of-order fixes too.
+    void looseReadyFollowsNestedFixes() {
+        const QString c0 = QStringLiteral("5e26b600"), c1 = QStringLiteral("749eb680"), c2 = QStringLiteral("bc490cc0");
+        Item root = make(QStringLiteral("qroot"), State::Done, {}, QStringLiteral("queue/qroot-x"));
+        root.base = QStringLiteral("main");
+        root.acceptedCommit = c0;
+        Item f1 = make(QStringLiteral("qfixa"), State::Done, {QStringLiteral("qroot")}, QStringLiteral("queue/qfixa-x"));
+        f1.fixOf = root.id;
+        f1.base = root.branch;
+        f1.acceptedCommit = c1;
+        // Published: the PR has f1's commit, on the root's PR branch...
+        root.prUrl = QStringLiteral("https://github.com/o/r/pull/56");
+        root.prBranch = f1.branch;
+        root.publishedCommit = c1;
+        // ...and its card was dismissed there (an older record: no commit).
+        root.prDismissed = f1.branch;
+        StackReady r = looseReady(root, {root, f1}, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, f1.branch);
+        QVERIFY(r.dismissed);
+        QVERIFY(r.prCurrent);
+
+        // A fix of the fix, accepted: the card is back with it, Push to PR.
+        Item f2 = make(QStringLiteral("qfixb"), State::Done, {QStringLiteral("qfixa")}, QStringLiteral("queue/qfixb-x"));
+        f2.fixOf = f1.id;
+        f2.base = f1.branch;
+        f2.acceptedCommit = c2;
+        QList<Item> items{root, f1, f2};
+        r = looseReady(root, items, "main");
+        QVERIFY(r.ready);
+        QVERIFY(!r.dismissed);
+        QCOMPARE(r.branch, f2.branch);
+        QCOMPARE(r.commit, c2);
+        QCOMPARE(r.commitOf, f2.id);
+        QCOMPARE(r.fixes, (QStringList{f1.id, f2.id}));
+        QVERIFY(r.openFixes.isEmpty());
+        QCOMPARE(r.accepted.value(root.id), c0);  // every earlier accept kept
+        QCOMPARE(r.accepted.value(f1.id), c1);
+        QCOMPARE(r.accepted.value(f2.id), c2);
+        QCOMPARE(r.prUrl, root.prUrl);
+        QVERIFY(!r.prCurrent);  // PR #56 lacks c2
+        // One card: neither fix has one of its own; both belong to the root.
+        QVERIFY(!looseReady(f1, items, "main").ready);
+        QVERIFY(!looseReady(f2, items, "main").ready);
+        QCOMPARE(looseRootOf(f2, items), root.id);
+        QCOMPARE(looseRootOf(f1, items), root.id);
+        QCOMPARE(looseRootOf(root, items), root.id);
+        // The integration view's unit goes by the same chain and newest.
+        const auto unit = looseUnit(root, items, "main");
+        QVERIFY(unit);
+        QCOMPARE(unit->order, (QStringList{root.id, f1.id, f2.id}));
+        QCOMPARE(unit->fixes, r.fixes);
+
+        // Restart: the same answer from the files read back.
+        {
+            QTemporaryDir tmp;
+            QVERIFY(tmp.isValid());
+            for (const Item& it : items) QVERIFY(saveItem(tmp.path(), it));
+            const QList<Item> back = loadItems(tmp.path());
+            const Item* br = nullptr;
+            for (const Item& it : back)
+                if (it.id == root.id) br = &it;
+            QVERIFY(br);
+            const StackReady rb = looseReady(*br, back, "main");
+            QVERIFY(rb.ready && !rb.dismissed);
+            QCOMPARE(rb.commit, c2);
+            QCOMPARE(rb.accepted.size(), 3);
+        }
+
+        // Dismissed now (branch and commit): gone; restored by a later
+        // commit on the same branch (a retry accepted again), not by a reload.
+        items[0].prDismissed = f2.branch;
+        items[0].prDismissedCommit = c2;
+        QVERIFY(looseReady(items[0], items, "main").dismissed);
+        {
+            QTemporaryDir tmp;
+            for (const Item& it : items) QVERIFY(saveItem(tmp.path(), it));
+            const QList<Item> back = loadItems(tmp.path());
+            for (const Item& it : back)
+                if (it.id == root.id) {
+                    QCOMPARE(it.prDismissedCommit, c2);
+                    QVERIFY(looseReady(it, back, "main").dismissed);
+                }
+        }
+        items[2].acceptedCommit = QStringLiteral("bc490cc1");
+        QVERIFY(!looseReady(items[0], items, "main").dismissed);
+        items[2].acceptedCommit = c2;
+        items[0].prDismissed.clear();
+        items[0].prDismissedCommit.clear();
+
+        // A nested fix in line holds the card back; a nested draft doesn't.
+        Item f3 = make(QStringLiteral("qfixc"), State::Review, {QStringLiteral("qfixb")}, QStringLiteral("queue/qfixc-x"));
+        f3.fixOf = f2.id;
+        items << f3;
+        QVERIFY(!looseReady(items[0], items, "main").ready);
+        items[3].state = State::Draft;
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.commit, c2);
+        QCOMPARE(r.openFixes, QStringList{f3.id});
+        // Done without an accepted commit (incomplete): it's the newest, and
+        // Open PR's own check refuses it for want of a commit.
+        items[3].state = State::Done;
+        r = looseReady(items[0], items, "main");
+        QCOMPARE(r.commitOf, f3.id);
+        QVERIFY(r.commit.isEmpty());
+        items.removeLast();
+
+        // Dropped: the fix and anything built on it leave the chain.
+        items[1].state = State::Dropped;
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.ready);
+        QVERIFY(r.fixes.isEmpty());
+        QCOMPARE(r.branch, root.branch);
+        QCOMPARE(r.commit, c0);
+        QVERIFY(!r.accepted.contains(f2.id));
+        QVERIFY(looseRootOf(f2, items).isEmpty());
+        QCOMPARE(looseUnit(items[0], items, "main")->order, QStringList{root.id});
+        items[1].state = State::Done;
+
+        // A nested fix of an item in a stack is never in a loose chain.
+        Item stacked = f1;
+        stacked.stack = QStringLiteral("sabcd");
+        QVERIFY(looseRootOf(f2, {root, stacked, f2}).isEmpty());
+        QCOMPARE(looseReady(root, {root, stacked, f2}, "main").branch, root.branch);
+
+        // Panel order puts the nested fix first (moved up): the newest is
+        // still the one built on the others.
+        items[2].order = 0;
+        items[1].order = 5;
+        r = looseReady(items[0], items, "main");
+        QCOMPARE(r.fixes, (QStringList{f1.id, f2.id}));
+        QCOMPARE(r.commitOf, f2.id);
+    }
+
     // Where Open PR aims: the default branch always; a base on origin, else
     // the owner's pushed PR branch; else it waits, never onto main instead;
     // merged into main, onto main, rebase first when its commits are copies.
@@ -3284,6 +4291,35 @@ private slots:
         QCOMPARE(baseOwner(QStringLiteral("queue/qlf"), items, stacks).title, QStringLiteral("Loose one"));
         QCOMPARE(baseOwner(QStringLiteral("queue/qlf"), items, stacks).prBranch, QStringLiteral("queue/qlf"));
         QVERIFY(baseOwner(QStringLiteral("feature"), items, stacks).id.isEmpty());
+        {
+            // A fix of a fix (at any depth): still the loose item's card and PR,
+            // not the middle fix's title and empty PR branch.
+            Item lf2 = make(QStringLiteral("qlf2"), State::Done, {}, QStringLiteral("queue/qlf2"));
+            lf2.fixOf = QStringLiteral("qlf");
+            lf2.title = QStringLiteral("Fix the fix");
+            Item lf3 = make(QStringLiteral("qlf3"), State::Review, {}, QStringLiteral("queue/qlf3"));
+            lf3.fixOf = QStringLiteral("qlf2");
+            QList<Item> nested{p, l, lf, lf2, lf3};
+            BaseOwner n = baseOwner(QStringLiteral("queue/qlf2"), nested, stacks);
+            QCOMPARE(n.id, QStringLiteral("qlf2"));
+            QCOMPARE(n.title, QStringLiteral("Loose one"));
+            QCOMPARE(n.prBranch, QStringLiteral("queue/qlf"));
+            n = baseOwner(QStringLiteral("queue/qlf3"), nested, stacks);
+            QCOMPARE(n.id, QStringLiteral("qlf3"));
+            QCOMPARE(n.title, QStringLiteral("Loose one"));
+            QCOMPARE(n.prBranch, QStringLiteral("queue/qlf"));
+            // A dropped fix is out of the chain: what it directly fixes, as before.
+            nested[3].state = State::Dropped;
+            n = baseOwner(QStringLiteral("queue/qlf2"), nested, stacks);
+            QCOMPARE(n.title, QStringLiteral("Fix it"));
+            QVERIFY(n.prBranch.isEmpty());
+            // A fix of a phase in a stack: no loose root; its own.
+            Item sf = make(QStringLiteral("qsf"), State::Done, {}, QStringLiteral("queue/qsf"));
+            sf.fixOf = QStringLiteral("qp");
+            sf.title = QStringLiteral("Fix a phase");
+            n = baseOwner(QStringLiteral("queue/qsf"), {p, sf}, stacks);
+            QCOMPARE(n.title, QStringLiteral("Fix a phase"));
+        }
 
         BaseFacts f;
         QCOMPARE(prOnto(QStringLiteral("main"), "main", {}, f).onto, QStringLiteral("main"));  // always counts
@@ -3889,6 +4925,262 @@ private slots:
     }
     // The next step (queuenext.h): one action from an integration view,
     // never an update where nothing should be pushed, and what remains.
+    // ---- Why checks failed (queueexplain.h) ----
+
+    // A q2c98-style run, as its attempts and git facts say it at each step:
+    // a UI test that fails on the pinned base too beside a real regression,
+    // then only the old failure, then main moving on (a candidate fix),
+    // then a pass of the updated branch.
+    void checksExplainFollowsAFailureUntilAFullPass() {
+        const QString base = QStringLiteral("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        const QString head = QStringLiteral("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        const QString main2 = QStringLiteral("cccccccccccccccccccccccccccccccccccccccc");
+        auto failure = [](const QString& test, const QString& kind, const QString& why) {
+            return QJsonObject{{QStringLiteral("check"), QStringLiteral("app")}, {QStringLiteral("test"), test},
+                               {QStringLiteral("class"), kind}, {QStringLiteral("why"), why}};
+        };
+        auto attempt = [&](int n, const QString& outcome, const QJsonArray& failures, const QString& revision) {
+            QJsonObject a{{QStringLiteral("n"), n}, {QStringLiteral("at"), QStringLiteral("2026-12-14T10:00:00Z")},
+                          {QStringLiteral("outcome"), outcome}, {QStringLiteral("base_commit"), base},
+                          {QStringLiteral("wait_ms"), 125000}, {QStringLiteral("trigger"), QStringLiteral("report")},
+                          {QStringLiteral("evidence"), QJsonObject{{QStringLiteral("revision"), revision}}},
+                          {QStringLiteral("checks"),
+                           QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("app")},
+                                                  {QStringLiteral("state"), outcome == QLatin1String("pass") ? QStringLiteral("passed") : QStringLiteral("failed")},
+                                                  {QStringLiteral("duration_ms"), 91000},
+                                                  {QStringLiteral("lock_wait_ms"), 40000},
+                                                  {QStringLiteral("lock"), QStringLiteral("build/.lock")}}}}};
+            if (!failures.isEmpty())
+                a[QStringLiteral("baseline")] = QJsonObject{{QStringLiteral("state"), QStringLiteral("compared")},
+                                                            {QStringLiteral("commit"), base},
+                                                            {QStringLiteral("failures"), failures}};
+            return a;
+        };
+        const QJsonObject old = failure(QStringLiteral("AppTests::queueDrawerChangesTheLead"), QStringLiteral("baseline"),
+                                        QStringLiteral("fails on the base too"));
+        const QJsonObject fresh = failure(QStringLiteral("AppTests::openPrWaits"), QStringLiteral("regression"),
+                                          QStringLiteral("passes on the base"));
+        QJsonObject item{{QStringLiteral("id"), QStringLiteral("q2c9x")}, {QStringLiteral("state"), QStringLiteral("running")},
+                         {QStringLiteral("checks"), QStringLiteral("fail")}, {QStringLiteral("base"), QStringLiteral("main")},
+                         {QStringLiteral("base_commit"), base}, {QStringLiteral("branch"), QStringLiteral("queue/q2c9x")}};
+
+        // 1. Both fail; only the new one went to the worker.
+        QJsonObject e = checksExplain(item, attempt(1, QStringLiteral("fail"), {old, fresh}, head), 1, {});
+        QCOMPARE(e.value("status").toString(), QStringLiteral("fail"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("1 new failure against the base"));
+        QVERIFY2(e.value("reason").toString().startsWith(QStringLiteral("app: AppTests::openPrWaits fails here and passes on the pinned base aaaaaaaaaaaa.")),
+                 qPrintable(e.value("reason").toString()));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("1 other failure kept for review, not sent")));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("worker"));
+        QCOMPARE(e.value("counts").toObject().value("regression").toInt(), 1);
+        QCOMPARE(e.value("counts").toObject().value("baseline").toInt(), 1);
+        QCOMPARE(e.value("timing").toObject().value("text").toString(),
+                 QStringLiteral("waited 2m 5s for its turn · 40s for build/.lock · ran 51s"));
+        QCOMPARE(e.value("timing").toObject().value("run_ms").toInteger(), 51000);
+        QVERIFY(!e.value("cleared").toBool());
+
+        // 2. Only the old one: yours; main hasn't moved, so no update.
+        item[QStringLiteral("state")] = QStringLiteral("review");
+        QJsonObject facts{{QStringLiteral("head"), head}, {QStringLiteral("worktree"), true}, {QStringLiteral("dirty"), QJsonArray{}},
+                          {QStringLiteral("worker_pane"), true}, {QStringLiteral("builds_on"), QJsonArray{}},
+                          {QStringLiteral("upstream"), QJsonObject{{QStringLiteral("branch"), QStringLiteral("main")},
+                                                                   {QStringLiteral("commit"), base},
+                                                                   {QStringLiteral("ahead"), 0},
+                                                                   {QStringLiteral("contains_base"), true}}}};
+        const QJsonObject notNew = attempt(2, QStringLiteral("not_new"), {old}, head);
+        e = checksExplain(item, notNew, 2, facts);
+        QCOMPARE(e.value("status").toString(), QStringLiteral("not_new"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("Checks failed: nothing new against the base"));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("fails on the pinned base aaaaaaaaaaaa too")));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("Nothing went to the worker.")));
+        QVERIFY(!e.value("update").toObject().value("offered").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("review"));
+        QVERIFY(e.value("recheck").toObject().value("safe").toBool());
+        QVERIFY(e.value("current").toBool());
+        QVERIFY(!e.value("cleared").toBool());
+
+        // Sent back meanwhile: the old attempt isn't about the work now.
+        QJsonObject sentBack = item;
+        sentBack[QStringLiteral("state")] = QStringLiteral("running");
+        sentBack.remove(QStringLiteral("checks"));
+        e = checksExplain(sentBack, notNew, 2, {});
+        QCOMPARE(e.value("status").toString(), QStringLiteral("unchecked"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("Not checked since it went back to the worker"));
+        QVERIFY(e.value("failures").toArray().isEmpty());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("wait"));
+
+        // 3. main moved on: Update onto main and recheck, with what it was shown.
+        QJsonObject up = facts.value("upstream").toObject();
+        up[QStringLiteral("commit")] = main2;
+        up[QStringLiteral("ahead")] = 2;
+        facts[QStringLiteral("upstream")] = up;
+        e = checksExplain(item, notNew, 2, facts);
+        QJsonObject u = e.value("update").toObject();
+        QVERIFY(u.value("offered").toBool());
+        QVERIFY(u.value("enabled").toBool());
+        QCOMPARE(u.value("expect_head").toString(), head);
+        QCOMPARE(u.value("expect_onto").toString(), main2);
+        QCOMPARE(u.value("from").toString(), base);
+        QCOMPARE(u.value("label").toString(), QStringLiteral("Update onto main and recheck"));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("update_recheck"));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("main has 2 new commits since the pinned base")));
+
+        // Never under your edits, a PR, or a phase built on it; never a base
+        // that doesn't hold the pinned one.
+        QJsonObject dirty = facts;
+        dirty[QStringLiteral("dirty")] = QJsonArray{QStringLiteral("notes.txt")};
+        e = checksExplain(item, notNew, 2, dirty);
+        QVERIFY(!e.value("update").toObject().value("enabled").toBool());
+        QVERIFY(e.value("update").toObject().value("why_not").toString().contains(QStringLiteral("never discards them")));
+        QVERIFY(!e.value("next").toObject().value("enabled").toBool());
+        QVERIFY(!e.value("recheck").toObject().value("safe").toBool());
+        QJsonObject withPr = item;
+        withPr[QStringLiteral("pr_url")] = QStringLiteral("https://github.com/o/r/pull/9");
+        QVERIFY(checksExplain(withPr, notNew, 2, facts).value("update").toObject().value("why_not").toString().contains(QStringLiteral("has a PR")));
+        QJsonObject built = facts;
+        built[QStringLiteral("builds_on")] = QJsonArray{QStringLiteral("q2c9y")};
+        QVERIFY(checksExplain(item, notNew, 2, built).value("update").toObject().value("why_not").toString().startsWith(QStringLiteral("q2c9y started")));
+        QJsonObject rewritten = facts;
+        up[QStringLiteral("contains_base")] = false;
+        rewritten[QStringLiteral("upstream")] = up;
+        QVERIFY(!checksExplain(item, notNew, 2, rewritten).value("update").toObject().value("offered").toBool());
+        QJsonObject reviewing = item;
+        reviewing[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
+        QVERIFY(!checksExplain(reviewing, notNew, 2, facts).value("recheck").toObject().value("safe").toBool());
+
+        // 4. The updated branch passes: only that clears it.
+        const QString updated = QStringLiteral("dddddddddddddddddddddddddddddddddddddddd");
+        QJsonObject passItem = item;
+        passItem[QStringLiteral("checks")] = QStringLiteral("pass");
+        QJsonObject now = facts;
+        now[QStringLiteral("head")] = updated;
+        e = checksExplain(passItem, attempt(3, QStringLiteral("pass"), {}, updated), 3, now);
+        QCOMPARE(e.value("status").toString(), QStringLiteral("pass"));
+        QVERIFY(e.value("cleared").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("none"));
+        QVERIFY(!e.value("recheck").toObject().value("safe").toBool());
+        // A pass of an earlier commit doesn't.
+        e = checksExplain(passItem, attempt(3, QStringLiteral("pass"), {}, head), 3, now);
+        QVERIFY(!e.value("cleared").toBool());
+        QVERIFY(!e.value("current").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("recheck"));
+    }
+
+    // A lock that gave up, and a test that failed in the suite and passed
+    // alone: neither the worker's, neither a pass; Recheck where safe.
+    void checksExplainLockWaitsAndIntermittentFailures() {
+        const QJsonObject item{{QStringLiteral("id"), QStringLiteral("qlock")}, {QStringLiteral("state"), QStringLiteral("review")},
+                               {QStringLiteral("checks"), QStringLiteral("fail")}, {QStringLiteral("base_commit"), QStringLiteral("abc")}};
+        const QJsonObject facts{{QStringLiteral("head"), QStringLiteral("h1")}, {QStringLiteral("worktree"), true},
+                                {QStringLiteral("dirty"), QJsonArray{}}, {QStringLiteral("worker_pane"), true}};
+        const QJsonObject waited{
+            {QStringLiteral("n"), 1}, {QStringLiteral("outcome"), QStringLiteral("waited")}, {QStringLiteral("wait_ms"), 0},
+            {QStringLiteral("evidence"), QJsonObject{{QStringLiteral("revision"), QStringLiteral("h1")}}},
+            {QStringLiteral("checks"),
+             QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("app tests")},
+                                    {QStringLiteral("state"), QStringLiteral("wait_timed_out")},
+                                    {QStringLiteral("duration_ms"), 1800500},
+                                    {QStringLiteral("lock_wait_ms"), 1800000},
+                                    {QStringLiteral("lock"), QStringLiteral("build/.lock")},
+                                    {QStringLiteral("reason"), QStringLiteral("gave up after waiting 1800s for build/.lock")}}}}};
+        QJsonObject e = checksExplain(item, waited, 1, facts);
+        QCOMPARE(e.value("status").toString(), QStringLiteral("waited"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("Checks couldn't finish: the checkout was busy"));
+        QVERIFY2(e.value("reason").toString().startsWith(QStringLiteral("gave up after waiting 1800s for build/.lock")),
+                 qPrintable(e.value("reason").toString()));
+        QCOMPARE(e.value("failures").toArray().first().toObject().value("class").toString(), QStringLiteral("environment"));
+        QCOMPARE(e.value("timing").toObject().value("text").toString(),
+                 QStringLiteral("waited 0ms for its turn · 30m 0s for build/.lock · ran 500ms"));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("recheck"));
+        QCOMPARE(e.value("next").toObject().value("label").toString(), QStringLiteral("Recheck"));
+        QVERIFY(!e.value("cleared").toBool());
+
+        const QJsonObject flaky{
+            {QStringLiteral("n"), 2}, {QStringLiteral("outcome"), QStringLiteral("intermittent")},
+            {QStringLiteral("evidence"), QJsonObject{{QStringLiteral("revision"), QStringLiteral("h1")}}},
+            {QStringLiteral("checks"),
+             QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("daemon")},
+                                    {QStringLiteral("state"), QStringLiteral("failed")},
+                                    {QStringLiteral("intermittent"), true},
+                                    {QStringLiteral("replay"), QJsonObject{{QStringLiteral("test"), QStringLiteral("DaemonTests::queueDecideThenSendBack")},
+                                                                           {QStringLiteral("state"), QStringLiteral("passed")}}}}}}};
+        e = checksExplain(item, flaky, 2, facts);
+        QCOMPARE(e.value("status").toString(), QStringLiteral("intermittent"));
+        QCOMPARE(e.value("failures").toArray().first().toObject().value("test").toString(),
+                 QStringLiteral("DaemonTests::queueDecideThenSendBack"));
+        QVERIFY(e.value("reason").toString().contains(QStringLiteral("never a pass")));
+        QVERIFY(!e.value("cleared").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("recheck"));
+        // Its worker's pane gone: no recheck (the checks run there).
+        QJsonObject gone = facts;
+        gone[QStringLiteral("worker_pane")] = false;
+        e = checksExplain(item, flaky, 2, gone);
+        QVERIFY(!e.value("recheck").toObject().value("safe").toBool());
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("review"));
+
+        // Waiting its turn: what it waits for, no attempt shown as current.
+        QJsonObject checking = item;
+        checking[QStringLiteral("state")] = QStringLiteral("checking");
+        checking[QStringLiteral("waiting")] = QStringLiteral("waiting for heavy checks: 1 of 1 at once in repo running (q7k2m)");
+        e = checksExplain(checking, flaky, 2, {});
+        QCOMPARE(e.value("status").toString(), QStringLiteral("waiting"));
+        QVERIFY(e.value("reason").toString().startsWith(QStringLiteral("Waiting for heavy checks")));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("wait"));
+        QVERIFY(e.value("failures").toArray().isEmpty());
+    }
+
+    // The terminal's words are the panel's: the same headline, why, time,
+    // failures and next step, with the command to run it.
+    void checksExplainTextSaysWhatThePanelSays() {
+        const QJsonObject e{
+            {QStringLiteral("headline"), QStringLiteral("Checks failed: nothing new against the base")},
+            {QStringLiteral("reason"), QStringLiteral("app: T fails on the pinned base aaaa too.")},
+            {QStringLiteral("timing"), QJsonObject{{QStringLiteral("text"), QStringLiteral("waited 1s for its turn · ran 2s")}}},
+            {QStringLiteral("failures"), QJsonArray{QJsonObject{{QStringLiteral("check"), QStringLiteral("app")},
+                                                                {QStringLiteral("test"), QStringLiteral("T")},
+                                                                {QStringLiteral("class"), QStringLiteral("baseline")},
+                                                                {QStringLiteral("label"), QStringLiteral("fails on the base too")},
+                                                                {QStringLiteral("why"), QStringLiteral("fails on the base too")}}}},
+            {QStringLiteral("attempt"), QJsonObject{{QStringLiteral("n"), 2}, {QStringLiteral("of"), 2},
+                                                    {QStringLiteral("outcome"), QStringLiteral("not_new")},
+                                                    {QStringLiteral("revision"), QStringLiteral("bbbbbbbbbbbbbbbb")}}},
+            {QStringLiteral("next"), QJsonObject{{QStringLiteral("action"), QStringLiteral("update_recheck")},
+                                                 {QStringLiteral("label"), QStringLiteral("Update onto main and recheck")},
+                                                 {QStringLiteral("text"), QStringLiteral("Update the branch.")},
+                                                 {QStringLiteral("enabled"), true}}}};
+        const QString t = checksExplainText(QStringLiteral("q1"), e);
+        QVERIFY2(t.startsWith(QStringLiteral("q1 · Checks failed: nothing new against the base\n")), qPrintable(t));
+        QVERIFY(t.contains(QStringLiteral("  why:      app: T fails on the pinned base aaaa too.\n")));
+        QVERIFY(t.contains(QStringLiteral("  time:     waited 1s for its turn · ran 2s\n")));
+        QVERIFY2(t.contains(QStringLiteral("    [baseline] app: T — fails on the base too\n")), qPrintable(t));
+        QVERIFY(t.contains(QStringLiteral("  attempt:  2 of 2, not_new, commit bbbbbbbbbbbb")));
+        QVERIFY(t.contains(QStringLiteral("  next:     Update onto main and recheck: Update the branch. (cortland-ctl queue update q1)\n")));
+        QCOMPARE(durationText(350), QStringLiteral("350ms"));
+        QCOMPARE(durationText(125000), QStringLiteral("2m 5s"));
+    }
+
+    // Recheck: review → checking only; what failed stays until a result,
+    // and the result is yours (no automatic round).
+    void recheckKeepsTheFailureUntilAResult() {
+        Item it = make(QStringLiteral("q1"), State::Review);
+        it.checks = QStringLiteral("fail");
+        it.checksDetail = QStringLiteral("app: T: baseline");
+        it.reason = QStringLiteral("checks failed, nothing shown new");
+        it.autoRounds = 0;
+        it.verdict = QStringLiteral("accept");
+        QVERIFY(apply(it, Event::Recheck));
+        QCOMPARE(it.state, State::Checking);
+        QCOMPARE(it.checks, QStringLiteral("fail"));
+        QCOMPARE(it.checksDetail, QStringLiteral("app: T: baseline"));
+        QCOMPARE(it.autoRounds, kMaxAutoRounds);
+        QVERIFY(it.verdict.isEmpty());
+        QVERIFY(it.reason.isEmpty());
+        QVERIFY(apply(it, Event::ChecksFail, nullptr, QStringLiteral("again")));
+        QCOMPARE(it.state, State::Review);  // not back to the worker
+        QVERIFY(!next(State::Running, Event::Recheck).ok());
+        QVERIFY(!next(State::Done, Event::Recheck).ok());
+    }
+
     void nextStepFromIntegration() {
         auto view = [](const QString& status, const QString& next, QJsonObject more = {}) {
             QJsonObject v{{"unit", "sabcd"}, {"kind", "stack"}, {"title", "Parser"}, {"status", status},

@@ -382,18 +382,20 @@ FocusScope {
             switch (state) {
             case "passed": return appTheme.success
             case "failed": case "timedOut": return appTheme.error
-            case "running": return appTheme.warning
+            case "running": case "waitTimedOut": return appTheme.warning
             default: return appTheme.overlay0
             }
         }
         function detail(c) {
             const secs = (c.durationMs / 1000).toFixed(c.durationMs < 10000 ? 1 : 0)
             switch (c.state) {
-            case "passed": return qsTr("passed in %1 s").arg(secs)
+            case "passed": return qsTr("passed in %1 s").arg(secs) + (c.reason ? " (" + c.reason + ")" : "")
             case "failed": return c.exitCode >= 0 ? qsTr("failed with exit code %1 after %2 s").arg(c.exitCode).arg(secs)
                                                   : qsTr("failed after %1 s").arg(secs)
-            case "timedOut": return qsTr("timed out after %1 s").arg(vs.timeoutSeconds)
-            case "running": return qsTr("running")
+            case "timedOut": return c.reason || qsTr("timed out after %1 s").arg(vs.timeoutSeconds)
+            case "waitTimedOut": return c.reason
+            case "running": return c.waiting ? qsTr("waiting for %1; its timeout doesn't run meanwhile").arg(c.lockName || qsTr("a lock"))
+                                             : qsTr("running")
             case "queued": return qsTr("waiting to run")
             default: return qsTr("stopped: a newer turn restarted the checks")
             }
@@ -475,7 +477,7 @@ FocusScope {
                             required property var modelData
                             required property int index
                             readonly property bool settled: modelData.state !== "running" && modelData.state !== "queued"
-                            readonly property bool failed: modelData.state === "failed" || modelData.state === "timedOut"
+                            readonly property bool failed: modelData.state === "failed" || modelData.state === "timedOut" || modelData.state === "waitTimedOut"
                             check: modelData
                             open: checksBar.expanded === index
                             chevron: failed ? (open ? "▲" : "▼") : ""
@@ -536,7 +538,8 @@ FocusScope {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 6
                     BarButton {
-                        visible: checksBar.status === "done" && checksBar.vs.failed > 0
+                        // Not for a check that only gave up waiting for a lock: nothing to fix.
+                        visible: checksBar.status === "done" && (checksBar.vs.repairable || 0) > 0
                         primary: true
                         label: bar.tight ? qsTr("Send failures") : qsTr("Send failures to agent")
                         tip: qsTr("Send each failed command, its exit code and the end of its output to the agent")

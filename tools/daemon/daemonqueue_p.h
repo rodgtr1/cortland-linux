@@ -111,6 +111,15 @@ struct WorktreeStatus {
 };
 WorktreeStatus worktreeStatus(const QString& worktree);
 
+// What checks_explain needs from git and the queue's files (queueexplain.h),
+// off the event loop: the facts (head, worktree, dirty, upstream, builds_on)
+// plus "_last" (the last attempt) and "_attempts" (how many), which the
+// reply's main-thread step takes out before it explains. Empty when the item
+// has nothing to explain (never checked, not checking). `git`: look at the
+// branch, worktree and base (items in review); else the attempt alone.
+QJsonObject checksFacts(const QString& root, const QString& qdir, const queue::Item& it, const QString& def,
+                        const QList<queue::Item>& items, bool git);
+
 QString draftPath(const QString& qdir, const QString& id);
 QString draftDir(const QString& qdir, const QString& id);
 QJsonObject readDraft(const QString& qdir, const QString& id);

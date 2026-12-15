@@ -65,6 +65,8 @@ SOURCES += \
     daemonqueue_review.cpp \
     daemonqueue_integration.cpp \
     daemonchecks.cpp \
+    daemongate.cpp \
+    daemonbaseline.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
     headlessvt.cpp \
@@ -91,6 +93,7 @@ SOURCES += \
     ../../src/taskboard.cpp \
     ../../src/queue.cpp \
     ../../src/queuenext.cpp \
+    ../../src/queueexplain.cpp \
     ../../src/textdiff.cpp \
     ../../src/turncoordinator.cpp \
     ../../src/turnsnapshots.cpp \

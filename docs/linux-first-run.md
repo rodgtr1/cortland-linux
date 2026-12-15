@@ -93,6 +93,17 @@ cortland --install-agent-hooks     # prints "<agent>: installed" or "<agent>: no
 ```
 
 The command works while Cortland is open, and you can run it more than once.
+
+To see what Cortland finds without changing anything, run `cortland doctor`
+(exactly that, with no other arguments). It needs no display and no running
+Cortland, and it never opens a window, starts cortlandd, runs an agent, writes
+settings or hooks, or uses the network. It prints one line per check (app
+version and build, cortlandd, display and renderer, each agent's CLI, settings
+and hooks, Git, the sandbox, desktop integrations) as `ok`, `warn`, `FAIL`,
+`unavailable`, `unknown` or `optional`, with a remedy under anything you can
+fix. The report holds no paths, names, keys or logs, so it's safe to paste
+into a bug report. It exits 1 when any check is `FAIL`, else 0.
+`cortland -e doctor` still runs a program named `doctor` in a new pane.
 Each agent's row shows three separate facts, for example
 `claude on PATH · ~/.claude found · No hooks`:
 
@@ -177,7 +188,31 @@ only where it applies, and nothing changes until you press its button:
 | **Omarchy bar** → **Add to Bar** | `omarchy-shell` is on `PATH` | Writes `~/.config/omarchy/plugins/cortland/` and runs `omarchy plugin enable cortland.agents right` | Press **Remove** |
 | **Waybar** | `waybar` is on `PATH` | Nothing: it shows a `custom/cortland` module for you to paste | Delete what you pasted, then restart Waybar |
 | **Keyboard shortcut** | Hyprland is running or installed | Nothing: it shows a line for `~/.config/hypr/bindings.lua` (Omarchy) or `~/.config/hypr/hyprland.conf` | Delete the line |
-| **Default terminal** → **Make Cortland the Default Terminal** | `xdg-terminal-exec` is on `PATH`; the button is disabled until `cortland.desktop` is installed | Puts `cortland.desktop` first in `~/.config/xdg-terminals.list` | Run `omarchy default terminal`, or edit the list |
+| **Default terminal** → **Make Cortland the Default Terminal…** | `xdg-terminal-exec` is on `PATH`; the button is disabled until `cortland.desktop` is installed | Shows what it will change, then puts `cortland.desktop` first in `~/.config/xdg-terminals.list` and records the list as it was in `~/.local/state/cortland/default-terminal.json` | Press **Restore …** (see below) |
+
+**Restoring the default terminal.** The first time Cortland makes itself
+the default, it records the list as it was; clicking again later keeps that
+first record. **Restore …** shows a preview, then takes Cortland's line off the
+top and nothing else: entries, comments, blank lines and order you changed
+since stay as they are. A `cortland.desktop` line that was already in the list
+goes back between the same neighbours, the two header comments Cortland added
+to an empty list go, and a list Cortland created is deleted if nothing else
+was added to it. A stowed (symlinked) list is edited through its link.
+Restore changes nothing and says why when the list now leads to a different
+file, when the old place of `cortland.desktop` is ambiguous, or when it can't
+write. If Cortland isn't first any more, there is nothing of its to undo. A
+list changed by an older build has no record, so Cortland doesn't guess what
+came before: move or delete the `cortland.desktop` line yourself. On Omarchy,
+`omarchy default terminal <alacritty|foot|ghostty|kitty>` also switches, but
+rewrites the whole list with one entry. `xdg-terminal-exec` reads
+`~/.config/<desktop>-xdg-terminals.list` (for each name in
+`XDG_CURRENT_DESKTOP`) before `xdg-terminals.list`; Cortland never changes
+that file and the page warns when it exists.
+
+**Before uninstalling**, undo what Cortland added outside its own files:
+the bar widget (**Remove**), the default terminal (**Restore …**) and agent
+hooks (**Preferences → Agents → Remove…**). The bottom of the Integrations
+page lists them, with a button to the Agents page.
 
 On a desktop with none of these, the page says **No Omarchy bar, Waybar,
 Hyprland, or xdg-terminal-exec was found on this machine.**

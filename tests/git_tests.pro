@@ -8,6 +8,8 @@ TEMPLATE = app
 INCLUDEPATH += ../src
 # The fake gh and its JSON answers for the pull request tests.
 DEFINES += GH_FIXTURES=\\\"$$PWD/fixtures/gh\\\"
+# bin/checkout-lock, which the lock wait tests run as bin/build and bin/test do.
+DEFINES += CORTLAND_SOURCE_DIR=\\\"$$PWD/..\\\"
 
 HEADERS += \
     ../src/changes.h \

@@ -1221,6 +1221,8 @@ ApplicationWindow {
             { title: qsTr("Zoom Out"), shortcut: "Ctrl+-", icon: icon.zoomOut, run: () => { if (term) term.zoom(-1) } },
             { title: qsTr("Reset Zoom"), shortcut: "Ctrl+0", icon: icon.zoomReset, run: () => { if (term) term.resetZoom() } },
             { title: qsTr("Preferences"), shortcut: "Ctrl+,", icon: icon.gear, run: () => preferences.open() },
+            { title: qsTr("About Cortland and Diagnostics"), shortcut: "", icon: icon.gear,
+              run: () => { preferences.page = preferences.aboutPage; preferences.open() } },
             { title: qsTr("Keyboard Shortcuts"), shortcut: "Ctrl+Shift+K", icon: icon.config, run: () => shortcutsOverlay.open() },
             { title: qsTr("Show Files Panel"), shortcut: "Ctrl+Shift+E", icon: icon.folder, run: () => win.showPanel("files") },
             { title: qsTr("Show Changes Panel"), shortcut: "Ctrl+Shift+G", icon: icon.git, run: () => win.showPanel("changes") },

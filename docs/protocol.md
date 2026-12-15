@@ -2484,7 +2484,21 @@ A run already in progress for that root is joined rather than restarted. An
 agent turn that finishes while it runs restarts it; a waiting request then
 gets the restarted run's results.
 
-**Reply without `wait`:** `{"ok":true,"result":{"root":"/repo","status":"running"}}`.
+**Heavy checks.** `cortlandd` lets `[queue] heavy_checks` runs (1 by default)
+go at once per repository, its main checkout and every linked worktree
+together (the identity is the main checkout's canonical root); the rest wait
+their turn, first asked first run, and another repository isn't held up.
+This is apart from `[queue] max_running`. One worktree has one run at a time:
+a request for a worktree whose run waits joins it, and one whose run is going
+joins that run (as above). A wait that lasts `[queue] check_wait` (`1h`;
+`off`: no limit) gives up with the error `"gave up after waiting Ns for
+<repo>'s heavy checks (check_wait)"`; nothing ran. A waiting `wait` request
+whose client hangs up leaves the line; one without `wait` stays (the run was
+asked for). `queue_status`'s `heavy_checks` shows the line.
+
+**Reply without `wait`:** `{"ok":true,"result":{"root":"/repo","status":"running"}}`,
+or, while it waits its turn, `{"ok":true,"result":{"status":"waiting","reason":"waiting for heavy checks: 1 of 1 at once in repo running (q7k2m); 1 of 1 in line, 0s so far, gives up after 3600s"}}`;
+it starts when its turn comes.
 
 **Reply with `wait`:**
 
@@ -2496,9 +2510,45 @@ gets the restarted run's results.
             "duration_ms":2300,"output_tail":"…"}]}}
 ```
 
-`state` is `passed`, `failed` or `timed_out` (`[verify] timeout_seconds`,
-600 by default; `exit_code` is then -1). `output_tail` is the command's last
-200 lines of output, stdout and stderr together, ANSI escapes removed.
+`checks_wait_ms`: how long it waited for its heavy-check permit.
+`state` is `passed`, `failed`, `timed_out` (it ran past `[verify]
+timeout_seconds`, 600 by default; `exit_code` is then -1) or `wait_timed_out`
+(it waited for a lock past `lock_wait_seconds`, 1800 by default, and was
+stopped: a busy checkout, not a failure in the code). `output_tail` is the
+command's last 200 lines of output, stdout and stderr together, ANSI escapes
+removed. A check that waited for a lock also has `lock_wait_ms` (of
+`duration_ms`), `run_ms` (the rest) and `lock` (`"build/.lock"`); `reason`
+says in words how a timeout or wait ended.
+
+Evidence, on each check: `exit_kind` (`passed`, `exit`, `crashed`,
+`timeout`, `wait_timeout`, `cancelled`); `tests`, the failing tests read
+from its output when its entry sets `tests = "qtest"`; `replay` when one of
+them ran again alone (`{test, state, exit_code, duration_ms, output_tail}`,
+the test in `CORTLAND_REPLAY_TEST`), else `replay_unavailable` saying why not;
+`intermittent: true` when that replay passed (the check's `state` is still
+`failed`, and `failed` counts it). Output is masked for secrets (values of
+variables named like TOKEN, SECRET, PASSWORD, KEY; `password=…`,
+`Authorization: …`). On the result, `evidence`: `{revision, tree,
+revision_after?, tree_after?, inputs_changed?, config, environment,
+environment_keys, started_ms}`: the commit (`git rev-parse HEAD`) and
+working tree (a git tree id, uncommitted files included) when the run
+started and ended, a sha256 of the commands (with `tests`, `replay`, the
+timeout and lock budget) and of a fixed list of environment variables
+(`environment_keys` names those set; no value is kept). Both are empty in a
+sandboxed agent's checkout. `inputs_changed: true`: the tree or commit
+changed while it ran, so the result is stale (`stale: true`, and a `note`
+saying so): it isn't kept for reuse, recorded as a pass for the pane, sent
+to an agent, or taken as a queue item's checks. A last pass is reused only
+for the same tree and commit, commands and environment.
+
+**Lock waits.** Each command runs with `CORTLAND_LOCK_FD`, the number of a
+pipe's write end. A command about to block on a lock another process holds
+writes the line `waiting <lock>` there, and `acquired <lock>` once it has it
+(`bin/checkout-lock` does, for `build/.lock`). While it waits, its
+`timeout_seconds` clock stands still; its waits together may last
+`lock_wait_seconds`. Nothing a command prints is read for this, and one that
+writes nothing to the pipe is timed as before. A queue worker whose checks
+only gave up waiting isn't sent them to fix: the item goes to the person.
 
 **Errors:** `"Terminal pane not found"`; `"That pane isn't in a git
 repository"`; `"No checks for this repository: …"` when no commands are
@@ -2519,6 +2569,24 @@ dialog: the worker's row in the Agents panel asks instead.
 **CLI.** `cortland-ctl verify [--pane pane] [--wait]` sends `verify_run` for
 `$CORTLAND_PANE_ID` unless `--pane` names one, prints the result as JSON, and
 with `--wait` exits 1 when any check failed.
+
+
+**Checks on a queue item's base (`verify_baseline`).** cortlandd's own
+ForwardRequest, refused from any client (a forwarded client request carries
+its restriction or pid): `{action: "verify_baseline", pane_id (the worker's),
+dir (a detached worktree of the item's pinned base commit), through (how many
+of the checks, in order)}` runs the checks `pane_id`'s checkout runs, only
+those allowed to run there, in `dir`, in that pane's sandbox (with `dir`
+bound in, its `.git` file read-only) or plain `sh`, with the checks'
+environment, timeout and lock budget, and replies `{status, passed, failed,
+checks, evidence: {revision, clean, revision_after, clean_after,
+inputs_changed, config, environment, environment_keys, started_ms,
+sandboxed}}`: `config` is the fingerprint of all its checks, as on the
+item's own result; `clean` that the worktree had no changes (untracked files
+too) when they started. Nothing is replayed, reused, kept or sent. `{action:
+"verify_baseline_stop", dir, why}` stops one (`{stopped}`), which then
+answers with `why` as its error. A headless worker's run in cortlandd's own
+checks. docs/queue.md, "The base".
 
 ### 13.8 Risky change alarm
 
@@ -2630,7 +2698,7 @@ worker's session gone, and why it can't be resumed)}`. A stack file has `lead` a
 | `queue_proposal_change` | `id`, `text` (optional) | Types "The person wants changes: <text>" (or "The person wants changes.") into the proposing pane (`<cortland from="the person" proposal=… kind="proposal_change">`). The proposal stays until the agent proposes again. Fails when that pane is closed. Replies `{proposal, sent: true, pane}`. Not from an agent's pane. |
 | `queue_proposal_discard` | `id` | Removes the proposal. Replies `{proposal, discarded: true}`. Not from an agent's pane. |
 | `queue_list` | `state`, `stack`, `refresh` | `{root, default_branch, items: [Item…], stacks: [Stack…], integration?: [Integration…], proposals?, errors?}` in panel order (`order`, then `created`). A Stack is `{id, title, items (its order), pr? (its PR URL, once `queue_stack_pr` made or found it), ready?}` for each stack an item listed belongs to. Items of a finished run (a stack whose items are all done or dropped, or a loose item done or dropped) come without git's fields (`behind`, `behind_text`, `diff`): Past runs doesn't show them, and asking git for each on every refresh would slow the list as runs pile up; `queue_show` still has them. `proposals` lists the pending proposed plans, oldest first, each as its preview: `{id, title, stack (bool), intro?, created, pane?, pane_open (the proposing pane is still open: Change works), pane_label?, phases: [{index, title, label ("1 · title"), body, done_when, after_mode, after?, timeout?, budget_usd?, suggested: {worker?, review_by?, review?, sandbox? (false)}}], default_worker, default_reviewer, default_review, hands_off (the preselected mode), modes: [{key, label, detail, review, after_mode, ready}], choices (worker and reviewer commands whose CLI is installed), auto_reviewer ({worker command: the reviewer it gets by default})}`. `ready` is there once every phase of the stack is done (accepted; dropped ones don't count; its fix items may still be open), the stack's review as a whole: `{branch (the newest done item's branch in the stack's order, which holds every phase before it: the branch for one PR), base (its first phase's base, else the default branch), dismissed (the stack file's `dismissed` is this branch), open_fixes (n), phases: [{id, title, label ("1 · title"), branch?, verdict?, verdict_label?, verdict_text?, review_model? (its reviewer's model), accepted_by?, accepted_commit?, finished?, evidence (files in its evidence folder)}], fixes: [{id, title, state, fix_of, from_review (a reviewer's follow-up), open (not done: not on `branch` yet), accepted_commit?}], commit? (the accepted commit of the item whose branch `branch` is: what a PR publishes), published_commit? (with `pr_url`: the commit origin's PR head was confirmed to have; `pr_current` is it equalling `commit`), uncommitted: [{id, label ("Phase 2 · title", or "Fix · title")}] (each phase and fix accepted with uncommitted changes left in its worktree: `worktree_note` is "left in place: it has uncommitted changes"; not on `branch`), exists (the branch is there), merged (into the default branch), pushed (git has `refs/remotes/origin/<branch>`: a local ref check, no network call; false with no `origin`), behind?, behind_text?, diff? ("+12 −3", base...branch), evidence (all phases')}`. |
-| `queue_show` | `id`, `refresh` | `{item}`: the Item plus `integration?` (its stack's, or its loose item's, the same object `queue_list` gives for that unit), `spec` (the body), `report` (the worker's last report), `answers` (the lead's answers and escalations, the fallbacks to the person and their overrules, in order: `{by ("lead" \| "you" \| "Cortland"), kind ("answer" \| "escalate" \| "fallback" \| "overrule" \| "lead_moved"), text, question?, overrules?, drafted_by? (on your answer sent with an agent's draft), at}`, from `.cortland/queue/reports/<id>.answers.json`; a retry starts it over), `draft` while it's blocked on a question that's yours and an agent was asked to draft its answer (`queue_ask_agent`) for that question: `{by ("lead", or the worker command's short name), state ("asking" \| "in" \| "gone": its pane closed without a draft), asked_at, text?, why?, yours?, at?}`, `reviews` (every agent review of this run, in order: `{round, verdict, label, text (whole), by, mode, action ("accepted" \| "sent_back" \| "for_you" \| "stopped"), review_model? (the reviewer's model), why? (for you: why), followups?, readied?, at}`), `evidence` when its evidence folder (`.cortland/queue/reports/<id>/`) has files: `[{path (absolute), name (relative to the folder), kind ("image" \| "video" \| "text" \| "file"), size (bytes)}]`, by name, regular files only (no links), its subfolders too, at most 200, `question` while it's blocked on the worker's question (`blocked_kind` `question`, or `sandbox` when the worker asked about a denial): the whole latest question from the task log, where `reason` keeps it cut to 500 characters at a word with an ellipsis, and, while it's blocked on something in its pane (`blocked_kind` other than `question`), `screen`: the pane's last lines, such as the prompt it waits at. |
+| `queue_show` | `id`, `refresh` | `{item}`: the Item plus `integration?` (its stack's, or its loose item's, the same object `queue_list` gives for that unit), `spec` (the body), `report` (the worker's last report), `answers` (the lead's answers and escalations, the fallbacks to the person and their overrules, in order: `{by ("lead" \| "you" \| "Cortland"), kind ("answer" \| "escalate" \| "fallback" \| "overrule" \| "lead_moved"), text, question?, overrules?, drafted_by? (on your answer sent with an agent's draft), at}`, from `.cortland/queue/reports/<id>.answers.json`; a retry starts it over), `draft` while it's blocked on a question that's yours and an agent was asked to draft its answer (`queue_ask_agent`) for that question: `{by ("lead", or the worker command's short name), state ("asking" \| "in" \| "gone": its pane closed without a draft), asked_at, text?, why?, yours?, at?}`, `reviews` (every agent review of this run, in order: `{round, verdict, label, text (whole), by, mode, action ("accepted" \| "sent_back" \| "for_you" \| "stopped"), review_model? (the reviewer's model), why? (for you: why), followups?, readied?, at}`), `evidence` when its evidence folder (`.cortland/queue/reports/<id>/`) has files: `[{path (absolute), name (relative to the folder), kind ("image" \| "video" \| "text" \| "file"), size (bytes)}]`, by name, regular files only (no links), its subfolders too, at most 200, `check_attempts` (every run of its checks this item had, oldest first, from `.cortland/queue/reports/<id>.attempts.jsonl`: `{n, at, outcome ("pass" \| "fail" (a regression went to the worker) \| "not_new" (failures, none new against the base) \| "unknown" (failures the base couldn't be compared for) \| "intermittent" \| "waited" \| "stale" \| "couldnt_run" \| "none"), report, branch, base, base_commit, worktree, wait_ms, evidence?, reused?, error?, baseline?, checks}`, each check as `verify_run` gives it with `output_tail` cut to its last 16 KiB, `output_cut: true` then; `baseline` when checks failed in a way the worker could fix (docs/queue.md, "The base"): `{state ("compared" \| "reused" \| "unknown"), commit (the pinned base), why? (unknown: why), failures: [{check, test?, class ("regression" \| "baseline" \| "intermittent" \| "environment" \| "unknown"), why}], base? ({status, passed, failed, checks, evidence}: the base's result)}`; never rewritten, the oldest after the first dropped past 200), `question` while it's blocked on the worker's question (`blocked_kind` `question`, or `sandbox` when the worker asked about a denial): the whole latest question from the task log, where `reason` keeps it cut to 500 characters at a word with an ellipsis, and, while it's blocked on something in its pane (`blocked_kind` other than `question`), `screen`: the pane's last lines, such as the prompt it waits at. |
 | `queue_ready` | `id` (item or stack) | draft → ready (a stack: each draft in it). Replies `{ready: [ids]}`. |
 | `queue_accept` | `id` | review → done, recording the branch's commit as `accepted_commit` (read off the event loop; the reply adds it): the worker's pane closes, its task is done, and its worktree is removed if it has no uncommitted or untracked changes (the branch stays); otherwise it's left and `worktree_note` says why. Never merges. |
 | `queue_send_back` | `id`, `text` (feedback) | review → running: `text` is typed into the same worker's pane (`<cortland from="you" kind="feedback">`). When the worker's session is gone, it's resumed first (as `queue_resume`), then the feedback is typed into its new pane; the reply waits for that pane and adds `resumed: true`. Fails when the worker has ended and can't be resumed (the reason, from `queue_resume`): retry instead. Refused while the agent review runs (`agent_review: "reviewing"`), as `queue_accept` is: `queue_decide` first. |
@@ -2645,6 +2713,8 @@ worker's session gone, and why it can't be resumed)}`. A stack file has `lead` a
 | `queue_ask_agent` | `id` | Yours (not from an agent's pane). For an item blocked on its worker's question that's yours (`lead_asked` empty), with its worker's pane open: asks for a draft of your answer. To the lead's pane when it's live and runs an agent, or the one pane its `lead_conversation` moved to (which becomes the lead, as for a question): `<cortland from="the person" task=… queue="<id>" kind="draft">` with the answers so far and the question. Otherwise a new pane: `[queue] worker` with a prompt naming its brief, `.cortland/queue/reports/<id>.draft/brief.md` (the stack's intro, the item's spec, the earlier phases' specs and reports, the answers so far, the question), a worker of the item's task with role `drafter`, sandboxed in the item's worktree with that folder read-only, below the worker's pane. The request is `.cortland/queue/reports/<id>.draft.json`. Fails while an earlier request still drafts (`"Already asked <agent>: …"`); one whose draft is in, or whose pane closed, is replaced (its pane closes). Replies `{id, asked ("lead" or the worker's short name), pane}` (for a new pane, once it's open). |
 | `queue_draft` | `id`, `text` and `why`, or `yours` | Only from the pane `queue_ask_agent` asked for this item (else `"Only the pane Cortland asked to draft <id>'s answer sends its draft"`), only while the item is still blocked on that question and it's yours (else `"<id> doesn't wait on the question you were asked about any more …"`), and once (`"Your draft for <id> is in already …"`). `text` (under 20000 characters) needs `why` (one or two lines); `yours` (why only the person can decide, and the trade-off) has no `text`. Keeps it for `queue_show`'s `draft`, logs it in the task file, and sends a `queue` event; it doesn't unblock the item or reach the worker. A pane Cortland opened for it closes. Replies `{id, drafted: true, note}`. |
 | `queue_retry` | `id`, `unsandboxed` (bool) | review \| blocked \| stale → ready: the pane closes, the task ends, a clean worktree is removed, and the next run starts on a fresh branch (`queue/<id>-<slug>-2`, …). Started items after it go stale, and their workers are told to stop. `unsandboxed` sets the item's `sandbox: false` first (after a sandbox denial). Replies `{id, state, sandbox?, sandbox_allow?}`. |
+| `queue_recheck` | `id` | Yours (not from an agent's pane). review → checking: the item's checks again, on its worktree as it is, as for a report (the heavy-check permit, the base comparison), the attempt's `trigger` `"recheck"`. Refused unless it's in review with checks to run, no agent reviewing it, its worktree there with no uncommitted or untracked files, and its worker's pane open (the checks run there). What they found stays (`checks: "fail"`) until they end; their result is yours (no automatic round). Replies `{id, state: "checking", rechecking: true}`. |
+| `queue_update_base` | `id`, `expect_head`, `expect_onto` (both required) | Yours (not from an agent's pane). For `checks_explain.update`: rebases the item's branch, in its worktree, from its pinned `base_commit` onto `expect_onto`, which must be its base branch's commit now (`base`, else the default branch), from `expect_head`, which must be the branch's commit now (`git rebase --no-update-refs --onto <expect_onto> <base_commit>`, no autostash); then `base_commit` is `expect_onto` and the checks run again as `queue_recheck`'s (`trigger: "update"`). Refused, nothing changed, when either commit moved ("look again"), the worktree has uncommitted or untracked files ("Cortland never discards them"), it isn't on the branch, the item has a PR or isn't in review, an agent reviews it, another item started on its branch, its worker's pane is gone, or the base branch doesn't hold the pinned base. A conflict is aborted (`git rebase --abort`) and fails with the conflicting files and the branch's commit, unchanged. Updates and conflicts are kept in `base_updates` and logged in the task file. Replies `{id, state: "checking", rechecking: true, base_commit, head_before, head_after}`. |
 | `queue_resume` | `id` | Yours (not from an agent's pane). review \| blocked → running, for an item whose worker's session is gone and whose `worker_conversation` is known: a new worker of the item's task, role `<id>`, launched in the queue's tab with the worker command's agent resume command (`claude … --resume <id>`, `codex … resume <id>`, `agy … --conversation <id>`) and, as its prompt, "Cortland restarted and your session ended. Carry on where you left off: queue item <id>, "<title>". Report with cortland-ctl report when done.", in the item's worktree and branch with its sandbox settings. Logged in the task file and the answers (`kind: "resume"`). The reply waits for the pane: `{id, state: "running", resumed: true}`. Refused with the reason when the conversation is unknown, the worktree or task is gone, the worker is live, the agent is reviewing it, or a sandboxed worker's recorded workspace isn't its worktree. |
 | `queue_allow` | `id`, `path` (absolute, existing) | After a sandbox denial: adds `path` to the item's `sandbox_allow` (mounted read-write on its runs) and retries it, as `queue_retry`. Refused for home itself, anything holding it, or `/`. Not from an agent's pane. |
 | `queue_drop` | `id` (item or stack), `remove_worktree` (bool) | → dropped (a stack: everything in it not done). Closes the pane and ends the task; `remove_worktree` removes the worktree even with changes. Started items after it go stale. |
@@ -2654,7 +2724,7 @@ worker's session gone, and why it can't be resumed)}`. A stack file has `lead` a
 | `queue_stack_dismiss` | `id` (stack, or a loose item: its Ready for PR card) | A ready stack's card goes: the stack file records `dismissed: <branch>`. It's back (and a new `needs` event is sent) only when the stack's branch changes, a fix item accepted later. A loose item records `pr_dismissed: <branch>` instead. Fails unless the stack is ready. Replies `{id, dismissed (the branch)}`. Not from an agent's pane. |
 | `queue_stack_diff` | `id` (stack, or a loose item: its Ready for PR card) | For Open diff on the whole stack: a checkout of its branch, the worktree already on it or a new one (`worktree::ensure`, as `pane_split --worktree`). Replies `{worktree, base, branch}`; the window opens a changes pane on `worktree` against `base`. Fails unless the stack is ready and its branch exists. Not from an agent's pane. |
 | `queue_stack_pr` | `id` (stack, or a loose item: its Ready for PR card), `preview`?, `expect_remote`?, `expect_commit`? | For Open PR / Push to PR, which you clicked; never merges. It publishes the card's accepted commit (`ready.commit`), never the branch as it is later: first it checks that the branch still points at exactly that commit and that every other accepted phase and fix is in it, else it fails with why and what to do (commits added or rewritten under the same name; no accepted commit recorded: retry that item), nothing pushed. With no PR recorded: origin's branch of that name (`git ls-remote`) must be absent or an ancestor of the commit; the commit is pushed to it (leased on what origin had), read back, then an open PR for the branch (`gh pr view <branch>`) is answered (`existing: true`), else one is created onto the stack's base with `gh pr create` (title: the stack's; body: `queue::stackPrBody`, each phase with its verdict, who accepted it and its sign-off, then the fixes), `existing: false`. With a PR recorded (`pr_url`, `pr_branch`): Push to PR, which never creates: the PR is looked up by its head branch and must be the recorded one, open, from origin (not a fork) and onto the card's base; origin's head branch must be an ancestor of the commit and still the recorded `published_commit` (else "someone else pushed to it", unless a preview showed it); then that branch alone is fast-forwarded to the commit, leased. `preview: true` does every check, pushes and creates nothing, and replies `{preview: true, plan ("push_and_create_pr" \| "create_pr" \| "update" \| "none"), commit, remote_head, foreign_push?, foreign_note?, …}`. `expect_remote` (origin's head as the preview showed it; "" for none) and `expect_commit` make the push fail, with nothing pushed, if either changed since; `expect_base` (where the card showed the PR going: the next step's `expect_base`) makes it fail, nothing pushed, when the PR would go anywhere else ("the PR would go onto X now, not Y as shown"). Once a request that isn't a preview ends, succeeded or failed, origin's heads and the PR (recorded or just made) are looked up again in the background (the integration view's lookups), and a `queue` event follows if they tell something new. On success the stack (on a loose item, the item) keeps the PR's identity (`pr_url`, `pr_branch`, `pr_pushed`: the local branch whose commit its head got) and, once origin was read back with it, the confirmed `published_commit` and `published_at`; `ready` then has `pr_url`, `pr_number` (from the URL, when it has one), `published_commit` and `pr_current` (`published_commit` is `ready.commit`; for records from before commits were kept, `pr_branch` is the card's branch). Needs `gh` on `cortlandd`'s PATH. A failed push fails with "Couldn't push <branch>: <git's reason>" and creates nothing. Replies `{url, existing, pushed, branch, base, pr_branch, commit, remote_head, published? (the commit origin was read back with), unconfirmed? (why it couldn't be)}`. Not from an agent's pane. |
-| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, default_worker, review, reviewer, gh, why?, paused_why?}`. `gh`: the GitHub CLI is on `cortlandd`'s PATH (the panel shows Open PR only then). `review` is `[queue] review`, `reviewer` the default reviewer's command. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. |
+| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, default_worker, review, reviewer, gh, why?, paused_why?}`. `gh`: the GitHub CLI is on `cortlandd`'s PATH (the panel shows Open PR only then). `review` is `[queue] review`, `reviewer` the default reviewer's command. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. `busy` leaves out checking items whose checks wait for a permit. `heavy_checks`: `{repo, limit, check_wait_secs, active, waiting, peak, granted, expired, cancelled, total_wait_ms, longest_wait_ms, tickets: [{label, worktree, state ("running" \| "waiting"), waited_ms, position?, reason?}]}` for the repository's heavy checks (§13.7), since `cortlandd` started: `peak` is the most that ran at once. |
 
 `integration` (docs/queue.md, "Integration"): one Integration per stack with items, and per loose item that's
 done or has a PR (with `stack`: that stack's only), also on its `stacks[]` entry as `integration`. Read-only:
@@ -2692,6 +2762,32 @@ prints the views as text, or with `--json` as JSON with each one's `next`; it re
 **Items** also carry `pane` (the worker's pane, while it exists) in
 `queue_list` and `queue_show`, for the panel's Go to pane.
 
+**Why checks failed (`checks_explain`).** Items of a run not finished, in
+`queue_list` and `queue_show`, once checked (or checking), carry
+`checks_explain`, worked out by cortlandd (src/queueexplain.h,
+`queue::checksExplain`) from the item, its last kept attempt and git now
+(for items in review: the branch's commit, its worktree's uncommitted
+files, the base branch's commit and how far past the pinned `base_commit`
+it is, items started on its branch; and whether the worker's pane is open):
+`{status ("unchecked" | "waiting" | "running" | "none" | an attempt's
+outcome), tone ("done" | "danger" | "needs" | "blocked" | "sub"), headline,
+reason, next: {action ("none" | "wait" | "worker" | "recheck" |
+"update_recheck" | "review"), label?, text, enabled, why_not?}, timing?:
+{wait_ms (the heavy-check permit), lock_wait_ms, run_ms, text}, failures:
+[{check, test?, class, label, why}], counts: {regression, baseline,
+intermittent, environment, unknown}, attempt?: {n, of, at, outcome,
+trigger?, revision?, base_commit?}, current? (the attempt was for the
+branch's commit now), cleared (a pass of every check on that commit:
+nothing else), recheck: {safe, why?}, update: {offered, enabled?, branch?,
+from?, onto?, ahead?, expect_head?, expect_onto?, label?, why_not?}}`.
+The panel and `cortland-ctl queue why <id> [--json]` say it from this
+object (`queue::checksExplainText` for the terminal). A Needs you card for
+an item whose checks fail carries it too. Each check attempt has `trigger`
+(`"report"`, `"recheck"`, `"update"`). `queue_show` adds `base_updates`:
+`[{at, by, branch, from, onto, head_before, head_after?, outcome ("updated"
+| "conflict"), files?, why?}]`, from `reports/<id>.base-updates.jsonl`,
+never rewritten.
+
 **The folder watcher.** Any queue action makes `cortlandd` watch that
 repository's queue folder (made if missing) and its item files. A visible
 `*.md` whose name isn't an item id is adopted: it gets an id and becomes
@@ -2716,7 +2812,9 @@ needs-you notices without a window.
 
 **The runner** (in `cortlandd`) starts the first ready item, in panel
 order, whose dependencies are met and whose base can be decided, while
-fewer than `[queue] max_running` hold a slot (running, checking, blocked).
+fewer than `[queue] max_running` hold a slot (running, checking, blocked; a
+checking item whose checks wait for their heavy-check permit, §13.7, holds
+none).
 It creates the branch `queue/<id>-<slug>` on the base (the default branch,
 or the one unmerged dependency's branch), a task whose `leadPane` is
 `queue:<repo root>` and whose request is the spec plus a handoff note per

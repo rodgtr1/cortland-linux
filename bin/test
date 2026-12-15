@@ -42,14 +42,9 @@ if [ ! -f "$ROOT/third_party/tree-sitter-grammars/libgrammars.a" ]; then
     "$ROOT/bin/fetch-tree-sitter-grammars"
 fi
 
-# One build at a time per checkout: bin/build and bin/test share this lock, so
-# checks after a turn never run make in the same tree as an agent's own build.
-mkdir -p "$ROOT/build"
-exec 9>"$ROOT/build/.lock"
-if ! flock -n 9; then
-    echo "Waiting for another build in this checkout…"
-    flock 9
-fi
+# One build at a time per checkout (shared with bin/build).
+. "$ROOT/bin/checkout-lock"
+checkout_lock "$ROOT"
 # A build killed outright leaves empty object files, which make takes for done.
 find "$ROOT/build" -name '*.o' -empty -delete
 

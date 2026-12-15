@@ -333,15 +333,41 @@ Needs you:
   Needs you adds "1 with uncommitted changes". A worktree left for another
   reason (git couldn't remove it) doesn't warn: its work is committed.
 
-**Fixes in line hold the card back; draft fixes don't.** The card appears
-once every phase is accepted and every fix you've marked ready (ready,
-running, in review, blocked) is accepted too, so it comes once, when the
-stack is really finished, not after each phase or fix. A draft fix nobody
-marked ready doesn't hold it: it's listed in the warning colour as "draft,
-not on this branch yet", because the branch the card names doesn't have it.
-If you mark that fix ready later, the card goes until it's accepted, then
-comes back with the fix's branch (built on top), even if you'd dismissed
-it. Drop a fix you don't want.
+**Every fix holds the card back, a draft included.** The card appears once
+every phase is accepted and every fix that isn't dropped is accepted too, so
+it comes once, when the stack is really finished, not after each phase or
+fix. A fix that's a draft nobody marked ready holds it as much as one that's
+ready, running, in review or blocked: the stack isn't finished while any of
+its fixes is still to be accepted or dropped. Cortland never starts, accepts
+or drops a draft for you.
+
+While every phase is accepted and a fix is still open the stack is
+**held** (`stacks[].held` in `queue_list`, the same fields as `ready` with
+`held: true`). It's never called ready: no Stack ready card, no
+`stack_ready` event, and Open PR, Push to PR, Open diff and Dismiss
+(`queue_stack_pr`, `queue_stack_diff`, `queue_stack_dismiss`) are refused
+with nothing done, from any card or button shown earlier ("Nothing was
+done: stack s… isn't ready. Fix q… isn't accepted yet (q…: a draft, Mark
+ready or drop it)"). A PR already opened stays as it is. Held by a draft,
+the stack has a **Stack not ready** card in Needs you instead: its
+progress (each phase's sign-off and evidence, how many fixes are
+accepted), its PR if it has one, and each draft fix with its id, title,
+what it's a fix of and why it holds the stack, with **Mark ready** (it
+runs, and the stack waits for its accept) and **Drop** (a second click
+drops it). Held by a fix that's ready, running, in review or blocked,
+there's no such card: that fix's own station, or its own Needs you card,
+is the next step. The stack's track stays meanwhile, and its integration
+view says `in_progress` / `wait` ("Fix q… (title) is a draft, not marked
+ready (Mark ready or drop it): it isn't accepted yet (PR #7 will need
+it)").
+
+Once the last open fix is accepted, the card comes with that fix's branch
+and accepted commit (built on top of every phase), even if you'd
+dismissed it for an earlier branch; once it's dropped instead, the card
+comes with the newest accepted branch. Either way that's when the one
+`stack_ready` event goes out. A fix added after the card appeared (a late
+draft) takes the card away again until it's accepted or dropped. A loose
+item's card (below) keeps its own rule: a draft fix of it doesn't hold it.
 
 Actions: **Copy branch**; **Open diff**, the whole stack against its base in
 a changes pane (on the last item's worktree if it's still there, else a
@@ -428,9 +454,23 @@ line holds the card back; a done fix moves the branch), and the same Copy
 branch, Open diff, Open PR and Dismiss. A loose item added `after:` an
 item that's still in an unfinished stack builds on that item's branch, so
 its card waits for that stack's PR (see "Where Open PR aims" above).
-Dismiss records `pr_dismissed:
-<branch>` on the item. The card goes once the branch is merged into the
-default branch.
+Its fix items are the whole chain: a fix of a fix (at any depth) counts
+like a fix of the item, in line holding the card back, done moving the
+branch to the newest accept (the one built on the others, by `fix_of:` and
+`after:`), and the card, its actions, its notification and the
+integration view all go by the same chain. A fix under a dropped fix is
+left out with it: it's built on work that was dropped. A fix has no card
+of its own; `queue_stack_pr` with a fix's id says whose card it is. Once
+the item's PR is open, a fix accepted at any depth shows **Push to PR** on
+that one card, which fast-forwards the PR's own head branch to the newest
+accepted commit, with every earlier accept in it (see "What a PR
+publishes"), and a notification says so.
+Dismiss records `pr_dismissed: <branch>` and `pr_dismissed_commit:
+<commit>` on the item: the card stays away for that branch at that commit
+only, so a fix accepted later (or the same branch accepted again at
+another commit) brings it back. An older record without the commit holds
+for its branch. The card goes once the branch is merged into the default
+branch.
 
 ### Integration
 
@@ -457,7 +497,7 @@ record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
 
 | status | when | next action |
 |---|---|---|
-| `in_progress` | a phase isn't accepted, or a fix in line isn't | `wait` |
+| `in_progress` | a phase isn't accepted, or a fix in line isn't (in a stack, a draft fix too) | `wait` |
 | `waiting` | no PR yet, and its base has no PR (an unpublished parent) | `wait` |
 | `not_published` | accepted, no PR recorded | `open_pr` |
 | `published` | origin's PR head is exactly the accepted commit | `none` |
@@ -501,7 +541,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `push_to_pr` with `external_push` | **Preview update**, then **Push to PR** / Cancel | someone else pushed to the PR's branch (it's in the accepted commit) |
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
-| `wait` | nothing: the reason says what it waits for | a phase or fix in line isn't accepted, or its base has no PR yet |
+| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, or its base has no PR yet |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
 
 Nothing else pushes: an update is offered only for `open_pr` and
@@ -650,7 +690,115 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   panel. It's off by default, and off again whenever `cortlandd` restarts.
   Stopping starts nothing new; workers already at work carry on.
 - **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
-  checking and blocked items. Capped by the 16-pane tab limit.
+  checking and blocked items. Capped by the 16-pane tab limit. A checking
+  item whose checks wait for their turn (below) doesn't count.
+- **Heavy checks:** a report's checks, and `cortland-ctl verify`, build and
+  test the whole repository; its worktrees share one machine and its build
+  lock. So `cortlandd` runs `[queue] heavy_checks = 1` of them at once per
+  repository, every linked worktree together, whatever `max_running` says;
+  the rest wait in the order they asked (the item's row says what it waits
+  for and where it stands in line), and other repositories go on. A
+  worktree has one run at a time: a report's checks don't take a run that
+  started before the report, they run after it. A wait past
+  `[queue] check_wait = "1h"` gives up and the item is yours ("checks
+  couldn't run"), not the worker's to fix. Dropping, retrying or a stale
+  item leaves the line; checks already running finish and their result is
+  dropped. Items left checking when `cortlandd` stopped have their checks
+  run again when it starts, in the order they reported. The wait is kept on
+  the item (`checks_wait_ms`); `queue status` has the line, each wait and
+  the peak (`heavy_checks`).
+- **Every check attempt is kept:** each time an item's checks end (passed,
+  failed, couldn't run, stale) a line is added to
+  `.cortland/queue/reports/<id>.attempts.jsonl`, beside its report and
+  outside the evidence folder its worker may write. It has what the result
+  was for: the commit and working tree checked (`evidence`), the item's
+  `base_commit` (the commit its base had when its branch was made, pinned
+  then), fingerprints of the commands and of the environment (a hash; no
+  value is kept), and each check's command, exit kind, failing tests,
+  replay and output (bounded, secrets masked). Nothing rewrites an attempt;
+  a retry, a restart or a refresh only adds (the oldest after the first go
+  past 200). `queue show` lists them as `check_attempts`.
+- **Suspected intermittent failures are yours:** when a check whose
+  `verify.toml` entry sets `tests` and `replay` fails with one test, that
+  test runs once more alone (README, Checks). If it passes there, the check
+  still failed: the item comes to you ("checks failed, suspected
+  intermittent"), with no automatic round to the worker and no agent review
+  or accept. Mixed with real failures, only the real ones go to the worker.
+- **The base: only new failures go back to the worker.** When checks fail
+  in a way the worker could fix (failed or ran too long, not a suspected
+  intermittent failure), the item stays checking while they run again on
+  its pinned `base_commit`, never on where its base branch is now: in a
+  disposable detached worktree of that commit
+  (`.cortland/queue/baseline-runs/`), as its own checks ran (the same
+  window or cortlandd, the worker's sandbox with that worktree bound in,
+  the same environment, commands, timeout and lock budget, only those
+  allowed to run: a verify.toml that's untrusted or declined runs nothing),
+  through the last check that failed, waiting for the heavy-check permit
+  like any check. Each failing test (or check, when its tests can't be
+  read) is then a **regression** (it passes on the base), a **baseline**
+  failure (it fails there too), **intermittent** (it passed alone),
+  **environment** (it never finished: a lock wait that gave up, a stop) or
+  **unknown**, mixed results each on their own. Only regressions go to the
+  worker, in the automatic round, with only their output; the rest are kept
+  in `checks_detail` and the attempt's `baseline` for the review and you.
+  With no regression the item comes to you ("checks failed, nothing shown
+  new against the base …"). It's unknown, and yours, when there's no
+  pinned base, the checks ran with uncommitted changes (dirty inputs), the
+  worker's pane is gone, the base can't be set up, its checks can't run
+  there (trust refused) or don't stand for it: another commit, a checkout
+  that wasn't clean or changed while they ran, other commands or another
+  environment than the item's. A base result that stands for it is kept
+  (`reports/baselines/`, by the commit, the commands' and environment's
+  fingerprints and the sandbox) and reused only for identical inputs. The
+  worktree is removed when the comparison ends, the item stops checking
+  (retried, dropped, stale, a new report: its run is stopped too), and
+  when cortlandd starts (whatever an earlier one left). The base's run is
+  never a check of its own: nothing in it triggers checks, a comparison or
+  a send.
+- **Why checks failed, and what's next:** one explanation per item
+  (`checks_explain`, src/queueexplain.h), worked out by cortlandd from the
+  item, its last kept attempt and what git says now, and said the same way
+  by the panel (the drawer's and review box's Checks, the Needs you card)
+  and `cortland-ctl queue why <id>`, so they always agree. It has a
+  headline and why; the time waited for the heavy-check permit apart from
+  the time waited for a lock (`build/.lock`) and the time the checks ran;
+  each failing test with its class (new, fails on the base too, suspected
+  intermittent, couldn't finish, unknown) and why; the attempt it's from
+  (n of all kept, what ran it: a report, a recheck or an update, the
+  commit and the pinned base), with every earlier attempt a tap away
+  (Earlier attempts) and in `queue show`; and the one next step:
+  - *wait*: the checks wait their turn or run;
+  - *worker*: new failures went back to the worker (its automatic round);
+  - *Recheck*: run every check again, as the worktree is: offered for a
+    lock that gave up, a suspected intermittent failure, a stale result,
+    checks that couldn't run, or a pass of an earlier commit. Only when
+    it's safe: the item in review, no agent reviewing it, its worker's pane
+    open (the checks run there), its worktree there and clean (a result of
+    uncommitted changes wouldn't stand for its commit). Its result is
+    yours: no automatic round, and a regression it finds stays with you;
+  - *Update onto <base branch> and recheck*: when something fails on the
+    pinned base too (or couldn't be told apart) and the base branch has
+    moved on from the pinned base, it may hold the fix. You press it; it's
+    never done by itself. It rebases the branch's commits since the pinned
+    base onto the base branch's commit you were shown (`expect_onto`), from
+    the branch's commit you were shown (`expect_head`); if either moved, it
+    stops with nothing changed ("look again"). It refuses uncommitted or
+    untracked files in the worktree (Cortland never stashes or discards
+    them), an item with a PR, one whose branch another item already started
+    on, and a base branch that no longer holds the pinned base. A conflict
+    is aborted, the branch put back where it was, and the error names the
+    files: resolve it by hand, or send it back for the worker to update.
+    Only then is `base_commit` moved to the new commit (logged in the task
+    file and in `reports/<id>.base-updates.jsonl`, `queue show`'s
+    `base_updates`, conflicts too), and every check runs again;
+  - *review*: yours to decide (send back, accept knowing it fails, retry).
+  Nothing clears a failure but a pass of every check on the branch's
+  commit as it is now: a replay that passed alone, a recheck still running,
+  or a pass of an earlier commit leaves it failing (`cleared: false`).
+- **Stale results are rejected:** when the working tree or its commit
+  changed while the checks ran, their result is for neither: it isn't
+  published as a pass or a failure, nothing goes to the worker, and the
+  item comes to you ("checks' result is stale").
 - **Where workers live:** one tab per queue, one pane per item, and nothing
   else: each stack has its own tab, `Queue · <stack title>`, and each item in
   no stack its own, `Queue · <item title>` (its fixes join it there). Two
@@ -1211,6 +1359,10 @@ cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worke
 cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--refresh] [--json]
 cortland-ctl queue show <id> [--refresh]
+cortland-ctl queue why <id> [--json]       # why its checks came to what they did, and what's next
+cortland-ctl queue recheck <id>            # in review: its checks again, worktree as it is (not from agent panes)
+cortland-ctl queue update <id> [--expect-head C --expect-onto C]
+                                           # as queue why offers: onto its base branch, then recheck (not from agent panes)
 cortland-ctl queue integration [stack|id] [--refresh] [--json]   # each PR's next step, in words
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)

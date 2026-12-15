@@ -1,0 +1,286 @@
+// Heavy checks across worktrees: cortland-ctl verify and the queue's checks
+// on a report wait for their repository's permit (queue::CheckGate), so the
+// worktrees of one repository don't build and test all at once. Other
+// repositories don't wait for it. docs/queue.md, "Heavy checks".
+
+#include "daemonserver.h"
+#include "daemonqueue_p.h"
+
+#include "config.h"
+#include "ipcserver.h"
+#include "taskboard.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QTimer>
+
+#include <utility>
+
+namespace cortlandd {
+
+using namespace daemonqueue;
+
+namespace {
+qint64 nowMs() { return QDateTime::currentMSecsSinceEpoch(); }
+}  // namespace
+
+void DaemonServer::gateConfigure() {
+    m_gate.setLimit(m_config ? m_config->queueHeavyChecks() : 1);
+    m_gate.setMaxWaitMs(queue::checkWaitSeconds(m_config ? m_config->queueCheckWait() : QString()) * 1000);
+    // A raised limit lets the next ones through now.
+    gateGranted(m_gate.regrant(nowMs()));
+    gateArm();
+}
+
+void DaemonServer::gatedChecks(GateCall call, const QString& label, bool joinRunning,
+                               std::function<void(bool, const QString&)> entered) {
+    const DaemonSession* s = call.pane.isEmpty() ? nullptr : findSessionByPaneId(call.pane);
+    if (!s) {
+        if (entered) entered(false, {});
+        call.done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")), 0);
+        return;
+    }
+    // Its checkout, found now (files only), so the checks are asked for
+    // while its session is there, as they always were.
+    QString root = s->repoRoot();
+    if (root.isEmpty()) root = queue::checkoutOf(s->isSandboxed() ? s->sandboxRoot() : s->currentCwd());
+    if (root.isEmpty()) {
+        // Not in a repository: nothing to share a permit with, and the
+        // checks say so themselves.
+        if (entered) entered(true, {});
+        gateLaunch(0, call, 0);
+        return;
+    }
+    gateEnter(std::move(call), root, label, joinRunning, std::move(entered));
+}
+
+void DaemonServer::gateEnter(GateCall call, const QString& worktree, const QString& label, bool joinRunning,
+                             std::function<void(bool, const QString&)> entered) {
+    if (!m_gateClock) gateConfigure();
+    const QString checkout = QDir::cleanPath(worktree);
+    const QString repo = queue::repositoryIdentity(checkout);
+    const qint64 t = nowMs();
+    const queue::CheckGate::Enter e = m_gate.enter(repo, checkout, label, joinRunning, t);
+    GateTicket& ticket = m_gateTickets[e.ticket];
+    ticket.calls << call;
+    const QString reason = m_gate.reason(e.ticket, t);
+    if (!e.granted) {
+        qInfo("cortlandd: checks for %s (%s) wait: %s", qPrintable(label), qPrintable(checkout), qPrintable(reason));
+        // Its worker's slot is free while it waits: the next item may start.
+        if (!call.item.isEmpty()) {
+            queueChanged(call.queueRoot);
+            queueTick(call.queueRoot);
+        }
+    }
+    if (entered) entered(e.granted, reason);
+    gateArm();
+    // Granted now (new, or joining checks that run): they start. A call
+    // joining a waiting ticket starts with it.
+    if (e.granted) {
+        if (!e.joined) gateGranted({e.ticket});
+        else gateStart(e.ticket);
+    }
+}
+
+void DaemonServer::gateGranted(const QList<quint64>& tickets) {
+    const qint64 t = nowMs();
+    for (quint64 id : tickets) {
+        const auto tk = m_gate.ticket(id);
+        if (!tk) continue;
+        const queue::CheckGate::Stats st = m_gate.stats(tk->repo);
+        qInfo("cortlandd: checks for %s (%s) start after waiting %lldms (%d of %d running in %s, peak %d)",
+              qPrintable(tk->label), qPrintable(tk->worktree), qint64(t - tk->askedMs), st.active, m_gate.limit(),
+              qPrintable(tk->repo), st.peak);
+        gateStart(id);
+    }
+}
+
+void DaemonServer::gateStart(quint64 id) {
+    const auto tk = m_gate.ticket(id);
+    if (!tk || !tk->granted()) return;
+    const qint64 waited = qMax<qint64>(0, tk->grantedMs - tk->askedMs);
+    // The calls not started yet, taken out first: a caller's done() below
+    // may come back into the gate and change m_gateTickets, so no reference
+    // into it is held across them.
+    QList<GateCall> calls;
+    {
+        GateTicket& ticket = m_gateTickets[id];
+        ticket.started = true;
+        calls = std::exchange(ticket.calls, {});
+    }
+    // Callers gone meanwhile are dropped.
+    QList<GateCall> pending;
+    for (const GateCall& c : std::as_const(calls)) {
+        if (c.alive && !c.alive()) continue;
+        if (c.pane.isEmpty() || !findSessionByPaneId(c.pane)) {
+            c.done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")), waited);
+            continue;
+        }
+        pending << c;
+    }
+    // Looked up again after those callbacks; one may have ended the ticket.
+    const auto found = m_gateTickets.find(id);
+    if (found == m_gateTickets.end()) {
+        for (const GateCall& c : std::as_const(pending))
+            c.done(qFail(QStringLiteral("its checks were cancelled before they could start")), waited);
+        return;
+    }
+    GateTicket& ticket = *found;
+    QSet<QString> roots;
+    for (const GateCall& c : std::as_const(pending)) {
+        ++ticket.running;
+        if (!c.item.isEmpty()) roots.insert(c.queueRoot);
+    }
+    if (ticket.running == 0) {
+        // Nobody left to run them for: the permit goes to the next.
+        m_gateTickets.remove(id);
+        gateGranted(m_gate.leave(id, nowMs()));
+        gateArm();
+        return;
+    }
+    for (const GateCall& c : std::as_const(pending)) gateLaunch(id, c, waited);
+    for (const QString& root : std::as_const(roots)) queueChanged(root);
+}
+
+void DaemonServer::gateLaunch(quint64 id, const GateCall& call, qint64 waitedMs) {
+    auto done = [this, id, call, waitedMs](const QJsonObject& resp) {
+        call.done(resp, waitedMs);
+        if (id) gateCallEnded(id);
+    };
+    const DaemonSession* s = findSessionByPaneId(call.pane);
+    if (!s) return done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")));
+    if (call.launch) return call.launch(done);
+    if (ownsChecks(s)) {
+        auto* conn = new IpcConnection(done, this);
+        return runChecksFor(conn, s, true);
+    }
+    DaemonClient* win = windowForSession(s, false);
+    if (!win) win = activeWindowClient(false);
+    forwardToWindow(nullptr,
+                    {{QStringLiteral("action"), QStringLiteral("verify_run")},
+                     {QStringLiteral("pane_id"), call.pane},
+                     {QStringLiteral("wait"), true}},
+                    QString(), done, win);
+}
+
+void DaemonServer::gateCallEnded(quint64 id) {
+    const auto it = m_gateTickets.find(id);
+    if (it == m_gateTickets.end()) return;
+    if (--it->running > 0) return;
+    // Joined meanwhile, not started yet (none: they start as they join).
+    if (!it->calls.isEmpty()) return gateStart(id);
+    m_gateTickets.erase(it);
+    gateGranted(m_gate.leave(id, nowMs()));
+    gateArm();
+}
+
+void DaemonServer::gateExpire() {
+    QList<quint64> expired;
+    const qint64 t = nowMs();
+    // Their reasons, before the gate forgets them.
+    QHash<quint64, QString> why;
+    QHash<quint64, qint64> waited;
+    for (const QString& repo : m_gate.repos())
+        for (const queue::CheckGate::Ticket& tk : m_gate.tickets(repo))
+            if (!tk.granted()) {
+                waited.insert(tk.id, t - tk.askedMs);
+                why.insert(tk.id, QStringLiteral("gave up after waiting %1s for %2's heavy checks (check_wait)")
+                                      .arg((t - tk.askedMs) / 1000)
+                                      .arg(QFileInfo(tk.repo).fileName()));
+            }
+    const QList<quint64> granted = m_gate.expire(t, &expired);
+    for (quint64 id : std::as_const(expired)) {
+        const GateTicket ticket = m_gateTickets.take(id);
+        const QString reason = why.value(id, QStringLiteral("gave up waiting for heavy checks"));
+        qInfo("cortlandd: checks %s", qPrintable(reason));
+        for (const GateCall& c : ticket.calls) c.done(qFail(reason), waited.value(id));
+    }
+    gateGranted(granted);
+    gateArm();
+}
+
+void DaemonServer::gateArm() {
+    if (!m_gateClock) {
+        m_gateClock = new QTimer(this);
+        m_gateClock->setSingleShot(true);
+        connect(m_gateClock, &QTimer::timeout, this, [this] { gateExpire(); });
+    }
+    const qint64 at = m_gate.nextDeadline();
+    if (at < 0) {
+        m_gateClock->stop();
+        return;
+    }
+    m_gateClock->start(int(qBound<qint64>(0, at - nowMs() + 5, 24LL * 3600 * 1000)));
+}
+
+void DaemonServer::gateCancelItem(const QString& queueRoot, const QString& item) {
+    QList<quint64> empty;
+    for (auto it = m_gateTickets.begin(); it != m_gateTickets.end(); ++it) {
+        const qsizetype before = it->calls.size();
+        it->calls.erase(std::remove_if(it->calls.begin(), it->calls.end(),
+                                       [&](const GateCall& c) { return c.item == item && c.queueRoot == queueRoot; }),
+                        it->calls.end());
+        if (it->calls.size() != before && it->calls.isEmpty() && it->running == 0) empty << it.key();
+    }
+    for (quint64 id : std::as_const(empty)) {
+        m_gateTickets.remove(id);
+        gateGranted(m_gate.leave(id, nowMs()));
+    }
+    gateArm();
+}
+
+QSet<QString> DaemonServer::gateWaitingItems(const QString& queueRoot) const {
+    QSet<QString> out;
+    for (auto it = m_gateTickets.cbegin(); it != m_gateTickets.cend(); ++it) {
+        if (it->started) continue;
+        for (const GateCall& c : it->calls)
+            if (!c.item.isEmpty() && c.queueRoot == queueRoot) out.insert(c.item);
+    }
+    return out;
+}
+
+QHash<QString, QString> DaemonServer::gateWaitReasons(const QString& queueRoot) const {
+    QHash<QString, QString> out;
+    const qint64 t = nowMs();
+    for (auto it = m_gateTickets.cbegin(); it != m_gateTickets.cend(); ++it) {
+        if (it->started) continue;
+        const QString why = m_gate.reason(it.key(), t);
+        for (const GateCall& c : it->calls)
+            if (!c.item.isEmpty() && c.queueRoot == queueRoot) out.insert(c.item, why);
+    }
+    return out;
+}
+
+QJsonObject DaemonServer::gateStatus(const QString& queueRoot) const {
+    const QString repo = queue::repositoryIdentity(queueRoot);
+    const queue::CheckGate::Stats st = m_gate.stats(repo);
+    const qint64 t = nowMs();
+    QJsonArray tickets;
+    for (const queue::CheckGate::Ticket& tk : m_gate.tickets(repo)) {
+        QJsonObject o{{QStringLiteral("label"), tk.label},
+                      {QStringLiteral("worktree"), tk.worktree},
+                      {QStringLiteral("state"), tk.granted() ? QStringLiteral("running") : QStringLiteral("waiting")},
+                      {QStringLiteral("waited_ms"), (tk.granted() ? tk.grantedMs : t) - tk.askedMs}};
+        if (!tk.granted()) {
+            o[QStringLiteral("position")] = m_gate.position(tk.id);
+            o[QStringLiteral("reason")] = m_gate.reason(tk.id, t);
+        }
+        tickets << o;
+    }
+    return {{QStringLiteral("repo"), repo},
+            {QStringLiteral("limit"), m_gate.limit()},
+            {QStringLiteral("check_wait_secs"), m_gate.maxWaitMs() / 1000},
+            {QStringLiteral("active"), st.active},
+            {QStringLiteral("waiting"), st.waiting},
+            {QStringLiteral("peak"), st.peak},
+            {QStringLiteral("granted"), st.granted},
+            {QStringLiteral("expired"), st.expired},
+            {QStringLiteral("cancelled"), st.cancelled},
+            {QStringLiteral("total_wait_ms"), st.totalWaitMs},
+            {QStringLiteral("longest_wait_ms"), st.longestWaitMs},
+            {QStringLiteral("tickets"), tickets}};
+}
+
+}  // namespace cortlandd

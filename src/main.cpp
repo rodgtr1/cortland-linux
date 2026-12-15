@@ -24,6 +24,7 @@
 #include <QtGui/private/qhighdpiscaling_p.h>
 #include <QResizeEvent>
 #include <csignal>
+#include <cstring>
 #include <fcntl.h>
 #include <memory>
 #include <unistd.h>
@@ -42,6 +43,8 @@
 #include "remotetransport.h"
 #include "remoteworkspacebackend.h"
 #include "desktop.h"
+#include "diagnostics.h"
+#include "doctor.h"
 #include "droppaths.h"
 #include "editor/editordocument.h"
 #include "editor/linegutter.h"
@@ -112,6 +115,15 @@ int main(int argc, char* argv[]) {
     // Before anything starts a process: the AppImage runtime's variables
     // must not reach the shells in panes.
     portableruntime::captureEnvironment();
+    // `cortland doctor`, exactly: a read-only report (doctor.h), before any
+    // GUI so it runs with no display, no window and no daemon started.
+    // `cortland -e doctor` still runs a program named doctor in a pane.
+    if (argc == 2 && std::strcmp(argv[1], "doctor") == 0) {
+        QCoreApplication doctorApp(argc, argv);
+        doctorApp.setApplicationName("cortland");
+        doctorApp.setApplicationVersion(doctor::kAppVersion);
+        return doctor::runCommand();
+    }
     // GTK's accessibility bridge, loaded with the desktop's platform theme,
     // warns on every launch when no accessibility bus is running. Off while Qt
     // starts, then removed again so pane shells inherit a normal environment.
@@ -123,7 +135,7 @@ int main(int argc, char* argv[]) {
     // nothing depends on it, so the warning is just noise.
     QLoggingCategory::setFilterRules(QStringLiteral("qt.qpa.services.warning=false"));
     app.setApplicationName("cortland");
-    app.setApplicationVersion("0.1.5");
+    app.setApplicationVersion(doctor::kAppVersion);
 
     // Matches the window to cortland.desktop, so the compositor (Wayland
     // app_id) and the launcher pick up the installed icon.
@@ -695,6 +707,13 @@ int main(int argc, char* argv[]) {
                          [&] { automation.dropProofForwards(); });
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
                          [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
+                             // cortlandd's: a queue item's checks on its pinned
+                             // base, run here where its own checks ran.
+                             if (automation.forwardedBaseline(reqId, restricted, peerPid, req,
+                                                              [&daemonControl](int id, const QJsonObject& resp) {
+                                                                  daemonControl.sendForwardResponse(id, resp);
+                                                              }))
+                                 return;
                              // cortlandd's: a pane's proof commands, run here where
                              // its checks run so the two take turns (VerifyModel).
                              if (automation.forwardedProofRun(
@@ -962,11 +981,23 @@ int main(int argc, char* argv[]) {
         QObject::connect(&verifyModel, &VerifyModel::trustAnswered, &daemonControl, [&daemonControl] {
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("verify_answered")}});
         });
+        // A queue item's checks on its base run for the cortlandd that asked:
+        // with it gone (restarted, replaced), nobody waits for them, and the
+        // next removes their worktree.
+        QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &verifyModel,
+                         [&verifyModel] { verifyModel.stopBaselines(QStringLiteral("cortlandd went away")); });
+        QObject::connect(&daemonControl, &DaemonControlClient::reattached, &verifyModel,
+                         [&verifyModel] { verifyModel.stopBaselines(QStringLiteral("cortlandd went away")); });
     }
     automation.setVerifyHandler([&verifyModel](const QString& paneId, bool wait,
                                                std::function<void(const QVariantMap&)> done) {
         verifyModel.runForPane(paneId, wait, std::move(done));
     });
+    // A queue item's checks on its pinned base (verify_baseline, from cortlandd).
+    automation.setBaselineRunner([&verifyModel](const QString& paneId, const QString& dir, int through,
+                                                std::function<void(const QVariantMap&)> done) {
+        verifyModel.runBaseline(paneId, dir, through, std::move(done));
+    }, [&verifyModel](const QString& dir, const QString& why) { return verifyModel.stopBaseline(dir, why); });
     // A proof's "command" parts run as the checks do (proof.h).
     automation.setProofRunner([&verifyModel](const QString& paneId, const QString& root, const QStringList& commands,
                                              int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
@@ -1123,6 +1154,7 @@ int main(int argc, char* argv[]) {
     // Preferences → Integrations. An installed Omarchy bar widget follows
     // this build, as the agent hooks do (never installed from here).
     Integrations integrations;
+    Diagnostics diagnostics;
     if (!parser.isSet(scriptOpt)) integrations.refreshBarWidget();
     // `[editor] show_hidden_files`, as on the Mac; the palette toggles it.
     auto applyEditor = [&] { fileTree.setShowHidden(config.value("editor", "show_hidden_files", false).toBool()); };
@@ -1207,6 +1239,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("multiWindow", &multiWindow);
     engine.rootContext()->setContextProperty("queueEvents", QueueEvents::instance());
     engine.rootContext()->setContextProperty("integrations", &integrations);
+    engine.rootContext()->setContextProperty("diagnostics", &diagnostics);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));

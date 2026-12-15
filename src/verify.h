@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QJsonObject>
 #include <QList>
 #include <QObject>
 #include <QPointer>
@@ -28,7 +29,8 @@ class QTimer;
 // agent.
 //
 // Where the commands come from:
-//   - config.toml `[verify]`: commands, timeout_seconds, auto_send (panes),
+//   - config.toml `[verify]`: commands, timeout_seconds, lock_wait_seconds,
+//     auto_send (panes),
 //     headless_auto_send (headless workers, whose checks cortlandd runs),
 //     max_auto_rounds. These are the person's own and run without asking.
 //   - `.cortland/verify.toml` in the repository, with the same keys at the
@@ -47,17 +49,35 @@ class QTimer;
 //
 // Each command runs through `sh -c` with the root as its directory, one after
 // another, all of them whatever the earlier ones did.
+//
+// A table entry may also say how to read and replay its failing tests:
+//   { name = "app", run = "bin/test app", tests = "qtest",
+//     replay = "build/tests/cortland_tests \"${CORTLAND_REPLAY_TEST##*::}\"" }
+// `tests` names the output format its failing tests are read from ("qtest":
+// QtTest's "FAIL!  : Class::function(...)" lines; nothing else is read).
+// `replay` is a command of the same trusted file: when the run fails with
+// exactly one test so named, it runs once more, on its own, in the same
+// sandbox, environment, timeout and lock budget, with the test in
+// CORTLAND_REPLAY_TEST. The name is only ever handed over in that variable,
+// and only when it is a plain identifier (safeTestId): nothing read from the
+// output is run or put into a command line. A replay that passes marks the
+// failure a suspected intermittent one; the check still failed.
 namespace verify {
 
 struct Command {
     QString name;
     QString command;
+    QString tests = {};   // the format failing tests are read in ("qtest"); empty: none
+    QString replay = {};  // runs one failing test alone (CORTLAND_REPLAY_TEST); empty: no replay
     bool operator==(const Command&) const = default;
 };
 
 struct Settings {
     QList<Command> commands;
     int timeoutSeconds = 600;
+    // How long a command may wait, in all, for a lock it says it waits on
+    // (bin/checkout-lock): that time doesn't count against timeoutSeconds.
+    int lockWaitSeconds = 1800;
     bool autoSend = false;         // panes
     bool headlessAutoSend = true;  // headless workers
     int maxAutoRounds = 2;
@@ -65,6 +85,25 @@ struct Settings {
 };
 
 constexpr int kDefaultTimeoutSeconds = 600;
+constexpr int kDefaultLockWaitSeconds = 1800;
+
+// Waiting for a lock, told rather than guessed: each command runs with
+// CORTLAND_LOCK_FD naming the write end of a pipe. A command that waits for a
+// lock another process holds (bin/checkout-lock waits on build/.lock) writes
+// "waiting <lock>\n" there before it blocks and "acquired <lock>\n" once it
+// has it. While anything waits, the command's timeout stands still; the
+// waits together may last lockWaitSeconds, after which the command is
+// stopped as WaitTimedOut. Nothing it prints is read for this, and a
+// command that writes nothing is timed as it always was.
+constexpr const char* kLockFdVariable = "CORTLAND_LOCK_FD";
+// The test a replay runs (Command::replay), and nothing else.
+constexpr const char* kReplayTestVariable = "CORTLAND_REPLAY_TEST";
+struct LockEvent {
+    enum Kind { None, Waiting, Acquired } kind = None;
+    QString lock;
+};
+// One line written to the pipe; None for anything else.
+LockEvent parseLockLine(const QByteArray& line);
 constexpr int kTailLines = 200;
 constexpr int kPromptLines = 150;
 // Output kept per command while it runs (the tail is cut from this).
@@ -170,21 +209,106 @@ private:
 QString stripAnsi(const QString& text);
 QString tidyOutput(const QByteArray& raw, int maxLines = kTailLines);
 
-enum class State { Queued, Running, Passed, Failed, TimedOut, Cancelled };
+// TimedOut: it ran past timeoutSeconds (time it spent waiting for a lock
+// not counted). WaitTimedOut: it waited for a lock past lockWaitSeconds and
+// was stopped: a busy checkout, not something in the change to fix.
+enum class State { Queued, Running, Passed, Failed, TimedOut, Cancelled, WaitTimedOut };
 QString stateName(State s);
+// Whether a check that ended so says something about the code: failed or
+// ran too long. Waiting too long for a lock doesn't, so it isn't handed to
+// an agent to fix.
+bool repairable(State s);
+// Didn't pass: failed, timed out, or gave up waiting.
+bool failedState(State s);
 
 struct CheckResult {
     QString name;
     QString command;
     State state = State::Queued;
     int exitCode = -1;
-    qint64 durationMs = 0;
-    QString outputTail;
+    qint64 durationMs = 0;  // from start to end, waits included
+    QString outputTail = {};
+    qint64 lockWaitMs = 0;  // of durationMs, how long it waited for a lock
+    QString lockName = {};  // the lock it waited for last ("build/.lock")
+    bool waiting = false;   // running, and waiting for lockName now
+    QString reason = {};    // how it ended, when that needs saying (a timeout)
+    // Failing tests read from its output (Command::tests), when that format
+    // is known; safe identifiers only.
+    QStringList tests = {};
+    // The replay of one failing test (Command::replay): the test, and how
+    // it ended (Queued: none ran; Running: running now).
+    QString replayTest = {};
+    State replayState = State::Queued;
+    int replayExitCode = -1;
+    qint64 replayDurationMs = 0;
+    QString replayTail = {};
+    // Why it failed and wasn't replayed (replayUnavailable).
+    QString replayNote = {};
 };
+// How a check ended, as evidence: "passed", "exit" (a non-zero exit code),
+// "crashed" (a signal, or it couldn't start), "timeout", "wait_timeout",
+// "cancelled"; empty while it hasn't ended.
+QString exitKind(State s, int exitCode);
+// Failed, and its one failing test passed when replayed alone: a suspected
+// intermittent failure. Evidence of that, never a pass: it still failed.
+bool intermittent(const CheckResult& c);
+// Whether it goes to an agent to fix: it failed or ran too long, and isn't
+// a suspected intermittent failure (nor a wait for a lock that gave up).
+bool repairable(const CheckResult& c);
+
+// The failing tests named in a command's output, in a known `format`
+// ("qtest"), in order and once each; empty for an unknown format. Only safe
+// identifiers (safeTestId) are returned.
+QStringList failingTests(const QString& output, const QString& format);
+// A test name that can be handed to a replay: letters, digits and _, in
+// parts joined by "::", at most 200 characters.
+bool safeTestId(const QString& id);
+// Why a failed check can't be replayed; empty when it can (exactly one safe
+// failing test, a replay command, a plain failure: not a timeout or a crash).
+QString replayUnavailable(const Command& command, const CheckResult& c);
+
+// Output with secrets masked: values of the environment's variables whose
+// names say they're secret (TOKEN, SECRET, PASSWORD, KEY, ...), and
+// "password=...", "Authorization: ..." and the like.
+QString redact(const QString& text, const QProcessEnvironment& env);
+// A fingerprint of what in the environment can change a check's result:
+// a sha256 over the values of a fixed list of variables (PATH, LANG, CC,
+// QT_QPA_PLATFORM, ...). `keys` gets which of them were set. No value is
+// kept, so a secret in one is never recorded.
+QString environmentFingerprint(const QProcessEnvironment& env, QStringList* keys = nullptr);
+// A fingerprint of what the checks run: each command (name, run, tests,
+// replay), the timeout and the lock budget.
+QString configFingerprint(const QList<Command>& commands, int timeoutSeconds, int lockWaitSeconds);
+
+// What a run's results are for, kept with them: the commit checked out and
+// the working tree (a git tree id of every file, uncommitted ones included)
+// when the run started and when it ended, and fingerprints of the commands
+// and the environment. Empty revision or tree: unknown (a sandboxed agent's
+// checkout isn't read from out here).
+struct Evidence {
+    QString revision;
+    QString tree;
+    QString revisionAfter;
+    QString treeAfter;
+    // The revision or tree at the end isn't what it was at the start: the
+    // results are for neither, and are stale.
+    bool inputsChanged = false;
+    QString config;
+    QString environment;
+    QStringList environmentKeys;
+    qint64 startedMs = 0;
+};
+QVariantMap toVariant(const Evidence& e);
+// How a check ended, in words, when that takes more than its state: a
+// timeout's budget and what of it was waiting, a wait that gave up.
+QString endReason(const CheckResult& c, int timeoutSeconds, int lockWaitSeconds);
 
 // The prompt that hands failures to an agent: each failed or timed-out
 // command with its exit code and the tail of its output, at most
 // `maxLines` lines of output across all of them. Empty when none failed.
+// A check that gave up waiting for a lock is left out: there's nothing in
+// the code to fix. So is a suspected intermittent failure (intermittent):
+// it goes to the person, not back to the agent to "fix".
 QString failurePrompt(const QList<CheckResult>& checks, int timeoutSeconds, int maxLines = kPromptLines);
 
 // Whether a run whose checks failed is handed to the agent on its own,
@@ -199,6 +323,14 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
                           const QString& command, QString* error = nullptr);
 
 QVariantMap toVariant(const CheckResult& c);
+// A check as cortland-ctl verify prints it (snake_case keys), from toVariant.
+QJsonObject checkJson(const QVariantMap& check);
+// A run's evidence as cortland-ctl verify prints it, from toVariant.
+QJsonObject evidenceJson(const QVariantMap& evidence);
+// VerifyModel::runBaseline's result as verify_baseline answers it: {status,
+// passed, failed, checks (checkJson), evidence (evidenceJson, plus clean,
+// clean_after and sandboxed)}.
+QJsonObject baselineJson(const QVariantMap& result);
 
 } // namespace verify
 
@@ -266,6 +398,9 @@ public:
         // off the GUI thread when a run starts. A run whose fingerprint and
         // commands match the last run that passed reuses its results instead
         // of running anything. Unset: every run runs.
+        // It's taken again (with the commit checked out, git rev-parse HEAD)
+        // once the commands have run: a run during which either changed is
+        // stale (Evidence::inputsChanged), and kept for nothing.
         std::function<QString(const QString& root)> fingerprint = {};
         // Where a verify.toml came from (verify::provenance when unset).
         // Called off the GUI thread. For tests.
@@ -290,7 +425,8 @@ public:
     QVariantMap paneStatus(const QString& paneId) const;
 
     // A root's checks: {root, status, reason, commands, file, checks, running,
-    // stale, passed, failed, pane, note, trigger, runs, source, inherited}.
+    // stale, passed, failed, repairable (of failed, those an agent can fix), pane, note, trigger, runs, source, inherited,
+    // evidence (verify::Evidence: what the shown checks ran on)}.
     // `runs` names the commands Run checks runs; `source` is where they're
     // defined: "file" (`file`, which is the main checkout's when `inherited`)
     // or "config" (config.toml); empty with none. status is "off" (nothing
@@ -376,6 +512,31 @@ public:
     using ProofWaiting = std::function<void(bool waiting)>;
     void runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
                           int timeoutSeconds, ProofDone done, ProofWaiting waiting = {});
+    // A queue item's checks, run once more on its pinned base commit, to
+    // tell a new failure from one the base has too (queue.h, "Comparing
+    // failures with the pinned base"). `dir` is a disposable detached
+    // worktree of that commit, which the caller made and removes. What runs is
+    // what `paneId`'s checkout runs (config.toml's [verify], and its
+    // verify.toml only when that may run: untrusted, declined or still being
+    // looked up, nothing runs and `done` gets why), its first `through`
+    // commands in order, each as its checks would: in `paneId`'s sandbox
+    // (with `dir` bound into it, its .git file read-only) or plain sh, with
+    // the checks' environment, timeout and lock budget. Nothing is replayed,
+    // reused, kept or sent to anyone, and nothing it does is a run of any
+    // root's checks. `done` gets {ok: false, error}, or {ok: true, status:
+    // "done", checks (toVariant), passed, failed, evidence: {revision, clean,
+    // revision_after, clean_after, inputs_changed, config, environment,
+    // environment_keys, started_ms, sandboxed}}: `clean` when the checkout
+    // had no changes (untracked files too) as they started. A newer call for
+    // the same `dir` replaces this one, which gets an error.
+    using BaselineDone = std::function<void(const QVariantMap& result)>;
+    void runBaseline(const QString& paneId, const QString& dir, int through, BaselineDone done);
+    // Stops the base run in `dir`: its `done` gets `why`. False when none ran.
+    bool stopBaseline(const QString& dir, const QString& why);
+    bool runningBaseline(const QString& dir) const;
+    // Stops every base run (the cortlandd that asked for them went away).
+    void stopBaselines(const QString& why);
+
     // Running or waiting.
     bool runningProof(const QString& paneId) const { return m_proofRuns.contains(paneId); }
     bool proofWaiting(const QString& paneId) const;
@@ -444,6 +605,9 @@ private:
     struct Run;
     class Job;
     struct ProofRun;
+    struct BaselineRun;
+    void startBaselineCommand(const QString& dir);
+    void endBaseline(const QString& dir, const QVariantMap& result);
     // How code an agent wrote runs in a checkout: plain `sh`, or bwrap with
     // a sandboxed pane's arguments.
     struct Launch {
@@ -537,8 +701,10 @@ private:
             QList<verify::Command> commands;
             QList<verify::CheckResult> checks;
             int timeoutSeconds = verify::kDefaultTimeoutSeconds;
+            verify::Evidence evidence;
         };
         std::optional<LastPass> lastPass;
+        verify::Evidence evidence;  // what the shown checks are for
         bool reused = false;  // the checks shown are the last pass's, run again for nothing
     };
 
@@ -551,7 +717,11 @@ private:
     void cancel(Root& r);
     void startNext(const QString& root);
     // The run's fingerprint is known: reuse the last pass, or run the commands.
-    void fingerprinted(const QString& root, quint64 runId, const QString& tree);
+    void fingerprinted(const QString& root, quint64 runId, const QString& tree, const QString& revision);
+    // Every command ran: the tree is looked at again, then complete().
+    void finishRun(Root& r);
+    // A failed command's one failing test runs again alone (Command::replay).
+    bool startReplay(Root& r, int index, const QString& test);
     void finishCommand(const QString& root, int index, verify::State state, int exitCode);
     void complete(Root& r);
     void completeHeadless(Root& r, bool failed);
@@ -561,6 +731,7 @@ private:
     void settle(Root& r, const QStringList& panes, bool failed, bool send);
     // Hands a turn's failures to r.pane, within the round limit.
     void autoSend(Root& r);
+    static QString staleNote();
     bool holding(const QString& paneId) const;
     // Answers waiting cortland-ctl verify --wait calls when no run follows.
     void failWaiters(Root& r);
@@ -581,6 +752,7 @@ private:
     std::unique_ptr<verify::TrustStore> m_trust;
     QHash<QString, Root*> m_roots;
     QHash<QString, std::shared_ptr<ProofRun>> m_proofRuns;  // by pane
+    QHash<QString, std::shared_ptr<BaselineRun>> m_baselines;  // by dir
     QList<std::shared_ptr<ShotRun>> m_shotRuns;  // in turn; the first may be running
     QHash<QString, QPointer<proofsite::Server>> m_sites;  // Try it, by pane
     // Screenshots and Try it waiting for a verify.toml's lookup, by
