@@ -13506,6 +13506,27 @@ private slots:
             if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-diverged.png")); }
         }
 
+        // Merged into its parent's branch: not merged, and where it went.
+        {
+            QJsonObject intoParent = pr;
+            intoParent["state"] = "MERGED";
+            intoParent["base"] = "queue/qp-parent";
+            FakeQueueModel::s_needs = {cardFor(integ(
+                "waiting", "wait", "PR #7 was merged into queue/qp-parent, not main: main gets qf once queue/qp-parent is merged into it",
+                {{"pr", intoParent}, {"target", QJsonObject{{"branch", "main"}}},
+                 {"outstanding", QJsonArray{QJsonObject{{"id", "qf"}, {"kind", "fix"}, {"title", "Cover the empty case"},
+                                                        {"state", "done"}, {"in", "other_branch"},
+                                                        {"why", "in PR #7, merged into queue/qp-parent, not main"}}}}}))};
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QVERIFY(!h.find("queueStackPr:sstak")->isVisible());
+            QCOMPARE(h.find("queueNextHeadline:sstak")->property("text").toString(),
+                     QString("PR #7 was merged into queue/qp-parent, not main"));
+            QCOMPARE(h.find("queueNextRemains:qf")->property("text").toString(),
+                     QString("• qf · Cover the empty case (fix): in PR #7, merged into queue/qp-parent, not main"));
+            if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-other-branch.png")); }
+        }
+
         // Someone else pushed: Preview update, then Push to PR with what it showed.
         FakeQueueModel::s_needs = {cardFor(integ("outstanding", "push_to_pr", why, {{"external_push", true}}))};
         {
