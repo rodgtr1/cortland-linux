@@ -11422,13 +11422,15 @@ private slots:
                 QCOMPARE(m.submitted(QStringLiteral("lead")), QStringList{QStringLiteral("the person's own words")});
             } else {
                 QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("question"), 10000);
+                // The file is saved twice, this first, and then the event is sent:
+                // once it's here, the item says the rest too.
+                QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(id), 5000);
                 const queue::Item it = *m.r.item(id);
                 QCOMPARE(it.unsentPane, lead);
                 QVERIFY(it.leadAsked.isEmpty());
                 QVERIFY2(it.leadNote.contains(QStringLiteral("couldn't confirm the question to the lead was sent")),
                          qPrintable(it.leadNote));
                 QVERIFY2(it.unsentNote.contains(QStringLiteral("input box")), qPrintable(it.unsentNote));
-                QVERIFY(m.r.needsYou(id));
                 QCOMPARE(m.raw(QStringLiteral("lead")).count('\r'), 1);  // one Enter, never another
                 QCOMPARE(m.r.show(id).value(QStringLiteral("unsent_pane")).toString(), lead);
                 // Not from an agent's pane; from you, it clears.
