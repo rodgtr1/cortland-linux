@@ -624,6 +624,7 @@ runs before, and the panel says where it went when it moves.
 
 ```
 draft ──ready──▶ ready ──(slot free, deps met)──▶ running
+ready (never started, not being started) ──move to draft──▶ draft
 running ──worker reports, uncommitted changes left──▶ running (file list sent back, max 2 rounds)
 running ──worker reports──▶ checking ──pass──▶ review (agent review, then you) ──accept──▶ done
                                     └─fail──▶ running (failure sent back, max 1 automatic round)
@@ -660,6 +661,31 @@ any ──drop──▶ dropped
   git checkout goes on to the checks as before, with "couldn't check for
   uncommitted changes: <git's error>" on the item (`commit_note`), which the
   drawer and the reviewer's brief show too.
+- **Move to draft:** a hold on one item, yours alone (`queue_unready`,
+  `cortland-ctl queue unready <id>`, or **Move to draft** beside the item in
+  its track, on a loose item, a waiting phase or a fix, and in its drawer).
+  It isn't Drop, a cancellation or Pause runner: the item goes back to
+  `draft` and waits; the runner stays on and every other eligible item
+  starts as before. Only a `ready` item that has never started: no task,
+  worker, branch, worktree, start or report of this run (a retried item's
+  were cleared by its retry, so it counts), and nothing of it live in
+  `cortlandd` (the runner starting it, its checks, a review, an open task).
+  `cortlandd` decides against the item file and the runner as they are when
+  the request arrives, on the same event loop as the runner's start, so a
+  stale panel can't win a race: if the runner already claimed it (its
+  worktree and worker are being set up), the hold is refused with why
+  ("The runner is starting q… already …") and nothing is touched; if the
+  hold is saved first, the runner's start, which reads the file again
+  before it claims an item, passes it over. It never stops a worker or
+  removes a worktree. Only the state changes (and a "couldn't start" reason
+  is cleared): spec, order, stack, `after`, fix links, worker, review and
+  sandbox settings stay, and it's a file like any draft, so it outlasts a
+  restart. Items after it wait for it as for any draft, and a draft fix
+  still holds its stack's Stack ready and PR actions (Stack ready). **Mark
+  ready** lifts the hold, through every check Mark ready makes, the trust
+  of privileged fields included (`queue ready` records your approval
+  again). Not from an agent's pane. `queue unready` is not `queue draft`,
+  which drafts an answer to a worker's question (Ask an agent).
 - **Send back count:** there's no limit when you're the one sending. The
   reviewer's own send backs stop at `max_review_rounds`, and the automatic
   round on failed checks is limited to one.
@@ -1332,6 +1358,7 @@ cortland-ctl queue update <id> [--expect-head C --expect-onto C]
                                            # as queue why offers: onto its base branch, then recheck (not from agent panes)
 cortland-ctl queue integration [stack|id] [--refresh] [--json]   # each PR's next step, in words
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
+cortland-ctl queue unready <id>            # ready → draft, before it starts: Move to draft (not from agent panes)
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)
 cortland-ctl queue send-back <id> "<feedback>"                  (not from agent panes)
 cortland-ctl queue decide <id>             # stop the agent reviewing it: it's yours (not from agent panes)
@@ -1425,6 +1452,8 @@ A sidebar panel (QML, next to Agents) for the focused pane's repo:
   follow-up fixes.
 - Actions by state:
   - Draft: Edit (opens file), Ready, Drop.
+  - Ready, not started: Move to draft (beside it on its track, and in the
+    drawer), Edit, Drop.
   - Running: Go to pane.
   - Blocked: the question inline with an answer field, Go to pane.
   - Review: Open diff (Changes panel on the worktree, against its base),

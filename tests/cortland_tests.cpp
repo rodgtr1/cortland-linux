@@ -11952,6 +11952,137 @@ private slots:
         }
     }
 
+    // Move to draft beside a ready item that hasn't started (cortlandd's
+    // `unready`): on a waiting phase, a fix and a loose item in the tracks,
+    // narrow and wide, and in the drawer; none on a ready item cortlandd
+    // doesn't offer it for (being started: `unready_note`). A refusal (a
+    // stale panel, the launch won) is said, with cortlandd's why.
+    void queueMoveToDraftFromTracksAndDrawer() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_requestOk = false; });
+        auto lastRequest = [] { return FakeQueueModel::s_requests.isEmpty() ? QVariantMap() : FakeQueueModel::s_requests.last().toMap(); };
+        auto unready = [](const QString& id) { return QVariantMap{{"action", "queue_unready"}, {"id", id}}; };
+        auto heldView = [] {
+            QVariantMap v = stackedQueueView("ready");
+            QVariantList tracks = v["tracks"].toList();
+            QVariantMap s = tracks[0].toMap();
+            QVariantList stations = s["stations"].toList();
+            QVariantMap q1 = stations[0].toMap();
+            QVariantMap fix = q1["fixes"].toList().first().toMap();
+            fix["state"] = "ready";
+            fix["role"] = "waiting";
+            fix["dot"] = "ring";
+            fix["status"] = "Ready · fix for phase 1";
+            fix["unready"] = true;
+            q1["fixes"] = QVariantList{fix};
+            stations[0] = q1;
+            QVariantMap q3 = stations[2].toMap();
+            q3["unready"] = true;
+            q3["waiting"] = "waits for q2 (review)";
+            q3["status"] = "Waiting for phase 2";
+            stations[2] = q3;
+            s["stations"] = stations;
+            tracks[0] = s;
+            QVariantMap t = tracks[1].toMap();
+            QVariantList ts = t["stations"].toList();
+            QVariantMap q5 = ts[0].toMap();
+            q5["unready_note"] = "The runner is starting q5 already";
+            ts[0] = q5;
+            t["stations"] = ts;
+            tracks[1] = t;
+            v["tracks"] = tracks;
+            QVariantMap q9 = v["loose"].toList().first().toMap();
+            q9["state"] = "ready";
+            q9["role"] = "waiting";
+            q9["dot"] = "ring";
+            q9["status"] = "Ready";
+            q9["unready"] = true;
+            v["loose"] = QVariantList{q9};
+            return v;
+        };
+        const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            h.window.resize(width, 1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            h.setView(heldView());
+            if (width < 620) {
+                QQuickItem* expand = nullptr;
+                QTRY_VERIFY((expand = h.find("queueTrackExpand:s")) && expand->isVisible());
+                h.tap(expand);
+                QTest::qWait(100);
+            }
+            for (const char* id : {"q3", "f1", "q9"}) {
+                QQuickItem* b = nullptr;
+                QTRY_VERIFY2((b = h.find(QString("queueUnready:") + id)) && b->isVisible() && b->width() > 0, id);
+                QCOMPARE(b->property("text").toString(), QString("Move to draft"));
+                QVERIFY2(!h.find(QString("queueReady:") + id), id);
+            }
+            for (const char* none : {"queueUnready:q5", "queueReady:q5", "queueUnready:q2", "queueUnready:q1"})
+                QVERIFY2(!h.find(none) || !h.find(none)->isVisible(), none);
+            if (!shot.isEmpty()) {
+                QTest::qWait(300);
+                h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-move-to-draft-%1.png").arg(width)));
+            }
+            // Refused (the fake fails it): said, with why; nothing opens.
+            FakeQueueModel::s_requestOk = false;
+            FakeQueueModel::s_requests.clear();
+            h.tap(h.find("queueUnready:q3"));
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            QCOMPARE(lastRequest(), unready("q3"));
+            QTRY_COMPARE(h.view->property("notice").toString(), QString("Couldn't move q3 to draft: fake"));
+            QVERIFY(h.view->property("noticeIsError").toBool());
+            QCOMPARE(h.view->property("selected").toString(), QString());
+            if (!shot.isEmpty() && width == 400) {
+                QTest::qWait(200);
+                h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-move-to-draft-refused.png")));
+            }
+            // Done: said so.
+            FakeQueueModel::s_requestOk = true;
+            for (const char* id : {"f1", "q9"}) {
+                const int before = FakeQueueModel::s_requests.size();
+                h.tap(h.find(QString("queueUnready:") + id));
+                QTRY_COMPARE(FakeQueueModel::s_requests.size(), before + 1);
+                QCOMPARE(lastRequest(), unready(id));
+                QTRY_VERIFY(h.view->property("notice").toString().startsWith(QString(id) + " is a draft again"));
+            }
+            QVERIFY(!FakeQueueModel::s_actions.contains("queue_stop"));
+            QVERIFY(!FakeQueueModel::s_actions.contains("queue_drop"));
+
+            // The drawer: on the held phase, beside Edit spec; not on q5.
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            QQuickItem* drawerUnready = h.find("queueDrawerUnready");
+            QTRY_VERIFY(drawerUnready && drawerUnready->isVisible() && drawerUnready->width() > 0);
+            QVERIFY(h.find("queueDrawerDrop")->isVisible());
+            if (!shot.isEmpty()) {
+                QTest::qWait(300);
+                h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-move-to-draft-drawer-%1.png").arg(width)));
+            }
+            const int before = FakeQueueModel::s_requests.size();
+            h.tap(drawerUnready);
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), before + 1);
+            QCOMPARE(lastRequest(), unready("q3"));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q5"));
+            QTRY_VERIFY(h.view->property("selected").toString() == "q5");
+            QTest::qWait(50);
+            QVERIFY(!drawerUnready->isVisible());
+            // As a draft again (the panel's next view), Mark ready is back.
+            QVariantMap v = heldView();
+            QVariantList loose = v["loose"].toList();
+            QVariantMap q9 = loose.first().toMap();
+            q9["state"] = "draft";
+            q9.remove("unready");
+            loose[0] = q9;
+            v["loose"] = loose;
+            h.setView(v);
+            QQuickItem* ready = nullptr;
+            QTRY_VERIFY((ready = h.find("queueReady:q9")) && ready->isVisible());
+            QCOMPARE(ready->property("text").toString(), QString("Mark ready"));
+        }
+    }
+
     // Accept & start next, on a stack whose next phase is a draft: Accept,
     // then Mark ready on that phase, from the review box and the drawer;
     // not offered when the next phase isn't a draft, or off a stack.

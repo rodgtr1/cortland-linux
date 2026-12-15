@@ -10251,6 +10251,252 @@ private slots:
         QVERIFY(queue::TrustStore::defaultPath().startsWith(q.rig.dir.path()));
     }
 
+    // Move to draft (docs/queue.md, "Move to draft"): yours alone, on one
+    // ready item that hasn't started (a phase, a loose item, a fix, waiting
+    // or not). Only its state changes: its spec, stack, after, fix links,
+    // order and settings stay, and it outlasts a restart. Items after it
+    // wait; the runner and every other eligible item go on; Mark ready lets
+    // it run again. Once started, it's refused and the item left as it is.
+    void queueUnreadyHoldsAReadyItem() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 3\n"));
+        queue::Stack st;
+        st.id = QStringLiteral("sunr2");
+        st.title = QStringLiteral("Hold");
+        st.items = {QStringLiteral("qunra"), QStringLiteral("qunrb")};
+        QVERIFY(QDir().mkpath(QFileInfo(queue::stackPath(q.qdir, st.id)).absolutePath()));
+        queue::Item a, b, c;
+        a.id = QStringLiteral("qunra");
+        a.title = QStringLiteral("Phase 1");
+        b.id = QStringLiteral("qunrb");
+        b.title = QStringLiteral("Phase 2");
+        b.after = {a.id};
+        c.id = QStringLiteral("qunrc");
+        c.title = QStringLiteral("Loose");
+        c.order = 7;
+        c.timeout = QStringLiteral("2h");
+        c.body = QStringLiteral("The spec, kept as it is.\n");
+        for (queue::Item* it : {&a, &b, &c}) {
+            it->state = queue::State::Ready;
+            it->doneWhen = QStringLiteral("It works.");
+            if (it != &c) it->stack = st.id;
+        }
+        queue::Item fix;
+        fix.id = QStringLiteral("qunrf");
+        fix.title = QStringLiteral("Fix: phase 1");
+        fix.doneWhen = QStringLiteral("It works.");
+        queue::addFix(a, fix, &st);
+        for (const queue::Item& it : {a, b, c, fix}) QVERIFY(queue::saveItem(q.qdir, it));
+        QVERIFY(queue::saveStack(q.qdir, st));
+        auto ipc = [&](const QString& action, const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), action}, {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        };
+        auto listed = [&](const QString& id) -> QJsonObject {
+            for (const QJsonValue& v : ipc(QStringLiteral("queue_list"), {}).value(QStringLiteral("result")).toObject()
+                                           .value(QStringLiteral("items")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == id) return v.toObject();
+            return {};
+        };
+        auto error = [](const QJsonObject& res) { return res.value(QStringLiteral("error")).toString(); };
+        // The fix marked ready runs next: in front of phase 2.
+        QVERIFY(ipc(QStringLiteral("queue_ready"), fix.id).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadItem(q.qdir, b.id)->after, QStringList{fix.id});
+
+        // Offered on every ready item that hasn't started, waiting or not.
+        for (const QString& id : {a.id, b.id, c.id, fix.id}) {
+            const QJsonObject o = listed(id);
+            QVERIFY2(o.value(QStringLiteral("unready")).toBool(), qPrintable(id + QJsonDocument(o).toJson()));
+            QVERIFY(!o.contains(QStringLiteral("_unready_blocker")));
+        }
+        QVERIFY(!listed(b.id).value(QStringLiteral("waiting")).toString().isEmpty());
+
+        // Yours: not from an agent's pane; not a stack; not an unknown id.
+        const QJsonObject agent = sendIpcSync(cortlandd::sandboxControlSocketPath(q.rig.ctrl),
+                                              {{QStringLiteral("action"), QStringLiteral("queue_unready")},
+                                               {QStringLiteral("id"), fix.id}, {QStringLiteral("cwd"), q.root}},
+                                              15000);
+        QVERIFY(!agent.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(error(agent).contains(QStringLiteral("Not from an agent's pane")), qPrintable(error(agent)));
+        QCOMPARE(queue::loadItem(q.qdir, fix.id)->state, queue::State::Ready);
+        const QJsonObject stack = ipc(QStringLiteral("queue_unready"), st.id);
+        QVERIFY2(!stack.value(QStringLiteral("ok")).toBool() && error(stack).contains(QStringLiteral("not a stack")),
+                 qPrintable(error(stack)));
+        QVERIFY(!ipc(QStringLiteral("queue_unready"), QStringLiteral("qnone")).value(QStringLiteral("ok")).toBool());
+
+        // The fix and the loose item held: drafts, and nothing else changed.
+        const queue::Item fixBefore = *queue::loadItem(q.qdir, fix.id);
+        const queue::Item looseBefore = *queue::loadItem(q.qdir, c.id);
+        const QStringList stackBefore = queue::loadStack(q.qdir, st.id)->items;
+        const QJsonObject res = ipc(QStringLiteral("queue_unready"), fix.id);
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(error(res)));
+        QCOMPARE(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("draft"));
+        // The loose one from cortland-ctl, as you'd type it.
+        const QString ctlPath =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlPath).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        auto ctl = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(q.root);
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), q.rig.ctrl);
+            env.remove(QStringLiteral("CORTLAND_PANE_ID"));
+            p.setProcessEnvironment(env);
+            p.start(ctlPath, args);
+            p.waitForFinished(20000);
+            return QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
+        };
+        QVERIFY(ctl({QStringLiteral("queue"), QStringLiteral("unready")}).contains(QStringLiteral("requires an item id")));
+        const QString out = ctl({QStringLiteral("queue"), QStringLiteral("unready"), c.id});
+        QVERIFY2(out.contains(QStringLiteral("\"draft\"")), qPrintable(out));
+        auto sameButDraft = [&](const queue::Item& before) {
+            queue::Item want = before;
+            want.state = queue::State::Draft;
+            const queue::Item now = *queue::loadItem(q.qdir, before.id);
+            QCOMPARE(queue::renderItem(now), queue::renderItem(want));
+        };
+        sameButDraft(fixBefore);
+        sameButDraft(looseBefore);
+        QCOMPARE(queue::loadItem(q.qdir, c.id)->body, c.body);
+        QCOMPARE(*queue::loadItem(q.qdir, c.id)->order, 7);
+        QCOMPARE(queue::loadItem(q.qdir, fix.id)->fixOf, a.id);
+        QCOMPARE(queue::loadItem(q.qdir, a.id)->fixes, QStringList{fix.id});
+        QCOMPARE(queue::loadItem(q.qdir, b.id)->after, QStringList{fix.id});
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->items, stackBefore);
+        // A draft now: Move to draft isn't offered, and a second one is refused.
+        QVERIFY(!listed(c.id).contains(QStringLiteral("unready")));
+        const QJsonObject again = ipc(QStringLiteral("queue_unready"), c.id);
+        QVERIFY2(!again.value(QStringLiteral("ok")).toBool() && error(again).contains(QStringLiteral("is draft")),
+                 qPrintable(error(again)));
+
+        // The runner goes on: phase 1 starts; the held items don't, and phase
+        // 2 waits on the held fix.
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(a.id).isEmpty(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, a.id)->state, queue::State::Running, 15000);
+        QTest::qWait(1500);
+        for (const QString& id : {c.id, fix.id}) {
+            const queue::Item held = *queue::loadItem(q.qdir, id);
+            QCOMPARE(held.state, queue::State::Draft);
+            QVERIFY(held.task.isEmpty() && held.branch.isEmpty() && held.worktree.isEmpty());
+        }
+        QCOMPARE(queue::loadItem(q.qdir, b.id)->state, queue::State::Ready);
+        QVERIFY2(listed(b.id).value(QStringLiteral("waiting")).toString().contains(fix.id),
+                 qPrintable(listed(b.id).value(QStringLiteral("waiting")).toString()));
+        QVERIFY(q.rig.git({QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("queue/qunrc*")}).trimmed().isEmpty());
+        QVERIFY(q.rig.git({QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("queue/qunrf*")}).trimmed().isEmpty());
+        QVERIFY(q.status().value(QStringLiteral("running")).toBool());
+
+        // Started: refused, with why, and nothing touched (its worker, task, branch).
+        const queue::Item running = *queue::loadItem(q.qdir, a.id);
+        QVERIFY(!listed(a.id).contains(QStringLiteral("unready")));
+        const QJsonObject late = ipc(QStringLiteral("queue_unready"), a.id);
+        QVERIFY(!late.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(error(late).contains(QStringLiteral("is running")), qPrintable(error(late)));
+        QCOMPARE(queue::renderItem(*queue::loadItem(q.qdir, a.id)), queue::renderItem(running));
+        QVERIFY(!q.rig.git({QStringLiteral("branch"), QStringLiteral("--list"), running.branch}).trimmed().isEmpty());
+
+        // Mark ready lifts the hold, through Mark ready's checks: it runs.
+        QVERIFY(ipc(QStringLiteral("queue_ready"), c.id).value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(c.id).isEmpty(), 15000);
+
+        // A restart: the held fix is still a draft, as it was.
+        const QString fixFile = queue::renderItem(*queue::loadItem(q.qdir, fix.id));
+        q.rig.daemon.reset();
+        QVERIFY(q.rig.listen());
+        const QJsonObject shown = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")},
+                                             {QStringLiteral("id"), fix.id}, {QStringLiteral("cwd"), q.root}})
+                                      .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+        QCOMPARE(shown.value(QStringLiteral("state")).toString(), QStringLiteral("draft"));
+        QCOMPARE(queue::renderItem(*queue::loadItem(q.qdir, fix.id)), fixFile);
+        QVERIFY(!q.status().value(QStringLiteral("running")).toBool());  // as any restart leaves it
+    }
+
+    // Move to draft against a launch: cortlandd decides on its event loop,
+    // with the item and the runner as they are then. (a) The runner has
+    // claimed it (its worker's pane is opening): refused, saying so, and its
+    // launch goes on untouched. (b) Held while its slot is taken: once the
+    // slot frees, the next eligible item starts, never the held one. (c)
+    // Held right as the runner starts: whichever wins, a held item never
+    // launches, and a refused hold leaves it running.
+    void queueUnreadyAgainstALaunch() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 1\n"));
+        auto ipc = [&](const QString& action, const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), action}, {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        };
+        auto error = [](const QJsonObject& res) { return res.value(QStringLiteral("error")).toString(); };
+        auto listed = [&](const QString& id) -> QJsonObject {
+            for (const QJsonValue& v : ipc(QStringLiteral("queue_list"), {}).value(QStringLiteral("result")).toObject()
+                                           .value(QStringLiteral("items")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == id) return v.toObject();
+            return {};
+        };
+
+        // (a) Its pane opens slowly: the item is being started meanwhile.
+        q.window->splitDelay = [](const QJsonObject&) { return 4000; };
+        q.add(QStringLiteral("qlnch"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.splits().isEmpty(), 15000);
+        const QString before = queue::renderItem(*queue::loadItem(q.qdir, QStringLiteral("qlnch")));
+        const QJsonObject lost = ipc(QStringLiteral("queue_unready"), QStringLiteral("qlnch"));
+        QVERIFY(!lost.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(error(lost).contains(QStringLiteral("is starting qlnch already")), qPrintable(error(lost)));
+        QCOMPARE(queue::renderItem(*queue::loadItem(q.qdir, QStringLiteral("qlnch"))), before);
+        const QJsonObject note = listed(QStringLiteral("qlnch"));
+        QVERIFY(!note.contains(QStringLiteral("unready")));
+        QVERIFY2(note.value(QStringLiteral("unready_note")).toString().contains(QStringLiteral("starting")),
+                 qPrintable(QJsonDocument(note).toJson()));
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qlnch"))->state, queue::State::Running, 15000);
+        q.window->splitDelay = {};
+
+        // (b) The one slot is taken: qheld waits for it, then is held; qnext
+        // takes the slot once it frees.
+        q.add(QStringLiteral("qheld"));
+        q.add(QStringLiteral("qnext"));
+        QTest::qWait(500);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qheld"))->state, queue::State::Ready);  // no free slot
+        QVERIFY(listed(QStringLiteral("qheld")).value(QStringLiteral("unready")).toBool());
+        QVERIFY(ipc(QStringLiteral("queue_unready"), QStringLiteral("qheld")).value(QStringLiteral("ok")).toBool());
+        QVERIFY(ipc(QStringLiteral("queue_drop"), QStringLiteral("qlnch")).value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qnext")).isEmpty(), 15000);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qheld"))->state, queue::State::Draft);
+        QVERIFY(q.taskOf(QStringLiteral("qheld")).isEmpty());
+        QVERIFY(ipc(QStringLiteral("queue_drop"), QStringLiteral("qnext")).value(QStringLiteral("ok")).toBool());
+        QVERIFY(ipc(QStringLiteral("queue_drop"), QStringLiteral("qheld")).value(QStringLiteral("ok")).toBool());
+
+        // (c) Runner on, then a hold at once, a few times: either outcome
+        // keeps the rule.
+        QVERIFY(ipc(QStringLiteral("queue_stop"), {}).value(QStringLiteral("ok")).toBool());
+        int held = 0, refused = 0;
+        for (const QString& id : {QStringLiteral("qrce2"), QStringLiteral("qrce3"), QStringLiteral("qrce4"),
+                                  QStringLiteral("qrce5")}) {
+            q.add(id);
+            QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+            const QJsonObject res = ipc(QStringLiteral("queue_unready"), id);
+            QTest::qWait(1500);
+            const queue::Item now = *queue::loadItem(q.qdir, id);
+            if (res.value(QStringLiteral("ok")).toBool()) {
+                ++held;
+                QCOMPARE(now.state, queue::State::Draft);
+                QVERIFY(now.task.isEmpty() && now.branch.isEmpty());
+                QVERIFY(q.rig.git({QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("queue/") + id + QLatin1Char('*')})
+                            .trimmed()
+                            .isEmpty());
+            } else {
+                ++refused;
+                QVERIFY2(error(res).contains(QStringLiteral("starting")) || error(res).contains(QStringLiteral("is running")),
+                         qPrintable(error(res)));
+                QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state, queue::State::Running, 15000);
+            }
+            QVERIFY(ipc(QStringLiteral("queue_stop"), {}).value(QStringLiteral("ok")).toBool());
+            QVERIFY(ipc(QStringLiteral("queue_drop"), id).value(QStringLiteral("ok")).toBool());
+        }
+        qInfo("queueUnreadyAgainstALaunch: held %d, refused %d", held, refused);
+    }
+
     // Marking a fix ready moves it up its stack, in front of the first item
     // after its phase that hasn't started; the reply says where it went.
     void queueReadyFixMovesUp() {

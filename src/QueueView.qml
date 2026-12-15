@@ -475,6 +475,14 @@ Rectangle {
             say(qsTr("Fix for %1 runs next, before %2").arg(stationName(m.fix_of)).arg(stationName(m.before)), false)
         })
     }
+    // Move to draft (cortlandd's queue_unready): a hold on a ready item that
+    // hasn't started. cortlandd decides against the item and the runner as
+    // they are now, so a stale panel's tap is refused with why (its launch
+    // won, say), and the item is left as it is.
+    function moveToDraft(id) {
+        act("queue_unready", id, {}, () => say(qsTr("%1 is a draft again: it waits until you mark it ready.").arg(id), false),
+            (err) => say(qsTr("Couldn't move %1 to draft: %2").arg(id).arg(err || qsTr("it changed meanwhile")), true))
+    }
     // "phase 2", or "the fix for phase 1", by its place on its track.
     function stationName(id) {
         for (const t of tracks) {
@@ -757,17 +765,22 @@ Rectangle {
     // Mark ready on a draft in the tracks list (a station, a fix, a loose
     // item), so you can switch drafts on without opening each drawer. Start
     // runner stays its own button: Mark ready only lets the runner take it.
+    // On a ready item that hasn't started (cortlandd's `unready`), the same
+    // place holds Move to draft: it waits as a draft again, and Mark ready
+    // lifts the hold.
     component ReadyButton: QueueButton {
         property var item: ({})
-        objectName: "queueReady:" + (item.id || "")
+        readonly property bool hold: item.state === "ready" && !!item.unready
+        objectName: (hold ? "queueUnready:" : "queueReady:") + (item.id || "")
         qv: view
-        shown: item.state === "draft"
+        shown: item.state === "draft" || hold
         size: 24
-        text: qsTr("Mark ready")
-        onClicked: view.markReady(item.id)
+        text: hold ? qsTr("Move to draft") : qsTr("Mark ready")
+        onClicked: hold ? view.moveToDraft(item.id) : view.markReady(item.id)
         ToolTip.visible: hovered
         ToolTip.delay: 600
-        ToolTip.text: qsTr("Let the runner take it (Start runner starts it)")
+        ToolTip.text: hold ? qsTr("Hold it: back to draft before it starts. The runner and other items go on")
+                           : qsTr("Let the runner take it (Start runner starts it)")
     }
     component RunnerPill: QueueButton {
         objectName: "queueRunnerButton"

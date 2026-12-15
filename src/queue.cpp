@@ -441,6 +441,7 @@ QString eventName(Event e) {
     case Event::Drop: return QStringLiteral("drop");
     case Event::Resume: return QStringLiteral("resume");
     case Event::Recheck: return QStringLiteral("recheck");
+    case Event::Unready: return QStringLiteral("move to draft");
     }
     return {};
 }
@@ -499,6 +500,9 @@ Transition next(State s, Event e, int autoRoundsUsed) {
         break;
     case Event::Recheck:
         if (s == State::Review) return to(State::Checking);
+        break;
+    case Event::Unready:
+        if (s == State::Ready) return to(State::Draft);
         break;
     }
     return {std::nullopt, QStringLiteral("can't %1 an item that's %2").arg(eventName(e), stateName(s))};
@@ -801,6 +805,10 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
     case Event::Exit: it.reason = reason.isEmpty() ? QStringLiteral("worker exited") : reason; break;
     case Event::Timeout: it.reason = reason.isEmpty() ? QStringLiteral("timed out") : reason; break;
     case Event::DependencyChanged: it.reason = reason.isEmpty() ? QStringLiteral("base changed") : reason; break;
+    // Held by you: a draft again, as it was before Mark ready. Why an
+    // earlier start couldn't go ahead no longer applies; Mark ready checks
+    // everything again.
+    case Event::Unready: it.reason.clear(); break;
     default: break;
     }
     return true;
@@ -988,6 +996,23 @@ std::optional<ParsedStack> parseStackPlan(const QString& text, const std::functi
 }
 
 // ---- Rules ----
+
+QString unreadyBlocker(const Item& it) {
+    if (const Transition t = next(it.state, Event::Unready); !t.ok())
+        return QStringLiteral("%1 is %2: only a ready item that hasn't started moves back to draft")
+            .arg(it.id, stateName(it.state));
+    QStringList ran;
+    if (!it.task.isEmpty()) ran << QStringLiteral("task %1").arg(it.task);
+    if (!it.workerId.isEmpty()) ran << QStringLiteral("worker %1").arg(it.workerId);
+    if (!it.branch.isEmpty()) ran << QStringLiteral("branch %1").arg(it.branch);
+    if (!it.worktree.isEmpty()) ran << QStringLiteral("worktree %1").arg(it.worktree);
+    if (!it.started.isEmpty()) ran << QStringLiteral("started %1").arg(it.started);
+    if (!it.reported.isEmpty()) ran << QStringLiteral("reported %1").arg(it.reported);
+    if (!ran.isEmpty())
+        return QStringLiteral("%1 has started (%2): it stays as it is; drop it, or wait for its review")
+            .arg(it.id, ran.join(QStringLiteral(", ")));
+    return {};
+}
 
 bool canMarkReady(const Item& it, bool repoHasChecks, QString* why) {
     const Transition t = next(it.state, Event::MarkReady);

@@ -346,6 +346,7 @@ private slots:
         QTest::newRow("checking stale") << State::Checking << Event::DependencyChanged << 0 << State::Stale;
         QTest::newRow("blocked stale") << State::Blocked << Event::DependencyChanged << 0 << State::Stale;
         QTest::newRow("review stale") << State::Review << Event::DependencyChanged << 0 << State::Stale;
+        QTest::newRow("ready unready") << State::Ready << Event::Unready << 0 << State::Draft;
         const State all[] = {State::Draft,   State::Ready, State::Running, State::Checking, State::Review,
                              State::Blocked, State::Stale, State::Done};
         for (State s : all)
@@ -368,7 +369,7 @@ private slots:
         const Event events[] = {Event::MarkReady, Event::Start,  Event::Report, Event::ChecksPass,
                                 Event::ChecksFail, Event::Accept, Event::SendBack, Event::Retry,
                                 Event::Ask,       Event::Answer, Event::Exit,   Event::Timeout,
-                                Event::DependencyChanged, Event::Drop};
+                                Event::DependencyChanged, Event::Drop, Event::Unready};
         int allowed = 0;
         for (State s : states)
             for (Event e : events) {
@@ -379,9 +380,10 @@ private slots:
                     QVERIFY(!t.error.isEmpty());
                 }
             }
-        // 18 single arrows (fail-again is the same arrow with a used round)
+        // 19 single arrows (fail-again is the same arrow with a used round)
         // plus drop from 8 states.
-        QCOMPARE(allowed, 18 + 8);
+        QCOMPARE(allowed, 19 + 8);
+        QCOMPARE(next(State::Running, Event::Unready).error, QStringLiteral("can't move to draft an item that's running"));
         QVERIFY(!next(State::Draft, Event::Start).ok());
         QCOMPARE(next(State::Draft, Event::Start).error, QStringLiteral("can't start an item that's draft"));
         QVERIFY(!next(State::Done, Event::Retry).ok());
@@ -463,6 +465,58 @@ private slots:
         Item running = make("qbbbb", State::Running);
         QVERIFY(!canMarkReady(running, true, &why));
         QVERIFY(why.contains("running"));
+    }
+
+    // ---- Move to draft (docs/queue.md, "Move to draft") ----
+    void unreadyRule() {
+        // A ready item that never started: back to draft, only its state
+        // (and a "couldn't start" reason) changing.
+        Item it = make("qaaaa", State::Ready);
+        it.after = {"qbbbb"};
+        it.stack = "sabcd";
+        it.fixOf = "qcccc";
+        it.order = 3;
+        it.worker = "claude --model opus";
+        it.reason = "couldn't start: no window";
+        QVERIFY2(unreadyBlocker(it).isEmpty(), qPrintable(unreadyBlocker(it)));
+        Item held = it;
+        QVERIFY(apply(held, Event::Unready));
+        QCOMPARE(held.state, State::Draft);
+        QVERIFY(held.reason.isEmpty());
+        held.state = State::Ready;
+        held.reason = it.reason;
+        QCOMPARE(renderItem(held), renderItem(it));
+        // Mark ready lets it run again.
+        held.state = State::Draft;
+        QVERIFY(canMarkReady(held, true));
+        // A retry cleared its last run: it counts as not started.
+        Item retried = make("qdddd", State::Review, {}, "queue/qdddd-x");
+        retried.task = "tabcd";
+        retried.started = "2026-12-09T10:00";
+        QVERIFY(apply(retried, Event::Retry));
+        QVERIFY(unreadyBlocker(retried).isEmpty());
+        // Anything of a run on it: refused, saying what.
+        for (const char* field : {"task", "worker_id", "branch", "worktree", "started", "reported"}) {
+            Item ran = make("qeeee", State::Ready);
+            const QString f = QString::fromLatin1(field);
+            if (f == "task") ran.task = "tabcd";
+            else if (f == "worker_id") ran.workerId = "tabcd.1";
+            else if (f == "branch") ran.branch = "queue/qeeee-x";
+            else if (f == "worktree") ran.worktree = "/wt";
+            else if (f == "started") ran.started = "2026-12-09T10:00";
+            else ran.reported = "2026-12-09T11:00";
+            const QString why = unreadyBlocker(ran);
+            QVERIFY2(why.contains("has started"), qPrintable(f + ": " + why));
+        }
+        // Any other state: refused, naming it.
+        for (State s : {State::Draft, State::Running, State::Checking, State::Review, State::Blocked, State::Stale,
+                        State::Done, State::Dropped}) {
+            const QString why = unreadyBlocker(make("qffff", s));
+            QVERIFY2(why.contains(QStringLiteral("is %1").arg(stateName(s))), qPrintable(why));
+            Item x = make("qffff", s);
+            QVERIFY(!apply(x, Event::Unready));
+            QCOMPARE(x.state, s);
+        }
     }
 
     // ---- Dependency rule ----
