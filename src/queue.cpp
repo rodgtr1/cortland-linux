@@ -1215,8 +1215,8 @@ bool canStart(const Item& it, const Lookup& lookup, const IsMerged& isMerged, co
                 if (!d || d->branch != b.branch || d->state != State::Done || d->acceptedCommit.isEmpty() ||
                     d->acceptedCommit == b.commit)
                     continue;
-                return wait(QStringLiteral("%1 moved since %2 was accepted (accepted %3, at %4 now): move it back (git "
-                                           "branch -f %1 %3), or put the new commits in a fix item and accept that")
+                return wait(QStringLiteral("%2's branch moved since it was accepted (accepted %3, at %4 now): move it back "
+                                           "(git branch -f %1 %3), or put the new commits in a fix item and accept that")
                                 .arg(b.branch, id, d->acceptedCommit.left(7), b.commit.left(7)));
             }
         }
@@ -3484,7 +3484,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         // Ready: why it waits, naming items as the panel does.
         QString waiting = str(o, "waiting");
         if (waiting.isEmpty()) return runnerOn ? QStringLiteral("Ready") : QStringLiteral("Waiting for the runner");
-        static const QRegularExpression ids(QStringLiteral("\\bq[a-z0-9]{4}\\b"));
+        // (An id in a branch's name, queue/q…, stays: it's the branch's.)
+        static const QRegularExpression ids(QStringLiteral("(?<!/)\\bq[a-z0-9]{4}\\b"));
         QString out;
         qsizetype last = 0;
         for (auto m = ids.globalMatch(waiting); m.hasNext();) {

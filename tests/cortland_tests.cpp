@@ -13656,6 +13656,43 @@ private slots:
         }
     }
 
+    // A prerequisite's branch moved since its accept: the item after it says
+    // so, with the command that puts it back, the branch's name left whole.
+    void queueMovedPrerequisiteSaysHowToPutItBack() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        queue::Item dep, it;
+        dep.id = "qprsr";
+        dep.title = "Parser rework";
+        dep.state = queue::State::Done;
+        dep.branch = "queue/qprsr-parser-rework";
+        dep.acceptedCommit = "3f2c1d9aa";
+        it.id = "qerrs";
+        it.title = "Clearer parse errors";
+        it.state = queue::State::Ready;
+        it.after = QStringList{"qprsr"};
+        const QList<queue::Item> items{dep, it};
+        const QString why = queue::readyButWaiting(items, {}, "main", {}, [](const QString&) { return QStringLiteral("9ab01e2bb"); }).value("qerrs");
+        QJsonArray rows;
+        for (const queue::Item& i : items) rows << queue::toJson(i);
+        QJsonObject o = rows[1].toObject();
+        o["waiting"] = why;
+        rows[1] = o;
+        const QJsonObject v = queue::panelView(rows, {}, 0, "claude", true);
+        const QString said = QString::fromUtf8(QJsonDocument(v).toJson());
+        QVERIFY2(said.contains("Parser rework's branch moved since it was accepted (accepted 3f2c1d9, at 9ab01e2 now): move it back "
+                               "(git branch -f queue/qprsr-parser-rework 3f2c1d9)"), qPrintable(said));
+        FakeQueueModel::s_loose = v["loose"].toArray().toVariantList();
+        const QString shots = qEnvironmentVariable("CORTLAND_QUEUE_MOVED_SHOT");
+        for (const int width : {360, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view && QTest::qWaitForWindowExposed(&h.window));
+            if (!shots.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QStringLiteral("%1/panel-%2.png").arg(shots).arg(width)); }
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qerrs"));
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(QStringLiteral("%1/drawer-%2.png").arg(shots).arg(width)); }
+        }
+    }
+
     // Stack ready before the branch is on GitHub (ready.pushed false): Open PR
     // all the same, since it pushes; "Opening PR…" while cortlandd works,
     // then the browser on the PR it names.

@@ -989,7 +989,7 @@ private slots:
         at["queue/a"] = "b2b2b2b2b2";
         QCOMPARE(pick().id, QStringLiteral("qcccc"));
         QCOMPARE(pick().base.commit, QStringLiteral("m1"));
-        QVERIFY2(pick().waiting.value("qbbbb").startsWith("queue/a moved since qaaaa was accepted (accepted a1a1a1a, at b2b2b2b now)"),
+        QVERIFY2(pick().waiting.value("qbbbb").startsWith("qaaaa's branch moved since it was accepted (accepted a1a1a1a, at b2b2b2b now)"),
                  qPrintable(pick().waiting.value("qbbbb")));
         QCOMPARE(readyButWaiting(items, isMerged, "main", {}, tip).keys(), QStringList{"qbbbb"});
         // Not built on once it's merged, nor known for work accepted before commits were kept.

@@ -14080,7 +14080,7 @@ private slots:
         between(QStringLiteral("qaftb"), [&] { move(QStringLiteral("queue/qdepb"), b2); });
         QVERIFY(after(QStringLiteral("qaftb"), QStringLiteral("qdepb")));
         QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
-        QTRY_VERIFY_WITH_TIMEOUT(waiting(QStringLiteral("qaftb")).contains(QStringLiteral("queue/qdepb moved since qdepb was accepted")), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(waiting(QStringLiteral("qaftb")).contains(QStringLiteral("qdepb's branch moved since it was accepted")), 15000);
         QCOMPARE(q.status().value(QStringLiteral("busy")).toInt(), 0);
         q.add(QStringLiteral("qfree"));
         QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qfree")).isEmpty(), 15000);
