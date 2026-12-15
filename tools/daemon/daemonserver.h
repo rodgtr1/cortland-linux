@@ -1,5 +1,6 @@
 #pragma once
 
+#include "agentmail.h"
 #include "daemonprotocol.h"
 #include "headlessvt.h"
 #include "proof.h"
@@ -164,10 +165,13 @@ struct DaemonSession {
     // When the pane last printed anything (agent mail waits for its paste
     // to show before it presses Enter).
     qint64 lastOutputMs = 0;
-    // The pane's input box may hold text nobody sent: the person typed
-    // without Enter, or Cortland's mail went unconfirmed. Mail waits rather
-    // than land on it (agentmail::inputLeavesDraft; daemontasks.cpp).
-    bool inputDraft = false;
+    // What the pane's input box may hold that nobody sent, from the keys sent
+    // there: the person typed without Enter, or Cortland's mail went
+    // unconfirmed. Mail waits rather than land on it (daemontasks.cpp).
+    agentmail::InputBox inputBox;
+    // Keys on their way to the pane, before the agent's state hears of them.
+    // Returns whether any was pressed (InputBox::feed).
+    bool feedInputBox(const QByteArray& bytes);
     pid_t initialPid = 0;
 
     explicit DaemonSession(qsizetype replayCap);
@@ -252,6 +256,11 @@ public:
     void setMailWaitsForTest(int humanMs, int confirmMs) {
         m_mailHumanMs = humanMs;
         m_mailConfirmMs = confirmMs;
+    }
+    // Mail for a queue item, as its lead's answer or Send back types it.
+    void deliverMailForTest(const QString& paneId, const QString& envelope, const QString& root, const QString& item,
+                            const QString& kind) {
+        deliverMail(paneId, envelope, {root, item, kind, {}});
     }
     int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
     // As if a pane were opening the queue tab `tab` (queueTabKey) of root's
@@ -420,7 +429,9 @@ private:
     };
     void deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag = {});
     void flushOutbox(const QString& paneId);
-    enum class MailOutcome { Confirmed, Unconfirmed, Held, Delivering };
+    // Held: never typed, it waits on the person. Released: it no longer
+    // does (it waits on the agent). Delivering: it's being typed now.
+    enum class MailOutcome { Confirmed, Unconfirmed, Held, Released, Delivering };
     void mailOutcome(const QString& paneId, const MailTag& tag, MailOutcome outcome, const QString& why);
     bool mailStillWanted(const QString& paneId, const MailTag& tag) const;
     void scheduleFlush(const QString& paneId, int ms);

@@ -372,7 +372,7 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
                     {QStringLiteral("paneId"), pid},
                     {QStringLiteral("agentState"), s->agentStateJson()}});
     // No agent any more (its program ended): whatever its box held went with it.
-    if (s->agent->state() == AgentStateDetector::Idle) s->inputDraft = false;
+    if (s->agent->state() == AgentStateDetector::Idle) s->inputBox.clear();
     // Mail Cortland just pressed Enter on: the agent starting its turn is
     // what says it was sent. Noted now, as the turn may be over by the
     // outbox's next look.
@@ -1557,7 +1557,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
                                      ? headlessvt::encodePaste(text, s->pasteMode.enabled())
                                      : text.toUtf8();
         // Text typed into its box: agent mail never joins it (agentmail.h).
-        s->inputDraft = agentmail::inputLeavesDraft(bytes, s->inputDraft);
+        s->feedInputBox(bytes);
         if (s->agent && !bytes.isEmpty()) s->agent->handleInput(bytes);
         if (!bytes.isEmpty()) s->pty->write(bytes);
         if (action == QLatin1String("pane_send_text")) {
@@ -1568,7 +1568,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         const QString sid = s->id;
         QTimer::singleShot(150, this, [this, cptr, sid] {
             if (DaemonSession* target = m_sessions.value(sid, nullptr); target && !target->exited && target->pty) {
-                target->inputDraft = agentmail::inputLeavesDraft(QByteArrayLiteral("\r"), target->inputDraft);
+                target->feedInputBox(QByteArrayLiteral("\r"));
                 if (target->agent) target->agent->handleInput(QByteArrayLiteral("\r"));
                 target->pty->write(QByteArrayLiteral("\r"));
             }
@@ -1592,11 +1592,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             conn->reply(ipcFail(QStringLiteral("Unsupported key: %1").arg(key)));
             return;
         }
-        const bool hadDraft = s->inputDraft;
-        s->inputDraft = agentmail::inputLeavesDraft(bytes, s->inputDraft);
+        const bool hadDraft = s->inputBox.draft();
+        s->feedInputBox(bytes);
         if (s->agent) s->agent->handleInput(bytes);
         s->pty->write(bytes);
-        if (hadDraft && !s->inputDraft) scheduleFlush(paneId, 0);  // its box cleared: held mail can go
+        if (hadDraft && !s->inputBox.draft()) scheduleFlush(paneId, 0);  // its box cleared: held mail can go
         conn->reply(ipcOk());
         return;
     }

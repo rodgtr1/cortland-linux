@@ -431,7 +431,7 @@ QJsonObject DaemonSession::agentStateJson() const {
     }
     obj[QStringLiteral("staleHelper")] = staleHelper;
     // Survives a takeover: mail must not land on text nobody sent.
-    if (inputDraft) obj[QStringLiteral("inputDraft")] = true;
+    if (inputBox.draft()) obj[QStringLiteral("inputDraft")] = true;
     if (!name().isEmpty()) obj[QStringLiteral("name")] = name();
     if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
     if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
@@ -452,7 +452,7 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
         }
     }
     staleHelper = obj.value(QStringLiteral("staleHelper")).toBool(false);
-    if (obj.value(QStringLiteral("inputDraft")).toBool()) inputDraft = true;
+    if (obj.value(QStringLiteral("inputDraft")).toBool()) inputBox.setUnknown();
     if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
     if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
     if (obj.contains(QStringLiteral("tabTitle")))
@@ -1423,8 +1423,9 @@ void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) 
     if (sid.isEmpty() || payload.isEmpty()) return;
     if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) {
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        s->lastUserInputMs = nowMs;
-        s->inputDraft = agentmail::inputLeavesDraft(payload, s->inputDraft);
+        // What the window's terminal sends by itself (focus and mouse
+        // reports, replies to the program's queries) isn't someone typing.
+        if (s->feedInputBox(payload)) s->lastUserInputMs = nowMs;
         if (s->agent) s->agent->handleInput(payload);
         s->pty->write(payload);
         if (PtyAttachment* att = s->findAttachment(client)) {

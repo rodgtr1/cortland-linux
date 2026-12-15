@@ -285,6 +285,10 @@ Rectangle {
             if (then) then(res)
         })
     }
+    // A question to cortlandd that says nothing either way.
+    function ask(action, id, extra, then) {
+        qm.request(Object.assign({ action: action, id: id }, extra || {}), (ok, res) => { if (ok) then(res) })
+    }
     // Review's actions, the drawer's and the review box's alike. Send back
     // takes its feedback from `field` (a text box), which it empties when
     // sent, or focuses when there's none.

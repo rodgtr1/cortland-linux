@@ -1064,6 +1064,10 @@ QString idleBlockedReason(const QString& shortPane);
 // The item's lead pane: empty when it has none (unset, or "none").
 inline constexpr char kNoLead[] = "none";
 QString leadOf(const Item& item);
+// What became of the message an item's unsent_note is about: "held" (never
+// typed: it waits on the person) or "unconfirmed" (typed into the pane, and
+// the agent wasn't seen to take it).
+QString unsentStage(const QString& note);
 // Where a blocked item's worker question goes. Only a question (blockedKind
 // "question") goes to a lead; prompts, sandbox denials and usage limits are
 // always yours. `live`: the lead's pane is open; `agent`: an agent runs in it.

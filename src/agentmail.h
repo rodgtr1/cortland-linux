@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QHash>
 #include <QList>
 #include <QPair>
@@ -55,10 +56,60 @@ qint64 procParent(qint64 pid);
 // person's. It goes only when nothing else is there and the agent can take a
 // prompt, and it counts as sent only once the agent starts on it.
 
-// Whether the pane's input box may hold unsent text after `input` (bytes the
-// person typed): printable text leaves some; Enter (outside a paste), Ctrl-C
-// and Ctrl-U clear it. Escape sequences (arrows, focus, mouse) change
-// nothing; text pasted with bracketed paste counts as typed.
+// What a pane's input box may hold, told from the keys sent to the pane:
+// Cortland never reads the box itself. Keys it can't follow for certain (a
+// cursor move, a completion, a word deleted) leave it holding text, so it can
+// say "draft" over an empty box, until Enter, Ctrl-C or the person says
+// otherwise; mail waits then rather than land on real words.
+class InputBox {
+public:
+    // Where the keys go. Busy: Ctrl-C stops the agent's turn and leaves the
+    // box as it is. AtMenu: a permission prompt or menu is over the box, so
+    // an answer neither types there nor sends what's there.
+    enum Where { AtPrompt, Busy, AtMenu };
+
+    // Bytes sent to the pane as the person's (or pane_send_text's). Sequences
+    // and pastes may be split over several calls. Returns whether a key was
+    // pressed or text pasted: not for what the terminal sends by itself
+    // (focus and mouse reports, replies to the program's queries).
+    bool feed(const QByteArray& input, Where where = AtPrompt);
+
+    // It may hold text nobody sent.
+    bool draft() const { return m_below || m_text != Empty; }
+    // The person's own typing may be part of it.
+    bool typed() const { return m_typed && draft(); }
+    // Counts up whenever text may have come into the box: the same number
+    // later means none did.
+    quint64 changes() const { return m_changes; }
+
+    void clear();       // known empty
+    void setUnknown();  // holds text whose length isn't known (Cortland's paste, a draft kept over a restart)
+    // Cortland pressed Enter on its own paste: until the agent takes it,
+    // it's below whatever is typed next.
+    void entered();
+    void taken() { m_below = false; }
+
+private:
+    enum Text { Empty, Counted, Unknown };
+    void key(int code, int mods, Where where);
+    void csi(const QByteArray& params, char final, Where where, bool& pressed);
+    void addText(int chars = 1);
+    void sentOrCleared(Where where);
+    void edited();  // by a key whose effect on the text isn't known
+
+    Text m_text = Empty;
+    int m_chars = 0;           // Counted: at most this many are left
+    bool m_newline = false;    // more than one line: Ctrl-U clears only one
+    bool m_backslash = false;  // ends in a backslash: Enter adds a line
+    bool m_below = false;      // text under m_text: not its to clear
+    bool m_typed = false;
+    bool m_atMenu = false;
+    bool m_paste = false;      // inside a bracketed paste
+    QByteArray m_pending;      // an escape sequence still coming in
+    quint64 m_changes = 0;
+};
+
+// The box after `input`, at the agent's prompt (InputBox, in one go).
 bool inputLeavesDraft(const QByteArray& input, bool draftBefore);
 
 // The pane as Cortland sees it just before typing mail into it.
