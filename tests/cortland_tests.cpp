@@ -442,6 +442,35 @@ static QVariantMap stackedQueueView(const QString& next = "draft") {
                                                 {"progress", 0.0}, {"stations", QVariantList{q5}}}}}};
 }
 
+// Loose items as qvysu and its draft fix q3tfu were, shaped by the real
+// queue::panelView: four loose items, the second one's fix in the list after
+// them. `nested`: the second is accepted, with a second fix and a fix of the
+// first fix.
+static QVariantMap looseFixesView(bool nested = false) {
+    auto item = [](const char* id, const char* title, const char* state, const char* fixOf = "",
+                   const QStringList& fixes = {}) {
+        QJsonObject o{{"id", id}, {"title", title}, {"state", state}, {"file", QString("/tmp/fake-queue-repo/") + id + ".md"}};
+        if (*fixOf) o["fix_of"] = fixOf;
+        if (!fixes.isEmpty()) o["fixes"] = QJsonArray::fromStringList(fixes);
+        return o;
+    };
+    QJsonArray items{
+        item("qaaaa", "Explain and recover held answers", "running"),
+        item("qvysu", "Make Mark ready and Open PR respond on the first click", nested ? "done" : "running", "",
+             nested ? QStringList{"q3tfu", "qfix2"} : QStringList{"q3tfu"}),
+        item("qbbbb", "Show loose fixes beneath their parent", "ready"),
+        item("qcccc", "Show the lead's full recommendation", "draft"),
+        item("q3tfu", "Fix: Make Mark ready and Open PR respond on the first click", nested ? "running" : "draft", "qvysu"),
+    };
+    if (nested) {
+        items << item("qnest", "Cover the slow daemon", "draft", "q3tfu");
+        QJsonObject held = item("qfix2", "Say why Open PR is off", "ready", "qvysu");
+        held["unready"] = true;
+        items << held;
+    }
+    return queue::panelView(items, {}, 0, "claude").toVariantMap();
+}
+
 // --- cortland doctor helpers -------------------------------------------------------
 namespace doctortest {
 
@@ -12186,6 +12215,95 @@ private slots:
             QTRY_VERIFY((ready = h.find("queueReady:q9")) && ready->isVisible());
             QCOMPARE(ready->property("text").toString(), QString("Mark ready"));
         }
+    }
+
+    // A loose item's fixes are drawn right under it, once each, wide and
+    // narrow: a title to read, its status, its own drawer and Mark ready or
+    // Move to draft; and dragging works by the items' ids, fixes along.
+    void queueLooseFixesUnderTheirParent() {
+        auto lastRequest = [] { return FakeQueueModel::s_requests.isEmpty() ? QVariantMap() : FakeQueueModel::s_requests.last().toMap(); };
+        const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        for (const bool nested : {false, true})
+            for (const int width : {280, 400, 1200}) {
+                QueueHarness h(width);
+                QVERIFY(h.view);
+                QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+                const bool wide = width == 1200;
+                QCOMPARE(h.view->property("narrow").toBool(), !wide);
+                h.setView(looseFixesView(nested));
+                auto parentItem = [&](const QString& id) { return h.find((wide ? "queueStation:" : "queueLooseLine:") + id); };
+                const QString fixName = wide ? "queueFix:" : "queueTrackRow:";
+                auto rect = [](QQuickItem* i) { return i->mapRectToScene(QRectF(0, 0, i->width(), i->height())); };
+                QTRY_VERIFY(parentItem("qvysu") && parentItem("qvysu")->isVisible() && parentItem("qvysu")->height() > 0);
+                if (!shot.isEmpty()) {
+                    QTest::qWait(300);
+                    h.window.grabWindow().save(QString(shot).replace(
+                        ".png", QString("-loose-%1-%2.png").arg(nested ? "nested" : "fix").arg(width)));
+                }
+                const QStringList fixes = nested ? QStringList{"q3tfu", "qnest", "qfix2"} : QStringList{"q3tfu"};
+                qreal above = -1;
+                for (const QString& id : fixes) {
+                    QVERIFY2(!parentItem(id), qPrintable(id + " is a loose item of its own too"));
+                    const QList<QQuickItem*> rows = h.findAll(fixName + id);
+                    QCOMPARE(rows.size(), 1);
+                    QVERIFY(rows[0]->isVisible());
+                    // Inside its parent's column or line, in order, below one another.
+                    const QRectF r = rect(rows[0]), p = rect(parentItem("qvysu"));
+                    QVERIFY2(p.adjusted(-1, -1, 1, 1).contains(r), qPrintable(id));
+                    QVERIFY(r.top() > above && r.top() >= p.top() + 20);
+                    above = r.bottom() - 1;
+                    QCOMPARE(h.findAll("queueFixCorner", rows[0]).size(), 1);  // its spur
+                }
+                // Its title and status are there to read, not an empty row.
+                QQuickItem* title = h.findText("Fix: Make Mark ready and Open PR respond on the first click", h.find(fixName + "q3tfu"));
+                QVERIFY(title && title->width() > 60);
+                QVERIFY(h.findText(nested ? "Running" : "Draft", h.find(fixName + "q3tfu")));
+                // Open ones: the accepted parent is context, not work.
+                if (wide) QCOMPARE(h.find("queueLooseCount")->property("text").toString(), nested ? QString("6 open") : QString("5 open"));
+                QVERIFY(h.view->property("past").toList().isEmpty());
+
+                // Mark ready (and Move to draft) act on the fix, opening nothing.
+                const QString draft = nested ? "qnest" : "q3tfu";
+                QQuickItem* ready = h.find("queueReady:" + draft);
+                QVERIFY(ready && ready->isVisible());
+                QVERIFY2(rect(ready).right() <= width + 0.5, qPrintable(QString::number(width)));
+                h.tap(ready);
+                QTRY_COMPARE(lastRequest(), (QVariantMap{{"action", "queue_ready"}, {"id", draft}}));
+                if (nested) {
+                    QQuickItem* hold = h.find("queueUnready:qfix2");
+                    QVERIFY(hold && hold->isVisible());
+                    h.tap(hold);
+                    QTRY_COMPARE(lastRequest(), (QVariantMap{{"action", "queue_unready"}, {"id", "qfix2"}}));
+                }
+                QCOMPARE(h.view->property("selected").toString(), QString());
+
+                // Dragged past the next loose item: the item then its fixes, by id.
+                QQuickItem* from = h.findText("Make Mark ready and Open PR respond on the first click", parentItem("qvysu"));
+                QVERIFY(from);
+                const QPoint a = rect(from).center().toPoint();
+                const QPoint b = wide ? QPoint(int(rect(parentItem("qcccc")).left()) - 60, a.y())
+                                      : QPoint(a.x(), int(rect(parentItem("qcccc")).top()) + a.y()
+                                                          - int(rect(parentItem("qvysu")).center().y()) - 4);
+                QTest::mousePress(&h.window, Qt::LeftButton, {}, a);
+                for (int i = 1; i <= 20; ++i) QTest::mouseMove(&h.window, a + (b - a) * i / 20, 5);
+                QTest::mouseRelease(&h.window, Qt::LeftButton, {}, b);
+                QTRY_COMPARE(FakeQueueModel::s_order, QStringList({"qaaaa", "qbbbb", "qvysu"}) + fixes + QStringList{"qcccc"});
+                QCOMPARE(h.view->property("selected").toString(), QString());
+
+                // A tap opens the fix's own drawer; Escape closes it.
+                h.tap(title);
+                QTRY_COMPARE(h.view->property("selected").toString(), QString("q3tfu"));
+                QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+                QCOMPARE(h.view->property("sel").toMap()["title"].toString(), title->property("text").toString());
+                if (!shot.isEmpty() && wide) {
+                    QTest::qWait(400);
+                    h.window.grabWindow().save(QString(shot).replace(
+                        ".png", QString("-loose-%1-drawer.png").arg(nested ? "nested" : "fix")));
+                }
+                qobject_cast<QQuickItem*>(h.view)->forceActiveFocus();
+                QTest::keyClick(&h.window, Qt::Key_Escape);
+                QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
+            }
     }
 
     // Accept & start next, on a stack whose next phase is a draft: Accept,

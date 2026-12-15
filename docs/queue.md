@@ -1488,13 +1488,20 @@ sketched below where they differ.
   green dot is done, a ring is review or blocked, a pulsing blue dot is
   running, a hollow dot is waiting or ready, and a dashed dot is draft. A fix
   item branches off the station it fixes on a dashed spur. Each track's
-  header has a progress bar. Loose items get their own row.
+  header has a progress bar. Loose items get their own row. A loose item's
+  fixes hang right under it on dashed spurs, at any depth (a fix of a fix
+  under that fix), each with its title, status, drawer and Mark ready or
+  Move to draft, and nowhere else. An accepted item stays there, not yet in
+  Past runs, while a fix under it is open; the row's count leaves it out.
+  A fix whose owner is gone, dropped or in a stack shows as an item itself.
+  Dragging a loose item takes its fixes along.
 - **Detail drawer** slides in from the right (no modal): id, stack, status,
   worker, branch, base, after, spec, report, evidence, checks, and actions by state
   (feedback box for Send back, answer box for Blocked).
 - **Past runs** under the tracks, folded until you open it (its header
   counts them): finished stacks (every phase and fix done or dropped) and
-  loose items done or dropped, newest first by when they finished. Each run
+  loose items done (with no fix under them still open) or dropped, newest
+  first by when they finished. Each run
   shows its title, phases done (and dropped), fixes and date; full width
   (the pane) also lists each phase with its agent review, who accepted it
   and the reviewer's sign-off, its fixes under it, the branch left for the
