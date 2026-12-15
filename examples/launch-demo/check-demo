@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Checks the launch demo without an agent or the network: two fresh copies that
+# don't share anything, then the failure, the repair and the badge change in
+# the second. Works in a directory of its own and removes only that.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/cortland-demo-check.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+export PYTHONDONTWRITEBYTECODE=1
+
+ok() { echo "ok    $1"; }
+die() { echo "FAIL  $1" >&2; exit 1; }
+# The commands in verify.toml, run the way Cortland runs them.
+check() {
+    (cd "$1" && python3 - "$2" <<'PY'
+import subprocess, sys, tomllib
+checks = tomllib.load(open(".cortland/verify.toml", "rb"))["commands"]
+sys.exit(subprocess.run(["sh", "-c", next(c["run"] for c in checks if c["name"] == sys.argv[1])]).returncode)
+PY
+    ) >"$work/out" 2>&1
+}
+passes() { check "$1" "$2" || { cat "$work/out"; die "$3"; }; ok "$3"; }
+
+fresh() {
+    local repo=$1 name=$2
+    [ "$(git -C "$repo" rev-parse --show-toplevel)" = "$(realpath "$repo")" ] || die "$name is its own repository"
+    [ "$(git -C "$repo" rev-list --all --count)" = 1 ] || die "$name has one commit"
+    [ -z "$(git -C "$repo" status --porcelain --ignored)" ] || die "$name is clean"
+    [ -z "$(git -C "$repo" remote)" ] || die "$name has no remotes"
+    [ "$(find "$repo" -name .git | wc -l)" = 1 ] || die "$name has no nested Git metadata"
+    ok "$name: own repository, one commit, clean, no remotes"
+    passes "$repo" times "$name: times passes"
+    passes "$repo" page "$name: page passes"
+}
+
+[ -z "$(find "$here" -name .git)" ] || die "no Git metadata in the template"
+
+first=$(TMPDIR=$work "$here/new-demo")
+fresh "$first" "first copy"
+echo "work in progress" >"$first/notes.txt"
+
+second=$(TMPDIR=$work "$here/new-demo")
+[ "$first" != "$second" ] || die "the copies are in different places"
+fresh "$second" "second copy"
+[ "$(cat "$first/notes.txt")" = "work in progress" ] || die "the first copy is left alone"
+[ "$(git -C "$first" rev-parse 'HEAD^{tree}')" = "$(git -C "$second" rev-parse 'HEAD^{tree}')" ] || die "both copies have the same files"
+ok "same files in both, and the first copy's work is still there"
+
+# The two tasks, each in a worktree, as in the recording.
+git -C "$second" worktree add --quiet -b climb "$second.worktrees/climb"
+git -C "$second" worktree add --quiet -b badges "$second.worktrees/badges"
+climb=$second.worktrees/climb
+badges=$second.worktrees/badges
+
+# The test is taken from the prompt itself, so the two can't drift apart.
+sed -n '/^```python$/,/^```$/{/^```/d;p}' "$climb/prompts/2-count-the-climb.md" >"$climb/tests/test_times_climb.py"
+for run in 1 2; do
+    if check "$climb" times; then die "times fails with the new test (run $run)"; fi
+    grep -qF "AssertionError: '2 h 00' != '3 h 30'" "$work/out" || { cat "$work/out"; die "times fails for the right reason (run $run)"; }
+    ok "climb: times fails, 2 h 00 is not 3 h 30 (run $run)"
+done
+passes "$badges" times "badges: its checks don't see the failure"
+git -C "$climb" apply "$here/solutions/count-the-climb.patch"
+passes "$climb" times "climb: times passes after the repair"
+(cd "$climb" && python3 app.py --list) | grep -qxF "Raven Ridge: 10.0 km, 900 m climb, 3 h 30" || die "the board says 3 h 30"
+ok "climb: the board says 3 h 30"
+
+git -C "$badges" apply "$here/solutions/status-badges.patch"
+passes "$badges" page "badges: page passes after the change"
+for tree in "$climb" "$badges"; do
+    git -C "$tree" add --all
+    git -C "$tree" -c core.hooksPath=/dev/null -c commit.gpgSign=false commit --quiet -m "$(basename "$tree")"
+    git -C "$second" -c core.hooksPath=/dev/null -c commit.gpgSign=false merge --quiet --no-edit "$(basename "$tree")" >/dev/null
+done
+passes "$second" times "both merged: times passes"
+passes "$second" page "both merged: page passes"
+echo "All good."

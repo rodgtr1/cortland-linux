@@ -1,0 +1,38 @@
+diff --git a/static/board.css b/static/board.css
+index 8e22d68..34f5edd 100644
+--- a/static/board.css
++++ b/static/board.css
+@@ -35,6 +35,19 @@ main {
+ 
+ .trail h2 { margin: 0; font-size: 24px; }
+ .trail p { margin: 0; }
+-.status { color: var(--soft); }
++.trail .badge {
++  display: inline-block;
++  margin-top: 8px;
++  padding: 2px 12px;
++  border-radius: 999px;
++  background: #1f7a4d;
++  color: #fff;
++  font-size: 16px;
++  font-weight: 600;
++}
++.badge[data-status="closed"] { background: #b3261e; }
++/* Dims the text, not the card, so the badge keeps its full colour. */
++.trail[data-status="closed"] { background: transparent; }
++.trail[data-status="closed"] > :not(.badge) { opacity: 0.55; }
+ .trail .time { margin-top: 20px; font-size: 40px; font-weight: 700; }
+ .facts { color: var(--soft); }
+diff --git a/templates/trail.html b/templates/trail.html
+index ef1e29d..02e27a4 100644
+--- a/templates/trail.html
++++ b/templates/trail.html
+@@ -1,6 +1,6 @@
+-    <article class="trail">
++    <article class="trail" data-status="$status">
+       <h2>$name</h2>
+-      <p class="status">$status_label</p>
++      <p class="badge" data-status="$status">$status_label</p>
+       <p class="time">$time</p>
+       <p class="facts">$distance, $climb climb</p>
+     </article>
