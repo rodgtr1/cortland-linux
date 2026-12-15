@@ -1197,31 +1197,49 @@ QList<const Item*> panelOrder(const QList<Item>& items) {
     return out;
 }
 
-namespace {
-// A ready item could start now (slots aside): its dependencies are met and
-// its base can be decided. Else `why` says what it waits for.
 bool canStart(const Item& it, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch,
-              const Landed& landed, Base* base, QString* why) {
-    if (!depsMet(it, lookup, why, landed)) return false;
-    const Base b = decideBase(it, lookup, isMerged, defaultBranch);
-    if (b.kind == Base::Wait) {
-        if (why) *why = b.waitReason;
+              const Landed& landed, const Tip& tip, Base* base, QString* why) {
+    auto wait = [why](const QString& reason) {
+        if (why) *why = reason;
         return false;
+    };
+    if (!depsMet(it, lookup, why, landed)) return false;
+    Base b = decideBase(it, lookup, isMerged, defaultBranch);
+    if (b.kind == Base::Wait) return wait(b.waitReason);
+    if (tip) {
+        b.commit = tip(b.branch);
+        if (b.commit.isEmpty()) return wait(QStringLiteral("the branch %1 it would start from is gone").arg(b.branch));
+        if (b.kind == Base::Dependency) {
+            for (const QString& id : it.after) {
+                const Item* d = lookup ? lookup(id) : nullptr;
+                if (!d || d->branch != b.branch || d->state != State::Done || d->acceptedCommit.isEmpty() ||
+                    d->acceptedCommit == b.commit)
+                    continue;
+                return wait(QStringLiteral("%1 moved since %2 was accepted (accepted %3, at %4 now): move it back (git "
+                                           "branch -f %1 %3), or put the new commits in a fix item and accept that")
+                                .arg(b.branch, id, d->acceptedCommit.left(7), b.commit.left(7)));
+            }
+        }
     }
     if (base) *base = b;
     return true;
 }
-}  // namespace
+
+bool sameRevision(const Item& picked, const Item& now) {
+    return picked.id == now.id && picked.task == now.task && picked.branch == now.branch &&
+           picked.reported == now.reported && picked.baseCommit == now.baseCommit &&
+           (picked.acceptedCommit == now.acceptedCommit || picked.state != State::Done);
+}
 
 QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged& isMerged,
-                                        const QString& defaultBranch, const Landed& landed) {
+                                        const QString& defaultBranch, const Landed& landed, const Tip& tip) {
     QHash<QString, QString> out;
     const auto byId = index(items);
     const Lookup lookup = [&](const QString& id) { return byId.value(id, nullptr); };
     for (const Item& it : items) {
         if (it.state != State::Ready) continue;
         QString why;
-        if (!canStart(it, lookup, isMerged, defaultBranch, landed, nullptr, &why)) out.insert(it.id, why);
+        if (!canStart(it, lookup, isMerged, defaultBranch, landed, tip, nullptr, &why)) out.insert(it.id, why);
     }
     return out;
 }
@@ -1234,7 +1252,7 @@ int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks) {
 }
 
 Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch,
-              const QSet<QString>& waitingChecks, const Landed& landed) {
+              const QSet<QString>& waitingChecks, const Landed& landed, const Tip& tip) {
     Pick pick;
     const auto byId = index(items);
     const Lookup lookup = [&](const QString& id) { return byId.value(id, nullptr); };
@@ -1250,7 +1268,7 @@ Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged
         if (it->state != State::Ready) continue;
         QString why;
         Base base;
-        if (!canStart(*it, lookup, isMerged, defaultBranch, landed, &base, &why)) {
+        if (!canStart(*it, lookup, isMerged, defaultBranch, landed, tip, &base, &why)) {
             pick.waiting.insert(it->id, why);
             continue;
         }

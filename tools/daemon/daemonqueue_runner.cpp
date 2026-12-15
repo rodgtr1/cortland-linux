@@ -268,6 +268,62 @@ void DaemonServer::queueNeedsYou(const QString& root, const queue::Item& item, c
 
 // --- Starting items ---------------------------------------------------------------
 
+namespace {
+
+// What of `picked` (an item's dependencies, as it was picked on them) is no
+// longer so in the queue's files: retried, dropped, sent back, reported again,
+// updated or accepted elsewhere since. Empty when nothing is. Files only, so
+// it may run on the event loop; `merged` mode's merges aren't asked again.
+QString depsMoved(const QString& qdir, const queue::Item& item, const QList<queue::Item>& picked) {
+    QHash<QString, queue::Item> now;
+    for (const queue::Item& d : picked) {
+        const auto cur = queue::loadItem(qdir, d.id);
+        if (!cur || !queue::sameRevision(d, *cur)) return QStringLiteral("%1 changed since it was picked").arg(d.id);
+        now.insert(d.id, *cur);
+    }
+    const queue::Lookup lookup = [&now](const QString& id) {
+        const auto i = now.constFind(id);
+        return i == now.cend() ? nullptr : &*i;
+    };
+    QString why;
+    return queue::depsMet(item, lookup, &why, [](const queue::Item&) { return queue::Landing{true, {}}; }) ? QString() : why;
+}
+
+// The item itself, as it was picked: still ready, after the same items.
+bool stillPicked(const QString& qdir, const queue::Item& item) {
+    const auto now = queue::loadItem(qdir, item.id);
+    return now && now->state == queue::State::Ready && now->after == item.after && now->afterMode == item.afterMode;
+}
+
+// The launch boundary (docs/queue.md, "Before it starts"), off the event
+// loop, just before the item's branch is made: its dependencies and its base
+// worked out again from the files and git as they are now. Empty when they're
+// what it was picked on, else what moved.
+QString launchMoved(const QString& root, const queue::Item& item, const queue::Base& base, const QList<queue::Item>& deps,
+                    IntegrationCache& cache) {
+    const QString qdir = queue::queueDir(root);
+    if (!stillPicked(qdir, item)) return QStringLiteral("%1 changed since it was picked").arg(item.id);
+    if (const QString why = depsMoved(qdir, item, deps); !why.isEmpty()) return why;
+    const QList<queue::Item> items = queue::loadItems(qdir);
+    const QString def = defaultBranch(root);
+    const queue::Tip tip = tipsOf(root);
+    const QString target = tip(def);
+    QHash<QString, const queue::Item*> byId;
+    for (const queue::Item& it : items) byId.insert(it.id, &it);
+    queue::Base now;
+    QString why;
+    if (!queue::canStart(item, [&](const QString& id) { return byId.value(id); },
+                         [&](const QString& b) { return merged(root, b, target); }, def,
+                         landedCheck(root, items, def, target, cache, false, nullptr), tip, &now, &why))
+        return why;
+    if (now.branch != base.branch) return QStringLiteral("its base is %1 now, not %2").arg(now.branch, base.branch);
+    if (now.commit != base.commit)
+        return QStringLiteral("%1 moved from %2 to %3").arg(base.branch, base.commit.left(7), now.commit.left(7));
+    return {};
+}
+
+}  // namespace
+
 void DaemonServer::queueTick(const QString& root) {
     QueueRunner& run = m_queues[root];
     run.root = root;
@@ -283,6 +339,7 @@ void DaemonServer::queueTick(const QString& root) {
     const QSet<QString> starting = run.starting;
     // Checking items whose checks wait for their permit hold no slot.
     const QSet<QString> waitingChecks = gateWaitingItems(root);
+    const QSet<QString> updating = run.updating;
     struct Next {
         queue::Pick pick;
         queue::Item item;
@@ -290,42 +347,57 @@ void DaemonServer::queueTick(const QString& root) {
         QStringList reports;  // for each of item.after: its report
         QList<queue::Item> deps;
         IntegrationLookups lookups;  // the PRs that say whether a dependency was squashed in
-        bool mergeWaits = false;     // a ready item waits on a merge: the clock looks again
+        bool mergeWaits = false;     // a ready item waits on a merge or a moved branch: the clock looks again
+        bool gitWaits = false;       // on a moved branch
         QString error;
     };
     inBackground(
         this,
-        [root, max, starting, waitingChecks, cache = queueIntegrationCache()]() -> Next {
+        [root, max, starting, waitingChecks, updating, cache = queueIntegrationCache()]() -> Next {
             Next n;
             const QString qdir = queue::queueDir(root);
             QList<queue::Item> items = queue::loadItems(qdir);
             // Being started already: holding a slot, and not to be picked again.
             for (queue::Item& it : items)
                 if (starting.contains(it.id)) it.state = queue::State::Running;
+            // Being updated onto its base: its branch is being rewritten, and
+            // its checks run next. Nothing starts from it, and it takes no slot.
+            for (queue::Item& it : items)
+                if (updating.contains(it.id) && it.state == queue::State::Review) it.state = queue::State::Checking;
             const QString def = defaultBranch(root);
             if (def.isEmpty()) {
                 n.error = QStringLiteral("Can't tell this repository's default branch");
                 return n;
             }
-            // after_mode: merged goes by one commit of the default branch:
-            // what's in it is checked, and the worker starts from it.
-            QString target;
-            if (std::any_of(items.cbegin(), items.cend(), queue::waitsForMerge))
-                target = branchCommit(root, QStringLiteral("refs/heads/") + def);
+            // One commit of the default branch, read first: what's in it is
+            // checked, and a worker on that branch starts from it.
+            const queue::Tip tip = tipsOf(root);
+            const QString target = tip(def);
             QHash<QString, bool> mergedCache;
             n.pick = queue::pickNext(
                 items, max,
                 [&](const QString& b) {
-                    if (!mergedCache.contains(b)) mergedCache.insert(b, merged(root, b, def));
+                    if (!mergedCache.contains(b)) mergedCache.insert(b, merged(root, b, target));
                     return mergedCache.value(b);
                 },
-                def, waitingChecks, landedCheck(root, items, def, target, *cache, false, &n.lookups));
+                def, waitingChecks + updating, landedCheck(root, items, def, target, *cache, false, &n.lookups), tip);
             for (const queue::Item& it : items)
                 if (queue::waitsForMerge(it) && it.id != n.pick.id) n.mergeWaits = true;
+            // Everything it's after is there, so only git holds it (its base
+            // moved, is gone, or waits on a merge).
+            const queue::Lookup byId = [&](const QString& id) -> const queue::Item* {
+                for (const queue::Item& it : items)
+                    if (it.id == id) return &it;
+                return nullptr;
+            };
+            const bool slotFree = queue::slotsHeld(items, waitingChecks + updating) < max;
+            for (const queue::Item& it : items)
+                if (slotFree && it.afterMode != queue::AfterMode::Merged && !it.after.isEmpty() && n.pick.waiting.contains(it.id) &&
+                    queue::depsMet(it, byId))
+                    n.gitWaits = n.mergeWaits = true;
             if (n.pick.id.isEmpty()) return n;
             for (const queue::Item& it : items)
                 if (it.id == n.pick.id) n.item = it;
-            if (queue::waitsForMerge(n.item)) n.pick.base.commit = target;
             for (const QString& d : n.item.after) {
                 for (const queue::Item& it : items)
                     if (it.id == d) n.deps << it;
@@ -339,14 +411,9 @@ void DaemonServer::queueTick(const QString& root) {
             run.ticking = false;
             if (!run.on) return;
             queueIntegrationLookUp(root, n.lookups);
+            run.waitsOnGit = n.gitWaits;
             // Nothing tells Cortland of a merge or a pull.
             if (n.mergeWaits && m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
-            // A merged dependency retried, dropped or accepted again since.
-            const bool depsMoved = queue::waitsForMerge(n.item) &&
-                                   std::any_of(n.deps.cbegin(), n.deps.cend(), [&](const queue::Item& d) {
-                                       const auto now = queue::loadItem(queue::queueDir(root), d.id);
-                                       return !now || now->state != queue::State::Done || now->acceptedCommit != d.acceptedCommit;
-                                   });
             const QString whyBefore = run.why;
             if (!n.error.isEmpty()) {
                 run.why = n.error;
@@ -357,12 +424,14 @@ void DaemonServer::queueTick(const QString& root) {
                     waits << QStringLiteral("%1 %2").arg(it.key(), it.value());
                 waits.sort();
                 if (run.starting.isEmpty()) run.why = waits.join(QStringLiteral("; "));
-            } else if (const auto fresh = queue::loadItem(queue::queueDir(root), n.item.id);
-                       !fresh || fresh->state != queue::State::Ready || fresh->after != n.item.after ||
-                       fresh->afterMode != n.item.afterMode || depsMoved) {
+            } else if (const QString qdir = queue::queueDir(root);
+                       !stillPicked(qdir, n.item) || !depsMoved(qdir, n.item, n.deps).isEmpty() ||
+                       std::any_of(n.deps.cbegin(), n.deps.cend(),
+                                   [&run](const queue::Item& d) { return run.updating.contains(d.id); })) {
                 // Changed since it was picked (a fix marked ready moved in
-                // front of it, or it was dropped): not started; the tick
-                // below picks again.
+                // front of it, it was dropped, or something it's after was
+                // retried, dropped or is being updated): not started; the
+                // tick below picks again.
             } else {
                 run.starting.insert(n.item.id);
                 const queue::Item item = n.item;
@@ -382,7 +451,7 @@ void DaemonServer::queueTick(const QString& root) {
                                              "tab, so nothing starts until one is")
                                   .arg(queueTabTitle(root, queueTabKey(root, item)));
                 } else {
-                    queueStart(root, item, base, branch, packed);
+                    queueStart(root, item, base, branch, packed, n.deps);
                 }
             }
             // The panel's header says why nothing starts.
@@ -516,7 +585,7 @@ QJsonObject DaemonServer::queueWorkerSpawn(const QString& root, const queue::Ite
 }
 
 void DaemonServer::queueStart(const QString& root, const queue::Item& item, const queue::Base& base,
-                              const QString& branch, const QStringList& packedDeps) {
+                              const QString& branch, const QStringList& packedDeps, const QList<queue::Item>& deps) {
     // Each allowed path as queue allow checks it, again now (before its
     // branch is made): the item file may name any (never the whole home, nor
     // /). And what widens how it runs must be what you approved
@@ -539,9 +608,29 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
     }
     struct Prepared {
         QString error;
+        QString moved;         // what it was picked on isn't so any more: not started, picked again
+        bool made = false;     // its branch was made now, at baseCommit
         QStringList identity;  // GIT_AUTHOR_* / GIT_COMMITTER_* from the host's git config
         QString trustLog;      // an agy worker's worktree trust (trustItemWorktree)
         QString baseCommit;    // the commit the branch started from (Item::baseCommit)
+    };
+    // Not started after all: what this launch made goes (only its own
+    // branch, still where it was made), its slot is free, and the runner
+    // picks again from things as they are now.
+    auto standDown = [this, root, id = item.id, branch](const Prepared& p, const QString& why) {
+        qInfo("queue %s: %s isn't started, picked again: %s", qPrintable(root), qPrintable(id), qPrintable(why));
+        inBackground(
+            this,
+            [root, branch, made = p.made, at = p.baseCommit]() {
+                if (!made) return false;
+                worktree::remove(branch, root, false);  // an agy worker's, made ahead; most have none yet
+                return git(root, {QStringLiteral("update-ref"), QStringLiteral("-d"), QStringLiteral("refs/heads/") + branch, at}).ok;
+            },
+            [this, root, id](bool) {
+                m_queues[root].starting.remove(id);
+                queueTick(root);
+                queueChanged(root);
+            });
     };
     // The rest, once the branch is made: deferred while another worker is
     // opening the queue's tab, so it splits beside that one rather than
@@ -549,7 +638,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
     auto launch = std::make_shared<std::function<void(const Prepared&)>>();
     std::weak_ptr<std::function<void(const Prepared&)>> self = launch;
     const QString tab = queueTabKey(root, item);
-    *launch = [this, root, item, base, branch, packedDeps, tab, self](const Prepared& prepared) {
+    *launch = [this, root, item, base, branch, packedDeps, deps, tab, standDown, self](const Prepared& prepared) {
             if (QueueRunner& r = m_queues[root]; r.openingTabs.contains(tab)) {
                 if (auto again = self.lock()) r.tabWaiters[tab] << [again, prepared] { (*again)(prepared); };
                 return;
@@ -558,6 +647,11 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             const QString& gitError = prepared.error;
             QueueRunner& run = m_queues[root];
             const QString qdir = queue::queueDir(root);
+            // The files once more: this may have waited for the queue's tab.
+            QString moved = prepared.moved;
+            if (moved.isEmpty() && !stillPicked(qdir, item)) moved = QStringLiteral("%1 changed while it was starting").arg(item.id);
+            if (moved.isEmpty()) moved = depsMoved(qdir, item, deps);
+            if (!moved.isEmpty()) return standDown(prepared, moved);
             auto giveUp = [&](const QString& why) {
                 run.starting.remove(item.id);
                 run.why = QStringLiteral("%1 couldn't start: %2").arg(item.id, why);
@@ -579,15 +673,15 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             planned.branch = branch;
             planned.base = base.branch;
             planned.baseCommit = prepared.baseCommit;
-            QList<queue::Handoff> deps;
+            QList<queue::Handoff> handoffs;
             for (const QString& p : packedDeps) {
                 const QStringList f = p.split(QChar(0x1f));
-                deps << queue::Handoff{f.value(0), f.value(1), f.value(2), queue::itemPath(qdir, f.value(0)), f.value(3)};
+                handoffs << queue::Handoff{f.value(0), f.value(1), f.value(2), queue::itemPath(qdir, f.value(0)), f.value(3)};
             }
 
             // The item's task, led by the queue.
             taskboard::Task t;
-            t.request = queue::taskRequest(planned, deps);
+            t.request = queue::taskRequest(planned, handoffs);
             t.title = QStringLiteral("Queue %1: %2").arg(item.id, item.title).left(80);
             t.leadPane = kLeadPrefix + root;
             t.queueItem = item.id;  // clients read it, not the title
@@ -623,7 +717,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 spawn[QStringLiteral("split_from")] = splitFrom;
             }
             auto* conn = new IpcConnection(
-                [this, root, item, base, branch, taskId, opensTab, tab, baseCommit = prepared.baseCommit](const QJsonObject& resp) {
+                [this, root, item, base, branch, deps, taskId, opensTab, tab, baseCommit = prepared.baseCommit](const QJsonObject& resp) {
                     QueueRunner& q = m_queues[root];
                     // The tab is open (or failed to): the workers waiting for
                     // it go on, beside this one once its session is here (the
@@ -670,6 +764,15 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                     q.why.clear();
                     queueRecordConversation(pane.value(QStringLiteral("pane_id")).toString());
                     queueWatch(root);  // starts the timeout clock
+                    // Something it builds on retried or dropped as its pane
+                    // opened: stale, as if it had started a moment sooner.
+                    for (const queue::Item& d : deps) {
+                        const auto cur = queue::loadItem(qdir, d.id);
+                        if (cur && cur->state != queue::State::Dropped && cur->task == d.task) continue;
+                        queueMarkStale(root, d.id, item.id);
+                        queueTick(root);
+                        return;
+                    }
                     // A worker that stopped (at a prompt, or its turn over) before
                     // the item was running: what it said then counts now.
                     const QString paneId = pane.value(QStringLiteral("pane_id")).toString();
@@ -686,15 +789,19 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
         };
     // An agy worker: its worktree made now, in the place its spawn would make
     // it (which then reuses it), and trusted for agy there.
+    if (m_queueLaunchHook) m_queueLaunchHook(item.id);
     const bool agy = m_config && agytrust::isAgyCommand(queue::workerArgv(item, m_config->queueWorker()));
     inBackground(
         this,
-        [root, base, branch, agy]() -> Prepared {
+        [root, item, deps, base, branch, agy, cache = queueIntegrationCache()]() -> Prepared {
             Prepared p;
+            p.moved = launchMoved(root, item, base, deps, *cache);
+            if (!p.moved.isEmpty()) return p;
             if (!branchExists(root, branch)) {
-                // Merged mode: the very commit found to have its
-                // dependencies' work, not the branch as it is by now.
-                const Git g = git(root, {QStringLiteral("branch"), branch, base.commit.isEmpty() ? base.branch : base.commit});
+                // The very commit it was picked on and just found again, not
+                // the branch as it is by now.
+                const Git g = git(root, {QStringLiteral("branch"), branch, base.commit});
+                p.made = g.ok;
                 if (!g.ok) p.error = QStringLiteral("git branch failed: %1").arg(g.err.trimmed());
                 // Pinned now: the base is free to move on after this.
                 const Git c = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"),
@@ -791,10 +898,11 @@ void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool
     });
 }
 
-void DaemonServer::queueMarkStale(const QString& root, const QString& id) {
+void DaemonServer::queueMarkStale(const QString& root, const QString& id, const QString& only) {
     const QString qdir = queue::queueDir(root);
     const QList<queue::Item> items = queue::loadItems(qdir);
     for (const QString& sid : queue::staleAfter(items, id)) {
+        if (!only.isEmpty() && sid != only) continue;
         auto it = queue::loadItem(qdir, sid);
         if (!it) continue;
         if (!queue::apply(*it, queue::Event::DependencyChanged, nullptr,
@@ -1191,7 +1299,7 @@ void DaemonServer::queueCheckLimits() {
         queueSweepGoneWorkers(root);
         queueSweepGoneReviewers(root);
         for (queue::Item& it : queue::loadItems(queue::queueDir(root))) {
-            if (r->on && queue::waitsForMerge(it)) {
+            if (r->on && (queue::waitsForMerge(it) || (r->waitsOnGit && it.state == queue::State::Ready))) {
                 anyRunning = true;
                 if (nowUtc.toMSecsSinceEpoch() - r->mergeTickMs >= kMergeTickEveryMs) {
                     r->mergeTickMs = nowUtc.toMSecsSinceEpoch();

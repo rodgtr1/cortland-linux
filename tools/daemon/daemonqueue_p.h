@@ -188,6 +188,8 @@ QHash<QString, QJsonObject> overlapViews(const QString& root, const QList<queue:
                                          const QJsonArray& views, const queue::IsMerged& isMerged, IntegrationCache& cache);
 // The commit of a full ref name ("refs/heads/main"); empty when there's none.
 QString branchCommit(const QString& root, const QString& ref);
+// A local branch's commit (queue::Tip), each asked of git once.
+queue::Tip tipsOf(const QString& root);
 void queueTrust(const QString& root, const queue::Item& item);
 
 }  // namespace daemonqueue

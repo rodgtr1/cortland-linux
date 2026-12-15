@@ -369,6 +369,8 @@ struct Landing {
     QString why;
 };
 using Landed = std::function<Landing(const Item& dependency)>;
+// The commit a branch is at now; empty when there's no such branch.
+using Tip = std::function<QString(const QString& branch)>;
 
 // Dependency rule: accept mode needs every item it's after done; checks mode
 // needs each done or in review with passing checks; merged mode needs each
@@ -387,10 +389,23 @@ QStringList dependencyCycle(const Item& item, const Lookup& lookup);
 struct Base {
     enum Kind { Default, Dependency, Wait } kind = Default;
     QString branch;  // what to start from (empty when waiting)
-    QString commit;  // merged mode: the commit of `branch` proved to have the work (cortlandd pins it)
+    QString commit;  // the commit of `branch` it was decided on, which the worker starts from (cortlandd pins it)
     QString waitReason;
 };
 Base decideBase(const Item& item, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch);
+
+// A ready item could start now (slots aside): its dependencies are met and
+// its base is decided. Else `why` says what it waits for. With `tip` the base
+// is pinned to its branch's commit, and a done dependency it would build on
+// must still be at its accepted commit: commits added or rewritten since were
+// never accepted, and Open PR refuses them for the same reason.
+bool canStart(const Item& item, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch,
+              const Landed& landed, const Tip& tip, Base* base = nullptr, QString* why = nullptr);
+
+// Whether a dependency is still the one an item was picked on: the same run
+// and report, on the same base, accepted at the same commit (or accepted
+// since, when the item didn't wait for that).
+bool sameRevision(const Item& picked, const Item& now);
 
 // A ready item in merged mode with something to wait on: what it waits for
 // (a merge, a pull) happens outside Cortland.
@@ -419,7 +434,7 @@ struct Pick {
 // nothing to do until they run, and the next item's worker can get on
 // meanwhile. Once its checks start it holds one again.
 Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch,
-              const QSet<QString>& waitingChecks = {}, const Landed& landed = {});
+              const QSet<QString>& waitingChecks = {}, const Landed& landed = {}, const Tip& tip = {});
 // The items holding a slot, as pickNext counts them.
 int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks = {});
 // Pick-next's rule for every ready item, slots aside: why each one that
@@ -427,7 +442,7 @@ int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks = {})
 // item not in it would start if the runner were on with a free slot: what a
 // paused runner holds back.
 QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged& isMerged,
-                                        const QString& defaultBranch, const Landed& landed = {});
+                                        const QString& defaultBranch, const Landed& landed = {}, const Tip& tip = {});
 
 // Stale rule: the ids of items after `depId` that have started, which a
 // retry or drop of `depId` leaves stale.

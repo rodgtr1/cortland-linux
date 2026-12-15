@@ -120,6 +120,16 @@ QString branchCommit(const QString& root, const QString& ref) {
     return g.ok ? g.out.trimmed() : QString();
 }
 
+queue::Tip tipsOf(const QString& root) {
+    auto known = std::make_shared<QHash<QString, QString>>();
+    return [root, known](const QString& branch) {
+        // "HEAD": the main checkout is on no branch (defaultBranch).
+        if (!known->contains(branch))
+            known->insert(branch, branchCommit(root, branch == QLatin1String("HEAD") ? branch : QStringLiteral("refs/heads/") + branch));
+        return known->value(branch);
+    };
+}
+
 queue::Landed landedCheck(const QString& root, const QList<queue::Item>& items, const QString& def, const QString& target,
                           IntegrationCache& cache, bool refresh, IntegrationLookups* next) {
     auto known = std::make_shared<QHash<QString, queue::Landing>>();

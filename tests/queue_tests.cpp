@@ -971,6 +971,51 @@ private slots:
         QVERIFY(!p.waiting.contains("qgggg"));  // never looked at: qffff came first
     }
 
+    // The base is pinned to the commit it was decided on; a prerequisite's
+    // branch that isn't at its accepted commit any more holds only what would
+    // build on it.
+    void pickNext_pinsTheBaseAndItsAcceptedCommit() {
+        QList<Item> items{make("qaaaa", State::Done, {}, "queue/a"), make("qbbbb", State::Ready, {"qaaaa"}), make("qcccc", State::Ready)};
+        for (int i = 0; i < items.size(); ++i) items[i].order = i;
+        items[0].acceptedCommit = "a1a1a1a1a1";
+        QHash<QString, QString> at{{"main", "m1"}, {"queue/a", "a1a1a1a1a1"}};
+        const Tip tip = [&](const QString& b) { return at.value(b); };
+        bool merged = false;
+        const IsMerged isMerged = [&](const QString&) { return merged; };
+        auto pick = [&] { return pickNext(items, 2, isMerged, "main", {}, {}, tip); };
+        QCOMPARE(pick().id, QStringLiteral("qbbbb"));
+        QCOMPARE(pick().base.commit, QStringLiteral("a1a1a1a1a1"));
+
+        at["queue/a"] = "b2b2b2b2b2";
+        QCOMPARE(pick().id, QStringLiteral("qcccc"));
+        QCOMPARE(pick().base.commit, QStringLiteral("m1"));
+        QVERIFY2(pick().waiting.value("qbbbb").startsWith("queue/a moved since qaaaa was accepted (accepted a1a1a1a, at b2b2b2b now)"),
+                 qPrintable(pick().waiting.value("qbbbb")));
+        QCOMPARE(readyButWaiting(items, isMerged, "main", {}, tip).keys(), QStringList{"qbbbb"});
+        // Not built on once it's merged, nor known for work accepted before commits were kept.
+        merged = true;
+        QCOMPARE(pick().base.commit, QStringLiteral("m1"));
+        merged = false;
+        items[0].acceptedCommit.clear();
+        QCOMPARE(pick().base.commit, QStringLiteral("b2b2b2b2b2"));
+        at.remove("queue/a");
+        QCOMPARE(pick().waiting.value("qbbbb"), QStringLiteral("the branch queue/a it would start from is gone"));
+
+        // The same revision: the same run, report and accept.
+        items[0].acceptedCommit = "a1a1a1a1a1";
+        Item now = items[0];
+        QVERIFY(sameRevision(items[0], now));
+        now.acceptedCommit = "b2b2b2b2b2";
+        QVERIFY(!sameRevision(items[0], now));
+        now = items[0];
+        now.task = "tother";
+        QVERIFY(!sameRevision(items[0], now));
+        Item review = items[0];  // picked on its checks, accepted since
+        review.state = State::Review;
+        review.acceptedCommit.clear();
+        QVERIFY(sameRevision(review, items[0]));
+    }
+
     // What a paused runner holds back (the panel's "N ready items won't
     // start"): pick-next's rule for every ready item, slots aside.
     void readyButWaiting_countsOnlyWhatWouldStart() {

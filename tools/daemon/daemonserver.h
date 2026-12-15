@@ -260,6 +260,11 @@ public:
         if (on) m_queues[root].openingTabs.insert(tab);
         else queueTabOpened(root, tab, QString());
     }
+    // Runs on the event loop once an item is claimed, before its launch looks
+    // again at what it was picked on (queueStart).
+    void setQueueLaunchHookForTest(std::function<void(const QString& item)> hook) { m_queueLaunchHook = std::move(hook); }
+    // How long an integration operation waits for its branch.
+    void setRefWaitForTest(qint64 ms) { m_refGate.setMaxWaitMs(ms); }
     void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
     bool paneLiveForTest(const QString& paneId) const {
         const DaemonSession* s = findSessionByPaneId(paneId);
@@ -540,6 +545,7 @@ private:
         QHash<QString, int> reports;   // the worker's reports, by item: one since a snapshot makes it stale
         QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
         bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
+        bool waitsOnGit = false;  // a ready item waits on a branch only git changes: the clock looks again
         qint64 mergeTickMs = 0;  // when the clock last ticked it for items waiting on a merge (queueCheckLimits)
         qint64 prunedMs = 0;  // when [queue] retain_days last pruned its finished runs (queuePrune)
         QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
@@ -685,8 +691,11 @@ private:
     void queueMessaged(const QString& paneId);
     void queueTick(const QString& root);
     void queueConfigChanged();
+    // `deps`: the items it's after, as it was picked on them. Looked at again
+    // before its branch is made and before its pane opens; moved, it isn't
+    // started and the runner picks again.
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
-                    const QStringList& handoffReports);
+                    const QStringList& handoffReports, const QList<queue::Item>& deps);
     void queueRunChecks(const QString& root, const QString& id);
     // The checks' result for the report `reported`, taken: published, kept
     // as an attempt, and to review or back to the worker. `base`: how its
@@ -725,7 +734,8 @@ private:
     // not in the item). Saves the item.
     void queueEndRun(const QString& root, const queue::Item& run, bool removeWorktree, bool force);
     // Items started on `id`'s work go stale (it was retried or dropped).
-    void queueMarkStale(const QString& root, const QString& id);
+    // `only`: just that one of them.
+    void queueMarkStale(const QString& root, const QString& id, const QString& only = {});
     // Accept and send back, as you (queue_accept, queue_send_back) or the
     // reviewer (its verdict, as far as [queue] review lets it): the item is
     // saved, its task logged, and the worker's run ended or messaged. Empty
@@ -759,6 +769,9 @@ private:
     // only this cortlandd knows: the runner starting it (its launch has won),
     // or anything of a run of it still live (checks, a review, a task).
     QString queueUnreadyError(const QString& root, const queue::Item& item) const;
+    // Why `item`'s branch can't be rewritten: an item started on it, or is
+    // starting after it. Empty when none.
+    QString queueBuiltOnError(const QString& root, const queue::Item& item) const;
     QString queueUnreadyLiveError(const QString& root, const QString& id) const;
     // An item's task, as the queue left it: this cortlandd's, else read back
     // from its task file in `root`'s tasks folder (it started before a
@@ -948,6 +961,40 @@ private:
     // queue_status's heavy_checks: the permit's use for root's repository.
     QJsonObject gateStatus(const QString& queueRoot) const;
     queue::CheckGate m_gate;
+
+    // --- One integration operation per branch (daemongate.cpp) ---
+    // Open PR, Push to PR and Update onto its base each change one branch
+    // (origin's copy of it, or this repository's). Whichever client asks, one
+    // at a time per repository and branch; another branch doesn't wait for it.
+    // The rest wait in line as callbacks (no thread, no runner slot), by the
+    // rules of the heavy checks' permits. Held by a RefHold: let go when the
+    // last copy goes, however the operation ended. In memory only, so a
+    // restart holds nothing.
+    struct RefHold {
+        QPointer<DaemonServer> server;
+        quint64 ticket = 0;
+        QString branch;
+        ~RefHold() { if (server) server->refLeave(ticket); }
+    };
+    using RefHeld = std::shared_ptr<RefHold>;
+    struct RefWaiter {
+        std::function<bool()> alive;  // its client is still there
+        std::function<void(const RefHeld& held, const QString& error)> go;
+    };
+    // `go` is called once, later, on the event loop: with the hold, or with
+    // none and why (it waited too long). Never, when `alive` says no by then.
+    void refEnter(const QString& root, const QString& branch, const QString& label, std::function<bool()> alive,
+                  std::function<void(const RefHeld& held, const QString& error)> go);
+    void refLeave(quint64 ticket);
+    void refGranted(const QList<quint64>& tickets);
+    void refArm();
+    // queue_status's integrating: who holds and who waits, by branch.
+    QJsonArray refStatus(const QString& root) const;
+    static constexpr qint64 kRefWaitMs = 10 * 60 * 1000;
+    queue::CheckGate m_refGate{1, kRefWaitMs};
+    QHash<quint64, RefWaiter> m_refWaiters;
+    quint64 m_refAsked = 0;
+    QTimer* m_refClock = nullptr;
     QHash<quint64, GateTicket> m_gateTickets;
     QTimer* m_gateClock = nullptr;
     // Nothing is running or waiting to run. (A failure waiting to be delivered
@@ -1125,6 +1172,7 @@ private:
     QSet<QString> m_dirtyTasks;
     int m_taskFileWrites = 0;
     int m_queueSnapDelayMs = 0;
+    std::function<void(const QString&)> m_queueLaunchHook;
     int m_queueReviewSnaps = 0;
     QString m_lastError;
 };

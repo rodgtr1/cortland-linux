@@ -272,6 +272,26 @@ things: when it starts, and what branch it starts from.
   panel. Combining branches automatically would mean resolving conflicts
   with nobody watching, so v1 doesn't do it.
 
+- A dependency's branch that isn't at its accepted commit any more (commits
+  added, or rewritten): the item waits and says so, as Open PR refuses that
+  branch. Move it back (`git branch -f`), or put the new commits in a fix
+  item and accept that. The same for a branch that's gone.
+
+**Before it starts** (the launch boundary). An item is picked on its
+dependencies and its base as they were then, the base pinned to one commit.
+`cortlandd` looks at them again just before it makes the item's branch, and at
+the queue's files once more before the worker's pane opens (it may have
+waited for its tab): each dependency must be the same run, report and
+accepted commit, still meet `after_mode`, and the base must be the same
+branch at the same commit. Anything that moved: nothing starts, a branch this
+launch had made is removed, the slot is free, and the runner picks again from
+how things are now (so a newer base or a newly accepted commit is what the
+worker gets). The branch is made at the pinned commit, never at wherever the
+branch is by then. A dependency retried or dropped while the pane was opening
+leaves the item `stale`, as one that had started. While the runner is on, an
+item that waits on a moved branch, or for one of two branches to be merged,
+is looked at again every 10 seconds or so.
+
 **Waiting for the merge** (`after_mode: merged`, `queue::landing`). What
 counts is the commit you accepted (`accepted_commit`), never a branch's name
 or its latest commit, and *your* copy of the default branch, as that's what
@@ -526,6 +546,28 @@ commits would otherwise show up again in this PR. It never falls back to
 the default branch on its own: a PR onto main from a branch that carries an
 unmerged stack's work would duplicate that stack's PR. When `gh` still
 fails, the card shows its first meaningful line, not GraphQL's whole list.
+
+**One at a time per branch.** Open PR, Push to PR and Update onto its base
+each change one branch: the PR's head on origin, or the item's branch here.
+`cortlandd` runs one of them at a time per repository and branch, whichever
+window or command asked (`refEnter`, the heavy checks' gate with a line per
+branch). The next waits its turn, then reads the files and origin again, so
+the second of two Open PRs finds the first one's PR and creates none. Other
+branches don't wait, and a wait holds no runner slot. It ends when the one
+before it ends, however that went; after 10 minutes it gives up with nothing
+done. A client that's gone by its turn is skipped. The line is in memory: a
+restart of `cortlandd` holds nothing, and the checks above (the lease, the
+commits you were shown) still guard against a push that outlived it.
+`queue_status` lists them (`integrating`). While an item is updated onto its
+base, nothing starts from its branch, and accept, send back and retry say to
+wait; an item starting after it refuses the update. Two PRs onto the same
+base don't wait for each other: opening a PR doesn't change its base.
+
+The Changes panel's merge into the main checkout also goes one at a time per
+repository, across windows, by a lock file in the git folder
+(`cortland-merge.lock`, free again if its holder dies); a second merge waits
+up to a minute. A repository on another host has no such lock. A failed merge
+aborts only itself, never one somebody else has going there.
 
 **A loose item gets one too.** An item in no stack, once accepted with a
 branch, gets the same card as a stack of one, **Ready for PR**: its title,

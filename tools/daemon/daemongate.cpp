@@ -283,4 +283,76 @@ QJsonObject DaemonServer::gateStatus(const QString& queueRoot) const {
             {QStringLiteral("tickets"), tickets}};
 }
 
+// --- One integration operation per branch -----------------------------------------
+
+namespace {
+QString refKey(const QString& root, const QString& branch) {
+    return queue::repositoryIdentity(root) + QLatin1Char('\n') + branch;
+}
+}  // namespace
+
+void DaemonServer::refEnter(const QString& root, const QString& branch, const QString& label, std::function<bool()> alive,
+                            std::function<void(const RefHeld&, const QString&)> go) {
+    // A ticket each: two requests never share one, as checks of one worktree do.
+    const queue::CheckGate::Enter e = m_refGate.enter(refKey(root, branch), QString::number(++m_refAsked), label, false, nowMs());
+    m_refWaiters.insert(e.ticket, {std::move(alive), std::move(go)});
+    if (e.granted) return refGranted({e.ticket});
+    qInfo("cortlandd: %s waits: another operation on %s is going on", qPrintable(label), qPrintable(branch));
+    refArm();
+}
+
+void DaemonServer::refGranted(const QList<quint64>& tickets) {
+    // Later, never inside the caller: that may be a hold's destructor.
+    for (quint64 id : tickets) {
+        QTimer::singleShot(0, this, [this, id] {
+            const auto tk = m_refGate.ticket(id);
+            if (!tk) return;
+            const RefWaiter w = m_refWaiters.take(id);
+            const RefHeld held(new RefHold{this, id, tk->repo.section(QLatin1Char('\n'), 1)});
+            if (w.go && (!w.alive || w.alive())) w.go(held, {});
+        });
+    }
+}
+
+void DaemonServer::refLeave(quint64 ticket) {
+    refGranted(m_refGate.leave(ticket, nowMs()));
+    refArm();
+}
+
+void DaemonServer::refArm() {
+    if (!m_refClock) {
+        m_refClock = new QTimer(this);
+        m_refClock->setSingleShot(true);
+        connect(m_refClock, &QTimer::timeout, this, [this] {
+            QList<quint64> expired;
+            const QList<quint64> granted = m_refGate.expire(nowMs(), &expired);
+            for (quint64 id : std::as_const(expired)) {
+                const RefWaiter w = m_refWaiters.take(id);
+                if (w.go && (!w.alive || w.alive()))
+                    w.go({}, QStringLiteral("Another operation on the same branch is still going on: nothing was done. "
+                                            "Try again once it's finished."));
+            }
+            refGranted(granted);
+            refArm();
+        });
+    }
+    const qint64 at = m_refGate.nextDeadline();
+    if (at < 0) return m_refClock->stop();
+    m_refClock->start(int(qBound<qint64>(0, at - nowMs() + 5, 24LL * 3600 * 1000)));
+}
+
+QJsonArray DaemonServer::refStatus(const QString& root) const {
+    const QString prefix = refKey(root, {});
+    QJsonArray out;
+    for (const QString& key : m_refGate.repos()) {
+        if (!key.startsWith(prefix)) continue;
+        for (const queue::CheckGate::Ticket& tk : m_refGate.tickets(key))
+            out << QJsonObject{{QStringLiteral("branch"), key.mid(prefix.size())},
+                               {QStringLiteral("label"), tk.label},
+                               {QStringLiteral("state"), tk.granted() ? QStringLiteral("running") : QStringLiteral("waiting")},
+                               {QStringLiteral("waited_ms"), (tk.granted() ? tk.grantedMs : nowMs()) - tk.askedMs}};
+    }
+    return out;
+}
+
 }  // namespace cortlandd
