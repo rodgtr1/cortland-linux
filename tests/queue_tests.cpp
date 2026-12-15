@@ -2750,6 +2750,98 @@ private slots:
         QVERIFY(panelView(allDone, stacks, now)["tracks"].toArray().isEmpty());
     }
 
+    // A loose item's fixes hang off it, each exactly once: flat, in display
+    // order, with how deep each is; none is a loose entry of its own.
+    void panelView_looseFixesUnderTheirParent() {
+        auto item = [](const char* id, const char* state, const char* fixOf = "", const QStringList& fixes = {}) {
+            QJsonObject o{{"id", id}, {"title", QString("Title ") + id}, {"state", state}};
+            if (*fixOf) o["fix_of"] = fixOf;
+            if (!fixes.isEmpty()) o["fixes"] = QJsonArray::fromStringList(fixes);  // as queue_list gives it: ids
+            if (QString(state) == "done" || QString(state) == "dropped") o["finished"] = "2026-12-01T10:00:00Z";
+            return o;
+        };
+        auto ids = [](const QJsonArray& a) {
+            QStringList out;
+            for (const QJsonValue& v : a) out << v.toObject()["id"].toString();
+            return out;
+        };
+        // "id:depth" of an entry's fixes.
+        auto under = [](const QJsonValue& entry) {
+            QStringList out;
+            for (const QJsonValue& v : entry.toObject()["fixes"].toArray())
+                out << QString("%1:%2").arg(v.toObject()["id"].toString()).arg(v.toObject()["depth"].toInt());
+            return out;
+        };
+
+        // As qvysu and its draft fix q3tfu were: four loose items and the fix.
+        QJsonArray items{item("qaaaa", "running"), item("qvysu", "review", "", {"q3tfu"}), item("qbbbb", "ready"),
+                         item("qcccc", "draft"), item("q3tfu", "draft", "qvysu")};
+        QJsonObject v = panelView(items, {}, 0);
+        QJsonArray loose = v["loose"].toArray();
+        QCOMPARE(ids(loose), QStringList({"qaaaa", "qvysu", "qbbbb", "qcccc"}));
+        QCOMPARE(under(loose[1]), QStringList{"q3tfu:1"});
+        const QJsonObject fix = loose[1].toObject()["fixes"].toArray()[0].toObject();
+        QCOMPARE(fix["title"].toString(), QStringLiteral("Title q3tfu"));
+        QCOMPARE(fix["state"].toString(), QStringLiteral("draft"));
+        QCOMPARE(fix["role"].toString(), QStringLiteral("draft"));
+        QCOMPARE(fix["dot"].toString(), QStringLiteral("dashed"));
+        QVERIFY(under(loose[0]).isEmpty());
+        QCOMPARE(v["counts"].toObject()["open"].toInt(), 5);  // each item, fixes too
+        // Dragged as one: the item's id, with its fixes' after it.
+        const QJsonObject unit = v["units"].toArray()[1].toObject();
+        QCOMPARE(unit["item"].toString(), QStringLiteral("qvysu"));
+        QCOMPARE(unit["items"].toArray(), (QJsonArray{"qvysu", "q3tfu"}));
+        QCOMPARE(v["units"].toArray().size(), 4);
+
+        // Accepted, it stays as context while its fix is open, and isn't in
+        // Past runs meanwhile; once both are over, both are, once each.
+        items[1] = item("qvysu", "done", "", {"q3tfu"});
+        v = panelView(items, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList({"qaaaa", "qvysu", "qbbbb", "qcccc"}));
+        QCOMPARE(v["loose"].toArray()[1].toObject()["role"].toString(), QStringLiteral("done"));
+        QVERIFY(v["past"].toArray().isEmpty());
+        QCOMPARE(v["counts"].toObject()["past"].toInt(), 0);
+        QCOMPARE(v["counts"].toObject()["open"].toInt(), 4);
+        items[4] = item("q3tfu", "done", "qvysu");
+        v = panelView(items, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList({"qaaaa", "qbbbb", "qcccc"}));
+        QStringList past = ids(v["past"].toArray());
+        past.sort();
+        QCOMPARE(past, QStringList({"q3tfu", "qvysu"}));
+
+        // Several and nested, an accepted one between included: each right
+        // after what it fixes. Even when a fix comes first in panel order.
+        items = {item("qn111", "running", "qf111"), item("qroot", "done", "", {"qf111", "qf222", "qf333"}),
+                 item("qf111", "done", "qroot", {"qn111"}), item("qf222", "ready", "qroot"),
+                 item("qf333", "dropped", "qroot"), item("qn222", "draft", "qn111")};
+        v = panelView(items, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList{"qroot"});
+        QCOMPARE(under(v["loose"].toArray()[0]), QStringList({"qf111:1", "qn111:2", "qn222:3", "qf222:1"}));
+        QCOMPARE(v["units"].toArray()[0].toObject()["items"].toArray(), (QJsonArray{"qroot", "qf111", "qn111", "qn222", "qf222"}));
+        QCOMPARE(ids(v["past"].toArray()), QStringList{"qf333"});  // a dropped one is over at once
+
+        // Only dropped fixes: no fix to draw (the item's own list of ids isn't one).
+        v = panelView({item("qroot", "ready", "", {"qf333"}), item("qf333", "dropped", "qroot")}, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList{"qroot"});
+        QVERIFY(v["loose"].toArray()[0].toObject()["fixes"].toArray().isEmpty());
+
+        // Orphans show on their own: the owner gone, dropped or in a stack.
+        QJsonObject phase = item("qphas", "running");
+        phase["stack"] = "sone1";
+        v = panelView({item("qgone", "draft", "qzzzz"), item("qdrop", "dropped"), item("qkid1", "ready", "qdrop"), phase,
+                       item("qkid2", "draft", "qphas")},
+                      {QJsonObject{{"id", "sone1"}, {"title", "S"}, {"items", QJsonArray{"qphas"}}}}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList({"qgone", "qkid1", "qkid2"}));
+        QCOMPARE(ids(v["past"].toArray()), QStringList{"qdrop"});
+
+        // Hand edited into a circle: still each once, never lost.
+        v = panelView({item("qkid3", "draft", "qcir2"), item("qcir1", "draft", "qcir2"), item("qcir2", "ready", "qcir1"),
+                       item("qself", "draft", "qself")}, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList({"qcir1", "qself"}));
+        QCOMPARE(under(v["loose"].toArray()[0]), QStringList({"qcir2:1", "qkid3:2"}));
+        QVERIFY(under(v["loose"].toArray()[1]).isEmpty());
+    }
+
     void shortWorkerAndElapsed() {
         QCOMPARE(shortWorker(QStringLiteral("claude --model opus")), QStringLiteral("opus"));
         QCOMPARE(shortWorker(QStringLiteral("codex -m gpt-6-sol")), QStringLiteral("gpt-6-sol"));

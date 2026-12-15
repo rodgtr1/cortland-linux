@@ -3608,16 +3608,70 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     for (const QJsonValue& v : needs)
         if (v.toObject().value(QStringLiteral("kind")).toString() == QLatin1String("Unsent")) sortedNeeds << v;
 
+    // Loose items as trees: a fix hangs off the loose item it fixes (itself
+    // a fix or not). One whose owner is gone, dropped or in a stack stands
+    // on its own, so it's never lost with it.
+    auto looseOwner = [&](const QString& id) -> QString {
+        const QJsonObject o = byId.value(id);
+        const QString f = str(o, "fix_of");
+        const QJsonObject owner = byId.value(f);
+        if (f.isEmpty() || owner.isEmpty() || !str(o, "stack").isEmpty() || !str(owner, "stack").isEmpty() ||
+            str(o, "state") == QLatin1String("dropped") || str(owner, "state") == QLatin1String("dropped"))
+            return {};
+        return f;
+    };
+    QHash<QString, QStringList> looseFixesOf;  // owner → its own fixes, in panel order
+    for (const QString& id : order)
+        if (const QString f = looseOwner(id); !f.isEmpty()) looseFixesOf[f] << id;
+    // Items (hand edited) that fix each other have no top: the first one is.
+    auto fixesItself = [&](const QString& id) {
+        QSet<QString> seen;
+        for (QString at = looseOwner(id); !at.isEmpty() && !seen.contains(at); at = looseOwner(at)) {
+            if (at == id) return true;
+            seen.insert(at);
+        }
+        return false;
+    };
+    QSet<QString> placedLoose;  // drawn under Loose items: not in Past runs too
+
     QJsonArray tracks, loose, units;
     QSet<QString> seenStacks;
     for (const QString& id : order) {
         const QJsonObject o = byId.value(id);
         const QString sid = str(o, "stack");
         if (sid.isEmpty()) {
-            const QString st = str(o, "state");
-            if (st == QLatin1String("done") || st == QLatin1String("dropped")) continue;
-            loose << station(id);
-            units << QJsonObject{{QStringLiteral("item"), id}};
+            if (placedLoose.contains(id) || (!looseOwner(id).isEmpty() && !fixesItself(id))) continue;
+            // The item, then each fix right after what it fixes, with how
+            // deep it hangs (1: a fix of the item, 2: a fix of that, …).
+            QList<std::pair<QString, int>> tree, todo{{id, 0}};
+            QSet<QString> inTree;
+            bool anyOpen = false;
+            while (!todo.isEmpty()) {
+                const auto [at, depth] = todo.takeLast();
+                if (inTree.contains(at)) continue;
+                inTree.insert(at);
+                tree << std::pair(at, depth);
+                const QString st = str(byId.value(at), "state");
+                if (st != QLatin1String("done") && st != QLatin1String("dropped")) anyOpen = true;
+                const QStringList its = looseFixesOf.value(at);
+                for (auto f = its.crbegin(); f != its.crend(); ++f) todo << std::pair(*f, depth + 1);
+            }
+            // Accepted, it stays as context while any fix under it is open.
+            if (!anyOpen) continue;
+            placedLoose.unite(inTree);
+            QJsonArray fixes;
+            QStringList ids;
+            for (const auto& [at, depth] : std::as_const(tree)) {
+                ids << at;
+                if (depth == 0) continue;
+                QJsonObject f = station(at);
+                f[QStringLiteral("depth")] = depth;
+                fixes << f;
+            }
+            QJsonObject s = station(id);
+            s[QStringLiteral("fixes")] = fixes;  // stations, not the item's own list of ids
+            loose << s;
+            units << QJsonObject{{QStringLiteral("item"), id}, {QStringLiteral("items"), QJsonArray::fromStringList(ids)}};
             continue;
         }
         if (seenStacks.contains(sid)) continue;
@@ -3692,7 +3746,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         const QJsonObject o = byId.value(id);
         const QString sid = str(o, "stack");
         if (sid.isEmpty()) {
-            if (!over(o)) continue;
+            if (!over(o) || placedLoose.contains(id)) continue;
             past << QJsonObject{{QStringLiteral("kind"), QStringLiteral("item")},
                                 {QStringLiteral("id"), id},
                                 {QStringLiteral("title"), str(o, "title")},

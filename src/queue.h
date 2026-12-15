@@ -922,18 +922,24 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           `drafts` [{id, title, fix_of, reason, from_review, station}], each to
 //           Mark ready or drop; counts.stack_held is how many drafts that is
 //   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
-//   loose:  items in no stack, not done or dropped, as stations
-//   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
+//   loose:  items in no stack, as stations. A fix of one isn't an entry of its
+//           own: it's in that item's `fixes`, a flat list in display order (each
+//           right after what it fixes) of stations with `depth` (1: a fix of the
+//           item, 2: a fix of that fix, …). An item shows while it or any fix
+//           under it is open; a fix whose owner is missing, dropped or in a
+//           stack is an entry itself
+//   units:  the draggable rows in display order, [{stack, items: [ids]} |
+//           {item, items: [it, then its fixes]}]
 //           An item the agent is reviewing (agent_review: reviewing) isn't one: it
 //           isn't yours until its verdict lands, so it counts as `reviewing` instead.
-//   past:   finished runs (finishedIds), newest first:
+//   past:   finished runs (finishedIds; not a done item still under `loose`), newest first:
 //           {kind: "stack", stack, title, finished, done, dropped, total, branch, pr, stations}
 //           (each phase a station, dropped ones too, with its fixes) or
 //           {kind: "item", id, title, finished, branch, pr, stations: [its station]}
 //   counts: {review, reviewing, blocked, stale, running, open, stack_ready, stack_held, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
-// a stack's stations carry their fix items as `fixes`. `nowMs` is for a
+// a stack's and a loose item's stations carry their fix items as `fixes`. `nowMs` is for a
 // running item's elapsed time.
 // `runnerOn` false: a ready item with nothing else to wait for says "Waiting
 // for the runner"; counts.startable is how many ready items would start now

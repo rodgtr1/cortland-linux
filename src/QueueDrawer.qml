@@ -390,8 +390,10 @@ Rectangle {
                     label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false
                 }
                 Field {
-                    visible: (drawer.it.fixes || []).length > 0
-                    label: qsTr("Fixes"); value: (drawer.it.fixes || []).map(f => f.id || f).join(", ")
+                    // Its own: a loose item's `fixes` also hold the fixes of those.
+                    readonly property var own: (drawer.it.fixes || []).filter(f => !(f.depth > 1))
+                    visible: own.length > 0
+                    label: qsTr("Fixes"); value: own.map(f => f.id || f).join(", ")
                 }
                 Field {
                     objectName: "queueDrawerUncommitted"
