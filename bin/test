@@ -52,7 +52,7 @@ find "$ROOT/build" -name '*.o' -empty -delete
 inputs() {
     find "$ROOT/tests/fixtures" -type f 2>/dev/null | sort | xargs cat 2>/dev/null
     if [ "$1" = daemon ]; then
-        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl; do
+        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl "$ROOT"/bin/build-id; do
             [ -f "$f" ] && cat "$f"
         done
     fi
@@ -70,7 +70,9 @@ run() {  # suite dir pro binary
         return
     fi
     rm -f .last-pass
-    "./$bin"
+    # Without the lock (fd 9): this script holds it while the suite runs, but a
+    # process a killed suite leaves behind must not keep it.
+    "./$bin" 9>&-
     echo "$stamp" > .last-pass
 }
 

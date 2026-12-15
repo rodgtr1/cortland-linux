@@ -59,6 +59,15 @@ QString statusName(Status status);
 // 64 characters, starting with a letter or digit); `fallback` otherwise.
 QString safeToken(const QString& value, const QString& fallback = QStringLiteral("unrecognized"));
 
+// A build id for the report: a safeToken() that starts with a version, as every
+// id from bin/build-id does. A key or a name is a plain token too, and the id
+// can come from the environment or another process.
+QString safeBuildId(const QString& value);
+
+// How this copy was installed: "appimage", "package" (in /usr/bin) or "build"
+// (a build directory or a copy made by hand).
+QString installKind(bool portable, const QString& appDirectory);
+
 // The whole command: runs, prints to stdout, returns the exit code. Needs a
 // QCoreApplication (no display).
 int runCommand();

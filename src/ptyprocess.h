@@ -81,7 +81,8 @@ public:
     void setReplaceEnvironment(bool on) { m_replaceEnv = on; }
     bool replaceEnvironment() const { return m_replaceEnv; }
     int fd() const { return m_fd; }
-    // The foreground process group's working directory, from /proc.
+    // The foreground process group's working directory, from /proc; the one
+    // start() was given until the child has changed into it.
     QString foregroundWorkingDirectory() const override;
     QString foregroundProcessName() const override;
     pid_t foregroundPgrp() const override;
@@ -100,6 +101,10 @@ private:
     QByteArray m_outbox;
     qsizetype m_outboxOffset = 0;
     int m_pidfd = -1;
+    // Until the child has changed into its folder, /proc shows this process's.
+    // The child marks this eventfd once it has; closed when that's seen.
+    mutable int m_inFolderFd = -1;
+    QString m_startFolder;
     bool m_scoped = false;
     bool m_replaceEnv = false;
     bool m_exited = false;

@@ -1,3 +1,4 @@
+#include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -50,6 +51,7 @@
 #include "gitwatch.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
+#include "ptyprocess.h"
 #include "remotemux.h"
 #include "shellintegration.h"
 #include "remoteinstaller.h"
@@ -11428,7 +11430,7 @@ private slots:
                 QVERIFY2(it.leadNote.contains(QStringLiteral("couldn't confirm the question to the lead was sent")),
                          qPrintable(it.leadNote));
                 QVERIFY2(it.unsentNote.contains(QStringLiteral("input box")), qPrintable(it.unsentNote));
-                QVERIFY(m.r.needsYou(id));
+                QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(id), 5000);  // the event follows the saved item
                 QCOMPARE(m.raw(QStringLiteral("lead")).count('\r'), 1);  // one Enter, never another
                 QCOMPARE(m.r.show(id).value(QStringLiteral("unsent_pane")).toString(), lead);
                 // Not from an agent's pane; from you, it clears.
@@ -13562,6 +13564,26 @@ private slots:
         DaemonPty::killAllSessions(rig.sock);
     }
 
+    // A pane's folder is its own from the moment it starts: until the forked
+    // child has changed into it, /proc still shows this process's folder,
+    // which a split's reply must not give as the new pane's.
+    void ptyFolderIsItsOwnFromTheStart() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString start = QFileInfo(dir.path()).canonicalFilePath();
+        QVERIFY(QDir(start).mkdir(QStringLiteral("sub")));
+        for (int i = 0; i < 50; ++i) {
+            Pty pty;
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("read x; cd sub; read x")},
+                              start, {}, 80, 24, 0, 0));
+            QCOMPARE(pty.foregroundWorkingDirectory(), start);
+            if (i > 0) continue;
+            // And live after that: it follows the program's own cd.
+            pty.write("\n");
+            QTRY_COMPARE_WITH_TIMEOUT(pty.foregroundWorkingDirectory(), start + QStringLiteral("/sub"), 5000);
+        }
+    }
+
     // The queue's spawns beside a worker pin the repository its worktree is
     // made in (worktree_repo, the queue's root): the worker, sandboxed, may
     // have moved into a folder with a repository of its own and a hook,
@@ -15656,13 +15678,17 @@ private slots:
         QVERIFY(rig.turn("bad 2\n"));
         QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
         const QList<pid_t> old = rig.pids();
-        rig.remove(QStringLiteral("slow"));
-        rig.write(QStringLiteral("slow"), "");
+        // `slow` stays throughout: without it even briefly, the old check
+        // could end by itself before the takeover.
         QVERIFY(takeOver(QStringLiteral("mid-build")));
         for (pid_t p : old) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(rig.runs(), 3, 10000);  // again, in the new daemon
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2 && rig.pids() != old, 10000);
+        const QList<pid_t> again = rig.pids();
         rig.remove(QStringLiteral("slow"));
-        QVERIFY(rig.waitState("fixing", 2));
+        QVERIFY2(rig.waitState("fixing", 2), QJsonDocument(rig.status()).toJson().constData());
+        // It ended by itself; the child it left behind goes too.
+        for (pid_t p : again) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 2, 5000);
 
         // Mid-turn: the turn that began before it is still checked after.
@@ -22359,6 +22385,96 @@ private slots:
             const QByteArray script = QByteArray::fromBase64(m.captured(1).toLatin1());
             QVERIFY2(script.contains('\n'), script.left(200).constData());  // multi-line scripts, one-line command
         }
+    }
+
+    // 7. One tree has one build id, whatever the locale of the machine or
+    //    shell that computes it: a package built under C and an app built
+    //    under en_US.UTF-8 must agree, or the remote update never matches.
+    void buildIdIsTheSameInEveryLocale() {
+        const QString script = QFINDTESTDATA("../bin/build-id");
+        QVERIFY2(!script.isEmpty(), "bin/build-id not found");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-buildid-XXXXXX"));
+        QVERIFY(dir.isValid());
+        auto write = [&](const QString& rel, const QByteArray& data) {
+            const QString path = dir.filePath(rel);
+            QFile f(path);
+            return QDir().mkpath(QFileInfo(path).path()) && f.open(QIODevice::WriteOnly) &&
+                   f.write(data) == data.size();
+        };
+        // A small tree whose names sort differently by bytes (Z < _ < a) and
+        // by en_US rules, in the order `LC_ALL=C sort` gives.
+        const QByteArray daemonPro = "SOURCES += a_b.cpp ab.cpp Zeta.cpp alpha.cpp ../../src/Shared.c\n";
+        const QByteArray helperPro = "SOURCES += ../src/Shared.c\n";
+        QList<QPair<QString, QByteArray>> files{
+            {QStringLiteral("src/Shared.c"), "shared\n"},
+            {QStringLiteral("tools/cortland-agent-status.pro"), helperPro},
+            {QStringLiteral("tools/cortland-ctl.pro"), helperPro},
+            {QStringLiteral("tools/cortland-telemetry.pro"), helperPro},
+            {QStringLiteral("tools/daemon/Zeta.cpp"), "zeta\n"},
+            {QStringLiteral("tools/daemon/a_b.cpp"), "a_b\n"},
+            {QStringLiteral("tools/daemon/ab.cpp"), "ab\n"},
+            {QStringLiteral("tools/daemon/alpha.cpp"), "alpha\n"},
+            {QStringLiteral("tools/daemon/cortlandd.pro"), daemonPro},
+        };
+        for (const auto& f : files) QVERIFY(write(f.first, f.second));
+        QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("bin"))));
+        const QString copy = dir.filePath(QStringLiteral("bin/build-id"));
+        QVERIFY(QFile::copy(script, copy));
+
+        auto buildId = [](const QString& path, const QString& locale, bool viaLang = false) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            for (const QString& key : env.keys())
+                if (key.startsWith(QLatin1String("LC_")) || key.startsWith(QLatin1String("GIT_"))) env.remove(key);
+            env.insert(viaLang ? QStringLiteral("LANG") : QStringLiteral("LC_ALL"), locale);
+            p.setProcessEnvironment(env);
+            p.start(QStringLiteral("sh"), {path, QStringLiteral("9.9.9")});
+            if (!p.waitForFinished(30000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0)
+                return QStringLiteral("failed: ") + QString::fromUtf8(p.readAllStandardError());
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+        // The id the files give, read in byte order.
+        auto expected = [&] {
+            QByteArray all;
+            for (const auto& f : files) all += f.second;
+            return QStringLiteral("9.9.9-") +
+                   QString::fromLatin1(QCryptographicHash::hash(all, QCryptographicHash::Sha256).toHex().left(12));
+        };
+
+        QProcess list;
+        list.start(QStringLiteral("locale"), {QStringLiteral("-a")});
+        QVERIFY(list.waitForFinished(10000));
+        QStringList locales{QStringLiteral("C")};
+        bool linguistic = false;  // one whose sort order isn't byte order
+        for (const QString& l : QString::fromUtf8(list.readAllStandardOutput()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            const bool bytes = l == QLatin1String("C") || l == QLatin1String("POSIX") || l.startsWith(QLatin1String("C."));
+            // Any few will do where a machine has hundreds installed.
+            if (!bytes && locales.size() >= 8) continue;
+            linguistic = linguistic || !bytes;
+            if (!locales.contains(l)) locales << l;
+        }
+
+        const QString treeId = buildId(script, QStringLiteral("C"));
+        QVERIFY2(treeId.startsWith(QLatin1String("9.9.9-")), qPrintable(treeId));
+        for (const QString& l : std::as_const(locales)) {
+            for (bool viaLang : {false, true}) {
+                QCOMPARE(buildId(copy, l, viaLang), expected());
+                QCOMPARE(buildId(script, l, viaLang), treeId);
+            }
+        }
+
+        // Still a hash of the sources: an edit to any one of them changes it.
+        QStringList seen{expected()};
+        for (auto& f : files) {
+            f.second += "# edited\n";
+            QVERIFY(write(f.first, f.second));
+            const QString id = buildId(copy, locales.last());
+            QCOMPARE(id, expected());
+            QVERIFY2(!seen.contains(id), qPrintable(f.first));
+            seen << id;
+        }
+
+        if (!linguistic) QSKIP("only byte-order locales installed: the rest passed, the sort order wasn't put to the test");
     }
 };
 

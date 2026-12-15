@@ -3198,6 +3198,29 @@ private slots:
                  (QSet<QString>{".gitignore", "staged.txt", "dir/untracked.txt"}));
     }
 
+    // An edit that keeps the size, made in the second the index was written:
+    // only the index's own time tells git to read the file.
+    void snapshotSeesASameSizeEditFromTheSecondTheIndexWasWritten() {
+        Repo r;
+        // The times are set by hand here, which changes the files' ctime.
+        r.git({"config", "core.trustctime", "false"});
+        const QDateTime then = QDateTime::fromSecsSinceEpoch(1'600'000'000);
+        auto setTime = [&](const QString& name) {
+            QFile f(r.file(name));
+            return f.open(QIODevice::ReadWrite) && f.setFileTime(then, QFileDevice::FileModificationTime);
+        };
+        r.write("code.txt", "start\n");
+        QVERIFY(setTime("code.txt"));
+        r.commitAll("start");
+        r.write("code.txt", "bad 1\n");
+        QVERIFY(setTime("code.txt"));
+        QVERIFY(setTime(".git/index"));
+        turns::SnapshotService service;
+        const auto tree = service.writeWorkingTree(r.path);
+        QVERIFY2(tree.ok(), qPrintable(tree.error.message()));
+        QCOMPARE(r.git({"show", *tree + ":code.txt"}), QString("bad 1\n"));
+    }
+
     void snapshotLeavesStatusIndexAndHeadUnchanged() {
         Repo r;
         seedTracked(r);
