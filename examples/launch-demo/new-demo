@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Makes a fresh copy of the launch demo: a standalone Git repository with one
+# commit, in a new temporary directory. Prints the repository's path.
+#
+# To reset the demo, run this again and use the new copy. It only ever creates
+# a new directory; it never changes or deletes an earlier one.
+set -euo pipefail
+
+if [ $# -gt 0 ]; then
+    echo "usage: new-demo    (TMPDIR chooses where; default /tmp)" >&2
+    exit 2
+fi
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# A Git hook or another repository's environment mustn't redirect this one.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR
+
+# The commit is yours, under your own Git name. Ask before making anything.
+if ! git -C / var GIT_AUTHOR_IDENT >/dev/null 2>&1; then
+    echo "new-demo: Git doesn't know your name and email yet (git config --global user.name, user.email)." >&2
+    exit 1
+fi
+
+# The repository gets a directory of its own inside, so the worktrees Cortland
+# adds beside it (trailhead.worktrees/) stay in this copy too.
+copy=$(mktemp -d "${TMPDIR:-/tmp}/cortland-demo.XXXXXXXX")
+repo=$copy/trailhead
+mkdir "$repo"
+tar -C "$here/template" --exclude=__pycache__ --exclude=.git -cf - . | tar -C "$repo" -xf -
+
+# No template, hooks or signing from your own Git settings: every copy starts
+# the same, and nothing asks for a passphrase.
+git init --quiet --template= --initial-branch=main "$repo"
+# --force: your global ignore file may list .cortland/, which holds the checks.
+git -C "$repo" add --all --force
+git -C "$repo" -c core.hooksPath=/dev/null -c commit.gpgSign=false commit --quiet -m "Trailhead: a board of walking trails"
+
+echo "$repo"

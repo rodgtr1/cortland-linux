@@ -790,11 +790,14 @@ void DaemonServer::mailOutcome(const QString& paneId, const MailTag& tag, MailOu
         it->unsentNote = QStringLiteral("Cortland couldn't confirm the %1 was sent: %2. It may sit unsent in %3's input "
                                         "box: go to the pane, then send or clear it there.")
                              .arg(what, why, pane);
-        queue::saveItem(qdir, *it);
+        // One save (queueLeadFallback's): the item never says both that its
+        // question may be unsent and that the lead has it, not to a reader in
+        // between, nor after a crash there (it'd wait out lead_timeout).
         if (asked) {
             queueLeadFallback(tag.root, *it, it->unsentNote, QStringLiteral("fallback"), QStringLiteral("Cortland"));
             return;
         }
+        queue::saveItem(qdir, *it);
         queueNeedsYou(tag.root, *it, paneId, QStringLiteral("unsent"), it->unsentNote);
         return;
     }

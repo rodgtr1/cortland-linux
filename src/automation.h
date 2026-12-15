@@ -126,12 +126,16 @@ public:
     // A queue item's checks on its pinned base (VerifyModel::runBaseline), and
     // stopping them; without, verify_baseline says they can't run here.
     using BaselineRunner = std::function<void(const QString& paneId, const QString& dir, int through,
-                                              std::function<void(const QVariantMap& result)> done)>;
+                                              std::function<void(const QVariantMap& result)> done, const QString& narrow)>;
     using BaselineStopper = std::function<bool(const QString& dir, const QString& why)>;
     void setBaselineRunner(BaselineRunner run, BaselineStopper stop) {
         m_runBaseline = std::move(run);
         m_stopBaseline = std::move(stop);
     }
+    // A queue item's narrowed checks (VerifyModel::runNarrow).
+    using NarrowRunner = std::function<void(const QString& paneId, const QString& base,
+                                            std::function<void(const QVariantMap& result)> done)>;
+    void setNarrowRunner(NarrowRunner run) { m_runNarrow = std::move(run); }
     // A proof's screenshot parts (VerifyModel::runProofShots), and Try it's
     // site (VerifyModel::startProofSite / stopProofSite, `stop`); without
     // them, they can't run, and the parts say so.
@@ -386,6 +390,7 @@ private:
     QString sessionTitleOf(const QString& tabId, const QList<TerminalView*>& views) const;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     VerifyHandler m_verify;
+    NarrowRunner m_runNarrow;
     BaselineRunner m_runBaseline;
     BaselineStopper m_stopBaseline;
     ProofRunner m_runProof;
@@ -413,7 +418,8 @@ public:
     // for a pane answers the one before it "A newer proof replaced it".
     // `answer` replies to cortlandd's request; `waiting` gets the
     // proof_waiting window updates. False when `req` isn't a proof_run.
-    // cortlandd's verify_baseline / verify_baseline_stop, answered through
+    // cortlandd's verify_narrow, verify_baseline, verify_narrow_baseline and
+    // verify_baseline_stop, answered through
     // `answer`; false for any other request. Refused unless it's cortlandd's
     // own (a client's request it forwards carries a restriction or a pid).
     bool forwardedBaseline(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,

@@ -3198,6 +3198,29 @@ private slots:
                  (QSet<QString>{".gitignore", "staged.txt", "dir/untracked.txt"}));
     }
 
+    // An edit that keeps the size, made in the second the index was written:
+    // only the index's own time tells git to read the file.
+    void snapshotSeesASameSizeEditFromTheSecondTheIndexWasWritten() {
+        Repo r;
+        // The times are set by hand here, which changes the files' ctime.
+        r.git({"config", "core.trustctime", "false"});
+        const QDateTime then = QDateTime::fromSecsSinceEpoch(1'600'000'000);
+        auto setTime = [&](const QString& name) {
+            QFile f(r.file(name));
+            return f.open(QIODevice::ReadWrite) && f.setFileTime(then, QFileDevice::FileModificationTime);
+        };
+        r.write("code.txt", "start\n");
+        QVERIFY(setTime("code.txt"));
+        r.commitAll("start");
+        r.write("code.txt", "bad 1\n");
+        QVERIFY(setTime("code.txt"));
+        QVERIFY(setTime(".git/index"));
+        turns::SnapshotService service;
+        const auto tree = service.writeWorkingTree(r.path);
+        QVERIFY2(tree.ok(), qPrintable(tree.error.message()));
+        QCOMPARE(r.git({"show", *tree + ":code.txt"}), QString("bad 1\n"));
+    }
+
     void snapshotLeavesStatusIndexAndHeadUnchanged() {
         Repo r;
         seedTracked(r);
@@ -5307,6 +5330,273 @@ private slots:
         rig.turn();
         QTRY_VERIFY_WITH_TIMEOUT(rig.state_().value("status").toString() == "done", 10000);
         QVERIFY(rig.sent.isEmpty());
+    }
+
+    // ---- `narrow`: one check for a change it wholly covers ----
+
+    static QByteArray narrowToml() {
+        return "commands = [{ name = \"full\", run = \"echo full >> .git/full\" }]\n"
+               "narrow = [{ paths = [\"examples/demo\"], check = \"examples/demo/check\" }]\n";
+    }
+    // A repository with a demo and its check, and one commit more on a branch
+    // `work`; its base is the commit before. The check fails when the demo
+    // says "bad", and waits while .git/slow exists.
+    static QString narrowRepo(const Repo& repo) {
+        repo.write(".gitignore", "/.cortland/\nbuild/\n");
+        repo.write("src/app.cpp", "int main() {}\n");
+        repo.write("examples/demo/page.txt", "good\n");
+        repo.write("examples/demo/check",
+                   "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 2\necho narrow >> ../../.git/narrow\n"
+                   "while [ -e ../../.git/slow ]; do sleep 0.05; done\n"
+                   "grep -q good page.txt || { echo demo-is-broken; exit 3; }\n");
+        QFile::setPermissions(repo.file("examples/demo/check"),
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        repo.commitAll("base");
+        const QString base = repo.git({"rev-parse", "HEAD"}).trimmed();
+        repo.git({"checkout", "-q", "-b", "work"});
+        repo.write("examples/demo/page.txt", "good, and more\n");
+        repo.commitAll("demo work");
+        return base;
+    }
+
+    void verifyNarrowRulesParse() {
+        const verify::RepoFile f = verify::parseRepoFile(
+            "commands = [\"true\"]\n"
+            "narrow = [{ paths = [\"a/b\", \"c/\"], check = \"a/b/check\" },\n"
+            "          { name = \"two\", paths = [\"d\"], check = \"tools/x.sh\" },\n"
+            "          { paths = [\"../up\"], check = \"a/check\" }, { paths = [\"/abs\"], check = \"a/check\" },\n"
+            "          { paths = [\"a/*\"], check = \"a/check\" }, { paths = [\"\"], check = \"a/check\" },\n"
+            "          { paths = [\"a\"], check = \"a/check; rm x\" }, { paths = [\"a\"] }, { check = \"a/check\" }, \"a\"]\n");
+        QVERIFY2(f.error.isEmpty(), qPrintable(f.error));
+        QCOMPARE(f.settings.narrow, (QList<verify::NarrowRule>{{"check", {"a/b/", "c/"}, "a/b/check"}, {"two", {"d/"}, "tools/x.sh"}}));
+        QCOMPARE(f.settings.narrow[0].command().command, QString("./a/b/check"));
+        // Only a repository's own file narrows.
+        QVERIFY(verify::merge(f.settings, {}, {}).narrow.isEmpty());
+    }
+
+    // Everything that differs from the base counts, however git holds it, and
+    // whatever can't be shown to be covered isn't.
+    void verifyNarrowOnlyForACoveredChange() {
+        using Change = std::function<void(const Repo&)>;
+        struct Case { const char* name; Change change; QString why; };
+        const QString outside = "is outside examples/demo/";
+        const QList<Case> cases{
+            {"committed only", [](const Repo&) {}, {}},
+            {"staged, unstaged and untracked inside", [](const Repo& r) {
+                 r.write("examples/demo/staged", "x"); r.git({"add", "-A"});
+                 r.write("examples/demo/page.txt", "good again\n"); r.write("examples/demo/new", "x"); }, {}},
+            {"renamed inside", [](const Repo& r) { r.git({"mv", "examples/demo/page.txt", "examples/demo/p2.txt"}); }, {}},
+            {"committed outside", [](const Repo& r) { r.write("src/app.cpp", "x"); r.commitAll("x"); }, "src/app.cpp " + outside},
+            {"staged outside", [](const Repo& r) { r.write("src/app.cpp", "x"); r.git({"add", "-A"}); }, outside},
+            {"staged outside, file put back", [](const Repo& r) {
+                 const QByteArray was = r.read("src/app.cpp");
+                 r.write("src/app.cpp", "x"); r.git({"add", "-A"}); r.write("src/app.cpp", was); }, outside},
+            {"unstaged outside", [](const Repo& r) { r.write("src/app.cpp", "x"); }, outside},
+            {"untracked outside", [](const Repo& r) { r.write("src/new.cpp", "x"); }, outside},
+            {"untracked, hidden by info/exclude", [](const Repo& r) {
+                 r.write("src/new.cpp", "x"); r.write(".git/info/exclude", "new.cpp\n"); }, outside},
+            {"deleted outside", [](const Repo& r) { r.remove("src/app.cpp"); }, outside},
+            {"renamed out", [](const Repo& r) { r.git({"mv", "examples/demo/page.txt", "src/page.txt"}); }, outside},
+            {"renamed in", [](const Repo& r) { r.git({"mv", "src/app.cpp", "examples/demo/app.cpp"}); r.commitAll("in"); }, outside},
+            {"a sibling with the same start", [](const Repo& r) { r.write("examples/demo2/x", "x"); }, outside},
+            {"its ignore rules", [](const Repo& r) { r.write(".gitignore", "*\n"); }, outside},
+            {"assume-unchanged", [](const Repo& r) {
+                 r.git({"update-index", "--assume-unchanged", "src/app.cpp"}); r.write("src/app.cpp", "x"); }, "a diff doesn't show"},
+            {"skip-worktree", [](const Repo& r) {
+                 r.git({"update-index", "--skip-worktree", "src/app.cpp"}); r.write("src/app.cpp", "x"); }, "a diff doesn't show"},
+            {"the check itself", [](const Repo& r) { r.write("examples/demo/check", "#!/bin/sh\n"); }, "changes examples/demo/check itself"},
+            {"the check's mode", [](const Repo& r) {
+                 QFile::setPermissions(r.file("examples/demo/check"), QFileDevice::ReadOwner | QFileDevice::WriteOwner); },
+             "changes examples/demo/check itself"},
+            {"the check removed", [](const Repo& r) { r.remove("examples/demo/check"); }, "changes examples/demo/check itself"},
+            {"a link inside", [](const Repo& r) { QFile::link("../../src", r.file("examples/demo/src")); }, "is a link"},
+            {"a committed link inside", [](const Repo& r) { QFile::link("../../src", r.file("examples/demo/src")); r.commitAll("l"); }, "is a link"},
+            {"a repository inside", [](const Repo& r) {
+                 QDir().mkpath(r.file("examples/demo/sub")); Repo::gitIn(r.file("examples/demo/sub"), {"init", "-q"}); },
+             "is a link or a nested repository"},
+            {"the folder replaced by a link", [](const Repo& r) {
+                 r.git({"mv", "examples/demo", "examples/real"}); QFile::link("real", r.file("examples/demo")); }, "is a link"},
+            {"another history", [](const Repo& r) { r.git({"checkout", "-q", "--orphan", "alone"}); r.commitAll("alone"); }, "isn't made from"},
+            {"nothing changed", [](const Repo& r) { r.git({"reset", "-q", "--hard", "HEAD~1"}); }, "nothing changed"},
+        };
+        const QList<verify::NarrowRule> rules = verify::parseRepoFile(narrowToml()).settings.narrow;
+        for (const Case& c : cases) {
+            const Repo repo;
+            const QString base = narrowRepo(repo);
+            c.change(repo);
+            const verify::Narrowed n = verify::narrowFor(repo.path, base, rules, "/elsewhere");
+            QVERIFY2(n.ok == c.why.isEmpty() && n.why.contains(c.why), qPrintable(QString("%1: %2").arg(c.name, n.why)));
+            if (n.ok) QCOMPARE(n.rule.check, QString("examples/demo/check"));
+        }
+
+        const Repo repo;
+        const QString base = narrowRepo(repo);
+        QVERIFY(verify::narrowFor(repo.path, base, rules, "/elsewhere").ok);
+        QVERIFY(!verify::narrowFor(repo.path, base, {}, "/elsewhere").ok);
+        for (const QString& bad : {QString(), QString("main"), base.left(12), QString(40, '0')})
+            QVERIFY2(!verify::narrowFor(repo.path, bad, rules, "/elsewhere").ok, qPrintable(bad));
+        // The base has no such check: it came with the change.
+        repo.write("examples/demo/other", "#!/bin/sh\n");
+        QVERIFY(verify::narrowFor(repo.path, base, {{"other", {"examples/demo/"}, "examples/demo/other"}}, "/elsewhere")
+                    .why.contains("changes examples/demo/other itself"));
+        QVERIFY(verify::narrowFor(repo.path, base, {{"none", {"examples/demo/"}, "examples/demo/none"}}, "/elsewhere")
+                    .why.contains("isn't an executable file"));
+        // The checkout's own verify.toml, which git doesn't track: nothing
+        // shows it's the one the base had.
+        repo.write(".cortland/verify.toml", narrowToml());
+        QVERIFY(verify::narrowFor(repo.path, base, rules, repo.path).why.contains("verify.toml isn't the pinned base's"));
+    }
+
+    // The one check runs, its failure is the run's, a change outside (before
+    // or while it runs) is never passed by it, and full checks stay full.
+    void verifyNarrowRunIsThatCheckOnly() {
+        VerifyRig rig;
+        const QString base = narrowRepo(rig.repo);
+        // As a worktree uses the main checkout's: here, the base's own.
+        rig.repo.git({"checkout", "-q", "main"});
+        rig.repo.write(".gitignore", "build/\n");
+        rig.writeFile(narrowToml());
+        rig.repo.commitAll("checks");
+        const QString pinned = rig.repo.git({"rev-parse", "HEAD"}).trimmed();
+        QVERIFY(pinned != base);
+        rig.repo.git({"checkout", "-q", "-B", "work"});
+        rig.repo.write("examples/demo/page.txt", "good, and more\n");
+        rig.repo.commitAll("demo work");
+        auto ran = [&](const char* what) { return rig.repo.read(QString(".git/") + what).count('\n'); };
+        auto narrow = [&](QVariantMap* out) {
+            out->clear();
+            rig.model->runNarrow("p1", pinned, [out](const QVariantMap& r) { *out = r; });
+        };
+        QVariantMap got;
+
+        narrow(&got);
+        QTRY_VERIFY_WITH_TIMEOUT(!got.isEmpty(), 10000);
+        QVERIFY2(got.value("ok").toBool(), qPrintable(got.value("error").toString()));
+        QCOMPARE(got.value("passed").toInt(), 1);
+        QCOMPARE(got.value("failed").toInt(), 0);
+        QCOMPARE(ran("narrow"), 1);
+        QCOMPARE(ran("full"), 0);
+        const QJsonObject evidence = verify::resultJson(got).value("evidence").toObject();
+        QCOMPARE(evidence.value("narrow").toObject().value("check").toString(), QString("examples/demo/check"));
+        QCOMPARE(evidence.value("narrow").toObject().value("base").toString(), pinned);
+        QVERIFY(!evidence.value("inputs_changed").toBool());
+
+        // The demo breaks: its failure, output and exit code come back.
+        rig.repo.write("examples/demo/page.txt", "bad\n");
+        narrow(&got);
+        QTRY_VERIFY_WITH_TIMEOUT(!got.isEmpty(), 10000);
+        QCOMPARE(got.value("failed").toInt(), 1);
+        const QVariantMap check = got.value("checks").toList().value(0).toMap();
+        QCOMPARE(check.value("exitCode").toInt(), 3);
+        QVERIFY(check.value("outputTail").toString().contains("demo-is-broken"));
+        rig.repo.write("examples/demo/page.txt", "good\n");
+
+        // Something else changed too: nothing runs here, and it says why.
+        rig.repo.write("src/app.cpp", "mixed\n");
+        narrow(&got);
+        QTRY_VERIFY_WITH_TIMEOUT(!got.isEmpty(), 10000);
+        QVERIFY(!got.value("ok").toBool());
+        QVERIFY(got.value("error").toString().contains("src/app.cpp is outside"));
+        QCOMPARE(ran("narrow"), 2);
+        rig.repo.git({"checkout", "-q", "--", "src/app.cpp"});
+
+        // It changes while the check runs: the pass is stale.
+        rig.repo.write(".git/slow", "");
+        narrow(&got);
+        QTRY_COMPARE_WITH_TIMEOUT(ran("narrow"), 3, 10000);
+        rig.repo.write("src/app.cpp", "mixed\n");
+        rig.repo.remove(".git/slow");
+        QTRY_VERIFY_WITH_TIMEOUT(!got.isEmpty(), 10000);
+        QVERIFY(got.value("evidence").toMap().value("inputsChanged").toBool());
+        rig.repo.git({"checkout", "-q", "--", "src/app.cpp"});
+
+        // Full checks asked for while it runs aren't answered with it.
+        rig.repo.write(".git/slow", "");
+        narrow(&got);
+        QTRY_COMPARE_WITH_TIMEOUT(ran("narrow"), 4, 10000);
+        QVariantMap full;
+        rig.model->runForPane("p1", true, [&](const QVariantMap& r) { full = r; });
+        QTest::qWait(200);
+        QCOMPARE(ran("full"), 0);
+        rig.repo.remove(".git/slow");
+        QTRY_VERIFY_WITH_TIMEOUT(!full.isEmpty(), 10000);
+        QVERIFY(!got.isEmpty());
+        QCOMPARE(ran("full"), 1);
+        QCOMPARE(full.value("checks").toList().value(0).toMap().value("name").toString(), QString("full"));
+        QVERIFY(full.value("evidence").toMap().value("narrow").toMap().isEmpty());
+
+        // And Run checks is always every command.
+        QVERIFY(rig.model->run(rig.repo.path));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.model->isRunning(rig.repo.path), 10000);
+        QCOMPARE(ran("full"), 2);
+        QCOMPARE(ran("narrow"), 4);
+
+        // Stopping everything starts nothing that waited behind it.
+        rig.repo.write(".git/slow", "");
+        narrow(&got);
+        QTRY_COMPARE_WITH_TIMEOUT(ran("narrow"), 5, 10000);
+        rig.model->runForPane("p1", true, [](const QVariantMap&) {});
+        rig.model->stopAll("ending");
+        QVERIFY(!got.value("ok").toBool());
+        QTest::qWait(300);
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QCOMPARE(ran("full"), 2);
+    }
+
+    // A pass is kept for the same files and the same check only.
+    void verifyNarrowPassIsReusedOnlyForTheSameFiles() {
+        VerifyRig rig;
+        rig.repo.write(".gitignore", "build/\n");
+        rig.writeFile(narrowToml());
+        narrowRepo(rig.repo);
+        rig.repo.write(".gitignore", "build/\n");
+        rig.repo.git({"checkout", "-q", "-B", "main"});
+        rig.repo.git({"add", "-f", ".cortland/verify.toml"});
+        rig.repo.commitAll("checks");
+        const QString base = rig.repo.git({"rev-parse", "HEAD"}).trimmed();
+        rig.repo.write("examples/demo/page.txt", "good 2\n");
+        VerifyModel::Environment env{[&] { return rig.global; }, [&] { return rig.panes; }};
+        env.fingerprint = [](const QString& root) { return *turns::SnapshotService().writeWorkingTree(root); };
+        rig.model->setEnvironment(env);
+        auto ran = [&] { return rig.repo.read(".git/narrow").count('\n'); };
+        auto pass = [&](bool reused) {
+            QVariantMap got;
+            rig.model->runNarrow("p1", base, [&](const QVariantMap& r) { got = r; });
+            QTRY_VERIFY_WITH_TIMEOUT(!got.isEmpty(), 10000);
+            QVERIFY2(got.value("ok").toBool(), qPrintable(got.value("error").toString()));
+            QCOMPARE(got.value("failed").toInt(), 0);
+            QCOMPARE(got.value("reused").toBool(), reused);
+        };
+        pass(false);
+        pass(true);
+        QCOMPARE(ran(), 1);
+        rig.repo.write("examples/demo/page.txt", "good 3\n");
+        pass(false);
+        QCOMPARE(ran(), 2);
+        // The full checks don't take it for theirs.
+        QVariantMap full;
+        rig.model->runForPane("p1", true, [&](const QVariantMap& r) { full = r; });
+        QTRY_VERIFY_WITH_TIMEOUT(!full.isEmpty(), 10000);
+        QVERIFY(!full.value("reused").toBool());
+        QCOMPARE(rig.repo.read(".git/full").count('\n'), 1);
+    }
+
+    // A fetched verify.toml's narrow check asks first, as its commands do.
+    void verifyNarrowCheckNeedsTrust() {
+        VerifyRig rig;
+        const QString base = narrowRepo(rig.repo);
+        rig.repo.git({"checkout", "-q", "-B", "main"});
+        rig.repo.write(".gitignore", "build/\n");
+        rig.writeFetched("narrow = [{ paths = [\"examples/demo\"], check = \"examples/demo/check\" }]\n");
+        rig.setCommands({"true"});
+        QVariantMap got;
+        rig.model->runNarrow("p1", base, [&](const QVariantMap& r) { got = r; });
+        QTRY_VERIFY_WITH_TIMEOUT(!got.isEmpty(), 10000);
+        QVERIFY(!got.value("ok").toBool());
+        QVERIFY(got.value("error").toString().contains("untrusted"));
+        rig.model->review(rig.repo.path);
+        QVERIFY(rig.prompt().value("commands").toStringList().value(0).startsWith("./examples/demo/check"));
+        QVERIFY(!rig.repo.exists(".git/narrow"));
     }
 
     // What one process knows about a pane's checks, carried to another.

@@ -781,13 +781,33 @@ void Automation::runPaneProof(const QString& paneId, const QStringList& commands
 bool Automation::forwardedBaseline(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
                                    std::function<void(int, const QJsonObject&)> answer) {
     const QString action = req.value(QStringLiteral("action")).toString();
-    if (action != QLatin1String("verify_baseline") && action != QLatin1String("verify_baseline_stop")) return false;
+    // verify_narrow_baseline is its own action, so a window that doesn't know
+    // it refuses instead of running every command.
+    const bool narrowBase = action == QLatin1String("verify_narrow_baseline");
+    const bool narrow = action == QLatin1String("verify_narrow");
+    if (!narrow && !narrowBase && action != QLatin1String("verify_baseline") && action != QLatin1String("verify_baseline_stop"))
+        return false;
     auto fail = [&](const QString& why) {
         answer(reqId, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
         return true;
     };
     if (restricted || peerPid != 0) return fail(QStringLiteral("%1 comes only from cortlandd").arg(action));
+    if (narrow) {
+        if (!m_runNarrow) return fail(QStringLiteral("checks aren't available in this window"));
+        m_runNarrow(req.value(QStringLiteral("pane_id")).toString(), req.value(QStringLiteral("base")).toString(),
+                    [answer, reqId](const QVariantMap& result) {
+                        if (!result.value(QStringLiteral("ok")).toBool()) {
+                            answer(reqId, {{QStringLiteral("ok"), false},
+                                           {QStringLiteral("error"), result.value(QStringLiteral("error")).toString()}});
+                            return;
+                        }
+                        answer(reqId, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), verify::resultJson(result)}});
+                    });
+        return true;
+    }
     if (!m_runBaseline || !m_stopBaseline) return fail(QStringLiteral("checks aren't available in this window"));
+    const QString narrowCheck = narrowBase ? req.value(QStringLiteral("narrow")).toString() : QString();
+    if (narrowBase && narrowCheck.isEmpty()) return fail(QStringLiteral("no narrow check was named"));
     const QString dir = req.value(QStringLiteral("dir")).toString();
     if (action == QLatin1String("verify_baseline_stop")) {
         const bool stopped = m_stopBaseline(dir, req.value(QStringLiteral("why")).toString(QStringLiteral("stopped")));
@@ -802,7 +822,7 @@ bool Automation::forwardedBaseline(int reqId, bool restricted, qint64 peerPid, c
                           return;
                       }
                       answer(reqId, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), verify::baselineJson(result)}});
-                  });
+                  }, narrowCheck);
     return true;
 }
 
@@ -2446,20 +2466,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         m_verify(target, r.value("wait").toBool(), [conn](const QVariantMap& result) {
             if (!conn) return;
             if (!result.value("ok").toBool()) return conn->reply(fail(result.value("error").toString()));
-            QJsonObject out{{"root", result.value("root").toString()}, {"status", result.value("status").toString()}};
-            if (result.contains("checks")) {
-                QJsonArray checks;
-                for (const QVariant& v : result.value("checks").toList()) {
-                    const QVariantMap m = v.toMap();
-                    checks << verify::checkJson(m);
-                }
-                out["checks"] = checks;
-                if (result.value("reused").toBool()) out["reused"] = true;
-                if (result.contains("evidence")) out["evidence"] = verify::evidenceJson(result.value("evidence").toMap());
-                out["passed"] = result.value("passed").toInt();
-                out["failed"] = result.value("failed").toInt();
-            }
-            conn->reply(ok(out));
+            conn->reply(ok(verify::resultJson(result)));
         });
         return;
     }

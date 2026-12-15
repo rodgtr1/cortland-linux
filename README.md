@@ -240,6 +240,23 @@ check, doesn't count against its timeout, and is bounded by
 as **lock busy** and isn't sent to the agent to fix. Panes on a remote host
 don't run checks; workers there with no pane do.
 
+A repository with a part that stands alone can name the one check that covers
+it, so a [queue](docs/queue.md) item that changes nothing else skips the rest:
+
+```toml
+commands = ["make test"]
+narrow = [{ paths = ["docs/site"], check = "docs/site/check" }]
+```
+
+`check` is an executable file of the repository, run from its root. It runs
+instead of `commands`, without waiting for the queue's heavy checks, only when
+everything the item changed since its pinned base commit is inside `paths`
+and the check itself is unchanged. In any other case, or when that can't be
+shown, all of `commands` run. It applies only to a queue item's report and its
+worker's `cortland-ctl verify`; `cortland-ctl verify --full`, **Run checks**
+and **Recheck** always run everything. `docs/queue.md`, "Narrowed checks", has
+the rules.
+
 A command can say how to replay a failing test on its own, to tell a flaky
 test from a real failure:
 

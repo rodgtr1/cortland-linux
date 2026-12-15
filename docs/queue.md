@@ -491,25 +491,27 @@ identity and GitHub's answer (state, head branch, base, the head's commit),
 where Open PR aims (`base.onto`, or what it waits for), the target (the
 default branch: this repository's copy, and origin's head when known),
 origin's PR head branch, how fresh the evidence is, every phase and fix
-with where its accepted commit is (`merged`, `on_pr`, `published` by
-record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
+with where its accepted commit is (`merged`, `other_branch`: in a PR merged
+into another branch than the default one, `on_pr`, `published` by record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
 `status`, `reason` and `next_action`:
 
 | status | when | next action |
 |---|---|---|
 | `in_progress` | a phase isn't accepted, or a fix in line isn't (in a stack, a draft fix too) | `wait` |
-| `waiting` | no PR yet, and its base has no PR (an unpublished parent) | `wait` |
+| `waiting` | no PR yet, and its base has no PR (an unpublished parent); or its PR was merged into another branch (a parent's), which the default branch doesn't have yet | `wait` |
 | `not_published` | accepted, no PR recorded | `open_pr` |
 | `published` | origin's PR head is exactly the accepted commit | `none` |
 | `outstanding` | an open PR lacks later accepts (Push to PR), or a merged PR did (a new PR) | `push_to_pr`, `open_new_pr` |
-| `merged` | every accepted commit is in the default branch, or in what a merged PR had | `none` |
+| `merged` | every accepted commit is in the default branch, or in what a PR merged into it had | `none` |
 | `closed` | the PR was closed unmerged | `resolve` |
 | `diverged` | the PR's head, base or identity changed, or origin's branch has commits that weren't accepted | `resolve` |
 | `unknown` | evidence is missing, stale, offline or incomplete; or an accepted commit wasn't recorded | `refresh`, `resolve`, `retry` |
 
 Merged is only ever said with proof covering the accepted commit: ancestry
-(the default branch, here or on origin, contains it), or a merged PR whose
-head commit, as GitHub reports it, contains it. A squash merge leaves no
+(the default branch, here or on origin, contains it), or a PR merged into
+the default branch whose head commit, as GitHub reports it, contains it. A PR
+merged into another branch proves nothing about the default one: the view is
+`waiting`, and names the branch it was merged into. A squash merge leaves no
 ancestry, so without that PR evidence it isn't called merged; a fix
 accepted after the PR merged is outstanding (`open_new_pr`), never hidden.
 Fix items, fixes of fixes included, are always listed, accepted or not.
@@ -542,7 +544,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
 | any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
-| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, or its base has no PR yet |
+| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
 
 Nothing else pushes: an update is offered only for `open_pr` and
@@ -756,6 +758,31 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   run again when it starts, in the order they reported. The wait is kept on
   the item (`checks_wait_ms`); `queue status` has the line, each wait and
   the peak (`heavy_checks`).
+- **Narrowed checks:** a `narrow` entry in the repository's `verify.toml`
+  (`{ paths, check, name? }`; README, Checks) runs one check instead of
+  `commands` when an item changed nothing outside `paths`. It takes no
+  heavy-check permit and waits for none, so `checks_wait_ms` is 0. It's for a
+  report's checks and the worker's own `cortland-ctl verify`. Checks you ask
+  for (Recheck, Update and recheck, Run checks) and `verify --full` run every
+  command, and so do checks after a turn.
+  - What counts as changed: all that differs from the item's `base_commit`,
+    in its commits, its index and its files, untracked ones too. A rename
+    counts as both its paths. Only `.gitignore` files hide anything.
+  - Every command runs instead when: a path is outside the entry's `paths`;
+    `check` was changed, or isn't an executable file of the base commit;
+    `.cortland/verify.toml` was changed, or is the worktree's own and not
+    the base's; the branch isn't made from `base_commit`, or there's none;
+    nothing changed; the change has a link or a nested repository; the index
+    has assume-unchanged or skip-worktree entries; git fails; a sandboxed
+    agent there can write the git config; other checks wait or run in that
+    worktree; or the window is from before this. The task's log says which.
+  - It's decided before the check starts and again in the process that runs
+    it. It's looked at once more when the check ends: a change no longer
+    covered makes the result stale, never a pass.
+  - Trust, the sandbox, the timeout and kept evidence are as for any check
+    (a fetched `verify.toml` lists its narrow checks in the dialog). The
+    attempt's `evidence.narrow` says what it was for. A failure is compared
+    with the same check on the base, then goes back to the worker as usual.
 - **Every check attempt is kept:** each time an item's checks end (passed,
   failed, couldn't run, stale) a line is added to
   `.cortland/queue/reports/<id>.attempts.jsonl`, beside its report and

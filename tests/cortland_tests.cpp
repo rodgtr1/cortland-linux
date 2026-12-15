@@ -13520,6 +13520,27 @@ private slots:
             if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-diverged.png")); }
         }
 
+        // Merged into its parent's branch: not merged, and where it went.
+        {
+            QJsonObject intoParent = pr;
+            intoParent["state"] = "MERGED";
+            intoParent["base"] = "queue/qp-parent";
+            FakeQueueModel::s_needs = {cardFor(integ(
+                "waiting", "wait", "PR #7 was merged into queue/qp-parent, not main: main gets qf once queue/qp-parent is merged into it",
+                {{"pr", intoParent}, {"target", QJsonObject{{"branch", "main"}}},
+                 {"outstanding", QJsonArray{QJsonObject{{"id", "qf"}, {"kind", "fix"}, {"title", "Cover the empty case"},
+                                                        {"state", "done"}, {"in", "other_branch"},
+                                                        {"why", "in PR #7, merged into queue/qp-parent, not main"}}}}}))};
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QVERIFY(!h.find("queueStackPr:sstak")->isVisible());
+            QCOMPARE(h.find("queueNextHeadline:sstak")->property("text").toString(),
+                     QString("PR #7 was merged into queue/qp-parent, not main"));
+            QCOMPARE(h.find("queueNextRemains:qf")->property("text").toString(),
+                     QString("• qf · Cover the empty case (fix): in PR #7, merged into queue/qp-parent, not main"));
+            if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-other-branch.png")); }
+        }
+
         // Someone else pushed: Preview update, then Push to PR with what it showed.
         FakeQueueModel::s_needs = {cardFor(integ("outstanding", "push_to_pr", why, {{"external_push", true}}))};
         {
@@ -14313,6 +14334,77 @@ private slots:
         }
     }
 
+    // What a check couldn't learn is said to be unknown, never guessed, and a
+    // row that is ok is right: the cases found auditing the report.
+    void doctorSaysWhatItCantTell() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString bin = dir.filePath("bin"), helpers = dir.filePath(".local/bin");
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin));
+        env.set("QSG_RHI_BACKEND", "gl");
+        for (const char* v : {"QT_QUICK_BACKEND", "CORTLAND_DAEMON_BIN", "CORTLAND_DAEMON_BUILD_ID"}) env.unset(v);
+        Sandbox::setBwrapPathOverride(QString());
+        // Both tools are there and fail at once, rather than time out.
+        doctortest::writeFile(bin + "/git", "#!/bin/sh\nexit 1\n", true);
+        doctortest::writeFile(bin + "/xdg-terminal-exec", "#!/bin/sh\nexit 1\n", true);
+        // Hooks, with only one of the two helpers they run.
+        doctortest::writeFile(dir.filePath(".claude/settings.json"), "{\"hooks\":\"cortland-agent-status\"}");
+        doctortest::writeFile(helpers + "/cortland-agent-status", "#!/bin/sh\n", true);
+
+        doctor::Options o;
+        o.home = dir.path();
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        using S = doctor::Status;
+        QList<doctor::Check> checks;
+        auto row = [&](const char* id) {
+            const doctor::Check* c = doctortest::find(checks, QString::fromLatin1(id));
+            return c ? *c : doctor::Check{};
+        };
+        {
+            // A daemon that answers without a build id isn't "same build".
+            doctortest::FakeDaemon anonymous;
+            QVERIFY(anonymous.listen(o.daemonSocket, cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true)));
+            checks = doctor::run(o);
+        }
+        QCOMPARE(row("daemon.running").status, S::Unknown);
+        QVERIFY(!row("daemon.running").detail.contains("same build"));
+        QCOMPARE(row("git").status, S::Unknown);
+        QCOMPARE(row("git").detail, QString("found, but `git --version` failed"));
+        QCOMPARE(row("desktop.terminal").status, S::Unknown);
+        QCOMPARE(row("display.renderer").detail, QString("opengl (forced by QSG_RHI_BACKEND)"));
+        QCOMPARE(row("app.install").detail, QString("a build directory or a copy made by hand"));
+        QCOMPARE(row("agent.helper").status, S::Warn);
+        QVERIFY(row("agent.helper").detail.contains("cortland-telemetry"));
+        doctortest::writeFile(helpers + "/cortland-telemetry", "#!/bin/sh\n", true);
+
+        // A key is a plain token as well, but it is no build id. Nor does
+        // the remedy for a broken daemon hide that it ends sessions.
+        const QString key = QStringLiteral("sk-") + QStringLiteral("ant-api03-SEEDEDSECRET");
+        env.set("CORTLAND_DAEMON_BUILD_ID", key.toLatin1());
+        QCOMPARE(Diagnostics(o).buildId(), QString("unrecognized"));
+        QFile::remove(o.daemonSocket);
+        {
+            doctortest::FakeDaemon other;
+            QVERIFY(other.listen(o.daemonSocket,
+                                 cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {}, key + "-other")));
+            checks = doctor::run(o);
+        }
+        QVERIFY2(!doctor::format(checks).contains("SEEDEDSECRET"), qPrintable(doctor::format(checks)));
+        QCOMPARE(row("daemon.running").status, S::Warn);
+        QCOMPARE(row("agent.helper").status, S::Ok);
+        QFile::remove(o.daemonSocket);
+        {
+            doctortest::FakeDaemon refusing;
+            QVERIFY(refusing.listen(o.daemonSocket, cortlandd::encodeHelloAck(99, false, "no")));
+            checks = doctor::run(o);
+        }
+        QCOMPARE(row("daemon.running").status, S::Fail);
+        QVERIFY(row("daemon.running").remedy.contains("ends any sessions"));
+    }
+
     // Secrets seeded in settings, the environment, a tool's output and the
     // daemon's answers never reach the report, nor do the home path or user.
     void doctorRedactsSecrets() {
@@ -14377,6 +14469,7 @@ private slots:
         QCOMPARE(doctor::safeToken("2.47.1"), QString("2.47.1"));
         QCOMPARE(doctor::safeToken("../etc"), QString("unrecognized"));
         QCOMPARE(doctor::safeToken("a b"), QString("unrecognized"));
+        QCOMPARE(doctor::safeToken("2.47.1\n"), QString("unrecognized"));
         QCOMPARE(doctor::safeToken(QString(65, 'a')), QString("unrecognized"));
     }
 

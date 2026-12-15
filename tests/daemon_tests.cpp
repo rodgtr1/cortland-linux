@@ -16,6 +16,7 @@
 #include <QtConcurrent>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <future>
 #include <QtTest>
@@ -52,6 +53,7 @@
 #include "gitwatch.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
+#include "ptyprocess.h"
 #include "remotemux.h"
 #include "shellintegration.h"
 #include "remoteinstaller.h"
@@ -375,6 +377,9 @@ struct QueueWindow {
     // answered when set; else {ok: true} with no result, which compares
     // nothing (unknown).
     std::function<QJsonObject(const QJsonObject&)> baselineAnswer;
+    // Answers verify_narrow and verify_narrow_baseline, now or later; unset,
+    // they're refused, as by a window from before them.
+    std::function<void(const QJsonObject& req, std::function<void(const QJsonObject&)> answer)> narrowAnswer;
     bool holdBaseline = false;  // verify_baseline is never answered (its stop ends it)
     QList<QPair<int, QJsonObject>> heldVerify;
     int verifyPeak = 0;
@@ -410,6 +415,11 @@ struct QueueWindow {
     void answer(int reqId, const QJsonObject& req) {
         if (verifyAnswer && req.value(QStringLiteral("action")).toString() == QLatin1String("verify_run")) {
             win.sendForwardResponse(reqId, verifyAnswer(req));
+            return;
+        }
+        if (req.value(QStringLiteral("action")).toString().startsWith(QLatin1String("verify_narrow"))) {
+            if (narrowAnswer) return narrowAnswer(req, [this, reqId](const QJsonObject& r) { win.sendForwardResponse(reqId, r); });
+            win.sendForwardResponse(reqId, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Unknown command")}});
             return;
         }
         if (holdBaseline && req.value(QStringLiteral("action")).toString() == QLatin1String("verify_baseline")) return;
@@ -799,6 +809,68 @@ struct ReviewRig {
     }
 };
 
+// A queue of one item in a repository with a demo its verify.toml
+// narrows, whose window runs the narrowed check for real (VerifyModel).
+// `worker` is its worker's script.
+struct NarrowRig {
+    ReviewRig r;
+    QString id = QStringLiteral("qnarr");
+    std::unique_ptr<VerifyModel> model;
+    bool ready(const QByteArray& worker) {
+        if (!r.ready("review = \"off\"\n")) return false;
+        r.q.rig.write(QStringLiteral("repo/examples/demo/page.txt"), "good\n");
+        const QString check = QStringLiteral("repo/examples/demo/check");
+        r.q.rig.write(check, "#!/bin/sh\ngrep -q good \"$(dirname \"$0\")/page.txt\" || { echo demo-is-broken; exit 3; }\n");
+        QFile::setPermissions(r.q.rig.dir.filePath(check),
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        r.q.rig.git({QStringLiteral("add"), QStringLiteral("-A")});
+        r.q.rig.git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("demo")});
+        // The main checkout's, which git ignores: a worktree uses it.
+        r.q.rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                      "commands = [\"true\"]\nnarrow = [{ paths = [\"examples/demo\"], check = \"examples/demo/check\" }]\n");
+        r.q.rig.write(QStringLiteral("worker.sh"), worker);
+        model = std::make_unique<VerifyModel>(nullptr, r.q.rig.dir.filePath(QStringLiteral("trust.json")));
+        VerifyModel::Environment env;
+        env.panes = [this] {
+            VerifyModel::PaneInfo p;
+            p.id = QStringLiteral("w");
+            p.root = r.item(id)->worktree;
+            return QList<VerifyModel::PaneInfo>{p};
+        };
+        model->setEnvironment(env);
+        r.q.window->narrowAnswer = [this](const QJsonObject& req, std::function<void(const QJsonObject&)> answer) {
+            auto done = [answer](bool ok, const QVariantMap& res, const QJsonObject& json) {
+                answer(ok ? QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), json}}
+                          : QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), res.value(QStringLiteral("error")).toString()}});
+            };
+            if (req.value(QStringLiteral("action")).toString() == QLatin1String("verify_narrow"))
+                return model->runNarrow(QStringLiteral("w"), req.value(QStringLiteral("base")).toString(), [done](const QVariantMap& m) {
+                    done(m.value(QStringLiteral("ok")).toBool(), m, verify::resultJson(m));
+                });
+            model->runBaseline(QStringLiteral("w"), req.value(QStringLiteral("dir")).toString(), req.value(QStringLiteral("through")).toInt(),
+                               [done](const QVariantMap& m) { done(m.value(QStringLiteral("ok")).toBool(), m, verify::baselineJson(m)); },
+                               req.value(QStringLiteral("narrow")).toString());
+        };
+        return true;
+    }
+    bool start() {
+        // Its pane opens in its worktree, where cortlandd says that is.
+        r.q.window->paneCwd = [this](const QJsonObject& req) -> QString {
+            const QString branch = req.value(QStringLiteral("worktree")).toString();
+            if (branch.isEmpty()) return {};
+            const QString path = r.q.root + QStringLiteral(".worktrees/") + QString(branch).replace(QLatin1Char('/'), QLatin1Char('-'));
+            r.q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"), branch, path, QStringLiteral("main")});
+            r.q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), path, branch});
+            return path;
+        };
+        r.add(id);
+        return r.q.start().value(QStringLiteral("ok")).toBool();
+    }
+    void go() { r.q.rig.write(QStringLiteral("go"), ""); }
+    int asked(const char* action) const { return int(r.q.window->requests(QString::fromLatin1(action)).size()); }
+    QJsonObject attempt(int n = 0) const { return queue::loadAttempts(r.q.qdir, id).value(n); }
+};
+
 // The lead (docs/queue.md, "The lead"): a planning agent's pane (lead.sh,
 // an agent by OSC 666) adds the item from plan.md, so it leads it; each
 // question typed into its pane is logged to lead-got, and once the test
@@ -983,6 +1055,35 @@ struct LeadRig {
                 return true;
         }
         return false;
+    }
+};
+
+// Reads a file over and over on its own thread, from start() to stop(), and
+// keeps the first version `bad` says no reader should ever find there.
+struct SavedItemWatch {
+    QString path;
+    std::function<bool(const QByteArray&)> bad;
+    std::atomic<bool> done{false};
+    QByteArray found;  // the thread's until stop()
+    std::unique_ptr<QThread> thread;
+    SavedItemWatch(const QString& p, std::function<bool(const QByteArray&)> b) : path(p), bad(std::move(b)) {}
+    ~SavedItemWatch() { stop(); }
+    void start() {
+        thread.reset(QThread::create([this] {
+            while (!done && found.isEmpty()) {
+                QFile f(path);
+                if (!f.open(QIODevice::ReadOnly)) continue;
+                const QByteArray text = f.readAll();
+                if (bad(text)) found = text;
+                QThread::usleep(20);
+            }
+        }));
+        thread->start();
+    }
+    QByteArray stop() {
+        done = true;
+        if (thread) thread->wait();
+        return found;
     }
 };
 
@@ -9475,6 +9576,95 @@ private slots:
         QVERIFY(kept[1].value(QStringLiteral("evidence")).toObject().value(QStringLiteral("inputs_changed")).toBool());
     }
 
+    // ---- Narrowed checks (docs/queue.md, "Narrowed checks") ----
+
+    // As committingWorker, in the worktree its pane opened in (NarrowRig),
+    // making this change.
+    static QByteArray changingWorker(const QByteArray& change) {
+        return "d=$(dirname \"$0\")\nwhile [ ! -e \"$d/go\" ]; do sleep 0.1; done\n" + change +
+               " && git add -A && git -c user.name=t -c user.email=t@t commit -qm work\n"
+               "\"$CTL\" report done >/dev/null 2>&1\nsleep 120\n";
+    }
+
+    // Its change is only in the demo, and other heavy checks hold the only
+    // permit: the demo's check runs for real without waiting for it.
+    // Recheck, which you ask for, runs everything.
+    void queueNarrowedChecksDontWait() {
+        NarrowRig n;
+        if (!QFileInfo(n.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(n.r.q.rig);
+        QVERIFY(n.ready(changingWorker("echo good, and more > examples/demo/page.txt")));
+        QVERIFY(n.start());
+        // Someone's checks in the main checkout hold the permit throughout.
+        n.r.q.window->holdVerify = true;
+        const QString other = QStringLiteral("abababab-1111-4222-8333-444444444444");
+        DaemonPty pty;
+        pty.setWindowToken(n.r.q.win.windowToken());
+        pty.setSpawnMetadata({{QStringLiteral("paneId"), other}, {QStringLiteral("cwd"), n.r.q.rig.repo}});
+        QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, n.r.q.rig.repo, {}, 80, 24, 0, 0));
+        EventsFollower held;
+        QVERIFY(held.follow(n.r.q.rig.ctrl, verifyReq(other)));
+        QTRY_COMPARE_WITH_TIMEOUT(gateStats(n.r.q.rig, n.r.q.rig.repo).active, 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(n.asked("verify_run"), 1, 10000);
+        n.go();
+        QTRY_VERIFY_WITH_TIMEOUT(n.r.item(n.id)->state == queue::State::Review, 30000);
+        QCOMPARE(n.asked("verify_narrow"), 1);
+        QCOMPARE(n.asked("verify_run"), 1);
+        QCOMPARE(gateStats(n.r.q.rig, n.r.q.rig.repo).active, 1);
+        QCOMPARE(n.r.item(n.id)->checks, QStringLiteral("pass"));
+        QCOMPARE(n.r.item(n.id)->checksWaitMs, 0);
+        const QJsonObject ev = n.attempt().value(QStringLiteral("evidence")).toObject();
+        QCOMPARE(ev.value(QStringLiteral("narrow")).toObject().value(QStringLiteral("base")).toString(), n.r.item(n.id)->baseCommit);
+        QTRY_VERIFY_WITH_TIMEOUT(n.r.taskFile(n.id).contains(QStringLiteral("only examples/demo/check runs")), 10000);
+
+        QVERIFY(n.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_recheck")}, {QStringLiteral("id"), n.id},
+                               {QStringLiteral("cwd"), n.r.q.root}}).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(gateStats(n.r.q.rig, n.r.q.rig.repo).waiting, 1, 10000);
+        n.r.q.window->releaseVerify();
+        QTRY_COMPARE_WITH_TIMEOUT(n.asked("verify_run"), 2, 10000);
+        QCOMPARE(n.asked("verify_narrow"), 1);
+        n.r.q.window->releaseVerify();
+    }
+
+    // The demo's check fails: compared with the base's, narrowed the same
+    // way, it's new, and it goes back to the worker with its output.
+    void queueNarrowedFailureGoesToTheWorker() {
+        NarrowRig n;
+        if (!QFileInfo(n.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(n.r.q.rig);
+        QVERIFY(n.ready(changingWorker("echo bad > examples/demo/page.txt")));
+        QVERIFY(n.start());
+        n.go();
+        QTRY_COMPARE_WITH_TIMEOUT(n.r.item(n.id)->autoRounds, 1, 30000);
+        QCOMPARE(n.r.item(n.id)->state, queue::State::Running);
+        QCOMPARE(n.asked("verify_run"), 0);
+        QCOMPARE(n.asked("verify_baseline"), 0);
+        QCOMPARE(n.asked("verify_narrow_baseline"), 1);
+        QCOMPARE(n.attempt().value(QStringLiteral("outcome")).toString(), QStringLiteral("fail"));
+        QTRY_VERIFY_WITH_TIMEOUT(checksFeedback(n.r.taskFile(n.id)).contains(QStringLiteral("demo-is-broken")), 10000);
+    }
+
+    // Anything outside the demo, or a window that can't narrow: every check,
+    // once the permit is free, and the log says why.
+    void queueMixedChangeRunsFullChecks() {
+        for (const bool oldWindow : {false, true}) {
+            NarrowRig n;
+            if (!QFileInfo(n.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+            wire(n.r.q.rig);
+            QVERIFY(n.ready(changingWorker(oldWindow ? "echo good 2 > examples/demo/page.txt"
+                                                     : "echo good 2 > examples/demo/page.txt && echo mixed >> code.txt")));
+            QVERIFY(n.start());
+            if (oldWindow) n.r.q.window->narrowAnswer = {};
+            n.go();
+            QTRY_VERIFY_WITH_TIMEOUT(n.r.item(n.id)->state == queue::State::Review, 30000);
+            QCOMPARE(n.asked("verify_narrow"), oldWindow ? 1 : 0);
+            QCOMPARE(n.asked("verify_run"), 1);
+            QTRY_VERIFY_WITH_TIMEOUT(
+                n.r.taskFile(n.id).contains(oldWindow ? QStringLiteral("checks run in full: Unknown command")
+                                                      : QStringLiteral("checks run in full: code.txt is outside examples/demo/")), 10000);
+        }
+    }
+
     // ---- Failures compared with the pinned base (docs/queue.md, "The base") ----
 
     // A worker that waits for `go`, commits in its worktree, then reports, and
@@ -11480,6 +11670,12 @@ private slots:
             } else if (how == QLatin1String("ignored")) {
                 m.mode(QStringLiteral("lead"), "ignore-enter");
             }
+            // Reads every version of the item it can while the question goes
+            // unconfirmed: none may say both that and that the lead has it.
+            SavedItemWatch saved(queue::itemPath(m.r.q.qdir, id), [](const QByteArray& text) {
+                return text.contains("\nunsent: ") && text.contains("\nlead_asked: ");
+            });
+            if (how == QLatin1String("ignored")) saved.start();
             QVERIFY(m.r.run(id));
             QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadAsked.isEmpty() || !m.r.item(id)->leadNote.isEmpty(),
                                       qPrintable(how), 20000);
@@ -11514,14 +11710,19 @@ private slots:
                 QTest::qWait(2500);
                 QCOMPARE(m.submitted(QStringLiteral("lead")), QStringList{QStringLiteral("the person's own words")});
             } else {
-                QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("question"), 10000);
+                // The event comes after the save, so what it announces is
+                // on disk by now; the file alone can be seen before the event.
+                QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(id), 10000);
+                const QByteArray both = saved.stop();
+                QVERIFY2(both.isEmpty(), both.constData());
                 const queue::Item it = *m.r.item(id);
+                QCOMPARE(it.unsent, QStringLiteral("question"));
                 QCOMPARE(it.unsentPane, lead);
                 QVERIFY(it.leadAsked.isEmpty());
                 QVERIFY2(it.leadNote.contains(QStringLiteral("couldn't confirm the question to the lead was sent")),
                          qPrintable(it.leadNote));
                 QVERIFY2(it.unsentNote.contains(QStringLiteral("input box")), qPrintable(it.unsentNote));
-                QVERIFY(m.r.needsYou(id));
+                QCOMPARE(m.raw(QStringLiteral("lead")).count("kind=\"question\""), 1);  // typed once
                 QCOMPARE(m.raw(QStringLiteral("lead")).count('\r'), 1);  // one Enter, never another
                 QCOMPARE(m.r.show(id).value(QStringLiteral("unsent_pane")).toString(), lead);
                 // Not from an agent's pane; from you, it clears.
@@ -13655,6 +13856,26 @@ private slots:
         DaemonPty::killAllSessions(rig.sock);
     }
 
+    // A pane's folder is its own from the moment it starts: until the forked
+    // child has changed into it, /proc still shows this process's folder,
+    // which a split's reply must not give as the new pane's.
+    void ptyFolderIsItsOwnFromTheStart() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString start = QFileInfo(dir.path()).canonicalFilePath();
+        QVERIFY(QDir(start).mkdir(QStringLiteral("sub")));
+        for (int i = 0; i < 50; ++i) {
+            Pty pty;
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("read x; cd sub; read x")},
+                              start, {}, 80, 24, 0, 0));
+            QCOMPARE(pty.foregroundWorkingDirectory(), start);
+            if (i > 0) continue;
+            // And live after that: it follows the program's own cd.
+            pty.write("\n");
+            QTRY_COMPARE_WITH_TIMEOUT(pty.foregroundWorkingDirectory(), start + QStringLiteral("/sub"), 5000);
+        }
+    }
+
     // The queue's spawns beside a worker pin the repository its worktree is
     // made in (worktree_repo, the queue's root): the worker, sandboxed, may
     // have moved into a folder with a repository of its own and a hook,
@@ -15749,13 +15970,17 @@ private slots:
         QVERIFY(rig.turn("bad 2\n"));
         QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
         const QList<pid_t> old = rig.pids();
-        rig.remove(QStringLiteral("slow"));
-        rig.write(QStringLiteral("slow"), "");
+        // `slow` stays throughout: without it even briefly, the old check
+        // could end by itself before the takeover.
         QVERIFY(takeOver(QStringLiteral("mid-build")));
         for (pid_t p : old) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(rig.runs(), 3, 10000);  // again, in the new daemon
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2 && rig.pids() != old, 10000);
+        const QList<pid_t> again = rig.pids();
         rig.remove(QStringLiteral("slow"));
-        QVERIFY(rig.waitState("fixing", 2));
+        QVERIFY2(rig.waitState("fixing", 2), QJsonDocument(rig.status()).toJson().constData());
+        // It ended by itself; the child it left behind goes too.
+        for (pid_t p : again) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 2, 5000);
 
         // Mid-turn: the turn that began before it is still checked after.

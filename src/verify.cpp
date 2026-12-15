@@ -55,6 +55,35 @@ QList<Command> parseCommands(const QVariant& value) {
     return out;
 }
 
+QList<NarrowRule> parseNarrow(const QVariant& value) {
+    // Plain names only: the check goes into a command line as it is, and a
+    // path is compared with git's, not matched.
+    static const QRegularExpression plain(QStringLiteral("^[A-Za-z0-9_][A-Za-z0-9._+-]*\\z"));
+    auto parts = [](const QString& path) -> QStringList {
+        const QStringList all = path.split('/');
+        for (const QString& p : all)
+            if (!plain.match(p).hasMatch()) return {};
+        return all;
+    };
+    QList<NarrowRule> out;
+    for (const QVariant& entry : value.toList()) {
+        const QVariantMap m = entry.toMap();
+        NarrowRule r;
+        r.check = m.value(QStringLiteral("check")).toString();
+        r.name = m.value(QStringLiteral("name")).toString().trimmed();
+        if (r.name.isEmpty()) r.name = r.check.section('/', -1);
+        bool ok = !parts(r.check).isEmpty();
+        for (const QVariant& p : m.value(QStringLiteral("paths")).toList()) {
+            QString path = p.toString();
+            if (path.endsWith('/')) path.chop(1);
+            ok = ok && !parts(path).isEmpty();
+            r.paths << path + '/';
+        }
+        if (ok && !r.paths.isEmpty()) out << r;
+    }
+    return out;
+}
+
 Settings settingsFrom(const QVariantMap& table) {
     Settings s;
     if (table.contains(QStringLiteral("commands"))) {
@@ -76,6 +105,7 @@ Settings settingsFrom(const QVariantMap& table) {
 
 Settings merge(const Settings& global, const Settings& repo, const QVariantMap& repoTable) {
     Settings s = global;
+    s.narrow = repo.narrow;
     if (repo.hasCommands) {
         s.commands = repo.commands;
         s.hasCommands = true;
@@ -105,6 +135,7 @@ RepoFile parseRepoFile(const QByteArray& content) {
                   ? top.value(QStringLiteral("verify")).toMap()
                   : top;
     f.settings = settingsFrom(f.table);
+    f.settings.narrow = parseNarrow(f.table.value(QStringLiteral("narrow")));
     f.proof = proof::configFrom(top.value(QStringLiteral("proof")).toMap());
     return f;
 }
@@ -266,6 +297,123 @@ Provenance provenance(const QString& root) {
     const git::ProcessResult url = run({QStringLiteral("remote"), QStringLiteral("get-url"), remote});
     if (url.succeeded()) p.remote = describeRemote(QString::fromUtf8(url.stdoutBytes));
     return p;
+}
+
+// --- narrowing -----------------------------------------------------------------------
+
+Narrowed narrowFor(const QString& root, const QString& base, const QList<NarrowRule>& rules, const QString& fileRoot) {
+    Narrowed n;
+    n.base = base;
+    auto no = [&n](const QString& why) {
+        n.why = why;
+        return n;
+    };
+    static const QRegularExpression fullId(QStringLiteral("^([0-9a-f]{40}|[0-9a-f]{64})$"));
+    if (rules.isEmpty()) return no(QStringLiteral("its verify.toml narrows nothing"));
+    if (!fullId.match(base).hasMatch()) return no(QStringLiteral("there's no pinned base commit"));
+
+    git::RunOptions opts;
+    opts.timeoutMs = 30000;
+    opts.optionalLocks = false;
+    // A replacement ref can't stand in for the base.
+    opts.env.insert(QStringLiteral("GIT_NO_REPLACE_OBJECTS"), QStringLiteral("1"));
+    auto run = [&](const QStringList& args) {
+        return git::runGit(root, QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"), QStringLiteral("-c"),
+                                             QStringLiteral("core.untrackedCache=false")} + args, opts);
+    };
+    const QString unread = QStringLiteral("git couldn't say what changed");
+
+    const git::ProcessResult head = run({QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                                         QStringLiteral("HEAD^{commit}")});
+    if (!head.succeeded()) return no(unread);
+    n.head = head.out().trimmed();
+    if (!run({QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, n.head}).succeeded())
+        return no(QStringLiteral("its branch isn't made from the pinned base commit"));
+
+    // Entries marked assume-unchanged (lower case) or skip-worktree (S) hide
+    // their edits from a diff, and unmerged ones (M) have no one content.
+    const git::ProcessResult index = run({QStringLiteral("ls-files"), QStringLiteral("-v"), QStringLiteral("-z")});
+    if (!index.succeeded()) return no(unread);
+    for (const QByteArray& entry : index.stdoutBytes.split('\0'))
+        if (!entry.isEmpty() && entry[0] != 'H') return no(QStringLiteral("its index has entries a diff doesn't show"));
+
+    // Each change as git records it, both sides of a rename on their own.
+    QSet<QString> changed;
+    const QStringList diff{QStringLiteral("--raw"), QStringLiteral("-z"), QStringLiteral("--no-renames"), QStringLiteral("--no-ext-diff"),
+                           QStringLiteral("--no-relative"), QStringLiteral("--ignore-submodules=none")};
+    const QList<QStringList> sides{
+        QStringList{QStringLiteral("diff")} + diff + QStringList{base, n.head, QStringLiteral("--")},             // committed
+        QStringList{QStringLiteral("diff"), QStringLiteral("--cached")} + diff + QStringList{base, QStringLiteral("--")},  // staged
+        QStringList{QStringLiteral("diff")} + diff + QStringList{base, QStringLiteral("--")}};                    // in the files
+    for (const QStringList& args : sides) {
+        const git::ProcessResult r = run(args);
+        if (!r.succeeded()) return no(unread);
+        // ":<old mode> <new mode> <old id> <new id> <letter>", then its path.
+        QList<QByteArray> fields = r.stdoutBytes.split('\0');
+        if (!fields.isEmpty() && fields.last().isEmpty()) fields.removeLast();
+        if (fields.size() % 2) return no(unread);
+        for (qsizetype i = 0; i < fields.size(); i += 2) {
+            const QList<QByteArray> meta = fields[i].split(' ');
+            if (meta.size() != 5 || !meta[0].startsWith(':')) return no(unread);
+            const QString path = QString::fromUtf8(fields[i + 1]);
+            for (const QByteArray& mode : {meta[0].mid(1), meta[1]})
+                if (mode != "000000" && mode != "100644" && mode != "100755")
+                    return no(QStringLiteral("%1 is a link or a nested repository").arg(path));
+            changed.insert(path);
+        }
+    }
+    // Only the repository's own .gitignore files count: what the person's
+    // excludes or .git/info/exclude hide is a change like any other.
+    const git::ProcessResult untracked = run({QStringLiteral("ls-files"), QStringLiteral("--others"), QStringLiteral("-z"),
+                                              QStringLiteral("--exclude-per-directory=.gitignore")});
+    if (!untracked.succeeded()) return no(unread);
+    for (const QByteArray& entry : untracked.stdoutBytes.split('\0')) {
+        if (entry.isEmpty()) continue;
+        const QString path = QString::fromUtf8(entry);
+        if (path.endsWith('/') || QFileInfo(QDir(root).filePath(path)).isSymLink())
+            return no(QStringLiteral("%1 is a link or a nested repository").arg(path));
+        changed.insert(path);
+    }
+    if (changed.isEmpty()) return no(QStringLiteral("nothing changed since the pinned base commit"));
+    n.files = int(changed.size());
+
+    // What the base has at a path: "<mode> blob <id>\t<path>".
+    auto inBase = [&](const QString& path, bool executable) {
+        const git::ProcessResult r = run({QStringLiteral("ls-tree"), QStringLiteral("-z"), QStringLiteral("--full-tree"), base,
+                                          QStringLiteral("--"), path});
+        return r.succeeded() && (r.stdoutBytes.startsWith("100755 blob ") ||
+                                 (!executable && r.stdoutBytes.startsWith("100644 blob ")));
+    };
+    const QString config = QStringLiteral(".cortland/verify.toml");
+    if (changed.contains(config) || (QDir::cleanPath(fileRoot) == QDir::cleanPath(root) && !inBase(config, false)))
+        return no(QStringLiteral("its verify.toml isn't the pinned base's"));
+
+    QString why;
+    for (const NarrowRule& rule : rules) {
+        const auto outside = std::find_if(changed.cbegin(), changed.cend(), [&rule](const QString& path) {
+            return std::none_of(rule.paths.cbegin(), rule.paths.cend(), [&path](const QString& p) { return path.startsWith(p); });
+        });
+        if (outside != changed.cend()) {
+            if (why.isEmpty()) why = QStringLiteral("%1 is outside %2").arg(*outside, rule.paths.join(QStringLiteral(", ")));
+        } else if (changed.contains(rule.check)) {
+            why = QStringLiteral("it changes %1 itself").arg(rule.check);
+        } else if (!inBase(rule.check, true)) {
+            why = QStringLiteral("%1 isn't an executable file of the pinned base commit").arg(rule.check);
+        } else {
+            n.rule = rule;
+            n.ok = true;
+            return n;
+        }
+    }
+    return no(why);
+}
+
+QVariantMap toVariant(const Narrowed& n) {
+    return {{QStringLiteral("base"), n.base},
+            {QStringLiteral("head"), n.head},
+            {QStringLiteral("check"), n.rule.check},
+            {QStringLiteral("paths"), n.rule.paths},
+            {QStringLiteral("files"), n.files}};
 }
 
 // --- trust ---------------------------------------------------------------------------
@@ -524,7 +672,8 @@ QVariantMap toVariant(const Evidence& e) {
             {QStringLiteral("config"), e.config},
             {QStringLiteral("environment"), e.environment},
             {QStringLiteral("environmentKeys"), e.environmentKeys},
-            {QStringLiteral("startedMs"), e.startedMs}};
+            {QStringLiteral("startedMs"), e.startedMs},
+            {QStringLiteral("narrow"), e.narrow}};
 }
 
 QJsonObject evidenceJson(const QVariantMap& m) {
@@ -539,7 +688,24 @@ QJsonObject evidenceJson(const QVariantMap& m) {
         o[QStringLiteral("revision_after")] = v;
     if (const QString v = m.value(QStringLiteral("treeAfter")).toString(); !v.isEmpty()) o[QStringLiteral("tree_after")] = v;
     if (m.value(QStringLiteral("inputsChanged")).toBool()) o[QStringLiteral("inputs_changed")] = true;
+    if (const QVariantMap n = m.value(QStringLiteral("narrow")).toMap(); !n.isEmpty())
+        o[QStringLiteral("narrow")] = QJsonObject::fromVariantMap(n);
     return o;
+}
+
+QJsonObject resultJson(const QVariantMap& result) {
+    QJsonObject out{{QStringLiteral("root"), result.value(QStringLiteral("root")).toString()},
+                    {QStringLiteral("status"), result.value(QStringLiteral("status")).toString()}};
+    if (!result.contains(QStringLiteral("checks"))) return out;
+    QJsonArray checks;
+    for (const QVariant& v : result.value(QStringLiteral("checks")).toList()) checks << checkJson(v.toMap());
+    out[QStringLiteral("checks")] = checks;
+    if (result.value(QStringLiteral("reused")).toBool()) out[QStringLiteral("reused")] = true;
+    if (result.contains(QStringLiteral("evidence")))
+        out[QStringLiteral("evidence")] = evidenceJson(result.value(QStringLiteral("evidence")).toMap());
+    out[QStringLiteral("passed")] = result.value(QStringLiteral("passed")).toInt();
+    out[QStringLiteral("failed")] = result.value(QStringLiteral("failed")).toInt();
+    return out;
 }
 
 QJsonObject baselineJson(const QVariantMap& result) {
@@ -869,6 +1035,7 @@ public:
         });
         clock.start();
         p->start(how.program, args);
+        m_pgid = pid_t(p->processId());
         // The command has its copy; with this one closed, the pipe ends when it does.
         if (writeEnd >= 0) ::close(writeEnd);
         m_timer.start(std::chrono::milliseconds(m_runLeftMs));
@@ -883,8 +1050,9 @@ public:
         QProcess* p = m_process;
         m_process = nullptr;
         QObject::disconnect(p, nullptr, nullptr, nullptr);
-        const qint64 pid = p->processId();
-        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
+        // Kept from its start: once it has ended, processId() is 0, and what
+        // it left behind would stay.
+        if (const pid_t group = std::exchange(m_pgid, 0); group > 0) ::kill(-group, SIGKILL);
         if (p->state() != QProcess::NotRunning) p->kill();
         QObject::connect(p, &QProcess::finished, p, &QObject::deleteLater);
         if (p->state() == QProcess::NotRunning) p->deleteLater();
@@ -977,6 +1145,7 @@ private:
     }
 
     QPointer<QProcess> m_process;
+    pid_t m_pgid = 0;    // its process group, while there may be anything in it
     QTimer m_timer;      // the run's budget, stopped while it waits
     QTimer m_waitTimer;  // the waits' budget, running while it waits
     bool m_timedOut = false;
@@ -1007,6 +1176,8 @@ struct VerifyModel::Run {
     int seq = 0;
     std::unique_ptr<Job> job;
     bool replaying = false;      // job is checks[index]'s replay
+    std::optional<Narrowed> narrow;  // only its check runs, for this base
+    QList<NarrowRule> narrowRules;   // what it was decided with
 };
 
 namespace {
@@ -1022,6 +1193,7 @@ QString headRevision(const QString& root) {
 struct Identity {
     QString tree;
     QString revision;
+    Narrowed narrow;  // a narrowed run's, looked at again
 };
 }  // namespace
 
@@ -1113,11 +1285,15 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
             status = "error";
             r.reason = tr(".cortland/verify.toml: %1").arg(file.error);
             r.settings = {};
-        } else if ((file.settings.hasCommands && !file.settings.commands.isEmpty()) || !file.proof.serve.isEmpty()) {
+        } else if ((file.settings.hasCommands && !file.settings.commands.isEmpty()) || !file.proof.serve.isEmpty() ||
+                   !file.settings.narrow.isEmpty()) {
             // Its commands, or the command that starts its site for the
             // proof's screenshots: either runs only once it's allowed.
             r.fromFile = file.settings.hasCommands && !file.settings.commands.isEmpty();
             for (const Command& c : file.settings.commands) r.fileCommands << c.command;
+            for (const NarrowRule& n : file.settings.narrow)
+                r.fileCommands << n.command().command +
+                                      QStringLiteral("    # narrow: alone, for a change only in %1").arg(n.paths.join(QStringLiteral(", ")));
             r.fileServe = file.proof.serve;
             if (!r.fileServe.isEmpty())
                 r.fileCommands << r.fileServe + QStringLiteral("    # [proof] serve: starts the site for proof screenshots");
@@ -1530,7 +1706,7 @@ void VerifyModel::clearNote(const QString& rootIn) {
     bump();
 }
 
-bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString* error) {
+bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString* error, const Narrowed* narrow) {
     auto unavailable = [&](const QString& why) {
         r.status = "unavailable";
         r.reason = why;
@@ -1544,6 +1720,12 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     if (!launchFor(paneId, r.root, &launch, &why)) return unavailable(why);
     auto run = std::make_unique<Run>();
     run->commands = r.settings.commands;
+    if (narrow) {
+        run->commands = {narrow->rule.command()};
+        run->narrow = *narrow;
+        run->narrowRules = r.settings.narrow;
+        run->evidence.narrow = toVariant(*narrow);
+    }
     run->seq = r.changeSeq;
     run->launch = launch;
     run->env = commandEnvironment();
@@ -1581,7 +1763,7 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
         fingerprinted(root, id, got.tree, got.revision);
     });
     watcher->setFuture(QtConcurrent::run([fingerprint = m_env.fingerprint, root] {
-        return Identity{fingerprint(root), headRevision(root)};
+        return Identity{fingerprint(root), headRevision(root), {}};
     }));
     return true;
 }
@@ -1603,6 +1785,7 @@ void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QStrin
         r->checks = r->lastPass->checks;
         r->checksTimeout = r->lastPass->timeoutSeconds;
         r->evidence = r->lastPass->evidence;
+        r->evidence.narrow = run->evidence.narrow;
         r->reused = true;
         complete(*r);
         return;
@@ -1612,7 +1795,8 @@ void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QStrin
 
 void VerifyModel::finishRun(Root& r) {
     Run* run = r.run.get();
-    if (!run->canFingerprint || run->tree.isEmpty()) {
+    const bool identify = run->canFingerprint && !run->tree.isEmpty();
+    if (!identify && !run->narrow) {
         complete(r);
         return;
     }
@@ -1622,25 +1806,35 @@ void VerifyModel::finishRun(Root& r) {
     const quint64 id = run->id;
     const QString root = r.root;
     auto* watcher = new QFutureWatcher<Identity>(this);
-    connect(watcher, &QFutureWatcher<Identity>::finished, this, [this, watcher, root, id] {
+    connect(watcher, &QFutureWatcher<Identity>::finished, this, [this, watcher, root, id, identify] {
         watcher->deleteLater();
         const Identity got = watcher->result();
         Root* r = m_roots.value(root);
         if (!r || !r->run || r->run->id != id) return;  // stopped, or another run since
         Evidence& e = r->run->evidence;
-        e.treeAfter = got.tree;
-        e.revisionAfter = got.revision;
-        e.inputsChanged = got.tree != e.tree || got.revision != e.revision;
+        if (identify) {
+            e.treeAfter = got.tree;
+            e.revisionAfter = got.revision;
+            e.inputsChanged = got.tree != e.tree || got.revision != e.revision;
+        }
+        // Its one check says nothing about a change it no longer covers.
+        if (const auto& n = r->run->narrow; n && (!got.narrow.ok || got.narrow.head != n->head || got.narrow.rule != n->rule))
+            e.inputsChanged = true;
         complete(*r);
     });
-    watcher->setFuture(QtConcurrent::run([fingerprint = m_env.fingerprint, root] {
-        return Identity{fingerprint(root), headRevision(root)};
+    watcher->setFuture(QtConcurrent::run([fingerprint = identify ? m_env.fingerprint : nullptr, root, narrow = run->narrow,
+                                          rules = run->narrowRules, fileRoot = r.fileRoot] {
+        Identity now;
+        if (fingerprint) now = {fingerprint(root), headRevision(root), {}};
+        if (narrow) now.narrow = narrowFor(root, narrow->base, rules, fileRoot);
+        return now;
     }));
 }
 
 void VerifyModel::cancel(Root& r) {
     if (!r.run) return;
     r.run.reset();
+    startAfterNarrow(r);
     checksEnded(r.root);
     for (CheckResult& c : r.checks) {
         if (c.state == State::Queued || c.state == State::Running) {
@@ -1846,7 +2040,8 @@ struct VerifyModel::BaselineRun {
 
 bool VerifyModel::runningBaseline(const QString& dir) const { return m_baselines.contains(QDir::cleanPath(dir)); }
 
-void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int through, BaselineDone done) {
+void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int through, BaselineDone done,
+                              const QString& narrow) {
     const QString dir = QDir::cleanPath(dirIn);
     auto fail = [&](const QString& why) {
         QTimer::singleShot(0, this, [done, why] {
@@ -1868,7 +2063,13 @@ void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int t
         return fail(tr("its .cortland/verify.toml came from the repository's remote and hasn't been allowed"));
     if (r.status == "declined") return fail(tr("its .cortland/verify.toml is declined (Don't run)"));
     if (r.status == "error") return fail(r.reason);
-    if (r.settings.commands.isEmpty()) return fail(tr("there are no checks to run"));
+    QList<Command> commands = r.settings.commands;
+    if (!narrow.isEmpty()) {
+        commands.clear();
+        for (const NarrowRule& n : std::as_const(r.settings.narrow))
+            if (n.check == narrow && commands.isEmpty()) commands << n.command();
+    }
+    if (commands.isEmpty()) return fail(tr("there are no checks to run"));
     Launch launch;
     QString why;
     if (!launchFor(paneId, info->root, &launch, &why)) return fail(why);
@@ -1892,13 +2093,13 @@ void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int t
     run->pane = paneId;
     run->launch = launch;
     run->sandboxed = sandboxed;
-    run->commands = r.settings.commands.mid(0, std::clamp<int>(through, 1, int(r.settings.commands.size())));
+    run->commands = commands.mid(0, std::clamp<int>(through, 1, int(commands.size())));
     run->timeoutSeconds = r.settings.timeoutSeconds;
     run->lockWaitSeconds = r.settings.lockWaitSeconds;
     run->env = commandEnvironment();
     // The fingerprint of every command the checkout runs, as its own run's
     // evidence has it: what the item's result is compared with.
-    run->evidence.config = configFingerprint(r.settings.commands, r.settings.timeoutSeconds, r.settings.lockWaitSeconds);
+    run->evidence.config = configFingerprint(commands, r.settings.timeoutSeconds, r.settings.lockWaitSeconds);
     run->evidence.environment = environmentFingerprint(run->env, &run->evidence.environmentKeys);
     run->evidence.startedMs = QDateTime::currentMSecsSinceEpoch();
     for (const Command& c : std::as_const(run->commands)) run->checks << CheckResult{c.name, c.command, State::Queued, -1, 0, {}};
@@ -2418,6 +2619,7 @@ void VerifyModel::complete(Root& r) {
     const QList<Command> commands = r.run ? r.run->commands : QList<Command>{};
     if (r.run && !r.reused) r.evidence = r.run->evidence;
     r.run.reset();
+    startAfterNarrow(r);
     checksEnded(r.root);
     r.ranSeq = seq;
     r.finishedMs = QDateTime::currentMSecsSinceEpoch();
@@ -2610,6 +2812,15 @@ void VerifyModel::runForPane(const QString& paneId, bool wait, std::function<voi
     if (info->root.isEmpty()) return fail(tr("That pane isn't in a git repository"));
     const QString root = QDir::cleanPath(info->root);
     Root* existing = m_roots.value(root);
+    if (existing && existing->run && existing->run->narrow) {
+        // That run is one check, not these: they start when it ends.
+        if (!wait) {
+            done({{QStringLiteral("ok"), true}, {QStringLiteral("root"), root}, {QStringLiteral("status"), "running"}});
+            done = [](const QVariantMap&) {};
+        }
+        existing->afterNarrow << [this, paneId, wait, done = std::move(done)] { runForPane(paneId, wait, done); };
+        return;
+    }
     if (!existing || !existing->run) {
         Root& r = load(root);
         if (r.status == "checking") {
@@ -2651,6 +2862,51 @@ void VerifyModel::runForPane(const QString& paneId, bool wait, std::function<voi
         return;
     }
     r.waiters << std::move(done);
+}
+
+void VerifyModel::startAfterNarrow(Root& r) {
+    for (const auto& next : std::exchange(r.afterNarrow, {})) QTimer::singleShot(0, this, next);
+}
+
+void VerifyModel::runNarrow(const QString& paneId, const QString& base, std::function<void(const QVariantMap&)> done) {
+    auto fail = [&done](const QString& why) { done({{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}}); };
+    if (m_env.isRemote && m_env.isRemote()) return fail(tr("Checks don't run in a remote window"));
+    const std::optional<PaneInfo> info = paneInfo(paneId);
+    if (!info) return fail(tr("Terminal pane not found"));
+    if (info->root.isEmpty()) return fail(tr("That pane isn't in a git repository"));
+    const QString root = QDir::cleanPath(info->root);
+    auto again = [this, paneId, base, done] { runNarrow(paneId, base, done); };
+    if (Root* existing = m_roots.value(root); existing && existing->run) {
+        if (!existing->run->narrow) return fail(tr("its full checks are running"));
+        existing->afterNarrow << again;
+        return;
+    }
+    Root& r = load(root);
+    if (r.status == "checking") {
+        r.pendingControl << again;
+        return;
+    }
+    if (r.status != "idle" && r.status != "done") return fail(tr("its checks can't run (status: %1)").arg(r.status));
+    const QList<NarrowRule> rules = r.settings.narrow;
+    auto* watcher = new QFutureWatcher<Narrowed>(this);
+    connect(watcher, &QFutureWatcher<Narrowed>::finished, this, [this, watcher, paneId, root, rules, done, again] {
+        watcher->deleteLater();
+        const Narrowed got = watcher->result();
+        auto fail = [&done](const QString& why) { done({{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}}); };
+        if (!got.ok) return fail(got.why);
+        if (checksRunning(root)) return again();  // started meanwhile
+        Root& r = load(root);
+        if ((r.status != "idle" && r.status != "done") || r.settings.narrow != rules)
+            return fail(tr("its verify.toml changed"));
+        QString error;
+        if (!start(r, paneId, Trigger::Control, &error, &got)) {
+            bump();
+            return fail(error.isEmpty() ? tr("The checks couldn't start") : error);
+        }
+        r.waiters << done;
+        bump();
+    });
+    watcher->setFuture(QtConcurrent::run([root, base, rules, fileRoot = r.fileRoot] { return narrowFor(root, base, rules, fileRoot); }));
 }
 
 // --- headless sessions (cortlandd) -------------------------------------------------------
@@ -2725,6 +2981,7 @@ void VerifyModel::stopAll(const QString& why) {
         if (proofsite::Server* site = m_sites.take(pane)) delete site;
     }
     for (Root* r : std::as_const(m_roots)) {
+        r->afterNarrow.clear();  // before cancel, which would start them
         cancel(*r);
         r->pendingTurn = false;
         r->pendingRun = false;

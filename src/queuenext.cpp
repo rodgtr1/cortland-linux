@@ -18,6 +18,7 @@ QString short7(const QString& s) { return s.isEmpty() ? QStringLiteral("nothing"
 // Where an item's accepted commit is, in words.
 QString whereText(const QString& in, bool hasPr) {
     if (in == QLatin1String("merged")) return QStringLiteral("merged");
+    if (in == QLatin1String("other_branch")) return QStringLiteral("merged into another branch");
     if (in == QLatin1String("on_pr")) return QStringLiteral("on the PR");
     if (in == QLatin1String("published")) return QStringLiteral("published, by Cortland's record");
     if (in == QLatin1String("no")) return hasPr ? QStringLiteral("not on the PR") : QStringLiteral("not published");
@@ -53,6 +54,7 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     // What remains: every phase or fix whose accepted work isn't on the PR
     // or merged, accepted or not.
     QJsonArray remains;
+    int missing = 0;  // of those, the ones its PR didn't have
     for (const QJsonValue& x : v.value(QStringLiteral("outstanding")).toArray()) {
         const QJsonObject o = x.toObject();
         const QString kind = str(o, "kind") == QLatin1String("fix") ? QStringLiteral("fix") : QStringLiteral("phase");
@@ -63,14 +65,15 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
         if (!str(o, "why").isEmpty()) r[QStringLiteral("why")] = str(o, "why");
         QString line = str(o, "title").isEmpty() ? str(o, "id") : QStringLiteral("%1 · %2").arg(str(o, "id"), str(o, "title"));
         if (kind == QLatin1String("fix")) line += QStringLiteral(" (fix)");
-        line += QStringLiteral(": ") + (str(o, "in") == QLatin1String("not_accepted") && !str(o, "why").isEmpty()
+        const bool elsewhere = str(o, "in") == QLatin1String("other_branch");
+        if (!elsewhere) ++missing;
+        line += QStringLiteral(": ") + ((elsewhere || str(o, "in") == QLatin1String("not_accepted")) && !str(o, "why").isEmpty()
                                             ? str(o, "why")
                                             : whereText(str(o, "in"), hasPr));
         r[QStringLiteral("line")] = line;
         remains << r;
     }
     out[QStringLiteral("remains")] = remains;
-    const int missing = int(remains.size());
     auto accepted = [&](int n) { return n == 1 ? QStringLiteral("1 accepted item") : QStringLiteral("%1 accepted items").arg(n); };
 
     QString headline, tone, action, label, note;
@@ -79,7 +82,11 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
         headline = QStringLiteral("In progress");
         tone = QStringLiteral("sub");
     } else if (status == QLatin1String("waiting")) {
-        headline = QStringLiteral("Waiting for its base");
+        // With a PR: it was merged, into a branch that isn't the default one.
+        headline = hasPr ? QStringLiteral("%1 was merged into %2, not %3")
+                               .arg(prLabel, str(pr, "base").isEmpty() ? QStringLiteral("an unknown branch") : str(pr, "base"),
+                                    str(v.value(QStringLiteral("target")).toObject(), "branch"))
+                         : QStringLiteral("Waiting for its base");
         tone = QStringLiteral("blocked");
     } else if (status == QLatin1String("not_published")) {
         headline = onto.isEmpty() ? QStringLiteral("Not on a PR yet") : QStringLiteral("Not on a PR yet · onto %1").arg(onto);

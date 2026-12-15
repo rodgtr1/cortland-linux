@@ -1,0 +1,40 @@
+:root {
+  --paper: #f3f1ea;
+  --card: #fffdf8;
+  --ink: #24302b;
+  --soft: #66706a;
+  --line: #d9d6ca;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 48px 24px;
+  background: var(--paper);
+  color: var(--ink);
+  font: 18px/1.4 system-ui, sans-serif;
+}
+
+header, main { max-width: 860px; margin: 0 auto; }
+h1 { margin: 0; font-size: 44px; }
+header p { margin: 4px 0 32px; color: var(--soft); }
+
+main {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 20px;
+}
+
+.trail {
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.trail h2 { margin: 0; font-size: 24px; }
+.trail p { margin: 0; }
+.status { color: var(--soft); }
+.trail .time { margin-top: 20px; font-size: 40px; font-weight: 700; }
+.facts { color: var(--soft); }
