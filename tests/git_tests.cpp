@@ -9402,6 +9402,92 @@ max_auto_rounds = 3
         QCOMPARE(rig.messages().size(), 1);
     }
 
+    // Show change on a risk warning: the line a finding is on, far down the
+    // second file of a large turn, carried from the alarm (RiskCenter::warnings)
+    // to the changes pane following that agent, for the turn it was found in.
+    void alarmWarningShowsItsLineInTheTurnsChanges() {
+        RiskRig rig;
+        ChangesModel::setEnvironment({&rig.turns, [](const QString&) { return true; }, {}, {}, {}});
+        auto unset = qScopeGuard([] { ChangesModel::setEnvironment({}); });
+        // Two keys: one key twice is one warning.
+        const QString key = fakeKey("sk_live_", 24), other = fakeKey("sk_live_", 24, 'b');
+        QByteArray pay;
+        for (int i = 1; i <= 6000; ++i)
+            pay += i == 150    ? "const k = \"" + key.toUtf8() + "\";\n"
+                   : i == 5800 ? "const k = \"" + other.toUtf8() + "\";\n"
+                               : "const v" + QByteArray::number(i) + " = 1;\n";
+        rig.turn([&] {
+            rig.repo.write("a.txt", "two\n");
+            rig.repo.write("src/pay.ts", pay);
+        });
+        QCOMPARE(rig.messages().size(), 2);
+        QList<int> lines;
+        for (const QVariant& v : rig.center.warnings(rig.pane)) {
+            const QVariantMap w = v.toMap();
+            QCOMPARE(w.value("file").toString(), QString("src/pay.ts"));
+            lines << w.value("line").toInt();
+            QCOMPARE(w.value("location").toString(), rig.repo.file("src/pay.ts") + ':' + QString::number(lines.last()));
+            QCOMPARE(w.value("root").toString(), rig.repo.path);
+            QVERIFY(w.value("lastTurn").toBool());
+            // Where, never what.
+            const QByteArray json = QJsonDocument(QJsonObject::fromVariantMap(w)).toJson();
+            QVERIFY(!json.contains(key.mid(8).toUtf8()) && !json.contains(other.mid(8).toUtf8()));
+        }
+        std::sort(lines.begin(), lines.end());
+        QCOMPARE(lines, (QList<int>{150, 5800}));
+
+        auto target = [](const ChangesModel& m) {
+            QList<int> out;
+            for (int i = 0; i < m.rowCount(); ++i)
+                if (m.data(m.index(i), ChangesModel::TargetRole).toBool())
+                    out << i << m.data(m.index(i), ChangesModel::NumberRole).toInt();
+            return out;
+        };
+        // A new pane, opened as Main.qml's openChanges does for Show change.
+        ChangesModel m;
+        QSignalSpy revealed(&m, &ChangesModel::lineRequested);
+        m.setActive(true);
+        m.showTurn(rig.pane, "src/pay.ts", 5800, 1);
+        m.setRepositoryRoot(rig.repo.path);
+        QTRY_COMPARE_WITH_TIMEOUT(revealed.size(), 1, 10000);
+        QCOMPARE(m.scope(), 1);
+        QCOMPARE(m.followedPane(), rig.pane);
+        QCOMPARE(m.fileCount(), 2);
+        QVERIFY(m.fileRow("a.txt") < m.fileRow("src/pay.ts"));
+        const int row = revealed.last().at(0).toInt();
+        QCOMPARE(target(m), (QList<int>{row, 5800}));
+        QCOMPARE(m.pathAt(row), QString("src/pay.ts"));
+        QCOMPARE(m.data(m.index(row), ChangesModel::RowKindRole).toString(), QString("added"));
+        QCOMPARE(m.note(), QString());
+
+        // The pane already open, on This session: one load, on that scope.
+        m.showTurn(rig.pane, "src/pay.ts", 150, 2);
+        QTRY_COMPARE_WITH_TIMEOUT(revealed.size(), 2, 10000);
+        QCOMPARE(m.scope(), 2);
+        QCOMPARE(target(m).value(1), 150);
+        QCOMPARE(target(m).value(0), revealed.last().at(0).toInt());
+
+        // A later turn moved the line: the warning follows it, and so does Show change.
+        rig.turn([&] { rig.repo.write("src/pay.ts", "// header\n" + pay); });
+        rig.settle();
+        lines.clear();
+        for (const QVariant& v : rig.center.warnings(rig.pane)) lines << v.toMap().value("line").toInt();
+        std::sort(lines.begin(), lines.end());
+        QCOMPARE(lines, (QList<int>{151, 5801}));
+        // A turn's line the next turn didn't touch: not in This turn's diff.
+        QSignalSpy scrolled(&m, &ChangesModel::scrollRequested);
+        m.showTurn(rig.pane, "src/pay.ts", 5801, 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.note().isEmpty(), 10000);
+        QVERIFY2(m.note().startsWith("Line 5801 of src/pay.ts isn't in this diff"), qPrintable(m.note()));
+        QVERIFY(target(m).isEmpty());
+        QCOMPARE(scrolled.last().at(0).toInt(), m.fileRow("src/pay.ts"));
+        // This session has it.
+        m.showTurn(rig.pane, "src/pay.ts", 5801, 2);
+        QTRY_COMPARE_WITH_TIMEOUT(target(m).value(1), 5801, 10000);
+        QCOMPARE(m.note(), QString());
+        QVERIFY(!m.note().contains(key.mid(8)));
+    }
+
     // A turn that changed hooks but no files is scanned, and starts nothing else.
     void alarmScansHooksOnlyTurns() {
         RiskRig rig;

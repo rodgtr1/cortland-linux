@@ -82,7 +82,9 @@ FocusScope {
     ChangesModel {
         id: changes
         active: pane.visible
-        onScrollRequested: (row) => { list.scrollRow = row; Qt.callLater(list.settle) }
+        onScrollRequested: (row) => { list.scrollRow = row; list.scrollCentered = false; Qt.callLater(list.settle) }
+        // A risk warning's line: in the middle, so what's around it shows.
+        onLineRequested: (row) => { list.scrollRow = row; list.scrollCentered = true; Qt.callLater(list.settle) }
         onFailed: (title, message) => { failure.title = title; failure.text = message; failure.open() }
     }
 
@@ -646,7 +648,10 @@ FocusScope {
         height: visible ? 26 : 0
         color: appTheme.surface0
         Text {
+            objectName: "changesNote"
             x: 12
+            width: parent.width - 48
+            elide: Text.ElideRight
             anchors.verticalCenter: parent.verticalCenter
             text: changes.note
             color: appTheme.foreground
@@ -676,6 +681,7 @@ FocusScope {
     // --- the rows --------------------------------------------------------------------
     ListView {
         id: list
+        objectName: "changesList"
         anchors.top: noteBar.bottom
         anchors.left: parent.left
         anchors.right: parent.right
@@ -692,9 +698,10 @@ FocusScope {
         // unless the model asked to show a file, which wins.
         property real keptY: 0
         property int scrollRow: -1
+        property bool scrollCentered: false
         function settle() {
             if (scrollRow >= 0) {
-                positionViewAtIndex(scrollRow, ListView.Beginning)
+                positionViewAtIndex(scrollRow, scrollCentered ? ListView.Center : ListView.Beginning)
                 pane.cursor = scrollRow
                 scrollRow = -1
                 return
@@ -924,6 +931,8 @@ FocusScope {
                     required property int emphasisLength
                     required property var comments
                     required property bool commented
+                    // The line a risk warning's Show change asked for.
+                    required property bool target
                     readonly property bool isAdded: rowKind === "added"
                     readonly property bool isRemoved: rowKind === "removed"
                     readonly property bool isHeader: rowKind === "hunk" || rowKind === "separator"
@@ -938,6 +947,16 @@ FocusScope {
                     height: Math.max(pane.lineHeight, lineText.contentHeight + pane.lineHeight - pane.textHeight)
                     color: isHeader ? Qt.alpha(Qt.color(appTheme.accent), 0.08)
                            : tint.a > 0 ? Qt.rgba(tint.r, tint.g, tint.b, 0.12) : "transparent"
+                    // The line a risk warning points at: outlined in the
+                    // warning's color, so it's found at a glance.
+                    Rectangle {
+                        objectName: "targetLine"
+                        visible: ln.target
+                        anchors.fill: parent
+                        color: Qt.alpha(Qt.color(appTheme.warning), 0.18)
+                        border.color: appTheme.warning
+                        border.width: 1
+                    }
                     // A thin bar beside the change block the cursor is on.
                     Rectangle { visible: pane.cursor === ln.index; width: 3; height: parent.height; color: appTheme.accent }
                     // Lines a comment quotes.

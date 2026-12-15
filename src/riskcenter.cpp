@@ -124,10 +124,15 @@ QVariantList RiskCenter::warnings(const QString& paneId) const {
         const QString& path = w.finding.path;
         // The changes pane shows files in the checkout, on this machine.
         const bool showsChange = !m_env.remote && !path.startsWith(QLatin1String(".git/")) && !path.startsWith('/');
+        const QString full = path.startsWith('/') ? path : w.root + '/' + path;
+        // The line number only, never its text (riskscan.h's Finding).
+        const int line = std::max(0, w.finding.line);
         out << QVariantMap{{"id", w.finding.fingerprint},
                            {"message", w.finding.message},
-                           {"path", path.startsWith('/') ? path : w.root + '/' + path},
+                           {"path", full},
+                           {"location", line > 0 ? full + ':' + QString::number(line) : full},
                            {"file", path},
+                           {"line", line},
                            {"root", w.root},
                            {"counts", risk::countsAsNeedingYou(w.finding.category)},
                            {"showsChange", showsChange},

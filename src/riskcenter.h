@@ -56,7 +56,9 @@ public:
     int revision() const { return m_revision; }
     // For a row: {text, more, counts}, or empty. `counts`: it needs the person.
     QVariantMap summary(const QString& paneId) const;
-    // Most serious first: [{id, message, path, counts, root, showsChange, lastTurn}].
+    // Most serious first: [{id, message, path, location, file, line, counts,
+    // root, showsChange, lastTurn}]. `line`: one-based in the file as it is
+    // now, 0 for the whole file; `location` is path:line, or path for 0.
     Q_INVOKABLE QVariantList warnings(const QString& paneId) const;
     // `scope`: "warning", "file" or "project". Answered with ignoreDone.
     Q_INVOKABLE void ignore(const QString& paneId, const QString& id, const QString& scope);

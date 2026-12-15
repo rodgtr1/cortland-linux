@@ -481,6 +481,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                             : pick.waiting.value(it.id, held.value(it.id));
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
                     if (it.state == queue::State::Ready && !held.contains(it.id)) o[QStringLiteral("startable")] = true;
+                    // Move to draft, as far as the item says; cortlandd adds
+                    // whether the runner is starting it (queueUnreadyError).
+                    if (it.state == queue::State::Ready)
+                        o[QStringLiteral("_unready_blocker")] = queue::unreadyBlocker(it);
                 };
                 // What to look up next, for the reply to start (cortlandd's own key).
                 IntegrationLookups next;
@@ -687,6 +691,14 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         if (const auto q = m_queues.constFind(root); q != m_queues.cend())
                             f[QStringLiteral("updating")] = q->updating.contains(o.value(QStringLiteral("id")).toString());
                         o[QStringLiteral("checks_explain")] = queue::checksExplain(o, last, n, f);
+                    }
+                    // Move to draft: offered while nothing stands in the way
+                    // now; else why not (the panel says it if you try anyway).
+                    if (o.contains(QStringLiteral("_unready_blocker"))) {
+                        QString why = o.take(QStringLiteral("_unready_blocker")).toString();
+                        if (why.isEmpty()) why = queueUnreadyLiveError(root, o.value(QStringLiteral("id")).toString());
+                        if (why.isEmpty()) o[QStringLiteral("unready")] = true;
+                        else o[QStringLiteral("unready_note")] = why;
                     }
                     // Resume (docs/queue.md, "Resume"): its worker's session
                     // gone, and nothing stands in the way; else why not.
@@ -1081,6 +1093,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
 
     // The rest name an item (or, for ready and drop, a stack).
     const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
+    if (action == QLatin1String("queue_unready") && queue::isStackId(id))
+        return fail(QStringLiteral("Move to draft is for one item, not a stack (%1): name the item to hold").arg(id));
     QList<queue::Item> targets;
     if (queue::isStackId(id) && (action == QLatin1String("queue_ready") || action == QLatin1String("queue_drop"))) {
         QString why;
@@ -1494,6 +1508,25 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         if (!it.sandbox) out[QStringLiteral("sandbox")] = false;
         if (!it.sandboxAllow.isEmpty()) out[QStringLiteral("sandbox_allow")] = QJsonArray::fromStringList(it.sandboxAllow);
         return reply(qOk(out));
+    }
+
+    if (action == QLatin1String("queue_unready")) {
+        // Move to draft (docs/queue.md, "Move to draft"): a hold on one ready
+        // item that hasn't started, decided here against the item as it is
+        // now (the panel's may be stale) and the runner as it is now. This
+        // runs on cortlandd's event loop, as the runner's start does: either
+        // the runner has it in `starting` already (its launch won: refused,
+        // nothing touched), or it doesn't, and once it's a draft on disk the
+        // runner's start, which reads the file again before it claims the
+        // item, passes it over. Nothing else changes: its spec, order,
+        // stack, fixes, after, settings; no worker stopped, no worktree.
+        if (const QString e = queueUnreadyError(root, it); !e.isEmpty()) return fail(e);
+        if (!queue::apply(it, queue::Event::Unready, &error)) return fail(error);
+        if (!queue::saveItem(qdir, it, &error)) return fail(error);
+        // The runner's why and what's startable, without it; others go on.
+        queueChanged(root);
+        queueTick(root);
+        return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)}}));
     }
 
     if (action == QLatin1String("queue_ask_agent")) return queueAskAgent(conn, root, it);
@@ -1983,6 +2016,30 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
              idList.isEmpty() ? QString() : idList.first());
     queueChanged(root);
     reply(res);
+}
+
+QString DaemonServer::queueUnreadyError(const QString& root, const queue::Item& it) const {
+    if (const QString e = queue::unreadyBlocker(it); !e.isEmpty()) return e;
+    return queueUnreadyLiveError(root, it.id);
+}
+
+QString DaemonServer::queueUnreadyLiveError(const QString& root, const QString& id) const {
+    queue::Item it;
+    it.id = id;
+    if (const auto q = m_queues.constFind(root); q != m_queues.cend()) {
+        if (q->starting.contains(it.id))
+            return QStringLiteral("The runner is starting %1 already (its worktree and worker are being set up): it "
+                                  "stays ready and runs. Drop it, or wait for its review")
+                .arg(it.id);
+        if (q->checking.contains(it.id) || q->committing.contains(it.id) || q->reviewStarting.contains(it.id) ||
+            q->updating.contains(it.id) || q->workerGoing.contains(it.id) || q->resuming.contains(it.id) ||
+            q->resumeWaiting.contains(it.id))
+            return QStringLiteral("%1 has work of a run still going: it stays as it is").arg(it.id);
+    }
+    for (const taskboard::Task& t : m_tasks)
+        if (t.queueItem == it.id && t.leadPane == kLeadPrefix + root && !t.done)
+            return QStringLiteral("%1 has a task still open (%2): it stays as it is").arg(it.id, t.id);
+    return {};
 }
 
 }  // namespace cortlandd

@@ -66,7 +66,7 @@ Item {
     signal queueOpenAgent(string directory, var argv, string title)
 
     ListModel { id: panes }
-    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, scope, closeWhenGone}
+    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, focusLine, scope, closeWhenGone}
     ListModel { id: changePanes }
     // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
@@ -94,14 +94,15 @@ Item {
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
-    // followedPane, focusPath, scope, closeWhenGone}. closeWhenGone: the
+    // followedPane, focusPath, focusLine, scope, closeWhenGone}. closeWhenGone: the
     // pane closes once its folder is removed (a queue item's worktree, which
     // Accept, Retry and Drop remove), instead of saying so.
     function addChangesPane(paneId, root, opts) {
         opts = opts || {}
         changePanes.append({ entryId: paneId, root: root, sourceKind: opts.sourceKind || "uncommitted",
                              defaultBranch: opts.defaultBranch || "", followedPane: opts.followedPane || "",
-                             focusPath: opts.focusPath || "", scope: opts.scope === undefined ? -1 : opts.scope,
+                             focusPath: opts.focusPath || "",
+                             focusLine: opts.focusLine === undefined ? -1 : opts.focusLine, scope: opts.scope === undefined ? -1 : opts.scope,
                              closeWhenGone: !!opts.closeWhenGone })
     }
 
@@ -855,6 +856,7 @@ Item {
             required property string defaultBranch
             required property string followedPane
             required property string focusPath
+            required property int focusLine
             required property int scope
             required property bool closeWhenGone
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
@@ -876,11 +878,8 @@ Item {
                 model.sourceKind = sourceKind
                 model.defaultBranch = defaultBranch
                 model.tabPanes = paneLayout.panes(grid.tree)
-                if (followedPane.length > 0) {
-                    model.showTurn(followedPane, focusPath)
-                    if (scope >= 0) model.scope = scope
-                }
-                else if (focusPath.length > 0) model.focusFile(focusPath)
+                if (followedPane.length > 0) model.showTurn(followedPane, focusPath, focusLine, scope)
+                else if (focusPath.length > 0) model.focusFile(focusPath, focusLine)
                 model.repositoryRoot = root
                 grid.setView(entryId, changesView)
                 if (grid.activePane.length === 0) grid.activePane = entryId
