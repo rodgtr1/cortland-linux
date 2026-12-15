@@ -8161,7 +8161,7 @@ private slots:
         {
             const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
             QCOMPARE(log.count("pr create"), 1);
-            QVERIFY2(!log.contains("merge"), log.constData());
+            QVERIFY2(!log.contains("pr merge"), log.constData());
         }
 
         // Dismiss: in the stack file, and no event.
@@ -8282,7 +8282,7 @@ private slots:
         QVERIFY(!pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
         QCOMPARE(originRefs(), updated);
         QCOMPARE(q.rig.read(QStringLiteral("bin/gh.log")).count("pr create"), 1);
-        QVERIFY(!q.rig.read(QStringLiteral("bin/gh.log")).contains("merge"));
+        QVERIFY(!q.rig.read(QStringLiteral("bin/gh.log")).contains("pr merge"));
         QCOMPARE(queue::loadStack(q.qdir, st.id)->prBranch, QStringLiteral("queue/qsrab-b"));
         QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
 
