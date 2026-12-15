@@ -13987,6 +13987,150 @@ private slots:
         QVERIFY(q.taskOf(QStringLiteral("qmwac")).isEmpty());
     }
 
+    // Overlapping work (docs/queue.md) through the runner and git: two
+    // independent items planning one file run together, so does a fix added
+    // late to one of them, and each is told of the other, by plan and then by
+    // what it changed. An explicit `after` still holds its item.
+    void queueOverlapWarnsAndNeverHolds() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 5\n"));
+        const QString a = QStringLiteral("qovaa"), b = QStringLiteral("qovbb"), c = QStringLiteral("qovcc"), d = QStringLiteral("qovdd");
+        auto put = [&](const QString& id, queue::State state, const QStringList& paths, const QStringList& after = {}) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item ") + id;
+            it.state = state;
+            it.paths = paths;
+            it.after = after;
+            return queue::saveItem(q.qdir, it);
+        };
+        auto list = [&] {
+            QHash<QString, QJsonObject> out;
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray())
+                out.insert(v.toObject().value(QStringLiteral("id")).toString(), v.toObject());
+            return out;
+        };
+        // "<other> <path>:<this>/<other>" for each, sorted.
+        auto found = [&](const QString& id) {
+            QStringList out;
+            for (const QJsonValue& v : list().value(id).value(QStringLiteral("overlap")).toObject().value(QStringLiteral("with")).toArray())
+                for (const QJsonValue& p : v.toObject().value(QStringLiteral("paths")).toArray())
+                    out << v[QStringLiteral("id")].toString() + QLatin1Char(' ') + p[QStringLiteral("path")].toString() + QLatin1Char(':') +
+                               p[QStringLiteral("this")].toString() + QLatin1Char('/') + p[QStringLiteral("other")].toString();
+            out.sort();
+            return out;
+        };
+        auto state = [&](const QString& id) { return queue::loadItem(q.qdir, id)->state; };
+        // A change committed on an item's branch, in its worktree.
+        auto commit = [&](const QString& id, const QString& file) {
+            const queue::Item it = *queue::loadItem(q.qdir, id);
+            if (!QFileInfo(it.worktree).isDir()) q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), it.worktree, it.branch});
+            QFile f(QDir(it.worktree).filePath(file));
+            QDir().mkpath(QFileInfo(f).path());
+            if (!f.open(QIODevice::WriteOnly)) return QString();
+            f.write(id.toUtf8());
+            f.close();
+            q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("add"), QStringLiteral("-A")});
+            q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("-c"), QStringLiteral("user.name=T"), QStringLiteral("-c"),
+                       QStringLiteral("user.email=t@example.com"), QStringLiteral("commit"), QStringLiteral("-qm"), id});
+            return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), it.branch})).trimmed();
+        };
+
+        const QStringList shared{QStringLiteral("lib/shared.txt")};
+        QVERIFY(put(a, queue::State::Ready, shared));
+        QVERIFY(put(b, queue::State::Ready, {QStringLiteral("lib")}));
+        QVERIFY(put(c, queue::State::Ready, shared, {b}));  // the same file, in an order you set
+        QVERIFY(put(d, queue::State::Draft, {}));           // no plan
+        QCOMPARE(found(a), (QStringList{QStringLiteral("qovbb lib/shared.txt:planned/planned"), QStringLiteral("qovcc lib/shared.txt:planned/planned")}));
+        QCOMPARE(found(c), QStringList{QStringLiteral("qovaa lib/shared.txt:planned/planned")});
+        const QJsonObject unknown = list().value(d).value(QStringLiteral("overlap")).toObject();
+        QCOMPARE(unknown.value(QStringLiteral("self_unknown")).toString(), QStringLiteral("no planned paths"));
+        QVERIFY(list().value(a).value(QStringLiteral("overlap")).toObject().value(QStringLiteral("unknown")).toArray().contains(d));
+
+        // Both start, whatever they share; the one after b waits for b.
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(a).isEmpty() && !q.taskOf(b).isEmpty(), 15000);
+        QVERIFY(state(a) == queue::State::Running && state(b) == queue::State::Running);
+        QCOMPARE(list().value(c).value(QStringLiteral("waiting")).toString(), QStringLiteral("waits for qovbb to be accepted"));
+
+        // What they change is seen: committed in one, uncommitted in the other.
+        const QString accepted = commit(a, shared.first());
+        QVERIFY(!accepted.isEmpty());
+        QVERIFY(!commit(b, QStringLiteral("lib/own.txt")).isEmpty());
+        {
+            QFile f(QDir(queue::loadItem(q.qdir, b)->worktree).filePath(shared.first()));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+        }
+        QVERIFY2(found(a).contains(QStringLiteral("qovbb lib/shared.txt:changed/changed")), qPrintable(found(a).join(QStringLiteral("; "))));
+
+        // a is accepted, and a fix for it comes late, b still at work on the file.
+        {
+            queue::Item it = *queue::loadItem(q.qdir, a);
+            it.state = queue::State::Done;
+            it.acceptedCommit = accepted;
+            QVERIFY(queue::saveItem(q.qdir, it));
+        }
+        const QJsonObject bad = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")}, {QStringLiteral("cwd"), q.root},
+                                           {QStringLiteral("text"), QStringLiteral("Fix it.")}, {QStringLiteral("paths"), QJsonArray{QStringLiteral("/lib")}}});
+        QVERIFY2(bad.value(QStringLiteral("error")).toString().contains(QStringLiteral("is absolute")), qPrintable(QString::fromUtf8(QJsonDocument(bad).toJson())));
+        const QString fix = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")}, {QStringLiteral("cwd"), q.root},
+                                       {QStringLiteral("text"), QStringLiteral("Fix the empty case.")}, {QStringLiteral("fix_of"), a},
+                                       {QStringLiteral("done_when"), QStringLiteral("It handles empty.")},
+                                       {QStringLiteral("paths"), QJsonArray::fromStringList(shared)}, {QStringLiteral("ready"), true}})
+                                .value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString();
+        QVERIFY(!fix.isEmpty());
+        if (state(fix) == queue::State::Draft)
+            QVERIFY(q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")}, {QStringLiteral("cwd"), q.root}, {QStringLiteral("id"), fix}})
+                        .value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(fix).isEmpty(), 15000);
+        QVERIFY(state(fix) == queue::State::Running && state(b) == queue::State::Running);
+        QCOMPARE(queue::loadItem(q.qdir, fix)->base, queue::loadItem(q.qdir, a)->branch);
+        // With b and the one after b; not with a, which it's after.
+        const QStringList late = found(fix);
+        QCOMPARE(late, (QStringList{QStringLiteral("qovbb lib/shared.txt:planned/changed"), QStringLiteral("qovcc lib/shared.txt:planned/planned")}));
+        QVERIFY(q.taskOf(c).isEmpty());
+
+        // queue_show says the same as queue_list.
+        auto show = [&](const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("cwd"), q.root}, {QStringLiteral("id"), id}})
+                .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+        };
+        QCOMPARE(show(b).value(QStringLiteral("overlap")), list().value(b).value(QStringLiteral("overlap")));
+        // And cortland-ctl in words (CORTLAND_QUEUE_OVERLAP_OUT=<file> keeps them).
+        if (const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+            QFileInfo(ctl).isExecutable()) {
+            auto run = [&](const QStringList& args) {
+                QProcess p;
+                QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+                env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), q.rig.ctrl);
+                env.remove(QStringLiteral("CORTLAND_PANE_ID"));
+                p.setProcessEnvironment(env);
+                p.setWorkingDirectory(q.root);
+                p.start(ctl, QStringList{QStringLiteral("queue"), QStringLiteral("overlap")} + args);
+                p.waitForFinished(15000);
+                return QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
+            };
+            const QString all = run({}), one = run({b});
+            QVERIFY2(one.startsWith(QStringLiteral("qovbb (item qovbb, running)\n")) &&
+                         one.contains(QStringLiteral("  %1 (Fix: item qovaa, running) touches lib/shared.txt (planned) too\n").arg(fix)) &&
+                         one.contains(QStringLiteral("Can't tell for qovdd")),
+                     qPrintable(one));
+            QVERIFY2(all.contains(one) && all.contains(QStringLiteral("no planned paths")), qPrintable(all));
+            QCOMPARE(QJsonDocument::fromJson(run({b, QStringLiteral("--json")}).toUtf8()).array().size(), 1);
+            if (QFile out(qEnvironmentVariable("CORTLAND_QUEUE_OVERLAP_OUT")); !out.fileName().isEmpty() && out.open(QIODevice::WriteOnly))
+                out.write(("$ cortland-ctl queue overlap\n" + all + "\n$ cortland-ctl queue overlap qovbb\n" + one).toUtf8());
+        }
+        // a merged: its work is out of it, the fix's isn't.
+        QVERIFY(!found(b).filter(a).isEmpty());
+        q.rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/main"), accepted});
+        QVERIFY(found(b).filter(a).isEmpty());
+        QCOMPARE(found(b), QStringList{fix + QStringLiteral(" lib/shared.txt:changed/planned")});
+        QVERIFY(!list().value(a).contains(QStringLiteral("overlap")));
+    }
+
     // A plan's after_mode: merged outlives how hands-off it's added (the
     // panel always sends a mode); the other phases take the mode's, and an
     // after_mode of its own in the request wins over both.

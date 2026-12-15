@@ -84,6 +84,10 @@ struct Item {
     QString worker;
     QStringList after;
     AfterMode afterMode = AfterMode::Accept;
+    // paths: the files and folders it plans to change, repository-relative
+    // (queueoverlap.h). Empty: not known, which never means "none". Advice
+    // only: they don't order items or limit what its worker may touch.
+    QStringList paths;
     QString stack;
     QString doneWhen = QStringLiteral("verify");
     QString timeout;
@@ -273,8 +277,8 @@ QString renderStack(const Stack& stack);
 // titled by its heading, each after the one before. The first phase is after
 // whatever the plan's own `after` names. The plan's other fields (worker,
 // after_mode, done_when, state, …) are every phase's defaults; a phase
-// overrides worker, done_when, after_mode, timeout, budget_usd or sandbox with
-// "key: value" lines right under its heading.
+// overrides worker, done_when, after_mode, paths, timeout, budget_usd or
+// sandbox with "key: value" lines right under its heading.
 struct ParsedStack {
     Stack stack;
     QList<Item> items;
@@ -975,6 +979,9 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           {kind: "stack", stack, title, finished, done, dropped, total, branch, pr, stations}
 //           (each phase a station, dropped ones too, with its fixes) or
 //           {kind: "item", id, title, finished, branch, pr, stations: [its station]}
+//   overlaps: pairs of items that touch the same files with no order between
+//           them (each item's `overlap`, queueoverlap.h), once each, in panel
+//           order: [{id, other, files, tip}]; not those accepted already both
 //   counts: {review, reviewing, blocked, stale, running, open, stack_ready, stack_held, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);

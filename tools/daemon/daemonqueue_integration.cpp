@@ -10,8 +10,10 @@
 #include "daemonqueue_p.h"
 
 #include "queue.h"
+#include "queueoverlap.h"
 
 #include <QDateTime>
+#include <QFileInfo>
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -34,6 +36,8 @@ constexpr int kLookupTimeoutMs = 20000;
 constexpr int kMaxPrLookups = 8;
 // Known ancestry answers kept per daemon, before they're forgotten.
 constexpr int kMaxAncestry = 4096;
+// And lists of changed files.
+constexpr int kMaxChanged = 512;
 
 // Background lookups share two threads, whatever the number of repositories.
 QThreadPool* lookupPool() {
@@ -272,6 +276,78 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
                            next->prUrls.end());
     }
     return out;
+}
+
+QHash<QString, QJsonObject> overlapViews(const QString& root, const QList<queue::Item>& items, const QString& def, const Refs& refs,
+                                         const QJsonArray& views, const queue::IsMerged& isMerged, IntegrationCache& cache) {
+    QHash<QString, QString> in;  // where each accepted commit is (integration's items[].in)
+    for (const QJsonValue& v : views)
+        for (const QJsonValue& i : v.toObject().value(QStringLiteral("items")).toArray())
+            in.insert(i.toObject().value(QStringLiteral("id")).toString(), i.toObject().value(QStringLiteral("in")).toString());
+    auto commitOf = [&refs](const QString& branch) { return refs.commits.value(QStringLiteral("refs/heads/") + branch); };
+    // Between two commits, so an answer kept never goes stale.
+    auto changed = [&](const QString& base, const QString& head, QStringList* files) {
+        const QString key = root + QLatin1Char('\n') + base + QLatin1Char('\n') + head;
+        {
+            const QMutexLocker lock(&cache.mutex);
+            if (const auto i = cache.changed.constFind(key); i != cache.changed.cend()) {
+                *files = *i;
+                return true;
+            }
+        }
+        const Git g = git(root, {QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("--no-renames"),
+                                 QStringLiteral("-z"), base + QStringLiteral("...") + head});
+        if (!g.ok) return false;
+        *files = g.out.split(QLatin1Char('\0'), Qt::SkipEmptyParts);
+        const QMutexLocker lock(&cache.mutex);
+        if (cache.changed.size() > kMaxChanged) cache.changed.clear();
+        cache.changed.insert(key, *files);
+        return true;
+    };
+
+    queue::OverlapFacts f;
+    f.defaultBranch = def;
+    for (const queue::Item& it : items) {
+        const bool done = it.state == queue::State::Done;
+        if (!done && !queue::started(it.state)) continue;
+        if (done) {
+            const QString where = in.value(it.id);
+            const bool onPr = where == QLatin1String("on_pr") || where == QLatin1String("published");
+            // Its branch deleted and on no open PR: you're done with it. Only
+            // when git could list the branches at all.
+            const bool gone = !refs.names.isEmpty() && !refs.local(it.branch) && !onPr;
+            if (where == QLatin1String("merged") || gone || (!it.branch.isEmpty() && isMerged(it.branch))) {
+                f.settled.insert(it.id);
+                continue;
+            }
+        }
+        queue::ItemChanges c;
+        const QString head = done && !it.acceptedCommit.isEmpty() ? it.acceptedCommit : commitOf(it.branch);
+        // Its own changes, as its review shows them: since it left its base
+        // branch, wherever that is now; the commit it started from once
+        // that branch is gone.
+        QString base = commitOf(it.base.isEmpty() ? def : it.base);
+        if (base.isEmpty()) base = it.baseCommit;
+        if (head.isEmpty() || base.isEmpty()) {
+            c.error = it.branch.isEmpty() ? QStringLiteral("it has no branch yet") : QStringLiteral("no commit of its branch or base");
+        } else if (!changed(base, head, &c.files)) {
+            c.error = QStringLiteral("git couldn't compare its branch with its base");
+        } else {
+            c.read = true;
+        }
+        if (!done && !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir()) {
+            const WorktreeStatus st = worktreeStatus(it.worktree, true);
+            if (st.ok) {
+                for (const QString& p : st.paths())
+                    if (!c.files.contains(p)) c.files << p;
+            } else if (c.read) {
+                c.read = false;
+                c.error = st.error.section(QLatin1Char('\n'), 0, 0);
+            }
+        }
+        f.changes.insert(it.id, c);
+    }
+    return queue::overlaps(items, f);
 }
 
 }  // namespace daemonqueue

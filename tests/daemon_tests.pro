@@ -110,6 +110,7 @@ SOURCES += \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
     ../src/queuenext.cpp \
+    ../src/queueoverlap.cpp \
     ../src/queueexplain.cpp \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \

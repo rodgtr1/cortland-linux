@@ -177,6 +177,7 @@ review_by: claude --model opus  # who reviews it once checks pass (suggested; de
 after: [q7k2m]       # start on top of this unfinished item instead of main
 after_mode: checks   # start once what it's after passes its checks (default: once accepted)
                      # or merged: once the default branch has its accepted commit, starting from there
+paths: [src/search/, docs/search.md]  # the files and folders it will change, from the repository's top
 done_when: "…"       # when not "the checks pass" (verify)
 timeout: 2h          # the worker is stopped after this, and the item goes to review
 budget_usd: 10       # likewise once its cost crosses this
@@ -190,9 +191,16 @@ makes it in the preview: write your recommendation in your message, not in the f
 merged result of another stack or item, under the first phase's heading (as a default it
 would make every phase wait for the one before to be merged).
 
+Give `paths` whenever you know them (no wildcards; a folder covers what's in it). Cortland
+compares them with what other open items plan and have changed, and tells the person where
+two with no order between them touch the same file. It's advice: both still run, and paths
+limit nothing. Before proposing, `cortland-ctl queue list` shows open items' `paths`: if yours
+must come after one that touches the same files, say so with `after`; otherwise leave them
+independent.
+
 A stack is one file with `stack: true` and one `##` section per phase; each phase
 builds on the one before it, and `after:` at the top applies to the first. A phase can
-override `worker`, `review_by`, `done_when`, `after_mode`, `timeout`, `budget_usd` or
+override `worker`, `review_by`, `done_when`, `after_mode`, `paths`, `timeout`, `budget_usd` or
 `sandbox` with `key: value` lines right under its heading:
 
 ```markdown

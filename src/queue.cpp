@@ -1,5 +1,6 @@
 #include "queue.h"
 #include "queuenext.h"
+#include "queueoverlap.h"
 
 #include "taskboard.h"
 
@@ -54,7 +55,7 @@ const QStringList kItemKeys = {
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
     QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"), QStringLiteral("checks_wait_ms"),
-    QStringLiteral("base_commit"),
+    QStringLiteral("base_commit"), QStringLiteral("paths"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
@@ -63,7 +64,7 @@ const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items")
 // What a phase of a stack plan may set under its heading.
 const QStringList kPhaseKeys = {QStringLiteral("worker"),  QStringLiteral("done_when"),  QStringLiteral("after_mode"),
                                 QStringLiteral("timeout"), QStringLiteral("budget_usd"), QStringLiteral("sandbox"),
-                                QStringLiteral("review_by"), QStringLiteral("review")};
+                                QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("paths")};
 
 const QRegularExpression& keyLine() {
     static const QRegularExpression re(QStringLiteral("^([A-Za-z_][A-Za-z0-9_-]*):(?:\\s|$)"));
@@ -116,7 +117,11 @@ QString valueOf(const QString& raw) {
         QStringList entries;
         for (int i = 1; i < lines.size(); ++i) {
             const QString l = lines.at(i).trimmed();
-            if (l.startsWith(QLatin1String("- "))) entries << l.mid(2).trimmed();
+            if (!l.startsWith(QLatin1String("- "))) continue;
+            QString entry = l.mid(2).trimmed();
+            static const QRegularExpression comment(QStringLiteral("(^|\\s+)#(\\s.*)?$"));
+            if (!entry.startsWith(QLatin1Char('"')) && !entry.startsWith(QLatin1Char('\''))) entry.remove(comment);
+            entries << entry;
         }
         if (!entries.isEmpty()) return QLatin1Char('[') + entries.join(QStringLiteral(", ")) + QLatin1Char(']');
     }
@@ -240,6 +245,15 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
             return false;
         }
         it.afterMode = *m;
+    } else if (key == QLatin1String("paths")) {
+        // One that can't be used stays as written: the item's paths are then
+        // unknown (overlaps), and adding it says why (plannedPathsError).
+        it.paths.clear();
+        for (const QString& p : listOf(value)) {
+            const QString path = plannedPath(p);
+            it.paths << (path.isEmpty() ? p : path);
+        }
+        it.paths.removeDuplicates();
     } else if (key == QLatin1String("stack")) it.stack = v;
     else if (key == QLatin1String("done_when")) it.doneWhen = v.isEmpty() ? QStringLiteral("verify") : v;
     else if (key == QLatin1String("timeout")) it.timeout = v;
@@ -325,6 +339,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("worker")) return formatString(it.worker);
     if (key == QLatin1String("after")) return formatList(it.after);
     if (key == QLatin1String("after_mode")) return it.afterMode == AfterMode::Accept ? QString() : afterModeName(it.afterMode);
+    if (key == QLatin1String("paths")) return formatList(it.paths);
     if (key == QLatin1String("stack")) return formatString(it.stack);
     if (key == QLatin1String("done_when"))
         return it.doneWhen == QLatin1String("verify") ? QString() : formatString(it.doneWhen);
@@ -1019,7 +1034,12 @@ std::optional<ParsedStack> parseStackPlan(const QString& text, const std::functi
         for (; i < sec.lines.size(); ++i) {
             const auto m = keyLine().match(sec.lines.at(i));
             if (!m.hasMatch() || !kPhaseKeys.contains(m.captured(1))) break;
-            if (!setItemField(it, m.captured(1), valueOf(sec.lines.at(i)), error)) return std::nullopt;
+            QString raw = sec.lines.at(i);
+            // A list under `paths:`, as front matter takes one.
+            if (m.captured(1) == QLatin1String("paths") && valueOf(raw).isEmpty())
+                while (i + 1 < sec.lines.size() && sec.lines.at(i + 1).trimmed().startsWith(QLatin1String("- ")))
+                    raw += QLatin1Char('\n') + sec.lines.at(++i);
+            if (!setItemField(it, m.captured(1), valueOf(raw), error)) return std::nullopt;
         }
         it.body = trimBlankLines(sec.lines.mid(i));
         out.stack.items << it.id;
@@ -2014,6 +2034,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("worker", it.worker);
     if (!it.after.isEmpty()) o[QStringLiteral("after")] = QJsonArray::fromStringList(it.after);
     if (it.afterMode != AfterMode::Accept) o[QStringLiteral("after_mode")] = afterModeName(it.afterMode);
+    if (!it.paths.isEmpty()) o[QStringLiteral("paths")] = QJsonArray::fromStringList(it.paths);
     put("stack", it.stack);
     if (it.doneWhen != QLatin1String("verify")) o[QStringLiteral("done_when")] = it.doneWhen;
     if (it.order) o[QStringLiteral("order")] = *it.order;
@@ -2288,6 +2309,7 @@ QString newItemTemplate(const QString& repoName) {
                "title: \n"
                "worker: \n"
                "done_when: verify\n"
+               "paths: \n"
                "---\n"
                "<!-- A new item for %1's queue. Give it a title above, write the spec here and save:\n"
                "     Cortland adds it as a draft. -->\n"
@@ -3842,12 +3864,30 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         if (x.isValid() != y.isValid()) return x.isValid();
         return x.isValid() && x > y;
     });
+    // Items touching the same files with no order between them: each pair
+    // once. Two accepted ones are left to their PRs (cortland-ctl queue
+    // overlap still has them).
+    QJsonArray overlapsOut;
+    QSet<QString> paired;
+    for (const QString& id : order) {
+        const QJsonObject o = byId.value(id);
+        for (const QJsonValue& v : o.value(QStringLiteral("overlap")).toObject().value(QStringLiteral("with")).toArray()) {
+            const QJsonObject w = v.toObject();
+            const QString other = str(w, "id");
+            if (paired.contains(other + id) || (over(o) && over(byId.value(other)))) continue;
+            paired.insert(id + other);
+            overlapsOut << QJsonObject{{QStringLiteral("id"), id},
+                                       {QStringLiteral("other"), other},
+                                       {QStringLiteral("files"), str(w, "files")},
+                                       {QStringLiteral("tip"), QStringLiteral("%1: %2\n%3").arg(id, str(w, "text"), str(w, "advice"))}};
+        }
+    }
     QJsonArray pastOut;
     for (const QJsonObject& p : past) pastOut << p;
     counts[QStringLiteral("past")] = int(past.size());
     return {{QStringLiteral("needs"), sortedNeeds}, {QStringLiteral("tracks"), tracks}, {QStringLiteral("loose"), loose},
             {QStringLiteral("units"), units},       {QStringLiteral("counts"), counts},
-            {QStringLiteral("past"), pastOut}};
+            {QStringLiteral("past"), pastOut},      {QStringLiteral("overlaps"), overlapsOut}};
 }
 
 // ---- Past runs and retention ----
@@ -4569,6 +4609,7 @@ std::optional<QJsonObject> proposalPreview(const Proposal& p, QString* error) {
                       {QStringLiteral("done_when"), it.doneWhen},
                       {QStringLiteral("after_mode"), afterModeName(it.afterMode)},
                       {QStringLiteral("suggested"), suggested}};
+        if (!it.paths.isEmpty()) o[QStringLiteral("paths")] = QJsonArray::fromStringList(it.paths);
         if (!it.timeout.isEmpty()) o[QStringLiteral("timeout")] = it.timeout;
         if (!it.budgetUsd.isEmpty()) o[QStringLiteral("budget_usd")] = it.budgetUsd;
         if (i == 0 && !it.after.isEmpty()) o[QStringLiteral("after")] = QJsonArray::fromStringList(it.after);

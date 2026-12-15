@@ -9,6 +9,7 @@
 
 #include "queue.h"
 #include "queuenext.h"
+#include "queueoverlap.h"
 #include "queueexplain.h"
 
 using namespace queue;
@@ -745,6 +746,161 @@ private slots:
         QCOMPARE(plan->items.at(0).body.trimmed(), QStringLiteral("spec 1"));
         QCOMPARE(plan->items.at(1).afterMode, AfterMode::Accept);
         QVERIFY(!renderItem(plan->items.at(1)).contains("after_mode"));
+    }
+
+    // ---- Overlapping work (queueoverlap.h) ----
+
+    // `paths` is optional: files without it come back byte for byte, and one
+    // that can't be used stays as written without stopping the item.
+    void paths_roundTrip() {
+        for (const QString& line : {QString(), QStringLiteral("paths: \n"), QStringLiteral("paths: [./src/a.cpp, docs/]   # the plan\n"),
+                                    QStringLiteral("paths:\n  - src/a.cpp   # the parser, mostly\n  - docs\n"),
+                                    QStringLiteral("paths: [/etc/passwd]\n")}) {
+            const QString text = QStringLiteral("---\ntitle: x\nstate: ready\n%1custom: kept\n---\nspec\n").arg(line);
+            const auto it = parseItem(text, "qbbbb");
+            QVERIFY(it);
+            QCOMPARE(renderItem(*it), text);
+            const QStringList want = line.contains("src/a.cpp") ? QStringList{"src/a.cpp", "docs"}
+                                     : line.contains("passwd")  ? QStringList{"/etc/passwd"}
+                                                                : QStringList{};
+            QCOMPARE(it->paths, want);
+            QCOMPARE(parseItem(renderItem(*it), "qbbbb")->paths, want);
+            QCOMPARE(toJson(*it, false).contains("paths"), !want.isEmpty());
+            QCOMPARE(plannedPathsError(*it).isEmpty(), !line.contains("passwd"));
+        }
+        // An agent's plan may carry them; they outlive a retry.
+        Item it = make("qaaaa", State::Review);
+        it.paths = {"src/a.cpp"};
+        QVERIFY(limitAgentItem(it).isEmpty());
+        QVERIFY(apply(it, Event::Retry));
+        QCOMPARE(it.paths, QStringList{"src/a.cpp"});
+
+        // A stack plan: the plan's are every phase's default, a phase its own.
+        QString err;
+        const auto plan = parseStackPlan("---\ntitle: p\nstack: true\npaths: [src]\n---\n## One\nspec 1\n"
+                                         "## Two\npaths: [docs/queue.md]\nspec 2\n## Three\npaths:\n- a.txt\n- b/c.txt\n\n- a bullet\n",
+                                         {}, {}, &err);
+        QVERIFY2(plan, qPrintable(err));
+        QCOMPARE(plan->items.at(0).paths, QStringList{"src"});
+        QCOMPARE(plan->items.at(1).paths, QStringList{"docs/queue.md"});
+        QCOMPARE(plan->items.at(1).body.trimmed(), QStringLiteral("spec 2"));
+        QCOMPARE(plan->items.at(2).paths, (QStringList{"a.txt", "b/c.txt"}));
+        QCOMPARE(plan->items.at(2).body.trimmed(), QStringLiteral("- a bullet"));
+        QCOMPARE(parseItem(renderItem(plan->items.at(1)), "q")->paths, QStringList{"docs/queue.md"});
+    }
+
+    void plannedPath_repositoryRelativeOnly() {
+        QCOMPARE(plannedPath(" ./src//a.cpp "), QStringLiteral("src/a.cpp"));
+        QCOMPARE(plannedPath("docs/"), QStringLiteral("docs"));
+        QCOMPARE(plannedPath("src/x/../a.cpp"), QStringLiteral("src/a.cpp"));
+        QCOMPARE(plannedPath("app/[id].tsx"), QStringLiteral("app/[id].tsx"));
+        for (const char* bad : {"", "/etc/passwd", "~/x", "../other", "src/../..", ".", "./", "src/*.cpp", "\"a"}) {
+            QString why;
+            QVERIFY2(plannedPath(bad, &why).isEmpty() && !why.isEmpty(), bad);
+        }
+    }
+
+    void overlaps_planAndChanges() {
+        auto with = [](const QHash<QString, QJsonObject>& all, const QString& id) {
+            QStringList out;
+            for (const QJsonValue& v : all.value(id).value("with").toArray()) {
+                QString line = v["id"].toString();
+                for (const QJsonValue& p : v["paths"].toArray())
+                    line += " " + p["path"].toString() + ":" + p["this"].toString() + "/" + p["other"].toString();
+                out << line;
+            }
+            return out;
+        };
+        Item a = make("qaaaa", State::Ready), b = make("qbbbb", State::Running), c = make("qcccc", State::Review),
+             d = make("qdddd", State::Draft);
+        a.paths = {"src/a.cpp", "docs"};
+        b.paths = {"src/b.cpp"};
+        c.paths = {"src/a.cpp"};  // planned, and not what it did
+        OverlapFacts f;
+        f.defaultBranch = "main";
+        f.changes["qbbbb"] = {true, {"docs/x.md", "src/a.cpp"}, {}};
+        f.changes["qcccc"] = {true, {"docs/x.md"}, {}};
+        auto all = overlaps({a, b, c, d}, f);
+        // A folder covers what's in it; a running item has both its plan and its changes.
+        QCOMPARE(with(all, "qaaaa"), (QStringList{"qbbbb docs/x.md:planned/changed src/a.cpp:planned/changed",
+                                                  "qcccc docs/x.md:planned/changed"}));
+        QCOMPARE(with(all, "qbbbb"), (QStringList{"qaaaa docs/x.md:changed/planned src/a.cpp:changed/planned",
+                                                  "qcccc docs/x.md:changed/changed"}));
+        const QJsonObject first = all["qaaaa"]["with"].toArray()[0].toObject();
+        QCOMPARE(first["text"].toString(), QStringLiteral("qbbbb (qbbbb, running) touches docs/x.md (planned), src/a.cpp (planned) too"));
+        QVERIFY(first["advice"].toString().startsWith("Both can run. To run this after qbbbb instead, add after: [qbbbb]"));
+        // Similar names aren't the same path, and a/b isn't in a/bc.
+        Item e = make("qeeee", State::Ready);
+        e.paths = {"src/a.cp", "doc"};
+        QVERIFY(with(overlaps({a, e}, f), "qaaaa").isEmpty());
+
+        // Unknown is said, for it and for the others; never "no overlap".
+        QCOMPARE(all["qdddd"]["self_unknown"].toString(), QStringLiteral("no planned paths"));
+        QVERIFY(all["qdddd"]["summary"].toString().startsWith("Can't tell all it touches: no planned paths"));
+        QCOMPARE(all["qaaaa"]["unknown"].toArray(), QJsonArray{"qdddd"});
+        QCOMPARE(all["qaaaa"]["summary"].toString(), QStringLiteral("Can't tell for qdddd: not all they touch is known."));
+        // At work with no plan: its changes count, and more may come.
+        b.paths.clear();
+        all = overlaps({a, b}, f);
+        QCOMPARE(with(all, "qaaaa").size(), 1);
+        QCOMPARE(all["qaaaa"]["unknown"].toArray(), QJsonArray{"qbbbb"});
+        // Changes that couldn't be read, and a planned path that can't be used.
+        f.changes["qbbbb"] = {false, {}, "git failed"};
+        QVERIFY(overlaps({a, b}, f)["qbbbb"]["self_unknown"].toString().contains("couldn't be read (git failed)"));
+        e.paths = {"../x"};
+        QVERIFY(overlaps({a, e}, f)["qeeee"]["self_unknown"].toString().contains("outside the repository"));
+        // Known on both sides with nothing shared: what was looked at, no more.
+        e.paths = {"other"};
+        QCOMPARE(overlaps({a, e}, f)["qeeee"]["summary"].toString(), QStringLiteral("None found in what's planned and changed so far."));
+        // Nothing to compare with: nothing said.
+        QVERIFY(overlaps({a}, f).isEmpty());
+    }
+
+    // An explicit order, direct or through others, is never second-guessed;
+    // two fixes of one item have none between them, nor does a late fix and
+    // unrelated work. Merged and dropped work is out.
+    void overlaps_orderFixesAndSettled() {
+        Item a = make("qaaaa", State::Done), b = make("qbbbb", State::Draft, {"qaaaa"}), c = make("qcccc", State::Ready, {"qbbbb"}),
+             fix = make("qffff", State::Ready, {"qaaaa"}), other = make("qoooo", State::Running), gone = make("qgggg", State::Dropped);
+        fix.fixOf = "qaaaa";
+        for (Item* it : {&a, &b, &c, &fix, &other, &gone}) it->paths = {"x.txt"};
+        OverlapFacts f;
+        f.changes["qaaaa"] = {true, {"x.txt"}, {}};
+        f.changes["qoooo"] = {true, {"x.txt"}, {}};
+        const QList<Item> items{a, b, c, fix, other, gone};
+        auto ids = [&](const QString& id) {
+            QStringList out;
+            const auto all = overlaps(items, f);
+            for (const QJsonValue& v : all.value(id).value("with").toArray()) out << v["id"].toString();
+            out.sort();
+            return out.join(" ");
+        };
+        QCOMPARE(ids("qaaaa"), QStringLiteral("qoooo"));
+        QCOMPARE(ids("qcccc"), QStringLiteral("qffff qoooo"));
+        QCOMPARE(ids("qffff"), QStringLiteral("qbbbb qcccc qoooo"));
+        QCOMPARE(ids("qoooo"), QStringLiteral("qaaaa qbbbb qcccc qffff"));
+        // What starts is the same with and without paths.
+        QList<Item> bare = items;
+        for (Item& it : bare) it.paths.clear();
+        const IsMerged none = [](const QString&) { return false; };
+        QCOMPARE(pickNext(items, 5, none, "main").id, pickNext(bare, 5, none, "main").id);
+        QCOMPARE(readyButWaiting(items, none, "main"), readyButWaiting(bare, none, "main"));
+        f.settled = {"qaaaa"};
+        QCOMPARE(ids("qoooo"), QStringLiteral("qbbbb qcccc qffff"));
+        QCOMPARE(ids("qaaaa"), QString());
+
+        // The panel: each pair once.
+        QJsonArray rows;
+        const auto all = overlaps({fix, other}, f);
+        for (const Item& it : {fix, other}) {
+            QJsonObject o = toJson(it);
+            o["overlap"] = all[it.id];
+            rows << o;
+        }
+        const QJsonArray pairs = panelView(rows, {}, 0)["overlaps"].toArray();
+        QCOMPARE(pairs.size(), 1);
+        QCOMPARE(pairs[0]["files"].toString(), QStringLiteral("x.txt (planned)"));
+        QVERIFY(panelView(QJsonArray{toJson(fix), toJson(other)}, {}, 0)["overlaps"].toArray().isEmpty());
     }
 
     // ---- Base rule ----

@@ -393,6 +393,17 @@ Rectangle {
                     font.pixelSize: qv.px(12)
                 }
                 Text {
+                    objectName: "queueProposalPaths:" + phase.index
+                    visible: (phase.modelData.paths || []).length > 0
+                    width: parent.width
+                    textFormat: Text.StyledText
+                    wrapMode: Text.Wrap
+                    text: "<font color='" + qv.cText + "'>" + qsTr("Plans to change:") + "</font> "
+                          + qv.esc((phase.modelData.paths || []).join(", "))
+                    color: qv.cSub
+                    font.pixelSize: qv.px(12)
+                }
+                Text {
                     objectName: "queueProposalMerged"
                     visible: phase.modelData.after_mode === "merged"
                     width: parent.width

@@ -42,6 +42,7 @@ state: ready            # see States
 worker: claude --model opus
 after: [q7k2m]          # optional: items this builds on
 after_mode: accept      # accept (default) | checks | merged
+paths: [src/search/, docs/search.md]   # optional: what it plans to change (Overlapping work)
 stack: s9qd2            # set when the item belongs to a stack
 done_when: verify       # default; or a sentence the worker reports against
 timeout: 2h             # phase 4
@@ -311,6 +312,49 @@ the new base or drop it. Nothing is rebased automatically.
 
 **Review of a stacked item** shows only its own changes on top of its base,
 not the dependency's again. You merge in order.
+
+### Overlapping work
+
+Two items with no order between them can change the same file. They may still
+run together: each has its own worktree, and whichever is merged second may
+need an update. Cortland says so; it never holds an item back for it, starts
+one, or touches its `after`. Only `after` orders items.
+
+**Planned paths.** `paths` in an item's front matter (a plan's is every
+phase's default; a phase's own goes under its heading), or `queue add --paths
+a,b`, names the files and folders it plans to change, from the repository's
+top folder. A folder covers everything in it. Absolute paths, `..`, the whole
+repository and wildcards are refused when the item is added; in a file edited
+later, one only makes the item's paths unknown. They aren't a limit: the
+worker may touch other files, and the spec still says what it mustn't.
+
+**What's compared** (`queue::overlaps`, src/queueoverlap.cpp), for every open
+item: loose items, phases and fixes alike:
+- not started: its planned paths;
+- at work (running, checking, blocked, stale): its planned paths and what it
+  has changed so far, committed on its branch or not yet;
+- in review or accepted: what it changed, whatever was planned.
+
+Left out: pairs where one is after the other, directly or through others
+(that order is yours, so a stack's phases aren't compared with each other);
+dropped items; and accepted work that's merged (as the integration view has
+it, squash merges included), or whose branch is deleted and on no open PR.
+Two fixes of one loose item have no order between them, so they are compared.
+
+**Not known is said.** An item with no planned paths that hasn't started, one
+at work without them (more may come), and one whose changes git couldn't read
+are named as ones it can't tell about. No line ever says there's no overlap:
+only "none found in what's planned and changed so far".
+
+**Where it shows.** The panel has one note, "Same files, no order set", with
+each pair's ids and paths (the first three; a tap opens the item; pairs both
+accepted are left out). The drawer has the item's planned paths and, under
+Overlap, each other item with the paths and what to do: add `after` to run
+them in order, or merge one and update the other. `cortland-ctl queue overlap
+[id]` prints the same for every open item, and `queue list` and `queue show`
+have it as `overlap`. A path without "(planned)" has been changed by both.
+A proposed plan's preview shows its planned paths; they're compared once the
+plan is added.
 
 ## Stacks
 
@@ -1414,6 +1458,7 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
 
 ```
 cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks|merged]
+                                                  [--paths file[,folder…]]
                                                   [--worker CMD] [--ready] [--fix-of q…]
 cortland-ctl queue propose <plan> | --file plan.md   # a plan for you to preview and add (agents' panes too)
 cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worker CMD] [--review-by CMD]
@@ -1421,6 +1466,7 @@ cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worke
 cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--refresh] [--json]
 cortland-ctl queue show <id> [--refresh]
+cortland-ctl queue overlap [id] [--json]   # what else touches the same files, and what to do (advice only)
 cortland-ctl queue why <id> [--json]       # why its checks came to what they did, and what's next
 cortland-ctl queue recheck <id>            # in review: its checks again, worktree as it is (not from agent panes)
 cortland-ctl queue update <id> [--expect-head C --expect-onto C]
@@ -1584,8 +1630,8 @@ logged by `cortlandd` with the ids it removed.
    agent "factory" for the Rust storefront rewrite
    (https://shopify.engineering/rust), not yet decided or ordered:
    - Declared files: `touch:` / `dont_touch:` patterns in the spec. A diff
-     outside them can't pass checks, and the runner won't run two items with
-     overlapping patterns at once (it shows "waits: overlaps q…").
+     outside them can't pass checks. (Two items on the same files: decided,
+     they're warned about and still run; see Overlapping work.)
    - A failing test as done-when: `done_when: test <name>` must fail on the
      base and pass after the report, with the test file unchanged by the
      worker. Plus a "test first" stack template (write the failing test,

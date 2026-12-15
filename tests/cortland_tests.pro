@@ -126,6 +126,7 @@ SOURCES += \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
     ../src/queuenext.cpp \
+    ../src/queueoverlap.cpp \
     ../src/queueexplain.cpp \
     ../src/queuemodel.cpp \
     ../src/markdowntext.cpp \

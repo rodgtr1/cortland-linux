@@ -15,6 +15,7 @@
 #include "panenames.h"
 #include "sandbox.h"
 #include "queue.h"
+#include "queueoverlap.h"
 #include "queueexplain.h"
 #include "taskboard.h"
 #include "verify.h"
@@ -509,11 +510,25 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         // Its updates onto its base branch (queue_update_base).
                         if (const QJsonArray ups = queue::loadBaseUpdates(qdir, it.id); !ups.isEmpty())
                             o[QStringLiteral("base_updates")] = ups;
+                        // What else touches its files, as queue_list has it: after
+                        // its own view, so a refresh counts. The others' views are
+                        // only read for what's merged; nothing is looked up for them.
+                        auto addOverlap = [&] {
+                            const bool accepted = std::any_of(items.cbegin(), items.cend(), [](const queue::Item& i) {
+                                return i.state == queue::State::Done;
+                            });
+                            const Refs all = loadRefs(root);
+                            const QJsonArray views =
+                                accepted ? integrationViews(root, items, def, &all, *cache, {}, false, nullptr) : QJsonArray();
+                            if (const QJsonObject v = overlapViews(root, items, def, all, views, isMerged, *cache).value(it.id); !v.isEmpty())
+                                o[QStringLiteral("overlap")] = v;
+                        };
                         // Its stack's (or loose item's) integration view, as queue_list has it.
                         if (const QString unit = queue::unitIdOf(it, items); !unit.isEmpty()) {
                             const QJsonArray views = integrationViews(root, items, def, nullptr, *cache, unit, refresh, &next);
                             if (!views.isEmpty()) o[QStringLiteral("integration")] = views.first();
                         }
+                        addOverlap();
                         const QString report = readText(queue::reportPath(qdir, it.id));
                         if (!report.isEmpty()) o[QStringLiteral("report")] = report;
                         // The last checks, one entry each (name, state, exit_code, output_tail).
@@ -654,6 +669,21 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 }
                 if (!views.isEmpty()) res[QStringLiteral("integration")] = views;
                 res[QStringLiteral("stacks")] = stacks;
+                // Each item's overlap with the rest of the queue, also when the
+                // list is narrowed (every unit's view is then read for it).
+                const QHash<QString, QJsonObject> overlap = overlapViews(
+                    root, items, def, *refs,
+                    wantStack.isEmpty() ? views : integrationViews(root, items, def, &*refs, *cache, {}, false, nullptr), isMerged, *cache);
+                if (!overlap.isEmpty()) {
+                    for (qsizetype i = 0; i < out.size(); ++i) {
+                        QJsonObject o = out[i].toObject();
+                        if (const auto v = overlap.constFind(o.value(QStringLiteral("id")).toString()); v != overlap.cend()) {
+                            o[QStringLiteral("overlap")] = *v;
+                            out[i] = o;
+                        }
+                    }
+                    res[QStringLiteral("items")] = out;
+                }
                 // Plans agents proposed, waiting for the person's Add.
                 QJsonArray proposals;
                 for (const queue::Proposal& p : queue::loadProposals(qdir))
@@ -1711,6 +1741,8 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         lead = id;
         return {};
     };
+    // --paths is one item's; a stack's phases each name their own.
+    const bool pathsGiven = r.contains(QStringLiteral("paths"));
     const QDateTime stamp = QDateTime::currentDateTimeUtc();
     auto created = [&](int i) {
         return stamp.addMSecs(i).toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss.zzz'Z'"));
@@ -1728,6 +1760,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
 
     if (queue::isStackPlan(text)) {
         if (r.contains(QStringLiteral("fix_of"))) return qFail(QStringLiteral("--fix-of adds one item, not a stack"));
+        if (pathsGiven) return qFail(QStringLiteral("--paths is for one item: in a stack plan, write paths: under each phase's heading"));
         QString why;
         auto plan = queue::parseStackPlan(text, taken, {}, &why);
         if (!plan) return qFail(why);
@@ -1740,6 +1773,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
             it.leadWorkspace = plan->stack.leadWorkspace;
             override(it, i);
             it.created = created(i);
+            if (const QString e = queue::plannedPathsError(it); !e.isEmpty()) return qFail(QStringLiteral("%1: %2").arg(it.title, e));
             if (const QString e = makeReady(it); !e.isEmpty()) return qFail(QStringLiteral("%1: %2").arg(it.title, e));
         }
         if (as.dryRun) return qOk({{QStringLiteral("title"), plan->stack.title}, {QStringLiteral("phases"), int(plan->items.size())}});
@@ -1777,6 +1811,15 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     if (it.title.isEmpty()) return qFail(QStringLiteral("queue add needs a spec"));
     if (r.contains(QStringLiteral("done_when"))) it.doneWhen = r.value(QStringLiteral("done_when")).toString().trimmed();
     if (it.doneWhen.isEmpty()) it.doneWhen = QStringLiteral("verify");
+    if (pathsGiven) {
+        it.paths.clear();
+        for (const QJsonValue& v : r.value(QStringLiteral("paths")).toArray()) {
+            const QString path = queue::plannedPath(v.toString());
+            it.paths << (path.isEmpty() ? v.toString() : path);
+        }
+        it.paths.removeDuplicates();
+    }
+    if (const QString e = queue::plannedPathsError(it); !e.isEmpty()) return qFail(e);
     override(it, 0);
     it.created = created(0);
 

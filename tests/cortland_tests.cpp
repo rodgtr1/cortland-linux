@@ -45,6 +45,7 @@
 #include "queue.h"
 #include "queueexplain.h"
 #include "queuenext.h"
+#include "queueoverlap.h"
 #include "queuemodel.h"
 #include "markdowntext.h"
 #include "daemonprotocol.h"
@@ -130,6 +131,7 @@ public:
     static inline QStringList s_actions;  // each request's action, in order
     static inline QStringList s_order;    // the last reorder's ids
     static inline QVariantList s_loose;   // loose items the next harness shows
+    static inline QVariantList s_overlaps;  // pairs touching the same files
     static inline QVariantList s_needs;   // Needs you cards the next harness shows
     static inline QVariantList s_requests;  // each request, whole
     static inline bool s_hasChecks = true;  // the repository has checks
@@ -283,6 +285,7 @@ struct QueueHarness {
         // A second stack, one item ready, to drag the first one past.
         FakeQueueModel::s_view = {
             {"needs", FakeQueueModel::s_needs}, {"loose", FakeQueueModel::s_loose}, {"counts", QVariantMap{}},
+            {"overlaps", FakeQueueModel::s_overlaps},
             {"units", QVariantList{QVariantMap{{"stack", "s"}, {"items", QStringList{"q1", "q2", "q3"}}},
                                    QVariantMap{{"stack", "t"}, {"items", QStringList{"q4"}}}}},
             {"tracks", QVariantList{QVariantMap{{"stack", "s"}, {"title", "Stack"}, {"done", 2}, {"total", 3},
@@ -13574,6 +13577,63 @@ private slots:
                      (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}, {"expect_commit", "f00dfeed"},
                                   {"expect_base", "main"}}));
         }
+    }
+
+    // Overlapping work (docs/queue.md): the panel names each pair and its
+    // files, a tap opens the item, and its drawer says what to do, as
+    // queue::overlaps and panelView shape it. Nothing about starting changes.
+    // CORTLAND_QUEUE_OVERLAP_SHOT=<dir> saves screenshots.
+    void queueOverlapShowsPairsAndAdvice() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_overlaps.clear(); FakeQueueModel::s_loose.clear(); });
+        auto item = [](const char* id, const char* title, queue::State state, const QStringList& paths) {
+            queue::Item it;
+            it.id = id;
+            it.title = title;
+            it.state = state;
+            it.paths = paths;
+            return it;
+        };
+        QList<queue::Item> items{item("qsrt1", "Sort results by date", queue::State::Running, {"src/search/query.cpp"}),
+                                 item("qflt2", "Filter results by owner", queue::State::Ready, {"src/search"}),
+                                 item("qdoc3", "Tidy the README", queue::State::Draft, {})};
+        queue::OverlapFacts f;
+        f.defaultBranch = "main";
+        f.changes["qsrt1"] = {true, {"src/search/query.cpp", "tests/query_test.cpp"}, {}};
+        const auto all = queue::overlaps(items, f);
+        QJsonArray rows;
+        for (const queue::Item& it : items) {
+            QJsonObject o = queue::toJson(it);
+            o["overlap"] = all.value(it.id);
+            rows << o;
+        }
+        const QJsonObject v = queue::panelView(rows, {}, 0, "claude");
+        FakeQueueModel::s_loose = v["loose"].toArray().toVariantList();
+        FakeQueueModel::s_overlaps = v["overlaps"].toArray().toVariantList();
+        QCOMPARE(FakeQueueModel::s_overlaps.size(), 1);
+        const QString shots = qEnvironmentVariable("CORTLAND_QUEUE_OVERLAP_SHOT");
+        for (const int width : {360, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QVERIFY(h.find("queueOverlapNote")->isVisible());
+            QQuickItem* pair = h.find("queueOverlap:" + v["overlaps"][0]["id"].toString() + ":" + v["overlaps"][0]["other"].toString());
+            QVERIFY(pair && pair->isVisible());
+            if (!shots.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QStringLiteral("%1/panel-%2.png").arg(shots).arg(width)); }
+            h.tap(pair);
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QCOMPARE(h.view->property("selected").toString(), v["overlaps"][0]["id"].toString());
+            QTRY_VERIFY(h.find("queueDrawerOverlap")->isVisible());
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qflt2"));
+            QTRY_VERIFY(h.find("queueDrawerOverlap")->property("value").toString().contains("qsrt1 (Sort results by date, running) touches src/search/query.cpp"));
+            const QString said = h.find("queueDrawerOverlap")->property("value").toString();
+            QVERIFY2(said.contains("Both can run.") && said.contains("Can't tell for qdoc3"), qPrintable(said));
+            if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(QStringLiteral("%1/drawer-%2.png").arg(shots).arg(width)); }
+        }
+        // None: no note.
+        FakeQueueModel::s_overlaps.clear();
+        QueueHarness h(360);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QVERIFY(!h.find("queueOverlapNote")->isVisible());
     }
 
     // Stack ready before the branch is on GitHub (ready.pushed false): Open PR

@@ -2652,7 +2652,7 @@ and in the same sandbox workspace for a sandboxed lead) becomes the lead:
 pane <new>: same conversation", from, to, question}`, and it's asked.
 
 **Items** come back as `{id, title, state, file, worker?, after?, after_mode?
-("checks" | "merged"), stack?, done_when? (when not "verify"), order?, sandbox? (false),
+("checks" | "merged"), paths? (planned, repository-relative), overlap? (below), stack?, done_when? (when not "verify"), order?, sandbox? (false),
 created, task?, worker_id?, branch?, base?, worktree?, started?, reported?,
 checks? ("pass" | "fail" | "none"), checked?, checks_detail?, reason?,
 finished?, worktree_note?, auto_rounds?, commit_rounds? (reports sent
@@ -2696,7 +2696,7 @@ worker's session gone, and why it can't be resumed)}`. A stack file has `lead` a
 
 | Action | Fields | Does |
 |---|---|---|
-| `queue_add` | `text` (a spec, or a whole item or stack-plan file, required), `title`, `after` (array of item ids), `after_mode` (`accept` \| `checks` \| `merged`), `worker` (command line), `done_when`, `ready` (bool), `fix_of` (item id) | A `stack: true` file becomes a stack: one item per `## ` section, each after the one before; replies `{stack, items, state, dir}`. Otherwise one item (a file's front matter is kept; only `draft` or `ready` states come in), replies `{id, state, file, stack?, after?}`. `ready` checks the ready rule (no checks in the repo needs a sentence `done_when`). `fix_of` makes a draft fix item at the end of the owner's stack (after its last item), or after the owner when it has none, and adds it to the owner's `fixes`. |
+| `queue_add` | `text` (a spec, or a whole item or stack-plan file, required), `title`, `after` (array of item ids), `after_mode` (`accept` \| `checks` \| `merged`), `paths` (array, one item only: what it plans to change, repository-relative), `worker` (command line), `done_when`, `ready` (bool), `fix_of` (item id) | A `stack: true` file becomes a stack: one item per `## ` section, each after the one before; replies `{stack, items, state, dir}`. Otherwise one item (a file's front matter is kept; only `draft` or `ready` states come in), replies `{id, state, file, stack?, after?}`. `ready` checks the ready rule (no checks in the repo needs a sentence `done_when`). `fix_of` makes a draft fix item at the end of the owner's stack (after its last item), or after the owner when it has none, and adds it to the owner's `fixes`. |
 | `queue_propose` | `text` (a plan: one item's spec or file, or a `stack: true` plan, required; nothing else) | A proposed plan for the person to preview (docs/queue.md, "Proposed plans"). Validated as `queue_add` would take it from this pane (the same errors), then kept as `.cortland/queue/proposals/<id>.json` (`{id, pane?, restricted?, text, created}`): no items, nothing runnable. Records the calling pane (as `queue_add` records a lead: a pane running an agent, not a queue worker's or reviewer's); a newer proposal from the same pane replaces its older one. Replies `{proposal (p…), title, phases (n), file, note, replaced? ([ids])}`. |
 | `queue_proposal_add` | `id` (p…), `mode` (`check` \| `signoff` \| `overnight`), `review`, `after_mode`, `sandbox` (bool, default true), `worker`, `review_by`, `phases` (`[{worker?, review_by?}]`, by phase) | The person's Add: the plan becomes items as `queue_add` from the proposing pane would make them (what an agent may not set is left out), then the person's choices go on every item: `worker` and `review_by` per phase from `phases[i]`, else the request's, else what the plan suggested (`""` is `[queue]`'s), `sandbox`, and `review` and `after_mode` from `mode` unless given. A phase the plan has at after_mode `merged` keeps it unless `after_mode` is given. `mode` `check`: review `suggest`, after_mode `accept`; `signoff`: review `accept`, after_mode `accept`; `overnight`: review `accept`, after_mode `checks`, and every item marked ready (ready rule as `queue_add`'s `ready`; without a mode, `ready` decides). The proposing pane leads it while it's open (the plan's `lead:` still applies), else nobody. The proposal is removed and the pane gets `<cortland from="the person" proposal=… kind="proposal_added">`. Replies as `queue_add`, plus `proposal` and `mode`. Not from an agent's pane. |
 | `queue_proposal_change` | `id`, `text` (optional) | Types "The person wants changes: <text>" (or "The person wants changes.") into the proposing pane (`<cortland from="the person" proposal=… kind="proposal_change">`). The proposal stays until the agent proposes again. Fails when that pane is closed. Replies `{proposal, sent: true, pane}`. Not from an agent's pane. |
@@ -2752,6 +2752,13 @@ age_secs?, error?, complete (fresh)}, items: [{id, kind ("phase" | "fix"), title
 "not_accepted"), why?}] (every phase and fix not dropped, fixes of fixes included, in the stack's order),
 outstanding: [the items not merged, on the PR or published]}`. A merged PR's answer is kept for good once it
 names the head's commit; any other answer is fresh for 2 minutes.
+
+`overlap` (docs/queue.md, "Overlapping work"), on each open item of `queue_list` and on `queue_show`'s, when there's
+another open item with no `after` order to compare it with: `{with: [{id, title, state, paths: [{path, this, other
+("changed" | "planned": what this item and the other did)}] (the first 20), more? (how many others), files (the
+paths in a few words), text, advice}], unknown? ([ids] whose paths aren't all known, so it can't be ruled out),
+self_unknown? (why this item's own aren't), summary? (a line: what can't be told, or that none was found in what's
+planned and changed so far)}`. Read-only and advice: nothing that starts an item reads it.
 
 The next step (docs/queue.md, "The next step") is derived from an Integration on the client, the same way by
 the panel, the drawer and cortland-ctl (`queue::nextStep`, src/queuenext.cpp), and isn't on the wire from
