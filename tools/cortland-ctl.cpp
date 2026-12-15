@@ -558,7 +558,29 @@ QJsonObject queueRequest(QStringList args) {
             throw CliError{sub == "answer" ? "queue answer requires the answer (or - to read it from stdin)"
                                            : "queue escalate requires why it's the person's to decide (or - to read it "
                                              "from stdin)"};
-        r["text"] = textArg(args.mid(2));
+        // --for <key>: the question it replies to, as the lead was given it.
+        if (args.value(2) == "--for") {
+            if (args.size() < 5) throw CliError{"queue " + sub + " --for takes the question's key, then the text"};
+            r["for"] = args[3];
+            args.remove(2, 2);
+        }
+        if (sub == "answer") {
+            r["text"] = textArg(args.mid(2));
+            return r;
+        }
+        // --reply: what the lead proposes the person sends, apart from why.
+        QStringList why;
+        for (int i = 2; i < args.size(); ++i) {
+            if (args[i] != "--reply") {
+                why << args[i];
+                continue;
+            }
+            if (i + 1 >= args.size() || r.contains("reply"))
+                throw CliError{"queue escalate takes one --reply <text>, the reply you propose the person sends"};
+            r["reply"] = args[++i];
+        }
+        if (why.isEmpty()) throw CliError{"queue escalate requires why it's the person's to decide, besides --reply"};
+        r["text"] = textArg(why);
         return r;
     }
     if (sub == "draft") {
@@ -895,9 +917,12 @@ QJsonObject makeRequest(const QStringList& args) {
   queue allow <id> <path> after "sandbox denied": let this item's sandbox write <path>, and run it again
   queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
                           from the item's reviewer only: its one verdict, with a sign-off or feedback
-  queue answer <id> <answer | ->   queue escalate <id> <why | ->
+  queue answer <id> [--for <key>] <answer | ->
+  queue escalate <id> [--for <key>] <why | -> [--reply <text>]
                           from the item's lead only (the pane that added it): answer its worker's
-                          question, or hand it to the person (scope changes, product choices)
+                          question, or hand it to the person (scope changes, product choices);
+                          --reply: the reply you propose, which they edit and send themselves;
+                          --for: the question it's for, as the question's message gives it
   queue draft <id> <answer | -> --why <text>   queue draft <id> --yours <why>
                           from the pane Cortland asked to draft (Ask an agent): your draft goes to the
                           person's answer box, not the worker; --yours: it's theirs to decide, and why

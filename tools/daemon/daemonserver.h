@@ -848,14 +848,16 @@ private:
     // `question` is the whole question.
     void queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane, const QString& question);
     // The lead's question is yours now (it didn't answer in time, its pane
-    // closed, or it escalated): `note` shows above the question.
+    // closed, or it escalated): `note` shows above the question. An
+    // escalation may come with the `reply` the lead proposes you send.
     void queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,
-                           const QString& by, const QString& text = {});
+                           const QString& by, const QString& text = {}, const QString& reply = {});
     // queue_answer and queue_escalate, from the item's lead's pane only.
     void queueLeadReply(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane);
     // The rest, once the item and its repository are found (and loaded).
+    // `key` (--for): the question it replies to; refused once it's another.
     void queueLeadReplyIn(IpcConnection* conn, const QString& action, const QString& id, const QString& text,
-                          const QString& root, queue::Item item);
+                          const QString& reply, const QString& key, const QString& root, queue::Item item);
     // The item's worker's pane, if it's open.
     QString queueWorkerPane(const queue::Item& item) const;
     // The lead's agent conversation (docs/queue.md, "The lead"): recorded from
@@ -880,13 +882,18 @@ private:
     // conversation moved to) or a pane opened for it. queue_ask_agent is
     // yours (the drawer's button); queue_draft only from the pane asked, while
     // the item still waits on that question. Neither reaches the worker.
-    void queueAskAgent(IpcConnection* conn, const QString& root, queue::Item item);
+    // `another`: a second opinion, so not the lead but a pane opened for it.
+    void queueAskAgent(IpcConnection* conn, const QString& root, queue::Item item, bool another = false);
     void queueDraft(IpcConnection* conn, const QJsonObject& r, const QString& callerPane, bool restricted);
     void queueDraftIn(IpcConnection* conn, const QJsonObject& r, const QString& root, queue::Item item,
                       QJsonObject record);
     // The worker's latest question (its task log's) and when it was asked:
-    // what a draft is for. Empty when the task's log has none.
-    QPair<QString, QString> queueOpenQuestion(const queue::Item& item) const;
+    // what a draft is for. Empty when the task's log has none. With `qdir`, a
+    // task not loaded (after a restart) is read from its file.
+    QPair<QString, QString> queueOpenQuestion(const queue::Item& item, const QString& qdir = {}) const;
+    // The lead's escalation of the question the item waits on now, while it's
+    // yours (else empty): queue_show's lead_advice.
+    QJsonObject queueLeadAdvice(const QString& qdir, const queue::Item& item) const;
     // The item's draft request, while it's for the question it waits on now
     // (else empty), and as queue_show shows it (state asking | in | gone).
     QJsonObject queueCurrentDraft(const QString& qdir, const queue::Item& item) const;
@@ -895,8 +902,9 @@ private:
     // a pane Cortland opened for it closes.
     void queueEndDraft(const QString& qdir, const queue::Item& item);
     // Your Send with a draft in the box (pane_message's queue_draft): logged
-    // in the answers as yours, drafted by the agent.
-    void queueDraftSent(const QString& workerPane, const QString& id, const QString& text);
+    // in the answers as yours, drafted by the agent (`from`: whose text it
+    // was, when more than one offered some; empty: the draft in now).
+    void queueDraftSent(const QString& workerPane, const QString& id, const QString& text, const QString& from);
     QHash<QString, QueueRunner> m_queues;
     std::shared_ptr<daemonqueue::IntegrationCache> m_integration;
     const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started

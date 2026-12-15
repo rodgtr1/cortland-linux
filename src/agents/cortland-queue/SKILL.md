@@ -237,15 +237,27 @@ from this pane:
 
 ```sh
 cortland-ctl queue answer q7k2m "<the answer>"     # what the plan settles
-cortland-ctl queue escalate q7k2m "<why it's the person's>"
+cortland-ctl queue escalate q7k2m "<why it's the person's>" --reply "<the reply you propose>"
 ```
+
+The question's message gives both commands with `--for <key>`, which names that
+question: keep it, so a late reply can't land on the worker's next question.
 
 - **Answer** what the plan and the discussion behind it settle, and what follows from
   how the queue works: the queue never merges; a later phase works on a branch stacked
   on the earlier phases, which hold their work; the worker commits on its own branch and
   never merges, rebases or pushes.
 - **Escalate** scope changes, product choices, anything the plan doesn't settle, and
-  anything you'd be guessing at. The person gets the question with your note.
+  anything you'd be guessing at. The person decides from your note alone, without
+  opening your pane, and sees all of it beside the question:
+  - Name each decision the worker needs, in its order, with what you recommend and the
+    trade-off. Put long evidence last, after a line that says only `Background:`; the
+    person opens that part when they want it.
+  - `--reply` (optional) is the answer you propose, apart from your reasons: short, written
+    to the worker, covering every question it asked. It goes into the person's answer box,
+    marked as yours, for them to edit and send. Leave it out when you recommend nothing.
+  - Escalating approves nothing, and the worker gets neither your note nor your reply.
+    Don't tell it to go ahead.
 - Don't fix the worker's code or start other agents to answer; don't answer from a
   guess. Every answer is logged and shown on the item, and the person can overrule it
   (the worker gets their correction).
@@ -255,7 +267,7 @@ cortland-ctl queue escalate q7k2m "<why it's the person's>"
 ## Asked to draft an answer
 
 The person can ask an agent to draft their answer to a worker's question that's theirs
-(Ask an agent, in the queue drawer). You're asked either as the stack's lead
+(Ask an agent, Ask for a draft or Get a second opinion, in the queue drawer). You're asked either as the stack's lead
 (`<cortland from="the person" … queue="q7k2m" kind="draft">` with the answers so far and
 the question) or in a pane Cortland opened for it, whose brief ("Read … whole: it's your
 brief") holds the stack's intro, the spec, the earlier phases' specs and reports, the
