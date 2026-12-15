@@ -85,7 +85,10 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
         }
         const QMutexLocker lock(&cache.mutex);
         const queue::RemoteHeads old = cache.heads.value(root);
-        changed = changed || !old.asked || old.ok != h.ok || old.heads != h.heads || old.error != h.error;
+        // The same answer after a stale one is news too: what wasn't called
+        // current for it (merge readiness) is again.
+        changed = changed || !old.asked || at - old.at > queue::kIntegrationFreshMs || old.ok != h.ok || old.heads != h.heads ||
+                  old.error != h.error;
         cache.heads.insert(root, h);
     }
     for (const QString& url : what.prUrls.mid(0, kMaxPrLookups)) {
@@ -248,6 +251,7 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
     };
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const QJsonObject results = candidateResults(root);
     QJsonArray out;
     bool headsWanted = false;
     for (const queue::IntegrationUnit& u : units) {
@@ -269,7 +273,8 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
         const queue::BaseOwner owner =
             queue::baseOwner(u.base, items, [&qdir](const QString& s) { return queue::loadStack(qdir, s); });
         f.onto = queue::prOnto(u.base, def, owner, baseFacts(root, branch, u.base, def, owner, &refs));
-        const QJsonObject view = queue::integration(u, items, f);
+        QJsonObject view = queue::integration(u, items, f);
+        addCandidate(root, refs, heads, now, results, cache, view);
         out << view;
         // Look up what's due for a view that isn't settled: never for one
         // whose work is all merged.

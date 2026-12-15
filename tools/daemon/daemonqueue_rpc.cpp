@@ -697,7 +697,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (!errors.isEmpty()) res[QStringLiteral("errors")] = QJsonArray::fromStringList(errors);
                 return withLookups(res);
             },
-            [this, c, root](QJsonObject res) {
+            [this, c, root, merging = queueCandidateRuns(root)](QJsonObject res) {
+                // A merge check of commits that have moved is stopped.
+                for (const QJsonValue& v : res.value(QStringLiteral("integration")).toArray())
+                    queueCandidateViewed(root, merging, v.toObject());
+                if (const QJsonObject v = res.value(QStringLiteral("item")).toObject().value(QStringLiteral("integration")).toObject(); !v.isEmpty())
+                    queueCandidateViewed(root, merging, v);
                 // What's due is looked up in the background, the reply or not.
                 if (const QJsonObject l = res.take(QStringLiteral("_lookups")).toObject(); !l.isEmpty()) {
                     IntegrationLookups what;
@@ -809,6 +814,26 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 c->reply(qOk(res));
             });
         return;
+    }
+
+    // Merge readiness (docs/queue.md): the accepted work's checks combined
+    // with its target, as you ask; or, with `cancel`, stopped. It publishes
+    // and merges nothing.
+    if (action == QLatin1String("queue_merge_check")) {
+        const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
+        if (!queue::isStackId(id) && !queue::isItemId(id))
+            return fail(QStringLiteral("check-merge needs a stack id (s…) or an item id (q…)"));
+        if (!r.value(QStringLiteral("cancel")).toBool())
+            return queueCandidateCheck(conn, root, id, r.value(QStringLiteral("wait")).toBool());
+        QString unit = id;
+        if (queue::isItemId(id)) {
+            const auto it = queue::loadItem(qdir, id);
+            if (!it) return fail(QStringLiteral("No queue item %1 in %2").arg(id, root));
+            unit = queue::unitIdOf(*it, queue::loadItems(qdir));
+        }
+        if (!queueCandidateCancel(root, unit, QStringLiteral("you stopped it")))
+            return fail(QStringLiteral("%1 has no merge check running").arg(unit));
+        return reply(qOk({{QStringLiteral("unit"), unit}, {QStringLiteral("cancelled"), true}}));
     }
 
     const bool hasChecks = repoHasChecks(root, m_config);

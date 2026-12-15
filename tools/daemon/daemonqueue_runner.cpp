@@ -139,6 +139,7 @@ void DaemonServer::queueRecoverReviews(const QString& root) {
         q.checksRecovered = true;
         // Their comparisons with the base went too: what they left is removed.
         queueBaselineSweep(root);
+        queueCandidateSweep(root);
         QList<queue::Item> left;
         for (const queue::Item& it : queue::loadItems(qdir))
             if (it.state == queue::State::Checking && !q.checking.contains(it.id)) left << it;
@@ -856,6 +857,7 @@ void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool
         gateCancelItem(root, run.id);
     }
     queueBaselineCancel(root, run.id);
+    queueCandidateItemMoved(root, run);
     if (m_tasks.contains(run.task)) {
         taskboard::Task& t = m_tasks[run.task];
         // The worker's pane, and a reviewer's still open.

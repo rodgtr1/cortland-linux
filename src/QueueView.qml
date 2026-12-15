@@ -348,6 +348,18 @@ Rectangle {
         else if (next.action === "refresh") refreshRemote()
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
     }
+    // Merge readiness's own button: check the accepted work combined with
+    // its target, stop that, or ask origin again. None of them publishes.
+    function runMerge(unit, merge) {
+        if (merge.action === "check")
+            act("queue_merge_check", unit, {}, (res) => {
+                const c = (res || {}).candidate || {}
+                say(res && res.started === false ? (c.headline || "")
+                    : qsTr("Checking it with %1. Nothing is pushed or merged.").arg(merge.target_branch), false)
+            })
+        else if (merge.action === "cancel") act("queue_merge_check", unit, { cancel: true })
+        else if (merge.action === "refresh") refreshRemote()
+    }
     function refreshRemote() {
         say(qsTr("Asking origin and GitHub\u2026"), false)
         qm.refreshRemote()

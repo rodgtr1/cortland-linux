@@ -8,6 +8,7 @@
 #include <QtTest>
 
 #include "queue.h"
+#include "queuecandidate.h"
 #include "queuenext.h"
 #include "queueoverlap.h"
 #include "queueexplain.h"
@@ -5747,6 +5748,157 @@ private slots:
         const QJsonObject oldCard = panelView(items, QJsonArray{old}, 0)["needs"].toArray()[0].toObject();
         QVERIFY(!oldCard.contains("next"));
         QCOMPARE(oldCard["meta"].toString(), QString("1 phase accepted · PR #7 opened, branch changed since"));
+    }
+
+    // git merge-tree's answer, read: clean, each file in conflict once with
+    // why, and a git that couldn't say.
+    void mergeTrialReadsGit() {
+        auto z = [](const QStringList& parts) { return parts.join(QChar(u'\0')); };
+        MergeTrial t = mergeTrialFrom(z({"7ree", ""}), 0, {});
+        QVERIFY(t.ok && t.clean);
+        QCOMPARE(t.tree, QString("7ree"));
+        // As git 2.56 printed #60's merge, shortened; and a deleted file.
+        t = mergeTrialFrom(z({"7ree", "tools/daemoncontrol.cpp", "gone.txt", "odd.bin", "", "1", "docs/queue.md", "Auto-merging",
+                              "Auto-merging docs/queue.md\n", "1", "tools/daemoncontrol.cpp", "Auto-merging",
+                              "Auto-merging tools/daemoncontrol.cpp\n", "1", "tools/daemoncontrol.cpp", "CONFLICT (contents)",
+                              "CONFLICT (content): Merge conflict in tools/daemoncontrol.cpp\n", "1", "gone.txt",
+                              "CONFLICT (modify/delete)", "CONFLICT (modify/delete): gone.txt deleted in a\n", "1", "odd.bin",
+                              "CONFLICT (something new)", "CONFLICT (something new): odd.bin\n", ""}),
+                           1, {});
+        QVERIFY(t.ok && !t.clean);
+        QVERIFY(t.tree.isEmpty());
+        QCOMPARE(t.files.size(), 3);
+        QCOMPARE(conflictLine(t.files[0].toObject(), "main"), QString("tools/daemoncontrol.cpp: both changed the same lines"));
+        QCOMPARE(t.files[1].toObject()["why"].toString(), QString("one changed it, the other deleted it"));
+        QCOMPARE(t.files[2].toObject()["why"].toString(), QString("CONFLICT (something new): odd.bin"));
+        QJsonObject f = t.files[0].toObject();
+        f["target"] = QJsonArray{"9d497a9 Merge #62", "42aa83e Move to draft"};
+        f["accepted"] = QJsonArray{"437bc26 Unsent cards"};
+        QCOMPARE(conflictLine(f, "main"),
+                 QString("tools/daemoncontrol.cpp: both changed the same lines · main: 9d497a9 Merge #62, 42aa83e Move to draft · "
+                         "accepted: 437bc26 Unsent cards"));
+        // An old git, or a commit that isn't here: never clean, never a conflict.
+        t = mergeTrialFrom({}, 128, "fatal: not something we can merge\nmore");
+        QVERIFY(!t.ok && !t.clean && t.files.isEmpty());
+        QCOMPARE(t.error, QString("fatal: not something we can merge"));
+        QVERIFY(!mergeTrialFrom("partial", -1, {}).ok);
+    }
+
+    // Only every check passing, on exactly the combined commit, whole and
+    // left as it was, is a pass.
+    void candidateOutcomeNeedsTheExactCommit() {
+        auto resp = [](const QStringList& states, QJsonObject ev = {}) {
+            QJsonObject e{{"revision", "c0"}, {"revision_after", "c0"}, {"clean", true}, {"clean_after", true}};
+            for (auto i = ev.begin(); i != ev.end(); ++i) e[i.key()] = i.value();
+            QJsonArray checks;
+            for (const QString& s : states) checks << QJsonObject{{"name", "n" + QString::number(checks.size())}, {"state", s}};
+            return QJsonObject{{"ok", true}, {"result", QJsonObject{{"checks", checks}, {"evidence", e}}}};
+        };
+        QString why;
+        QCOMPARE(candidateOutcome("c0", resp({"passed", "passed"}), &why), QString("passed"));
+        QVERIFY(why.isEmpty());
+        QCOMPARE(candidateOutcome("c0", resp({"passed", "failed", "timed_out"}), &why), QString("failed"));
+        QCOMPARE(why, QString("n1, n2 didn't pass"));
+        QCOMPARE(candidateOutcome("c0", resp({}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c1", resp({"passed"}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("", resp({"passed"}, {{"revision", ""}, {"revision_after", ""}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", resp({"passed"}, {{"revision_after", "c2"}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", resp({"passed"}, {{"clean", false}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", resp({"passed"}, {{"clean_after", false}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", resp({"passed"}, {{"inputs_changed", true}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", {{"ok", false}, {"error", "untrusted"}}, &why), QString("error"));
+        QCOMPARE(why, QString("untrusted"));
+    }
+
+    // Ready only for a pass of this pair of commits, with origin just asked
+    // and the PR (if any) at the accepted commit.
+    void candidateViewIsForOnePairOfCommits() {
+        CandidateFacts f;
+        f.branch = "queue/qa-x";
+        f.head = f.branchTip = "aaaaaaa1";
+        f.targetBranch = "main";
+        f.target = "bbbbbbb1";
+        f.targetHere = f.fresh = true;
+        f.trial.ok = f.trial.clean = true;
+        auto state = [&] {
+            const QJsonObject v = candidateView(f);
+            // Never ready under another name.
+            if (v["ready"].toBool() != (v["state"].toString() == "ready")) return QString("ready and state disagree");
+            return v["state"].toString() + "/" + v["action"].toString();
+        };
+        QCOMPARE(state(), QString("unchecked/check"));
+        QCOMPARE(candidateView(f)["label"].toString(), QString("Check with main"));
+        f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "passed"}, {"commit", "c0"}, {"at", "then"}};
+        QCOMPARE(state(), QString("ready/"));
+        QCOMPARE(candidateView(f)["headline"].toString(), QString("Ready to merge into main"));
+        {
+            CandidateFacts o = f;
+            o.fresh = false;
+            std::swap(f, o);
+            QCOMPARE(state(), QString("passed/refresh"));
+            f = o;
+            f.headOnPr = false;
+            QCOMPARE(state(), QString("passed/"));
+            QVERIFY(candidateView(f)["reason"].toString().contains("the PR doesn't have the accepted commit yet"));
+            f = o;
+            f.branchTip = "aaaaaaa9";
+            QCOMPARE(state(), QString("unknown/refresh"));
+            f.branchTip.clear();  // its branch deleted: the accepted commit stands
+            QCOMPARE(state(), QString("ready/"));
+            f = o;
+            f.targetHere = false;
+            QCOMPARE(state(), QString("unknown/refresh"));
+            QVERIFY(candidateView(f)["reason"].toString().contains("git fetch origin"));
+            f = o;
+            f.trial.ok = false;
+            QCOMPARE(state(), QString("unknown/refresh"));
+            f = o;
+        }
+        // main moved: the pass is for another pair, and says so.
+        f.target = "bbbbbbb2";
+        QCOMPARE(state(), QString("unchecked/check"));
+        QJsonObject v = candidateView(f);
+        QCOMPARE(v["outdated"].toObject()["moved"].toString(), QString("target"));
+        QVERIFY2(v["reason"].toString().contains("main moved from bbbbbbb to bbbbbbb") &&
+                     v["reason"].toString().contains("(it passed) no longer counts"), qPrintable(v["reason"].toString()));
+        f.head = f.branchTip = "aaaaaaa2";
+        QCOMPARE(candidateView(f)["outdated"].toObject()["moved"].toString(), QString("both"));
+        // A check of the pair before doesn't show as this one's.
+        f.running = {{"head", "aaaaaaa1"}, {"target", "bbbbbbb2"}, {"state", "checking"}};
+        QCOMPARE(state(), QString("unchecked/check"));
+        f.running = {{"head", f.head}, {"target", f.target}, {"state", "waiting"}, {"reason", "1st in line"}};
+        QCOMPARE(state(), QString("waiting/cancel"));
+        f.running["state"] = "checking";
+        QCOMPARE(state(), QString("checking/cancel"));
+        f.running = {};
+        f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "failed"}, {"why", "app didn't pass"},
+                  {"checks", QJsonArray{QJsonObject{{"name", "build"}, {"state", "passed"}}, QJsonObject{{"name", "app"}, {"state", "failed"}}}}};
+        QCOMPARE(state(), QString("failed/check"));
+        QCOMPARE(candidateView(f)["checks"].toArray().size(), 1);
+        f.last["outcome"] = "error";
+        QCOMPARE(state(), QString("unchecked/check"));
+        // A conflict, whatever passed before: its files, and no check to run.
+        f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "passed"}};
+        f.trial.clean = false;
+        f.trial.files = {QJsonObject{{"path", "a.cpp"}, {"why", "both changed the same lines"}}};
+        QCOMPARE(state(), QString("conflict/"));
+        v = candidateView(f);
+        QCOMPARE(v["headline"].toString(), QString("Conflicts with main in 1 file"));
+        QVERIFY(v["reason"].toString().contains("It stays accepted"));
+
+        // cortland-ctl says it under what's accepted, with how to act on it.
+        const QJsonObject view{{"unit", "sabcd"}, {"kind", "stack"}, {"title", "Parser"}, {"status", "published"},
+                               {"next_action", "none"}, {"reason", "PR #7 has it"}, {"candidate", v}};
+        QString text = integrationText(view);
+        QVERIFY2(text.contains("  Merge:     Conflicts with main in 1 file\n             - a.cpp: both changed the same lines\n"), qPrintable(text));
+        QCOMPARE(nextStep(view)["merge"].toObject(), v);
+        f.trial.clean = true;
+        f.last = {};
+        QJsonObject open = view;
+        open["candidate"] = candidateView(f);
+        text = integrationText(open);
+        QVERIFY2(text.contains("Check with main: cortland-ctl queue check-merge sabcd\n"), qPrintable(text));
+        QVERIFY(!nextStep(QJsonObject{{"status", "published"}}).contains("merge"));
     }
 };
 

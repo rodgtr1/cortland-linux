@@ -647,6 +647,64 @@ bounded (20 seconds, at most 8 PRs a round), never on the event loop; when
 it tells something new, a `queue` event follows so the panel refreshes.
 `refresh` (`--refresh`) asks first, on the request's own background thread.
 
+### Merge readiness
+
+Accepted says someone took the work as it was, on the base it was made
+on. It doesn't say the work merges into its target as that is now, or that
+the two pass their checks together. The view's `candidate` says that, apart
+from `status`, which it never changes (`queue::candidateView`,
+src/queuecandidate.cpp). It's about one pair of commits: the accepted
+commit (`head`) and the commit the target branch is at (`target`). The
+target branch is the PR's base, else where Open PR aims.
+
+| state | when | offers |
+|---|---|---|
+| `ready` | every check passed on exactly these two combined, origin was asked in the last 2 minutes, and the PR, if there is one, is at the accepted commit. Only here is `ready` true | |
+| `passed` | they passed, but origin's answer isn't fresh, or the PR doesn't have the accepted commit yet | Refresh, for the first |
+| `unchecked` | no conflict, and no finished check of these two | Check with main |
+| `waiting`, `checking` | the check waits for its heavy-check permit, or runs | Stop checking |
+| `failed` | no conflict, and a check didn't pass (each is named) | Check again |
+| `conflict` | they don't merge: each file, why, and the latest commits on each side that changed it | |
+| `unknown` | the target's commit isn't in this repository yet (`git fetch origin`), the accepted branch has moved past what was accepted, or git couldn't try the merge | Refresh |
+
+It's there for work that's accepted and still to be merged: not while a
+phase or fix is open, and not for a merged, closed or diverged PR.
+
+**The merge** is tried for every view, with `git merge-tree --write-tree`
+(git 2.38 or later; an older one gives `unknown`), which touches no ref,
+index or worktree. The answer is kept in memory per pair of commits.
+
+**The checks** run when you ask: **Check with main** on the card or in the
+drawer, or `cortland-ctl queue check-merge <stack|id> [--wait]`. Not from
+an agent's pane. Origin and the PR are asked first. cortlandd makes the
+merge commit with no ref naming it, checks it out detached in
+`.cortland/queue/candidate-runs/`, and runs every check there under the
+heavy-check permit (below). It follows the same rules as a worker's checks:
+
+- A `verify.toml` that came from a remote runs only once you've allowed it.
+- If any item in the unit, or one it was built on, ran in a sandbox, the
+  checks do too, with this checkout as the workspace. The repository's git
+  data is read-only to them, so they can't move a ref. An item's
+  `sandbox_allow` folders aren't passed on.
+- They count as passed only if they ran on exactly the combined commit and
+  left its checkout as it was.
+
+No branch, worktree or PR of yours is changed, and nothing is fetched,
+pushed or merged. The checkout goes when the checks end, when you stop
+them (`--cancel`), and at the next start after cortlandd stopped
+mid-check. The commit is left for git's own garbage collection.
+
+**When either side moves**, the result no longer counts: the view goes back
+to `unchecked` (or `conflict`), and `outdated` says what moved and what the
+earlier check found. A check still running for the old pair is stopped once
+a view sees the move, and its result is dropped. A fix accepted later is a
+new accepted commit, so it needs its own check. The last result per unit is
+kept in `~/.local/state/cortland/queue-candidates/`, outside the repository,
+so a clone can't bring one along.
+
+To settle a conflict, add a fix item that merges the target into the
+accepted branch, accept it, and check again.
+
 ### The next step
 
 The card, the item drawer and `cortland-ctl queue integration` all say the
@@ -701,9 +759,14 @@ Parser (stack snm4z): PR #7 is missing 1 accepted item
   Evidence:  fresh, checked 4 s ago
 ```
 
+With a `candidate` (see "Merge readiness"), a **Merge** section after Why
+says whether it merges, with a line per file in conflict or check that
+failed. The card and drawer show the same under the next step, with its own
+button.
+
 `--json` prints the views instead, each with its `next` (nextStep's
 object: `action`, `label`, `enabled`, `headline`, `tone`, `remains`, `pr`,
-`onto`, `note?`, `expect_commit?`, `expect_base?`). `queue list` and `queue
+`onto`, `note?`, `expect_commit?`, `expect_base?`, `merge?`). `queue list` and `queue
 show` print what they always did. cortland-ctl doesn't publish: Open PR and
 Push to PR stay the card's (and the drawer's) buttons, which you click.
 
@@ -1514,6 +1577,7 @@ cortland-ctl queue recheck <id>            # in review: its checks again, worktr
 cortland-ctl queue update <id> [--expect-head C --expect-onto C]
                                            # as queue why offers: onto its base branch, then recheck (not from agent panes)
 cortland-ctl queue integration [stack|id] [--refresh] [--json]   # each PR's next step, in words
+cortland-ctl queue check-merge <stack|id> [--wait|--cancel]   # its checks, combined with its target (not from agent panes)
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
 cortland-ctl queue unready <id>            # ready → draft, before it starts: Move to draft (not from agent panes)
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)

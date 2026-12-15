@@ -1828,7 +1828,7 @@ struct BaseIdentity {
 struct VerifyModel::BaselineRun {
     quint64 id = 0;
     QString dir;
-    QString pane;
+    QString pane;  // empty: runCandidate's
     Launch launch;
     QList<Command> commands;
     int timeoutSeconds = kDefaultTimeoutSeconds;
@@ -1886,12 +1886,69 @@ void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int t
         launch.sandboxArgs = args;
         launch.sandboxRoot = dir;
     }
+    beginBaseline(paneId, r, dir, launch, through, std::move(done));
+}
+
+void VerifyModel::runCandidate(const QString& dirIn, const QStringList& sandboxArgs, BaselineDone done) {
+    const QString dir = QDir::cleanPath(dirIn);
+    stopBaseline(dir, tr("a newer run of the same checks replaced it"));
+    m_candidates.insert(dir, {++m_nextRunId, sandboxArgs, std::move(done)});
+    pollCandidate(dir, m_nextRunId, m_checkWaitMs);
+}
+
+void VerifyModel::pollCandidate(const QString& dir, quint64 id, int msLeft) {
+    const auto it = m_candidates.constFind(dir);
+    if (it == m_candidates.cend() || it->id != id) return;  // stopped
+    auto fail = [&](const QString& why) {
+        QTimer::singleShot(0, this, [this, dir, id, why] {
+            if (m_candidates.value(dir).id == id) stopBaseline(dir, why);
+        });
+    };
+    if (m_env.isRemote && m_env.isRemote()) return fail(tr("checks don't run in a remote window"));
+    if (!QFileInfo(dir).isDir() || !QFileInfo(dir + QStringLiteral("/.git")).isFile())
+        return fail(tr("the checkout %1 isn't a worktree").arg(dir));
+    // What this checkout may run, by the same question as any other's.
+    Root& r = load(dir);
+    if (r.status == "checking") {
+        if (msLeft <= 0) return fail(checkTimedOutText());
+        const int step = std::min(200, msLeft);
+        QTimer::singleShot(step, this, [this, dir, id, msLeft, step] { pollCandidate(dir, id, msLeft - step); });
+        return;
+    }
+    if (r.status == "untrusted")
+        return fail(tr("its .cortland/verify.toml came from the repository's remote and hasn't been allowed"));
+    if (r.status == "declined") return fail(tr("its .cortland/verify.toml is declined (Don't run)"));
+    if (r.status == "error") return fail(r.reason);
+    if (r.settings.commands.isEmpty()) return fail(tr("there are no checks to run"));
+    Launch launch{QStringLiteral("sh"), {}, {}};
+    if (!it->sandboxArgs.isEmpty()) {
+        const QString bwrap = m_env.bwrapPath ? m_env.bwrapPath() : QString();
+        if (bwrap.isEmpty()) return fail(tr("Checks don't run for a sandboxed agent's work without bubblewrap installed."));
+        QString why;
+        if (sandboxedArgs(it->sandboxArgs, dir, dir, QStringLiteral("true"), &why).isEmpty())
+            return fail(tr("they can't run in a sandbox here: %1").arg(why));
+        launch = Launch{bwrap, it->sandboxArgs, dir};
+    }
+    const BaselineDone done = m_candidates.take(dir).done;
+    beginBaseline({}, r, dir, launch, int(r.settings.commands.size()), [this, dir, done](const QVariantMap& result) {
+        forgetRoot(dir);
+        done(result);
+    });
+}
+
+void VerifyModel::forgetRoot(const QString& dir) {
+    m_askQueue.removeAll(dir);
+    delete m_roots.take(dir);
+}
+
+void VerifyModel::beginBaseline(const QString& paneId, const Root& r, const QString& dir, const Launch& launch, int through,
+                                BaselineDone done) {
     auto run = std::make_shared<BaselineRun>();
     run->id = ++m_nextRunId;
     run->dir = dir;
     run->pane = paneId;
     run->launch = launch;
-    run->sandboxed = sandboxed;
+    run->sandboxed = !launch.sandboxArgs.isEmpty();
     run->commands = r.settings.commands.mid(0, std::clamp<int>(through, 1, int(r.settings.commands.size())));
     run->timeoutSeconds = r.settings.timeoutSeconds;
     run->lockWaitSeconds = r.settings.lockWaitSeconds;
@@ -1995,11 +2052,19 @@ void VerifyModel::endBaseline(const QString& dir, const QVariantMap& result) {
 }
 
 void VerifyModel::stopBaselines(const QString& why) {
+    for (const QString& dir : m_candidates.keys()) stopBaseline(dir, why);
     for (const QString& dir : m_baselines.keys()) stopBaseline(dir, why);
 }
 
 bool VerifyModel::stopBaseline(const QString& dirIn, const QString& why) {
     const QString dir = QDir::cleanPath(dirIn);
+    if (m_candidates.contains(dir)) {
+        // Not started: whether its verify.toml may run was still looked up.
+        const BaselineDone done = m_candidates.take(dir).done;
+        forgetRoot(dir);
+        done({{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
+        return true;
+    }
     if (!m_baselines.contains(dir)) return false;
     endBaseline(dir, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
     return true;
@@ -2716,7 +2781,7 @@ void VerifyModel::paneClosed(const QString& paneId) {
 }
 
 void VerifyModel::stopAll(const QString& why) {
-    for (const QString& dir : m_baselines.keys()) stopBaseline(dir, why);
+    stopBaselines(why);
     for (const QString& pane : m_proofRuns.keys()) endProofRun(pane, why);
     dropWaits({}, why);
     endShots({}, why);
@@ -2761,7 +2826,7 @@ void VerifyModel::recheckAnswers() {
 }
 
 bool VerifyModel::busy() const {
-    if (!m_baselines.isEmpty()) return true;
+    if (!m_baselines.isEmpty() || !m_candidates.isEmpty()) return true;
     for (const Root* r : std::as_const(m_roots))
         if (r->run || r->pendingTurn || !r->pendingControl.isEmpty()) return true;
     return false;

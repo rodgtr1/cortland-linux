@@ -53,8 +53,9 @@ bool isBaselineDir(const QString& qdir, const QString& dir) {
     return d.startsWith(runs + QLatin1Char('/')) && !d.mid(runs.size() + 1).contains(QLatin1Char('/'));
 }
 
-// Off the event loop: the worktree, its folder and git's record of it gone.
-QString removeBaseline(const QString& root, const QString& dir) {
+}  // namespace
+
+QString daemonqueue::removeDisposable(const QString& root, const QString& dir) {
     QString note;
     if (QFileInfo(dir).exists()) {
         const Git g = git(root, {QStringLiteral("worktree"), QStringLiteral("remove"), QStringLiteral("--force"), dir});
@@ -65,8 +66,6 @@ QString removeBaseline(const QString& root, const QString& dir) {
     git(root, {QStringLiteral("worktree"), QStringLiteral("prune")});
     return note;
 }
-
-}  // namespace
 
 bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, quint64 generation,
                                         const QString& reported, const QJsonObject& resp, qint64 waitedMs) {
@@ -227,7 +226,7 @@ void DaemonServer::queueBaselineCancel(const QString& root, const QString& id) {
 
 void DaemonServer::queueBaselineRemove(const QString& root, const QString& dir) {
     if (!isBaselineDir(queue::queueDir(root), dir)) return;
-    inBackground(this, [root, dir] { return removeBaseline(root, dir); }, [root, dir](const QString& note) {
+    inBackground(this, [root, dir] { return removeDisposable(root, dir); }, [root, dir](const QString& note) {
         if (!note.isEmpty())
             qWarning("queue %s: base worktree %s: %s", qPrintable(root), qPrintable(dir), qPrintable(note));
     });

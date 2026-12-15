@@ -44,6 +44,7 @@
 #include "automation.h"
 #include "queue.h"
 #include "queueexplain.h"
+#include "queuecandidate.h"
 #include "queuenext.h"
 #include "queueoverlap.h"
 #include "queuemodel.h"
@@ -13580,6 +13581,102 @@ private slots:
                      (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}, {"expect_commit", "f00dfeed"},
                                   {"expect_base", "main"}}));
         }
+    }
+
+    // Merge readiness (docs/queue.md): on the card and in the drawer, apart
+    // from what's accepted, at either width; each file in conflict reads
+    // whole; and its button checks, stops or asks origin, never publishes.
+    // CORTLAND_QUEUE_MERGE_SHOT=<dir> saves screenshots.
+    void queueMergeReadinessOnCardAndDrawer() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false;
+                                      FakeQueueModel::s_requestOk = false; FakeQueueModel::s_result.clear(); });
+        FakeQueueModel::s_gh = true;
+        queue::CandidateFacts f;
+        f.branch = "queue/q60-unsent";
+        f.head = f.branchTip = "437bc26f00";
+        f.targetBranch = "main";
+        f.target = "da932cd000";
+        f.targetHere = f.fresh = f.trial.ok = f.trial.clean = true;
+        const queue::CandidateFacts unchecked = f;
+        queue::CandidateFacts checking = f;
+        checking.running = {{"head", f.head}, {"target", f.target}, {"state", "checking"}};
+        queue::CandidateFacts ready = f;
+        ready.last = {{"head", f.head}, {"target", f.target}, {"outcome", "passed"}};
+        queue::CandidateFacts failed = f;
+        failed.last = {{"head", f.head}, {"target", f.target}, {"outcome", "failed"}, {"why", "app tests didn't pass"},
+                       {"checks", QJsonArray{QJsonObject{{"name", "app tests"}, {"state", "failed"}, {"reason", "exit code 1"}}}}};
+        queue::CandidateFacts conflict = ready;  // main moved since it passed
+        conflict.target = "9d497a9000";
+        conflict.trial.clean = false;
+        conflict.trial.files = {QJsonObject{{"path", "tools/daemon/daemoncontrol.cpp"}, {"kind", "contents"},
+                                            {"why", "both changed the same lines"},
+                                            {"target", QJsonArray{"42aa83e Queue: Move to draft"}},
+                                            {"accepted", QJsonArray{"437bc26 Queue: clear unsent mail"}}}};
+        auto integ = [](const queue::CandidateFacts& facts) {
+            return QJsonObject{{"unit", "sstak"}, {"kind", "stack"}, {"title", "Unsent mail"}, {"status", "not_published"},
+                               {"reason", "Everything is accepted, and it isn't on a PR"}, {"next_action", "open_pr"},
+                               {"accepted", QJsonObject{{"item", "qa"}, {"branch", facts.branch}, {"commit", facts.head}}},
+                               {"base", QJsonObject{{"branch", "main"}, {"onto", "main"}}},
+                               {"outstanding", QJsonArray{}}, {"candidate", queue::candidateView(facts)}};
+        };
+        const QVariantMap stackReady{{"branch", f.branch}, {"base", "main"}, {"fixes", QVariantList{}},
+                                     {"phases", QVariantList{QVariantMap{{"id", "qa"}, {"label", "1 · unsent"}, {"accepted_by", "you"}}}}};
+        auto card = [&](const QJsonObject& v) {
+            return QVariantMap{{"id", "sstak"}, {"stack", "sstak"}, {"title", "Unsent mail"}, {"role", "stack_ready"},
+                               {"kind", "Stack ready"}, {"where", "one PR onto main"}, {"ready", stackReady},
+                               {"integration", v.toVariantMap()}, {"next", queue::nextStep(v, true).toVariantMap()}};
+        };
+        const QString shots = qEnvironmentVariable("CORTLAND_QUEUE_MERGE_SHOT");
+        const std::vector<std::tuple<const char*, queue::CandidateFacts, const char*>> cases{
+            {"unchecked", unchecked, "Check with main"}, {"checking", checking, "Stop checking"}, {"ready", ready, ""},
+            {"failed", failed, "Check again"}, {"conflict", conflict, ""}};
+        for (const int width : {360, 1000}) {
+            for (const auto& [name, facts, label] : cases) {
+                const QJsonObject v = integ(facts), m = v["candidate"].toObject();
+                QCOMPARE(m["state"].toString(), QString(name));
+                FakeQueueModel::s_needs = {card(v)};
+                QueueHarness h(width);
+                QVERIFY(h.view);
+                QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+                QVERIFY(h.find("queueMerge:sstak")->isVisible());
+                QCOMPARE(h.find("queueMergeHeadline:sstak")->property("text").toString(), m["headline"].toString());
+                QQuickItem* act = h.find("queueMergeAction:sstak");
+                QCOMPARE(act->isVisible(), *label != 0);
+                if (*label) QCOMPARE(act->property("text").toString(), QString(label));
+                // Open PR is still its own button, whatever this says.
+                QVERIFY(h.find("queueStackPr:sstak")->isVisible());
+                if (QString(name) == "conflict") {
+                    QQuickItem* line = h.find("queueMergeLine:0");
+                    QVERIFY(line && line->isVisible());
+                    QCOMPARE(line->property("text").toString(), "• " + m["files"][0]["line"].toString());
+                    QVERIFY(!line->property("truncated").toBool());
+                    QVERIFY(line->property("contentWidth").toReal() <= line->width() + 0.5);
+                } else if (QString(name) == "failed") {
+                    QCOMPARE(h.find("queueMergeLine:0")->property("text").toString(), QString("• app tests: exit code 1"));
+                }
+                if (!shots.isEmpty()) { QTest::qWait(250); h.window.grabWindow().save(QStringLiteral("%1/merge-%2-%3.png").arg(shots, name).arg(width)); }
+                if (!*label) continue;
+                FakeQueueModel::s_requestOk = true;
+                FakeQueueModel::s_result = {{"started", true}};
+                FakeQueueModel::s_requests.clear();
+                h.tap(act);
+                QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+                QVariantMap want{{"action", "queue_merge_check"}, {"id", "sstak"}};
+                if (QString(name) == "checking") want["cancel"] = true;
+                QCOMPARE(FakeQueueModel::s_requests.last().toMap(), want);
+            }
+        }
+        // The drawer says the same.
+        FakeQueueModel::s_needs.clear();
+        QueueHarness h(1000);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q3"}, {"spec", "x"}, {"integration", integ(conflict).toVariantMap()}});
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_VERIFY(h.find("queueDrawerIntegration")->isVisible());
+        QQuickItem* drawer = h.find("queueDrawer");
+        QCOMPARE(h.find("queueMergeHeadline:sstak", drawer)->property("text").toString(), QString("Conflicts with main in 1 file"));
+        if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(shots + "/merge-conflict-drawer.png"); }
     }
 
     // Overlapping work (docs/queue.md): the panel names each pair and its

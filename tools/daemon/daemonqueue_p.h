@@ -154,6 +154,12 @@ struct IntegrationCache {
     QSet<QString> inFlight;                    // lookups started and not finished, by the keys above
     QHash<QString, bool> ancestry;             // root + '\n' + a + '\n' + b → a is in b
     QHash<QString, QStringList> changed;       // root + '\n' + a + '\n' + b → the files b changed since it left a
+    // Merge readiness (daemoncandidate.cpp): what merging two commits came
+    // to, root + '\n' + accepted + '\n' + target → {clean, tree, files}; and
+    // the checks of a combination under way, root + '\n' + unit → {head,
+    // target, state, reason?}.
+    QHash<QString, QJsonObject> trials;
+    QHash<QString, QJsonObject> candidateRuns;
 };
 // What a queue_list or queue_show should look up next: origin's heads, and
 // these PRs (those stale, missing or offline, not already being looked up).
@@ -169,6 +175,16 @@ struct IntegrationLookups {
 // `refs`: git's refs as the request loaded them (else loaded here).
 QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items, const QString& def, const Refs* refs,
                             IntegrationCache& cache, const QString& only, bool refresh, IntegrationLookups* next);
+// Off the event loop: a view's `candidate` (queuecandidate.h): whether its
+// accepted commit merges into its target as both are now, and what their
+// checks together said (`results`: candidateResults). Left out for work that
+// isn't all accepted, is merged, or whose PR needs sorting out first.
+void addCandidate(const QString& root, const Refs& refs, const queue::RemoteHeads& heads, qint64 now, const QJsonObject& results,
+                  IntegrationCache& cache, QJsonObject& view);
+QJsonObject candidateResults(const QString& root);
+// Off the event loop: a disposable worktree, its folder and git's record of
+// it gone; what went wrong, if anything. The caller checks that it's one.
+QString removeDisposable(const QString& root, const QString& dir);
 // Off the event loop: look these up now and keep the answers. True when
 // what's known changed (an answer, or whether it could be had).
 bool integrationLookUp(const QString& root, const IntegrationLookups& what, IntegrationCache& cache);

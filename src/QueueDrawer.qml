@@ -468,6 +468,7 @@ Rectangle {
                     qv: drawer.v
                     unit: integrationCol.unit
                     next: integrationCol.nx
+                    readOnly: drawer.readOnly
                 }
                 Flow {
                     width: parent.width

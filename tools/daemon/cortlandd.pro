@@ -67,6 +67,7 @@ SOURCES += \
     daemonchecks.cpp \
     daemongate.cpp \
     daemonbaseline.cpp \
+    daemoncandidate.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
     headlessvt.cpp \
@@ -94,6 +95,7 @@ SOURCES += \
     ../../src/queue.cpp \
     ../../src/queuenext.cpp \
     ../../src/queueoverlap.cpp \
+    ../../src/queuecandidate.cpp \
     ../../src/queueexplain.cpp \
     ../../src/textdiff.cpp \
     ../../src/turncoordinator.cpp \

@@ -532,6 +532,15 @@ private:
             QString pane;
         };
         QHash<QString, Baseline> baselines;
+        // Merge checks under way (daemoncandidate.cpp), by stack or loose
+        // item: the disposable worktree, the two commits, and who waits.
+        struct Candidate {
+            QString dir;
+            QString head;
+            QString target;
+            QList<std::function<void(const QJsonObject& resp)>> waiters;
+        };
+        QHash<QString, Candidate> candidates;
         QSet<QString> committing;  // items whose report is being checked for uncommitted changes
         // Items being updated onto their base branch (queue_update_base), and
         // why each item's next checks run when it isn't a report ("recheck",
@@ -714,6 +723,25 @@ private:
     void queueBaselineRemove(const QString& root, const QString& dir);
     // Base worktrees an earlier cortlandd left: removed.
     void queueBaselineSweep(const QString& root);
+    // --- Merge readiness (daemoncandidate.cpp, docs/queue.md) ---
+    // queue_merge_check: the checks of `id`'s accepted commit combined with
+    // its target, both as they are now; `wait`: answered once they end.
+    void queueCandidateCheck(IpcConnection* conn, const QString& root, const QString& id, bool wait);
+    void queueCandidateStart(const QString& root, const QString& unit, const QString& head, const QString& target,
+                             const QString& targetBranch, bool sandboxed);
+    // What the views say of a check under way ("checking", "waiting"; empty: none).
+    void queueCandidateState(const QString& root, const QString& unit, const QString& state, const QString& reason = {});
+    // Stops it: nothing is kept, and its worktree goes. False when none ran.
+    bool queueCandidateCancel(const QString& root, const QString& unit, const QString& why);
+    // An item was accepted, dropped or retried: its unit's check is for what was.
+    void queueCandidateItemMoved(const QString& root, const queue::Item& item);
+    // The checks under way, unit → worktree; and, with those as they were when
+    // `view` was asked for, stops one whose commits the view no longer has.
+    QHash<QString, QString> queueCandidateRuns(const QString& root) const;
+    void queueCandidateViewed(const QString& root, const QHash<QString, QString>& before, const QJsonObject& view);
+    void queueCandidateRemove(const QString& root, const QString& dir);
+    // Worktrees an earlier cortlandd's checks left: removed.
+    void queueCandidateSweep(const QString& root);
     // A worker's report: its uncommitted changes go back to it, else its checks run.
     void queueReportCommitted(const QString& root, const QString& id, const QString& task, const QString& report);
     // The queue tab `tab` was opened (its first pane `opened`, or none: it
@@ -924,6 +952,9 @@ private:
         // Runs something else than the pane's checks under the permit (a
         // queue item's checks on its base): `answer` gets what `done` would.
         std::function<void(std::function<void(const QJsonObject& resp)> answer)> launch = {};
+        // `launch` needs no pane (a merge check: its work is accepted, so its
+        // worker's is gone).
+        bool paneless = false;
     };
     struct GateTicket {
         QList<GateCall> calls;  // waiting for the permit, or running

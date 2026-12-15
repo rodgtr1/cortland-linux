@@ -1,0 +1,71 @@
+#pragma once
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QString>
+
+// Whether accepted work can be merged as its target is now (docs/queue.md,
+// "Merge readiness"): the accepted commit combined with the target branch's
+// commit, tried with git merge-tree, and that combination's checks. Every
+// answer is for one exact pair of commits, so it stops counting when either
+// moves. Pure: the daemon runs git and the checks (daemoncandidate.cpp).
+namespace queue {
+
+// What git merge-tree said about merging the accepted commit into the target.
+struct MergeTrial {
+    bool ok = false;   // git answered
+    bool clean = false;
+    QString error;     // why git couldn't say
+    QString tree;      // the combined tree (clean only)
+    // The files in conflict: [{path, kind ("contents", "modify/delete", …),
+    // why}], each once, in git's order.
+    QJsonArray files;
+};
+// From `git merge-tree --write-tree --name-only -z --messages`: its output,
+// exit code (0 clean, 1 conflicts, anything else: it couldn't) and stderr.
+MergeTrial mergeTrialFrom(const QString& out, int exitCode, const QString& err);
+
+// One file in conflict as a line: "path: why · main: 1a2b3c4 subject ·
+// accepted: …", from its {path, why, target: [commits], accepted: [commits]}.
+QString conflictLine(const QJsonObject& file, const QString& targetBranch);
+
+// What checks on the combined commit came to, from verify's answer ({ok,
+// error, result}): "passed" only when every check passed on exactly `commit`,
+// in a checkout that was clean and stayed as it was; "failed" when one
+// didn't; else "error" (they couldn't run, or what they found isn't for that
+// commit), with `why`.
+QString candidateOutcome(const QString& commit, const QJsonObject& response, QString* why);
+
+struct CandidateFacts {
+    QString branch;        // the accepted branch,
+    QString head;          // the accepted commit,
+    QString branchTip;     // and where the branch is now (empty: it's gone)
+    QString targetBranch;  // what it would be merged into,
+    QString target;        // that branch's commit (empty: not known),
+    bool targetHere = false;  // and whether this repository has it
+    // Origin and the PR were asked just now, so `target` and what the PR has
+    // are current; else nothing is called ready.
+    bool fresh = false;
+    // What would be merged is the accepted commit: its PR has it, or there's
+    // no PR yet.
+    bool headOnPr = true;
+    MergeTrial trial;      // of `head` and `target`
+    QJsonObject running;   // a check under way: {head, target, state, reason?}
+    QJsonObject last;      // the last one kept: {head, target, outcome, why, commit, checks, at}
+};
+// {state, headline, reason, tone, ready, head, target, target_branch, files?
+//  (each with its `line`), checks? (those that didn't pass), checked_at?,
+//  commit?, outdated? {head, target, outcome, moved}, action?, label?, note?}
+//
+// state: ready      checked together at exactly these commits, and current
+//        passed     checked together, but it can't be confirmed as current, or
+//                   the PR doesn't have the accepted commit
+//        unchecked  merges cleanly; nothing has checked the combination
+//        waiting | checking   its checks wait their turn, or run
+//        failed     merges cleanly, and the combination fails its checks
+//        conflict   `files` can't be merged
+//        unknown    `reason` says why it can't be told
+// `ready` is true for the first alone. action: check, cancel or refresh.
+QJsonObject candidateView(const CandidateFacts& facts);
+
+}  // namespace queue

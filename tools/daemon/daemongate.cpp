@@ -114,7 +114,7 @@ void DaemonServer::gateStart(quint64 id) {
     QList<GateCall> pending;
     for (const GateCall& c : std::as_const(calls)) {
         if (c.alive && !c.alive()) continue;
-        if (c.pane.isEmpty() || !findSessionByPaneId(c.pane)) {
+        if (!c.paneless && (c.pane.isEmpty() || !findSessionByPaneId(c.pane))) {
             c.done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")), waited);
             continue;
         }
@@ -149,6 +149,7 @@ void DaemonServer::gateLaunch(quint64 id, const GateCall& call, qint64 waitedMs)
         call.done(resp, waitedMs);
         if (id) gateCallEnded(id);
     };
+    if (call.paneless && call.launch) return call.launch(done);
     const DaemonSession* s = findSessionByPaneId(call.pane);
     if (!s) return done(qFail(QStringLiteral("the worker's pane is gone, so its checks can't run")));
     if (call.launch) return call.launch(done);

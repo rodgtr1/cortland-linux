@@ -159,6 +159,9 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
                   status == QLatin1String("merged")))
         out[QStringLiteral("view_url")] = str(pr, "url");
 
+    // Whether it merges into its target as both are now: apart from what's
+    // accepted or on the PR (queuecandidate.h's candidateView).
+    if (const QJsonObject m = v.value(QStringLiteral("candidate")).toObject(); !m.isEmpty()) out[QStringLiteral("merge")] = m;
     out[QStringLiteral("headline")] = headline;
     out[QStringLiteral("tone")] = tone;
     out[QStringLiteral("action")] = action;
@@ -208,6 +211,20 @@ QString integrationText(const QJsonObject& v, bool gh) {
         line(i == 0 ? QStringLiteral("Remains") : QString(), str(remains[i].toObject(), "line"));
     if (remains.isEmpty()) line(QStringLiteral("Remains"), QStringLiteral("nothing"));
     line(QStringLiteral("Why"), str(v, "reason"));
+    if (const QJsonObject m = v.value(QStringLiteral("candidate")).toObject(); !m.isEmpty()) {
+        line(QStringLiteral("Merge"), str(m, "headline"));
+        for (const QJsonValue& f : m.value(QStringLiteral("files")).toArray()) line(QString(), QStringLiteral("- ") + str(f.toObject(), "line"));
+        for (const QJsonValue& c : m.value(QStringLiteral("checks")).toArray()) {
+            const QString reason = str(c.toObject(), "reason");
+            line(QString(), QStringLiteral("- %1: %2").arg(str(c.toObject(), "name"), reason.isEmpty() ? str(c.toObject(), "state") : reason));
+        }
+        line(QString(), str(m, "reason"));
+        line(QString(), str(m, "note"));
+        const QString unit = str(v, "unit"), act = str(m, "action");
+        if (act == QLatin1String("check")) line(QString(), QStringLiteral("%1: cortland-ctl queue check-merge %2").arg(str(m, "label"), unit));
+        else if (act == QLatin1String("cancel")) line(QString(), QStringLiteral("%1: cortland-ctl queue check-merge %2 --cancel").arg(str(m, "label"), unit));
+        else if (act == QLatin1String("refresh")) line(QString(), QStringLiteral("Refresh: cortland-ctl queue integration %1 --refresh").arg(unit));
+    }
     const QString action = str(n, "action");
     QString nextText;
     if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") || action == QLatin1String("preview_push"))

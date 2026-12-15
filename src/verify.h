@@ -531,6 +531,14 @@ public:
     // the same `dir` replaces this one, which gets an error.
     using BaselineDone = std::function<void(const QVariantMap& result)>;
     void runBaseline(const QString& paneId, const QString& dir, int through, BaselineDone done);
+    // Every check on accepted work combined with its target (docs/queue.md,
+    // "Merge readiness"), in `dir`: a disposable detached worktree of that
+    // commit, the caller's to make and remove. No pane: its work is accepted,
+    // so its worker's is gone. What runs is what `dir` itself may run (its
+    // verify.toml, or the main checkout's, only once that's allowed), in
+    // `sandboxArgs` (bwrap's, with `dir` as the workspace; empty: plain sh).
+    // As runBaseline otherwise: its evidence, answers and stopBaseline.
+    void runCandidate(const QString& dir, const QStringList& sandboxArgs, BaselineDone done);
     // Stops the base run in `dir`: its `done` gets `why`. False when none ran.
     bool stopBaseline(const QString& dir, const QString& why);
     bool runningBaseline(const QString& dir) const;
@@ -618,6 +626,21 @@ private:
     // The turn's pane when it is sandboxed, else any sandboxed pane in this
     // checkout; plain sh otherwise. False, with `error`, when it can't run.
     bool launchFor(const QString& paneId, const QString& root, Launch* out, QString* error) const;
+    struct Root;
+    // Runs `r`'s first `through` commands in `dir`, a disposable worktree;
+    // stopped when `paneId`, if any, closes.
+    void beginBaseline(const QString& paneId, const Root& r, const QString& dir, const Launch& launch, int through,
+                       BaselineDone done);
+    // runCandidate's, until its verify.toml's lookup is done.
+    struct Candidate {
+        quint64 id = 0;
+        QStringList sandboxArgs;
+        BaselineDone done;
+    };
+    QHash<QString, Candidate> m_candidates;  // by dir
+    void pollCandidate(const QString& dir, quint64 id, int msLeft);
+    // A disposable worktree's settings, dropped with it.
+    void forgetRoot(const QString& dir);
     void startProofCommand(const QString& paneId);
     // Whether `root`'s checks have a run (started or queued), or a proof run
     // there is going (not waiting).

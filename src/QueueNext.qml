@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 
 // Where a stack's (or loose item's) accepted work stands, and its one next
 // step (docs/queue.md, "The next step"): the Needs you card and the item
@@ -7,11 +8,16 @@ import QtQuick
 // what remains (each phase or fix not on the PR or merged), and why no
 // update is offered when none is. After a preview (Preview update), what
 // it found. The action's button is the caller's.
+// Under it, apart from what's accepted or on the PR, whether it merges into
+// its target as both are now (docs/queue.md, "Merge readiness"): each file
+// in conflict, or each check the combination fails, and its own button,
+// which never publishes.
 Column {
     id: box
     property var qv
     property string unit
     property var next: null
+    property bool readOnly: false
     readonly property var n: next || ({})
     readonly property var pr: n.pr || null
     spacing: qv.px(4)
@@ -67,5 +73,62 @@ Column {
         color: box.qv.cBlocked
         wrapMode: Text.WordWrap
         font.pixelSize: box.qv.px(12)
+    }
+
+    Column {
+        id: merge
+        objectName: "queueMerge:" + box.unit
+        readonly property var m: box.n.merge || ({})
+        // "name: what happened" for each check that didn't pass.
+        readonly property var failing: (m.checks || []).map(c => c.name + ": " + (c.reason || c.state))
+        visible: !!box.n.merge
+        width: parent.width
+        topPadding: box.qv.px(6)
+        spacing: box.qv.px(4)
+
+        Text {
+            objectName: "queueMergeHeadline:" + box.unit
+            width: parent.width
+            text: merge.m.headline || ""
+            color: box.qv.toneOf(merge.m.tone)
+            wrapMode: Text.WordWrap
+            font.pixelSize: box.qv.px(12)
+            font.weight: Font.Medium
+        }
+        Repeater {
+            model: (merge.m.files || []).map(f => f.line).concat(merge.failing)
+            delegate: Text {
+                required property var modelData
+                required property int index
+                objectName: "queueMergeLine:" + index
+                width: merge.width
+                text: "• " + modelData
+                textFormat: Text.PlainText
+                color: box.qv.cBlocked
+                wrapMode: Text.Wrap
+                font.pixelSize: box.qv.px(12)
+            }
+        }
+        Text {
+            objectName: "queueMergeWhy:" + box.unit
+            width: parent.width
+            text: [merge.m.reason, merge.m.note].filter(x => x).join("\n")
+            color: box.qv.cSub
+            wrapMode: Text.WordWrap
+            font.pixelSize: box.qv.px(12)
+        }
+        QueueButton {
+            objectName: "queueMergeAction:" + box.unit
+            qv: box.qv
+            size: 32
+            // The caller's button is Refresh already: one is enough.
+            visible: !box.readOnly && !!merge.m.action && !(merge.m.action === "refresh" && box.n.action === "refresh")
+            text: merge.m.label || ""
+            onClicked: box.qv.runMerge(box.unit, merge.m)
+            ToolTip.visible: hovered && merge.m.action === "check"
+            ToolTip.delay: 600
+            ToolTip.text: qsTr("Run the checks on the accepted commit and %1 combined, in a checkout of their own. Moves no branch, and pushes and merges nothing.")
+                .arg(merge.m.target_branch || "")
+        }
     }
 }
