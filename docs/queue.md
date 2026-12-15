@@ -733,6 +733,31 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   run again when it starts, in the order they reported. The wait is kept on
   the item (`checks_wait_ms`); `queue status` has the line, each wait and
   the peak (`heavy_checks`).
+- **Narrowed checks:** a `narrow` entry in the repository's `verify.toml`
+  (`{ paths, check, name? }`; README, Checks) runs one check instead of
+  `commands` when an item changed nothing outside `paths`. It takes no
+  heavy-check permit and waits for none, so `checks_wait_ms` is 0. It's for a
+  report's checks and the worker's own `cortland-ctl verify`. Checks you ask
+  for (Recheck, Update and recheck, Run checks) and `verify --full` run every
+  command, and so do checks after a turn.
+  - What counts as changed: all that differs from the item's `base_commit`,
+    in its commits, its index and its files, untracked ones too. A rename
+    counts as both its paths. Only `.gitignore` files hide anything.
+  - Every command runs instead when: a path is outside the entry's `paths`;
+    `check` was changed, or isn't an executable file of the base commit;
+    `.cortland/verify.toml` was changed, or is the worktree's own and not
+    the base's; the branch isn't made from `base_commit`, or there's none;
+    nothing changed; the change has a link or a nested repository; the index
+    has assume-unchanged or skip-worktree entries; git fails; a sandboxed
+    agent there can write the git config; other checks wait or run in that
+    worktree; or the window is from before this. The task's log says which.
+  - It's decided before the check starts and again in the process that runs
+    it. It's looked at once more when the check ends: a change no longer
+    covered makes the result stale, never a pass.
+  - Trust, the sandbox, the timeout and kept evidence are as for any check
+    (a fetched `verify.toml` lists its narrow checks in the dialog). The
+    attempt's `evidence.narrow` says what it was for. A failure is compared
+    with the same check on the base, then goes back to the worker as usual.
 - **Every check attempt is kept:** each time an item's checks end (passed,
   failed, couldn't run, stale) a line is added to
   `.cortland/queue/reports/<id>.attempts.jsonl`, beside its report and

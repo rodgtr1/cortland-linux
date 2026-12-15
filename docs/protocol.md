@@ -2483,6 +2483,7 @@ another, all of them; a sandboxed agent's checks run in its sandbox.
 |---|---|---|---|
 | `pane_id` | string | no | Whose repository: a pane id, short id, name, or tab title (§13.1). Without it, the calling pane; from outside a pane it fails with `"verify needs a pane: run it inside one, or name one with --pane"`. |
 | `wait` | bool | no | Default `false`: reply as soon as the run starts. `true`: reply when every command has finished. |
+| `full` | bool | no | Default `false`. `true`: every command, even where a queue item's change would run only its `narrow` check (docs/queue.md, "Narrowed checks"). |
 
 A run already in progress for that root is joined rather than restarted. An
 agent turn that finishes while it runs restarts it; a waiting request then
@@ -2514,7 +2515,10 @@ it starts when its turn comes.
             "duration_ms":2300,"output_tail":"…"}]}}
 ```
 
-`checks_wait_ms`: how long it waited for its heavy-check permit.
+`checks_wait_ms`: how long it waited for its heavy-check permit (0 for a
+narrowed run, which needs none). `evidence.narrow`, only on such a run:
+`{base, head, check, paths, files}`, the check that ran instead of the
+commands, and the commits and number of changed files it was decided on.
 `state` is `passed`, `failed`, `timed_out` (it ran past `[verify]
 timeout_seconds`, 600 by default; `exit_code` is then -1) or `wait_timed_out`
 (it waited for a lock past `lock_wait_seconds`, 1800 by default, and was
@@ -2570,7 +2574,7 @@ dialog: the worker's row in the Agents panel asks instead.
 
 **Sandbox socket.** Only for a pane the caller may drive (`mayDrive`).
 
-**CLI.** `cortland-ctl verify [--pane pane] [--wait]` sends `verify_run` for
+**CLI.** `cortland-ctl verify [--pane pane] [--full] [--wait]` sends `verify_run` for
 `$CORTLAND_PANE_ID` unless `--pane` names one, prints the result as JSON, and
 with `--wait` exits 1 when any check failed.
 
@@ -2591,6 +2595,16 @@ too) when they started. Nothing is replayed, reused, kept or sent. `{action:
 "verify_baseline_stop", dir, why}` stops one (`{stopped}`), which then
 answers with `why` as its error. A headless worker's run in cortlandd's own
 checks. docs/queue.md, "The base".
+
+**Narrowed checks (`verify_narrow`).** Also cortlandd's own, to the window
+with the worker's pane: `{action: "verify_narrow", pane_id, base (the item's
+pinned commit)}` runs the one `narrow` check that covers the change and
+replies as `verify_run` does with `wait`. It fails, having run nothing, when
+the change isn't shown to be covered; cortlandd then asks for the full checks
+under a permit, as it does when a window doesn't know the action. Such a
+check's failure is compared on the base with `{action:
+"verify_narrow_baseline", narrow (the check's path), …}`, otherwise as
+`verify_baseline`.
 
 ### 13.8 Risky change alarm
 

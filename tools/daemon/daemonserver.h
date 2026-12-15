@@ -924,6 +924,16 @@ private:
                      std::function<void(bool granted, const QString& reason)> entered = {});
     void gateEnter(GateCall call, const QString& worktree, const QString& label, bool joinRunning,
                    std::function<void(bool granted, const QString& reason)> entered);
+    // A queue item's checks, narrowed when its whole change since `base` (its
+    // pinned commit) is shown to be covered by one `narrow` check of its
+    // verify.toml (verify::narrowFor): that check runs now, with no permit,
+    // and `call.done` gets its result. `started(what)` says so as it starts.
+    // `full(why)` for anything else, including a run that was refused when
+    // it came to start: the caller asks for the full checks (gatedChecks).
+    // `why` is empty when the repository narrows nothing. `worktree` is the
+    // item's: the pane must be in it.
+    void narrowOr(GateCall call, const QString& base, const QString& worktree,
+                  std::function<void(const QString& what)> started, std::function<void(const QString& why)> full);
     // Runs a granted ticket's calls that haven't started.
     void gateStart(quint64 ticket);
     void gateLaunch(quint64 ticket, const GateCall& call, qint64 waitedMs);
