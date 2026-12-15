@@ -225,6 +225,12 @@ struct TestDaemon {
         QMetaObject::invokeMethod(server, [this, &n] { n = server->sessionCount(); }, Qt::BlockingQueuedConnection);
         return n;
     }
+    int attachedWindowCount() {
+        int n = 0;
+        QMetaObject::invokeMethod(server, [this, &n] { n = server->attachedWindowCount(); },
+                                  Qt::BlockingQueuedConnection);
+        return n;
+    }
     void setProtocolVersionForTest(uint32_t v) {
         QMetaObject::invokeMethod(server, [this, v] { server->setProtocolVersionForTest(v); },
                                   Qt::BlockingQueuedConnection);
@@ -2893,6 +2899,11 @@ private slots:
             // Window 1 closes (both DaemonPty and DaemonControlClient detach without killing session).
             win1.detach();
         }
+        // cortlandd runs in this process, so a shell it has just forked holds
+        // copies of Window 1's sockets until it closes what it inherited, and
+        // cortlandd counts the window and its session as attached until then.
+        QTRY_COMPARE_WITH_TIMEOUT(server.attachedWindowCount(), 0, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(detachedSessionCount(sock), 1, 3000);
 
         // While NO window is attached, a new hook arrives and flips the state to working.
         {
