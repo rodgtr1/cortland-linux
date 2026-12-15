@@ -200,7 +200,7 @@ Rectangle {
                 HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
                 TapHandler {
                     gesturePolicy: TapHandler.ReleaseWithinBounds
-                    onPressedChanged: if (pressed) card.qv.activated()
+                    onPressedChanged: card.qv.press(pressed)
                     onTapped: chips.picked(chip.modelData.value)
                 }
                 ToolTip.visible: chipHover.hovered && (chip.fromAgent || !!chip.modelData.tip)

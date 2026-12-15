@@ -543,6 +543,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `push_to_pr` with `external_push` | **Preview update**, then **Push to PR** / Cancel | someone else pushed to the PR's branch (it's in the accepted commit) |
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
+| any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
 | `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
 
@@ -564,6 +565,28 @@ background once the request ends (success or failure), and the panel
 refreshes with `refresh`, so the card says what happened ("PR #7 has
 everything accepted") rather than what it thought before. Clicking Push to
 PR again once the PR has the commit pushes nothing and creates nothing.
+
+**One at a time.** cortlandd publishes a unit once at a time: a second
+`queue_stack_pr` for it (a double click, the card and the drawer, another
+window, a retry after the panel stopped waiting) is refused with `code:
+"publishing"` and nothing is sent. Meanwhile its integration view has
+`publishing: true`, and the next step is `publishing`: a disabled
+**Opening PR…** or **Updating PR…**, in every window. Units don't wait for
+each other. If it fails once the window that asked is gone, the view keeps
+why (`publish_error`, shown as "The last try failed: …") until the next try
+or accept. A `gh pr create` stopped for taking too long isn't taken for a
+failure before GitHub was asked whether the PR is there.
+
+**What the panel shows meanwhile.** A click shows at once: Open PR, Push to
+PR, Preview update and Refresh on that unit's card and drawer alike, Mark
+ready and Move to draft (an item's, a track's) as **Marking…** and
+**Moving…**. The item's state stays what cortlandd last said; the button is
+pending until the panel shows an answer asked for after cortlandd
+confirmed. A failure stays beside the button. No answer to Open PR within
+a minute is neither success nor failure: the panel asks cortlandd, origin
+and GitHub (**Checking…**) and offers what they say; if they can't be
+asked, only **Check again**, never another push. The panel never sends a
+push again by itself.
 
 `cortland-ctl queue integration [stack|id] [--refresh]` prints each view
 in words, for a terminal:

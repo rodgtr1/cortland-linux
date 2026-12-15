@@ -21,6 +21,11 @@
 
 namespace {
 QString g_socketPath;
+int g_replyTimeoutMs = 60000;
+// How long a refresh may be at work before another starts beside it.
+constexpr int kSlowRefreshMs = 3000;
+// The longest a press holds refreshes back.
+constexpr int kMaxHoldMs = 5000;
 
 QJsonObject failed(const QString& error) {
     return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}};
@@ -36,9 +41,18 @@ QueueModel::QueueModel(QObject* parent) : QObject(parent) {
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(120);
     connect(&m_debounce, &QTimer::timeout, this, &QueueModel::refresh);
+    m_heldLimit.setSingleShot(true);
+    m_heldLimit.setInterval(kMaxHoldMs);
+    connect(&m_heldLimit, &QTimer::timeout, this, [this] { setHeld(false); });
+    m_slow.setSingleShot(true);
+    m_slow.setInterval(kSlowRefreshMs);
+    connect(&m_slow, &QTimer::timeout, this, [this] {
+        if (m_again) startRefresh(false);
+    });
     // Elapsed times on running items move once a minute.
     m_clock.setInterval(30000);
     connect(&m_clock, &QTimer::timeout, this, [this] {
+        if (m_held) return;
         reshape();
         emit changed();
     });
@@ -50,8 +64,18 @@ QueueModel::QueueModel(QObject* parent) : QObject(parent) {
     });
 }
 
+QueueModel::~QueueModel() {
+    // A socket says it disconnected as it's deleted, which would answer its
+    // request into what's left of this.
+    for (QLocalSocket* sock : findChildren<QLocalSocket*>(Qt::FindDirectChildrenOnly)) {
+        sock->disconnect();
+        delete sock;
+    }
+}
+
 void QueueModel::setSocketPath(const QString& path) { g_socketPath = path; }
 QString QueueModel::socketPath() { return g_socketPath; }
+void QueueModel::setReplyTimeoutForTest(int ms) { g_replyTimeoutMs = ms; }
 
 void QueueModel::setDirectory(const QString& dir) {
     if (dir == m_directory) return;
@@ -120,6 +144,9 @@ void QueueModel::refresh() {
     }
     m_dirty = false;
     if (m_directory.isEmpty() || !m_directory.startsWith(QLatin1Char('/'))) {
+        // What's still at work is for another folder.
+        m_again = false;
+        m_shown = ++m_generation;
         m_items = {};
         m_stacks = {};
         m_root.clear();
@@ -129,38 +156,135 @@ void QueueModel::refresh() {
         m_loaded = true;
         reshape();
         emit changed();
+        m_remoteNext = false;
+        QList<QJSValue> callbacks = std::exchange(m_remoteWaiting, {});
+        for (const Waiter& w : std::exchange(m_waiters, {})) callbacks << w.callback;
+        callBack(callbacks, false);
         return;
     }
-    const int generation = ++m_generation;
-    const bool wasLoading = loading();
-    m_pending = 2;
-    if (!wasLoading) emit loadingChanged();
-    auto results = std::make_shared<std::pair<QJsonObject, QJsonObject>>();
-    auto oneDone = [this, results, generation] {
-        if (generation != m_generation) return;
-        if (--m_pending > 0) return;
-        emit loadingChanged();
-        finish(results->first, results->second, generation);
+    // One that asks origin and GitHub can take long: it never holds up a
+    // plain one, nor the other way round.
+    const bool remote = std::exchange(m_remoteNext, false);
+    if (!remote && m_localGeneration && m_localKey == refreshKey()) {
+        m_again = true;
+        if (!m_slow.isActive()) startRefresh(false);
+        return;
+    }
+    startRefresh(remote);
+}
+
+void QueueModel::startRefresh(bool remote) {
+    auto r = std::make_shared<Refresh>();
+    r->generation = ++m_generation;
+    r->remote = remote;
+    r->key = refreshKey();
+    if (remote) {
+        r->waiting = std::exchange(m_remoteWaiting, {});
+    } else {
+        m_debounce.stop();  // this one has what that was for
+        m_again = false;
+        m_localGeneration = r->generation;
+        m_localKey = r->key;
+        m_slow.start();
+    }
+    if (++m_refreshes == 1) emit loadingChanged();
+    auto oneDone = [this, r] {
+        if (--r->pending > 0) return;
+        if (--m_refreshes == 0) emit loadingChanged();
+        finishRefresh(r);
     };
     QJsonObject cwd{{QStringLiteral("cwd"), askDirectory()}};
     if (!m_paneId.isEmpty()) cwd[QStringLiteral("pane_id")] = m_paneId;
     QJsonObject list = cwd, status = cwd;
     list[QStringLiteral("action")] = QStringLiteral("queue_list");
-    if (std::exchange(m_remoteNext, false)) list[QStringLiteral("refresh")] = true;
+    if (remote) list[QStringLiteral("refresh")] = true;
     status[QStringLiteral("action")] = QStringLiteral("queue_status");
-    send(list, this, [results, oneDone](const QJsonObject& r) {
-        results->first = r;
+    send(list, this, [r, oneDone](const QJsonObject& reply) {
+        r->list = reply;
         oneDone();
     });
-    send(status, this, [results, oneDone](const QJsonObject& r) {
-        results->second = r;
+    send(status, this, [r, oneDone](const QJsonObject& reply) {
+        r->status = reply;
         oneDone();
     });
 }
 
-void QueueModel::refreshRemote() {
+void QueueModel::finishRefresh(const std::shared_ptr<Refresh>& r) {
+    if (m_held) {
+        // Shown when the press ends (setHeld). One that's passed over for a
+        // newer keeps its callbacks' promise there.
+        if (m_heldRefresh) {
+            const bool newer = r->generation > m_heldRefresh->generation;
+            const std::shared_ptr<Refresh> keep = newer ? r : m_heldRefresh, drop = newer ? m_heldRefresh : r;
+            for (const QJSValue& cb : std::as_const(drop->waiting)) m_waiters.append({keep->generation, cb});
+            m_heldRefresh = keep;
+        } else {
+            m_heldRefresh = r;
+        }
+    } else {
+        const bool mine = r->key == refreshKey() && r->generation > m_shown;
+        const bool ok = r->list.value(QStringLiteral("ok")).toBool();
+        if (r->remote && (!mine || !ok)) {
+            // Passed over by a plain one asked for later, or it couldn't be
+            // had: the panel keeps what it shows, refreshed with what
+            // cortlandd knows by now.
+            if (ok && r->key == refreshKey()) {
+                for (const QJSValue& cb : std::as_const(r->waiting)) m_waiters.append({m_generation + 1, cb});
+                if (m_active) startRefresh(false);
+                else m_dirty = true;
+            } else {
+                callBack(r->waiting, false);
+                scheduleRefresh();
+            }
+        } else if (mine) {
+            m_shown = r->generation;
+            finish(r->list, r->status);
+            QList<QJSValue> callbacks = r->waiting;
+            for (qsizetype i = 0; i < m_waiters.size();)
+                if (m_waiters[i].generation <= m_shown) callbacks << m_waiters.takeAt(i).callback;
+                else ++i;
+            callBack(callbacks, ok);
+        }
+    }
+    if (!r->remote && r->generation == m_localGeneration) {
+        m_localGeneration = 0;
+        m_slow.stop();
+        if (m_again) {
+            m_again = false;
+            refresh();
+        }
+    }
+}
+
+void QueueModel::callBack(const QList<QJSValue>& callbacks, bool ok) {
+    for (QJSValue cb : callbacks)
+        if (cb.isCallable()) cb.call({QJSValue(ok)});
+}
+
+void QueueModel::setHeld(bool on) {
+    if (on == m_held) return;
+    m_held = on;
+    emit heldChanged();
+    if (on) return m_heldLimit.start();
+    m_heldLimit.stop();
+    // Not now: the release that ends the press is still being delivered.
+    QTimer::singleShot(0, this, [this] {
+        if (m_held || !m_heldRefresh) return;
+        finishRefresh(std::exchange(m_heldRefresh, nullptr));
+    });
+}
+
+void QueueModel::refreshRemote(const QJSValue& callback) {
     m_remoteNext = true;
+    if (callback.isCallable()) m_remoteWaiting << callback;
     refresh();
+}
+
+void QueueModel::whenCurrent(const QJSValue& callback) {
+    if (callback.isCallable()) m_waiters.append({m_generation + 1, callback});
+    // Not after the one at work, which may have been asked too early.
+    if (m_active && m_directory.startsWith(QLatin1Char('/'))) startRefresh(false);
+    else refresh();
 }
 
 QVariantMap QueueModel::nextStep(const QVariantMap& integration) const {
@@ -194,8 +318,7 @@ void QueueModel::refreshCount() {
     });
 }
 
-void QueueModel::finish(const QJsonObject& list, const QJsonObject& status, int generation) {
-    if (generation != m_generation) return;
+void QueueModel::finish(const QJsonObject& list, const QJsonObject& status) {
     m_loaded = true;
     if (!list.value(QStringLiteral("ok")).toBool()) {
         m_error = list.value(QStringLiteral("error")).toString();
@@ -245,16 +368,25 @@ void QueueModel::reshape() {
 
 void QueueModel::call(const QJsonObject& request, const QJSValue& callback) {
     QPointer<QueueModel> self(this);
-    send(request, this, [self, callback](const QJsonObject& r) {
+    // Only reading changes nothing to refresh for: the drawer reads its item
+    // on every refresh, so refreshing for that would never end.
+    const QString action = request.value(QStringLiteral("action")).toString();
+    const bool reads = action == QLatin1String("queue_show") || action == QLatin1String("queue_lead_panes");
+    send(request, this, [self, callback, reads](const QJsonObject& r) {
         if (!self) return;
         const bool ok = r.value(QStringLiteral("ok")).toBool();
-        if (ok) self->scheduleRefresh();
-        if (!callback.isCallable()) return;
-        QJSEngine* engine = qjsEngine(self);
-        if (!engine) return;
-        const QVariant payload = ok ? QVariant(r.value(QStringLiteral("result")).toObject().toVariantMap())
-                                    : QVariant(r.value(QStringLiteral("error")).toString());
-        QJSValue(callback).call({QJSValue(ok), engine->toScriptValue(payload)});
+        const int before = self->m_generation;
+        if (QJSEngine* engine = callback.isCallable() ? qjsEngine(self) : nullptr) {
+            const QVariant payload = ok ? QVariant(r.value(QStringLiteral("result")).toObject().toVariantMap())
+                                        : QVariant(r.value(QStringLiteral("error")).toString());
+            QJSValue(callback).call({QJSValue(ok), engine->toScriptValue(payload),
+                                     QJSValue(r.value(QStringLiteral("unanswered")).toBool())});
+        }
+        // Unless the callback had it refreshed already.
+        if (self && ok && !reads && self->m_generation == before) {
+            if (self->m_active) self->refresh();
+            else self->scheduleRefresh();
+        }
     });
 }
 
@@ -309,6 +441,12 @@ void QueueModel::send(const QJsonObject& request, QObject* context, std::functio
     auto* timeout = new QTimer(sock);
     auto buffer = std::make_shared<QByteArray>();
     auto over = std::make_shared<bool>(false);
+    auto sent = std::make_shared<bool>(false);
+    auto unanswered = [sent](const QString& error) {
+        QJsonObject o = failed(error);
+        if (*sent) o[QStringLiteral("unanswered")] = true;
+        return o;
+    };
     auto finish = [sock, done, over](const QJsonObject& reply) {
         if (*over) return;
         *over = true;
@@ -317,14 +455,15 @@ void QueueModel::send(const QJsonObject& request, QObject* context, std::functio
         sock->deleteLater();
         done(reply);
     };
-    auto parse = [buffer, finish](bool final) {
+    auto parse = [buffer, finish, unanswered](bool final) {
         const qsizetype nl = buffer->indexOf('\n');
         if (nl < 0 && !final) return;
         const QByteArray line = nl < 0 ? *buffer : buffer->left(nl);
         const QJsonDocument doc = QJsonDocument::fromJson(line);
-        finish(doc.isObject() ? doc.object() : failed(QObject::tr("Cortland's daemon sent no answer.")));
+        finish(doc.isObject() ? doc.object() : unanswered(QObject::tr("Cortland's daemon sent no answer.")));
     };
-    QObject::connect(sock, &QLocalSocket::connected, sock, [sock, request] {
+    QObject::connect(sock, &QLocalSocket::connected, sock, [sock, request, sent] {
+        *sent = true;
         sock->write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     });
     QObject::connect(sock, &QLocalSocket::readyRead, sock, [sock, buffer, parse] {
@@ -332,14 +471,14 @@ void QueueModel::send(const QJsonObject& request, QObject* context, std::functio
         parse(false);
     });
     QObject::connect(sock, &QLocalSocket::disconnected, sock, [parse] { parse(true); });
-    QObject::connect(sock, &QLocalSocket::errorOccurred, sock, [sock, buffer, parse, finish](QLocalSocket::LocalSocketError e) {
+    QObject::connect(sock, &QLocalSocket::errorOccurred, sock, [sock, buffer, parse, finish, unanswered](QLocalSocket::LocalSocketError e) {
         if (e == QLocalSocket::PeerClosedError) return parse(true);
-        finish(failed(QObject::tr("Couldn't reach Cortland's daemon: %1").arg(sock->errorString())));
+        finish(unanswered(QObject::tr("Couldn't reach Cortland's daemon: %1").arg(sock->errorString())));
     });
     timeout->setSingleShot(true);
-    QObject::connect(timeout, &QTimer::timeout, sock, [finish] {
-        finish(failed(QObject::tr("Cortland's daemon didn't answer in time.")));
+    QObject::connect(timeout, &QTimer::timeout, sock, [finish, unanswered] {
+        finish(unanswered(QObject::tr("Cortland's daemon didn't answer in time.")));
     });
-    timeout->start(60000);
+    timeout->start(g_replyTimeoutMs);
     sock->connectToServer(g_socketPath);
 }

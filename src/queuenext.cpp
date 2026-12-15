@@ -155,6 +155,16 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     if ((action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
          action == QLatin1String("preview_push")) && !gh)
         note = QStringLiteral("%1 needs the GitHub CLI (gh) on cortlandd's PATH").arg(label);
+    // cortlandd is publishing it now (any window's click): nothing to click
+    // until it ends. A failure nobody was told of stays until the next try.
+    if (v.value(QStringLiteral("publishing")).toBool()) {
+        action = QStringLiteral("publishing");
+        label = hasPr ? QStringLiteral("Updating PR\u2026") : QStringLiteral("Opening PR\u2026");
+        enabled = false;
+        note = QStringLiteral("Cortland is pushing the branch and asking GitHub. This shows the PR when it's done");
+    } else if (enabled && action != QLatin1String("view_pr") && !str(v, "publish_error").isEmpty()) {
+        out[QStringLiteral("problem")] = QStringLiteral("The last try failed: %1").arg(str(v, "publish_error"));
+    }
     // What the update must still find when it runs.
     if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
         action == QLatin1String("preview_push")) {
@@ -223,6 +233,8 @@ QString integrationText(const QJsonObject& v, bool gh) {
         nextText = QStringLiteral("Refresh: cortland-ctl queue integration %1 --refresh").arg(str(v, "unit"));
     else if (action == QLatin1String("view_pr"))
         nextText = QStringLiteral("nothing to do (View PR: %1)").arg(str(pr, "url"));
+    else if (action == QLatin1String("publishing"))
+        nextText = QStringLiteral("wait: its PR is being opened or updated now");
     else if (action == QLatin1String("wait"))
         nextText = QStringLiteral("wait: %1").arg(str(v, "reason"));
     else if (action == QLatin1String("none"))
@@ -235,6 +247,7 @@ QString integrationText(const QJsonObject& v, bool gh) {
         nextText = QStringLiteral("resolve it by hand (nothing is pushed)");
     line(QStringLiteral("Next"), nextText);
     line(QString(), str(n, "note"));
+    line(QString(), str(n, "problem"));
     const QJsonObject ev = v.value(QStringLiteral("evidence")).toObject();
     if (!ev.isEmpty()) {
         QString e = str(ev, "state");

@@ -48,6 +48,11 @@ Rectangle {
     // A press on one of its controls, which keep the press to themselves:
     // QueuePane makes itself the active pane on it.
     signal activated()
+    // Such a control is pressed, or let go.
+    function press(on) {
+        qm.held = on
+        if (on) activated()
+    }
 
     color: narrow ? appTheme.mantle : appTheme.background
     clip: true
@@ -255,6 +260,7 @@ Rectangle {
     Connections {
         target: qm
         function onChanged() {
+            view.settlePrProblems()
             if (view.selected && view.sel === null && qm.loaded) view.closeDrawer()
             else view.loadDetail()
         }
@@ -307,28 +313,100 @@ Rectangle {
     function openStackDiff(stack) {
         act("queue_stack_diff", stack, {}, (res) => openDiff(res.worktree, res.base || qm.defaultBranch))
     }
-    // The stack whose Open PR is at work (a push and gh take a while).
-    property string openingPr: ""
+    // --- what's at work on its PR: Open PR, Push to PR, Preview, Refresh --------------------------
+    // By unit (a stack or a loose item), so one card's push (git and gh can
+    // take a minute) never swallows a click on another's, and its card and
+    // the drawer say the same. {phase}: "opening", "updating", "previewing",
+    // "checking" (origin and GitHub asked what became of it) or "unsure"
+    // (they couldn't be: only Check again is offered, never a second push).
+    property var prWork: ({})
+    // Why the last one failed, by unit, beside its button until the next try.
+    property var prProblems: ({})
+    function withKey(map, key, value) {
+        const m = Object.assign({}, map)
+        if (value) m[key] = value
+        else delete m[key]
+        return m
+    }
+    function setPrWork(unit, phase) { prWork = withKey(prWork, unit, phase ? { phase: phase } : null) }
+    function setPrProblem(unit, text) { prProblems = withKey(prProblems, unit, text) }
+    function prPhase(unit) { return (prWork[unit] || {}).phase || "" }
+    function prBusy(unit) { return !!prWork[unit] && prPhase(unit) !== "unsure" }
+    function prLabel(unit, label) {
+        const p = prPhase(unit)
+        return p === "opening" ? qsTr("Opening PR\u2026") : p === "updating" ? qsTr("Updating PR\u2026")
+             : p === "unsure" ? qsTr("Check again") : p ? qsTr("Checking\u2026") : label
+    }
+    // What's beside the button: this panel's failure, else one cortlandd
+    // kept as nobody was waiting for it any more.
+    function prProblem(unit, next) {
+        if (prProblems[unit]) return prProblems[unit]
+        return !prWork[unit] && next && next.problem ? next.problem : ""
+    }
+    // A failure is over once its PR is there, or someone is at it again.
+    function settlePrProblems() {
+        for (const n of needs)
+            if (prProblems[n.id] && !prWork[n.id] && n.next && (n.next.action === "view_pr" || n.next.action === "publishing"))
+                setPrProblem(n.id, "")
+    }
+    // The unit's next step as shown now: its card's, else the drawer's.
+    function nextOf(unit) {
+        for (const n of needs) if (n.id === unit && n.next) return n.next
+        const i = detail ? detail.integration : null
+        return i && i.unit === unit ? qm.nextStep(i) : null
+    }
     // `expect`: what the card showed, which the push must still find
     // (expect_commit, expect_base, and after a preview expect_remote).
     // Whatever happens, origin and GitHub are asked again after it, so the
     // card says what it did, or didn't.
-    function openStackPr(stack, expect) {
-        if (openingPr) return
-        openingPr = stack
-        say(qsTr("Pushing the branch and opening its pull request\u2026"), false)
+    function openStackPr(stack, expect, update) {
+        if (prBusy(stack)) return  // its buttons say so, disabled
+        setPrWork(stack, update ? "updating" : "opening")
+        setPrProblem(stack, "")
+        say(update ? qsTr("Pushing the branch and updating its pull request\u2026")
+                   : qsTr("Pushing the branch and opening its pull request\u2026"), false)
         const req = Object.assign({ action: "queue_stack_pr", id: stack }, expect || {})
-        qm.request(req, (ok, res) => {
-            openingPr = ""
-            confirmPush = null
-            qm.refreshRemote()
-            if (!ok) { say(String(res), true); return }
+        qm.request(req, (ok, res, unanswered) => {
+            if (confirmPush && confirmPush.stack === stack) confirmPush = null
+            if (unanswered) { findOutPr(stack, String(res)); return }
+            if (!ok) {
+                setPrWork(stack, "")
+                setPrProblem(stack, String(res))
+                say(String(res), true)
+                qm.refreshRemote()
+                return
+            }
+            // Until the card shows the PR: not Open PR again meanwhile.
+            setPrWork(stack, "checking")
+            qm.refreshRemote(() => setPrWork(stack, ""))
             Qt.openUrlExternally(res.url)
             // Push to PR: the fix's commit went onto the PR's own branch.
             const onto = res.pr_branch && res.pr_branch !== res.branch
             say(onto ? qsTr("Pushed %1 to %2 and opened its pull request.").arg(res.branch).arg(res.pr_branch)
                 : res.existing ? qsTr("Pushed %1 and opened its pull request.").arg(res.branch)
                 : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base), false)
+        })
+    }
+    // It was sent and no answer came (`why`), so it may have gone through or
+    // be at it still: cortlandd, origin and GitHub are asked, and nothing is
+    // sent again but by another click, on what they say.
+    function findOutPr(unit, why) {
+        const told = (text, isError) => { setPrProblem(unit, isError ? text : ""); say(text, isError) }
+        setPrWork(unit, "checking")
+        told(qsTr("%1 Checking what became of it before anything is sent again\u2026").arg(why), true)
+        qm.refreshRemote(ok => {
+            if (!ok) {
+                setPrWork(unit, "unsure")
+                told(qsTr("Couldn't find out whether its pull request was opened or updated. Check again before another try."), true)
+                return
+            }
+            setPrWork(unit, "")
+            const n = nextOf(unit)
+            if (n && n.action === "view_pr") told(qsTr("No answer came, but its pull request is there with everything accepted."), false)
+            else if (n && n.action === "publishing") told(qsTr("Cortland is still at it: the card shows the pull request when it's done."), false)
+            else if (n && n.problem) { setPrProblem(unit, ""); say(n.problem, true) }
+            else if (n && n.enabled) told(qsTr("No answer came, and nothing shows it went through. You can try %1 again.").arg(n.label), true)
+            else told("", false)
         })
     }
     function dismissStack(stack) { act("queue_stack_dismiss", stack) }
@@ -342,27 +420,44 @@ Rectangle {
         return e
     }
     function runNext(stack, next) {
+        if (prPhase(stack) === "unsure") { findOutPr(stack, qsTr("No answer came.")); return }
         if (!next || !next.enabled) return
-        if (next.action === "open_pr" || next.action === "push_to_pr") openStackPr(stack, expectOf(next))
+        if (next.action === "open_pr" || next.action === "push_to_pr")
+            openStackPr(stack, expectOf(next), next.action === "push_to_pr")
         else if (next.action === "preview_push") previewPush(stack, next)
-        else if (next.action === "refresh") refreshRemote()
+        else if (next.action === "refresh") refreshRemote(stack)
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
     }
-    function refreshRemote() {
+    function refreshRemote(unit) {
+        if (prBusy(unit)) return
+        setPrWork(unit, "checking")
+        setPrProblem(unit, "")
         say(qsTr("Asking origin and GitHub\u2026"), false)
-        qm.refreshRemote()
+        qm.refreshRemote(ok => {
+            setPrWork(unit, "")
+            const text = ok ? "" : qsTr("Couldn't ask origin and GitHub. Try again.")
+            setPrProblem(unit, text)
+            say(text, !ok)
+        })
     }
     // Someone else pushed to the PR's branch: the preview checks
     // everything and pushes nothing; what it found is shown with Push
     // anyway, which pushes only if origin still has what it showed.
     property var confirmPush: null  // {stack, note, expect}
     function previewPush(stack, next) {
-        if (openingPr) return
-        openingPr = stack
+        if (prBusy(stack)) return
+        setPrWork(stack, "previewing")
+        setPrProblem(stack, "")
         const req = Object.assign({ action: "queue_stack_pr", id: stack, preview: true }, expectOf(next))
         qm.request(req, (ok, res) => {
-            openingPr = ""
-            if (!ok) { confirmPush = null; qm.refreshRemote(); say(String(res), true); return }
+            setPrWork(stack, "")
+            if (!ok) {  // a preview pushes nothing, answered or not
+                if (confirmPush && confirmPush.stack === stack) confirmPush = null
+                setPrProblem(stack, String(res))
+                say(String(res), true)
+                qm.refreshRemote()
+                return
+            }
             const expect = expectOf(next)
             expect.expect_remote = res.remote_head || ""
             confirmPush = { stack: stack, expect: expect,
@@ -468,20 +563,51 @@ Rectangle {
     // A fix marked ready moves up to run next (cortlandd's queue::placeFix):
     // say where it went, since nothing else on the track shows the move.
     function markReady(id) {
-        act("queue_ready", id, {}, (res) => {
+        changeReady(id, "ready", (res) => {
             const moved = (res && res.moved) || []
             if (moved.length === 0) return
             const m = moved[moved.length - 1]
             say(qsTr("Fix for %1 runs next, before %2").arg(stationName(m.fix_of)).arg(stationName(m.before)), false)
-        })
+        }, (err) => say(err || qsTr("That didn't work."), true))
     }
     // Move to draft (cortlandd's queue_unready): a hold on a ready item that
     // hasn't started. cortlandd decides against the item and the runner as
     // they are now, so a stale panel's tap is refused with why (its launch
     // won, say), and the item is left as it is.
     function moveToDraft(id) {
-        act("queue_unready", id, {}, () => say(qsTr("%1 is a draft again: it waits until you mark it ready.").arg(id), false),
+        changeReady(id, "draft", () => say(qsTr("%1 is a draft again: it waits until you mark it ready.").arg(id), false),
             (err) => say(qsTr("Couldn't move %1 to draft: %2").arg(id).arg(err || qsTr("it changed meanwhile")), true))
+    }
+    // Mark ready and Move to draft at work, by item or stack: {what}. The
+    // buttons say so from the click until the panel shows what cortlandd
+    // made of it; the item itself shows only what cortlandd says it is.
+    property var readying: ({})
+    function changeReady(id, what, then, failed) {
+        if (readying[id] && readying[id].what === what) return  // its buttons say so, disabled
+        const work = { what: what }
+        const over = () => { if (readying[id] === work) readying = withKey(readying, id, null) }
+        readying = withKey(readying, id, work)
+        say("", false)
+        qm.request({ action: what === "ready" ? "queue_ready" : "queue_unready", id: id }, (ok, res, unanswered) => {
+            const err = ok || res === undefined || res === null ? "" : String(res)
+            if (!ok && !unanswered) { over(); failed(err); return }
+            if (ok) then(res)
+            qm.whenCurrent(() => {
+                over()
+                if (ok) return
+                // No answer came: the queue, asked again, says if it was done.
+                const t = tracks.find(x => x.stack === id), it = itemById(id)
+                if (t ? trackHasDrafts(t) : !it || it.state !== what) failed(err)
+            })
+        })
+    }
+    // Whether `item`'s Mark ready or Move to draft is at work, its track's
+    // Mark ready included: over as soon as the item shows the new state.
+    function readyBusy(item) {
+        if (!item || !item.id) return false
+        const own = (readying[item.id] || {}).what
+        if (item.state === "draft") return own === "ready" || !!(item.stack && readying[item.stack])
+        return item.state === "ready" && own === "draft"
     }
     // "phase 2", or "the fix for phase 1", by its place on its track.
     function stationName(id) {
@@ -760,7 +886,7 @@ Rectangle {
     // cancelled. Put the Text in an Item and the handler on the Item.
     component Tap: TapHandler {
         gesturePolicy: TapHandler.ReleaseWithinBounds
-        onPressedChanged: if (pressed) view.activated()
+        onPressedChanged: view.press(pressed)
     }
     // Mark ready on a draft in the tracks list (a station, a fix, a loose
     // item), so you can switch drafts on without opening each drawer. Start
@@ -775,7 +901,9 @@ Rectangle {
         qv: view
         shown: item.state === "draft" || hold
         size: 24
-        text: hold ? qsTr("Move to draft") : qsTr("Mark ready")
+        pending: view.readyBusy(item)
+        reserveText: hold ? qsTr("Move to draft") : qsTr("Mark ready")
+        text: pending ? (hold ? qsTr("Moving\u2026") : qsTr("Marking\u2026")) : reserveText
         onClicked: hold ? view.moveToDraft(item.id) : view.markReady(item.id)
         ToolTip.visible: hovered
         ToolTip.delay: 600
@@ -1114,6 +1242,7 @@ Rectangle {
             // empty queue it sits under the empty message), files that couldn't be read
             // or adopted, or why there's nothing to show at all.
             Column {
+                id: notesCol
                 width: parent.width
                 spacing: view.px(8)
                 readonly property bool showPaused: view.hasItems && !view.runnerOn
@@ -1178,6 +1307,7 @@ Rectangle {
                     }
                 }
                 Text {
+                    id: noticeLine
                     width: parent.width
                     visible: parent.showNotice
                     text: view.notice
@@ -1612,7 +1742,9 @@ Rectangle {
                                                 QueueButton {
                                                     objectName: "queueStackHeldReady:" + draftRow.modelData.id
                                                     qv: view
-                                                    text: qsTr("Mark ready"); primary: true; size: 32
+                                                    pending: view.readyBusy({ id: draftRow.modelData.id, stack: card.n.id, state: "draft" })
+                                                    reserveText: qsTr("Mark ready")
+                                                    text: pending ? qsTr("Marking\u2026") : reserveText; primary: true; size: 32
                                                     onClicked: view.markReady(draftRow.modelData.id)
                                                 }
                                                 QueueButton {
@@ -1671,15 +1803,14 @@ Rectangle {
                                                      : (opened || (!!view.status.gh && !r.pr_waits)))
                                         readonly property var r: card.n.ready || ({})
                                         readonly property bool opened: nx ? nx.action === "view_pr" : (!!r.pr_url && !!r.pr_current)
-                                        readonly property bool busy: view.openingPr === card.n.id
-                                        enabled: !busy && (!nx || !!nx.enabled)
-                                        text: busy ? (nx && nx.action !== "open_pr" ? qsTr("Working\u2026") : qsTr("Opening PR\u2026"))
-                                              : nx ? nx.label
+                                        readonly property bool unsure: view.prPhase(card.n.id) === "unsure"
+                                        enabled: !view.prBusy(card.n.id) && (unsure || !nx || !!nx.enabled)
+                                        text: view.prLabel(card.n.id, nx ? nx.label
                                               : opened ? qsTr("View PR")
-                                              : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR")
+                                              : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR"))
                                         primary: !opened; size: 32
-                                        onClicked: nx ? view.runNext(card.n.id, nx)
-                                                      : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id)
+                                        onClicked: nx || unsure ? view.runNext(card.n.id, nx)
+                                                      : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
                                     }
                                     // After a preview: what's on origin, and the push
                                     // that goes only if it's still there.
@@ -1687,14 +1818,15 @@ Rectangle {
                                         objectName: "queueStackPushAnyway:" + card.n.id
                                         qv: view
                                         visible: !!view.confirmPush && view.confirmPush.stack === card.n.id
-                                        enabled: view.openingPr !== card.n.id
-                                        text: qsTr("Push to PR"); primary: true; size: 32
-                                        onClicked: view.openStackPr(card.n.id, view.confirmPush.expect)
+                                        enabled: !view.prBusy(card.n.id)
+                                        text: view.prLabel(card.n.id, qsTr("Push to PR")); primary: true; size: 32
+                                        onClicked: view.openStackPr(card.n.id, view.confirmPush.expect, true)
                                     }
                                     QueueButton {
                                         objectName: "queueStackPushCancel:" + card.n.id
                                         qv: view
                                         visible: !!view.confirmPush && view.confirmPush.stack === card.n.id
+                                        enabled: !view.prBusy(card.n.id)
                                         text: qsTr("Cancel"); size: 32
                                         onClicked: view.confirmPush = null
                                     }
@@ -1747,6 +1879,20 @@ Rectangle {
                                         text: qsTr("Retry"); primary: true; fill: view.cBlocked; size: 32
                                         onClicked: view.act("queue_retry", card.n.id)
                                     }
+                                }
+                                // Why its PR button did nothing, or isn't there.
+                                Text {
+                                    objectName: "queueStackPrProblem:" + card.n.id
+                                    readonly property var r: card.n.ready || ({})
+                                    readonly property bool noGh: !card.n.next && view.status.gh === false && !r.pr_waits
+                                                                 && !(r.pr_url && r.pr_current)
+                                    width: parent.width
+                                    visible: card.n.role === "stack_ready" && text.length > 0
+                                    text: view.prProblem(card.n.id, card.n.next)
+                                          || (noGh ? qsTr("Open PR needs the GitHub CLI (gh) on cortlandd's PATH") : "")
+                                    color: noGh && !view.prProblem(card.n.id, null) ? view.cBlocked : view.cDanger
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: view.px(12)
                                 }
                             }
                         }
@@ -1838,7 +1984,9 @@ Rectangle {
                                         qv: view
                                         shown: view.trackHasDrafts(track.t)
                                         size: 26
-                                        text: qsTr("Mark track ready")
+                                        pending: !!view.readying[track.t.stack]
+                                        reserveText: qsTr("Mark track ready")
+                                        text: pending ? qsTr("Marking\u2026") : reserveText
                                         onClicked: view.markReady(track.t.stack)
                                         ToolTip.visible: hovered
                                         ToolTip.delay: 600
@@ -2206,7 +2354,9 @@ Rectangle {
                                         anchors.right: parent.right
                                         anchors.rightMargin: view.px(4)
                                         y: line.lowMid - height / 2
-                                        text: qsTr("Mark ready")
+                                        pending: line.isStack && !!view.readying[line.r.t.stack]
+                                        reserveText: qsTr("Mark ready")
+                                        text: pending ? qsTr("Marking\u2026") : reserveText
                                         onClicked: view.markReady(line.r.t.stack)
                                         ToolTip.visible: hovered
                                         ToolTip.delay: 600
@@ -2995,6 +3145,33 @@ Rectangle {
         ToolTip.visible: prHover.hovered && pr.fixOf > 0
         ToolTip.delay: 300
         ToolTip.text: pr.fixOf > 0 ? view.fixTip(pr.fixOf, pr.item) : ""
+    }
+
+    // What an action said, when its line at the top is scrolled out of sight:
+    // at the bottom, so a button further down never seems to do nothing. A
+    // tap puts it away.
+    Rectangle {
+        objectName: "queueNoticeFloat"
+        visible: notesCol.showNotice && mainFlick.contentY > mainCol.y + notesCol.y + noticeLine.y
+        x: mainCol.x
+        width: mainCol.width
+        height: floatText.implicitHeight + 2 * view.px(11)
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: view.px(12)
+        radius: view.px(10)
+        color: view.cNote
+        border.width: 1
+        border.color: view.noticeIsError ? view.cDanger : view.cBorder
+        Text {
+            id: floatText
+            x: view.px(12); y: view.px(11)
+            width: parent.width - 2 * x
+            text: view.notice
+            color: view.noticeIsError ? view.cDanger : view.cText
+            wrapMode: Text.WordWrap
+            font.pixelSize: view.px(12)
+        }
+        Tap { onTapped: view.say("", false) }
     }
 
     // --- the detail drawer -----------------------------------------------------------------------------

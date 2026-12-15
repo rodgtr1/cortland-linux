@@ -351,7 +351,7 @@ Rectangle {
                     HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
                     TapHandler {  // as QueueView's Tap
                         gesturePolicy: TapHandler.ReleaseWithinBounds
-                        onPressedChanged: if (pressed) drawer.v.activated()
+                        onPressedChanged: drawer.v.press(pressed)
                         onTapped: drawer.v.closeDrawer()
                     }
                 }
@@ -460,11 +460,12 @@ Rectangle {
                     QueueButton {
                         objectName: "queueDrawerNext"
                         qv: drawer.v
-                        readonly property bool busy: drawer.v.openingPr === integrationCol.unit
+                        readonly property bool unsure: drawer.v.prPhase(integrationCol.unit) === "unsure"
                         readonly property bool confirming: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
                         visible: !!integrationCol.nx && !!integrationCol.nx.label && !confirming
-                        enabled: !busy && !!integrationCol.nx && !!integrationCol.nx.enabled
-                        text: busy ? qsTr("Working\u2026") : (integrationCol.nx ? integrationCol.nx.label : "")
+                        enabled: !drawer.v.prBusy(integrationCol.unit)
+                                 && (unsure || (!!integrationCol.nx && !!integrationCol.nx.enabled))
+                        text: drawer.v.prLabel(integrationCol.unit, integrationCol.nx ? integrationCol.nx.label : "")
                         primary: !!integrationCol.nx && integrationCol.nx.action !== "view_pr"
                         onClicked: drawer.v.runNext(integrationCol.unit, integrationCol.nx)
                     }
@@ -472,16 +473,26 @@ Rectangle {
                         objectName: "queueDrawerPushAnyway"
                         qv: drawer.v
                         visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
-                        enabled: drawer.v.openingPr !== integrationCol.unit
-                        text: qsTr("Push to PR"); primary: true
-                        onClicked: drawer.v.openStackPr(integrationCol.unit, drawer.v.confirmPush.expect)
+                        enabled: !drawer.v.prBusy(integrationCol.unit)
+                        text: drawer.v.prLabel(integrationCol.unit, qsTr("Push to PR")); primary: true
+                        onClicked: drawer.v.openStackPr(integrationCol.unit, drawer.v.confirmPush.expect, true)
                     }
                     QueueButton {
                         qv: drawer.v
                         visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
+                        enabled: !drawer.v.prBusy(integrationCol.unit)
                         text: qsTr("Cancel")
                         onClicked: drawer.v.confirmPush = null
                     }
+                }
+                Text {
+                    objectName: "queueDrawerPrProblem"
+                    visible: !drawer.readOnly && text.length > 0
+                    width: parent.width
+                    text: drawer.v.prProblem(integrationCol.unit, integrationCol.nx)
+                    color: drawer.v.cDanger
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: drawer.v.px(12)
                 }
             }
 
@@ -1028,7 +1039,7 @@ Rectangle {
                             HoverHandler { id: thumbHover; cursorShape: Qt.PointingHandCursor }
                             TapHandler {
                                 gesturePolicy: TapHandler.ReleaseWithinBounds
-                                onPressedChanged: if (pressed) drawer.v.activated()
+                                onPressedChanged: drawer.v.press(pressed)
                                 onTapped: drawer.v.openEvidence(thumb.modelData)
                             }
                             ToolTip.visible: thumbHover.hovered
@@ -1057,7 +1068,7 @@ Rectangle {
                         HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
                         TapHandler {
                             gesturePolicy: TapHandler.ReleaseWithinBounds
-                            onPressedChanged: if (pressed) drawer.v.activated()
+                            onPressedChanged: drawer.v.press(pressed)
                             onTapped: drawer.v.openEvidence(fileLink.modelData)
                         }
                     }
@@ -1185,11 +1196,15 @@ Rectangle {
                     QueueButton { qv: drawer.v; shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "done"); text: qsTr("Add fix")
                         onClicked: drawer.v.addFix(drawer.it) }
                     // draft and ready
-                    QueueButton { qv: drawer.v; shown: !drawer.readOnly && drawer.state_ === "draft"; text: qsTr("Mark ready"); primary: true
+                    QueueButton { objectName: "queueDrawerReady"; qv: drawer.v; shown: !drawer.readOnly && drawer.state_ === "draft"; primary: true
+                        enabled: !drawer.v.readyBusy(drawer.it)
+                        reserveText: qsTr("Mark ready"); text: enabled ? reserveText : qsTr("Marking\u2026")
                         onClicked: drawer.v.markReady(drawer.it.id) }
                     // A ready item that hasn't started: hold it as a draft
                     // (cortlandd checks again, and says why if it's too late).
-                    QueueButton { objectName: "queueDrawerUnready"; qv: drawer.v; text: qsTr("Move to draft")
+                    QueueButton { objectName: "queueDrawerUnready"; qv: drawer.v
+                        enabled: !drawer.v.readyBusy(drawer.it)
+                        reserveText: qsTr("Move to draft"); text: enabled ? reserveText : qsTr("Moving\u2026")
                         shown: !drawer.readOnly && drawer.state_ === "ready" && !!drawer.it.unready
                         onClicked: drawer.v.moveToDraft(drawer.it.id)
                         ToolTip.visible: hovered

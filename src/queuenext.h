@@ -12,7 +12,7 @@ namespace queue {
 
 // {status, headline, tone, reason, pr? {label ("PR #7"), url, branch?, onto?,
 //  state?}, onto?, remains: [{id, kind, title, in, why?, line}], action,
-//  label, enabled, note?, view_url?, expect_commit?, expect_base?}
+//  label, enabled, note?, problem?, view_url?, expect_commit?, expect_base?}
 //
 // `action` is the one thing to do, never more:
 //   open_pr       Open PR (no PR yet): button "Open PR"
@@ -26,7 +26,11 @@ namespace queue {
 //                 or head changed, history it can't see): no update offered
 //   open_new_pr   its PR merged without later accepts: no update offered
 //   retry         an accept without a recorded commit: retry that item
+//   publishing    cortlandd is opening or updating its PR now (the view's
+//                 `publishing`): disabled "Opening PR…" or "Updating PR…"
 //   none          nothing at all
+// `problem`: the last try's failure, when its caller was gone before it
+// ended (the view's `publish_error`).
 // `enabled` is false for an update without gh (`note` says why); resolve,
 // open_new_pr and retry never get a button: nothing pushes there.
 // `expect_commit` and `expect_base` are what an update must still find
