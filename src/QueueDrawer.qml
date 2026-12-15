@@ -334,6 +334,20 @@ Rectangle {
                             font.pixelSize: drawer.v.px(13)
                         }
                     }
+                    // "Recovered once": why the time above is shorter than
+                    // the work (docs/queue.md, "Resume").
+                    Text {
+                        objectName: "queueDrawerRecovered"
+                        readonly property int count: drawer.it.auto_resumes || 0
+                        width: parent.width
+                        visible: drawer.state_ === "running" && count > 0
+                        text: (count === 1 ? qsTr("The worker's session ended, and Cortland resumed its conversation once.")
+                                           : qsTr("The worker's session ended, and Cortland resumed its conversation %1 times.").arg(count))
+                              + " " + qsTr("The timer measures the current run only.")
+                        color: drawer.v.cSub
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: drawer.v.px(12)
+                    }
                 }
                 Rectangle {
                     id: close

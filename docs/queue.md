@@ -1378,6 +1378,12 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   show its pane, so it waits, still running, and resumes once a window
   attaches (the task file says "it resumes once a Cortland window is
   open"), as the runner's starts wait for one.
+  While it runs, the panel says so after the time, which the resume started
+  over: "Running · 2m · Recovered once" ("twice", "3 times"), after any
+  background shells. A narrow panel's rows say only "Running", as always; the
+  drawer has the whole line, and under it that Cortland resumed the worker's
+  conversation, how many times, and that the timer measures the current run.
+  Your own Resume and a replaced reviewer don't count.
 
 - **Recorded:** each run's worker conversation, `worker_conversation:
   claude:<id>` (`codex:<id>`, `agy:<id>`), as the lead's is: from what Cortland

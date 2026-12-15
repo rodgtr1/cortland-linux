@@ -3304,6 +3304,12 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (const int n = o.value(QStringLiteral("shells")).toInt(); n > 0)
                 out += n == 1 ? QStringLiteral(" · waiting on 1 background shell")
                               : QStringLiteral(" · waiting on %1 background shells").arg(n);
+            // Its worker was gone and Cortland resumed it, which started the
+            // time above over. Last, so a tight row cuts this before the shells.
+            if (const int n = o.value(QStringLiteral("auto_resumes")).toInt(); n > 0)
+                out += n == 1   ? QStringLiteral(" · Recovered once")
+                       : n == 2 ? QStringLiteral(" · Recovered twice")
+                                : QStringLiteral(" · Recovered %1 times").arg(n);
             return out;
         }
         if (st == QLatin1String("checking")) {

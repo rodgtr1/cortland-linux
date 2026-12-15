@@ -3218,6 +3218,44 @@ private slots:
         QCOMPARE(statusOf("qdddd"), QStringLiteral("Blocked · idle without reporting"));
     }
 
+    // A running item Cortland resumed by itself (auto_resumes) says so after
+    // its time and its background shells; nothing else does.
+    void panelView_recovered() {
+        const qint64 now = QDateTime::fromString(QStringLiteral("2026-12-09T12:02:00Z"), Qt::ISODate).toMSecsSinceEpoch();
+        auto statusOf = [&](const QJsonObject& extra) {
+            QJsonObject o{{"id", "qaaaa"}, {"title", "One"}, {"state", "running"}, {"running_since", "2026-12-09T12:00:00Z"}};
+            for (auto f = extra.begin(); f != extra.end(); ++f) o[f.key()] = f.value();
+            const QJsonObject v = panelView({o}, {}, now, {}, true);
+            const QJsonArray shown = v["loose"].toArray().isEmpty() ? v["needs"].toArray() : v["loose"].toArray();
+            return shown.first().toObject()["status"].toString();
+        };
+        QCOMPARE(statusOf({}), QStringLiteral("Running · 2m"));
+        QCOMPARE(statusOf({{"auto_resumes", 0}}), QStringLiteral("Running · 2m"));
+        QCOMPARE(statusOf({{"auto_resumes", 1}}), QStringLiteral("Running · 2m · Recovered once"));
+        QCOMPARE(statusOf({{"auto_resumes", 2}}), QStringLiteral("Running · 2m · Recovered twice"));
+        QCOMPARE(statusOf({{"auto_resumes", 3}}), QStringLiteral("Running · 2m · Recovered 3 times"));
+        QCOMPARE(statusOf({{"auto_resumes", 1}, {"shells", 2}}),
+                 QStringLiteral("Running · 2m · waiting on 2 background shells · Recovered once"));
+        // A replaced reviewer isn't the worker's recovery.
+        QCOMPARE(statusOf({{"review_restarted", true}}), QStringLiteral("Running · 2m"));
+        // Running only: the count stays on the item after the run.
+        for (const char* state : {"checking", "review", "blocked", "done", "ready"}) {
+            const QJsonObject v = panelView({QJsonObject{{"id", "qaaaa"}, {"title", "One"}, {"state", state}, {"auto_resumes", 1}}},
+                                            {}, now, {}, true);
+            QVERIFY2(!QJsonDocument(v).toJson().contains("Recovered"), state);
+        }
+        // Your own Resume adds nothing; a retry starts the count over.
+        Item it = make(QStringLiteral("qbbbb"), State::Review);
+        QVERIFY(apply(it, Event::Resume));
+        QVERIFY(!QJsonDocument(panelView({toJson(it)}, {}, now)).toJson().contains("Recovered"));
+        it.autoResumes = 2;
+        QVERIFY(QJsonDocument(panelView({toJson(it)}, {}, now)).toJson().contains("Recovered twice"));
+        it.state = State::Review;
+        QVERIFY(apply(it, Event::Retry));
+        it.state = State::Running;
+        QVERIFY(!QJsonDocument(panelView({toJson(it)}, {}, now)).toJson().contains("Recovered"));
+    }
+
     // ---- Stack ready ----
 
     // A stack of three phases with a fix: ready once every phase and every

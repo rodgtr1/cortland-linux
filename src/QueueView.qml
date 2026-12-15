@@ -592,6 +592,9 @@ Rectangle {
         const s = String(fix.status || "")
         return fix.depth && fix.state === "draft" ? s.split(" · ")[0] : s
     }
+    // Lines a status may take in its column: one more for a running item
+    // that recovered, whose status may name its background shells as well.
+    function statusLines(item) { return item.state === "running" && item.auto_resumes > 0 ? 3 : 2 }
     function looseFixTip(fix) {
         const owner = itemById(fix.fix_of)
         return qsTr("Fix for %1 · %2").arg(owner ? owner.title : fix.fix_of).arg(fixStatus(fix)) + "\n" + (fix.title || "")
@@ -3183,7 +3186,7 @@ Rectangle {
                     textFormat: Text.PlainText  // a proposal's is an agent's command
                     color: view.tone(station.item.role)
                     wrapMode: Text.WordWrap
-                    maximumLineCount: 2
+                    maximumLineCount: view.statusLines(station.item)
                     elide: Text.ElideRight
                     font.pixelSize: view.px(12)
                 }
@@ -3253,7 +3256,7 @@ Rectangle {
                             Text {
                                 width: parent.width
                                 wrapMode: Text.WordWrap
-                                maximumLineCount: 2
+                                maximumLineCount: view.statusLines(fixRow.fix)
                                 elide: Text.ElideRight
                                 text: view.fixStatus(fixRow.fix)
                                 textFormat: Text.PlainText

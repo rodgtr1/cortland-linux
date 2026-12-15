@@ -13051,6 +13051,86 @@ private slots:
             h.window.grabWindow().save(QString(shot).replace(".png", "-idle-drawer.png"));
     }
 
+    // A running item Cortland resumed by itself: its line says so whole, in a
+    // phase's column, on a fix's spur and on a loose item, and stays inside
+    // it; a narrow row says only "Running". The drawer says how many times
+    // and what the timer measures; an ordinary run has no such line.
+    void queueRecoveredBesideTheTimer() {
+        const qint64 now = QDateTime::fromString(QStringLiteral("2026-12-09T12:02:00Z"), Qt::ISODate).toMSecsSinceEpoch();
+        auto running = [](const char* id, const char* title, int resumes, int shells, const QJsonObject& extra = {}) {
+            QJsonObject o{{"id", id}, {"title", title}, {"state", "running"}, {"running_since", "2026-12-09T12:00:00Z"},
+                          {"pane", "p"}};
+            if (resumes) o["auto_resumes"] = resumes;
+            if (shells) o["shells"] = shells;
+            for (auto f = extra.begin(); f != extra.end(); ++f) o[f.key()] = f.value();
+            return o;
+        };
+        const QJsonArray items{
+            running("qaaa1", "Phase 1: Query layer", 1, 0, {{"stack", "s1"}}),
+            running("qaaa2", "Phase 2: Sort control", 2, 2, {{"stack", "s1"}}),
+            running("qaaa3", "Keep the sort after a reload", 2, 2, {{"stack", "s1"}, {"fix_of", "qaaa1"}}),
+            running("qbbb1", "Poll the build", 3, 2),
+            running("qbbb2", "Trim the log", 1, 1, {{"fix_of", "qbbb1"}}),
+            running("qbbb3", "Ordinary run", 0, 0)};
+        const QVariantMap panel = queue::panelView(
+            items, QJsonArray{QJsonObject{{"id", "s1"}, {"title", "Search sort"}}}, now, QStringLiteral("claude"), true).toVariantMap();
+        const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        for (const int width : {1100, 400, 260}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            h.setView(panel);
+            auto save = [&](const QString& name) {
+                if (shot.isEmpty()) return;
+                QTest::qWait(400);
+                h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-%1-%2.png").arg(name).arg(width)));
+            };
+            if (width == 1100) {
+                for (const char* text : {"Running · 2m · Recovered once",
+                                         "Running · 2m · waiting on 2 background shells · Recovered twice",
+                                         "Running · 2m · waiting on 2 background shells · Recovered 3 times",
+                                         "Running · 2m · waiting on 1 background shell · Recovered once", "Running · 2m"})
+                    QTRY_VERIFY2(h.findText(text), text);
+                QQuickItem* fix = h.find("queueFix:qaaa3");
+                QVERIFY(fix && h.findText("Running · 2m · waiting on 2 background shells · Recovered twice", fix));
+            } else {
+                QTRY_VERIFY(h.findText("Running"));
+            }
+            // Every status shown is whole and as wide as its column at most.
+            std::function<void(QQuickItem*)> check = [&](QQuickItem* i) {
+                if (!i->isVisible()) return;
+                if (i->inherits("QQuickText") && i->property("text").toString().startsWith("Running")) {
+                    const QByteArray what = i->property("text").toString().toUtf8() + " at " + QByteArray::number(width);
+                    QVERIFY2(!i->property("truncated").toBool(), what.constData());
+                    QVERIFY2(i->property("contentWidth").toReal() <= i->width() + 0.5, what.constData());
+                }
+                for (QQuickItem* c : i->childItems()) check(c);
+            };
+            check(qobject_cast<QQuickItem*>(h.view));
+            if (QTest::currentTestFailed()) return;
+            save("recovered-panel");
+
+            struct Case { const char* id; const char* says; };
+            for (const Case& c : {Case{"qaaa1", "resumed its conversation once."}, Case{"qaaa2", "resumed its conversation 2 times."},
+                                  Case{"qbbb1", "resumed its conversation 3 times."}, Case{"qbbb3", ""}}) {
+                QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, c.id));
+                QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+                QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+                QQuickItem* note = h.find("queueDrawerRecovered");
+                QVERIFY(note);
+                QCOMPARE(note->isVisible(), *c.says != 0);
+                if (!*c.says) continue;
+                const QString text = note->property("text").toString();
+                QVERIFY2(text.contains(c.says) && text.endsWith("The timer measures the current run only."), qPrintable(text));
+                QVERIFY(note->property("contentWidth").toReal() <= note->width() + 0.5);
+                if (QByteArray(c.id) == "qaaa2") {
+                    QVERIFY(h.findText("Running · 2m · waiting on 2 background shells · Recovered twice", h.find("queueDrawer")));
+                    save("recovered-drawer");
+                }
+            }
+        }
+    }
+
     // Text that acts on a tap: "Set up checks →" sets up checks, and a
     // Needs you card's title opens its item (a blocked one the drawer, a
     // review one the review box), each on its own, not through a handler
