@@ -11107,6 +11107,10 @@ private slots:
         running.start(a + "/cortlandd", {"30"});
         QVERIFY(running.waitForStarted());
         auto stop = qScopeGuard([&] { running.kill(); running.waitForFinished(); });
+        // waitForStarted() can return just before the kernel switches the
+        // child to the new program; until then its exe is still this test's.
+        QTRY_COMPARE_WITH_TIMEOUT(QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(running.processId())),
+                                  QFileInfo(a + "/cortlandd").canonicalFilePath(), 10000);
         const QString b = portableruntime::stage(bundle, root, "0.1.3-bbb");
         QCOMPARE(QFileInfo(root + "/current").symLinkTarget(), b);
         QVERIFY(QFileInfo::exists(a));
