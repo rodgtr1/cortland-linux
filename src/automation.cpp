@@ -2666,10 +2666,16 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             return invalid();
         TerminalView* v = terminal();
         if (!v) return c->reply(fail("Terminal pane not found"));
-        v->sendText(r.value("text").toString());
-        if (action == "pane_send_text") return c->reply(ok());
-        // TUIs treat a burst of input as a paste and would swallow a carriage
-        // return inside it, so Enter goes separately after a pause.
+        if (action == "pane_send_text") {
+            v->sendText(r.value("text").toString());
+            return c->reply(ok());
+        }
+        // Typed as a paste (bracketed when the program asked for it), as
+        // sendToAgent does: Codex takes fast unbracketed keystrokes for a
+        // paste it can't see the end of, and the Enter after them becomes a
+        // newline in its composer instead of sending. Enter goes separately
+        // after a pause, outside the paste.
+        v->paste(r.value("text").toString());
         QPointer<IpcConnection> conn(c);
         QPointer<TerminalView> view(v);
         QTimer::singleShot(150, this, [conn, view] {

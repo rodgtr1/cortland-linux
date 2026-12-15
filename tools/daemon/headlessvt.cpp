@@ -255,5 +255,51 @@ bool outputContains(const QByteArray& replay, int cols, int rows, const QString&
     return readVisible(replay, cols, rows).contains(match);
 }
 
+void BracketedPasteTracker::feed(const QByteArray& chunk) {
+    const QByteArray data = m_carry + chunk;
+    m_carry.clear();
+    qsizetype i = 0;
+    while (true) {
+        const qsizetype start = data.indexOf("\x1b[?", i);
+        if (start < 0) {
+            // A read can end inside "ESC [ ?": keep that much for the next one.
+            for (qsizetype k = std::max<qsizetype>(i, data.size() - 2); k < data.size(); ++k) {
+                if (data[k] == '\x1b') {
+                    m_carry = data.mid(k);
+                    break;
+                }
+            }
+            return;
+        }
+        qsizetype j = start + 3;
+        while (j < data.size() && ((data[j] >= '0' && data[j] <= '9') || data[j] == ';')) ++j;
+        if (j >= data.size()) {
+            // Unfinished: a mode list is short, so anything longer isn't one.
+            if (data.size() - start <= 64) m_carry = data.mid(start);
+            return;
+        }
+        const char final = data[j];
+        if (final == 'h' || final == 'l') {
+            for (const QByteArray& param : data.mid(start + 3, j - start - 3).split(';'))
+                if (param == "2004") m_enabled = final == 'h';
+        }
+        i = j;
+    }
+}
+
+QByteArray encodePaste(const QString& text, bool bracketed) {
+    QByteArray data = text.toUtf8();
+    if (data.isEmpty()) return {};
+    size_t needed = 0;
+    ghostty_paste_encode(data.data(), size_t(data.size()), bracketed, nullptr, 0, &needed);
+    QByteArray out(qsizetype(needed), Qt::Uninitialized);
+    size_t written = 0;
+    if (ghostty_paste_encode(data.data(), size_t(data.size()), bracketed, reinterpret_cast<uint8_t*>(out.data()),
+                             needed, &written) != GHOSTTY_SUCCESS)
+        return {};
+    out.resize(qsizetype(written));
+    return out;
+}
+
 } // namespace headlessvt
 } // namespace cortlandd

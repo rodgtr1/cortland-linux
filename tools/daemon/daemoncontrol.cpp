@@ -1538,9 +1538,14 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
-        const QByteArray bytes = text.toUtf8();
-        if (s->agent) s->agent->handleInput(bytes);
-        s->pty->write(bytes);
+        // pane_run types the text as a paste, as the window's does: Codex
+        // takes fast unbracketed keystrokes for a paste and turns the Enter
+        // after them into a newline instead of sending.
+        const QByteArray bytes = action == QLatin1String("pane_run")
+                                     ? headlessvt::encodePaste(text, s->pasteMode.enabled())
+                                     : text.toUtf8();
+        if (s->agent && !bytes.isEmpty()) s->agent->handleInput(bytes);
+        if (!bytes.isEmpty()) s->pty->write(bytes);
         if (action == QLatin1String("pane_send_text")) {
             conn->reply(ipcOk());
             return;

@@ -1040,6 +1040,35 @@ private slots:
         QVERIFY(agytrust::ledgerPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
     }
 
+    // pane_run pastes the way the program asked: Codex turns the Enter after
+    // unbracketed fast keystrokes into a newline, so a reply never sends.
+    void bracketedPasteTrackerFollowsMode2004() {
+        cortlandd::headlessvt::BracketedPasteTracker t;
+        QVERIFY(!t.enabled());
+        t.feed(QByteArrayLiteral("hello\x1b[?2004h> "));
+        QVERIFY(t.enabled());
+        t.feed(QByteArrayLiteral("\x1b[?2004l"));
+        QVERIFY(!t.enabled());
+        // Split across reads, and in a list with other modes.
+        t.feed(QByteArrayLiteral("out\x1b"));
+        t.feed(QByteArrayLiteral("[?1049;20"));
+        QVERIFY(!t.enabled());
+        t.feed(QByteArrayLiteral("04hrest"));
+        QVERIFY(t.enabled());
+        // Other modes leave it alone; 12004 isn't 2004.
+        t.feed(QByteArrayLiteral("\x1b[?25l\x1b[?12004l\x1b[2004l"));
+        QVERIFY(t.enabled());
+    }
+
+    void encodePasteBracketsWhenAsked() {
+        using cortlandd::headlessvt::encodePaste;
+        QCOMPARE(encodePaste(QStringLiteral("hi there"), true), QByteArrayLiteral("\x1b[200~hi there\x1b[201~"));
+        QCOMPARE(encodePaste(QStringLiteral("hi there"), false), QByteArrayLiteral("hi there"));
+        QVERIFY(encodePaste(QString(), true).isEmpty());
+        // Text can't end the paste early.
+        QVERIFY(!encodePaste(QStringLiteral("a\x1b[201~b"), true).contains("\x1b[201~b"));
+    }
+
     void init() {
         m_queueGitOnMainBefore = cortlandd::DaemonServer::queueGitOnMainThreadForTest();
         DaemonPty::setRemoteTransport(nullptr);
