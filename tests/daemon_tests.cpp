@@ -15,6 +15,7 @@
 #include <QtConcurrent>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <future>
 #include <QtTest>
@@ -982,6 +983,35 @@ struct LeadRig {
                 return true;
         }
         return false;
+    }
+};
+
+// Reads a file over and over on its own thread, from start() to stop(), and
+// keeps the first version `bad` says no reader should ever find there.
+struct SavedItemWatch {
+    QString path;
+    std::function<bool(const QByteArray&)> bad;
+    std::atomic<bool> done{false};
+    QByteArray found;  // the thread's until stop()
+    std::unique_ptr<QThread> thread;
+    SavedItemWatch(const QString& p, std::function<bool(const QByteArray&)> b) : path(p), bad(std::move(b)) {}
+    ~SavedItemWatch() { stop(); }
+    void start() {
+        thread.reset(QThread::create([this] {
+            while (!done && found.isEmpty()) {
+                QFile f(path);
+                if (!f.open(QIODevice::ReadOnly)) continue;
+                const QByteArray text = f.readAll();
+                if (bad(text)) found = text;
+                QThread::usleep(20);
+            }
+        }));
+        thread->start();
+    }
+    QByteArray stop() {
+        done = true;
+        if (thread) thread->wait();
+        return found;
     }
 };
 
@@ -11388,6 +11418,12 @@ private slots:
             } else if (how == QLatin1String("ignored")) {
                 m.mode(QStringLiteral("lead"), "ignore-enter");
             }
+            // Reads every version of the item it can while the question goes
+            // unconfirmed: none may say both that and that the lead has it.
+            SavedItemWatch saved(queue::itemPath(m.r.q.qdir, id), [](const QByteArray& text) {
+                return text.contains("\nunsent: ") && text.contains("\nlead_asked: ");
+            });
+            if (how == QLatin1String("ignored")) saved.start();
             QVERIFY(m.r.run(id));
             QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadAsked.isEmpty() || !m.r.item(id)->leadNote.isEmpty(),
                                       qPrintable(how), 20000);
@@ -11422,14 +11458,19 @@ private slots:
                 QTest::qWait(2500);
                 QCOMPARE(m.submitted(QStringLiteral("lead")), QStringList{QStringLiteral("the person's own words")});
             } else {
-                QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("question"), 10000);
+                // The event comes after the save, so what it announces is
+                // on disk by now; the file alone can be seen before the event.
+                QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(id), 10000);
+                const QByteArray both = saved.stop();
+                QVERIFY2(both.isEmpty(), both.constData());
                 const queue::Item it = *m.r.item(id);
+                QCOMPARE(it.unsent, QStringLiteral("question"));
                 QCOMPARE(it.unsentPane, lead);
                 QVERIFY(it.leadAsked.isEmpty());
                 QVERIFY2(it.leadNote.contains(QStringLiteral("couldn't confirm the question to the lead was sent")),
                          qPrintable(it.leadNote));
                 QVERIFY2(it.unsentNote.contains(QStringLiteral("input box")), qPrintable(it.unsentNote));
-                QVERIFY(m.r.needsYou(id));
+                QCOMPARE(m.raw(QStringLiteral("lead")).count("kind=\"question\""), 1);  // typed once
                 QCOMPARE(m.raw(QStringLiteral("lead")).count('\r'), 1);  // one Enter, never another
                 QCOMPARE(m.r.show(id).value(QStringLiteral("unsent_pane")).toString(), lead);
                 // Not from an agent's pane; from you, it clears.
