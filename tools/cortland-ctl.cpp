@@ -811,11 +811,13 @@ QJsonObject makeRequest(const QStringList& args) {
         for (int i = 1; i < args.size(); ++i) {
             if (args[i] == "--wait") {
                 r["wait"] = true;
+            } else if (args[i] == "--full") {
+                r["full"] = true;
             } else if (args[i] == "--pane") {
                 if (++i >= args.size()) throw CliError{"--pane requires a pane"};
                 r["pane_id"] = args[i];
             } else {
-                throw CliError{"verify supports only --pane <pane> and --wait"};
+                throw CliError{"verify supports only --pane <pane>, --full and --wait"};
             }
         }
         // The pane this shell runs in, unless one is named.
@@ -969,9 +971,11 @@ QJsonObject makeRequest(const QStringList& args) {
   worktree list [--cwd dir]                        list worktrees as JSON (branch, path, head)
   worktree remove <branch> [--cwd dir] [--force]   tear down a --worktree split
   worktree prune [--cwd dir]                       drop stale worktree entries
-  verify [--pane pane] [--wait]                    run this repository's checks ([verify] commands, or its
+  verify [--pane pane] [--full] [--wait]           run this repository's checks ([verify] commands, or its
                                                    allowed .cortland/verify.toml) as after an agent's turn;
-                                                   --wait prints the results as JSON and exits 1 if any failed
+                                                   --wait prints the results as JSON and exits 1 if any failed;
+                                                   --full runs every check where a queue item's change would
+                                                   run only its verify.toml `narrow` one
   approval list [--pane pane]                      pending edit approvals as JSON
   approval accept <id> [--remember file|folder|session]
   approval reject <id>                             accept or reject a pending edit approval

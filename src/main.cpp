@@ -995,9 +995,13 @@ int main(int argc, char* argv[]) {
     });
     // A queue item's checks on its pinned base (verify_baseline, from cortlandd).
     automation.setBaselineRunner([&verifyModel](const QString& paneId, const QString& dir, int through,
-                                                std::function<void(const QVariantMap&)> done) {
-        verifyModel.runBaseline(paneId, dir, through, std::move(done));
+                                                std::function<void(const QVariantMap&)> done, const QString& narrow) {
+        verifyModel.runBaseline(paneId, dir, through, std::move(done), narrow);
     }, [&verifyModel](const QString& dir, const QString& why) { return verifyModel.stopBaseline(dir, why); });
+    automation.setNarrowRunner([&verifyModel](const QString& paneId, const QString& base,
+                                              std::function<void(const QVariantMap&)> done) {
+        verifyModel.runNarrow(paneId, base, std::move(done));
+    });
     // A proof's "command" parts run as the checks do (proof.h).
     automation.setProofRunner([&verifyModel](const QString& paneId, const QString& root, const QStringList& commands,
                                              int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,

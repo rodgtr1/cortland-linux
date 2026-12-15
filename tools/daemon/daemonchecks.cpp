@@ -223,22 +223,7 @@ void DaemonServer::runChecksFor(IpcConnection* connection, const DaemonSession* 
                              {QStringLiteral("error"), result.value(QStringLiteral("error")).toString()}});
                 return;
             }
-            QJsonObject out{{QStringLiteral("root"), result.value(QStringLiteral("root")).toString()},
-                            {QStringLiteral("status"), result.value(QStringLiteral("status")).toString()}};
-            if (result.contains(QStringLiteral("checks"))) {
-                QJsonArray checks;
-                for (const QVariant& v : result.value(QStringLiteral("checks")).toList()) {
-                    const QVariantMap m = v.toMap();
-                    checks << verify::checkJson(m);
-                }
-                out[QStringLiteral("checks")] = checks;
-                if (result.value(QStringLiteral("reused")).toBool()) out[QStringLiteral("reused")] = true;
-                if (result.contains(QStringLiteral("evidence")))
-                    out[QStringLiteral("evidence")] = verify::evidenceJson(result.value(QStringLiteral("evidence")).toMap());
-                out[QStringLiteral("passed")] = result.value(QStringLiteral("passed")).toInt();
-                out[QStringLiteral("failed")] = result.value(QStringLiteral("failed")).toInt();
-            }
-            conn->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), out}});
+            conn->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), verify::resultJson(result)}});
         });
     };
     if (!s->repoRoot().isEmpty()) return run();
