@@ -491,25 +491,27 @@ identity and GitHub's answer (state, head branch, base, the head's commit),
 where Open PR aims (`base.onto`, or what it waits for), the target (the
 default branch: this repository's copy, and origin's head when known),
 origin's PR head branch, how fresh the evidence is, every phase and fix
-with where its accepted commit is (`merged`, `on_pr`, `published` by
-record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
+with where its accepted commit is (`merged`, `other_branch`: in a PR merged
+into another branch than the default one, `on_pr`, `published` by record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
 `status`, `reason` and `next_action`:
 
 | status | when | next action |
 |---|---|---|
 | `in_progress` | a phase isn't accepted, or a fix in line isn't (in a stack, a draft fix too) | `wait` |
-| `waiting` | no PR yet, and its base has no PR (an unpublished parent) | `wait` |
+| `waiting` | no PR yet, and its base has no PR (an unpublished parent); or its PR was merged into another branch (a parent's), which the default branch doesn't have yet | `wait` |
 | `not_published` | accepted, no PR recorded | `open_pr` |
 | `published` | origin's PR head is exactly the accepted commit | `none` |
 | `outstanding` | an open PR lacks later accepts (Push to PR), or a merged PR did (a new PR) | `push_to_pr`, `open_new_pr` |
-| `merged` | every accepted commit is in the default branch, or in what a merged PR had | `none` |
+| `merged` | every accepted commit is in the default branch, or in what a PR merged into it had | `none` |
 | `closed` | the PR was closed unmerged | `resolve` |
 | `diverged` | the PR's head, base or identity changed, or origin's branch has commits that weren't accepted | `resolve` |
 | `unknown` | evidence is missing, stale, offline or incomplete; or an accepted commit wasn't recorded | `refresh`, `resolve`, `retry` |
 
 Merged is only ever said with proof covering the accepted commit: ancestry
-(the default branch, here or on origin, contains it), or a merged PR whose
-head commit, as GitHub reports it, contains it. A squash merge leaves no
+(the default branch, here or on origin, contains it), or a PR merged into
+the default branch whose head commit, as GitHub reports it, contains it. A PR
+merged into another branch proves nothing about the default one: the view is
+`waiting`, and names the branch it was merged into. A squash merge leaves no
 ancestry, so without that PR evidence it isn't called merged; a fix
 accepted after the PR merged is outstanding (`open_new_pr`), never hidden.
 Fix items, fixes of fixes included, are always listed, accepted or not.
@@ -541,7 +543,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `push_to_pr` with `external_push` | **Preview update**, then **Push to PR** / Cancel | someone else pushed to the PR's branch (it's in the accepted commit) |
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
-| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, or its base has no PR yet |
+| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
 
 Nothing else pushes: an update is offered only for `open_pr` and

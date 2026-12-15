@@ -2946,7 +2946,8 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
         out[QStringLiteral("remote_head")] = remoteHead;  // empty: origin has no such branch
 
     // Where each item's accepted commit is: merged (in the default branch,
-    // or in what a merged PR had), on the PR (origin's head branch has it),
+    // or in what a PR merged into it had), other_branch (in what a PR merged
+    // into another branch had), on the PR (origin's head branch has it),
     // published (by Cortland's record, while the evidence isn't fresh), no,
     // or unknown. Never trusted from a name: always by commit.
     QStringList mergedTargets;
@@ -2955,6 +2956,10 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     const QString prMergedHead = hasPr && githubState == QLatin1String("fresh") && f.pr.state == QLatin1String("MERGED")
                                      ? f.pr.headRefOid
                                      : QString();
+    // Merged is into the default branch only: a PR onto a parent's branch
+    // and merged there put nothing in it.
+    const QString prInto = f.pr.baseRefName.isEmpty() ? QStringLiteral("an unknown branch") : f.pr.baseRefName;
+    const bool prElsewhere = !prMergedHead.isEmpty() && f.pr.baseRefName != f.defaultBranch;
     const bool headFresh = hasPr && originState == QLatin1String("fresh");
     // A PR GitHub says is closed or merged holds nothing any more by being
     // on origin or published: only merged proof counts for it.
@@ -2970,7 +2975,7 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
         return false;
     };
     QJsonArray itemsOut, outstanding;
-    QStringList notIn, unknownIn, missingCommit, mergedIds;
+    QStringList notIn, elsewhereIn, unknownIn, missingCommit, mergedIds;
     QString firstOpenPhase, inLineFix, draftFix;
     bool allMerged = true, anyDone = false;
     for (const QString& id : u.order) {
@@ -3012,8 +3017,10 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             } else if (inTarget && *inTarget) {
                 where = QStringLiteral("merged");
             } else if (!prMergedHead.isEmpty() && yes(contains(c, prMergedHead))) {
-                where = QStringLiteral("merged");
-                why = QStringLiteral("in %1, merged").arg(number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("the PR"));
+                const QString pr = number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("the PR");
+                where = prElsewhere ? QStringLiteral("other_branch") : QStringLiteral("merged");
+                why = prElsewhere ? QStringLiteral("in %1, merged into %2, not %3").arg(pr, prInto, f.defaultBranch)
+                                  : QStringLiteral("in %1, merged").arg(pr);
             } else if (prOpen && headFresh && !remoteHead.isEmpty() && yes(contains(c, remoteHead))) {
                 where = QStringLiteral("on_pr");
             } else if (prOpen && !headFresh && contains(c, u.publishedCommit).value_or(false)) {
@@ -3028,6 +3035,7 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             if (where != QLatin1String("merged")) allMerged = false;
             else mergedIds << id;
             if (where == QLatin1String("no")) notIn << id;
+            if (where == QLatin1String("other_branch")) elsewhereIn << id;
             if (where == QLatin1String("unknown") && !c.isEmpty()) unknownIn << id;
         }
         o[QStringLiteral("in")] = where;
@@ -3077,7 +3085,7 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                            .arg(f.defaultBranch, titled(inLineFix), fixStands(inLineFix)),
                        QStringLiteral("wait"));
         QString reason = QStringLiteral("Everything accepted is in %1").arg(f.defaultBranch);
-        if (!prMergedHead.isEmpty()) reason += QStringLiteral(" (%1 was merged)").arg(prName);
+        if (!prMergedHead.isEmpty() && !prElsewhere) reason += QStringLiteral(" (%1 was merged)").arg(prName);
         if (!draftFix.isEmpty()) reason += QStringLiteral("; fix %1 is a draft, not marked ready").arg(titled(draftFix));
         return set(QStringLiteral("merged"), reason, QStringLiteral("none"));
     }
@@ -3133,14 +3141,23 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                                       "is in it")
                            .arg(prName, missing.join(QStringLiteral(", "))),
                        QStringLiteral("refresh"));
+        const QString merged = prElsewhere ? QStringLiteral("%1 was merged into %2, not %3,").arg(prName, prInto, f.defaultBranch)
+                                           : QStringLiteral("%1 was merged").arg(prName);
         if (!unknownIn.isEmpty())
             return set(QStringLiteral("unknown"),
-                       QStringLiteral("%1 was merged at %2, which this repository doesn't have: fetch origin to tell "
+                       QStringLiteral("%1 at %2, which this repository doesn't have: fetch origin to tell "
                                       "whether %3 is in it")
-                           .arg(prName, sha7(f.pr.headRefOid), unknownIn.join(QStringLiteral(", "))),
+                           .arg(merged, sha7(f.pr.headRefOid), unknownIn.join(QStringLiteral(", "))),
                        QStringLiteral("resolve"));
+        // All of it is in the branch the PR went onto: it gets to the default
+        // branch with that one.
+        if (notIn.isEmpty())
+            return set(QStringLiteral("waiting"),
+                       QStringLiteral("%1 was merged into %2, not %3: %3 gets %4 once %2 is merged into it")
+                           .arg(prName, prInto, f.defaultBranch, elsewhereIn.join(QStringLiteral(", "))),
+                       QStringLiteral("wait"));
         return set(QStringLiteral("outstanding"),
-                   QStringLiteral("%1 was merged without %2: it needs a new PR").arg(prName, notIn.join(QStringLiteral(", "))),
+                   QStringLiteral("%1 without %2: it needs a new PR").arg(merged, notIn.join(QStringLiteral(", "))),
                    QStringLiteral("open_new_pr"));
     }
     if (originState != QLatin1String("fresh")) return notKnown(originState, QStringLiteral("origin"), f.heads.error, f.heads.at);

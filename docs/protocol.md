@@ -2748,7 +2748,7 @@ head? (origin's, when known)}, remote_head? (with a PR and origin answering: its
 when origin has none), external_push? (origin's head isn't the published commit), evidence {state ("fresh" |
 "stale" | "missing" | "offline": the worst of origin's and, with a PR, GitHub's), origin, github?, checked_at?,
 age_secs?, error?, complete (fresh)}, items: [{id, kind ("phase" | "fix"), title, state, accepted_commit?, in
-("merged" | "on_pr" | "published" (by the record, while origin isn't fresh) | "no" | "unknown" |
+("merged" | "other_branch" (in a PR merged into another branch than the default one) | "on_pr" | "published" (by the record, while origin isn't fresh) | "no" | "unknown" |
 "not_accepted"), why?}] (every phase and fix not dropped, fixes of fixes included, in the stack's order),
 outstanding: [the items not merged, on the PR or published]}`. A merged PR's answer is kept for good once it
 names the head's commit; any other answer is fresh for 2 minutes.
