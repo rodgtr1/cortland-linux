@@ -3021,6 +3021,11 @@ private slots:
         QCOMPARE(fixSummary("<!-- a\nnote -->\n\n## What's wrong\n\n- **Fix:** the `title` wraps onto the dots. Then more."),
                  QStringLiteral("the title wraps onto the dots"));
         QCOMPARE(fixSummary("What to build: e.g. a b. More text here. And more."), QStringLiteral("e.g. a b. More text here"));
+        // Hard wrapped: joined, up to the paragraph's (or the list item's) end.
+        QCOMPARE(fixSummary("The card keeps its old\nsize when the window\nnarrows. Then more."),
+                 QStringLiteral("The card keeps its old size when the window narrows"));
+        QCOMPARE(fixSummary("- One thing\n  that wraps\n- Another\n"), QStringLiteral("One thing that wraps"));
+        QCOMPARE(fixSummary("What to build: A thing\nFiles it may touch: src\n"), QStringLiteral("A thing"));
         QCOMPARE(fixSummary("```\ncode\n```\n# Only a heading\n"), QString());
         const QString cut = fixSummary(QString("word ").repeated(60));
         QVERIFY(cut.size() <= 101 && cut.endsWith("word" + QString(QChar(0x2026))));

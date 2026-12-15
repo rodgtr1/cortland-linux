@@ -2299,29 +2299,35 @@ QString fixSummary(const QString& body) {
     constexpr int kMax = 100;
     QString text = body;
     text.remove(comment);
+    // Its first paragraph or list item, hard-wrapped lines joined.
+    QString line;
     bool code = false;
-    for (QString line : text.split(QLatin1Char('\n'))) {
-        if (line.contains(fence)) {
-            code = !code;
+    for (QString l : text.split(QLatin1Char('\n'))) {
+        const bool fenced = l.contains(fence);
+        if (fenced) code = !code;
+        if (fenced || code || l.trimmed().isEmpty() || l.contains(heading) || (!line.isEmpty() && l.contains(marker))) {
+            if (!line.isEmpty()) break;
             continue;
         }
-        if (code || line.contains(heading)) continue;
-        line.remove(marker);
-        line.remove(QLatin1Char('`')).remove(QStringLiteral("**"));
-        line = line.simplified();
-        for (const QString& h : specHeadings())
-            if (line.startsWith(h)) line = line.mid(h.size());
-        line = withoutFix(line);
-        if (line.isEmpty()) continue;
-        // Its first sentence, unless that's only an "e.g." or the like.
-        if (const auto m = sentence.match(line, 20); m.hasMatch()) line = line.left(m.capturedStart());
-        if (line.endsWith(QLatin1Char('.'))) line.chop(1);
-        if (line.size() <= kMax) return line;
-        line = line.left(kMax);
-        if (const auto sp = line.lastIndexOf(QLatin1Char(' ')); sp > kMax / 2) line = line.left(sp);
-        return line + QChar(0x2026);
+        l.remove(marker);
+        l.remove(QLatin1Char('`')).remove(QStringLiteral("**"));
+        l = l.simplified();
+        for (const QString& h : specHeadings()) {
+            if (!l.startsWith(h)) continue;
+            if (!line.isEmpty()) l.clear();  // the template's next part
+            else l = l.mid(h.size());
+        }
+        if (line.isEmpty()) l = withoutFix(l);
+        else if (l.isEmpty()) break;
+        line = (line + QLatin1Char(' ') + l).trimmed();
     }
-    return {};
+    // Its first sentence, unless that's only an "e.g." or the like.
+    if (const auto m = sentence.match(line, qMin<qsizetype>(20, line.size())); m.hasMatch()) line = line.left(m.capturedStart());
+    if (line.endsWith(QLatin1Char('.'))) line.chop(1);
+    if (line.size() <= kMax) return line;
+    line = line.left(kMax);
+    if (const auto sp = line.lastIndexOf(QLatin1Char(' ')); sp > kMax / 2) line = line.left(sp);
+    return line + QChar(0x2026);
 }
 
 QString templateFileName(int n) {
