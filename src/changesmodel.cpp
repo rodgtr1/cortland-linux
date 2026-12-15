@@ -161,6 +161,9 @@ void ChangesModel::setRepositoryRoot(const QString& root) {
         m_error.clear();
         m_gone = false;
         m_focusPath.clear();
+        m_focusLine = -1;
+        m_targetPath.clear();
+        m_targetLine = 0;
         m_comments.clear();
         m_loadedOnce = false;
         m_scrollToTop = true;
@@ -279,12 +282,15 @@ bool ChangesModel::retarget(const QString& root, const QString& followedPane) {
     return true;
 }
 
-void ChangesModel::showTurn(const QString& paneId, const QString& path) {
+void ChangesModel::showTurn(const QString& paneId, const QString& path, int line, int scope) {
     m_focusPath = path;
+    m_focusLine = path.isEmpty() ? -1 : line;
     m_followedPane = paneId;
-    if (m_scope != changes::Scope::ThisTurn) {
-        m_scope = changes::Scope::ThisTurn;
+    const changes::Scope next = scope == 1 || scope == 2 ? changes::Scope(scope) : changes::Scope::ThisTurn;
+    if (m_scope != next) {
+        m_scope = next;
         m_snapshot.reset();
+        m_noSnapshot = false;
     }
     configure();
 }
@@ -423,21 +429,69 @@ void ChangesModel::applyLoad(const Loaded& loaded) {
     applyFocus();
 }
 
-void ChangesModel::focusFile(const QString& path) {
+void ChangesModel::focusFile(const QString& path, int line) {
     m_focusPath = path;
+    m_focusLine = path.isEmpty() ? -1 : line;
     if (m_loadedOnce && !m_inFlight) applyFocus();
 }
 
 void ChangesModel::applyFocus() {
-    if (m_focusPath.isEmpty()) return;
+    // A load for newer settings (another scope, say) follows: focus on that.
+    if (m_focusPath.isEmpty() || m_againWhenDone) return;
     const QString path = m_focusPath;
+    const int line = m_focusLine;
     m_focusPath.clear();
-    bool known = false;
-    for (const changes::Section& s : m_sections) known = known || s.path == path;
-    if (!known) return;
+    m_focusLine = -1;
+    const bool hadTarget = !m_targetPath.isEmpty();
+    m_targetPath.clear();
+    m_targetLine = 0;
+    const changes::Section* section = nullptr;
+    for (const changes::Section& s : m_sections)
+        if (s.path == path) section = &s;
+    if (!section) {
+        // Only a risk warning's Show change asks with a line: say why
+        // nothing moved, rather than leave the pane where it was unexplained.
+        if (hadTarget) rebuildItems();
+        if (line >= 0) setNote(tr("%1 isn't in these changes now: it may have been changed back or committed since.").arg(path));
+        return;
+    }
     m_states.expand(path);
+    if (line <= 0) {
+        rebuildItems();
+        if (line == 0) setNote(tr("This warning is about all of %1, not one line.").arg(path));
+        emit scrollRequested(fileRow(path));
+        return;
+    }
+    auto find = [&] {
+        const QList<gitdiff::Row>& rows = m_rows[path].rows;
+        for (int r = 0; r < rows.size(); ++r)
+            if (rows[r].kind != gitdiff::Row::Removed && rows[r].number == line) return r;
+        return -1;
+    };
+    int diffRow = find();
+    // Past the rows a long diff draws at first: draw them all.
+    if (diffRow < 0 && !m_states.isFullyShown(path) && m_rows[path].rows.size() < m_rows[path].total) {
+        m_states.showFullDiff(path);
+        rowsFor(*section);
+        diffRow = find();
+    }
+    if (diffRow >= 0) {
+        m_targetPath = path;
+        m_targetLine = line;
+        clearNote();
+    }
     rebuildItems();
-    emit scrollRequested(fileRow(path));
+    if (diffRow < 0) {
+        setNote(tr("Line %1 of %2 isn't in this diff: it may have changed since. Showing the file.").arg(line).arg(path));
+        emit scrollRequested(fileRow(path));
+        return;
+    }
+    const int sectionIndex = int(section - m_sections.constData());
+    for (int i = 0; i < m_items.size(); ++i)
+        if (m_items[i].kind == Item::Line && m_items[i].section == sectionIndex && m_items[i].row == diffRow) {
+            emit lineRequested(i);
+            return;
+        }
 }
 
 void ChangesModel::rowsFor(const changes::Section& section) {
@@ -518,7 +572,8 @@ QHash<int, QByteArray> ChangesModel::roleNames() const {
             {CountsShownRole, "countsShown"},
             {ImageUrlRole, "imageUrl"},
             {ImageWidthRole, "imageWidth"},
-            {ImageHeightRole, "imageHeight"}};
+            {ImageHeightRole, "imageHeight"},
+            {TargetRole, "target"}};
 }
 
 QVariant ChangesModel::data(const QModelIndex& index, int role) const {
@@ -615,6 +670,8 @@ QVariant ChangesModel::data(const QModelIndex& index, int role) const {
     case ConflictRole: return conflictName(row.conflict);
     case EmphasisStartRole: return row.emphasisStart;
     case EmphasisLengthRole: return row.emphasisLength;
+    case TargetRole:
+        return m_targetLine > 0 && row.kind != gitdiff::Row::Removed && row.number == m_targetLine && s.path == m_targetPath;
     default: return {};
     }
 }

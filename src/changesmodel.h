@@ -111,6 +111,9 @@ public:
         ImageUrlRole,
         ImageWidthRole,
         ImageHeightRole,
+        // Line rows: the line a Show change from a risk warning asked for
+        // (focusFile with a line), highlighted until the next focus.
+        TargetRole,
     };
 
     explicit ChangesModel(QObject* parent = nullptr);
@@ -177,10 +180,20 @@ public:
     // Shows another worktree: the row clicked in the Changes panel. False, and
     // nothing changes, while review comments wait to be sent.
     Q_INVOKABLE bool retarget(const QString& root, const QString& followedPane);
-    // Switches to This turn following `paneId`, scrolled to `path` when given.
-    Q_INVOKABLE void showTurn(const QString& paneId, const QString& path = {});
+    // Switches to This turn (or `scope`, when it's 1 or 2) following
+    // `paneId`, focused as focusFile when `path` is given. One load, so the
+    // focus lands on the scope asked for.
+    Q_INVOKABLE void showTurn(const QString& paneId, const QString& path = {}, int line = -1, int scope = -1);
     // Expands `path` and scrolls to it, now or when the next load lands.
-    Q_INVOKABLE void focusFile(const QString& path);
+    // `line`, one-based in the file as it is now: reveals and highlights that
+    // diff row (showing all of a capped diff to reach it). 0 is a warning
+    // about the whole file, -1 none. A risk warning's file or line that the
+    // diff doesn't show (stale, gone, or unchanged code) says so in the note
+    // instead of pointing at other code.
+    Q_INVOKABLE void focusFile(const QString& path, int line = -1);
+    // The row focusFile highlights: {path, line}, or {} for none.
+    QString targetPath() const { return m_targetPath; }
+    int targetLine() const { return m_targetLine; }
 
     Q_INVOKABLE void toggleCollapsed(const QString& path);
     Q_INVOKABLE void setViewed(const QString& path, bool viewed);
@@ -247,6 +260,8 @@ signals:
     void noteChanged();
     // Scroll so `row` is at the top (a focused file after a load).
     void scrollRequested(int row);
+    // Bring `row`, a focused line, into the middle of the view.
+    void lineRequested(int row);
     void failed(const QString& title, const QString& message);
     void commentsChanged();
 
@@ -291,6 +306,9 @@ private:
     bool m_active = false;
     bool m_stale = false;
     QString m_focusPath;
+    int m_focusLine = -1;
+    QString m_targetPath;
+    int m_targetLine = 0;
     bool m_scrollToTop = false;  // a new scope starts at the top
 
     QList<changes::Section> m_sections;

@@ -77,6 +77,14 @@ HEADERS += \
     ../src/editor/editortext.h \
     ../src/reviewcomments.h \
     ../src/gitdiff.h \
+    ../src/changes.h \
+    ../src/changesmodel.h \
+    ../src/mergeconflicts.h \
+    ../src/imagepreview.h \
+    ../src/turncoordinator.h \
+    ../src/riskalarm.h \
+    ../src/riskcenter.h \
+    ../src/riskscan.h \
     ../tools/barstatus.h
 
 SOURCES += \
@@ -146,5 +154,13 @@ SOURCES += \
     ../src/reviewcomments.cpp \
     ../src/gitdiff.cpp \
     ../src/gitservice.cpp \
+    ../src/changes.cpp \
+    ../src/changesmodel.cpp \
+    ../src/mergeconflicts.cpp \
+    ../src/imagepreview.cpp \
+    ../src/turncoordinator.cpp \
+    ../src/riskalarm.cpp \
+    ../src/riskcenter.cpp \
+    ../src/riskscan.cpp \
     ../tools/barstatus.cpp
 RESOURCES += ../src/resources.qrc
