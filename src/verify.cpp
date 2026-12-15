@@ -869,6 +869,7 @@ public:
         });
         clock.start();
         p->start(how.program, args);
+        m_pgid = pid_t(p->processId());
         // The command has its copy; with this one closed, the pipe ends when it does.
         if (writeEnd >= 0) ::close(writeEnd);
         m_timer.start(std::chrono::milliseconds(m_runLeftMs));
@@ -883,8 +884,9 @@ public:
         QProcess* p = m_process;
         m_process = nullptr;
         QObject::disconnect(p, nullptr, nullptr, nullptr);
-        const qint64 pid = p->processId();
-        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
+        // Kept from its start: once it has ended, processId() is 0, and what
+        // it left behind would stay.
+        if (const pid_t group = std::exchange(m_pgid, 0); group > 0) ::kill(-group, SIGKILL);
         if (p->state() != QProcess::NotRunning) p->kill();
         QObject::connect(p, &QProcess::finished, p, &QObject::deleteLater);
         if (p->state() == QProcess::NotRunning) p->deleteLater();
@@ -977,6 +979,7 @@ private:
     }
 
     QPointer<QProcess> m_process;
+    pid_t m_pgid = 0;    // its process group, while there may be anything in it
     QTimer m_timer;      // the run's budget, stopped while it waits
     QTimer m_waitTimer;  // the waits' budget, running while it waits
     bool m_timedOut = false;
