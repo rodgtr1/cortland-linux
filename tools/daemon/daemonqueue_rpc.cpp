@@ -1904,7 +1904,7 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
     auto fail = [conn](const QString& e) { conn->reply(qFail(e)); };
 
     if (action == QLatin1String("queue_propose")) {
-        for (const char* k : {"fix_of", "after", "worker", "ready", "title", "done_when", "after_mode"})
+        for (const char* k : {"fix_of", "after", "worker", "ready", "title", "done_when", "after_mode", "paths"})
             if (r.contains(QLatin1String(k)))
                 return fail(QStringLiteral("queue propose takes the plan only (--file plan.md or -): its fields go "
                                            "in its front matter"));

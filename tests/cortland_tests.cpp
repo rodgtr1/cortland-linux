@@ -125,8 +125,11 @@ class FakeQueueModel : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY changed)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
+    Q_PROPERTY(QVariantList proposals READ proposals NOTIFY changed)
 
 public:
+    static inline QVariantList s_proposals;  // proposed plans (queue::proposalPreview)
+    QVariantList proposals() const { return s_proposals; }
     static inline QVariantMap s_view;
     static inline QStringList s_actions;  // each request's action, in order
     static inline QStringList s_order;    // the last reorder's ids
@@ -13629,11 +13632,28 @@ private slots:
             QVERIFY2(said.contains("Both can run.") && said.contains("Can't tell for qdoc3"), qPrintable(said));
             if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(QStringLiteral("%1/drawer-%2.png").arg(shots).arg(width)); }
         }
-        // None: no note.
+        // None: no note. A proposed plan's phases name their planned paths.
         FakeQueueModel::s_overlaps.clear();
+        auto unpropose = qScopeGuard([] { FakeQueueModel::s_proposals.clear(); });
+        queue::Proposal p;
+        p.id = "pabcd";
+        p.text = "---\ntitle: Search sort\nstack: true\n---\n## Sort in the query layer\npaths: [src/search, tests/query_test.cpp]\n"
+                 "Newest first.\n## Sort control\nA menu above the results.\n";
+        QJsonObject preview = *queue::proposalPreview(p);
+        preview["modes"] = queue::handsOffJson();
+        FakeQueueModel::s_proposals = {preview.toVariantMap()};
         QueueHarness h(360);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
         QVERIFY(!h.find("queueOverlapNote")->isVisible());
+        QTRY_VERIFY(h.find("queueProposalPaths:0"));
+        QVERIFY(h.find("queueProposalPaths:0")->property("text").toString().endsWith("src/search, tests/query_test.cpp"));
+        QVERIFY(h.find("queueProposalPaths:0")->property("visible").toBool());
+        QVERIFY(!h.find("queueProposalPaths:1")->property("visible").toBool());
+        if (!shots.isEmpty()) {
+            h.window.resize(360, 1500);
+            QTest::qWait(500);
+            h.window.grabWindow().save(shots + "/proposal-360.png");
+        }
     }
 
     // Stack ready before the branch is on GitHub (ready.pushed false): Open PR
