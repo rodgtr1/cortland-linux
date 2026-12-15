@@ -2799,7 +2799,18 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         // doing. An item with a card of its own carries it on that card.
         const bool unsent = !str(o, "unsent").isEmpty() && r != QLatin1String("done") &&
                             st != QLatin1String("dropped");
-        if (unsent && r != QLatin1String("review") && r != QLatin1String("blocked") && r != QLatin1String("stale")) {
+        const bool waitsOnYou = r == QLatin1String("review") || r == QLatin1String("blocked") ||
+                                r == QLatin1String("stale");
+        // Under agent review: not yours until its verdict lands, so no card
+        // of its own (its track says "Agent reviewing…").
+        const bool reviewing = waitsOnYou && agentReviewing(o);
+        // A question the lead has: not yours (yet), so no card of its own.
+        const bool withLead = waitsOnYou && !reviewing && r == QLatin1String("blocked") &&
+                              !str(o, "lead_asked").isEmpty();
+        if (reviewing) counts[QStringLiteral("reviewing")] = counts.value(QStringLiteral("reviewing")).toInt() + 1;
+        if (withLead) counts[QStringLiteral("with_lead")] = counts.value(QStringLiteral("with_lead")).toInt() + 1;
+        const bool ownCard = waitsOnYou && !reviewing && !withLead;
+        if (unsent && !ownCard) {
             counts[QStringLiteral("unsent")] = counts.value(QStringLiteral("unsent")).toInt() + 1;
             QJsonObject card = station(id);
             card[QStringLiteral("kind")] = QStringLiteral("Unsent");
@@ -2808,18 +2819,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             needs << card;
             continue;
         }
-        if (r != QLatin1String("review") && r != QLatin1String("blocked") && r != QLatin1String("stale")) continue;
-        // Under agent review: not yours until its verdict lands, so no card
-        // (its track says "Agent reviewing…").
-        if (agentReviewing(o)) {
-            counts[QStringLiteral("reviewing")] = counts.value(QStringLiteral("reviewing")).toInt() + 1;
-            continue;
-        }
-        // A question the lead has: not yours (yet), so no card.
-        if (r == QLatin1String("blocked") && !str(o, "lead_asked").isEmpty()) {
-            counts[QStringLiteral("with_lead")] = counts.value(QStringLiteral("with_lead")).toInt() + 1;
-            continue;
-        }
+        if (!ownCard) continue;
         counts[r] = counts.value(r).toInt() + 1;
         QJsonObject card = station(id);
         card[QStringLiteral("kind")] = capitalized(r);
@@ -2931,7 +2931,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     // Then review, blocked, stale; panel order within each.
     for (const char* want : {"review", "blocked", "stale"})
         for (const QJsonValue& v : needs)
-            if (v.toObject().value(QStringLiteral("role")).toString() == QLatin1String(want)) sortedNeeds << v;
+            if (v.toObject().value(QStringLiteral("role")).toString() == QLatin1String(want) &&
+                v.toObject().value(QStringLiteral("kind")).toString() != QLatin1String("Unsent"))
+                sortedNeeds << v;
     // Then Cortland's unsent messages (items otherwise at work or waiting).
     for (const QJsonValue& v : needs)
         if (v.toObject().value(QStringLiteral("kind")).toString() == QLatin1String("Unsent")) sortedNeeds << v;

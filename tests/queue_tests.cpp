@@ -3128,6 +3128,39 @@ private slots:
         }
     }
 
+    // An item with no card of its own (under agent review, or a question
+    // the lead has) still shows its unsent message, once.
+    void panelView_unsentShowsWhileReviewingOrWithLead() {
+        const QString pane = QStringLiteral("11111111-2222-4333-8444-555555555555");
+        QJsonObject reviewing{{"id", "qun4a"}, {"title", "Reviewed"}, {"state", "review"},
+                              {"agent_review", "reviewing"}, {"unsent", "feedback"},
+                              {"unsent_pane", pane}, {"unsent_note", "It may sit unsent in pane 1111's input box."}};
+        QJsonObject withLead{{"id", "qun4b"}, {"title", "Asked"}, {"state", "blocked"},
+                             {"blocked_kind", "question"}, {"reason", "Which?"},
+                             {"lead_asked", "2026-12-10T10:00:00Z"}, {"unsent", "question"},
+                             {"unsent_pane", pane}, {"unsent_note", "It may sit unsent in the lead's input box."}};
+        for (const QJsonObject& it : {reviewing, withLead}) {
+            const QJsonObject view = panelView({it}, {}, 0, QStringLiteral("claude"));
+            const QJsonArray needs = view["needs"].toArray();
+            QVERIFY2(needs.size() == 1, qPrintable(it["id"].toString()));
+            const QJsonObject card = needs.first().toObject();
+            QCOMPARE(card["kind"].toString(), QStringLiteral("Unsent"));
+            QCOMPARE(card["id"].toString(), it["id"].toString());
+            QCOMPARE(card["unsent_pane"].toString(), pane);
+            QCOMPARE(card["meta"].toString(), it["unsent_note"].toString());
+            const QJsonObject counts = view["counts"].toObject();
+            QCOMPARE(counts["unsent"].toInt(), 1);
+            QCOMPARE(counts["review"].toInt(), 0);
+            QCOMPARE(counts["blocked"].toInt(), 0);
+            QCOMPARE(counts["reviewing"].toInt(), it == reviewing ? 1 : 0);
+            QCOMPARE(counts["with_lead"].toInt(), it == withLead ? 1 : 0);
+        }
+        // Both at once: one card each, no duplicates.
+        const QJsonObject view = panelView({reviewing, withLead}, {}, 0, QStringLiteral("claude"));
+        QCOMPARE(view["needs"].toArray().size(), 2);
+        QCOMPARE(view["counts"].toObject()["unsent"].toInt(), 2);
+    }
+
     // The fields round-trip, and a retry starts clean.
     void unsentFieldsRoundTripAndRetryClears() {
         QTemporaryDir dir;
