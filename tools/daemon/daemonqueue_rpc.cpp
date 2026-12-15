@@ -375,6 +375,18 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
     });
 }
 
+QJsonObject DaemonServer::withPublish(const QString& root, QJsonObject integration) const {
+    const auto q = m_queues.constFind(root);
+    if (q == m_queues.cend()) return integration;
+    const auto p = q->publishes.constFind(integration.value(QStringLiteral("unit")).toString());
+    if (p == q->publishes.cend()) return integration;
+    if (p->working) integration[QStringLiteral("publishing")] = true;
+    // Something else was accepted since: that failure says nothing of it.
+    else if (p->commit == integration.value(QStringLiteral("accepted")).toObject().value(QStringLiteral("commit")).toString())
+        integration[QStringLiteral("publish_error")] = p->error;
+    return integration;
+}
+
 void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root,
                                bool agent, const QString& adder, bool restricted) {
     const QString qdir = queue::queueDir(root);
@@ -749,11 +761,29 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                             item[QStringLiteral("screen")] =
                                 headlessvt::readVisible(s->replay.snapshot(), s->lastCols, s->lastRows, 14);
                     }
+                    if (item.contains(QStringLiteral("integration")))
+                        item[QStringLiteral("integration")] =
+                            withPublish(root, item.value(QStringLiteral("integration")).toObject());
                     res[QStringLiteral("item")] = item;
                 } else {
                     QJsonArray items;
                     for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray()) items << withPane(v.toObject());
                     res[QStringLiteral("items")] = items;
+                    // Open PR at work, on each view and on its card's copy of it.
+                    if (!m_queues[root].publishes.isEmpty()) {
+                        QJsonArray views, stacks;
+                        for (const QJsonValue& v : res.value(QStringLiteral("integration")).toArray())
+                            views << withPublish(root, v.toObject());
+                        for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray()) {
+                            QJsonObject so = v.toObject();
+                            if (so.contains(QStringLiteral("integration")))
+                                so[QStringLiteral("integration")] =
+                                    withPublish(root, so.value(QStringLiteral("integration")).toObject());
+                            stacks << so;
+                        }
+                        if (!views.isEmpty()) res[QStringLiteral("integration")] = views;
+                        res[QStringLiteral("stacks")] = stacks;
+                    }
                     if (res.contains(QStringLiteral("proposals"))) {
                         QJsonArray proposals;
                         for (const QJsonValue& v : res.value(QStringLiteral("proposals")).toArray())
@@ -928,6 +958,23 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 return failC(QStringLiteral("Nothing was pushed: the commit to publish changed since the preview (%1 then, "
                                             "%2 now). Preview again.")
                                  .arg(expectCommit.left(7), commit.isEmpty() ? QStringLiteral("none") : commit.left(7)));
+            // One at a time per unit: the same click twice, the card and the
+            // drawer, another window, or a retry after the window stopped
+            // waiting. Checked here, with nothing in between, on the event loop.
+            if (pr) {
+                QueueRunner& run = m_queues[root];
+                if (run.publishes.value(sid).working) {
+                    QJsonObject busy = qFail(QStringLiteral("%1's pull request is already being opened or updated: nothing "
+                                                            "was sent again. Its card says when it's done.")
+                                                 .arg(sid));
+                    busy[QStringLiteral("code")] = QStringLiteral("publishing");
+                    return replyC(busy);
+                }
+                if (!preview) {
+                    run.publishes.insert(sid, {true, commit, {}});
+                    queueChanged(root);
+                }
+            }
             inBackground(
                 this,
                 [root, branch, base, def, owner, pr, title, body, recUrl, recBranch, recPublished, commit, commitOf,
@@ -1016,6 +1063,18 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     QString url;
                     for (const QString& line : create.out.split(QLatin1Char('\n')))
                         if (line.trimmed().startsWith(QLatin1String("https://"))) url = line.trimmed();
+                    // gh stopped for taking too long: GitHub may have made it
+                    // all the same, so it's asked before this is a failure.
+                    if (!create.ok && create.code < 0) {
+                        const Git again = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), branch,
+                                                    QStringLiteral("--json"), QStringLiteral("url,state")});
+                        const QJsonObject made = QJsonDocument::fromJson(again.out.toUtf8()).object();
+                        if (again.ok && made.value(QStringLiteral("state")).toString() == QLatin1String("OPEN")) {
+                            out[QStringLiteral("url")] = made.value(QStringLiteral("url")).toString();
+                            out[QStringLiteral("existing")] = true;
+                            return out;
+                        }
+                    }
                     if (!create.ok || url.isEmpty()) {
                         const QString why = queue::ghFailure(create.err.trimmed().isEmpty() ? create.out : create.err);
                         return {{QStringLiteral("error"), QStringLiteral("gh couldn't create the pull request: %1")
@@ -1025,7 +1084,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     out[QStringLiteral("existing")] = false;
                     return out;
                 },
-                [this, c, root, qdir, sid, isLoose = loose.has_value(), branch, recUrl, preview](const QJsonObject& res) {
+                [this, c, root, qdir, sid, isLoose = loose.has_value(), branch, recUrl, preview, pr, commit](const QJsonObject& res) {
+                    if (pr && !preview) {
+                        // A failure nobody is waiting for any more is kept for the card.
+                        QueueRunner& run = m_queues[root];
+                        run.publishes.remove(sid);
+                        if (const QString e = res.value(QStringLiteral("error")).toString();
+                            !e.isEmpty() && (!c || c->peerGone()))
+                            run.publishes.insert(sid, {false, commit, e});
+                        if (!res.value(QStringLiteral("error")).toString().isEmpty()) queueChanged(root);
+                    }
                     // The PR it opened is kept on the stack (or loose item), with
                     // its head branch on origin and the branch whose commit that
                     // head has: the card says "PR opened" from then on, until a

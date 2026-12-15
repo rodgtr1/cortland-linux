@@ -288,6 +288,8 @@ public:
     // How many git processes the queue has run with this subcommand
     // (rev-list, for-each-ref, …) since the daemon process started.
     static int queueGitRunsForTest(const QString& subcommand);
+    // How long each gh run may take (0: as usual).
+    static void setQueueGhTimeoutForTest(int ms);
 
 signals:
     void idleTimeout();
@@ -554,7 +556,20 @@ private:
         // Running items whose worker's turn ended with background shells
         // still running (Claude Code's footer), by item: queue_list's "shells".
         QHash<QString, int> shells;
+        // Open PR / Push to PR at work, by unit (stack or loose item): never
+        // two at once for one unit, whichever window or click asks. And the
+        // failure of one whose caller was gone before it ended (a window
+        // gives up waiting after a minute), until the next try or accept.
+        struct Publish {
+            bool working = false;
+            QString commit;
+            QString error;
+        };
+        QHash<QString, Publish> publishes;
     };
+    // The unit's integration view (queue_list, queue_show) with `publishing`
+    // or `publish_error` from that.
+    QJsonObject withPublish(const QString& root, QJsonObject integration) const;
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
     void handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,

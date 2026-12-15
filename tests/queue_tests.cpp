@@ -5301,6 +5301,19 @@ private slots:
             QCOMPARE(n["tone"].toString(), QString("blocked"));
         }
         // Done: View PR, nothing remains.
+        // Being published: nothing to click, and it says so. A failure its
+        // caller never heard shows with the try it's about, not once it's there.
+        n = nextStep(view("not_published", "open_pr", {{"publishing", true}}));
+        QCOMPARE(n["action"].toString(), QStringLiteral("publishing"));
+        QCOMPARE(n["label"].toString(), QStringLiteral("Opening PR\u2026"));
+        QVERIFY(!n["enabled"].toBool() && !n["note"].toString().isEmpty() && !n.contains("expect_commit"));
+        n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}, {"publishing", true}}));
+        QCOMPARE(n["label"].toString(), QStringLiteral("Updating PR\u2026"));
+        n = nextStep(view("not_published", "open_pr", {{"publish_error", "rejected"}}));
+        QCOMPARE(n["problem"].toString(), QStringLiteral("The last try failed: rejected"));
+        QVERIFY(n["enabled"].toBool());
+        QVERIFY(!nextStep(view("published", "none", {{"pr", pr}, {"publish_error", "rejected"}})).contains("problem"));
+
         n = nextStep(view("published", "none", {{"pr", pr}, {"outstanding", QJsonArray{}}}));
         QCOMPARE(n["action"].toString(), QString("view_pr"));
         QCOMPARE(n["label"].toString(), QString("View PR"));

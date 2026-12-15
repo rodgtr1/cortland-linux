@@ -3,6 +3,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QLocalSocket>
 #include <QMetaObject>
 #include <QProcess>
 #include <QSignalSpy>
@@ -6775,6 +6776,97 @@ private slots:
         QCOMPARE(outstanding(v), QStringList{QStringLiteral("qlfix")});  // qlone: main has it
 #undef AGREES
         QVERIFY(!rig.read(QStringLiteral("bin/gh.log")).contains("pr create"));
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // Open PR while gh takes its time (docs/queue.md, "One at a time"): a
+    // second one for the same item is refused, not sent; lists say it's being
+    // published; its failure is kept for the card when the window that asked
+    // is gone; and a gh that's stopped after GitHub made the PR finds it.
+    void queueOpenPrOnceAtATime() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto ask = [&](const QJsonObject& more) {
+            QJsonObject o{{"action", "queue_stack_pr"}, {"id", "qslow"}, {"cwd", q.root}};
+            for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
+            return o;
+        };
+        auto listed = [&] {
+            return q.rig.ipc({{"action", "queue_list"}, {"cwd", q.root}})["result"].toObject();
+        };
+        auto integ = [&] { return listed()["integration"].toArray()[0].toObject(); };
+        const QString tree = QString::fromUtf8(q.rig.git({"rev-parse", "main^{tree}"})).trimmed();
+        const QString c = QString::fromUtf8(q.rig.git({"commit-tree", tree, "-p", "main", "-m", "slow"})).trimmed();
+        q.rig.git({"branch", "queue/qslow-x", c});
+        queue::Item it;
+        it.id = "qslow";
+        it.title = "Slow";
+        it.state = queue::State::Done;
+        it.branch = "queue/qslow-x";
+        it.base = "main";
+        it.acceptedBy = "you";
+        it.acceptedCommit = c;
+        QVERIFY(queue::saveItem(q.qdir, it));
+        const QString bin = q.rig.dir.filePath("bin");
+        q.rig.write("bin/gh",
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$1 $2\" >> \"$d/gh.log\"\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') if [ -e \"$d/pr.json\" ]; then cat \"$d/pr.json\"; exit 0; fi; exit 1;;\n"
+                    "  'pr create') n=0; while [ -e \"$d/hold\" ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done\n"
+                    "    if [ -e \"$d/fails\" ]; then echo 'GitHub is down' >&2; exit 1; fi\n"
+                    "    echo '{\"url\":\"https://github.com/o/r/pull/9\",\"number\":9,\"state\":\"OPEN\","
+                    "\"headRefName\":\"queue/qslow-x\",\"baseRefName\":\"main\"}' > \"$d/pr.json\"\n"
+                    "    exec sleep 10;;\n"
+                    "  *) exit 1;;\nesac\n");
+        QFile(bin + "/gh").setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restore = qScopeGuard([&] {
+            qputenv("PATH", oldPath);
+            cortlandd::DaemonServer::setQueueGhTimeoutForTest(0);
+        });
+        const QString origin = q.rig.dir.filePath("origin.git");
+        QProcess::execute("git", {"init", "-q", "--bare", origin});
+        q.rig.git({"remote", "add", "origin", origin});
+        auto creates = [&] { return q.rig.read("bin/gh.log").count("pr create"); };
+
+        q.rig.write("bin/hold", "");
+        QLocalSocket window;
+        window.connectToServer(q.rig.ctrl);
+        QVERIFY(window.waitForConnected(5000));
+        window.write(QJsonDocument(ask({})).toJson(QJsonDocument::Compact) + '\n');
+        QTRY_COMPARE_WITH_TIMEOUT(creates(), 1, 15000);
+        QVERIFY(integ()["publishing"].toBool());
+        for (const QJsonValue& s : listed()["stacks"].toArray())
+            if (s.toObject()["id"].toString() == "qslow") QVERIFY(s.toObject()["integration"].toObject()["publishing"].toBool());
+        for (const QJsonObject& more : {QJsonObject{}, QJsonObject{{"preview", true}}}) {
+            const QJsonObject again = q.rig.ipc(ask(more));
+            QVERIFY(!again["ok"].toBool());
+            QCOMPARE(again["code"].toString(), QString("publishing"));
+            QVERIFY2(again["error"].toString().contains("nothing was sent again"), qPrintable(again["error"].toString()));
+        }
+        QCOMPARE(creates(), 1);
+
+        // The window gives up, then it fails: kept for the card.
+        window.abort();
+        q.rig.write("bin/fails", "");
+        QFile::remove(bin + "/hold");
+        QTRY_VERIFY_WITH_TIMEOUT(!integ()["publishing"].toBool(), 15000);
+        QCOMPARE(integ()["publish_error"].toString(), QString("gh couldn't create the pull request: GitHub is down"));
+        QCOMPARE(creates(), 1);
+
+        // The next try: GitHub makes the PR and gh never says so. Found, not failed.
+        QFile::remove(bin + "/fails");
+        cortlandd::DaemonServer::setQueueGhTimeoutForTest(1500);
+        const QJsonObject pr = q.rig.ipc(ask({{"expect_commit", c}, {"expect_base", "main"}}));
+        QVERIFY2(pr["ok"].toBool(), qPrintable(pr["error"].toString()));
+        QCOMPARE(pr["result"].toObject()["url"].toString(), QString("https://github.com/o/r/pull/9"));
+        QVERIFY(pr["result"].toObject()["existing"].toBool());
+        QCOMPARE(creates(), 2);
+        QVERIFY(!integ().contains("publish_error"));
+        QVERIFY(!integ().contains("publishing"));
+        QCOMPARE(queue::loadItem(q.qdir, "qslow")->prUrl, QString("https://github.com/o/r/pull/9"));
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 

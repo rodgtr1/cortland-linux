@@ -124,6 +124,7 @@ class FakeQueueModel : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY changed)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
+    Q_PROPERTY(bool held MEMBER m_held NOTIFY heldChanged)
 
 public:
     static inline QVariantMap s_view;
@@ -163,7 +164,14 @@ public:
 
     static inline int s_remoteRefreshes = 0;  // refreshRemote() calls
     Q_INVOKABLE void refresh() {}
-    Q_INVOKABLE void refreshRemote() { ++s_remoteRefreshes; }
+    // Both answer at once, as a refresh that brought the same view.
+    Q_INVOKABLE void refreshRemote(const QJSValue& callback = QJSValue()) {
+        ++s_remoteRefreshes;
+        whenCurrent(callback);
+    }
+    Q_INVOKABLE void whenCurrent(const QJSValue& callback) {
+        if (QJSValue cb = callback; cb.isCallable()) cb.call({QJSValue(true)});
+    }
     Q_INVOKABLE QVariantMap nextStep(const QVariantMap& integration) const {
         return queue::nextStep(QJsonObject::fromVariantMap(integration), s_gh).toVariantMap();
     }
@@ -189,8 +197,10 @@ public:
 
 signals:
     void changed();
+    void heldChanged();
 
 private:
+    bool m_held = false;
     QString m_directory;
     QString m_paneId;
     bool m_active = false;
@@ -13601,11 +13611,12 @@ private slots:
         FakeQueueModel::s_requestOk = true;
         FakeQueueModel::s_result = {{"url", "https://github.com/o/r/pull/8"}, {"existing", false},
                                     {"branch", "queue/qb-grammar"}, {"base", "main"}};
-        h.view->setProperty("openingPr", "sstak");  // while it works
-        QCOMPARE(open->property("text").toString(), QString("Opening PR\u2026"));
-        QVERIFY(!open->isEnabled());
-        h.view->setProperty("openingPr", "");
+        FakeQueueModel::s_defer = true;  // while it works
         h.tap(open);
+        QTRY_COMPARE(open->property("text").toString(), QString("Opening PR\u2026"));
+        QVERIFY(!open->isEnabled());
+        FakeQueueModel::s_defer = false;
+        FakeQueueModel::flush();
         QTRY_COMPARE(catcher.urls.size(), 1);
         QCOMPARE(catcher.urls.first().toString(), QString("https://github.com/o/r/pull/8"));
         QCOMPARE(FakeQueueModel::s_requests.last().toMap(), (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}}));
