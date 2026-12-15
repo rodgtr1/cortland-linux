@@ -50,6 +50,7 @@
 #include "gitwatch.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
+#include "ptyprocess.h"
 #include "remotemux.h"
 #include "shellintegration.h"
 #include "remoteinstaller.h"
@@ -11428,7 +11429,7 @@ private slots:
                 QVERIFY2(it.leadNote.contains(QStringLiteral("couldn't confirm the question to the lead was sent")),
                          qPrintable(it.leadNote));
                 QVERIFY2(it.unsentNote.contains(QStringLiteral("input box")), qPrintable(it.unsentNote));
-                QVERIFY(m.r.needsYou(id));
+                QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(id), 5000);  // the event follows the saved item
                 QCOMPARE(m.raw(QStringLiteral("lead")).count('\r'), 1);  // one Enter, never another
                 QCOMPARE(m.r.show(id).value(QStringLiteral("unsent_pane")).toString(), lead);
                 // Not from an agent's pane; from you, it clears.
@@ -13560,6 +13561,26 @@ private slots:
         QCOMPARE(f.readAll(), before);
         QVERIFY(!QFileInfo::exists(agytrust::ledgerPath()));
         DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // A pane's folder is its own from the moment it starts: until the forked
+    // child has changed into it, /proc still shows this process's folder,
+    // which a split's reply must not give as the new pane's.
+    void ptyFolderIsItsOwnFromTheStart() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString start = QFileInfo(dir.path()).canonicalFilePath();
+        QVERIFY(QDir(start).mkdir(QStringLiteral("sub")));
+        for (int i = 0; i < 50; ++i) {
+            Pty pty;
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("read x; cd sub; read x")},
+                              start, {}, 80, 24, 0, 0));
+            QCOMPARE(pty.foregroundWorkingDirectory(), start);
+            if (i > 0) continue;
+            // And live after that: it follows the program's own cd.
+            pty.write("\n");
+            QTRY_COMPARE_WITH_TIMEOUT(pty.foregroundWorkingDirectory(), start + QStringLiteral("/sub"), 5000);
+        }
     }
 
     // The queue's spawns beside a worker pin the repository its worktree is
