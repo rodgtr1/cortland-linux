@@ -1,6 +1,7 @@
 #pragma once
 
 #include "daemonprotocol.h"
+#include "headlessvt.h"
 #include "proof.h"
 #include "panenames.h"
 #include "queue.h"
@@ -134,6 +135,8 @@ struct DaemonSession {
     // than over the socket, and only cortlandd's state reaches agent_list,
     // agent_summary and pane_list.
     StreamScanner scanner;
+    // Whether the program asked for bracketed paste, for pane_run.
+    headlessvt::BracketedPasteTracker pasteMode;
     ReplayBuffer replay;
     QList<PtyAttachment> attachments;
     QString sizeOwnerWindowToken;

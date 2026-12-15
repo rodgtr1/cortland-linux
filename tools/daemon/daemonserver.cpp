@@ -835,7 +835,10 @@ bool DaemonServer::takeoverAndListen() {
         session->exitedAtMs = st.exitedAtMs;
         session->initialPid = st.initialPid > 0 ? st.initialPid : st.pid;
         session->handoffSizeOwnerToken = st.sizeOwnerWindowToken;
-        if (!st.replayData.isEmpty()) session->replay.append(st.replayData);
+        if (!st.replayData.isEmpty()) {
+            session->replay.append(st.replayData);
+            session->pasteMode.feed(st.replayData);
+        }
         session->totalOutputBytes = std::max<quint64>(st.totalOutputBytes, quint64(st.replayData.size()));
 
         if (!st.exited && st.masterFd >= 0 && st.pid > 0) {
@@ -1708,6 +1711,7 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s || data.isEmpty()) return;
     s->replay.append(data);
+    s->pasteMode.feed(data);
     s->totalOutputBytes += quint64(data.size());
     s->lastOutputMs = QDateTime::currentMSecsSinceEpoch();
     for (const StreamScanner::Event& ev : s->scanner.feed(data)) {

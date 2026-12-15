@@ -633,7 +633,11 @@ The CLI sends everything after the pane id joined with single spaces.
 
 The fields are the same as `pane_send_text`. Behavior:
 
-1. Write `text` to the pty.
+1. Write `text` to the pty as a paste: wrapped in `ESC[200~` … `ESC[201~`
+   when the program has turned on bracketed paste (DECSET 2004), as a
+   clipboard paste would be. Codex reads fast unbracketed keystrokes as a
+   paste whose end it can't see, and turns the Enter after them into a
+   newline in its composer instead of sending.
 2. **After 150 ms**, write `"\r"` (the `enter` key) as a separate write. TUIs
    such as Claude Code and Codex treat a burst of input as a paste and would
    swallow a carriage return inside it.
@@ -1758,7 +1762,7 @@ telemetry, and the edit gate working without changes:
 - [ ] `pane_list` and `pane_current` (`pane_id` optional, defaulting to the focused pane), returning PaneInfo exactly as in §9.2 with lowercase UUIDs and the `{"ok":true,"result":{…}}` envelope.
 - [ ] `pane_split` with `direction` required (`right`/`horizontal`/`down`/`vertical`), `cwd`, `command` argv, `focus` (default true), and `worktree` (§3.12). Enforce the pane limit and return the new PaneInfo.
 - [ ] `pane_focus` and `pane_close`, including the refusal to close the last pane.
-- [ ] `pane_send_text` (raw), `pane_run` (text, then 150 ms, then `\r`, then reply), and `pane_send_key` (the key table in §3.17, which depends on DECCKM).
+- [ ] `pane_send_text` (raw), `pane_run` (text as a paste, bracketed under DECSET 2004, then 150 ms, then `\r`, then reply), and `pane_send_key` (the key table in §3.17, which depends on DECCKM).
 - [ ] `pane_read`: `visible` is the bottom 12 rows; `recent` uses the `generation:total` cursor and `truncated`; `format:"json"` returns command records (§10).
 - [ ] `wait_agent_status` (targets are `idle`/`working`/`ready`/`done`; resolve right away if already there) and `wait_output` (resolve right away if already present). A timeout gives `ok:true, matched:false`; a closed pane gives `ok:false "Pane closed while waiting"`. `timeout_ms` defaults to 30000 within `1…3600000`.
 - [ ] `new_tab` (drop an invalid `cwd` silently; tab cap of 20).
