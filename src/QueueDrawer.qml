@@ -189,7 +189,8 @@ Rectangle {
     function afterOf() {
         const ids = it.after || []
         if (ids.length === 0) return qsTr("nothing")
-        return ids.map(id => { const x = v.itemById(id); return x ? x.title : id }).join(", ")
+        const names = ids.map(id => { const x = v.itemById(id); return x ? x.title : id }).join(", ")
+        return it.after_mode === "merged" ? qsTr("%1 (once merged)").arg(names) : names
     }
     function baseText() {
         if (it.base) return it.base
@@ -385,6 +386,12 @@ Rectangle {
                 Field { label: qsTr("Branch"); value: drawer.it.branch || qsTr("made at start") }
                 Field { label: qsTr("Base"); value: drawer.baseText() }
                 Field { label: qsTr("After"); value: drawer.afterOf(); mono: false }
+                // The whole reason: its row in the panel has room for the start of it.
+                Field {
+                    objectName: "queueDrawerWaits"
+                    visible: drawer.state_ === "ready" && !!drawer.it.waiting
+                    label: qsTr("Waits"); value: drawer.it.waiting || ""; mono: false
+                }
                 Field {
                     visible: !!drawer.it.behind_text && drawer.it.behind > 0
                     label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false

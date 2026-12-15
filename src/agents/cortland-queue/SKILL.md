@@ -176,6 +176,7 @@ worker: claude --model sonnet   # who does it (suggested; the person picks in th
 review_by: claude --model opus  # who reviews it once checks pass (suggested; default: another model)
 after: [q7k2m]       # start on top of this unfinished item instead of main
 after_mode: checks   # start once what it's after passes its checks (default: once accepted)
+                     # or merged: once the default branch has its accepted commit, starting from there
 done_when: "…"       # when not "the checks pass" (verify)
 timeout: 2h          # the worker is stopped after this, and the item goes to review
 budget_usd: 10       # likewise once its cost crosses this
@@ -184,7 +185,10 @@ sandbox: false       # only when it truly needs the host (sandboxed is the defau
 ```
 
 The hands-off choice sets `review` and `after_mode` for every phase, and the person
-makes it in the preview: write your recommendation in your message, not in the file.
+makes it in the preview: write your recommendation in your message, not in the file. Only
+`after_mode: merged` stays as the plan has it: use it for work that must start from the
+merged result of another stack or item, under the first phase's heading (as a default it
+would make every phase wait for the one before to be merged).
 
 A stack is one file with `stack: true` and one `##` section per phase; each phase
 builds on the one before it, and `after:` at the top applies to the first. A phase can

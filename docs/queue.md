@@ -41,7 +41,7 @@ title: Sort search results by updated_at
 state: ready            # see States
 worker: claude --model opus
 after: [q7k2m]          # optional: items this builds on
-after_mode: accept      # accept (default) | checks
+after_mode: accept      # accept (default) | checks | merged
 stack: s9qd2            # set when the item belongs to a stack
 done_when: verify       # default; or a sentence the worker reports against
 timeout: 2h             # phase 4
@@ -219,6 +219,8 @@ cortland-ctl queue propose --file plan.md     # or - for stdin; one item or stac
     `after_mode: accept`; you review the stack on its Stack ready card.
   - *Overnight* (`overnight`): `review: accept`, `after_mode: checks`, and
     every phase marked ready on Add; start the runner and come back.
+  A phase the plan has at `after_mode: merged` keeps it in every mode (its
+  preview says so); only an explicit `--after-mode` changes it.
   The preselected one is `signoff` when `[queue] review = "accept"`, else
   `check`. The review mode can still be changed after picking one.
 - **Add** turns the proposal into items exactly as `queue add` from the
@@ -234,7 +236,7 @@ cortland-ctl queue propose --file plan.md     # or - for stdin; one item or stac
 
 From the terminal, the same as the panel's buttons: `cortland-ctl queue
 proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by
-cmd] [--review mode] [--after-mode accept|checks] [--unsandboxed]`, `queue
+cmd] [--review mode] [--after-mode accept|checks|merged] [--unsandboxed]`, `queue
 proposal change <p…> [text]`, `queue proposal discard <p…>` (not from agent
 panes). Without `--worker` / `--review-by`, it takes the plan's suggestion
 when it's one of Cortland's choices (as the panel preselects it), else
@@ -255,8 +257,12 @@ things: when it starts, and what branch it starts from.
   Use this for chains that should keep moving with nobody around (overnight).
   The risk is that more bugs get found after something is already built on
   top (see "When a phase surfaces a bug").
+- `merged` (opt in): once every item it's after is accepted **and** the
+  default branch has that accepted commit. It never stacks: it starts from
+  the default branch, at the commit that was checked. See "Waiting for the
+  merge".
 
-**What it starts from** (the `base`):
+**What it starts from** (the `base`), in `accept` and `checks` mode:
 - All dependencies merged into the default branch: start from the default
   branch head.
 - Exactly one dependency unmerged: start from that item's branch (stacking).
@@ -264,6 +270,36 @@ things: when it starts, and what branch it starts from.
 - Two or more unmerged: the item waits, with "merge q… or q… first" in the
   panel. Combining branches automatically would mean resolving conflicts
   with nobody watching, so v1 doesn't do it.
+
+**Waiting for the merge** (`after_mode: merged`, `queue::landing`). What
+counts is the commit you accepted (`accepted_commit`), never a branch's name
+or its latest commit, and *your* copy of the default branch, as that's what
+the worker starts from. One of two proofs, for every item it's after:
+- the default branch contains the accepted commit (a merge or fast-forward);
+- for a squash or rebase merge, which leaves no ancestry: the PR recorded for
+  its stack (or loose item) was merged into the default branch, its head had
+  the accepted commit when it merged, and the default branch contains the
+  commit GitHub says merged it.
+
+Without proof it waits, and says why: the PR is open, closed, merged into
+another branch or merged at an earlier commit; GitHub couldn't be asked; no
+accepted commit is recorded; or it's merged on origin and you haven't pulled.
+Squashed by hand, with no PR opened from Cortland, there's no proof: take the
+item out of `after`, or change its `after_mode`. Cortland never fetches or
+pulls for this. While the runner is on it looks at your default branch every
+10 seconds or so, and asks GitHub about the PR at most every 2 minutes.
+
+Use it for work that comes after *another* stack or loose item. Between two
+phases of one stack it works only if you merge the first phase yourself:
+Stack ready, and its Open PR, wait for every phase. In a stack plan, put
+`after_mode: merged` under the first phase's heading, not at the top, where
+it would be every phase's.
+
+**Why a ready item waits** is on its station and in its drawer (**Waits**),
+and in `cortland-ctl queue show` and `queue list` (`waiting`). What won't
+clear by itself comes first: every item in `after` that's missing or was
+dropped, then a cycle, written out (`qa → qb → qa`). Otherwise it's what it
+waits for; in `merged` mode, each item not merged yet with its reason.
 
 **Handoff:** the worker's brief names each dependency (id, title, file path)
 and says to read its spec and report first, so it knows what already exists.
@@ -1377,11 +1413,11 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
 ## cortland-ctl
 
 ```
-cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks]
+cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks|merged]
                                                   [--worker CMD] [--ready] [--fix-of q…]
 cortland-ctl queue propose <plan> | --file plan.md   # a plan for you to preview and add (agents' panes too)
 cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worker CMD] [--review-by CMD]
-                                [--review R] [--after-mode accept|checks] [--unsandboxed]   (yours)
+                                [--review R] [--after-mode accept|checks|merged] [--unsandboxed]   (yours)
 cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--refresh] [--json]
 cortland-ctl queue show <id> [--refresh]

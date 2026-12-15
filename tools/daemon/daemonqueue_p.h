@@ -169,6 +169,15 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
 // Off the event loop: look these up now and keep the answers. True when
 // what's known changed (an answer, or whether it could be had).
 bool integrationLookUp(const QString& root, const IntegrationLookups& what, IntegrationCache& cache);
+// Off the event loop: queue::depsMet's `landed` for after_mode: merged items
+// (queue::landing), from git and what `cache` knows of GitHub, each item's
+// answer worked out once. `target` is the default branch's commit
+// (branchCommit). A PR whose answer is due goes to `next`, or with `refresh`
+// is asked about now. What it's given must outlive it.
+queue::Landed landedCheck(const QString& root, const QList<queue::Item>& items, const QString& def, const QString& target,
+                          IntegrationCache& cache, bool refresh, IntegrationLookups* next);
+// The commit of a full ref name ("refs/heads/main"); empty when there's none.
+QString branchCommit(const QString& root, const QString& ref);
 void queueTrust(const QString& root, const queue::Item& item);
 
 }  // namespace daemonqueue

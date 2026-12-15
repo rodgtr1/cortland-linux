@@ -13871,6 +13871,154 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!q.status().value(QStringLiteral("why")).toString().contains(QStringLiteral("of 2")), 5000);
     }
 
+    // after_mode: merged (docs/queue.md, "Waiting for the merge"), through
+    // the runner: unrelated work runs, an accepted item isn't enough, nor is
+    // a PR squashed at an earlier commit or one merged but not pulled; the
+    // right merge starts each item once, from the commit that has the work.
+    void queueMergedModeWaitsForTheAcceptedCommit() {
+        QueueTabRig q;
+        wire(q.rig);
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\n[ \"$1 $2\" = 'pr view' ] && cat \"$d/pr$(basename \"$3\").json\"\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        QVERIFY(q.ready("max_running = 5\n"));
+
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto commitOn = [&](const QStringList& parents, const QString& msg) {
+            QStringList args{QStringLiteral("commit-tree"), sha(QStringLiteral("main^{tree}"))};
+            for (const QString& p : parents) args << QStringLiteral("-p") << p;
+            return QString::fromUtf8(q.rig.git(args << QStringLiteral("-m") << msg)).trimmed();
+        };
+        auto moveMain = [&](const QString& c) { q.rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/main"), c}); };
+        auto done = [&](const QString& id, const QString& commit, const QString& prUrl) {
+            q.rig.git({QStringLiteral("branch"), QStringLiteral("queue/") + id, commit});
+            queue::Item it;
+            it.id = id;
+            it.title = id;
+            it.state = queue::State::Done;
+            it.branch = QStringLiteral("queue/") + id;
+            it.base = QStringLiteral("main");
+            it.acceptedCommit = commit;
+            it.prUrl = prUrl;
+            return queue::saveItem(q.qdir, it);
+        };
+        auto after = [&](const QString& id, const QStringList& deps) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item ") + id;
+            it.state = queue::State::Ready;
+            it.after = deps;
+            it.afterMode = queue::AfterMode::Merged;
+            return queue::saveItem(q.qdir, it);
+        };
+        auto waits = [&](const QString& id, bool refresh = false) {
+            QJsonObject r{{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("cwd"), q.root}, {QStringLiteral("id"), id}};
+            if (refresh) r[QStringLiteral("refresh")] = true;
+            return q.rig.ipc(r).value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject()
+                .value(QStringLiteral("waiting")).toString();
+        };
+        auto pr = [&](const QString& head, const QString& mergeCommit) {
+            q.rig.write(QStringLiteral("bin/pr7.json"),
+                        QJsonDocument(QJsonObject{{QStringLiteral("url"), QStringLiteral("https://github.com/o/r/pull/7")},
+                                                  {QStringLiteral("number"), 7}, {QStringLiteral("state"), QStringLiteral("MERGED")},
+                                                  {QStringLiteral("headRefOid"), head}, {QStringLiteral("baseRefName"), QStringLiteral("main")},
+                                                  {QStringLiteral("mergeCommit"), QJsonObject{{QStringLiteral("oid"), mergeCommit}}}})
+                            .toJson());
+        };
+
+        const QString m0 = sha(QStringLiteral("main"));
+        const QString a1 = commitOn({m0}, QStringLiteral("a, first")), a2 = commitOn({a1}, QStringLiteral("a, accepted"));
+        const QString b1 = commitOn({m0}, QStringLiteral("b, first")), b2 = commitOn({b1}, QStringLiteral("b, accepted"));
+        QVERIFY(done(QStringLiteral("qmrga"), a2, {}));
+        QVERIFY(done(QStringLiteral("qmrgb"), b2, QStringLiteral("https://github.com/o/r/pull/7")));
+        pr(b1, m0);  // squashed before the accepted commit was on it
+        QVERIFY(after(QStringLiteral("qmwaa"), {QStringLiteral("qmrga")}));
+        QVERIFY(after(QStringLiteral("qmwab"), {QStringLiteral("qmrga"), QStringLiteral("qmrgb")}));
+        QVERIFY(after(QStringLiteral("qmwac"), {QStringLiteral("qgone"), QStringLiteral("qmrga")}));
+        q.add(QStringLiteral("qtabb"));  // unrelated
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty(), 15000);
+        QCOMPARE(waits(QStringLiteral("qmwaa")), QStringLiteral("waits for qmrga (accepted %1) to be merged into main").arg(a2.left(7)));
+        QCOMPARE(waits(QStringLiteral("qmwac")), QStringLiteral("qgone not found"));
+        const QString wrong = waits(QStringLiteral("qmwab"), true);
+        QVERIFY2(wrong.contains(QStringLiteral("qmrga (accepted")) &&
+                     wrong.endsWith(QStringLiteral("PR #7 was merged at %1, without it").arg(b1.left(7))),
+                 qPrintable(wrong));
+
+        // The wrong revision of qmrga on main: the clock looks, nothing starts.
+        const QString m1 = commitOn({m0, a1}, QStringLiteral("merge a, first"));
+        moveMain(m1);
+        QTest::qWait(16000);
+        QCOMPARE(q.splits().size(), 1);
+        // The accepted one: qmwaa starts by itself, from that commit.
+        const QString m2 = commitOn({m1, a2}, QStringLiteral("merge a"));
+        moveMain(m2);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qmwaa")).isEmpty(), 25000);
+        {
+            const queue::Item it = *queue::loadItem(q.qdir, QStringLiteral("qmwaa"));
+            QCOMPARE(it.base, QStringLiteral("main"));
+            QCOMPARE(it.baseCommit, m2);
+            QCOMPARE(sha(it.branch), m2);
+        }
+        QVERIFY(q.taskOf(QStringLiteral("qmwab")).isEmpty());
+
+        // qmrgb's PR squashed with the accepted commit, but not pulled yet.
+        const QString squash = commitOn({m2}, QStringLiteral("b (#7)"));
+        pr(b2, squash);
+        QCOMPARE(waits(QStringLiteral("qmwab"), true),
+                 QStringLiteral("qmrgb (accepted %1) is merged (PR #7), not in your main yet: pull main").arg(b2.left(7)));
+        QVERIFY(q.taskOf(QStringLiteral("qmwab")).isEmpty());
+        moveMain(squash);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qmwab")).isEmpty(), 25000);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qmwab"))->baseCommit, squash);
+
+        // Once each: more merges and ticks start nothing again.
+        const QString first = q.taskOf(QStringLiteral("qmwaa")), second = q.taskOf(QStringLiteral("qmwab"));
+        moveMain(commitOn({squash}, QStringLiteral("more")));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTest::qWait(16000);
+        QCOMPARE(q.splits().size(), 3);
+        QCOMPARE(q.taskOf(QStringLiteral("qmwaa")), first);
+        QCOMPARE(q.taskOf(QStringLiteral("qmwab")), second);
+        QVERIFY(q.taskOf(QStringLiteral("qmwac")).isEmpty());
+    }
+
+    // A plan's after_mode: merged outlives how hands-off it's added (the
+    // panel always sends a mode); the other phases take the mode's, and an
+    // after_mode of its own in the request wins over both.
+    void queueProposalKeepsMergedMode() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto add = [&](const QString& id, const QJsonObject& more) {
+            queue::Proposal p;
+            p.id = id;
+            p.text = QStringLiteral("---\ntitle: P\nstack: true\ndone_when: It sorts.\n---\n## One\nafter_mode: merged\nA.\n## Two\nB.\n");
+            p.created = QStringLiteral("2026-12-15T07:00:00Z");
+            QString modes;
+            if (!queue::saveProposal(q.qdir, p)) return modes;
+            QJsonObject r{{QStringLiteral("action"), QStringLiteral("queue_proposal_add")}, {QStringLiteral("cwd"), q.root},
+                          {QStringLiteral("id"), id}};
+            for (auto i = more.begin(); i != more.end(); ++i) r[i.key()] = i.value();
+            const QJsonObject res = q.rig.ipc(r);
+            if (!res.value(QStringLiteral("ok")).toBool()) return res.value(QStringLiteral("error")).toString();
+            for (const QJsonValue& v : res.value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray())
+                modes += queue::afterModeName(queue::loadItem(q.qdir, v.toString())->afterMode) + QLatin1Char(' ');
+            return modes.trimmed();
+        };
+        const QString mode = QStringLiteral("mode"), afterMode = QStringLiteral("after_mode");
+        QCOMPARE(add(QStringLiteral("pabcd"), {{mode, QStringLiteral("check")}}), QStringLiteral("merged accept"));
+        QCOMPARE(add(QStringLiteral("pabce"), {{mode, QStringLiteral("overnight")}}), QStringLiteral("merged checks"));
+        QCOMPARE(add(QStringLiteral("pabcf"), {{mode, QStringLiteral("check")}, {afterMode, QStringLiteral("accept")}}),
+                 QStringLiteral("accept accept"));
+        QCOMPARE(add(QStringLiteral("pabcg"), {{afterMode, QStringLiteral("soon")}}),
+                 QStringLiteral("after_mode is accept, checks or merged"));
+    }
+
     // (c) You close the queue's tab: the next worker opens a fresh one, and
     // queue_status names no closed pane.
     void queueClosedTabIsReopened() {

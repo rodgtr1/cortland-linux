@@ -392,6 +392,15 @@ Rectangle {
                     color: qv.cSub
                     font.pixelSize: qv.px(12)
                 }
+                Text {
+                    objectName: "queueProposalMerged"
+                    visible: phase.modelData.after_mode === "merged"
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Starts once what it's after is merged, whichever way you choose below.")
+                    color: qv.cSub
+                    font.pixelSize: qv.px(12)
+                }
                 Grid {
                     width: parent.width
                     columns: qv.narrow ? 1 : 2

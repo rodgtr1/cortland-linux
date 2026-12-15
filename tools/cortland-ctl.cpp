@@ -857,17 +857,19 @@ QJsonObject makeRequest(const QStringList& args) {
                       ask, report and wait work the same), --pane overrides [tasks] headless_workers
   task status [task] | task note <task> <text> | task accept <worker> [message]
   task close <worker> [--force] | task done <task> [--summary text] [--force]
-  queue add <spec | -> | --file spec.md [--title t] [--after q…[,q…]] [--after-mode accept|checks]
+  queue add <spec | -> | --file spec.md [--title t] [--after q…[,q…]] [--after-mode accept|checks|merged]
             [--worker command] [--done-when text] [--ready] [--fix-of q…]
                       add an item (experimental, [queue] enabled) to this repository's queue as a
                       draft (--ready: ready to start; never from an agent's pane); a --file with
-                      stack: true and one "## " section per phase adds a stack
+                      stack: true and one "## " section per phase adds a stack;
+                      --after-mode: start once what it's after is accepted (the default), has passed
+                      its checks, or is merged: the default branch has its accepted commit
   queue propose <plan | -> | --file plan.md
                       propose a plan (one item, or stack: true) for the person to preview in the queue
                       panel: they choose workers, reviewers and how hands-off, then Add it; prints its id
                       (p…). Nothing is added until they do; a newer proposal from this pane replaces it
   queue proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by cmd]
-                     [--review mode] [--after-mode accept|checks] [--unsandboxed] [--ready]
+                     [--review mode] [--after-mode accept|checks|merged] [--unsandboxed] [--ready]
   queue proposal change <p…> [what to change] | queue proposal discard <p…>
                       yours, as the panel's Add, Change and Discard
   queue list [--state S] [--stack s…] [--refresh] [--json] | queue show <id> [--refresh]

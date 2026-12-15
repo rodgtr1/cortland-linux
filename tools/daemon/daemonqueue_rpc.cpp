@@ -465,11 +465,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                                                      QStringLiteral("--is-ancestor"), b, def}).ok);
                     return mergedCache.value(b);
                 };
-                const queue::Pick pick = queue::pickNext(items, max, isMerged, def, waitingChecks);
+                IntegrationLookups next;  // what to look up next, for the reply to start (cortlandd's own key)
+                const bool merges = std::any_of(items.cbegin(), items.cend(), queue::waitsForMerge);
+                const queue::Landed landed =
+                    landedCheck(root, items, def, merges ? branchCommit(root, QStringLiteral("refs/heads/") + def) : QString(),
+                                *cache, refresh, &next);
+                const queue::Pick pick = queue::pickNext(items, max, isMerged, def, waitingChecks, landed);
                 // Every ready item's own wait (pick-next stops at the first it
                 // starts), and whether it would start now, slots aside: what a
                 // paused runner holds back.
-                const QHash<QString, QString> held = queue::readyButWaiting(items, isMerged, def);
+                const QHash<QString, QString> held = queue::readyButWaiting(items, isMerged, def, landed);
                 auto annotate = [&](QJsonObject& o, const queue::Item& it) {
                     // Whether its worker could be resumed, as far as the item
                     // and its worktree say; whether it's gone, cortlandd adds.
@@ -478,7 +483,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                             queue::resumeBlocker(it, !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir());
                     const QString why = it.state == queue::State::Checking
                                             ? checkWaits.value(it.id)
-                                            : pick.waiting.value(it.id, held.value(it.id));
+                                            : held.value(it.id, pick.waiting.value(it.id));
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
                     if (it.state == queue::State::Ready && !held.contains(it.id)) o[QStringLiteral("startable")] = true;
                     // Move to draft, as far as the item says; cortlandd adds
@@ -486,8 +491,6 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (it.state == queue::State::Ready)
                         o[QStringLiteral("_unready_blocker")] = queue::unreadyBlocker(it);
                 };
-                // What to look up next, for the reply to start (cortlandd's own key).
-                IntegrationLookups next;
                 auto withLookups = [&next](QJsonObject res) {
                     if (!next.empty())
                         res[QStringLiteral("_lookups")] = QJsonObject{
@@ -1645,9 +1648,9 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     for (const QString& a : after)
         if (!queue::isItemId(a) || !QFileInfo::exists(queue::itemPath(qdir, a)))
             return qFail(QStringLiteral("No queue item %1 to come after").arg(a));
-    const QString afterMode = r.value(QStringLiteral("after_mode")).toString();
-    if (!afterMode.isEmpty() && afterMode != QLatin1String("accept") && afterMode != QLatin1String("checks"))
-        return qFail(QStringLiteral("--after-mode is accept or checks"));
+    const QString afterModeText = r.value(QStringLiteral("after_mode")).toString();
+    const std::optional<queue::AfterMode> afterMode = queue::afterModeFromName(afterModeText);
+    if (!afterModeText.isEmpty() && !afterMode) return qFail(QStringLiteral("--after-mode is accept, checks or merged"));
     // From an agent's pane, nothing may widen what runs (queue::limitAgentItem):
     // what was dropped goes in the reply's note.
     QStringList limited;
@@ -1662,8 +1665,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
             for (const QString& k : dropped)
                 if (!limited.contains(k)) limited << k;
         }
-        if (!afterMode.isEmpty())
-            it.afterMode = afterMode == QLatin1String("checks") ? queue::AfterMode::Checks : queue::AfterMode::Accept;
+        if (afterMode) it.afterMode = *afterMode;
         // The person's choices from a proposal's preview, on what the agent may set.
         if (as.person) as.person(it, index);
         if (first)
@@ -1935,7 +1937,8 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
 
     // The person's choices. A hands-off mode sets review, after_mode and
     // whether every phase is marked ready; review and after_mode given on
-    // their own win over it.
+    // their own win over it. A phase the plan has waiting for a merge keeps
+    // that whatever the mode: it's where the work starts, not how hands-off.
     std::optional<queue::HandsOff> mode;
     if (const QString m = r.value(QStringLiteral("mode")).toString(); !m.isEmpty()) {
         mode = queue::handsOffMode(m);
@@ -1948,9 +1951,8 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
     }
     std::optional<queue::AfterMode> afterMode = mode ? std::optional(mode->afterMode) : std::nullopt;
     if (r.contains(QStringLiteral("after_mode"))) {
-        const QString a = r.value(QStringLiteral("after_mode")).toString();
-        if (a != QLatin1String("accept") && a != QLatin1String("checks")) return fail(QStringLiteral("after_mode is accept or checks"));
-        afterMode = a == QLatin1String("checks") ? queue::AfterMode::Checks : queue::AfterMode::Accept;
+        afterMode = queue::afterModeFromName(r.value(QStringLiteral("after_mode")).toString());
+        if (!afterMode) return fail(QStringLiteral("after_mode is accept, checks or merged"));
     }
     const bool sandbox = r.value(QStringLiteral("sandbox")).toBool(true);
     const bool ready = mode ? mode->ready : r.value(QStringLiteral("ready")).toBool();
@@ -1984,7 +1986,8 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
         it.worker = pick(i, QStringLiteral("worker"));
         it.reviewBy = pick(i, QStringLiteral("review_by"));
         if (review) it.review = queue::reviewModeName(*review);
-        if (afterMode) it.afterMode = *afterMode;
+        if (afterMode && (r.contains(QStringLiteral("after_mode")) || it.afterMode != queue::AfterMode::Merged))
+            it.afterMode = *afterMode;
         it.sandbox = sandbox;
     };
     // The proposing pane leads it, while it's open; else nobody does.

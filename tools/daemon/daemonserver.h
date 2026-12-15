@@ -540,6 +540,7 @@ private:
         QHash<QString, int> reports;   // the worker's reports, by item: one since a snapshot makes it stale
         QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
         bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
+        qint64 mergeTickMs = 0;  // when the clock last ticked it for items waiting on a merge (queueCheckLimits)
         qint64 prunedMs = 0;  // when [queue] retain_days last pruned its finished runs (queuePrune)
         QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
         QSet<QString> workerGoing;  // items whose gone worker is being sent to review (queueWorkerGone)
@@ -589,6 +590,7 @@ private:
     // folder (queue::pruneQueue; never a branch), at most once per
     // kQueuePruneEveryMs per repository. From queueWatch.
     void queuePrune(const QString& root);
+    static constexpr qint64 kMergeTickEveryMs = 10 * 1000;  // how often a merge or pull is looked for (queueCheckLimits)
     static constexpr qint64 kQueuePruneEveryMs = 60 * 60 * 1000;
     void queueFolderChanged(const QString& root);
     // `needs`: an item that just came to need you ({id, title, kind, reason,

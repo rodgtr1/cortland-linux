@@ -234,12 +234,12 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     } else if (key == QLatin1String("worker")) it.worker = v;
     else if (key == QLatin1String("after")) it.after = listOf(value);
     else if (key == QLatin1String("after_mode")) {
-        if (v.isEmpty() || v == QLatin1String("accept")) it.afterMode = AfterMode::Accept;
-        else if (v == QLatin1String("checks")) it.afterMode = AfterMode::Checks;
-        else {
-            if (error) *error = QStringLiteral("after_mode is accept or checks, not '%1'").arg(v);
+        const auto m = v.isEmpty() ? std::optional(AfterMode::Accept) : afterModeFromName(v);
+        if (!m) {
+            if (error) *error = QStringLiteral("after_mode is accept, checks or merged, not '%1'").arg(v);
             return false;
         }
+        it.afterMode = *m;
     } else if (key == QLatin1String("stack")) it.stack = v;
     else if (key == QLatin1String("done_when")) it.doneWhen = v.isEmpty() ? QStringLiteral("verify") : v;
     else if (key == QLatin1String("timeout")) it.timeout = v;
@@ -324,7 +324,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("state")) return stateName(it.state);
     if (key == QLatin1String("worker")) return formatString(it.worker);
     if (key == QLatin1String("after")) return formatList(it.after);
-    if (key == QLatin1String("after_mode")) return it.afterMode == AfterMode::Checks ? QStringLiteral("checks") : QString();
+    if (key == QLatin1String("after_mode")) return it.afterMode == AfterMode::Accept ? QString() : afterModeName(it.afterMode);
     if (key == QLatin1String("stack")) return formatString(it.stack);
     if (key == QLatin1String("done_when"))
         return it.doneWhen == QLatin1String("verify") ? QString() : formatString(it.doneWhen);
@@ -431,6 +431,21 @@ std::optional<State> stateFromName(const QString& name) {
     const QString n = name.trimmed().toLower();
     for (const auto& s : kStates)
         if (n == QLatin1String(s.name)) return s.state;
+    return std::nullopt;
+}
+
+QString afterModeName(AfterMode m) {
+    switch (m) {
+    case AfterMode::Checks: return QStringLiteral("checks");
+    case AfterMode::Merged: return QStringLiteral("merged");
+    case AfterMode::Accept: break;
+    }
+    return QStringLiteral("accept");
+}
+
+std::optional<AfterMode> afterModeFromName(const QString& name) {
+    for (const AfterMode m : {AfterMode::Accept, AfterMode::Checks, AfterMode::Merged})
+        if (name == afterModeName(m)) return m;
     return std::nullopt;
 }
 
@@ -1054,24 +1069,65 @@ bool canMarkReady(const Item& it, bool repoHasChecks, QString* why) {
     return true;
 }
 
-bool depsMet(const Item& it, const Lookup& lookup, QString* why) {
+QStringList dependencyCycle(const Item& it, const Lookup& lookup) {
+    if (!lookup) return {};
+    // Depth first, each item visited once: `path` is the way to the one at
+    // hand, and one already on it closes a cycle.
+    QStringList path, cycle;
+    QSet<QString> seen;
+    const std::function<bool(const Item&)> visit = [&](const Item& at) {
+        path << at.id;
+        seen.insert(at.id);
+        for (const QString& id : at.after) {
+            if (const qsizetype i = path.indexOf(id); i >= 0) {
+                cycle = path.mid(i) + QStringList{id};
+                return true;
+            }
+            if (seen.contains(id)) continue;
+            const Item* d = lookup(id);
+            // One at work or done waits on nothing any more.
+            const bool waiting = d && (d->state == State::Draft || d->state == State::Ready || d->state == State::Stale);
+            if (waiting && visit(*d)) return true;
+        }
+        path.removeLast();
+        return false;
+    };
+    visit(it);
+    return cycle;
+}
+
+bool depsMet(const Item& it, const Lookup& lookup, QString* why, const Landed& landed) {
+    const bool merged = it.afterMode == AfterMode::Merged;
+    QStringList stuck, waits;
     for (const QString& id : it.after) {
         const Item* d = lookup ? lookup(id) : nullptr;
-        QString wait;
-        if (!d) wait = QStringLiteral("%1 not found").arg(id);
-        else if (d->state == State::Dropped) wait = QStringLiteral("%1 was dropped").arg(id);
-        else if (d->state == State::Done) continue;
+        if (!d) stuck << QStringLiteral("%1 not found").arg(id);
+        else if (d->state == State::Dropped) stuck << QStringLiteral("%1 was dropped").arg(id);
+        else if (d->state == State::Done && merged) {
+            const Landing l = landed ? landed(*d) : Landing{};
+            if (!l.landed)
+                waits << (l.why.isEmpty() ? QStringLiteral("can't tell whether %1's accepted commit is merged").arg(id) : l.why);
+        } else if (d->state == State::Done) continue;
         else if (it.afterMode == AfterMode::Checks && d->state == State::Review && d->checks == QLatin1String("pass"))
             continue;
-        else if (it.afterMode == AfterMode::Checks) wait = QStringLiteral("waits for %1 to pass its checks").arg(id);
-        else wait = QStringLiteral("waits for %1 to be accepted").arg(id);
-        if (why) *why = wait;
-        return false;
+        else if (it.afterMode == AfterMode::Checks) waits << QStringLiteral("waits for %1 to pass its checks").arg(id);
+        else if (merged) waits << QStringLiteral("waits for %1 to be accepted, then merged").arg(id);
+        else waits << QStringLiteral("waits for %1 to be accepted").arg(id);
     }
-    return true;
+    if (stuck.isEmpty() && waits.isEmpty()) return true;
+    if (why) {
+        if (!stuck.isEmpty()) *why = stuck.join(QStringLiteral("; "));
+        else if (const QStringList cycle = dependencyCycle(it, lookup); !cycle.isEmpty())
+            *why = QStringLiteral("a cycle in after, so it never starts: %1").arg(cycle.join(QStringLiteral(" → ")));
+        else *why = merged ? waits.join(QStringLiteral("; ")) : waits.first();
+    }
+    return false;
 }
 
 Base decideBase(const Item& it, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch) {
+    // Merged mode never stacks: what it's after is in the default branch, a
+    // squash merge included, whatever became of the dependency's own branch.
+    if (it.afterMode == AfterMode::Merged) return {Base::Default, defaultBranch, {}, {}};
     QList<const Item*> unmerged;
     QStringList unmergedIds;
     for (const QString& id : it.after) {
@@ -1105,6 +1161,10 @@ Base decideBase(const Item& it, const Lookup& lookup, const IsMerged& isMerged, 
     return b;
 }
 
+bool waitsForMerge(const Item& it) {
+    return it.state == State::Ready && it.afterMode == AfterMode::Merged && !it.after.isEmpty();
+}
+
 QList<const Item*> panelOrder(const QList<Item>& items) {
     QList<const Item*> out;
     for (const Item& it : items) out << &it;
@@ -1121,8 +1181,8 @@ namespace {
 // A ready item could start now (slots aside): its dependencies are met and
 // its base can be decided. Else `why` says what it waits for.
 bool canStart(const Item& it, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch,
-              Base* base, QString* why) {
-    if (!depsMet(it, lookup, why)) return false;
+              const Landed& landed, Base* base, QString* why) {
+    if (!depsMet(it, lookup, why, landed)) return false;
     const Base b = decideBase(it, lookup, isMerged, defaultBranch);
     if (b.kind == Base::Wait) {
         if (why) *why = b.waitReason;
@@ -1134,14 +1194,14 @@ bool canStart(const Item& it, const Lookup& lookup, const IsMerged& isMerged, co
 }  // namespace
 
 QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged& isMerged,
-                                        const QString& defaultBranch) {
+                                        const QString& defaultBranch, const Landed& landed) {
     QHash<QString, QString> out;
     const auto byId = index(items);
     const Lookup lookup = [&](const QString& id) { return byId.value(id, nullptr); };
     for (const Item& it : items) {
         if (it.state != State::Ready) continue;
         QString why;
-        if (!canStart(it, lookup, isMerged, defaultBranch, nullptr, &why)) out.insert(it.id, why);
+        if (!canStart(it, lookup, isMerged, defaultBranch, landed, nullptr, &why)) out.insert(it.id, why);
     }
     return out;
 }
@@ -1154,7 +1214,7 @@ int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks) {
 }
 
 Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch,
-              const QSet<QString>& waitingChecks) {
+              const QSet<QString>& waitingChecks, const Landed& landed) {
     Pick pick;
     const auto byId = index(items);
     const Lookup lookup = [&](const QString& id) { return byId.value(id, nullptr); };
@@ -1170,7 +1230,7 @@ Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged
         if (it->state != State::Ready) continue;
         QString why;
         Base base;
-        if (!canStart(*it, lookup, isMerged, defaultBranch, &base, &why)) {
+        if (!canStart(*it, lookup, isMerged, defaultBranch, landed, &base, &why)) {
             pick.waiting.insert(it->id, why);
             continue;
         }
@@ -1953,7 +2013,7 @@ QJsonObject toJson(const Item& it, bool body) {
     };
     put("worker", it.worker);
     if (!it.after.isEmpty()) o[QStringLiteral("after")] = QJsonArray::fromStringList(it.after);
-    if (it.afterMode == AfterMode::Checks) o[QStringLiteral("after_mode")] = QStringLiteral("checks");
+    if (it.afterMode != AfterMode::Accept) o[QStringLiteral("after_mode")] = afterModeName(it.afterMode);
     put("stack", it.stack);
     if (it.doneWhen != QLatin1String("verify")) o[QStringLiteral("done_when")] = it.doneWhen;
     if (it.order) o[QStringLiteral("order")] = *it.order;
@@ -2810,6 +2870,7 @@ RemotePr remotePrFromJson(const QByteArray& json, qint64 at) {
     p.headRefName = o.value(QStringLiteral("headRefName")).toString();
     p.headRefOid = o.value(QStringLiteral("headRefOid")).toString();
     p.baseRefName = o.value(QStringLiteral("baseRefName")).toString();
+    p.mergeCommit = o.value(QStringLiteral("mergeCommit")).toObject().value(QStringLiteral("oid")).toString();
     p.crossRepository = o.value(QStringLiteral("isCrossRepository")).toBool();
     return p;
 }
@@ -3187,6 +3248,55 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                                  "the accepted commit), so preview the update first")
                       .arg(u.prBranch, sha7(remoteHead), sha7(u.publishedCommit));
     return set(QStringLiteral("outstanding"), reason, QStringLiteral("push_to_pr"));
+}
+
+Landing landing(const Item& d, const LandingFacts& f) {
+    const QString def = f.defaultBranch;
+    auto no = [](const QString& why) { return Landing{false, why}; };
+    // A whole commit id, never a name that could move (or an option to git).
+    static const QRegularExpression commitId(QStringLiteral("\\A[0-9a-f]{40}(?:[0-9a-f]{24})?\\z"));
+    if (!commitId.match(d.acceptedCommit).hasMatch())
+        return no(QStringLiteral("no record of which commit of %1 was accepted: retry it").arg(d.id));
+    const QString what = QStringLiteral("%1 (accepted %2)").arg(d.id, sha7(d.acceptedCommit));
+    if (f.target.isEmpty()) return no(QStringLiteral("can't read %1 to look for %2").arg(def, what));
+    auto has = [&](const QString& a, const QString& b) -> std::optional<bool> {
+        if (a.isEmpty() || b.isEmpty()) return std::nullopt;
+        if (a == b) return true;
+        return f.contains ? f.contains(a, b) : std::nullopt;
+    };
+    if (has(d.acceptedCommit, f.target).value_or(false)) return {true, {}};
+    if (has(d.acceptedCommit, f.originTarget).value_or(false))
+        return no(QStringLiteral("%1 is merged on origin, not in your %2 yet: pull %2").arg(what, def));
+    if (f.prUrl.isEmpty()) return no(QStringLiteral("waits for %1 to be merged into %2").arg(what, def));
+
+    // No ancestry: the recorded PR may have been squashed or rebased in.
+    const int number = prNumber(f.prUrl);
+    const QString pr = number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("its PR");
+    if (!f.pr.asked) return no(QStringLiteral("waits for %1 to be merged into %2: asking GitHub about %3").arg(what, def, pr));
+    if (!f.pr.ok)
+        return no(QStringLiteral("can't tell whether %1 is merged: couldn't ask GitHub about %2 (%3)").arg(what, pr, f.pr.error));
+    if (normUrl(f.pr.url) != normUrl(f.prUrl) || f.pr.number != number)
+        return no(QStringLiteral("can't tell whether %1 is merged: GitHub's answer for %2 is another pull request").arg(what, pr));
+    if (f.pr.state == QLatin1String("CLOSED"))
+        return no(QStringLiteral("waits for %1 to be merged into %2: %3 was closed without merging").arg(what, def, pr));
+    if (f.pr.state != QLatin1String("MERGED"))
+        return no(QStringLiteral("waits for %1 to be merged into %2: %3 isn't merged yet").arg(what, def, pr));
+    if (f.pr.baseRefName != def)
+        return no(QStringLiteral("waits for %1 to be merged into %2: %3 was merged into %4")
+                      .arg(what, def, pr, f.pr.baseRefName.isEmpty() ? QStringLiteral("an unknown branch") : f.pr.baseRefName));
+    if (f.pr.headRefOid.isEmpty() || f.pr.mergeCommit.isEmpty())
+        return no(QStringLiteral("can't tell whether %1 is merged: GitHub didn't say which commits %2 merged").arg(what, pr));
+    const std::optional<bool> inHead = has(d.acceptedCommit, f.pr.headRefOid);
+    if (!inHead)
+        return no(QStringLiteral("can't tell whether %1 is merged: %2 was merged at %3, which can't be compared here (fetch origin)")
+                      .arg(what, pr, sha7(f.pr.headRefOid)));
+    if (!*inHead)
+        return no(QStringLiteral("waits for %1 to be merged into %2: %3 was merged at %4, without it")
+                      .arg(what, def, pr, sha7(f.pr.headRefOid)));
+    // Not here, or not in it: either way a worker wouldn't start from it.
+    if (!has(f.pr.mergeCommit, f.target).value_or(false))
+        return no(QStringLiteral("%1 is merged (%2), not in your %3 yet: pull %3").arg(what, pr, def));
+    return {true, {}};
 }
 
 namespace {
@@ -4457,8 +4567,7 @@ std::optional<QJsonObject> proposalPreview(const Proposal& p, QString* error) {
                       {QStringLiteral("label"), stack ? QStringLiteral("%1 · %2").arg(i + 1).arg(it.title) : it.title},
                       {QStringLiteral("body"), it.body},
                       {QStringLiteral("done_when"), it.doneWhen},
-                      {QStringLiteral("after_mode"), it.afterMode == AfterMode::Checks ? QStringLiteral("checks")
-                                                                                     : QStringLiteral("accept")},
+                      {QStringLiteral("after_mode"), afterModeName(it.afterMode)},
                       {QStringLiteral("suggested"), suggested}};
         if (!it.timeout.isEmpty()) o[QStringLiteral("timeout")] = it.timeout;
         if (!it.budgetUsd.isEmpty()) o[QStringLiteral("budget_usd")] = it.budgetUsd;
@@ -4501,8 +4610,7 @@ QJsonArray handsOffJson() {
                            {QStringLiteral("label"), m.label},
                            {QStringLiteral("detail"), m.detail},
                            {QStringLiteral("review"), reviewModeName(m.review)},
-                           {QStringLiteral("after_mode"), m.afterMode == AfterMode::Checks ? QStringLiteral("checks")
-                                                                                          : QStringLiteral("accept")},
+                           {QStringLiteral("after_mode"), afterModeName(m.afterMode)},
                            {QStringLiteral("ready"), m.ready}};
     return out;
 }

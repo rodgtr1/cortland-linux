@@ -289,11 +289,13 @@ void DaemonServer::queueTick(const QString& root) {
         QString branch;
         QStringList reports;  // for each of item.after: its report
         QList<queue::Item> deps;
+        IntegrationLookups lookups;  // the PRs that say whether a dependency was squashed in
+        bool mergeWaits = false;     // a ready item waits on a merge: the clock looks again
         QString error;
     };
     inBackground(
         this,
-        [root, max, starting, waitingChecks]() -> Next {
+        [root, max, starting, waitingChecks, cache = queueIntegrationCache()]() -> Next {
             Next n;
             const QString qdir = queue::queueDir(root);
             QList<queue::Item> items = queue::loadItems(qdir);
@@ -305,17 +307,25 @@ void DaemonServer::queueTick(const QString& root) {
                 n.error = QStringLiteral("Can't tell this repository's default branch");
                 return n;
             }
-            QHash<QString, bool> cache;
+            // after_mode: merged goes by one commit of the default branch:
+            // what's in it is checked, and the worker starts from it.
+            QString target;
+            if (std::any_of(items.cbegin(), items.cend(), queue::waitsForMerge))
+                target = branchCommit(root, QStringLiteral("refs/heads/") + def);
+            QHash<QString, bool> mergedCache;
             n.pick = queue::pickNext(
                 items, max,
                 [&](const QString& b) {
-                    if (!cache.contains(b)) cache.insert(b, merged(root, b, def));
-                    return cache.value(b);
+                    if (!mergedCache.contains(b)) mergedCache.insert(b, merged(root, b, def));
+                    return mergedCache.value(b);
                 },
-                def, waitingChecks);
+                def, waitingChecks, landedCheck(root, items, def, target, *cache, false, &n.lookups));
+            for (const queue::Item& it : items)
+                if (queue::waitsForMerge(it) && it.id != n.pick.id) n.mergeWaits = true;
             if (n.pick.id.isEmpty()) return n;
             for (const queue::Item& it : items)
                 if (it.id == n.pick.id) n.item = it;
+            if (queue::waitsForMerge(n.item)) n.pick.base.commit = target;
             for (const QString& d : n.item.after) {
                 for (const queue::Item& it : items)
                     if (it.id == d) n.deps << it;
@@ -328,6 +338,15 @@ void DaemonServer::queueTick(const QString& root) {
             QueueRunner& run = m_queues[root];
             run.ticking = false;
             if (!run.on) return;
+            queueIntegrationLookUp(root, n.lookups);
+            // Nothing tells Cortland of a merge or a pull.
+            if (n.mergeWaits && m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
+            // A merged dependency retried, dropped or accepted again since.
+            const bool depsMoved = queue::waitsForMerge(n.item) &&
+                                   std::any_of(n.deps.cbegin(), n.deps.cend(), [&](const queue::Item& d) {
+                                       const auto now = queue::loadItem(queue::queueDir(root), d.id);
+                                       return !now || now->state != queue::State::Done || now->acceptedCommit != d.acceptedCommit;
+                                   });
             const QString whyBefore = run.why;
             if (!n.error.isEmpty()) {
                 run.why = n.error;
@@ -339,7 +358,8 @@ void DaemonServer::queueTick(const QString& root) {
                 waits.sort();
                 if (run.starting.isEmpty()) run.why = waits.join(QStringLiteral("; "));
             } else if (const auto fresh = queue::loadItem(queue::queueDir(root), n.item.id);
-                       !fresh || fresh->state != queue::State::Ready || fresh->after != n.item.after) {
+                       !fresh || fresh->state != queue::State::Ready || fresh->after != n.item.after ||
+                       fresh->afterMode != n.item.afterMode || depsMoved) {
                 // Changed since it was picked (a fix marked ready moved in
                 // front of it, or it was dropped): not started; the tick
                 // below picks again.
@@ -672,7 +692,9 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
         [root, base, branch, agy]() -> Prepared {
             Prepared p;
             if (!branchExists(root, branch)) {
-                const Git g = git(root, {QStringLiteral("branch"), branch, base.branch});
+                // Merged mode: the very commit found to have its
+                // dependencies' work, not the branch as it is by now.
+                const Git g = git(root, {QStringLiteral("branch"), branch, base.commit.isEmpty() ? base.branch : base.commit});
                 if (!g.ok) p.error = QStringLiteral("git branch failed: %1").arg(g.err.trimmed());
                 // Pinned now: the base is free to move on after this.
                 const Git c = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"),
@@ -1163,11 +1185,19 @@ void DaemonServer::queueWindowAttached() {
 void DaemonServer::queueCheckLimits() {
     const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
     bool anyRunning = false;
+    QStringList mergeTicks;  // queues to tick for items waiting on a merge
     for (auto r = m_queues.begin(); r != m_queues.end(); ++r) {
         const QString root = r.key();
         queueSweepGoneWorkers(root);
         queueSweepGoneReviewers(root);
         for (queue::Item& it : queue::loadItems(queue::queueDir(root))) {
+            if (r->on && queue::waitsForMerge(it)) {
+                anyRunning = true;
+                if (nowUtc.toMSecsSinceEpoch() - r->mergeTickMs >= kMergeTickEveryMs) {
+                    r->mergeTickMs = nowUtc.toMSecsSinceEpoch();
+                    mergeTicks << root;
+                }
+            }
             if (queue::reviewerStarted(it)) anyRunning = true;  // its reviewer may go (queueSweepGoneReviewers)
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;
@@ -1188,6 +1218,7 @@ void DaemonServer::queueCheckLimits() {
         }
     }
     if (!anyRunning && m_queueClock) m_queueClock->stop();
+    for (const QString& root : std::as_const(mergeTicks)) queueTick(root);
 }
 
 void DaemonServer::queueWorkerCost(const QString& paneId, double costUsd) {
