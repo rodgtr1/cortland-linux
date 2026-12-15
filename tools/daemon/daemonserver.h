@@ -586,6 +586,13 @@ private:
     };
     QueueStackSnap queueStackSnap(const QString& root, const QString& stack);
     void queueStackReadyCheck(const QString& root, const QString& stack, const QueueStackSnap& before);
+    // A loose item's Ready for PR card, likewise: the items as they stood
+    // before an accept or drop of it or any fix in its chain (a fix of a fix
+    // included), then the needs event {kind: "loose_ready", …} once the card
+    // is ready at a branch and commit it wasn't before and isn't dismissed:
+    // Open PR, or Push to PR when its PR lacks that commit. `item` is any
+    // item of the chain; nothing for one in a stack.
+    void queueLooseReadyCheck(const QString& root, const QString& item, const QList<queue::Item>& before);
     // A worker's turn ended without a report: a usage limit pauses the
     // runner, a sandbox denial blocks the item (never silent); else its idle
     // clock starts, and the footer's background shells go on the item.

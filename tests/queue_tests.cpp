@@ -4018,6 +4018,145 @@ private slots:
         QVERIFY(!looseReady(nb, {nb}, "main").ready);  // no branch
     }
 
+    // The loose chain with a nested fix (synthetic: a loose item, its fix
+    // published on a PR and its card dismissed, then a fix of that fix
+    // accepted): the card follows the whole chain to the newest accept,
+    // keeps every earlier accept, and the dismissal holds only for what was
+    // dismissed. In line, draft, dropped, stacked and out-of-order fixes too.
+    void looseReadyFollowsNestedFixes() {
+        const QString c0 = QStringLiteral("5e26b600"), c1 = QStringLiteral("749eb680"), c2 = QStringLiteral("bc490cc0");
+        Item root = make(QStringLiteral("qroot"), State::Done, {}, QStringLiteral("queue/qroot-x"));
+        root.base = QStringLiteral("main");
+        root.acceptedCommit = c0;
+        Item f1 = make(QStringLiteral("qfixa"), State::Done, {QStringLiteral("qroot")}, QStringLiteral("queue/qfixa-x"));
+        f1.fixOf = root.id;
+        f1.base = root.branch;
+        f1.acceptedCommit = c1;
+        // Published: the PR has f1's commit, on the root's PR branch...
+        root.prUrl = QStringLiteral("https://github.com/o/r/pull/56");
+        root.prBranch = f1.branch;
+        root.publishedCommit = c1;
+        // ...and its card was dismissed there (an older record: no commit).
+        root.prDismissed = f1.branch;
+        StackReady r = looseReady(root, {root, f1}, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, f1.branch);
+        QVERIFY(r.dismissed);
+        QVERIFY(r.prCurrent);
+
+        // A fix of the fix, accepted: the card is back with it, Push to PR.
+        Item f2 = make(QStringLiteral("qfixb"), State::Done, {QStringLiteral("qfixa")}, QStringLiteral("queue/qfixb-x"));
+        f2.fixOf = f1.id;
+        f2.base = f1.branch;
+        f2.acceptedCommit = c2;
+        QList<Item> items{root, f1, f2};
+        r = looseReady(root, items, "main");
+        QVERIFY(r.ready);
+        QVERIFY(!r.dismissed);
+        QCOMPARE(r.branch, f2.branch);
+        QCOMPARE(r.commit, c2);
+        QCOMPARE(r.commitOf, f2.id);
+        QCOMPARE(r.fixes, (QStringList{f1.id, f2.id}));
+        QVERIFY(r.openFixes.isEmpty());
+        QCOMPARE(r.accepted.value(root.id), c0);  // every earlier accept kept
+        QCOMPARE(r.accepted.value(f1.id), c1);
+        QCOMPARE(r.accepted.value(f2.id), c2);
+        QCOMPARE(r.prUrl, root.prUrl);
+        QVERIFY(!r.prCurrent);  // PR #56 lacks c2
+        // One card: neither fix has one of its own; both belong to the root.
+        QVERIFY(!looseReady(f1, items, "main").ready);
+        QVERIFY(!looseReady(f2, items, "main").ready);
+        QCOMPARE(looseRootOf(f2, items), root.id);
+        QCOMPARE(looseRootOf(f1, items), root.id);
+        QCOMPARE(looseRootOf(root, items), root.id);
+        // The integration view's unit goes by the same chain and newest.
+        const auto unit = looseUnit(root, items, "main");
+        QVERIFY(unit);
+        QCOMPARE(unit->order, (QStringList{root.id, f1.id, f2.id}));
+        QCOMPARE(unit->fixes, r.fixes);
+
+        // Restart: the same answer from the files read back.
+        {
+            QTemporaryDir tmp;
+            QVERIFY(tmp.isValid());
+            for (const Item& it : items) QVERIFY(saveItem(tmp.path(), it));
+            const QList<Item> back = loadItems(tmp.path());
+            const Item* br = nullptr;
+            for (const Item& it : back)
+                if (it.id == root.id) br = &it;
+            QVERIFY(br);
+            const StackReady rb = looseReady(*br, back, "main");
+            QVERIFY(rb.ready && !rb.dismissed);
+            QCOMPARE(rb.commit, c2);
+            QCOMPARE(rb.accepted.size(), 3);
+        }
+
+        // Dismissed now (branch and commit): gone; restored by a later
+        // commit on the same branch (a retry accepted again), not by a reload.
+        items[0].prDismissed = f2.branch;
+        items[0].prDismissedCommit = c2;
+        QVERIFY(looseReady(items[0], items, "main").dismissed);
+        {
+            QTemporaryDir tmp;
+            for (const Item& it : items) QVERIFY(saveItem(tmp.path(), it));
+            const QList<Item> back = loadItems(tmp.path());
+            for (const Item& it : back)
+                if (it.id == root.id) {
+                    QCOMPARE(it.prDismissedCommit, c2);
+                    QVERIFY(looseReady(it, back, "main").dismissed);
+                }
+        }
+        items[2].acceptedCommit = QStringLiteral("bc490cc1");
+        QVERIFY(!looseReady(items[0], items, "main").dismissed);
+        items[2].acceptedCommit = c2;
+        items[0].prDismissed.clear();
+        items[0].prDismissedCommit.clear();
+
+        // A nested fix in line holds the card back; a nested draft doesn't.
+        Item f3 = make(QStringLiteral("qfixc"), State::Review, {QStringLiteral("qfixb")}, QStringLiteral("queue/qfixc-x"));
+        f3.fixOf = f2.id;
+        items << f3;
+        QVERIFY(!looseReady(items[0], items, "main").ready);
+        items[3].state = State::Draft;
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.commit, c2);
+        QCOMPARE(r.openFixes, QStringList{f3.id});
+        // Done without an accepted commit (incomplete): it's the newest, and
+        // Open PR's own check refuses it for want of a commit.
+        items[3].state = State::Done;
+        r = looseReady(items[0], items, "main");
+        QCOMPARE(r.commitOf, f3.id);
+        QVERIFY(r.commit.isEmpty());
+        items.removeLast();
+
+        // Dropped: the fix and anything built on it leave the chain.
+        items[1].state = State::Dropped;
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.ready);
+        QVERIFY(r.fixes.isEmpty());
+        QCOMPARE(r.branch, root.branch);
+        QCOMPARE(r.commit, c0);
+        QVERIFY(!r.accepted.contains(f2.id));
+        QVERIFY(looseRootOf(f2, items).isEmpty());
+        QCOMPARE(looseUnit(items[0], items, "main")->order, QStringList{root.id});
+        items[1].state = State::Done;
+
+        // A nested fix of an item in a stack is never in a loose chain.
+        Item stacked = f1;
+        stacked.stack = QStringLiteral("sabcd");
+        QVERIFY(looseRootOf(f2, {root, stacked, f2}).isEmpty());
+        QCOMPARE(looseReady(root, {root, stacked, f2}, "main").branch, root.branch);
+
+        // Panel order puts the nested fix first (moved up): the newest is
+        // still the one built on the others.
+        items[2].order = 0;
+        items[1].order = 5;
+        r = looseReady(items[0], items, "main");
+        QCOMPARE(r.fixes, (QStringList{f1.id, f2.id}));
+        QCOMPARE(r.commitOf, f2.id);
+    }
+
     // Where Open PR aims: the default branch always; a base on origin, else
     // the owner's pushed PR branch; else it waits, never onto main instead;
     // merged into main, onto main, rebase first when its commits are copies.
@@ -4044,6 +4183,35 @@ private slots:
         QCOMPARE(baseOwner(QStringLiteral("queue/qlf"), items, stacks).title, QStringLiteral("Loose one"));
         QCOMPARE(baseOwner(QStringLiteral("queue/qlf"), items, stacks).prBranch, QStringLiteral("queue/qlf"));
         QVERIFY(baseOwner(QStringLiteral("feature"), items, stacks).id.isEmpty());
+        {
+            // A fix of a fix (at any depth): still the loose item's card and PR,
+            // not the middle fix's title and empty PR branch.
+            Item lf2 = make(QStringLiteral("qlf2"), State::Done, {}, QStringLiteral("queue/qlf2"));
+            lf2.fixOf = QStringLiteral("qlf");
+            lf2.title = QStringLiteral("Fix the fix");
+            Item lf3 = make(QStringLiteral("qlf3"), State::Review, {}, QStringLiteral("queue/qlf3"));
+            lf3.fixOf = QStringLiteral("qlf2");
+            QList<Item> nested{p, l, lf, lf2, lf3};
+            BaseOwner n = baseOwner(QStringLiteral("queue/qlf2"), nested, stacks);
+            QCOMPARE(n.id, QStringLiteral("qlf2"));
+            QCOMPARE(n.title, QStringLiteral("Loose one"));
+            QCOMPARE(n.prBranch, QStringLiteral("queue/qlf"));
+            n = baseOwner(QStringLiteral("queue/qlf3"), nested, stacks);
+            QCOMPARE(n.id, QStringLiteral("qlf3"));
+            QCOMPARE(n.title, QStringLiteral("Loose one"));
+            QCOMPARE(n.prBranch, QStringLiteral("queue/qlf"));
+            // A dropped fix is out of the chain: what it directly fixes, as before.
+            nested[3].state = State::Dropped;
+            n = baseOwner(QStringLiteral("queue/qlf2"), nested, stacks);
+            QCOMPARE(n.title, QStringLiteral("Fix it"));
+            QVERIFY(n.prBranch.isEmpty());
+            // A fix of a phase in a stack: no loose root; its own.
+            Item sf = make(QStringLiteral("qsf"), State::Done, {}, QStringLiteral("queue/qsf"));
+            sf.fixOf = QStringLiteral("qp");
+            sf.title = QStringLiteral("Fix a phase");
+            n = baseOwner(QStringLiteral("queue/qsf"), {p, sf}, stacks);
+            QCOMPARE(n.title, QStringLiteral("Fix a phase"));
+        }
 
         BaseFacts f;
         QCOMPARE(prOnto(QStringLiteral("main"), "main", {}, f).onto, QStringLiteral("main"));  // always counts

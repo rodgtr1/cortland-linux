@@ -55,6 +55,16 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
                  n.value("reason").toString());
             return;
         }
+        // A loose item's Ready for PR card, ready again at a new commit (a
+        // fix accepted, at any depth): Open PR, or Push to PR on its PR.
+        if (kind == "loose_ready") {
+            send(QStringLiteral("queue:") + n.value("id").toString(), Kind::NeedsInput,
+                 n.value("pr_url").toString().isEmpty()
+                     ? tr("Queue: %1 is ready for a PR").arg(n.value("title").toString())
+                     : tr("Queue: %1 has a fix to push to its PR").arg(n.value("title").toString()),
+                 n.value("reason").toString());
+            return;
+        }
         const QString title = kind == "question" ? tr("Queue: %1 asks you").arg(n.value("id").toString())
                               : kind == "review"  ? tr("Queue: %1 is yours to review").arg(n.value("id").toString())
                               // Still the reviewer's: its pane waits at a prompt.

@@ -144,6 +144,9 @@ struct Item {
     // Empty on items accepted before it was kept, or whose branch was gone.
     QString acceptedCommit;
     QString prDismissed; // pr_dismissed: the branch whose Ready for PR card (a loose item) you dismissed
+    // pr_dismissed_commit: the commit that card had then. The dismissal holds
+    // for that branch at that commit only (empty, an older record: the branch).
+    QString prDismissedCommit;
     // pr_url, pr_branch: the PR its Ready for PR card's Open PR opened, and
     // the branch it pushed then: the PR's head on origin, which it keeps.
     // pr_pushed: the local branch whose commit that head last got, when Push
@@ -713,11 +716,20 @@ struct StackReady {
 // The stack's items are those it lists, then any other item naming it; a fix
 // item is one whose fix_of is in the stack. Items in no stack never count.
 StackReady stackReady(const Stack& stack, const QList<Item>& items, const QString& defaultBranch);
+// A loose item's fixes, a fix of a fix included, not dropped, in no stack,
+// and none under a dropped fix; in panel order, except that none comes before
+// what it builds on (fix_of, after:). The Ready for PR card, its actions and
+// the loose integration view all go by this chain.
+QList<const Item*> looseFixes(const Item& item, const QList<Item>& items);
 // A loose item's own Ready for PR card (no stack): ready once it's accepted
-// with a branch and every fix of it marked ready is accepted too, as a stack
-// of one. Its branch is the newest done one of it and its fixes; dismissed
-// by its pr_dismissed. Not ready for an item in a stack or a fix.
+// with a branch and every fix in its chain (looseFixes) marked ready is
+// accepted too, as a stack of one. Its branch is the newest done one of it
+// and its fixes; dismissed by its pr_dismissed (and pr_dismissed_commit).
+// Not ready for an item in a stack or a fix.
 StackReady looseReady(const Item& item, const QList<Item>& items, const QString& defaultBranch);
+// The loose item whose card a fix (at any depth) belongs to: the item itself
+// for a loose item; empty for one in a stack, or a fix outside any chain.
+QString looseRootOf(const Item& item, const QList<Item>& items);
 // ---- Open PR's base (docs/queue.md, "Where Open PR aims") ----
 
 // The queue item whose branch a ready card's base is: a card built on
