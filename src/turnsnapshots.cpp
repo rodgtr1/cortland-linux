@@ -8,6 +8,7 @@
 #include <QUuid>
 #include <algorithm>
 
+#include <fcntl.h>
 #include <sys/stat.h>
 
 namespace turns {
@@ -342,8 +343,18 @@ git::Result<QString> SnapshotService::writeWorkingTree(const QString& root) cons
     // Seeding from the real index keeps `add -A` fast: unchanged files keep
     // their cached stat data and are not rehashed. A repository that never
     // staged anything has no index yet, and git builds one from scratch.
-    if (QFileInfo::exists(realIndex) && !QFile::copy(realIndex, temp.path))
-        return R::failure(git::Error::io(QStringLiteral("Could not copy the index to %1.").arg(temp.path)));
+    // The copy keeps the index's time too: git rehashes a file that looks
+    // unchanged only when the index isn't newer than it, so with a later time
+    // a same-size edit made in the second of the last `git add` is missed.
+    // Read before the copy: if the index is replaced in between, an earlier
+    // time only means more rehashing.
+    struct stat real {};
+    if (::stat(QFile::encodeName(realIndex).constData(), &real) == 0) {
+        const timespec times[2] = {real.st_mtim, real.st_mtim};
+        if (!QFile::copy(realIndex, temp.path)
+            || ::utimensat(AT_FDCWD, QFile::encodeName(temp.path).constData(), times, 0) != 0)
+            return R::failure(git::Error::io(QStringLiteral("Could not copy the index to %1.").arg(temp.path)));
+    }
 
     // The copy keeps skip-worktree and assume-unchanged bits, and `add -A`
     // skips those entries, so the tree would hold the index version instead

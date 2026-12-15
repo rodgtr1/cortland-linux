@@ -3247,6 +3247,27 @@ private slots:
                  (QSet<QString>{".gitignore", "staged.txt", "dir/untracked.txt"}));
     }
 
+    // Edited in the same second as the `git add`, to the same size: only the
+    // index's own time tells git to look inside the file.
+    void snapshotSeesASameSizeEditFromTheSecondOfTheAdd() {
+        Repo r;
+        r.git({"config", "core.trustctime", "false"});  // a test can't set ctime
+        const timespec then{::time(nullptr) - 60, 0};
+        auto setTime = [&](const char* name) {
+            const timespec times[2] = {then, then};
+            return ::utimensat(AT_FDCWD, QFile::encodeName(r.file(name)).constData(), times, 0) == 0;
+        };
+        r.write("code.txt", "old 1\n");
+        QVERIFY(setTime("code.txt"));
+        r.git({"add", "code.txt"});
+        QVERIFY(setTime(".git/index"));
+        r.write("code.txt", "new 2\n");
+        QVERIFY(setTime("code.txt"));
+        const auto s = turns::SnapshotService().takeSnapshot(newPane(), r.path);
+        QVERIFY2(s.ok(), qPrintable(s.error.message()));
+        QCOMPARE(r.git({"show", s->commit + ":code.txt"}), QString("new 2\n"));
+    }
+
     void snapshotLeavesStatusIndexAndHeadUnchanged() {
         Repo r;
         seedTracked(r);
