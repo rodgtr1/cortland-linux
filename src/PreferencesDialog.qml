@@ -31,6 +31,22 @@ Dialog {
         border.color: appTheme.surface0
     }
 
+    // A secondary action, outlined so it reads as a button: Material's flat
+    // one is bare text.
+    component OutlinedButton: Button {
+        id: outlined
+        flat: true
+        background: Rectangle {
+            implicitWidth: 64
+            implicitHeight: 36
+            radius: Math.min(8, appTheme.radius)
+            color: Qt.alpha(appTheme.foreground, outlined.down ? 0.2 : outlined.hovered ? 0.1 : 0)
+            border.width: outlined.visualFocus ? 2 : 1
+            border.color: outlined.visualFocus ? appTheme.accent
+                                               : Qt.alpha(appTheme.foreground, outlined.enabled ? 0.4 : 0.15)
+        }
+    }
+
     property int page: 0
     // Bumped on every config.toml reload so controls reading Q_INVOKABLE
     // config.value(...) stay in sync with external edits.
@@ -54,6 +70,28 @@ Dialog {
     // (AgentInstaller.removalPreview: ok, error, changes, keeps).
     property string removingAgent: ""
     property var removal: ({})
+    // What the last Install or Reinstall did, by agent id: {ok, text}. Kept
+    // here because the rows are rebuilt when the installer changes.
+    property var installResults: ({})
+    function setInstallResult(id, result) {
+        const all = Object.assign({}, installResults)
+        if (result) all[id] = result
+        else delete all[id]
+        installResults = all
+    }
+    function installAgent(id, again) {
+        const done = agentInstaller.install(id)
+        const skillError = agentInstaller.skillError
+        // The time tells a second click from the first.
+        const at = Qt.formatTime(new Date(), "hh:mm:ss")
+        setInstallResult(id, !done
+            ? { ok: false, text: again ? qsTr("Reinstall failed: %1").arg(agentInstaller.lastError)
+                                       : qsTr("Install failed: %1").arg(agentInstaller.lastError) }
+            : skillError.length > 0
+              ? { ok: false, text: qsTr("The hooks are installed, but not every skill: %1").arg(skillError) }
+              : { ok: true, text: again ? qsTr("Reinstalled at %1. Hooks and skills are up to date.").arg(at)
+                                        : qsTr("Installed at %1. Hooks and skills are up to date.").arg(at) })
+    }
     function previewRemoval(id) {
         removal = agentInstaller.removalPreview(id)
         removingAgent = id
@@ -61,13 +99,14 @@ Dialog {
     function confirmRemoval(id) {
         // Read again: the files may have changed since the preview opened,
         // and remove() refuses on the same terms the preview shows.
+        setInstallResult(id, null)
         if (agentInstaller.remove(id)) {
             removingAgent = ""
         } else {
             removal = agentInstaller.removalPreview(id)
         }
     }
-    onClosed: { removingAgent = ""; terminalAction = "" }
+    onClosed: { removingAgent = ""; terminalAction = ""; installResults = ({}) }
     // The default-terminal preview that is open ("default" or "restore"),
     // and what it says (Integrations.defaultTerminalPreview: ok, error,
     // changes, keeps, result, write).
@@ -666,7 +705,9 @@ Dialog {
                                                 modelData.detected ? qsTr("%1 found").arg(modelData.configDir)
                                                                    : qsTr("No %1").arg(modelData.configDir),
                                                 modelData.installed ? qsTr("Hooks installed") : qsTr("No hooks")
-                                            ].join("  ·  ")
+                                            ].concat(!modelData.installed ? []
+                                                     : [modelData.skills ? qsTr("Skills installed") : qsTr("Skills missing")])
+                                             .join("  ·  ")
                                         }
                                         Label {
                                             objectName: "agentGuidance-" + modelData.id
@@ -678,21 +719,39 @@ Dialog {
                                             color: modelData.status === "stale" ? appTheme.warning : appTheme.foreground
                                             text: modelData.guidance || ""
                                         }
+                                        Label {
+                                            objectName: "agentInstallResult-" + modelData.id
+                                            readonly property var result: dialog.installResults[modelData.id]
+                                            visible: result !== undefined
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: 12
+                                            color: result && !result.ok ? appTheme.error : appTheme.success
+                                            text: result ? result.text : ""
+                                        }
                                     }
                                     Button {
+                                        objectName: "agentInstall-" + modelData.id
                                         Layout.alignment: Qt.AlignTop
-                                        text: modelData.installed ? qsTr("Reinstall") : qsTr("Install")
+                                        visible: !modelData.installed
+                                        text: qsTr("Install")
                                         enabled: modelData.detected
-                                        flat: modelData.installed
-                                        onClicked: agentInstaller.install(modelData.id)
+                                        onClicked: dialog.installAgent(modelData.id, false)
+                                    }
+                                    OutlinedButton {
+                                        objectName: "agentReinstall-" + modelData.id
+                                        Layout.alignment: Qt.AlignTop
+                                        visible: modelData.installed
+                                        text: qsTr("Reinstall")
+                                        enabled: modelData.detected
+                                        onClicked: dialog.installAgent(modelData.id, true)
                                     }
                                     // Opens a preview below; nothing changes
                                     // until its own Remove is pressed.
-                                    Button {
+                                    OutlinedButton {
                                         objectName: "agentRemove-" + modelData.id
                                         Layout.alignment: Qt.AlignTop
                                         visible: modelData.removable
-                                        flat: true
                                         text: qsTr("Remove…")
                                         enabled: !agentRow.previewing
                                         onClicked: dialog.previewRemoval(modelData.id)
@@ -786,7 +845,9 @@ Dialog {
                             }
                         }
                         Label {
+                            // An install's error shows in its own row.
                             visible: agentInstaller.lastError.length > 0
+                                     && !Object.values(dialog.installResults).some(r => r.text.endsWith(agentInstaller.lastError))
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
                             color: appTheme.error

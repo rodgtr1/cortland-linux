@@ -113,6 +113,11 @@ Each agent's row shows three separate facts, for example
   `~/.gemini/antigravity-cli` for agy. This is what "detected" has always
   meant, and **Install** needs it.
 - **Hooks**: Cortland's entries are in that agent's settings.
+- **Skills** (once the hooks are in): the cortland-panes and cortland-queue
+  skills are there. **Skills missing** means **Reinstall** will add them; a
+  launch doesn't put back a skill set whose cortland-panes was deleted.
+
+**Install** and **Reinstall** say in the agent's row what happened and when.
 
 Under the facts, a line says what to do:
 
@@ -263,7 +268,7 @@ times are targets. If a step runs over, note that as a finding, not a failure.
 | 0:00–1:30 | **A. Launch** | Start the candidate from the launcher with a fresh profile and no restored sessions. | **Welcome to Cortland** appears without a second desktop prompt. |
 | 1:30–3:00 | **B. Skip / reopen** | Press **Skip setup**. Quit and reopen. Use `Ctrl+Shift+P` → **Show First-Run Setup**, then **Get started**. | The terminal is usable after skipping. Setup stays closed until requested. No hooks, widget or default terminal changes were applied. **Connect your agents** opens with nothing selected. |
 | 3:00–4:30 | **C. No CLI** | With no `~/.claude`, `~/.codex`, `~/.pi` or `~/.gemini/antigravity-cli`, skip setup, open **Preferences → Agents**, then close Preferences and run `cortland --install-agent-hooks`. | Every agent shows `No ~/.claude` (for Claude) and **No hooks**, with **Install** disabled; one whose CLI is installed shows `claude on PATH` (for Claude) and says to run it once. The command prints four `not detected, skipped` lines (with "run it once" for a CLI on `PATH`) and exits 0. |
-| 4:30–6:30 | **D. Signed-out CLI** | Run the agent CLI once without signing in (Ctrl+C at its login screen), then reopen **Preferences → Agents** and press **Install**. | The row now shows `~/.claude found · No hooks` (for Claude), then **Hooks installed** and **Reinstall**. No sign-in was needed, and the CLI still asks you to log in when started. Nothing in Cortland asked for credentials. |
+| 4:30–6:30 | **D. Signed-out CLI** | Run the agent CLI once without signing in (Ctrl+C at its login screen), then reopen **Preferences → Agents** and press **Install**. | The row now shows `~/.claude found · No hooks` (for Claude), then **Hooks installed · Skills installed** and **Reinstall**. No sign-in was needed, and the CLI still asks you to log in when started. Nothing in Cortland asked for credentials. |
 | 6:30–8:30 | **E. Configured agent** | Use a signed-in agent with hooks, in a **new** session in a test repo. Ask for a one-line file edit. Open the **Agents** panel (`Ctrl+Shift+A`). | The row goes from working to done (or needs you) and shows cost and context. The changes pane opens beside the agent with the diff. Also record whether a session started *before* the hooks were installed reports live state. |
 | 8:30–10:00 | **F. Non-Omarchy** | In the prepared non-Omarchy session, launch Cortland and open **Preferences → Integrations**. | Setup works without Omarchy. Only the sections that apply are shown, or the **No Omarchy bar, Waybar, Hyprland, or xdg-terminal-exec was found on this machine.** line. Steps C–E behave the same. |
 
