@@ -1,7 +1,8 @@
 #!/bin/sh
 # Tests bin/test itself: what it builds and runs, in which order, and when it
-# stops. Runs a copy in a temporary checkout with stub qmake6 and make, so
-# nothing is compiled.
+# stops; and bin/pre-publish, which runs it after bin/build. Runs copies in a
+# temporary checkout with stub qmake6, make and bin/build, so nothing is
+# compiled.
 #
 #   sh tests/bin_test.sh
 set -eu
@@ -18,7 +19,13 @@ export STUB_LOG="$WORK/log" STUB_LOCK="$root/build/.lock"
 mkdir -p "$root/bin" "$root/tests/fixtures" "$WORK/stubs" \
     "$root/third_party/ghostty-vt/lib" "$root/third_party/tree-sitter-grammars"
 cp "$SCRIPT" "$root/bin/test"
-cp "$SRC/bin/checkout-lock" "$root/bin/"
+cp "$SRC/bin/checkout-lock" "$SRC/bin/pre-publish" "$root/bin/"
+cat > "$root/bin/build" <<'STUB'
+#!/bin/sh
+echo "bin/build in $PWD" >> "$STUB_LOG"
+exit "${STUB_FAIL_BUILD:-0}"
+STUB
+chmod +x "$root/bin/build"
 echo fixture > "$root/tests/fixtures/one"
 # There already, so nothing is fetched.
 : > "$root/third_party/ghostty-vt/lib/libghostty-vt.a"
@@ -46,7 +53,16 @@ echo "run $t" >> "\$STUB_LOG"
 [ -z "\${CORTLAND_SOCKET_PATH+set}" ] || echo "$t: has the real socket" >> "\$STUB_LOG"
 if (: >&9) 2>/dev/null; then echo "$t: has the lock's fd" >> "\$STUB_LOG"; fi
 if flock -n "\$STUB_LOCK" true; then echo "$t: lock not held" >> "\$STUB_LOG"; fi
-[ "$t" != "\${STUB_FAIL_RUN:-}" ] || exit 7
+# As QtTest prints it.
+echo "********* Start testing of $t *********"
+[ "$t" != "\${STUB_DIE_RUN:-}" ] || { sleep 30 & echo "\$!" > "\$STUB_LOG.left"; exit 9; }
+[ "$t" != "\${STUB_SKIP:-}" ] || echo "SKIP   : $t::needsTool() no tool"
+if [ "$t" = "\${STUB_FAIL_RUN:-}" ]; then
+    echo "FAIL!  : $t::broken() 'ok' returned FALSE. ()"
+    echo "Totals: 4 passed, 1 failed, 0 skipped, 0 blacklisted, 3ms"
+    exit 7
+fi
+echo "Totals: 5 passed, 0 failed, 0 skipped, 0 blacklisted, 3ms"
 BIN
 chmod +x "$t"
 STUB
@@ -69,16 +85,20 @@ $2"
 }
 # Runs bin/test with the given arguments; sets code and log. Its output is in
 # $WORK/out. Settings for the stubs go in front: STUB_FAIL_LINK=x go …
-go() {
+go() { start test "$@"; }
+start() {  # script argument…
+    script=$1
+    shift
     : > "$STUB_LOG"
     code=0
-    "$root/bin/test" "$@" 9>&- > "$WORK/out" 2>&1 || code=$?
+    "$root/bin/$script" "$@" 9>&- > "$WORK/out" 2>&1 || code=$?
     log="$(cat "$STUB_LOG")"
 }
 fresh() {  # name
     name=$1
     rm -rf "$root/build"
-    unset STUB_FAIL_LINK STUB_FAIL_QMAKE STUB_FAIL_RUN STUB_VERSION
+    unset STUB_FAIL_LINK STUB_FAIL_QMAKE STUB_FAIL_RUN STUB_VERSION \
+        STUB_FAIL_BUILD STUB_DIE_RUN STUB_SKIP
 }
 says() { grep -qF -- "$1" "$WORK/out" || fail "output doesn't say: $1
 $(cat "$WORK/out")"; }
@@ -159,5 +179,69 @@ go --changed-only queue
 same "failed: exit code" "$code" 7
 same "failed: its old stamp is gone" "$(find "$root/build/queue-tests" -name .last-pass)" ""
 
-[ "$bad" = 0 ] && echo "bin/test: all cases pass"
+built="bin/build in $root"
+
+fresh "pre-publish: bin/build, then every suite, again each time"
+export STUB_SKIP=git_tests
+cd "$WORK"
+for time in first second; do
+    start pre-publish
+    same "$time: exit code" "$code" 0
+    same "$time: steps" "$log" "$(echo "$built"; lines build $all; lines run $all)"
+    says "Suites: 9 ran to the end, 0 reused"
+done
+says "ran     queue_ui_tests: 5 passed, 0 failed, 0 skipped"
+says "  git_tests::needsTool() no tool"
+says "PASSED"
+
+name="pre-publish --changed-only: reused suites are told from ones that ran"
+rm "$root/build/git-tests/.last-pass"
+start pre-publish --changed-only
+same "exit code" "$code" 0
+same "steps" "$log" "$(echo "$built"; lines build $all; lines run git_tests)"
+says "Suites: 1 ran to the end, 8 reused"
+says "ran     git_tests: 5 passed"
+says "reused  queueui: not run, unchanged since it last passed"
+
+fresh "pre-publish: bin/build fails: its exit code, bin/test not started"
+export STUB_FAIL_BUILD=5
+start pre-publish
+same "exit code" "$code" 5
+same "steps" "$log" "$built"
+says "FAILED: bin/build; no tests were run (exit 5)"
+
+fresh "pre-publish: a test target doesn't link: its exit code, no suite run"
+export STUB_FAIL_LINK=queue_ui_tests
+start pre-publish
+same "exit code" "$code" 2
+same "steps" "$log" "$(echo "$built"; lines build $all)"
+says "Suites: 0 ran to the end, 0 reused"
+says "FAILED: bin/test (exit 2)"
+
+fresh "pre-publish: a suite fails: its exit code, the failing test named"
+export STUB_FAIL_RUN=telemetry_tests
+start pre-publish
+same "exit code" "$code" 7
+says "ran     telemetry_tests: 4 passed, 1 failed"
+says "  telemetry_tests::broken()"
+says "Suites: 2 ran to the end, 0 reused"
+says "FAILED: bin/test (exit 7)"
+
+fresh "pre-publish: a suite dies, leaving a process with its output open"
+export STUB_DIE_RUN=telemetry_tests
+before=$(date +%s)
+start pre-publish
+same "exit code" "$code" 9
+says "died    telemetry_tests: stopped before its totals"
+[ $(($(date +%s) - before)) -lt 20 ] || fail "waited for the process left behind"
+kill "$(cat "$STUB_LOG.left")" 2>/dev/null || true
+
+fresh "pre-publish: anything but --changed-only is refused"
+for args in git "--changed-only git" ""; do
+    if [ -n "$args" ]; then start pre-publish $args; else start pre-publish ""; fi
+    same "'$args': exit code" "$code" 2
+    same "'$args': steps" "$log" ""
+done
+
+[ "$bad" = 0 ] && echo "bin/test and bin/pre-publish: all cases pass"
 exit "$bad"
