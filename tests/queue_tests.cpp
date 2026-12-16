@@ -995,7 +995,7 @@ private slots:
     }
 
     // An explicit order, direct or through others, is never second-guessed;
-    // two fixes of one item have none between them, nor does a late fix and
+    // two fixes after the same item have none between them, nor does a late fix and
     // unrelated work. Merged and dropped work is out.
     void overlaps_orderFixesAndSettled() {
         Item a = make("qaaaa", State::Done), b = make("qbbbb", State::Draft, {"qaaaa"}), c = make("qcccc", State::Ready, {"qbbbb"}),
@@ -1595,6 +1595,123 @@ private slots:
             QCOMPARE(get(items, "q2aaa").after, (QStringList{"qfixa", "qoutx"}));
             QCOMPARE(get(items, "qfixa").after, QStringList{"q1aaa"});
         }
+    }
+
+    // mandolin-trainer: qwkdj (on qyrtt) had an accepted fix, qag8e, and its
+    // second fix, q7qpy, started from qwkdj's branch, without the first.
+    static QList<Item> mandolin(const QString& stack) {
+        QList<Item> items{make("qyrtt", State::Done, {}, "queue/qyrtt"), make("qwkdj", State::Done, {"qyrtt"}, "queue/qwkdj")};
+        for (Item& it : items) it.stack = stack;
+        return items;
+    }
+    static QString baseOf(const Item& it, const QList<Item>& items) {
+        const Base b = decideBase(it, lookupIn(items), [](const QString&) { return false; }, "main");
+        return b.kind == Base::Dependency ? b.branch : b.waitReason;
+    }
+    static Item& itemIn(QList<Item>& items, const QString& id) {
+        for (Item& it : items)
+            if (it.id == id) return it;
+        qFatal("no item %s", qPrintable(id));
+    }
+    static Item fixIn(QList<Item>& items, Stack* st, const QString& owner, const QString& id, State state) {
+        Item fix;
+        fix.id = id;
+        addFix(itemIn(items, owner), fix, st, items);
+        fix.state = state;
+        fix.created = QStringLiteral("2026-12-16T10:%1:00Z").arg(int(items.size()), 2, 10, QLatin1Char('0'));
+        if (state == State::Done) fix.branch = "queue/" + id;
+        items << fix;
+        return fix;
+    }
+
+    void fixItems_secondFixStartsFromTheAcceptedOneInAStack() {
+        Stack st;
+        st.id = "s9qd2";
+        st.items = {"qyrtt", "qwkdj"};
+        QList<Item> items = mandolin(st.id);
+        QCOMPARE(fixIn(items, &st, "qwkdj", "qag8e", State::Done).after, QStringList{"qwkdj"});
+        fixIn(items, &st, "qwkdj", "qdrop", State::Dropped);
+        const Item second = fixIn(items, &st, "qwkdj", "q7qpy", State::Ready);
+        QCOMPARE(second.after, QStringList{"qag8e"});  // past the dropped one
+        QVERIFY(placeFix(st, items, "q7qpy").before.isEmpty());
+        QCOMPARE(itemIn(items, "q7qpy").after, QStringList{"qag8e"});
+        QCOMPARE(baseOf(itemIn(items, "q7qpy"), items), QStringLiteral("queue/qag8e"));
+
+        // One already in the queue, after the phase: put right when marked ready.
+        itemIn(items, "q7qpy").after = {"qwkdj", "qoutx"};
+        const FixPlace p = placeFix(st, items, "q7qpy");
+        QVERIFY(p.before.isEmpty());
+        QCOMPARE(p.changed, QStringList{"q7qpy"});
+        QCOMPARE(itemIn(items, "q7qpy").after, (QStringList{"qag8e", "qoutx"}));
+    }
+
+    // An item that hasn't started sits before the accepted (or started) fix:
+    // the next fix doesn't move ahead of that fix, only of what's after it.
+    void fixItems_placeFixNeverAheadOfASettledFix() {
+        for (const State settled : {State::Done, State::Running, State::Review}) {
+            Stack st;
+            st.id = "s9qd2";
+            st.items = {"qyrtt", "qwkdj", "qphs3", "qag8e"};
+            QList<Item> items = mandolin(st.id);
+            items << make("qphs3", State::Ready, {"qwkdj"}) << make("qag8e", settled, {"qwkdj"}, "queue/qag8e");
+            itemIn(items, "qphs3").stack = itemIn(items, "qag8e").stack = st.id;
+            itemIn(items, "qag8e").fixOf = "qwkdj";
+            fixIn(items, &st, "qwkdj", "q7qpy", State::Ready);
+            QVERIFY(placeFix(st, items, "q7qpy").before.isEmpty());
+            QCOMPARE(st.items, (QStringList{"qyrtt", "qwkdj", "qphs3", "qag8e", "q7qpy"}));
+            QCOMPARE(baseOf(itemIn(items, "q7qpy"), items), QStringLiteral("queue/qag8e"));
+            QCOMPARE(itemIn(items, "qphs3").after, QStringList{"qwkdj"});
+
+            // With a phase after that fix, it goes between the two.
+            st.items.insert(4, "qphs4");
+            items << make("qphs4", State::Draft, {"qag8e"});
+            itemIn(items, "qphs4").stack = st.id;
+            itemIn(items, "q7qpy").after = {"qphs4"};
+            QCOMPARE(placeFix(st, items, "q7qpy").before, QStringLiteral("qphs4"));
+            QCOMPARE(itemIn(items, "q7qpy").after, QStringList{"qag8e"});
+            QCOMPARE(itemIn(items, "qphs4").after, QStringList{"q7qpy"});
+        }
+    }
+
+    void fixItems_secondFixStartsFromTheAcceptedOneLoose() {
+        QList<Item> items = mandolin({});
+        QCOMPARE(fixIn(items, nullptr, "qwkdj", "qag8e", State::Done).after, QStringList{"qwkdj"});
+        fixIn(items, nullptr, "qwkdj", "qdrop", State::Dropped);
+        const Item second = fixIn(items, nullptr, "qwkdj", "q7qpy", State::Ready);
+        QCOMPARE(second.after, QStringList{"qag8e"});
+        QCOMPARE(second.fixOf, QStringLiteral("qwkdj"));
+        QCOMPARE(baseOf(second, items), QStringLiteral("queue/qag8e"));
+        // Both accepted: the card publishes the branch that has both.
+        itemIn(items, "q7qpy").state = State::Done;
+        itemIn(items, "q7qpy").branch = "queue/q7qpy";
+        QCOMPARE(looseReady(itemIn(items, "qwkdj"), items, "main").branch, QStringLiteral("queue/q7qpy"));
+        // A fix of the first fix builds on the second too, and one of another
+        // loose item has nothing to do with them.
+        QCOMPARE(fixIn(items, nullptr, "qag8e", "qnest", State::Draft).after, QStringList{"q7qpy"});
+        QCOMPARE(fixIn(items, nullptr, "qyrtt", "qothr", State::Draft).after, QStringList{"qyrtt"});
+    }
+
+    void fixItems_chainLooseFix() {
+        QList<Item> items = mandolin({});
+        fixIn(items, nullptr, "qwkdj", "qaaaa", State::Draft);
+        QCOMPARE(fixIn(items, nullptr, "qwkdj", "qbbbb", State::Ready).after, QStringList{"qaaaa"});
+        // Marked ready first, it doesn't wait on the draft.
+        QVERIFY(chainLooseFix(itemIn(items, "qbbbb"), items));
+        QCOMPARE(itemIn(items, "qbbbb").after, QStringList{"qwkdj"});
+        QVERIFY(!chainLooseFix(itemIn(items, "qbbbb"), items));
+        // The draft then goes after it; nothing waits in a circle.
+        itemIn(items, "qaaaa").state = State::Ready;
+        QVERIFY(chainLooseFix(itemIn(items, "qaaaa"), items));
+        QCOMPARE(itemIn(items, "qaaaa").after, QStringList{"qbbbb"});
+        QVERIFY(!chainLooseFix(itemIn(items, "qbbbb"), items));
+        QCOMPARE(itemIn(items, "qbbbb").after, QStringList{"qwkdj"});
+        // The one it waits on dropped: skipped. Another item it's after stays.
+        itemIn(items, "qbbbb").state = State::Dropped;
+        itemIn(items, "qaaaa").after << "qoutx";
+        QVERIFY(chainLooseFix(itemIn(items, "qaaaa"), items));
+        QCOMPARE(itemIn(items, "qaaaa").after, (QStringList{"qwkdj", "qoutx"}));
+        // Not for one in a stack, or no fix at all.
+        QVERIFY(!chainLooseFix(itemIn(items, "qwkdj"), items));
     }
 
     // ---- Files ----
@@ -3534,8 +3651,12 @@ private slots:
     void panelView_draftFixTiming() {
         NestedFixStack s;
         auto timing = [&] { return drawn(s.view(), "qr5m5")["timing"].toString(); };
-        s.drop("q3ubf");
-        QCOMPARE(timing(), QStringLiteral("Can't start: q3ubf was dropped"));
+        s.drop("q3ubf");  // marked ready, it goes after the last accepted fix instead
+        QCOMPARE(timing(), QStringLiteral("Can run once marked ready"));
+        s.at("qr5m5").after = {"qoutd"};  // dropped, but no item of this stack
+        s.items << make("qoutd", State::Dropped);
+        QCOMPARE(timing(), QStringLiteral("Can't start: qoutd was dropped"));
+        s.items.removeLast();
         s.at("qr5m5").after = {"qgone"};
         QCOMPARE(timing(), QStringLiteral("Can't start: qgone isn't in the queue"));
         s.at("qr5m5").after = {"q3ubf", "qphs4"};

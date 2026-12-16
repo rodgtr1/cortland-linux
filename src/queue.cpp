@@ -1291,19 +1291,136 @@ QStringList staleAfter(const QList<Item>& items, const QString& depId) {
     return out;
 }
 
-void addFix(Item& owner, Item& fix, Stack* stack) {
+// Whether `from` builds on `on`: through after: and fix_of, at any depth.
+static bool buildsOn(const QString& from, const QString& on, const QList<Item>& items) {
+    const auto byId = index(items);
+    QStringList todo{from};
+    QSet<QString> seen;
+    while (!todo.isEmpty()) {
+        const QString id = todo.takeLast();
+        if (id == on) return true;
+        const Item* it = byId.value(id, nullptr);
+        if (!it || seen.contains(id)) continue;
+        seen.insert(id);
+        todo << it->after;
+        if (!it->fixOf.isEmpty()) todo << it->fixOf;
+    }
+    return false;
+}
+
+// A loose item and its fixes (looseFixes), for the one `owner` belongs to: in
+// the order they build on each other. Just `owner` and what fixes it when it's
+// outside any chain (under a dropped fix).
+static QList<const Item*> looseChain(const Item& owner, const QList<Item>& items) {
+    const QString rootId = looseRootOf(owner, items);
+    const Item* root = &owner;
+    for (const Item& it : items)
+        if (it.id == rootId) root = &it;
+    return QList<const Item*>{root} + looseFixes(*root, items);
+}
+
+void addFix(Item& owner, Item& fix, Stack* stack, const QList<Item>& items) {
     fix.fixOf = owner.id;
     fix.state = State::Draft;
     if (fix.title.isEmpty()) fix.title = QStringLiteral("Fix: %1").arg(owner.title.isEmpty() ? owner.id : owner.title);
     if (!owner.fixes.contains(fix.id)) owner.fixes << fix.id;
     if (stack && !stack->items.isEmpty()) {
         fix.stack = stack->id;
-        fix.after = {stack->items.last()};
+        // The last item that isn't dropped: one after a dropped item would
+        // never start.
+        const auto byId = index(items);
+        QString prev;
+        for (qsizetype i = stack->items.size() - 1; i >= 0 && prev.isEmpty(); --i) {
+            const QString& id = stack->items.at(i);
+            const Item* p = id == owner.id ? &owner : byId.value(id, nullptr);
+            if (id != fix.id && (p ? p->state != State::Dropped : items.isEmpty())) prev = id;
+        }
+        fix.after = {prev.isEmpty() ? stack->items.last() : prev};
         if (!stack->items.contains(fix.id)) stack->items << fix.id;
     } else {
         fix.stack.clear();
         fix.after = {owner.id};
+        for (const Item* it : looseChain(owner, items))
+            if (it->id != fix.id && buildsOn(it->id, owner.id, items)) fix.after = {it->id};
     }
+}
+
+bool chainLooseFix(Item& fix, const QList<Item>& items) {
+    if (fix.fixOf.isEmpty() || !fix.stack.isEmpty()) return false;
+    const Item* owner = nullptr;
+    for (const Item& it : items)
+        if (it.id == fix.fixOf) owner = &it;
+    if (!owner || !owner->stack.isEmpty()) return false;
+    const QList<const Item*> chain = looseChain(*owner, items);
+    QString onto = owner->id;
+    for (const Item* it : chain)
+        if (it->id != fix.id && it->state != State::Draft && it->state != State::Dropped &&
+            buildsOn(it->id, owner->id, items) && !buildsOn(it->id, fix.id, items))
+            onto = it->id;
+    // In place of what it waited on among the item's fixes, dropped ones
+    // included; a dependency on anything else stays.
+    const QString unit = unitIdOf(*owner, items);
+    QStringList after;
+    bool chained = false;
+    for (const QString& id : std::as_const(fix.after)) {
+        const Item* d = nullptr;
+        for (const Item& it : items)
+            if (it.id == id) d = &it;
+        const bool ours = d && (d->id == owner->id || (!unit.isEmpty() && unitIdOf(*d, items) == unit));
+        chained = chained || ours;
+        if (const QString& a = ours ? onto : id; !after.contains(a)) after << a;
+    }
+    if (!chained || after == fix.after) return false;
+    fix.after = after;
+    return true;
+}
+
+// Where a fix marked ready goes in its stack: in front of `target` (-1: it
+// stays where it is), after `prev`, the last item before that place that isn't
+// dropped. Never ahead of a fix that's done or started: the newest accepted
+// work is that fix's branch, so a fix placed before it would start from a
+// commit without it. `after` is what the fix then waits on: staying, its own,
+// unless that names a dropped item of the stack or work older than such a fix
+// right before it. An id without a state (the list may leave finished items
+// out) counts as there.
+struct FixSlot {
+    qsizetype target = -1;
+    QString prev;
+    QStringList after;
+};
+static FixSlot fixSlot(const QStringList& listed, qsizetype owner, qsizetype from, const QStringList& after,
+                       const std::function<std::optional<State>(const QString&)>& stateOf,
+                       const std::function<bool(const QString&)>& isFix) {
+    auto settledFix = [&](const QString& id) {
+        const std::optional<State> st = stateOf(id);
+        return st && (*st == State::Done || started(*st)) && isFix(id);
+    };
+    FixSlot slot;
+    qsizetype first = owner + 1;
+    for (qsizetype i = first; i < from; ++i)
+        if (settledFix(listed.at(i))) first = i + 1;
+    for (qsizetype i = first; i < from && slot.target < 0; ++i) {
+        const std::optional<State> st = stateOf(listed.at(i));
+        if (!st || *st == State::Done || *st == State::Dropped || started(*st)) continue;
+        if (*st == State::Ready && isFix(listed.at(i))) continue;  // a fix in line already: it goes first
+        slot.target = i;
+    }
+    for (qsizetype i = (slot.target < 0 ? from : slot.target) - 1; i >= 0 && slot.prev.isEmpty(); --i)
+        if (stateOf(listed.at(i)) != State::Dropped) slot.prev = listed.at(i);
+    slot.after = after;
+    if (slot.prev.isEmpty()) return slot;
+    if (slot.target >= 0) {
+        slot.after = {slot.prev};
+        return slot;
+    }
+    const bool dropped = std::any_of(after.cbegin(), after.cend(), [&](const QString& a) {
+        return listed.contains(a) && stateOf(a) == State::Dropped;
+    });
+    if (!dropped && (after.contains(slot.prev) || !settledFix(slot.prev))) return slot;
+    slot.after.clear();  // a dependency from outside the stack stays
+    for (const QString& a : after)
+        if (const QString& to = listed.contains(a) ? slot.prev : a; !slot.after.contains(to)) slot.after << to;
+    return slot;
 }
 
 FixPlace placeFix(Stack& stack, QList<Item>& items, const QString& fixId) {
@@ -1318,26 +1435,29 @@ FixPlace placeFix(Stack& stack, QList<Item>& items, const QString& fixId) {
     const int owner = stack.items.indexOf(fix->fixOf);
     const int from = stack.items.indexOf(fixId);
     if (owner < 0 || from <= owner) return out;
-    int target = -1;
-    for (int i = owner + 1; i < from; ++i) {
-        const Item* t = find(stack.items.at(i));
-        if (!t || t->state == State::Done || t->state == State::Dropped || started(t->state)) continue;
-        if (!t->fixOf.isEmpty() && t->state == State::Ready) continue;  // a fix in line already: it goes first
-        target = i;
-        break;
+    const FixSlot slot = fixSlot(
+        stack.items, owner, from, fix->after,
+        [&](const QString& id) {
+            const Item* it = find(id);
+            return it ? std::optional<State>(it->state) : std::nullopt;
+        },
+        [&](const QString& id) {
+            const Item* it = find(id);
+            return it && !it->fixOf.isEmpty();
+        });
+    if (slot.target < 0) {
+        if (slot.after != fix->after) {
+            fix->after = slot.after;
+            out.changed << fixId;
+        }
+        return out;
     }
-    if (target < 0) return out;
-    Item* t = find(stack.items.at(target));
-    // The item it now runs after: the last one before the target that isn't
-    // dropped (the phase it fixes at the earliest). Not the target's own
-    // `after`, which may still name a dropped item. One not in `items` (the
-    // daemon's list leaves finished ones out) counts as there.
-    QString prev;
-    for (int i = target - 1; i >= 0 && prev.isEmpty(); --i) {
-        const Item* p = find(stack.items.at(i));
-        if (!p || p->state != State::Dropped) prev = stack.items.at(i);
-    }
+    const qsizetype target = slot.target;
+    // The item it now runs after: not the target's own `after`, which may
+    // still name a dropped item.
+    const QString prev = slot.prev;
     if (prev.isEmpty()) return out;
+    Item* t = find(stack.items.at(target));
     // Out of its old place: what ran after the fix in this stack runs after
     // what it did. An item outside the stack that names the fix keeps it.
     const QStringList fixAfter = fix->after;
@@ -3592,17 +3712,13 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             listed << v.toString();
         QString before;
         const qsizetype owner = listed.indexOf(str(o, "fix_of")), from = listed.indexOf(id);
-        for (qsizetype i = owner + 1; owner >= 0 && i < from && before.isEmpty(); ++i) {
-            if (!byId.contains(listed[i])) continue;
-            const State st = stateOf(listed[i]);
-            if (st == State::Done || st == State::Dropped || started(st)) continue;
-            if (st == State::Ready && !str(byId.value(listed[i]), "fix_of").isEmpty()) continue;  // in line already
-            before = listed[i];
-            for (qsizetype j = i - 1; j >= 0; --j) {
-                if (isDropped(listed[j])) continue;
-                after = {listed[j]};
-                break;
-            }
+        if (owner >= 0 && from > owner) {
+            const FixSlot slot = fixSlot(
+                listed, owner, from, after,
+                [&](const QString& x) { return byId.contains(x) ? std::optional<State>(stateOf(x)) : std::nullopt; },
+                [&](const QString& x) { return !str(byId.value(x), "fix_of").isEmpty(); });
+            if (slot.target >= 0) before = listed[slot.target];
+            after = slot.after;
         }
         const bool checksDo = str(o, "after_mode") == QLatin1String("checks");
         QStringList waits;

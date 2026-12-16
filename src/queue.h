@@ -457,17 +457,29 @@ QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged
 QStringList staleAfter(const QList<Item>& items, const QString& depId);
 
 // Fix items: `fix` becomes a fix of `owner` (fix_of; owner's fixes gets it)
-// and a draft. With a stack it joins the stack's end, after its last item;
-// with none it stands alone, after the owner so it builds on its work.
-void addFix(Item& owner, Item& fix, Stack* stack);
+// and a draft. With a stack it joins the stack's end, after its last item that
+// isn't dropped; with none, after the newest fix that isn't dropped in the
+// owner's chain (looseFixes), or after the owner when it's the first, so it
+// builds on the newest work. `items` is the queue as it is; without it nothing
+// is known to be dropped or to fix the owner already.
+void addFix(Item& owner, Item& fix, Stack* stack, const QList<Item>& items = {});
+
+// A loose fix marked ready: it runs after the newest fix in the chain that's
+// ready, started or done, past drafts (they may never run) and dropped ones,
+// so it starts from the latest accepted fix. A draft passed over goes after
+// this one when it's marked ready in turn. `items` is the queue, with or
+// without `fix` in it. True when its `after` changed.
+bool chainLooseFix(Item& fix, const QList<Item>& items);
 
 // A fix marked ready moves up its stack to run as soon as it can: in front of
 // the first item after the phase it fixes that hasn't started (done, dropped,
 // started items and fixes already in line are passed over). It takes that
 // item's place in the chain (its `after`), and the item then runs after the
-// fix. Nothing moves when everything after the phase has started, or the fix
-// is already there. `before` names the item it now runs in front of, and
-// `changed` the items whose `after` changed (the fix's among them).
+// fix. It never goes ahead of a fix that's done or started, whose branch is
+// the newest work. Nothing moves when everything after the phase has started,
+// or the fix is already there; its `after` is still put right when it names a
+// dropped item or work older than such a fix. `before` names the item it now runs in front of,
+// and `changed` the items whose `after` changed (the fix's among them).
 struct FixPlace {
     QString before;
     QStringList changed;
