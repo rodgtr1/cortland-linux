@@ -290,7 +290,8 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
         });
         if (added.isEmpty())
             return conn->reply(qFail(QStringLiteral("follow_ups: add each follow-up first, with cortland-ctl queue add "
-                                                    "--fix-of %1 \"<what's left>\", then give the verdict")
+                                                    "--fix-of %1 \"<what's left>\", then give the verdict. If all of it is known "
+                                                    "already, so none was added, give accept and name what has it")
                                          .arg(id)));
     }
     // Acted on only if the reviewer left the branch and worktree as they

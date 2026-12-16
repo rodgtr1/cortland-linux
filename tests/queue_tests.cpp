@@ -12,6 +12,8 @@
 #include "queuecandidate.h"
 #include "queuenext.h"
 #include "queueoverlap.h"
+#include "queuefollowup.h"
+#include "followupfixture.h"
 #include "queueexplain.h"
 
 using namespace queue;
@@ -748,6 +750,139 @@ private slots:
         QCOMPARE(plan->items.at(0).body.trimmed(), QStringLiteral("spec 1"));
         QCOMPARE(plan->items.at(1).afterMode, AfterMode::Accept);
         QVERIFY(!renderItem(plan->items.at(1)).contains("after_mode"));
+    }
+
+    // ---- Before a fix item is added (queuefollowup.h) ----
+
+    void followUp_testsAndSources() {
+        using namespace followupfixture;
+        QCOMPARE(testsIn(kQzhv8), (QStringList{"agentMailQuestionToTheLead", "splitPinnedToTheQueueRepositoryRunsNoPlantedHook"}));
+        QCOMPARE(testsIn(kQ5wjn), QStringList{"DaemonTests::headlessChecksSurviveTakeover"});
+        QCOMPARE(testsIn(kQr5m5), QStringList{"DaemonTests::restoreSessionClaimedSkipsDuplicatesAndNoticeCounts"});
+        QCOMPARE(testsIn(kAgain71Cwd), (QStringList{"agyWorktreeSplitOutsideTheQueueTrustsNothing", "splitPinnedToTheQueueRepositoryRunsNoPlantedHook"}));
+        QCOMPARE(testsIn("test_sorts_by_date fails in tests/test_search.py::test_sorts_by_date."), QStringList{"test_sorts_by_date"});
+        QVERIFY(testsIn("The parser drops the last line. Fix readLastLine() in src/parser.cpp.").isEmpty());
+        QCOMPARE(sourcesIn(kAgain71Cwd), (QStringList{"tools/daemon/daemonserver.cpp", "src/ptyprocess.cpp"}));
+        QVERIFY(sourcesIn("See https://x.example/a/b.cpp, /etc/a/b.conf, ../up/x.cpp and tests/daemon_tests.cpp").isEmpty());
+        QVERIFY(sameTest("DaemonTests::parses", "parses"));
+        QVERIFY(!sameTest("DaemonTests::parses", "QueueTests::parses"));
+        // A draft's own note names other items' tests: not what it's for.
+        QVERIFY(testsIn("Broken.\n\n## Checked before it was added\n\n- Compared with qr5m5: the same test, ATests::x\n").isEmpty());
+        // `tests` is kept in the file, and wins over the spec.
+        Item it = make("qaaaa", State::Draft);
+        it.body = kRest;
+        it.tests = QStringList{"DaemonTests::statusSurvivesWindowDetachAndReattach"};
+        const auto back = parseItem(renderItem(it), "qaaaa", nullptr);
+        QVERIFY(back.has_value());
+        QCOMPARE(testsOf(*back), it.tests);
+    }
+
+    void followUp_heldWithWhereItIs() {
+        using namespace followupfixture;
+        const QString three = "Fix: Phase 3: Recheck dependencies and serialize conflicting operations";
+        const QList<Item> items{item("qewnq", State::Done, "Phase 3", "Recheck.", "", "sdbqm"),
+                                item("q6psn", State::Done, "Fix: Phase 3", "tabLayoutsStoredListedAndPruned is a flaky test.", "qewnq", "sdbqm"),
+                                item("qr5m5", State::Draft, "Fix: Fix: Phase 3", kQr5m5, "q6psn", "sdbqm"),
+                                item("qzhv8", State::Done, "Fix: mail", kQzhv8, "q7eek"), item("q5wjn", State::Done, "Takeover", kQ5wjn)};
+        FollowUpFacts f;
+        f.target = "origin/main";
+        f.targetCommit = QString(40, 'a');
+        f.fixedIn = {{"qzhv8", FixedIn::Target}, {"q5wjn", FixedIn::Target}, {"q6psn", FixedIn::Branch}, {"qewnq", FixedIn::Branch}};
+        auto find = [&](const char* spec, const QStringList& tests = {}) {
+            FollowUp u;
+            u.fixOf = "qewnq";
+            u.spec = spec;
+            u.tests = tests;
+            return u;
+        };
+        auto ids = [](const FollowUpCheck& c) {
+            QStringList out;
+            for (const QJsonValue& v : c.json["related"].toArray()) out << v["id"].toString() + ":" + v["where"].toString();
+            return out;
+        };
+
+        // #71 and #75 again: fixed upstream, not on the stack. Not "fixed".
+        for (const auto& [spec, id] : {std::pair{kAgain71, "qzhv8"}, std::pair{kAgain71Cwd, "qzhv8"}, std::pair{kAgain75, "q5wjn"}}) {
+            const FollowUpCheck c = checkFollowUp(find(spec), items, f);
+            QVERIFY(c.held);
+            QCOMPARE(ids(c), QStringList{QString(id) + ":target"});
+            QVERIFY2(c.message.contains("on origin/main, but not on this branch") && c.message.contains("needs origin/main brought in"), qPrintable(c.message));
+        }
+        // On the stack already: run it again, not "fixed upstream".
+        FollowUpCheck c = checkFollowUp(find("DaemonTests::tabLayoutsStoredListedAndPruned is flaky."), items, f);
+        QCOMPARE(ids(c), QStringList{"q6psn:branch"});
+        QVERIFY(c.message.contains("if it still fails, that fix didn't hold"));
+
+        // Partly known: which part is said, and the rest alone goes in, the
+        // other test left to the nested fix that has it.
+        c = checkFollowUp(find(kPartly), items, f);
+        QVERIFY(c.held);
+        QCOMPARE(ids(c), QStringList{"qr5m5:queued"});
+        QCOMPARE(c.json["new_tests"].toArray(), QJsonArray{"DaemonTests::statusSurvivesWindowDetachAndReattach"});
+        QVERIFY2(c.message.contains("--test DaemonTests::statusSurvivesWindowDetachAndReattach"), qPrintable(c.message));
+        c = checkFollowUp(find(kRest, {"DaemonTests::statusSurvivesWindowDetachAndReattach"}), items, f);
+        QVERIFY2(!c.held && c.message.isEmpty(), qPrintable(c.message));
+        QVERIFY2(c.note.contains("qr5m5 has restoreSessionClaimed"), qPrintable(c.note));
+
+        // One phase, one inherited title, two problems: both fine.
+        QList<Item> more = items;
+        more << item("qy457", State::Ready, qPrintable(three), "DaemonTests::queueStartsInOrder fails: the second starts first.", "qewnq", "sdbqm");
+        c = checkFollowUp(find("DaemonTests::queueStopsTheWorker fails: its pane stays."), more, f);
+        QVERIFY2(!c.held && c.json.isEmpty() && c.note.isEmpty(), qPrintable(c.message));
+        // The same test name in another suite is another test.
+        QVERIFY(!checkFollowUp(find("QueueTests::queueStartsInOrder fails."), more, f).held);
+    }
+
+    void followUp_reasonsAreKept() {
+        using namespace followupfixture;
+        Item first = item("qr5m5", State::Draft, "Fix", kQr5m5, "q6psn"), late = item("qlate", State::Draft, "Fix", kQr5m5, "q9k28"),
+             gone = item("qgone", State::Dropped, "Fix", kQr5m5);
+        FollowUpFacts f;
+        f.target = "main";
+        f.targetCommit = QString(40, 'b');
+        FollowUp u;
+        u.fixOf = "qewnq";
+        u.spec = kQr5m5;
+        QVERIFY(checkFollowUp(u, {first}, f).held);
+        u.uncertain = "It fails the same way as qr5m5's, but on an idle machine; no time to trace it.";
+        FollowUpCheck c = checkFollowUp(u, {first}, f);
+        QVERIFY(!c.held);
+        QVERIFY2(c.note.contains("Unconfirmed") && c.note.contains("no time to trace it") && c.note.contains("bbbbbbbbb"), qPrintable(c.note));
+        // One added since it looked: the reason says nothing of it.
+        c = checkFollowUp(u, {first, late}, f);
+        QVERIFY(c.held);
+        QVERIFY2(c.message.contains("doesn't say about qlate"), qPrintable(c.message));
+        u.uncertain.clear();
+        u.distinct = "Not qr5m5: the count is too high, not too low.";
+        QVERIFY(!checkFollowUp(u, {first}, f).held);
+        // Dropped ones are said too; its own item, and a fix's started owner, aren't.
+        u.distinct.clear();
+        QCOMPARE(checkFollowUp(u, {gone}, f).json["related"][0]["where"].toString(), QStringLiteral("dropped"));
+        u.fromItem = "qr5m5";
+        QVERIFY(!checkFollowUp(u, {first}, f).held);
+        u.fromItem.clear();
+        u.fixOf = "qr5m5";
+        QVERIFY(checkFollowUp(u, {first}, f).held);  // not started: adding another is still a duplicate
+        first.state = State::Review;
+        QVERIFY(!checkFollowUp(u, {first}, f).held);
+
+        // No test: the same text, or the same code as an open item.
+        u.fixOf = "qewnq";
+        u.spec = "looseTitle overlaps looseStatus when the waiting text is long.";
+        const Item same = item("qsame", State::Ready, "Fix", "looseTitle   overlaps looseStatus when\nthe waiting text is long.");
+        const Item near = item("qnear", State::Ready, "Fix", "Clamp looseTitle and looseStatus in src/QueueView.qml.");
+        const Item one = item("qonex", State::Ready, "Fix", "looseTitle has the wrong color.");
+        QCOMPARE(checkFollowUp(u, {same, near, one}, f).json["related"].toArray().size(), 2);
+
+        // Commits upstream hold it too; what wasn't checked is said, and holds nothing.
+        c = checkFollowUp(u, {}, f);
+        QVERIFY(!c.held && c.note.isEmpty());
+        f.unchecked = QStringList{"what origin's main has gained"};
+        c = checkFollowUp(u, {}, f);
+        QVERIFY(!c.held && c.note.contains("Not checked: what origin's main has gained"));
+        f.commits = {{QString(40, 'c'), "Clamp the title", {}, {"src/QueueView.qml"}}};
+        c = checkFollowUp(u, {}, f);
+        QVERIFY2(c.held && c.message.contains("ccccccccc “Clamp the title”, on main and not on this branch, changes src/QueueView.qml"), qPrintable(c.message));
     }
 
     // ---- Overlapping work (queueoverlap.h) ----
@@ -1925,6 +2060,7 @@ private slots:
         // Never an invented identity; fix items for bugs that don't block.
         QVERIFY(part.contains(QStringLiteral("never set an identity yourself")));
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of")));
+        QVERIFY(part.contains(QStringLiteral("compare the failing tests and causes, not titles")));
         // Rules for waiting on commands.
         QVERIFY(part.contains(QStringLiteral("run them under timeout")));
         QVERIFY(part.contains(QStringLiteral("make it print why it stopped")));
@@ -2387,6 +2523,7 @@ private slots:
         for (const char* v : {"- accept:", "- follow_ups:", "- send_back:", "- needs_you:"}) QVERIFY2(part.contains(QLatin1String(v)), v);
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue verdict q7k2m <verdict>")));
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of q7k2m")));
+        QVERIFY(part.contains(QStringLiteral("When all that's left is known already, give accept")));
         QVERIFY(part.contains(QStringLiteral("no screenshots")));
         QVERIFY(part.size() < 8000);  // task_spawn's limit
         QVERIFY(reviewerDoneWhen(it).contains(QStringLiteral("queue verdict")));

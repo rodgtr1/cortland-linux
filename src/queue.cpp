@@ -55,7 +55,7 @@ const QStringList kItemKeys = {
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
     QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"), QStringLiteral("checks_wait_ms"),
-    QStringLiteral("base_commit"), QStringLiteral("paths"),
+    QStringLiteral("base_commit"), QStringLiteral("paths"), QStringLiteral("tests"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
@@ -254,7 +254,8 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
             it.paths << (path.isEmpty() ? p : path);
         }
         it.paths.removeDuplicates();
-    } else if (key == QLatin1String("stack")) it.stack = v;
+    } else if (key == QLatin1String("tests")) it.tests = listOf(value);
+    else if (key == QLatin1String("stack")) it.stack = v;
     else if (key == QLatin1String("done_when")) it.doneWhen = v.isEmpty() ? QStringLiteral("verify") : v;
     else if (key == QLatin1String("timeout")) it.timeout = v;
     else if (key == QLatin1String("budget_usd")) it.budgetUsd = v;
@@ -340,6 +341,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("after")) return formatList(it.after);
     if (key == QLatin1String("after_mode")) return it.afterMode == AfterMode::Accept ? QString() : afterModeName(it.afterMode);
     if (key == QLatin1String("paths")) return formatList(it.paths);
+    if (key == QLatin1String("tests")) return formatList(it.tests);
     if (key == QLatin1String("stack")) return formatString(it.stack);
     if (key == QLatin1String("done_when"))
         return it.doneWhen == QLatin1String("verify") ? QString() : formatString(it.doneWhen);
@@ -1577,8 +1579,11 @@ QString workerPart(const Item& it, const QString& evidence) {
                            "yourself (no git config user.*, no --author, no -c user.*).\n"
                            "A bug outside your item that blocks you: ask. One that doesn't: add a fix item for the "
                            "person, cortland-ctl queue add --fix-of <id of the item whose work has the bug, such as one "
-                           "in the handoff> \"<what's wrong, where, how to tell it's fixed>\" (it waits as a "
-                           "draft), say so in your report, and carry on with your own item.\n"
+                           "in the handoff> --test <each failing test> \"<what's wrong, where, how to tell it's "
+                           "fixed>\" (it waits as a draft), say so in your report, and carry on with your own item. "
+                           "It's compared with the queue and the default branch first: if it isn't added because it "
+                           "may be known, compare the failing tests and causes, not titles, then do as it says. "
+                           "Never leave a finding out of your report.\n"
                            "Long or background commands: run them under timeout (timeout 10m <command>). Give any "
                            "polling or wait loop a deadline, and make it print why it stopped. Before you report, "
                            "stop every background process you started. Don't end your turn to wait on something you "
@@ -2053,6 +2058,7 @@ QJsonObject toJson(const Item& it, bool body) {
     if (!it.after.isEmpty()) o[QStringLiteral("after")] = QJsonArray::fromStringList(it.after);
     if (it.afterMode != AfterMode::Accept) o[QStringLiteral("after_mode")] = afterModeName(it.afterMode);
     if (!it.paths.isEmpty()) o[QStringLiteral("paths")] = QJsonArray::fromStringList(it.paths);
+    if (!it.tests.isEmpty()) o[QStringLiteral("tests")] = QJsonArray::fromStringList(it.tests);
     put("stack", it.stack);
     if (it.doneWhen != QLatin1String("verify")) o[QStringLiteral("done_when")] = it.doneWhen;
     if (it.order) o[QStringLiteral("order")] = *it.order;
@@ -2271,8 +2277,10 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
         "Give exactly one verdict, with cortland-ctl queue verdict %1 <verdict> \"<text>\":\n"
         "- accept: it does what the spec asks. The text is a short sign-off: what you checked and why it passes.\n"
         "- follow_ups: it passes, but something is left. First add each as a fix item, cortland-ctl queue add "
-        "--fix-of %1 \"<what's left, where, how to tell it's fixed>\", then give follow_ups with a sign-off "
-        "that names them.\n"
+        "--fix-of %1 --test <each failing test> \"<what's left, where, how to tell it's fixed>\", then give "
+        "follow_ups with a sign-off that names them. It's compared with the queue and the default branch first: "
+        "if it isn't added because it may be known, compare the failing tests and causes, not titles, then do as "
+        "it says. When all that's left is known already, give accept, naming what has it.\n"
         "- send_back: it doesn't do what the spec asks yet. The text is your feedback to the worker: what's "
         "wrong, where, and what done looks like.\n"
         "- needs_you: only for what isn't yours to decide or judge: a change of scope, a product choice, "

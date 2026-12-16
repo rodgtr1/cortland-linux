@@ -54,6 +54,9 @@ using namespace daemonqueue;
 
 namespace {
 
+// What makes a queue_add a fix item's, compared first (queueAddFix).
+constexpr const char* kFixKeys[] = {"fix_of", "tests", "distinct", "uncertain", "check"};
+
 // git's (or gh's) last line, else `fallback`.
 QString lastLine(const QString& err, const QString& fallback) {
     const QString why = err.trimmed().split(QLatin1Char('\n')).last().trimmed();
@@ -263,8 +266,14 @@ QJsonObject updatePr(const QString& root, const QString& branch, const QString& 
 
 // --- Requests -----------------------------------------------------------------
 
-void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r,
+void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& request,
                                const QString& callerPane, const DaemonSession* callerSession) {
+    // The item a fix item's finder works on or reviews (queueAddFix):
+    // cortlandd's to say, never the request's.
+    QJsonObject r = request;
+    r.remove(QStringLiteral("_from_item"));
+    if (action == QLatin1String("queue_add") && !callerPane.isEmpty())
+        if (const taskboard::Task* t = taskOfWorkerConst(callerPane); t && !t->queueItem.isEmpty()) r[QStringLiteral("_from_item")] = t->queueItem;
     if (!m_config || !m_config->queueEnabled()) {
         conn->reply(qFail(QStringLiteral("The queue is off: turn it on in Preferences > Agents > Work queue "
                                           "([queue] enabled = true in config.toml)")));
@@ -871,6 +880,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
 
     const bool hasChecks = repoHasChecks(root, m_config);
 
+    if (action == QLatin1String("queue_add") &&
+        std::any_of(std::begin(kFixKeys), std::end(kFixKeys), [&r](const char* k) { return r.contains(QLatin1String(k)); }))
+        return queueAddFix(conn, r, root, agent, adder, restricted);
     if (action == QLatin1String("queue_add")) return reply(queueAdd(root, r, agent, false, adder, restricted));
     if (action == QLatin1String("queue_propose") || action.startsWith(QLatin1String("queue_proposal_")))
         return queueProposal(conn, action, r, root, agent, adder, restricted);
@@ -1991,6 +2003,11 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         it.paths.removeDuplicates();
     }
     if (const QString e = queue::plannedPathsError(it); !e.isEmpty()) return qFail(e);
+    if (r.contains(QStringLiteral("tests"))) {
+        it.tests.clear();
+        for (const QJsonValue& v : r.value(QStringLiteral("tests")).toArray())
+            if (const QString t = v.toString().simplified(); !t.isEmpty() && !it.tests.contains(t)) it.tests << t;
+    }
     override(it, 0);
     it.created = created(0);
 
@@ -2075,7 +2092,7 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
     auto fail = [conn](const QString& e) { conn->reply(qFail(e)); };
 
     if (action == QLatin1String("queue_propose")) {
-        for (const char* k : {"fix_of", "after", "worker", "ready", "title", "done_when", "after_mode", "paths"})
+        for (const char* k : {"fix_of", "after", "worker", "ready", "title", "done_when", "after_mode", "paths", "tests", "distinct", "uncertain", "check"})
             if (r.contains(QLatin1String(k)))
                 return fail(QStringLiteral("queue propose takes the plan only (--file plan.md or -): its fields go "
                                            "in its front matter"));

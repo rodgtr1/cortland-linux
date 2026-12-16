@@ -88,6 +88,9 @@ struct Item {
     // (queueoverlap.h). Empty: not known, which never means "none". Advice
     // only: they don't order items or limit what its worker may touch.
     QStringList paths;
+    // tests: the failing tests a fix is for, as its finder gave them
+    // (queuefollowup.h). Empty: those its spec names.
+    QStringList tests;
     QString stack;
     QString doneWhen = QStringLiteral("verify");
     QString timeout;
