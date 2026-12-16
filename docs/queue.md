@@ -551,8 +551,9 @@ fails, the card shows its first meaningful line, not GraphQL's whole list.
 each change one branch: the PR's head on origin, or the item's branch here.
 `cortlandd` runs one of them at a time per repository and branch, whichever
 window or command asked (`refEnter`, the heavy checks' gate with a line per
-branch). The next waits its turn, then reads the files and origin again, so
-the second of two Open PRs finds the first one's PR and creates none. Other
+branch). Duplicate requests for a publishing unit get an immediate
+`publishing` reply. A different unit targeting that branch waits its turn,
+then reads the files and origin again to avoid creating a second PR. Other
 branches don't wait, and a wait holds no runner slot. It ends when the one
 before it ends, however that went; after 10 minutes it gives up with nothing
 done. A client that's gone by its turn is skipped. The line is in memory: a
@@ -751,8 +752,8 @@ PR again once the PR has the commit pushes nothing and creates nothing.
 window, a retry after the panel stopped waiting) is refused with `code:
 "publishing"` and nothing is sent. Meanwhile its integration view has
 `publishing: true`, and the next step is `publishing`: a disabled
-**Opening PR…** or **Updating PR…**, in every window. Units don't wait for
-each other. If it fails once the window that asked is gone, the view keeps
+**Opening PR…** or **Updating PR…**, in every window. Units on different branches
+run independently. If it fails once the window that asked is gone, the view keeps
 why (`publish_error`, shown as "The last try failed: …") until the next try
 or accept. A `gh pr create` stopped for taking too long isn't taken for a
 failure before GitHub was asked whether the PR is there.

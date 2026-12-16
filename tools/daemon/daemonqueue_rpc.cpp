@@ -1022,6 +1022,15 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             const QString recUrl = loose ? loose->prUrl : st->prUrl;
             const QString recBranch = loose ? loose->prBranch : st->prBranch;
             const QString recPublished = loose ? loose->publishedCommit : st->publishedCommit;
+            // Reject duplicate clicks before joining the branch line. Rechecked
+            // on entry when another unit was changing the same branch.
+            if (pr && m_queues[root].publishes.value(sid).working) {
+                QJsonObject busy = qFail(QStringLiteral("%1's pull request is already being opened or updated: nothing "
+                                                        "was sent again. Its card says when it's done.")
+                                             .arg(sid));
+                busy[QStringLiteral("code")] = QStringLiteral("publishing");
+                return replyC(busy);
+            }
             if (const QString ref = recUrl.isEmpty() ? branch : recBranch; pr && !preview && (!held || held->branch != ref)) {
                 refEnter(root, ref, sid, [c] { return c && !c->peerGone(); },
                          [act = self.lock(), def, failC](const RefHeld& got, const QString& error) {
@@ -1037,22 +1046,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 return failC(QStringLiteral("Nothing was pushed: the commit to publish changed since the preview (%1 then, "
                                             "%2 now). Preview again.")
                                  .arg(expectCommit.left(7), commit.isEmpty() ? QStringLiteral("none") : commit.left(7)));
-            // One at a time per unit: the same click twice, the card and the
-            // drawer, another window, or a retry after the window stopped
-            // waiting. Checked here, with nothing in between, on the event loop.
-            if (pr) {
-                QueueRunner& run = m_queues[root];
-                if (run.publishes.value(sid).working) {
-                    QJsonObject busy = qFail(QStringLiteral("%1's pull request is already being opened or updated: nothing "
-                                                            "was sent again. Its card says when it's done.")
-                                                 .arg(sid));
-                    busy[QStringLiteral("code")] = QStringLiteral("publishing");
-                    return replyC(busy);
-                }
-                if (!preview) {
-                    run.publishes.insert(sid, {true, commit, {}});
-                    queueChanged(root);
-                }
+            if (pr && !preview) {
+                m_queues[root].publishes.insert(sid, {true, commit, {}});
+                queueChanged(root);
             }
             inBackground(
                 this,

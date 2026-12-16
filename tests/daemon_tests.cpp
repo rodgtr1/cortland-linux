@@ -10738,7 +10738,8 @@ private slots:
                      QStringLiteral("The reviewer changed the worktree (1 new commit; modified: notes.txt), so its "
                                     "verdict (approved) isn't acted on.")),
                  qPrintable(it.verdictText));
-        QVERIFY(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"));
+        // The daemon saves the verdict before the CLI writes its reply.
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"), 5000);
         const QJsonObject last = r.show(QStringLiteral("qrevc")).value(QStringLiteral("reviews")).toArray().last().toObject();
         QCOMPARE(last.value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
         QVERIFY(last.value(QStringLiteral("not_acted_on")).toBool());
@@ -15231,7 +15232,7 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), 0);
     }
 
-    // Open PR from two clients at once (docs/queue.md, "One at a time per
+    // Two distinct units publishing the same branch (docs/queue.md, "One at a time per
     // branch"): the second waits for the first and finds its PR, whatever
     // becomes of the first; another branch doesn't wait, nor does the runner.
     void queueIntegrationOneAtATimePerBranch() {
@@ -15257,6 +15258,10 @@ private slots:
         const QByteArray oldPath = qgetenv("PATH");
         qputenv("PATH", bin.toUtf8() + ":" + oldPath);
         auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        // Blocking test clients must not consume the daemon's global pool
+        // while waiting for replies, especially on small CI runners.
+        QThreadPool clients;
+        clients.setMaxThreadCount(3);
         // Whatever fails, no fake gh is left waiting.
         auto letGo = qScopeGuard([&] {
             for (const QString& f : QDir(bin).entryList({QStringLiteral("held-*"), QStringLiteral("hold-*")})) QFile::remove(bin + QLatin1Char('/') + f);
@@ -15282,7 +15287,7 @@ private slots:
         // Each on a connection of its own, as two windows ask.
         auto openPr = [&](const QString& id) {
             const QJsonObject req{{QStringLiteral("action"), QStringLiteral("queue_stack_pr")}, {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}};
-            return QtConcurrent::run([req, ctrl = q.rig.ctrl] { return sendIpcSync(ctrl, req, 120000); });
+            return QtConcurrent::run(&clients, [req, ctrl = q.rig.ctrl] { return sendIpcSync(ctrl, req, 120000); });
         };
         auto log = [&](const QByteArray& line) { return int(q.rig.read(QStringLiteral("bin/log")).count(line + '\n')); };
         auto hold = [&](const QString& id) { q.rig.write(QStringLiteral("bin/hold-") + id, ""); };
@@ -15303,12 +15308,18 @@ private slots:
         };
         for (const char* id : {"qonea", "qtwob", "qfail", "qlate", "qrest"}) QVERIFY(accepted(QString::fromLatin1(id)));
 
-        // Two for one branch.
+        // Duplicate clicks for one unit fail immediately (queueOpenPrOnceAtATime).
+        // Separate units sharing a branch must wait and recheck origin.
+        for (const QString id : {QStringLiteral("qonea"), QStringLiteral("qfail"), QStringLiteral("qlate")}) {
+            auto peer = *queue::loadItem(q.qdir, id);
+            peer.id = id.left(4) + QLatin1Char('b');
+            QVERIFY(queue::saveItem(q.qdir, peer));
+        }
         hold(QStringLiteral("qonea"));
         QFuture<QJsonObject> first = openPr(QStringLiteral("qonea"));
         QTRY_COMPARE_WITH_TIMEOUT(log("start qonea"), 1, 15000);
-        QFuture<QJsonObject> second = openPr(QStringLiteral("qonea"));
-        QTRY_COMPARE_WITH_TIMEOUT(line(QStringLiteral("qonea")), (QStringList{QStringLiteral("running qonea"), QStringLiteral("waiting qonea")}), 15000);
+        QFuture<QJsonObject> second = openPr(QStringLiteral("qoneb"));
+        QTRY_COMPARE_WITH_TIMEOUT(line(QStringLiteral("qonea")), (QStringList{QStringLiteral("running qonea"), QStringLiteral("waiting qoneb")}), 15000);
         // Another branch goes on, and the runner's one slot is free.
         QFuture<QJsonObject> other = openPr(QStringLiteral("qtwob"));
         QTRY_VERIFY_WITH_TIMEOUT(other.isFinished(), 20000);
@@ -15332,7 +15343,7 @@ private slots:
         q.rig.write(QStringLiteral("bin/fail-qfail"), "");
         first = openPr(QStringLiteral("qfail"));
         QTRY_COMPARE_WITH_TIMEOUT(log("start qfail"), 1, 15000);
-        second = openPr(QStringLiteral("qfail"));
+        second = openPr(QStringLiteral("qfaib"));
         QTRY_COMPARE_WITH_TIMEOUT(line(QStringLiteral("qfail")).size(), 2, 15000);
         release(QStringLiteral("qfail"));
         QTRY_VERIFY_WITH_TIMEOUT(first.isFinished() && second.isFinished(), 20000);
@@ -15345,7 +15356,7 @@ private slots:
         first = openPr(QStringLiteral("qlate"));
         QTRY_COMPARE_WITH_TIMEOUT(log("start qlate"), 1, 15000);
         server([](cortlandd::DaemonServer* s) { s->setRefWaitForTest(500); });
-        second = openPr(QStringLiteral("qlate"));
+        second = openPr(QStringLiteral("qlatb"));
         QTRY_VERIFY_WITH_TIMEOUT(second.isFinished(), 10000);
         QVERIFY2(text(second.result()).contains(QStringLiteral("still going on: nothing was done")), qPrintable(text(second.result())));
         release(QStringLiteral("qlate"));
@@ -15399,13 +15410,14 @@ private slots:
         // The rebase waits here, then fails.
         q.rig.write(QStringLiteral("hold"), "");
         const QString hold = q.rig.dir.filePath(QStringLiteral("hold"));
+        QThreadPool clients;  // A blocked IPC client must leave the daemon its global pool.
         auto letGo = qScopeGuard([&] { QFile::remove(hold); });
         q.rig.write(QStringLiteral("repo/.git/hooks/pre-rebase"),
                     "#!/bin/sh\ntouch '" + hold.toUtf8() + ".seen'\nwhile [ -e '" + hold.toUtf8() + "' ]; do sleep 0.05; done\nexit 1\n");
         QFile(q.rig.dir.filePath(QStringLiteral("repo/.git/hooks/pre-rebase")))
             .setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         const QJsonObject update = call("queue_update_base", id, {{QStringLiteral("expect_head"), head}, {QStringLiteral("expect_onto"), sha(QStringLiteral("main"))}});
-        QFuture<QJsonObject> running = QtConcurrent::run([update, ctrl = q.rig.ctrl] { return sendIpcSync(ctrl, update, 120000); });
+        QFuture<QJsonObject> running = QtConcurrent::run(&clients, [update, ctrl = q.rig.ctrl] { return sendIpcSync(ctrl, update, 120000); });
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(hold + QStringLiteral(".seen")) || running.isFinished(), 15000);
         if (running.isFinished()) QFAIL(QJsonDocument(running.result()).toJson().constData());
 
