@@ -2466,6 +2466,40 @@ private slots:
         qputenv("XDG_STATE_HOME", old);
     }
 
+    void runnerState_keptAndOffWhenUnsure() {
+        QTemporaryDir tmp;
+        const QString dir = tmp.path();
+        auto write = [&](const QByteArray& text) {
+            QFile f(runnerPath(dir));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        QVERIFY(!loadRunner(dir).on);  // none yet
+        QVERIFY(saveRunner(dir, {true, {}}));
+        QVERIFY(loadRunner(dir).on && loadRunner(dir).paused.isEmpty());
+        QVERIFY(saveRunner(dir, {false, QStringLiteral("a \"limit\"")}));
+        QVERIFY(!loadRunner(dir).on);
+        QCOMPARE(loadRunner(dir).paused, QStringLiteral("a \"limit\""));
+        write("{\"on\": true, \"paused\": \"why\"}");
+        QVERIFY(!loadRunner(dir).on);
+        write("{\"on\": tr");
+        QVERIFY(!loadRunner(dir).on);
+
+        // Which cortlandd runs which repository: one each, the last to start it.
+        const QString path = tmp.filePath(QStringLiteral("state/cortland/queue-runners.json"));
+        RunnerStore store(path);
+        QVERIFY(store.roots(QStringLiteral("/a.sock")).isEmpty());
+        QVERIFY(store.setStarted(QStringLiteral("/one"), QStringLiteral("/a.sock"), true));
+        QVERIFY(store.setStarted(QStringLiteral("/two/"), QStringLiteral("/a.sock"), true));
+        QCOMPARE(RunnerStore(path).roots(QStringLiteral("/a.sock")), (QStringList{QStringLiteral("/one"), QStringLiteral("/two")}));
+        QVERIFY(store.setStarted(QStringLiteral("/two"), QStringLiteral("/b.sock"), true));
+        QVERIFY(!store.isStarted(QStringLiteral("/two"), QStringLiteral("/a.sock")));
+        QVERIFY(store.isStarted(QStringLiteral("/two"), QStringLiteral("/b.sock")));
+        QVERIFY(store.setStarted(QStringLiteral("/one"), QStringLiteral("/a.sock"), false));
+        QVERIFY(store.roots(QStringLiteral("/a.sock")).isEmpty());
+        QCOMPARE(QFile::permissions(path) & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions{});
+    }
+
     void failureMessage_detailAndTail() {
         const QString m = failureMessage(QStringLiteral("tests: failed (exit 1)"), QStringLiteral("boom\n"));
         QVERIFY(m.contains(QStringLiteral("tests: failed (exit 1)")));

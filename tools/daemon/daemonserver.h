@@ -535,6 +535,7 @@ private:
         };
         QHash<QString, CheckRun> checkRuns;
         quint64 checkGeneration = 0;
+        bool restored = false;  // runner.json was read (queueRestoreRunner)
         bool checksRecovered = false;  // items left checking by an earlier cortlandd were picked up
         // Checking items whose failures are being compared with their pinned
         // base (queueCompareWithBase): the checks' generation, the base's
@@ -875,8 +876,14 @@ private:
     // repository, from queueWatch.
     // Also a question asked of a lead before it, whose lead's pane is gone.
     void queueRecoverReviews(const QString& root);
+    // A runner's on/off and why it paused itself, kept across restarts
+    // (queue::RunnerState, queue::RunnerStore): written whenever they change,
+    // read once per repository, from queueWatch.
+    void queueSaveRunner(const QString& root);
+    void queueRestoreRunner(const QString& root);
     // After a restart: the queues open queue tasks name are loaded, so
-    // their timeouts and lead_timeout run before any queue action.
+    // their timeouts and lead_timeout run before any queue action, and those
+    // whose runner was on, so it goes on.
     void queueLoadTaskRoots();
     void queueVerdict(IpcConnection* conn, const QJsonObject& r, const QString& callerPane);
     // Records `verdict` (and its whole text) on the item, in its reviews

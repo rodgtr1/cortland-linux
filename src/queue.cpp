@@ -634,22 +634,48 @@ QString privilegedHash(const Item& it) {
         QCryptographicHash::hash(QJsonDocument(o).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
 }
 
-TrustStore::TrustStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
+namespace {
 
-QString TrustStore::defaultPath() {
+// A file of Cortland's own state, outside any repository.
+QString statePath(const QString& name) {
     const QString state = qEnvironmentVariable("XDG_STATE_HOME");
     // A relative XDG_STATE_HOME is invalid by the spec: use the default.
     const QString base = state.isEmpty() || QDir::isRelativePath(state) ? QDir::homePath() + QStringLiteral("/.local/state")
                                                                         : state;
-    return base + QStringLiteral("/cortland/queue-trust.json");
+    return base + QStringLiteral("/cortland/") + name;
 }
 
-// {root: {id: hash}}
-QJsonObject TrustStore::load() const {
-    QFile f(m_path);
+QJsonObject loadState(const QString& path) {
+    QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return {};
     return QJsonDocument::fromJson(f.readAll()).object();
 }
+
+// Atomically, 0600.
+bool saveState(const QString& path, const QJsonObject& all, QString* error) {
+    auto fail = [&](const QString& why) {
+        if (error) *error = why;
+        return false;
+    };
+    const QString dir = QFileInfo(path).absolutePath();
+    if (!QDir().mkpath(dir)) return fail(QStringLiteral("couldn't create the folder %1").arg(dir));
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return fail(QStringLiteral("couldn't write %1: %2").arg(path, f.errorString()));
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    f.write(QJsonDocument(all).toJson(QJsonDocument::Indented));
+    if (!f.commit()) return fail(QStringLiteral("couldn't write %1: %2").arg(path, f.errorString()));
+    if (error) error->clear();
+    return true;
+}
+
+}  // namespace
+
+TrustStore::TrustStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
+
+QString TrustStore::defaultPath() { return statePath(QStringLiteral("queue-trust.json")); }
+
+// {root: {id: hash}}
+QJsonObject TrustStore::load() const { return loadState(m_path); }
 
 bool TrustStore::isTrusted(const QString& root, const QString& id, const QString& hash) const {
     if (root.isEmpty() || id.isEmpty() || hash.isEmpty()) return false;
@@ -669,15 +695,49 @@ bool TrustStore::trust(const QString& root, const Item& item, QString* error) {
     if (repo.value(item.id).toString() == hash) return true;
     repo.insert(item.id, hash);
     all.insert(key, repo);
-    const QString dir = QFileInfo(m_path).absolutePath();
-    if (!QDir().mkpath(dir)) return fail(QStringLiteral("couldn't create the folder %1").arg(dir));
-    QSaveFile f(m_path);
-    if (!f.open(QIODevice::WriteOnly)) return fail(QStringLiteral("couldn't write %1: %2").arg(m_path, f.errorString()));
-    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-    f.write(QJsonDocument(all).toJson(QJsonDocument::Indented));
-    if (!f.commit()) return fail(QStringLiteral("couldn't write %1: %2").arg(m_path, f.errorString()));
-    if (error) error->clear();
-    return true;
+    return saveState(m_path, all, error);
+}
+
+QString runnerPath(const QString& dir) { return QDir(dir).filePath(QStringLiteral("runner.json")); }
+
+RunnerState loadRunner(const QString& dir) {
+    QFile f(runnerPath(dir));
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QJsonObject o = QJsonDocument::fromJson(f.read(64 * 1024)).object();
+    RunnerState s;
+    s.paused = o.value(QStringLiteral("paused")).toString();
+    s.on = o.value(QStringLiteral("on")).toBool() && s.paused.isEmpty();
+    return s;
+}
+
+bool saveRunner(const QString& dir, const RunnerState& state, QString* error) {
+    QJsonObject o{{QStringLiteral("on"), state.on}};
+    if (!state.paused.isEmpty()) o[QStringLiteral("paused")] = state.paused;
+    return taskboard::save(runnerPath(dir), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Indented)), error);
+}
+
+RunnerStore::RunnerStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
+
+QString RunnerStore::defaultPath() { return statePath(QStringLiteral("queue-runners.json")); }
+
+// {root: the cortlandd's socket}
+QStringList RunnerStore::roots(const QString& daemon) const {
+    QStringList out;
+    const QJsonObject all = loadState(m_path);
+    for (auto it = all.begin(); it != all.end(); ++it)
+        if (it.value().toString() == daemon) out << it.key();
+    return out;
+}
+
+bool RunnerStore::isStarted(const QString& root, const QString& daemon) const { return roots(daemon).contains(QDir::cleanPath(root)); }
+
+bool RunnerStore::setStarted(const QString& root, const QString& daemon, bool on, QString* error) {
+    QJsonObject all = loadState(m_path);
+    const QString key = QDir::cleanPath(root);
+    const QJsonObject before = all;
+    if (on) all.insert(key, daemon);
+    else all.remove(key);
+    return all == before || saveState(m_path, all, error);
 }
 
 bool privilegedTrusted(const TrustStore& store, const QString& root, const Item& item, QString* why) {

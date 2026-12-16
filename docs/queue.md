@@ -1097,8 +1097,17 @@ in the window would drift. It still needs a window to show workers in (see
 below), and the overnight window, prompt policy and summary stay in phase 5.
 
 - One runner per repository, started by `cortland-ctl queue start` or the
-  panel. It's off by default, and off again whenever `cortlandd` restarts.
-  Stopping starts nothing new; workers already at work carry on.
+  panel. It's off by default. Stopping starts nothing new; workers already at
+  work carry on.
+- **Across restarts:** on or off, and why a usage limit paused it, are kept in
+  `.cortland/queue/runner.json`. A runner that was on goes on when `cortlandd`
+  starts again (an upgrade, a rebuild, a crash), by itself, once a window is
+  open to show its workers; one that was paused stays paused, with its reason.
+  The file alone starts nothing, as it may have come with a clone: the
+  repository must also be one you started on this `cortlandd` (its socket),
+  which Cortland keeps in `$XDG_STATE_HOME/cortland/queue-runners.json`. So a
+  second `cortlandd`, such as a development build, never takes over a queue
+  until you start it there.
 - **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
   checking and blocked items. Capped by the 16-pane tab limit. A checking
   item whose checks wait for their turn (below) doesn't count.

@@ -15553,6 +15553,124 @@ private slots:
                                       q.title(QStringLiteral("qtabd"))}));
     }
 
+    // The runner across restarts (qjte8): .cortland/queue/runner.json, and the
+    // repository in Cortland's own state (queue::RunnerStore).
+    static QJsonObject runnerFile(QueueTabRig& q) {
+        return QJsonDocument::fromJson(q.rig.read(QStringLiteral("repo/.cortland/queue/runner.json"))).object();
+    }
+    // cortlandd stops, its sessions with it; the next one is q.rig.listen() or q.ready().
+    static void stopDaemon(QueueTabRig& q) {
+        q.window.reset();
+        q.win.detach();
+        q.rig.daemon.reset();
+    }
+
+    // Started, it's on again after a restart, with no queue action and no
+    // open task to load the queue: a ready item waits for a window (without
+    // asking git over and over), and starts once one attaches.
+    void queueRunnerOnOutlastsARestart() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QCOMPARE(runnerFile(q), (QJsonObject{{QStringLiteral("on"), true}}));
+        stopDaemon(q);
+        q.add(QStringLiteral("qrest"));
+
+        QVERIFY(q.rig.listen());
+        QTest::qWait(1000);
+        const int runs = cortlandd::DaemonServer::queueGitRunsForTest(QStringLiteral("rev-parse"));
+        QVERIFY(q.taskOf(QStringLiteral("qrest")).isEmpty());
+        QTest::qWait(1000);
+        QCOMPARE(cortlandd::DaemonServer::queueGitRunsForTest(QStringLiteral("rev-parse")), runs);
+
+        QVERIFY(q.win.attach(q.rig.sock, q.rig.ctrl, false, 3000));
+        q.window = std::make_unique<QueueWindow>(q.win, q.rig.repo);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qrest")).isEmpty(), 15000);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qrest"))->state, queue::State::Running);
+        QCOMPARE(q.splits().size(), 1);
+        QVERIFY(q.status().value(QStringLiteral("running")).toBool());
+    }
+
+    // Paused by you, it stays off after a restart.
+    void queueRunnerPausedStaysOffAfterARestart() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QVERIFY(q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}})
+                    .value(QStringLiteral("ok")).toBool());
+        QCOMPARE(runnerFile(q), (QJsonObject{{QStringLiteral("on"), false}}));
+        stopDaemon(q);
+        q.add(QStringLiteral("qrest"));
+
+        QVERIFY(q.ready(""));
+        QCOMPARE(q.status().value(QStringLiteral("running")), QJsonValue(false));
+        QTest::qWait(2500);  // past the window's attach settling (1s)
+        QCOMPARE(q.status().value(QStringLiteral("running")), QJsonValue(false));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qrest"))->state, queue::State::Ready);
+        QVERIFY(q.splits().isEmpty());
+    }
+
+    // Paused by a usage limit, it stays paused after a restart, and still
+    // says why, until you start it.
+    void queueRunnerUsageLimitPauseOutlastsARestart() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("review = \"off\"\n"));
+        q.window->runCommands = true;
+        q.window->env = {QStringLiteral("PATH=/usr/bin:/bin")};
+        q.rig.write(QStringLiteral("limit.sh"),
+                    "f=$(dirname \"$0\")/repo/.cortland/queue/qlimt.md\n"
+                    "for i in $(seq 300); do grep -q '^state: *running' \"$f\" && break; sleep 0.1; done\n"
+                    "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                    "sleep 0.5\necho \"You've hit your limit · resets 3pm\"\nsleep 0.5\n"
+                    "printf '\\033]666;vte.ext.cortland.agent=done\\033\\\\'\nsleep 60\n");
+        q.add(QStringLiteral("qlimt"));
+        queue::Item it = *queue::loadItem(q.qdir, QStringLiteral("qlimt"));
+        it.worker = QStringLiteral("bash ") + q.rig.dir.filePath(QStringLiteral("limit.sh"));
+        QVERIFY(queue::saveItem(q.qdir, it));
+        QVERIFY(queue::TrustStore().trust(q.root, it));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.status().value(QStringLiteral("running")).toBool(), 30000);
+        const QString why = q.status().value(QStringLiteral("paused_why")).toString();
+        QVERIFY2(why.contains(QStringLiteral("qlimt's worker hit a usage limit (\"You've hit your limit")), qPrintable(why));
+        QCOMPARE(runnerFile(q), (QJsonObject{{QStringLiteral("on"), false}, {QStringLiteral("paused"), why}}));
+        stopDaemon(q);
+        q.add(QStringLiteral("qrest"));
+
+        QVERIFY(q.ready(""));
+        QCOMPARE(q.status().value(QStringLiteral("paused_why")).toString(), why);
+        QTest::qWait(2500);
+        const QJsonObject after = q.status();
+        QCOMPARE(after.value(QStringLiteral("running")), QJsonValue(false));
+        QCOMPARE(after.value(QStringLiteral("paused_why")).toString(), why);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qrest"))->state, queue::State::Ready);
+
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QVERIFY(!q.status().contains(QStringLiteral("paused_why")));
+        QCOMPARE(runnerFile(q), (QJsonObject{{QStringLiteral("on"), true}}));
+    }
+
+    // A runner.json saying it's on starts nothing unless you started that
+    // runner here, on this cortlandd: it may have come with a clone, or be
+    // another cortlandd's (a development build on its own socket).
+    void queueRunnerFileAloneStartsNothing() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        stopDaemon(q);
+        QVERIFY(queue::saveRunner(q.qdir, {true, {}}));
+        QVERIFY(queue::RunnerStore().setStarted(q.root, QStringLiteral("/elsewhere/cortlandd.sock"), true));
+        q.add(QStringLiteral("qrest"));
+
+        QVERIFY(q.ready(""));
+        QCOMPARE(q.status().value(QStringLiteral("running")), QJsonValue(false));
+        QTest::qWait(2500);
+        QCOMPARE(q.status().value(QStringLiteral("running")), QJsonValue(false));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qrest"))->state, queue::State::Ready);
+    }
+
     // A config change ticks the runner (q6g3c): with two running and one
     // ready, lowering max_running stops neither and starts nothing; raising
     // it starts the ready item with no other queue event, and the status's

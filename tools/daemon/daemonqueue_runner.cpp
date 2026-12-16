@@ -94,11 +94,36 @@ void DaemonServer::queueWatch(const QString& root) {
     for (const QString& p : want)
         if (!have.contains(p)) add << p;
     if (!add.isEmpty()) m_queueWatcher->addPaths(add);
+    queueRestoreRunner(root);
     if (!run.reviewsRecovered) {
         run.reviewsRecovered = true;
-        QTimer::singleShot(0, this, [this, root] { queueRecoverReviews(root); });
+        QTimer::singleShot(0, this, [this, root] {
+            queueRecoverReviews(root);
+            // Its runner was on before a restart: once what was under way is
+            // recovered, ready items go on.
+            queueTick(root);
+        });
     }
     queuePrune(root);
+}
+
+void DaemonServer::queueSaveRunner(const QString& root) {
+    const QueueRunner& run = m_queues[root];
+    QString error;
+    if (!queue::saveRunner(queue::queueDir(root), {run.on, run.paused}, &error))
+        qWarning("queue %s: the runner's state wasn't saved: %s", qPrintable(root), qPrintable(error));
+    if (!queue::RunnerStore().setStarted(root, m_socketPath, run.on, &error))
+        qWarning("queue %s: the runner's state wasn't saved: %s", qPrintable(root), qPrintable(error));
+}
+
+void DaemonServer::queueRestoreRunner(const QString& root) {
+    QueueRunner& run = m_queues[root];
+    if (run.restored) return;
+    run.restored = true;
+    const queue::RunnerState was = queue::loadRunner(queue::queueDir(root));
+    run.paused = was.paused;
+    run.on = was.on && queue::RunnerStore().isStarted(root, m_socketPath);
+    if (run.on) qInfo("queue %s: its runner was on when Cortland stopped: it goes on", qPrintable(root));
 }
 
 void DaemonServer::queuePrune(const QString& root) {
@@ -185,7 +210,9 @@ void DaemonServer::queueLoadTaskRoots() {
     QStringList roots;
     for (const taskboard::Task& t : std::as_const(m_tasks))
         if (const QString root = queueRootOf(t.leadPane); !t.done && !root.isEmpty() && !roots.contains(root)) roots << root;
-    for (const QString& root : roots)
+    for (const QString& root : queue::RunnerStore().roots(m_socketPath))
+        if (!roots.contains(root)) roots << root;
+    for (const QString& root : std::as_const(roots))
         if (!m_queues.contains(root) && QFileInfo(queue::queueDir(root)).isDir()) queueWatch(root);
 }
 
@@ -416,6 +443,7 @@ void DaemonServer::queueTick(const QString& root) {
             // Nothing tells Cortland of a merge or a pull.
             if (n.mergeWaits && m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
             const QString whyBefore = run.why;
+            bool noWindow = false;
             if (!n.error.isEmpty()) {
                 run.why = n.error;
             } else if (n.pick.id.isEmpty()) {
@@ -448,6 +476,7 @@ void DaemonServer::queueTick(const QString& root) {
                 // Workers open in a window's tab for their queue.
                 if (!localWindowClient() && !activeWindowClient(true)) {
                     run.starting.remove(item.id);
+                    noWindow = true;
                     run.why = QStringLiteral("No Cortland window is open: queue workers run in a window's \"%1\" "
                                              "tab, so nothing starts until one is")
                                   .arg(queueTabTitle(root, queueTabKey(root, item)));
@@ -457,7 +486,8 @@ void DaemonServer::queueTick(const QString& root) {
             }
             // The panel's header says why nothing starts.
             if (run.why != whyBefore) queueChanged(root);
-            if (run.tickAgain || !n.pick.id.isEmpty()) queueTick(root);
+            // With no window, not again until one attaches (queueWindowAttached).
+            if (run.tickAgain || (!n.pick.id.isEmpty() && !noWindow)) queueTick(root);
         });
 }
 
@@ -1049,6 +1079,7 @@ void DaemonServer::queueTurnEnded(const QString& root, queue::Item& item, const 
         run.on = false;
         run.paused = QStringLiteral("%1's worker hit a usage limit (\"%2\"). Start the runner again once it has reset.")
                          .arg(item.id, line);
+        queueSaveRunner(root);
         if (queue::apply(item, queue::Event::Ask, nullptr, QLatin1String(queue::kLimitReason) + QStringLiteral(": ") + line)) {
             queue::saveItem(qdir, item);
             queueNeedsYou(root, item, paneId);
@@ -1290,6 +1321,8 @@ void DaemonServer::queueWindowAttached() {
     if (!m_config || !m_config->queueEnabled() || m_queues.isEmpty()) return;
     if (m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
     queueCheckLimits();
+    const QStringList roots = m_queues.keys();
+    for (const QString& root : roots) queueTick(root);  // the runners that are on
 }
 
 void DaemonServer::queueCheckLimits() {
