@@ -15,7 +15,7 @@ trap 'rm -rf "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
 
 root="$WORK/checkout"
-export STUB_LOG="$WORK/log" STUB_LOCK="$root/build/.lock"
+export STUB_LOG="$WORK/log" STUB_DIRS="$WORK/dirs" STUB_LOCK="$root/build/.lock"
 mkdir -p "$root/bin" "$root/tests/fixtures" "$WORK/stubs" \
     "$root/third_party/ghostty-vt/lib" "$root/third_party/tree-sitter-grammars"
 cp "$SCRIPT" "$root/bin/test"
@@ -52,6 +52,17 @@ fi
 cat > "$t" <<BIN
 #!/bin/sh
 # version ${STUB_VERSION:-1}
+# With STUB_FUNCTIONS (a count), as a QtTest binary with that many tests.
+if [ -n "\${STUB_FUNCTIONS:-}" ]; then
+    if [ "\$*" = -functions ]; then
+        i=0
+        while [ "\$i" -lt "\$STUB_FUNCTIONS" ]; do i=\$((i + 1)); echo "test\$i()"; done
+        exit 0
+    fi
+    exec stub-qttest "$t" "\$@"
+fi
+# Without: one that doesn't know -functions.
+if [ "\$*" = -functions ]; then echo "probe $t" >> "\$STUB_LOG"; echo "no such option"; exit 1; fi
 echo "run $t" >> "\$STUB_LOG"
 [ "\$QT_QPA_PLATFORM" = offscreen ] || echo "$t: not offscreen" >> "\$STUB_LOG"
 [ -z "\${CORTLAND_SOCKET_PATH+set}" ] || echo "$t: has the real socket" >> "\$STUB_LOG"
@@ -70,9 +81,56 @@ echo "Totals: 5 passed, 0 failed, 0 skipped, 0 blacklisted, 3ms"
 BIN
 chmod +x "$t"
 STUB
-chmod +x "$WORK/stubs/qmake6" "$WORK/stubs/make"
+# Runs the functions it's given (none: all) and prints what QtTest does.
+cat > "$WORK/stubs/stub-qttest" <<'STUB'
+#!/bin/sh
+t=$1
+shift
+echo "run $t $*" >> "$STUB_LOG"
+echo "dirs ${TMPDIR:-none} ${XDG_RUNTIME_DIR:-none}" >> "$STUB_DIRS"
+if (: >&9) 2>/dev/null; then echo "$t: has the lock's fd" >> "$STUB_LOG"; fi
+if flock -n "$STUB_LOCK" true; then echo "$t: lock not held" >> "$STUB_LOG"; fi
+[ -z "${STUB_HANG:-}" ] || { echo $$ >> "$STUB_HANG"; exec sleep 60; }
+if [ "$#" = 0 ]; then
+    i=0
+    while [ "$i" -lt "$STUB_FUNCTIONS" ]; do i=$((i + 1)); set -- "$@" "test$i"; done
+fi
+# As many as were asked for at once, or it isn't parallel.
+if [ -n "${STUB_TOGETHER:-}" ]; then
+    n=0
+    until [ "$(grep -c '^run' "$STUB_LOG")" -ge "$STUB_TOGETHER" ]; do
+        n=$((n + 1))
+        [ "$n" -lt 100 ] || { echo "$t: ran alone" >> "$STUB_LOG"; break; }
+        sleep 0.1
+    done
+fi
+echo "********* Start testing of $t *********"
+echo "Config: Using QtTest library"
+echo "PASS   : $t::initTestCase()"
+passed=2 broken=0
+for f in "$@"; do
+    [ "$f" != "${STUB_DIE_IN:-}" ] || exit 9
+    if [ "$f" = "${STUB_FAIL_IN:-}" ]; then
+        echo "FAIL!  : $t::$f() 'ok' returned FALSE. ()"
+        broken=1
+    else
+        echo "PASS   : $t::$f()"
+        passed=$((passed + 1))
+    fi
+done
+echo "PASS   : $t::cleanupTestCase()"
+echo "Totals: $passed passed, $broken failed, 0 skipped, 0 blacklisted, 3ms"
+echo "********* Finished testing of $t *********"
+exit $((broken * 7))
+STUB
+# The default number of shards comes from this.
+cat > "$WORK/stubs/nproc" <<'STUB'
+#!/bin/sh
+echo "${STUB_CPUS:-1}"
+STUB
+chmod +x "$WORK/stubs/qmake6" "$WORK/stubs/make" "$WORK/stubs/stub-qttest" "$WORK/stubs/nproc"
 export PATH="$WORK/stubs:$PATH"
-unset CORTLAND_LOCK_FD
+unset CORTLAND_LOCK_FD CORTLAND_TEST_JOBS
 # CI sets some of these for its own build, as may whoever runs this.
 for v in $(env | sed -n 's/^\(CCACHE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 export CORTLAND_SOCKET_PATH=/nonexistent
@@ -96,6 +154,7 @@ start() {  # script argument…
     script=$1
     shift
     : > "$STUB_LOG"
+    : > "$STUB_DIRS"
     code=0
     "$root/bin/$script" "$@" 9>&- > "$WORK/out" 2>&1 || code=$?
     log="$(cat "$STUB_LOG")"
@@ -104,7 +163,8 @@ fresh() {  # name
     name=$1
     rm -rf "$root/build"
     unset STUB_FAIL_LINK STUB_FAIL_QMAKE STUB_FAIL_RUN STUB_VERSION \
-        STUB_FAIL_BUILD STUB_DIE_RUN STUB_SKIP
+        STUB_FAIL_BUILD STUB_DIE_RUN STUB_SKIP STUB_CPUS STUB_FUNCTIONS \
+        STUB_TOGETHER STUB_FAIL_IN STUB_DIE_IN STUB_HANG CORTLAND_TEST_JOBS
 }
 says() { grep -qF -- "$1" "$WORK/out" || fail "output doesn't say: $1
 $(cat "$WORK/out")"; }
@@ -185,7 +245,125 @@ go --changed-only queue
 same "failed: exit code" "$code" 7
 same "failed: its old stamp is gone" "$(find "$root/build/queue-tests" -name .last-pass)" ""
 
+# The tests each process ran, one a line, as "test1 test5" (sorted).
+shards() { echo "$log" | sed -n 's/^run daemon_tests //p' | sort; }
+
+fresh "shards: every function runs exactly once, in parallel"
+export CORTLAND_TEST_JOBS=3 STUB_FUNCTIONS=10 STUB_TOGETHER=3
+go daemon
+same "exit code" "$code" 0
+same "shards" "$(shards)" "test1 test4 test7 test10
+test2 test5 test8
+test3 test6 test9"
+same "lock and parallel" "$(echo "$log" | grep -v '^run ')" "build daemon_tests"
+same "stamps" "$(stamps)" 1
+same "one result for the suite" "$(grep -E '^(Totals|\*)' "$WORK/out")" \
+"********* Start testing of daemon_tests *********
+Totals: 12 passed, 0 failed, 0 skipped, 0 blacklisted, 3ms
+********* Finished testing of daemon_tests *********"
+same "each test passed once" "$(grep '^PASS' "$WORK/out" | sort | uniq -d)" ""
+dirs="$(sed 's/^dirs //' "$STUB_DIRS" | tr ' ' '\n')"
+same "own folders" "$(echo "$dirs" | sort -u | wc -l | tr -d ' ')" 6
+for d in $dirs; do [ ! -e "$d" ] || fail "left behind: $d"; done
+
+fresh "shards: as many as a third of the CPUs, rounded up, 4 at most"
+export STUB_FUNCTIONS=10
+for want in 1:1 2:1 3:1 4:2 8:3 12:4 64:4; do
+    export STUB_CPUS="${want%:*}"
+    go daemon
+    same "$STUB_CPUS CPUs: processes" "$(echo "$log" | grep -c '^run')" "${want#*:}"
+done
+
+fresh "shards: no more than there are functions"
+export CORTLAND_TEST_JOBS=8 STUB_FUNCTIONS=2
+go daemon
+same "exit code" "$code" 0
+same "shards" "$(shards)" "test1
+test2"
+
+fresh "shards: CORTLAND_TEST_JOBS=1 runs the suite whole, whatever the CPUs"
+export CORTLAND_TEST_JOBS=1 STUB_CPUS=12 STUB_FUNCTIONS=10
+go daemon
+same "exit code" "$code" 0
+same "steps" "$log" "build daemon_tests
+run daemon_tests "
+same "stamps" "$(stamps)" 1
+
+fresh "shards: only the large suites"
+export CORTLAND_TEST_JOBS=2 STUB_FUNCTIONS=2
+go app git
+same "steps" "$(echo "$log" | sort)" "build cortland_tests
+build git_tests
+run cortland_tests test1
+run cortland_tests test2
+run git_tests "
+
+fresh "shards: one fails: the suite does, with no stamp, its log last"
+export CORTLAND_TEST_JOBS=3 STUB_FUNCTIONS=10
+go daemon
+same "passed first: stamps" "$(stamps)" 1
+export STUB_FAIL_IN=test4
+go daemon git
+same "exit code" "$code" 7
+same "shards: the others still ran, git didn't" "$(echo "$log" | grep -c '^run')" 3
+same "stamps" "$(stamps)" 0
+says "daemon tests (daemon_tests) failed (exit 7)"
+says "Totals: 11 passed, 1 failed"
+same "shards in order" "$(grep '^== ' "$WORK/out")" "== daemon tests, shard 2 of 3: passed (exit 0)
+== daemon tests, shard 3 of 3: passed (exit 0)
+== daemon tests, shard 1 of 3: failed (exit 7)"
+same "failures" "$(grep -c '^FAIL!  : daemon_tests::test4()' "$WORK/out")" 1
+
+fresh "shards: one dies: its exit code, no totals, no stamp"
+export CORTLAND_TEST_JOBS=3 STUB_FUNCTIONS=10 STUB_DIE_IN=test5
+go daemon
+same "exit code" "$code" 9
+same "stamps" "$(stamps)" 0
+same "totals" "$(grep '^Totals' "$WORK/out")" ""
+
+fresh "shards: a binary that doesn't know -functions runs whole"
+export CORTLAND_TEST_JOBS=3
+go daemon
+same "exit code" "$code" 0
+same "steps" "$log" "build daemon_tests
+probe daemon_tests
+run daemon_tests"
+same "stamps" "$(stamps)" 1
+
+fresh "shards: stopped: none left running"
+export CORTLAND_TEST_JOBS=2 STUB_FUNCTIONS=4 STUB_HANG="$WORK/hung"
+rm -f "$STUB_HANG"
+: > "$STUB_LOG"
+"$root/bin/test" daemon 9>&- > "$WORK/out" 2>&1 &
+pid=$!
+n=0
+until [ "$(wc -l 2>/dev/null < "$STUB_HANG")" = 2 ] || [ "$n" = 100 ]; do n=$((n + 1)); sleep 0.1; done
+kill "$pid"
+code=0
+wait "$pid" || code=$?
+same "exit code" "$code" 143
+for p in $(cat "$STUB_HANG"); do
+    n=0
+    while kill -0 "$p" 2>/dev/null && [ "$n" -lt 50 ]; do n=$((n + 1)); sleep 0.1; done
+    [ "$n" -lt 50 ] || { fail "shard $p still runs"; kill "$p"; }
+done
+
+fresh "CORTLAND_TEST_JOBS that isn't a count: nothing built"
+for jobs in 0 -1 two 1x 1000; do
+    export CORTLAND_TEST_JOBS="$jobs"
+    go daemon
+    same "$jobs: exit code" "$code" 2
+    same "$jobs: steps" "$log" ""
+done
+
 built="bin/build in $root"
+
+fresh "pre-publish: a sharded suite counts as one"
+export CORTLAND_TEST_JOBS=3 STUB_FUNCTIONS=10
+start pre-publish
+same "exit code" "$code" 0
+says "Suites: 9 ran to the end, 0 reused"
+says "ran     daemon_tests: 12 passed, 0 failed"
 
 fresh "pre-publish: bin/build, then every suite, again each time"
 export STUB_SKIP=git_tests

@@ -856,6 +856,10 @@ the last pass of suites that haven't changed, and lists those as `reused`, not
 build from nothing, as GitHub does. It takes far longer than a check after a
 turn should, so keep it out of `.cortland/verify.toml`.
 
+`bin/test` splits its large suites (`app`, `daemon`) over parallel processes: a
+third of the CPUs, rounded up, and at most 4. `CORTLAND_TEST_JOBS=<n>` sets how
+many; `1` runs each suite in one process.
+
 With `ccache` installed, `bin/build` and `bin/test` use it automatically, so
 a new git worktree reuses what another one compiled (`CCACHE_DISABLE=1` turns
 it off).
