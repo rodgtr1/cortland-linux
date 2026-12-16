@@ -151,7 +151,10 @@ bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, 
                 if (!wanted) queueBaselineCancel(root, id);
                 return wanted;
             };
-            call.launch = [this, pane, dir, through](std::function<void(const QJsonObject&)> answer) {
+            // The item's checks were narrowed: so are the base's (and, like
+            // them, with no permit below).
+            const QString narrow = evidence.value(QStringLiteral("narrow")).toObject().value(QStringLiteral("check")).toString();
+            call.launch = [this, pane, dir, through, narrow](std::function<void(const QJsonObject&)> answer) {
                 const DaemonSession* s = findSessionByPaneId(pane);
                 if (!s) return answer(qFail(QStringLiteral("the worker's pane is gone")));
                 initChecks();
@@ -159,18 +162,21 @@ bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, 
                     m_verify->runBaseline(pane, dir, through, [answer](const QVariantMap& r) {
                         if (!r.value(QStringLiteral("ok")).toBool()) return answer(qFail(r.value(QStringLiteral("error")).toString()));
                         answer(qOk(verify::baselineJson(r)));
-                    });
+                    }, narrow);
                     return;
                 }
                 // Where its own checks ran: the window that has its pane.
                 DaemonClient* win = windowForSession(s, false);
                 if (!win) win = activeWindowClient(false);
-                forwardToWindow(nullptr,
-                                {{QStringLiteral("action"), QStringLiteral("verify_baseline")},
-                                 {QStringLiteral("pane_id"), pane},
-                                 {QStringLiteral("dir"), dir},
-                                 {QStringLiteral("through"), through}},
-                                QString(), answer, win);
+                QJsonObject req{{QStringLiteral("action"), QStringLiteral("verify_baseline")},
+                                {QStringLiteral("pane_id"), pane},
+                                {QStringLiteral("dir"), dir},
+                                {QStringLiteral("through"), through}};
+                if (!narrow.isEmpty()) {
+                    req[QStringLiteral("action")] = QStringLiteral("verify_narrow_baseline");
+                    req[QStringLiteral("narrow")] = narrow;
+                }
+                forwardToWindow(nullptr, req, QString(), answer, win);
             };
             call.done = [this, root, id, generation, dir, through, baseCommit, key, evidence, checks,
                          settle](const QJsonObject& base, qint64) {
@@ -190,6 +196,7 @@ bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, 
                                  qPrintable(e));
                 settle(c);
             };
+            if (!narrow.isEmpty()) return gateLaunch(0, call, 0);
             gateEnter(call, dir, id + QStringLiteral(" (base)"), false, [this, root, id](bool granted, const QString& reason) {
                 if (granted || reason.isEmpty()) return;
                 const auto it = queue::loadItem(queue::queueDir(root), id);

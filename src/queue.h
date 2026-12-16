@@ -986,11 +986,17 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           `drafts` [{id, title, fix_of, reason, from_review, station}], each to
 //           Mark ready or drop; counts.stack_held is how many drafts that is
 //   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
-//   loose:  items in no stack, not done or dropped, as stations
-//   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
+//   loose:  items in no stack, as stations. A fix of one isn't an entry of its
+//           own: it's in that item's `fixes`, a flat list in display order (each
+//           right after what it fixes) of stations with `depth` (1: a fix of the
+//           item, 2: a fix of that fix, …). An item shows while it or any fix
+//           under it is open; a fix whose owner is missing, dropped or in a
+//           stack is an entry itself
+//   units:  the draggable rows in display order, [{stack, items: [ids]} |
+//           {item, items: [it, then its fixes]}]
 //           An item the agent is reviewing (agent_review: reviewing) isn't one: it
 //           isn't yours until its verdict lands, so it counts as `reviewing` instead.
-//   past:   finished runs (finishedIds), newest first:
+//   past:   finished runs (finishedIds; not a done item still under `loose`), newest first:
 //           {kind: "stack", stack, title, finished, done, dropped, total, branch, pr, stations}
 //           (each phase a station, dropped ones too, with its fixes) or
 //           {kind: "item", id, title, finished, branch, pr, stations: [its station]}
@@ -1000,7 +1006,7 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //   counts: {review, reviewing, blocked, stale, running, open, stack_ready, stack_held, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
-// a stack's stations carry their fix items as `fixes`. `nowMs` is for a
+// a stack's and a loose item's stations carry their fix items as `fixes`. `nowMs` is for a
 // running item's elapsed time.
 // `runnerOn` false: a ready item with nothing else to wait for says "Waiting
 // for the runner"; counts.startable is how many ready items would start now
@@ -1125,6 +1131,10 @@ QString idleBlockedReason(const QString& shortPane);
 // The item's lead pane: empty when it has none (unset, or "none").
 inline constexpr char kNoLead[] = "none";
 QString leadOf(const Item& item);
+// What became of the message an item's unsent_note is about: "held" (never
+// typed: it waits on the person) or "unconfirmed" (typed into the pane, and
+// the agent wasn't seen to take it).
+QString unsentStage(const QString& note);
 // Where a blocked item's worker question goes. Only a question (blockedKind
 // "question") goes to a lead; prompts, sandbox denials and usage limits are
 // always yours. `live`: the lead's pane is open; `agent`: an agent runs in it.
@@ -1185,7 +1195,18 @@ QString leadMovedText(const QString& from, const QString& to, const QString& why
 QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString& timeout);
 // What the lead reads: the item, the spec's title, the worker's whole question,
 // what to answer and what to escalate, and how to reply.
-QString leadQuestion(const Item& item, const QString& question);
+// `key` (questionKey) goes in the commands it's given, so a late reply can't
+// land on the next question.
+QString leadQuestion(const Item& item, const QString& question, const QString& key = {});
+// A short name for the question asked at `questionAt` (ISO with ms): what
+// queue answer and escalate --for take. Empty for a bad time.
+QString questionKey(const QString& questionAt);
+// The lead's escalation of the question asked at `questionAt` (the task log's
+// time, ISO with ms), from the item's answers: {text (its advice, whole),
+// background? (what follows a line "Background:"), reply? (what it proposes
+// you send), at}. Empty when that question has none: an earlier question's
+// escalation never stands in, not even when the same words are asked again.
+QJsonObject leadAdvice(const QJsonArray& answers, const QString& questionAt);
 // What the worker gets when you overrule the lead's answer.
 QString overruleText(const QString& correction);
 

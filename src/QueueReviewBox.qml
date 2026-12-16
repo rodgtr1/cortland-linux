@@ -50,7 +50,7 @@ Item {
         HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
         TapHandler {
             gesturePolicy: TapHandler.ReleaseWithinBounds
-            onPressedChanged: if (pressed) box.v.activated()
+            onPressedChanged: box.v.press(pressed)
             onTapped: link.tapped()
         }
     }
@@ -184,7 +184,7 @@ Item {
                         HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
                         TapHandler {  // as QueueView's Tap
                             gesturePolicy: TapHandler.ReleaseWithinBounds
-                            onPressedChanged: if (pressed) box.v.activated()
+                            onPressedChanged: box.v.press(pressed)
                             onTapped: box.v.closeDrawer()
                         }
                     }

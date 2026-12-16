@@ -3,7 +3,8 @@
 #
 #   bin/test                     every suite
 #   bin/test git app             only these (app, telemetry, sessionrecall,
-#                                git, editor, api, daemon, queue)
+#                                git, editor, api, daemon, queue,
+#                                queueui)
 #   bin/test --changed-only git  skip a suite whose test binary (and the test
 #                                fixtures) haven't changed since it last passed,
 #                                as after a turn that only edited docs
@@ -18,7 +19,7 @@ if [ "${1:-}" = "--changed-only" ]; then
     changed_only=1
     shift
 fi
-all="app telemetry sessionrecall git editor api daemon queue"
+all="app telemetry sessionrecall git editor api daemon queue queueui"
 suites="${*:-$all}"
 for s in $suites; do
     case " $all " in
@@ -52,7 +53,7 @@ find "$ROOT/build" -name '*.o' -empty -delete
 inputs() {
     find "$ROOT/tests/fixtures" -type f 2>/dev/null | sort | xargs cat 2>/dev/null
     if [ "$1" = daemon ]; then
-        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl; do
+        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl "$ROOT"/bin/build-id; do
             [ -f "$f" ] && cat "$f"
         done
     fi
@@ -70,7 +71,9 @@ run() {  # suite dir pro binary
         return
     fi
     rm -f .last-pass
-    "./$bin"
+    # Without the lock (fd 9): this script holds it while the suite runs, but a
+    # process a killed suite leaves behind must not keep it.
+    "./$bin" 9>&-
     echo "$stamp" > .last-pass
 }
 
@@ -84,5 +87,6 @@ for s in $suites; do
         api) run api api-tests api_tests.pro api_tests ;;
         daemon) run daemon daemon-tests daemon_tests.pro daemon_tests ;;
         queue) run queue queue-tests queue_tests.pro queue_tests ;;
+        queueui) run queueui queue-ui-tests queue_ui_tests.pro queue_ui_tests ;;
     esac
 done

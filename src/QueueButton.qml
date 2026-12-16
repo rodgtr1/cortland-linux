@@ -20,6 +20,10 @@ Rectangle {
     // from the start, so the switch doesn't wrap it onto the next line of its
     // Flow, away from where the second tap lands.
     property string reserveText: ""
+    // Its click is at work. Looks disabled, but keeps taking taps and does
+    // nothing with them: a disabled item lets them through to what's under
+    // it, so a double click on Mark ready would open the item's drawer.
+    property bool pending: false
     readonly property alias hovered: hover.hovered
     signal clicked()
 
@@ -33,7 +37,7 @@ Rectangle {
     color: primary ? fill : (hover.hovered ? qv.cLine : "transparent")
     border.width: primary ? 0 : 1
     border.color: qv.cBorder
-    opacity: enabled ? (tap.pressed ? 0.8 : 1) : 0.5
+    opacity: enabled && !pending ? (tap.pressed ? 0.8 : 1) : 0.5
     Row {
         id: content
         anchors.centerIn: parent
@@ -78,11 +82,13 @@ Rectangle {
     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
     // ReleaseWithinBounds takes the press for itself, so a tap on the button
     // never also reaches a handler on what's under it (a line, a card); the
-    // view says it was pressed instead (QueueView.activated).
+    // view says it was pressed instead (QueueView.press), and holds its
+    // refreshes until it's let go: one mid-press would replace this button.
     TapHandler {
         id: tap
         gesturePolicy: TapHandler.ReleaseWithinBounds
-        onPressedChanged: if (pressed) pill.qv.activated()
-        onTapped: pill.clicked()
+        onPressedChanged: pill.qv.press(pressed)
+        onTapped: if (!pill.pending) pill.clicked()
     }
+    Component.onDestruction: if (tap.pressed && pill.qv) pill.qv.press(false)
 }

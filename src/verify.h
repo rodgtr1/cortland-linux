@@ -62,6 +62,13 @@ class QTimer;
 // and only when it is a plain identifier (safeTestId): nothing read from the
 // output is run or put into a command line. A replay that passes marks the
 // failure a suspected intermittent one; the check still failed.
+//
+// `narrow` (verify.toml only) names folders whose changes one check of the
+// repository's own covers, so a queue item that touches nothing else runs
+// that check in place of `commands`:
+//   narrow = [{ paths = ["docs/site/"], check = "docs/site/check" }]
+// See narrowFor for what has to be shown first; anything short of it runs
+// `commands`.
 namespace verify {
 
 struct Command {
@@ -72,8 +79,18 @@ struct Command {
     bool operator==(const Command&) const = default;
 };
 
+// One `narrow` entry: a change wholly inside `paths` is covered by `check`.
+struct NarrowRule {
+    QString name;       // the check's, as a command is named (its file name by default)
+    QStringList paths;  // folders from the repository's root, each ending in "/"
+    QString check;      // an executable file of the repository, from its root
+    Command command() const { return {name, QStringLiteral("./") + check}; }
+    bool operator==(const NarrowRule&) const = default;
+};
+
 struct Settings {
     QList<Command> commands;
+    QList<NarrowRule> narrow;  // from the repository's verify.toml, never config.toml
     int timeoutSeconds = 600;
     // How long a command may wait, in all, for a lock it says it waits on
     // (bin/checkout-lock): that time doesn't count against timeoutSeconds.
@@ -112,6 +129,9 @@ constexpr int kMaxOutputBytes = 512 * 1024;
 // The commands list: strings and {name, run} tables; duplicate names get
 // " 2", " 3". Entries that are neither, or are empty, are skipped.
 QList<Command> parseCommands(const QVariant& list);
+// The `narrow` list. An entry that isn't {paths, check} in plain relative
+// paths (no "..", globs or shell characters) is left out, so it narrows nothing.
+QList<NarrowRule> parseNarrow(const QVariant& list);
 // Settings from a `[verify]` table (or a verify.toml's top level).
 Settings settingsFrom(const QVariantMap& table);
 // The repository's verify settings beat the global ones key by key; its
@@ -280,6 +300,28 @@ QString environmentFingerprint(const QProcessEnvironment& env, QStringList* keys
 // replay), the timeout and the lock budget.
 QString configFingerprint(const QList<Command>& commands, int timeoutSeconds, int lockWaitSeconds);
 
+// Whether one `narrow` check covers everything a checkout changed.
+struct Narrowed {
+    bool ok = false;
+    QString why;  // not ok: what wasn't shown
+    NarrowRule rule;
+    QString base;
+    QString head;
+    int files = 0;  // changed since the base
+};
+QVariantMap toVariant(const Narrowed& n);
+// Looks at all that differs from the commit `base` (a full id) in `root`:
+// committed, staged, unstaged and untracked, a rename as both its paths. Ok
+// only when every path is in one rule's folders and that rule's check is an
+// executable file of `base` that the change leaves alone. Not ok whenever
+// that can't be shown: no base or HEAD not made from it, nothing changed, a
+// link or a nested repository in the change, index entries git was told to
+// overlook, a git call that failed, or `fileRoot` (where the verify.toml was
+// read) being this checkout without the file being the base's own.
+// Runs git in `root`, off the GUI thread; not for a checkout whose git config
+// a sandboxed agent can write.
+Narrowed narrowFor(const QString& root, const QString& base, const QList<NarrowRule>& rules, const QString& fileRoot);
+
 // What a run's results are for, kept with them: the commit checked out and
 // the working tree (a git tree id of every file, uncommitted ones included)
 // when the run started and when it ended, and fingerprints of the commands
@@ -297,6 +339,8 @@ struct Evidence {
     QString environment;
     QStringList environmentKeys;
     qint64 startedMs = 0;
+    // Only a `narrow` check ran (toVariant(Narrowed)); empty: every command.
+    QVariantMap narrow = {};
 };
 QVariantMap toVariant(const Evidence& e);
 // How a check ended, in words, when that takes more than its state: a
@@ -327,6 +371,8 @@ QVariantMap toVariant(const CheckResult& c);
 QJsonObject checkJson(const QVariantMap& check);
 // A run's evidence as cortland-ctl verify prints it, from toVariant.
 QJsonObject evidenceJson(const QVariantMap& evidence);
+// A run's results (VerifyModel::runForPane, runNarrow) as verify_run answers them.
+QJsonObject resultJson(const QVariantMap& result);
 // VerifyModel::runBaseline's result as verify_baseline answers it: {status,
 // passed, failed, checks (checkJson), evidence (evidenceJson, plus clean,
 // clean_after and sandboxed)}.
@@ -474,6 +520,16 @@ public:
     // results are reused (`reused`), the results.
     void runForPane(const QString& paneId, bool wait, std::function<void(const QVariantMap& result)> done);
 
+    // The pane's checks as a queue item's, narrowed (verify::narrowFor against
+    // `base`, its pinned commit): the one `narrow` check runs instead of the
+    // commands, and `done` gets what runForPane gives with `wait`. Nothing
+    // runs, and `done` gets {ok: false, error}, whenever the change isn't
+    // shown to be covered now; the caller then asks for the full checks.
+    // It's looked at again when the check ends: no longer covered, or on
+    // another commit, the result is stale (Evidence::inputsChanged). Full
+    // checks asked for meanwhile (runForPane) run after it, not joined to it.
+    void runNarrow(const QString& paneId, const QString& base, std::function<void(const QVariantMap& result)> done);
+
     // The pane is gone: its run is stopped, its process group killed (unless
     // it's for other headless workers too), and everything kept about it dropped.
     void paneClosed(const QString& paneId);
@@ -528,9 +584,12 @@ public:
     // revision_after, clean_after, inputs_changed, config, environment,
     // environment_keys, started_ms, sandboxed}}: `clean` when the checkout
     // had no changes (untracked files too) as they started. A newer call for
-    // the same `dir` replaces this one, which gets an error.
+    // the same `dir` replaces this one, which gets an error. `narrow`: the
+    // item's failure was that `narrow` rule's check (NarrowRule::check), so
+    // it's what runs there too, in place of the commands.
     using BaselineDone = std::function<void(const QVariantMap& result)>;
-    void runBaseline(const QString& paneId, const QString& dir, int through, BaselineDone done);
+    void runBaseline(const QString& paneId, const QString& dir, int through, BaselineDone done,
+                     const QString& narrow = {});
     // Every check on accepted work combined with its target (docs/queue.md,
     // "Merge readiness"), in `dir`: a disposable detached worktree of that
     // commit, the caller's to make and remove. No pane: its work is accepted,
@@ -629,7 +688,8 @@ private:
     struct Root;
     // Runs `r`'s first `through` commands in `dir`, a disposable worktree;
     // stopped when `paneId`, if any, closes.
-    void beginBaseline(const QString& paneId, const Root& r, const QString& dir, const Launch& launch, int through,
+    void beginBaseline(const QString& paneId, const Root& r, const QList<verify::Command>& commands,
+                       const QString& dir, const Launch& launch, int through,
                        BaselineDone done);
     // runCandidate's, until its verify.toml's lookup is done.
     struct Candidate {
@@ -717,6 +777,8 @@ private:
         // cortland-ctl verify without --wait, until the run's fingerprint is
         // known: then it gets "running", or the reused results.
         QList<std::function<void(const QVariantMap&)>> startWaiters;
+        // Asked for while a narrowed run was going: started when it ends.
+        QList<std::function<void()>> afterNarrow;
         // The last run that passed, for reuse while nothing has changed. Set
         // when a run passes; dropped when commands start running.
         struct LastPass {
@@ -736,7 +798,9 @@ private:
     // (its provenance lookup is started if it isn't running), "untrusted"
     // or "declined".
     QString trustFor(Root& r, const verify::RepoFile& file, const QString& fileRoot);
-    bool start(Root& r, const QString& paneId, Trigger trigger, QString* error = nullptr);
+    bool start(Root& r, const QString& paneId, Trigger trigger, QString* error = nullptr,
+               const verify::Narrowed* narrow = nullptr);
+    void startAfterNarrow(Root& r);
     void cancel(Root& r);
     void startNext(const QString& root);
     // The run's fingerprint is known: reuse the last pass, or run the commands.

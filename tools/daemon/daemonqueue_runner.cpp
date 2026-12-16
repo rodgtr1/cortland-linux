@@ -1559,7 +1559,8 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
         queueBaselineCancel(root, id);
     }
     const quint64 generation = ++run.checkGeneration;
-    run.checkRuns.insert(id, {generation, item->reported, run.checkTrigger.take(id)});
+    const QString trigger = run.checkTrigger.take(id);
+    run.checkRuns.insert(id, {generation, item->reported, trigger});
     run.checking.insert(id);
     auto done = [this, root, id, generation, reported = item->reported](const QJsonObject& resp, qint64 waitedMs) {
         // Older checks than the item's now (a retry, a new report): their
@@ -1590,15 +1591,22 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
         }
         return wanted;
     };
-    gatedChecks(call, id, false, [this, root, id, generation](bool granted, const QString& reason) {
-        if (granted || reason.isEmpty()) return;
-        QueueRunner& q = m_queues[root];
-        if (q.checkRuns.value(id).generation != generation) return;
+    auto note = [this, root, id, generation](const QString& text) {
+        if (text.isEmpty() || m_queues[root].checkRuns.value(id).generation != generation) return;
         const auto it = queue::loadItem(queue::queueDir(root), id);
         if (!it || !m_tasks.contains(it->task)) return;
         logToTask(m_tasks[it->task], QStringLiteral("Cortland"), QString(), QStringLiteral("note"),
-                  QStringLiteral("%1's checks wait their turn: %2").arg(id, reason));
-    });
+                  QStringLiteral("%1's checks%2").arg(id, text));
+    };
+    auto full = [this, call, id, note](const QString& why) {
+        if (!why.isEmpty()) note(QStringLiteral(" run in full: ") + why);
+        gatedChecks(call, id, false, [note](bool granted, const QString& reason) {
+            if (!granted && !reason.isEmpty()) note(QStringLiteral(" wait their turn: ") + reason);
+        });
+    };
+    // Asked for by you (Recheck, Update and recheck): always every check.
+    if (!trigger.isEmpty()) return full({});
+    narrowOr(call, item->baseCommit, item->worktree, [note](const QString& what) { note(QStringLiteral(": ") + what); }, full);
 }
 
 // --- Accept and send back ---------------------------------------------------------

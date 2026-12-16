@@ -1,0 +1,19 @@
+diff --git a/trailhead/times.py b/trailhead/times.py
+index dd23c30..ab0072e 100644
+--- a/trailhead/times.py
++++ b/trailhead/times.py
+@@ -1,11 +1,12 @@
+ """How long a trail takes to walk."""
+ 
+ METRES_PER_HOUR = 5_000
++CLIMB_PER_HOUR = 600
+ 
+ 
+ def walking_minutes(metres: int, climb: int) -> int:
+-    """Minutes to walk `metres`. The climb isn't counted yet."""
+-    return round(metres * 60 / METRES_PER_HOUR)
++    """Minutes to walk `metres`, with an hour more for every 600 m of climb."""
++    return round(metres * 60 / METRES_PER_HOUR + climb * 60 / CLIMB_PER_HOUR)
+ 
+ 
+ def as_text(minutes: int) -> str:

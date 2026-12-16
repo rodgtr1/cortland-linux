@@ -3144,6 +3144,98 @@ private slots:
         QVERIFY(panelView(allDone, stacks, now)["tracks"].toArray().isEmpty());
     }
 
+    // A loose item's fixes hang off it, each exactly once: flat, in display
+    // order, with how deep each is; none is a loose entry of its own.
+    void panelView_looseFixesUnderTheirParent() {
+        auto item = [](const char* id, const char* state, const char* fixOf = "", const QStringList& fixes = {}) {
+            QJsonObject o{{"id", id}, {"title", QString("Title ") + id}, {"state", state}};
+            if (*fixOf) o["fix_of"] = fixOf;
+            if (!fixes.isEmpty()) o["fixes"] = QJsonArray::fromStringList(fixes);  // as queue_list gives it: ids
+            if (QString(state) == "done" || QString(state) == "dropped") o["finished"] = "2026-12-01T10:00:00Z";
+            return o;
+        };
+        auto ids = [](const QJsonArray& a) {
+            QStringList out;
+            for (const QJsonValue& v : a) out << v.toObject()["id"].toString();
+            return out;
+        };
+        // "id:depth" of an entry's fixes.
+        auto under = [](const QJsonValue& entry) {
+            QStringList out;
+            for (const QJsonValue& v : entry.toObject()["fixes"].toArray())
+                out << QString("%1:%2").arg(v.toObject()["id"].toString()).arg(v.toObject()["depth"].toInt());
+            return out;
+        };
+
+        // As qvysu and its draft fix q3tfu were: four loose items and the fix.
+        QJsonArray items{item("qaaaa", "running"), item("qvysu", "review", "", {"q3tfu"}), item("qbbbb", "ready"),
+                         item("qcccc", "draft"), item("q3tfu", "draft", "qvysu")};
+        QJsonObject v = panelView(items, {}, 0);
+        QJsonArray loose = v["loose"].toArray();
+        QCOMPARE(ids(loose), QStringList({"qaaaa", "qvysu", "qbbbb", "qcccc"}));
+        QCOMPARE(under(loose[1]), QStringList{"q3tfu:1"});
+        const QJsonObject fix = loose[1].toObject()["fixes"].toArray()[0].toObject();
+        QCOMPARE(fix["title"].toString(), QStringLiteral("Title q3tfu"));
+        QCOMPARE(fix["state"].toString(), QStringLiteral("draft"));
+        QCOMPARE(fix["role"].toString(), QStringLiteral("draft"));
+        QCOMPARE(fix["dot"].toString(), QStringLiteral("dashed"));
+        QVERIFY(under(loose[0]).isEmpty());
+        QCOMPARE(v["counts"].toObject()["open"].toInt(), 5);  // each item, fixes too
+        // Dragged as one: the item's id, with its fixes' after it.
+        const QJsonObject unit = v["units"].toArray()[1].toObject();
+        QCOMPARE(unit["item"].toString(), QStringLiteral("qvysu"));
+        QCOMPARE(unit["items"].toArray(), (QJsonArray{"qvysu", "q3tfu"}));
+        QCOMPARE(v["units"].toArray().size(), 4);
+
+        // Accepted, it stays as context while its fix is open, and isn't in
+        // Past runs meanwhile; once both are over, both are, once each.
+        items[1] = item("qvysu", "done", "", {"q3tfu"});
+        v = panelView(items, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList({"qaaaa", "qvysu", "qbbbb", "qcccc"}));
+        QCOMPARE(v["loose"].toArray()[1].toObject()["role"].toString(), QStringLiteral("done"));
+        QVERIFY(v["past"].toArray().isEmpty());
+        QCOMPARE(v["counts"].toObject()["past"].toInt(), 0);
+        QCOMPARE(v["counts"].toObject()["open"].toInt(), 4);
+        items[4] = item("q3tfu", "done", "qvysu");
+        v = panelView(items, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList({"qaaaa", "qbbbb", "qcccc"}));
+        QStringList past = ids(v["past"].toArray());
+        past.sort();
+        QCOMPARE(past, QStringList({"q3tfu", "qvysu"}));
+
+        // Several and nested, an accepted one between included: each right
+        // after what it fixes. Even when a fix comes first in panel order.
+        items = {item("qn111", "running", "qf111"), item("qroot", "done", "", {"qf111", "qf222", "qf333"}),
+                 item("qf111", "done", "qroot", {"qn111"}), item("qf222", "ready", "qroot"),
+                 item("qf333", "dropped", "qroot"), item("qn222", "draft", "qn111")};
+        v = panelView(items, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList{"qroot"});
+        QCOMPARE(under(v["loose"].toArray()[0]), QStringList({"qf111:1", "qn111:2", "qn222:3", "qf222:1"}));
+        QCOMPARE(v["units"].toArray()[0].toObject()["items"].toArray(), (QJsonArray{"qroot", "qf111", "qn111", "qn222", "qf222"}));
+        QCOMPARE(ids(v["past"].toArray()), QStringList{"qf333"});  // a dropped one is over at once
+
+        // Only dropped fixes: no fix to draw (the item's own list of ids isn't one).
+        v = panelView({item("qroot", "ready", "", {"qf333"}), item("qf333", "dropped", "qroot")}, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList{"qroot"});
+        QVERIFY(v["loose"].toArray()[0].toObject()["fixes"].toArray().isEmpty());
+
+        // Orphans show on their own: the owner gone, dropped or in a stack.
+        QJsonObject phase = item("qphas", "running");
+        phase["stack"] = "sone1";
+        v = panelView({item("qgone", "draft", "qzzzz"), item("qdrop", "dropped"), item("qkid1", "ready", "qdrop"), phase,
+                       item("qkid2", "draft", "qphas")},
+                      {QJsonObject{{"id", "sone1"}, {"title", "S"}, {"items", QJsonArray{"qphas"}}}}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList({"qgone", "qkid1", "qkid2"}));
+        QCOMPARE(ids(v["past"].toArray()), QStringList{"qdrop"});
+
+        // Hand edited into a circle: still each once, never lost.
+        v = panelView({item("qkid3", "draft", "qcir2"), item("qcir1", "draft", "qcir2"), item("qcir2", "ready", "qcir1"),
+                       item("qself", "draft", "qself")}, {}, 0);
+        QCOMPARE(ids(v["loose"].toArray()), QStringList({"qcir1", "qself"}));
+        QCOMPARE(under(v["loose"].toArray()[0]), QStringList({"qcir2:1", "qkid3:2"}));
+        QVERIFY(under(v["loose"].toArray()[1]).isEmpty());
+    }
+
     void shortWorkerAndElapsed() {
         QCOMPARE(shortWorker(QStringLiteral("claude --model opus")), QStringLiteral("opus"));
         QCOMPARE(shortWorker(QStringLiteral("codex -m gpt-6-sol")), QStringLiteral("gpt-6-sol"));
@@ -4378,8 +4470,59 @@ private slots:
                                  "cortland-ctl queue answer qto01", "cortland-ctl queue escalate qto01",
                                  "scope changes, product choices", "never merges"})
             QVERIFY2(brief.contains(QLatin1String(want)), want);
+        // The reply it may propose, and the question's key in both commands.
+        QVERIFY(brief.contains(QStringLiteral("--reply")));
+        QVERIFY(!brief.contains(QStringLiteral("--for")));
+        const QString key = questionKey(QStringLiteral("2026-12-10T10:00:00.123Z"));
+        QVERIFY(!key.isEmpty());
+        QVERIFY(key != questionKey(QStringLiteral("2026-12-10T10:00:00.124Z")));
+        QVERIFY(questionKey(QStringLiteral("soon")).isEmpty());
+        const QString keyed = leadQuestion(it, QStringLiteral("Which?"), key);
+        QVERIFY(keyed.contains(QStringLiteral("queue answer qto01 --for %1 ").arg(key)));
+        QVERIFY(keyed.contains(QStringLiteral("queue escalate qto01 --for %1 ").arg(key)));
         QCOMPARE(overruleText(QStringLiteral(" Merge it. ")),
                  QStringLiteral("Correction from the person, overruling the lead: Merge it."));
+    }
+
+    // The advice on the question open now: the escalation of that question,
+    // never an earlier one's, with its background and proposed reply apart.
+    void lead_adviceIsForTheOpenQuestion() {
+        const QString t1 = QStringLiteral("2026-12-10T10:00:00.123Z"), t2 = QStringLiteral("2026-12-10T11:00:00.456Z");
+        const QString longText = QStringLiteral("1. ") + QString(2000, QLatin1Char('x')) + QStringLiteral("\n2. The second decision.");
+        QJsonObject e{{"by", "lead"}, {"kind", "escalate"}, {"text", longText}, {"question", "Which?"},
+                      {"question_at", t1}, {"at", "2026-12-10T10:01:00Z"}};
+        QVERIFY(leadAdvice({}, t1).isEmpty());
+        QJsonObject a = leadAdvice({e}, t1);
+        QCOMPARE(a["text"].toString(), longText);
+        QVERIFY(!a.contains("reply") && !a.contains("background"));
+        // The same words asked again: another question, with no advice.
+        QVERIFY(leadAdvice({e}, t2).isEmpty());
+        QVERIFY(leadAdvice({e}, QString()).isEmpty());
+        // What else is in the answers doesn't hide it.
+        const QJsonObject moved{{"by", "you"}, {"kind", "lead_moved"}, {"text", "lead moved"}, {"at", "2026-12-10T10:02:00Z"}};
+        QCOMPARE(leadAdvice({e, moved}, t1)["text"].toString(), longText);
+        QJsonObject e2 = e;
+        e2["question_at"] = t2;
+        e2["text"] = "Yours: the order.\n\nBackground:\nThe API sorts by id.";
+        e2["reply"] = " Newest first. ";
+        a = leadAdvice({e, moved, e2}, t2);
+        QCOMPARE(a["text"].toString(), QStringLiteral("Yours: the order."));
+        QCOMPARE(a["background"].toString(), QStringLiteral("The API sorts by id."));
+        QCOMPARE(a["reply"].toString(), QStringLiteral("Newest first."));
+        for (const char* heading : {"## Background", "**Background:**", "background:"}) {
+            e2["text"] = QStringLiteral("Yours.\n%1\nWhy.").arg(QLatin1String(heading));
+            QVERIFY2(leadAdvice({e2}, t2)["background"].toString() == QLatin1String("Why."), heading);
+        }
+        // Not a heading, or nothing above it: all of it is the advice.
+        for (const char* text : {"Background: the API sorts by id.", "Background:\nThe API sorts by id."}) {
+            e2["text"] = text;
+            QCOMPARE(leadAdvice({e2}, t2)["text"].toString(), QString::fromLatin1(text));
+            QVERIFY(!leadAdvice({e2}, t2).contains("background"));
+        }
+        // Logged before question_at was: the question asked before it.
+        e.remove("question_at");
+        QCOMPARE(leadAdvice({e}, t1)["text"].toString(), longText);
+        QVERIFY(leadAdvice({e}, t2).isEmpty());
     }
 
     void panelView_aQuestionTheLeadHasIsNoCard() {
@@ -5284,6 +5427,53 @@ private slots:
         // A merge commit this repository lacks: unknown.
         QCOMPARE(status(view(mergedPr(gone))), QStringLiteral("unknown/resolve"));
 
+        // Merged into its parent's branch, main without any of it: never
+        // "merged", and it says where it went.
+        auto mergedInto = [&](const QString& base, const QString& headOid) {
+            IntegrationFacts o = mergedPr(headOid);
+            o.targetLocal = m;
+            o.heads.heads.insert(QStringLiteral("main"), m);
+            o.pr.baseRefName = base;
+            return o;
+        };
+        const QString parentBranch = QStringLiteral("queue/qpar-p");
+        fa = mergedInto(parentBranch, f);
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("waiting/wait"));
+        QCOMPARE(outstandingIds(v), (QStringList{lone.id, fix.id}));
+        for (const QJsonValue& o : v.value("items").toArray()) {
+            QCOMPARE(o.toObject().value("in").toString(), QStringLiteral("other_branch"));
+            QCOMPARE(o.toObject().value("why").toString(), QStringLiteral("in PR #7, merged into queue/qpar-p, not main"));
+        }
+        QCOMPARE(v.value("reason").toString(),
+                 QStringLiteral("PR #7 was merged into queue/qpar-p, not main: main gets qlone, qlfix once queue/qpar-p is "
+                                "merged into it"));
+        QJsonObject step = nextStep(v);
+        QCOMPARE(step.value("headline").toString(), QStringLiteral("PR #7 was merged into queue/qpar-p, not main"));
+        QCOMPARE(step.value("action").toString(), QStringLiteral("wait"));
+        QVERIFY(step.value("label").toString().isEmpty());
+        QCOMPARE(step.value("remains").toArray()[0].toObject().value("line").toString(),
+                 QStringLiteral("qlone · Lone: in PR #7, merged into queue/qpar-p, not main"));
+        // GitHub didn't say into what: not merged either.
+        v = view(mergedInto(QString(), f));
+        QCOMPARE(status(v), QStringLiteral("waiting/wait"));
+        QVERIFY2(v.value("reason").toString().contains(QStringLiteral("merged into an unknown branch, not main")),
+                 qPrintable(v.value("reason").toString()));
+        // Without the late fix: that needs a new PR, and only it is missing.
+        v = view(mergedInto(parentBranch, a));
+        QCOMPARE(status(v), QStringLiteral("outstanding/open_new_pr"));
+        QCOMPARE(v.value("reason").toString(),
+                 QStringLiteral("PR #7 was merged into queue/qpar-p, not main, without qlfix: it needs a new PR"));
+        QCOMPARE(nextStep(v).value("headline").toString(), QStringLiteral("PR #7 merged without 1 accepted item"));
+        QCOMPARE(status(view(mergedInto(parentBranch, gone))), QStringLiteral("unknown/resolve"));
+        // The parent's branch then merged into main: by ancestry, and not
+        // credited to the PR.
+        fa = mergedInto(parentBranch, f);
+        fa.targetLocal = f;
+        v = view(fa);
+        QCOMPARE(status(v), QStringLiteral("merged/none"));
+        QCOMPARE(v.value("reason").toString(), QStringLiteral("Everything accepted is in main"));
+
         // Closed or merged, its head branch still on origin (and holding
         // everything): that's no longer on a PR, so nothing is hidden.
         auto reasonOf = [](const QJsonObject& vv) { return vv.value("reason").toString(); };
@@ -5695,6 +5885,19 @@ private slots:
             QCOMPARE(n["tone"].toString(), QString("blocked"));
         }
         // Done: View PR, nothing remains.
+        // Being published: nothing to click, and it says so. A failure its
+        // caller never heard shows with the try it's about, not once it's there.
+        n = nextStep(view("not_published", "open_pr", {{"publishing", true}}));
+        QCOMPARE(n["action"].toString(), QStringLiteral("publishing"));
+        QCOMPARE(n["label"].toString(), QStringLiteral("Opening PR\u2026"));
+        QVERIFY(!n["enabled"].toBool() && !n["note"].toString().isEmpty() && !n.contains("expect_commit"));
+        n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}, {"publishing", true}}));
+        QCOMPARE(n["label"].toString(), QStringLiteral("Updating PR\u2026"));
+        n = nextStep(view("not_published", "open_pr", {{"publish_error", "rejected"}}));
+        QCOMPARE(n["problem"].toString(), QStringLiteral("The last try failed: rejected"));
+        QVERIFY(n["enabled"].toBool());
+        QVERIFY(!nextStep(view("published", "none", {{"pr", pr}, {"publish_error", "rejected"}})).contains("problem"));
+
         n = nextStep(view("published", "none", {{"pr", pr}, {"outstanding", QJsonArray{}}}));
         QCOMPARE(n["action"].toString(), QString("view_pr"));
         QCOMPARE(n["label"].toString(), QString("View PR"));

@@ -613,25 +613,27 @@ identity and GitHub's answer (state, head branch, base, the head's commit),
 where Open PR aims (`base.onto`, or what it waits for), the target (the
 default branch: this repository's copy, and origin's head when known),
 origin's PR head branch, how fresh the evidence is, every phase and fix
-with where its accepted commit is (`merged`, `on_pr`, `published` by
-record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
+with where its accepted commit is (`merged`, `other_branch`: in a PR merged
+into another branch than the default one, `on_pr`, `published` by record, `no`, `unknown`, or `not_accepted`), the outstanding ones, and a
 `status`, `reason` and `next_action`:
 
 | status | when | next action |
 |---|---|---|
 | `in_progress` | a phase isn't accepted, or a fix in line isn't (in a stack, a draft fix too) | `wait` |
-| `waiting` | no PR yet, and its base has no PR (an unpublished parent) | `wait` |
+| `waiting` | no PR yet, and its base has no PR (an unpublished parent); or its PR was merged into another branch (a parent's), which the default branch doesn't have yet | `wait` |
 | `not_published` | accepted, no PR recorded | `open_pr` |
 | `published` | origin's PR head is exactly the accepted commit | `none` |
 | `outstanding` | an open PR lacks later accepts (Push to PR), or a merged PR did (a new PR) | `push_to_pr`, `open_new_pr` |
-| `merged` | every accepted commit is in the default branch, or in what a merged PR had | `none` |
+| `merged` | every accepted commit is in the default branch, or in what a PR merged into it had | `none` |
 | `closed` | the PR was closed unmerged | `resolve` |
 | `diverged` | the PR's head, base or identity changed, or origin's branch has commits that weren't accepted | `resolve` |
 | `unknown` | evidence is missing, stale, offline or incomplete; or an accepted commit wasn't recorded | `refresh`, `resolve`, `retry` |
 
 Merged is only ever said with proof covering the accepted commit: ancestry
-(the default branch, here or on origin, contains it), or a merged PR whose
-head commit, as GitHub reports it, contains it. A squash merge leaves no
+(the default branch, here or on origin, contains it), or a PR merged into
+the default branch whose head commit, as GitHub reports it, contains it. A PR
+merged into another branch proves nothing about the default one: the view is
+`waiting`, and names the branch it was merged into. A squash merge leaves no
 ancestry, so without that PR evidence it isn't called merged; a fix
 accepted after the PR merged is outstanding (`open_new_pr`), never hidden.
 Fix items, fixes of fixes included, are always listed, accepted or not.
@@ -721,7 +723,8 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `push_to_pr` with `external_push` | **Preview update**, then **Push to PR** / Cancel | someone else pushed to the PR's branch (it's in the accepted commit) |
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
-| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, or its base has no PR yet |
+| any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
+| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
 
 Nothing else pushes: an update is offered only for `open_pr` and
@@ -742,6 +745,28 @@ background once the request ends (success or failure), and the panel
 refreshes with `refresh`, so the card says what happened ("PR #7 has
 everything accepted") rather than what it thought before. Clicking Push to
 PR again once the PR has the commit pushes nothing and creates nothing.
+
+**One at a time.** cortlandd publishes a unit once at a time: a second
+`queue_stack_pr` for it (a double click, the card and the drawer, another
+window, a retry after the panel stopped waiting) is refused with `code:
+"publishing"` and nothing is sent. Meanwhile its integration view has
+`publishing: true`, and the next step is `publishing`: a disabled
+**Opening PR…** or **Updating PR…**, in every window. Units don't wait for
+each other. If it fails once the window that asked is gone, the view keeps
+why (`publish_error`, shown as "The last try failed: …") until the next try
+or accept. A `gh pr create` stopped for taking too long isn't taken for a
+failure before GitHub was asked whether the PR is there.
+
+**What the panel shows meanwhile.** A click shows at once: Open PR, Push to
+PR, Preview update and Refresh on that unit's card and drawer alike, Mark
+ready and Move to draft (an item's, a track's) as **Marking…** and
+**Moving…**. The item's state stays what cortlandd last said; the button is
+pending until the panel shows an answer asked for after cortlandd
+confirmed. A failure stays beside the button. No answer to Open PR within
+a minute is neither success nor failure: the panel asks cortlandd, origin
+and GitHub (**Checking…**) and offers what they say; if they can't be
+asked, only **Check again**, never another push. The panel never sends a
+push again by itself.
 
 `cortland-ctl queue integration [stack|id] [--refresh]` prints each view
 in words, for a terminal:
@@ -918,6 +943,31 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   run again when it starts, in the order they reported. The wait is kept on
   the item (`checks_wait_ms`); `queue status` has the line, each wait and
   the peak (`heavy_checks`).
+- **Narrowed checks:** a `narrow` entry in the repository's `verify.toml`
+  (`{ paths, check, name? }`; README, Checks) runs one check instead of
+  `commands` when an item changed nothing outside `paths`. It takes no
+  heavy-check permit and waits for none, so `checks_wait_ms` is 0. It's for a
+  report's checks and the worker's own `cortland-ctl verify`. Checks you ask
+  for (Recheck, Update and recheck, Run checks) and `verify --full` run every
+  command, and so do checks after a turn.
+  - What counts as changed: all that differs from the item's `base_commit`,
+    in its commits, its index and its files, untracked ones too. A rename
+    counts as both its paths. Only `.gitignore` files hide anything.
+  - Every command runs instead when: a path is outside the entry's `paths`;
+    `check` was changed, or isn't an executable file of the base commit;
+    `.cortland/verify.toml` was changed, or is the worktree's own and not
+    the base's; the branch isn't made from `base_commit`, or there's none;
+    nothing changed; the change has a link or a nested repository; the index
+    has assume-unchanged or skip-worktree entries; git fails; a sandboxed
+    agent there can write the git config; other checks wait or run in that
+    worktree; or the window is from before this. The task's log says which.
+  - It's decided before the check starts and again in the process that runs
+    it. It's looked at once more when the check ends: a change no longer
+    covered makes the result stale, never a pass.
+  - Trust, the sandbox, the timeout and kept evidence are as for any check
+    (a fetched `verify.toml` lists its narrow checks in the dialog). The
+    attempt's `evidence.narrow` says what it was for. A failure is compared
+    with the same check on the base, then goes back to the worker as usual.
 - **Every check attempt is kept:** each time an item's checks end (passed,
   failed, couldn't run, stale) a line is added to
   `.cortland/queue/reports/<id>.attempts.jsonl`, beside its report and
@@ -1383,10 +1433,32 @@ questions; the reviewer checks the work.
   - `cortland-ctl queue answer <id> "<answer>"`: what the plan settles. It
     goes to the worker as the drawer's answer box sends it (`from="lead"`),
     and the item runs again.
-  - `cortland-ctl queue escalate <id> "<why>"`: scope changes, product
-    choices and anything the plan doesn't settle. The question is yours (a
-    Needs you card and notification, as before), with "The lead escalated:
-    <why>" above it.
+  - `cortland-ctl queue escalate <id> "<why>" [--reply "<reply>"]`: scope
+    changes, product choices and anything the plan doesn't settle. The
+    question is yours (a Needs you card and notification, as before; the card
+    has "The lead escalated: <why>", cut short). `--reply` is the answer the
+    lead proposes you send, apart from its reasons. Neither reaches the
+    worker, and escalating approves nothing.
+  - The question's message gives both commands with `--for <key>`, the
+    question's own key: a reply that comes once the worker has asked another
+    question is refused, not taken as that one's. Without `--for` (an older
+    skill) the reply is for the question waiting now, as before.
+- **Deciding in the drawer:** the question, **The lead's advice** (the whole of
+  it, what it recommends for each decision), and then your answer box, in that
+  order. What the lead put after a line that says only `Background:` is behind
+  **Show the background**. The advice is matched to the question by when it was
+  asked, so an earlier question's never shows, not even when the worker asks
+  the same words again.
+  - **With a proposed reply:** it goes into the box once, if you haven't
+    touched it, labeled "Proposed by the lead, not sent: edit it, then send".
+    If you had typed something, yours stays and the reply shows above the box
+    with **Use this reply** (**Put mine back** undoes that).
+  - **With advice only:** **Edit the advice** copies it into the box to edit,
+    and **Ask for a draft** asks for a reply (below).
+  - Nothing goes to the worker until you press **Send answer**.
+  - Your edits stay through refreshes, and when you open another item and come
+    back (until Cortland closes). On a new question, a proposal you didn't
+    change goes; what you wrote stays, marked as written for an earlier one.
 - **Falls back to you** with the reason above the question when the lead's
   pane is closed and no other pane has its conversation, or runs no agent
   ("Not asked the lead: its pane is closed"), when more than one pane has
@@ -1401,13 +1473,22 @@ questions; the reviewer checks the work.
   (`unsent`: which message, `unsent_pane`, `unsent_note`: why) and shows a
   Needs you card, "Unsent", naming the item and the pane, with Go to pane.
   Cortland sends nothing more to that pane and never presses Enter on what's
-  there; once you've sent or cleared it there, "Its input box is empty"
-  (`queue_unsent_clear`) clears the note and lets mail go to that pane again.
-  Feedback or an answer that waits 20 s on you shows the same card ("Waiting
-  to type …"), which goes once it's typed.
+  there, nor types that message again: if the agent never got it, send it
+  yourself.
+- **Messages not typed yet:** feedback or an answer that waits 20 s on you
+  shows the same card ("Waiting to type … It hasn't been typed yet"), which
+  goes once it's typed or waits only on the agent.
+- **When the pane's input box looks empty:** Cortland doesn't read the box; it
+  goes by the keys pressed in the pane, and counts text as left there when it
+  can't be sure (you deleted it a word at a time, say). For an unconfirmed
+  message, the agent may also have taken it late: check its conversation.
+  **Its input box is empty** (`queue_unsent_clear`) clears the note and lets
+  mail go to that pane again: a message not typed yet is typed, once, when the
+  agent is at its prompt. If text may have come into the box since you opened
+  the drawer or pressed Go to pane, Cortland asks you to look again instead.
 - **Logged and shown:** every answer, escalation and fallback goes in the
   task file and in `.cortland/queue/reports/<id>.answers.json` (`queue
-  show`'s `answers`: `{by, kind, text, question, at}`); a retry starts the
+  show`'s `answers`: `{by, kind, text, question, question_at, reply?, at}`); a retry starts the
   file over (the task file keeps them). The drawer lists them, "Answered by
   lead: …" with what was asked, and **Overrule…** sends your correction to the
   worker as "Correction from the person, overruling the lead: …"
@@ -1441,9 +1522,21 @@ pane of any task (the drawer lists only those that may lead, and None).
 ### Ask an agent
 
 A question that's yours (no lead, the lead escalated, or it fell back to you)
-can still be one an agent could settle. **Ask an agent**, beside the answer
-box in the drawer, gets a draft of your answer; you edit it and send it with
-Send answer as usual. Nothing reaches the worker until you do.
+can still be one an agent could settle. The drawer offers it by what there is
+to go on; whatever you ask for, you edit the draft and send it with Send answer
+as usual. Nothing reaches the worker until you do.
+
+- **Ask an agent**, beside the answer box: when there's no advice or draft for
+  the question (no lead, or it couldn't be asked or didn't answer).
+- **Ask for a draft**: when the lead gave advice but no reply to send.
+- **Get a second opinion**, in the row's ⋯ menu: once there's advice or a
+  draft. It always asks a new agent, never the lead; the advice, the earlier
+  drafts and what's in your box stay, and its draft shows beside them.
+- While the lead has the question, or an agent drafts, none of these: the
+  drawer says who has it. When the lead answers the worker itself, the item
+  runs again and there's nothing to do.
+
+How it works:
 
 - **Who drafts:** the stack's lead, when its pane is live and runs an agent,
   or the one pane its conversation moved to (as for a question, above: `lead:`
@@ -1465,12 +1558,12 @@ Send answer as usual. Nothing reaches the worker until you do.
   item is still blocked on that same question and it's yours, and only once.
   It doesn't unblock the item and doesn't reach the worker.
 - **In the drawer:** while it drafts, "Asked <agent> to draft an answer"; a
-  pane that closes without drafting says so, and Ask an agent is back. The
+  pane that closes without drafting says so, and you can ask again. The
   draft goes into the answer box (an empty one; what you typed stays, and
-  **Use the draft** swaps it in), labeled "Drafted by <agent>: edit it, then
+  **Use this draft** swaps it in), labeled "Drafted by <agent>: edit it, then
   send", with its reasoning below ("Why: …"). A `--yours` reply puts nothing
   in the box: "<Agent> says it's yours to decide: …". A pane Cortland opened
-  closes once its draft is in. **Ask again** asks for another.
+  closes once its draft is in.
 - **Logged:** the draft goes in the task file. Sent with the draft in the box
   (edited or not), your answer goes in the answers as `{by: "you", kind:
   "answer", drafted_by: "<agent>", text, question}` ("lead", or the worker
@@ -1591,7 +1684,8 @@ cortland-ctl queue start | stop | status
 cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
                                            # the item's reviewer only, from its pane
 cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
-cortland-ctl queue escalate <id> "<why>"   # the item's lead only: the question is yours
+cortland-ctl queue escalate <id> "<why>" [--reply "<reply>"]   # the item's lead only: the question is yours,
+                                           # with the reply it proposes (both take --for <key> after the id)
 cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
 cortland-ctl queue draft <id> "<answer>" --why "<why>"   # the pane asked to draft only (Ask an agent)
 cortland-ctl queue draft <id> --yours "<why it's yours>"  # …: it's the person's to decide
@@ -1626,13 +1720,20 @@ sketched below where they differ.
   green dot is done, a ring is review or blocked, a pulsing blue dot is
   running, a hollow dot is waiting or ready, and a dashed dot is draft. A fix
   item branches off the station it fixes on a dashed spur. Each track's
-  header has a progress bar. Loose items get their own row.
+  header has a progress bar. Loose items get their own row. A loose item's
+  fixes hang right under it on dashed spurs, at any depth (a fix of a fix
+  under that fix), each with its title, status, drawer and Mark ready or
+  Move to draft, and nowhere else. An accepted item stays there, not yet in
+  Past runs, while a fix under it is open; the row's count leaves it out.
+  A fix whose owner is gone, dropped or in a stack shows as an item itself.
+  Dragging a loose item takes its fixes along.
 - **Detail drawer** slides in from the right (no modal): id, stack, status,
   worker, branch, base, after, spec, report, evidence, checks, and actions by state
   (feedback box for Send back, answer box for Blocked).
 - **Past runs** under the tracks, folded until you open it (its header
   counts them): finished stacks (every phase and fix done or dropped) and
-  loose items done or dropped, newest first by when they finished. Each run
+  loose items done (with no fix under them still open) or dropped, newest
+  first by when they finished. Each run
   shows its title, phases done (and dropped), fixes and date; full width
   (the pane) also lists each phase with its agent review, who accepted it
   and the reviewer's sign-off, its fixes under it, the branch left for the

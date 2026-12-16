@@ -1,4 +1,5 @@
 #include "daemonserver.h"
+#include "daemonqueue_p.h"
 #include "proof.h"
 
 #include "riskalarm.h"
@@ -371,7 +372,7 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
                     {QStringLiteral("paneId"), pid},
                     {QStringLiteral("agentState"), s->agentStateJson()}});
     // No agent any more (its program ended): whatever its box held went with it.
-    if (s->agent->state() == AgentStateDetector::Idle) s->inputDraft = false;
+    if (s->agent->state() == AgentStateDetector::Idle) s->inputBox.clear();
     // Mail Cortland just pressed Enter on: the agent starting its turn is
     // what says it was sent. Noted now, as the turn may be over by the
     // outbox's next look.
@@ -1556,7 +1557,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
                                      ? headlessvt::encodePaste(text, s->pasteMode.enabled())
                                      : text.toUtf8();
         // Text typed into its box: agent mail never joins it (agentmail.h).
-        s->inputDraft = agentmail::inputLeavesDraft(bytes, s->inputDraft);
+        s->feedInputBox(bytes);
         if (s->agent && !bytes.isEmpty()) s->agent->handleInput(bytes);
         if (!bytes.isEmpty()) s->pty->write(bytes);
         if (action == QLatin1String("pane_send_text")) {
@@ -1567,7 +1568,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         const QString sid = s->id;
         QTimer::singleShot(150, this, [this, cptr, sid] {
             if (DaemonSession* target = m_sessions.value(sid, nullptr); target && !target->exited && target->pty) {
-                target->inputDraft = agentmail::inputLeavesDraft(QByteArrayLiteral("\r"), target->inputDraft);
+                target->feedInputBox(QByteArrayLiteral("\r"));
                 if (target->agent) target->agent->handleInput(QByteArrayLiteral("\r"));
                 target->pty->write(QByteArrayLiteral("\r"));
             }
@@ -1591,11 +1592,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             conn->reply(ipcFail(QStringLiteral("Unsupported key: %1").arg(key)));
             return;
         }
-        const bool hadDraft = s->inputDraft;
-        s->inputDraft = agentmail::inputLeavesDraft(bytes, s->inputDraft);
+        const bool hadDraft = s->inputBox.draft();
+        s->feedInputBox(bytes);
         if (s->agent) s->agent->handleInput(bytes);
         s->pty->write(bytes);
-        if (hadDraft && !s->inputDraft) scheduleFlush(paneId, 0);  // its box cleared: held mail can go
+        if (hadDraft && !s->inputBox.draft()) scheduleFlush(paneId, 0);  // its box cleared: held mail can go
         conn->reply(ipcOk());
         return;
     }
@@ -1936,24 +1937,43 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             }
             c->reply(out);
         };
-        gatedChecks(call, label, true, [this, c, wait, paneId](bool granted, const QString& reason) {
-            if (wait || !c || c->closed()) return;
-            if (!granted) {
-                // Answered now: they start when their turn comes.
-                c->reply({{QStringLiteral("ok"), true},
-                          {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("waiting")},
-                                                                 {QStringLiteral("reason"), reason}}}});
-                return;
+        auto full = [this, call, label, c, wait, paneId](const QString&) {
+            gatedChecks(call, label, true, [this, c, wait, paneId](bool granted, const QString& reason) {
+                if (wait || !c || c->closed()) return;
+                if (!granted) {
+                    // Answered now: they start when their turn comes.
+                    c->reply({{QStringLiteral("ok"), true},
+                              {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("waiting")},
+                                                                     {QStringLiteral("reason"), reason}}}});
+                    return;
+                }
+                // Started (or starting) now. Run here: answered as before, from
+                // the run. In a window: the run the permit waits on is the one
+                // asked of it, so it's said here that it runs (one request there).
+                const DaemonSession* now = findSessionByPaneId(paneId);
+                if (now && ownsChecks(now)) return runChecksFor(c, now, false);
+                QJsonObject result{{QStringLiteral("status"), QStringLiteral("running")}};
+                if (now && !now->repoRoot().isEmpty()) result[QStringLiteral("root")] = now->repoRoot();
+                c->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), result}});
+            });
+        };
+        // A queue item's own worker, not asking for every check: narrowed as
+        // its report's checks would be.
+        if (!req.value(QStringLiteral("full")).toBool()) {
+            const taskboard::Worker* w = nullptr;
+            const taskboard::Task* t = taskOfWorkerConst(paneId, &w);
+            if (t && w && !t->queueItem.isEmpty() && isQueueLead(t->leadPane)) {
+                const auto item = queue::loadItem(queue::queueDir(t->leadPane.mid(daemonqueue::kLeadPrefix.size())), t->queueItem);
+                if (item && item->workerId == w->id)
+                    return narrowOr(call, item->baseCommit, item->worktree, [c, wait, where = item->worktree](const QString&) {
+                        if (wait || !c || c->closed()) return;
+                        c->reply({{QStringLiteral("ok"), true},
+                                  {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("running")},
+                                                                         {QStringLiteral("root"), where}}}});
+                    }, full);
             }
-            // Started (or starting) now. Run here: answered as before, from
-            // the run. In a window: the run the permit waits on is the one
-            // asked of it, so it's said here that it runs (one request there).
-            const DaemonSession* now = findSessionByPaneId(paneId);
-            if (now && ownsChecks(now)) return runChecksFor(c, now, false);
-            QJsonObject result{{QStringLiteral("status"), QStringLiteral("running")}};
-            if (now && !now->repoRoot().isEmpty()) result[QStringLiteral("root")] = now->repoRoot();
-            c->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), result}});
-        });
+        }
+        full({});
         return;
     }
 

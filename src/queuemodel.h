@@ -3,6 +3,7 @@
 #include <QJSValue>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QList>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -10,6 +11,7 @@
 #include <QVariantMap>
 
 #include <functional>
+#include <memory>
 
 // The queue panel's data (docs/queue.md, phase 3): one repository's items,
 // shaped for the tracks view by queue::panelView, and its runner's status.
@@ -69,9 +71,14 @@ class QueueModel : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
+    // A control in the panel is pressed: what a refresh brings waits until
+    // it's let go, as the cards are made anew for it and the press (so the
+    // click) would go with the old one.
+    Q_PROPERTY(bool held READ held WRITE setHeld NOTIFY heldChanged)
 
 public:
     explicit QueueModel(QObject* parent = nullptr);
+    ~QueueModel() override;
 
     // The control socket requests go to (main.cpp sets the window's).
     static void setSocketPath(const QString& path);
@@ -96,25 +103,36 @@ public:
     QStringList errors() const { return m_errors; }
     QVariantList proposals() const { return m_proposals; }
     QString error() const { return m_error; }
-    bool loading() const { return m_pending > 0; }
+    bool loading() const { return m_refreshes > 0; }
     bool loaded() const { return m_loaded; }
+    bool held() const { return m_held; }
+    void setHeld(bool on);
 
     Q_INVOKABLE void refresh();
     // As refresh, with queue_list's `refresh`: origin and GitHub are asked
     // first, so each integration view (and its next step) is current. After
     // Open PR or Push to PR, success or failure.
-    Q_INVOKABLE void refreshRemote();
+    // `callback(ok)` once the panel shows what it brought: ok false when
+    // origin and GitHub couldn't be asked (the panel keeps what it had).
+    Q_INVOKABLE void refreshRemote(const QJSValue& callback = QJSValue());
+    // Refreshes now and calls `callback(ok)` once the panel shows an answer
+    // asked for from now on, so it has whatever cortlandd confirmed before.
+    // While the panel is hidden, that's when it's shown again.
+    Q_INVOKABLE void whenCurrent(const QJSValue& callback);
     // The next step for an integration view (queuenext.h), with whether
     // cortlandd has gh: what the drawer offers, as the card does.
     Q_INVOKABLE QVariantMap nextStep(const QVariantMap& integration) const;
     // Sends a queue action for this repository ({action, id, text, …}; `cwd`
-    // is added) and calls `callback(ok, resultOrError)`. The panel refreshes
-    // on cortlandd's event, and once more here when the action succeeds.
+    // is added) and calls `callback(ok, resultOrError, unanswered)`. The panel
+    // refreshes on cortlandd's event, and once more here when the action
+    // succeeds. `unanswered`: the request was sent and no reply came (a
+    // timeout, a lost connection), so whether it was done isn't known.
     Q_INVOKABLE void request(const QVariantMap& request, const QJSValue& callback = QJSValue());
     // A pane_message to a worker: a blocked item's answer.
-    // `draftOf`: the item whose agent-drafted answer it is (Ask an agent).
+    // `draftOf`: the item whose agent-drafted answer it is (Ask an agent, or
+    // the lead's proposed reply), `draftBy` whose text it was.
     Q_INVOKABLE void message(const QString& paneId, const QString& text, const QJSValue& callback = QJSValue(),
-                             const QString& draftOf = QString());
+                             const QString& draftOf = QString(), const QString& draftBy = QString());
     // Items in a new panel order (drag to reorder): queue_order.
     Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& callback = QJSValue());
     // "Set up checks": the repository's .cortland/verify.toml, written from a
@@ -131,8 +149,11 @@ public:
     Q_INVOKABLE bool openEvidenceVideo(const QString& id, const QString& path);
 
     // One request on the control socket; `done` gets the reply, or
-    // {ok: false, error} when there's none.
+    // {ok: false, error} when there's none (`unanswered` true with them when
+    // the request had been sent).
     static void send(const QJsonObject& request, QObject* context, std::function<void(const QJsonObject&)> done);
+    // How long a reply may take.
+    static void setReplyTimeoutForTest(int ms);
 
 signals:
     void directoryChanged();
@@ -142,14 +163,29 @@ signals:
     void attentionChanged();
     void changed();
     void loadingChanged();
+    void heldChanged();
 
 private:
+    // One refresh at work: which, and for whom it was asked.
+    struct Refresh {
+        int generation = 0;
+        bool remote = false;
+        QString key;  // refreshKey() when it was asked
+        QList<QJSValue> waiting;  // refreshRemote's callbacks
+        QJsonObject list, status;
+        int pending = 2;
+    };
+    void startRefresh(bool remote);
+    void finishRefresh(const std::shared_ptr<Refresh>& r);
+    // What a refresh is about: an answer for another folder or pane is dropped.
+    QString refreshKey() const { return askDirectory() + QLatin1Char('\n') + m_paneId; }
+    void callBack(const QList<QJSValue>& callbacks, bool ok);
     void reshape();
     // Not shown but counting: queue_list alone, for `attention`.
     void refreshCount();
     void setAttention(int n);
     void scheduleRefresh();
-    void finish(const QJsonObject& list, const QJsonObject& status, int generation);
+    void finish(const QJsonObject& list, const QJsonObject& status);
     void call(const QJsonObject& request, const QJSValue& callback);
     // The directory to ask about: `directory`, or the last root shown when
     // that folder is gone (a worktree Accept removed).
@@ -174,8 +210,26 @@ private:
     QStringList m_errors;
     QVariantList m_proposals;
     QString m_error;
-    int m_pending = 0;
-    int m_generation = 0;
+    // Refreshes: one plain one at a time, another right after it when the
+    // queue changed meanwhile (m_again), so a stream of changes delays what's
+    // shown by one answer at most and never starves it. Answers are shown in
+    // the order they were asked for, an older one never over a newer.
+    int m_refreshes = 0;       // at work
+    int m_generation = 0;      // the newest asked for
+    int m_shown = 0;           // the newest shown
+    int m_localGeneration = 0;  // the plain refresh at work, 0 for none
+    QString m_localKey;
+    bool m_again = false;
+    QTimer m_slow;             // the plain one is slow: don't wait for it any longer
+    QList<QJSValue> m_remoteWaiting;  // for the next refresh that asks origin and GitHub
+    struct Waiter {
+        int generation;  // the first whose answer will do
+        QJSValue callback;
+    };
+    QList<Waiter> m_waiters;
+    bool m_held = false;
+    QTimer m_heldLimit;  // a release that never came must not stop the panel
+    std::shared_ptr<Refresh> m_heldRefresh;  // the newest that came while held
     QTimer m_debounce;
     QTimer m_clock;  // a running item's elapsed time
 };

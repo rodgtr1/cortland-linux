@@ -97,36 +97,147 @@ Rectangle {
     onDChanged: {
         if (answer.activeFocus) Qt.callLater(drawer.scrollToAnswer)
         prefill()
-        fillDraft()
+        Qt.callLater(syncBox)  // once what it reads (the question, the offers) is the new detail's
     }
 
     // Ask an agent (docs/queue.md, "Ask an agent"): its draft of your answer
     // to a question that's yours (queue_show's draft), asked for or in.
-    readonly property var draft: (d.id === it.id && d.draft) || null
+    readonly property bool asksYou: !readOnly && blockedKind === "question" && !it.lead_asked
+    readonly property var draft: (asksYou && d.id === it.id && d.draft) || null
     readonly property bool draftAsking: !!draft && draft.state === "asking"
     readonly property bool draftIn: !!draft && draft.state === "in"
+    // The lead's escalation of this very question (queue_show's lead_advice):
+    // {text, background?, reply?}. Never an earlier question's.
+    readonly property var advice: (asksYou && d.id === it.id && d.lead_advice) || null
+    property bool showBackground: false
+    // Asked from here, until cortlandd says it's at work (or that it failed).
+    property bool askingNow: false
     // Who drafted it, as the drawer names it.
     function draftByName(by) { return by === "lead" ? qsTr("the lead") : (by || qsTr("an agent")) }
-    // The answer box holds the draft (put there, maybe edited since): Send
-    // records it as drafted by the agent.
-    property bool answerFromDraft: false
-    // …and the draft in now is that kind (an answer, not a --yours reply
-    // to Ask again): only then the label and Send say who drafted it.
-    readonly property bool draftInBox: answerFromDraft && draftIn && !!draft.text
-    // The draft goes into the box once, and only into an empty box: what you
-    // typed meanwhile stays (Use the draft swaps it in).
-    property string draftFilledFor: ""
-    function fillDraft() {
-        if (!draftIn || !draft.text) return
-        const key = (it.id || "") + ":" + (draft.at || "")
-        if (draftFilledFor === key) return
-        draftFilledFor = key
-        if (answer.text.trim()) return
-        useDraft()
+    function capital(s) { return s.replace(/^./, c => c.toUpperCase()) }
+    // The answers offered for this question, oldest first: the lead's
+    // proposed reply, and each agent's draft.
+    readonly property var offers: {
+        const all = []
+        if (advice && advice.reply) all.push({ key: "reply:" + (advice.at || ""), kind: "reply", by: "lead", text: advice.reply })
+        const drafts = draft ? (draft.earlier || []).concat(draftIn ? [draft] : []) : []
+        for (const x of drafts)
+            if (x.text) all.push({ key: "draft:" + (x.at || ""), kind: "draft", by: x.by, text: x.text, why: x.why || "" })
+        return all
     }
-    function useDraft() {
-        answer.text = draft.text
-        answerFromDraft = true
+    // What the agents asked said is yours to decide, rather than draft it.
+    readonly property var yoursNotes: draft ? (draft.earlier || []).concat(draftIn ? [draft] : []).filter(x => !x.text && x.yours) : []
+    // Something to decide from: then the row is for editing and sending, and
+    // another agent's opinion is behind its ⋯.
+    readonly property bool advised: !!advice || offers.length > 0 || yoursNotes.length > 0
+    readonly property bool busyAsking: draftAsking || askingNow
+
+    // The answer box. What's in it may come from an offer, as you may have
+    // edited it: Send records whose it was.
+    property var boxFrom: null
+    // The question the box is for, so a new one never inherits an offer.
+    property string boxQuestion: ""
+    // You typed in it (or emptied it): nothing goes in by itself any more.
+    property bool boxTouched: false
+    property bool boxSent: false
+    // What you wrote for an earlier question, left for you to check.
+    property bool boxStale: false
+    // What an offer you asked for replaced, to put back.
+    property var boxBefore: null
+    property var boxFilled: ({})
+    property bool boxWriting: false
+    // Each item's box as you left it, for when you come back to it.
+    property string boxItem: ""
+    property var boxes: ({})
+    readonly property string questionKey: {
+        if (state_ !== "blocked" || d.id !== it.id) return ""
+        if (blockedKind !== "question") return "kind:" + blockedKind
+        return String(d.question_at || d.question || "")
+    }
+    function writeBox(text, from) {
+        boxWriting = true
+        answer.text = text
+        boxWriting = false
+        boxFrom = from
+        boxStale = false
+    }
+    function offered(o) { return { key: o.key, kind: o.kind, by: o.by, text: o.text, why: o.why || "" } }
+    function emptyBox() {
+        writeBox("", null)
+        boxTouched = false
+        boxBefore = null
+    }
+    function keepBox() {
+        if (!boxItem) return
+        const all = Object.assign({}, boxes)
+        all[boxItem] = { text: answer.text, from: boxFrom, question: boxQuestion, touched: boxTouched, sent: boxSent,
+                         stale: boxStale, before: boxBefore, filled: boxFilled }
+        boxes = all
+    }
+    function openBox(id) {
+        const b = (id && boxes[id]) || {}
+        writeBox(b.text || "", b.from || null)
+        boxQuestion = b.question || ""
+        boxTouched = !!b.touched
+        boxSent = !!b.sent
+        boxStale = !!b.stale
+        boxBefore = b.before || null
+        boxFilled = b.filled || {}
+        boxItem = id
+    }
+    // The item's detail came: a new question starts over (an offer you didn't
+    // touch goes with its question; what you wrote stays, and says so), and
+    // the first offer goes into a box you haven't touched, once.
+    function syncBox() {
+        if (readOnly || !questionKey) return
+        if (boxQuestion !== questionKey) {
+            if (boxQuestion) {
+                if (!answer.text.trim() || (boxFrom && answer.text === boxFrom.text)) emptyBox()
+                else { boxFrom = null; boxStale = true; boxBefore = null }
+                showBackground = false
+            }
+            boxFilled = {}
+            boxSent = false
+            boxQuestion = questionKey
+        }
+        for (const o of offers) {
+            if (boxFilled[o.key]) continue
+            const filled = Object.assign({}, boxFilled)
+            filled[o.key] = true
+            boxFilled = filled
+            if (!boxTouched && !boxSent && !answer.text.trim()) writeBox(o.text, offered(o))
+        }
+    }
+    // You asked for it: what you had comes back with Undo.
+    function useOffer(o) {
+        const had = { text: answer.text, from: boxFrom, stale: boxStale }
+        writeBox(o.text, offered(o))
+        boxBefore = had.text.trim() ? had : null
+        boxTouched = true
+        Qt.callLater(() => { answer.forceActiveFocus(); drawer.scrollToAnswer() })
+    }
+    function undoOffer() {
+        const had = boxBefore
+        writeBox(had.text, had.from)
+        boxStale = had.stale
+        boxBefore = null
+    }
+    // `another`: a second opinion, from an agent that isn't the lead.
+    function askAgent(another) {
+        const id = it.id
+        // Asked with nothing written: its draft may go into the box.
+        if (!answer.text.trim()) boxTouched = false
+        askingNow = true
+        const request = another ? { another: true } : {}
+        v.act("queue_ask_agent", id, request, (res) => {
+            v.say(qsTr("Asked %1 to draft an answer.").arg(draftByName(res.asked)), false)
+            if (v.selected !== id) return
+            askingNow = false
+            v.loadDetail()
+        }, (err) => {
+            if (v.selected === id) askingNow = false
+            v.say(err || qsTr("That didn't work."), true)
+        })
     }
 
     Connections {
@@ -134,9 +245,10 @@ Rectangle {
         function onSelectedChanged() {
             feedback.text = ""
             drawer.prefilledFor = ""
-            answer.text = ""
-            drawer.answerFromDraft = false
-            drawer.draftFilledFor = ""
+            drawer.keepBox()
+            drawer.openBox(drawer.v.selected)
+            drawer.askingNow = false
+            drawer.showBackground = false
             overruleText.text = ""
             drawer.overruling = false
             allowPath.text = ""
@@ -176,7 +288,9 @@ Rectangle {
     // The lead's answers to the worker's questions, its escalations, and your
     // overrules (queue_show's answers), oldest first; the last lead answer can
     // be overruled.
-    readonly property var answers: (d.answers || []).filter(a => a.kind !== "fallback")
+    // (The escalation you're answering now isn't one: it's above the box.)
+    readonly property var answers: (d.answers || []).filter(a => a.kind !== "fallback"
+        && !(advice && a.kind === "escalate" && a.at === advice.at))
     readonly property int lastLeadAnswer: {
         for (let i = answers.length - 1; i >= 0; --i)
             if (answers[i].kind === "answer" && answers[i].by !== "you") return i
@@ -352,7 +466,7 @@ Rectangle {
                     HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
                     TapHandler {  // as QueueView's Tap
                         gesturePolicy: TapHandler.ReleaseWithinBounds
-                        onPressedChanged: if (pressed) drawer.v.activated()
+                        onPressedChanged: drawer.v.press(pressed)
                         onTapped: drawer.v.closeDrawer()
                     }
                 }
@@ -406,8 +520,10 @@ Rectangle {
                     label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false
                 }
                 Field {
-                    visible: (drawer.it.fixes || []).length > 0
-                    label: qsTr("Fixes"); value: (drawer.it.fixes || []).map(f => f.id || f).join(", ")
+                    // Its own: a loose item's `fixes` also hold the fixes of those.
+                    readonly property var own: (drawer.it.fixes || []).filter(f => !(f.depth > 1))
+                    visible: own.length > 0
+                    label: qsTr("Fixes"); value: own.map(f => f.id || f).join(", ")
                 }
                 Field {
                     objectName: "queueDrawerUncommitted"
@@ -477,11 +593,12 @@ Rectangle {
                     QueueButton {
                         objectName: "queueDrawerNext"
                         qv: drawer.v
-                        readonly property bool busy: drawer.v.openingPr === integrationCol.unit
+                        readonly property bool unsure: drawer.v.prPhase(integrationCol.unit) === "unsure"
                         readonly property bool confirming: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
                         visible: !!integrationCol.nx && !!integrationCol.nx.label && !confirming
-                        enabled: !busy && !!integrationCol.nx && !!integrationCol.nx.enabled
-                        text: busy ? qsTr("Working\u2026") : (integrationCol.nx ? integrationCol.nx.label : "")
+                        enabled: !drawer.v.prBusy(integrationCol.unit)
+                                 && (unsure || (!!integrationCol.nx && !!integrationCol.nx.enabled))
+                        text: drawer.v.prLabel(integrationCol.unit, integrationCol.nx ? integrationCol.nx.label : "")
                         primary: !!integrationCol.nx && integrationCol.nx.action !== "view_pr"
                         onClicked: drawer.v.runNext(integrationCol.unit, integrationCol.nx)
                     }
@@ -489,16 +606,26 @@ Rectangle {
                         objectName: "queueDrawerPushAnyway"
                         qv: drawer.v
                         visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
-                        enabled: drawer.v.openingPr !== integrationCol.unit
-                        text: qsTr("Push to PR"); primary: true
-                        onClicked: drawer.v.openStackPr(integrationCol.unit, drawer.v.confirmPush.expect)
+                        enabled: !drawer.v.prBusy(integrationCol.unit)
+                        text: drawer.v.prLabel(integrationCol.unit, qsTr("Push to PR")); primary: true
+                        onClicked: drawer.v.openStackPr(integrationCol.unit, drawer.v.confirmPush.expect, true)
                     }
                     QueueButton {
                         qv: drawer.v
                         visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
+                        enabled: !drawer.v.prBusy(integrationCol.unit)
                         text: qsTr("Cancel")
                         onClicked: drawer.v.confirmPush = null
                     }
+                }
+                Text {
+                    objectName: "queueDrawerPrProblem"
+                    visible: !drawer.readOnly && text.length > 0
+                    width: parent.width
+                    text: drawer.v.prProblem(integrationCol.unit, integrationCol.nx)
+                    color: drawer.v.cDanger
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: drawer.v.px(12)
                 }
             }
 
@@ -532,14 +659,32 @@ Rectangle {
             // was sent (it may sit in that pane's input box, beside whatever
             // the person types there), or that waits on the person: which
             // message, which pane, a way there, and a way to say it's dealt with.
+            // Held (never typed) and unconfirmed (typed, not seen taken) are
+            // told apart: what an empty box means, and what saying so does,
+            // differ.
             Rectangle {
+                id: unsentBox
                 objectName: "queueUnsent"
                 visible: !drawer.readOnly && !!drawer.it.unsent
                 width: parent.width
                 height: visible ? unsentCol.implicitHeight + 2 * unsentCol.y : 0
                 radius: 12
                 color: drawer.v.cLine
-                readonly property bool waiting: String(drawer.it.unsent_note || "").startsWith("Waiting")
+                readonly property bool waiting: drawer.it.unsent_stage ? drawer.it.unsent_stage === "held"
+                                                                       : String(drawer.it.unsent_note || "").startsWith("Waiting")
+                // What cortlandd knew of the box when you last looked: as this
+                // opened, or Go to pane. It refuses "empty" for text since.
+                property string seen: ""
+                readonly property string subject: visible ? drawer.it.id + " " + drawer.it.unsent_pane : ""
+                onSubjectChanged: look()
+                function look() {
+                    const of = subject
+                    seen = ""
+                    if (!of) return
+                    drawer.v.ask("queue_unsent_clear", drawer.it.id, { look: true }, res => {
+                        if (of === unsentBox.subject) unsentBox.seen = String((res && res.seen) || "")
+                    })
+                }
                 Column {
                     id: unsentCol
                     x: drawer.v.px(16); y: drawer.v.px(14)
@@ -547,8 +692,8 @@ Rectangle {
                     spacing: drawer.v.px(10)
                     Text {
                         objectName: "queueUnsentHeading"
-                        text: parent.parent.waiting ? qsTr("Cortland's message waits on you")
-                                                    : qsTr("Cortland's message may be unsent")
+                        text: unsentBox.waiting ? qsTr("Cortland hasn't typed its message yet")
+                                                : qsTr("Cortland's message may be unsent")
                         color: drawer.v.cBlocked
                         font.pixelSize: drawer.v.px(12)
                         font.weight: Font.DemiBold
@@ -562,9 +707,12 @@ Rectangle {
                         font.pixelSize: drawer.v.px(13)
                     }
                     Text {
+                        objectName: "queueUnsentHelp"
                         width: parent.width
                         wrapMode: Text.WordWrap
-                        text: qsTr("Cortland sends nothing more to that pane while its input box may hold text, and never presses Enter on what's there.")
+                        text: unsentBox.waiting
+                              ? qsTr("The message isn't in the pane. Cortland goes by the keys pressed there, not by what the box shows, so the box can look empty while Cortland still counts text in it. If there's text, send or clear it. If it's empty, say so: Cortland then types the message, once, when the agent is at its prompt.")
+                              : qsTr("The box may look empty: the agent may have taken the message late, or someone cleared it. Check the agent's conversation for it. Cortland never types it again, so if it didn't arrive, send it yourself. Saying the box is empty only clears this note and lets later messages through.")
                         color: drawer.v.cSub
                         font.pixelSize: drawer.v.px(12)
                     }
@@ -576,13 +724,20 @@ Rectangle {
                             text: qsTr("Go to pane")
                             primary: true
                             fill: drawer.v.cBlocked
-                            onClicked: drawer.v.goToPane(drawer.it.unsent_pane)
+                            onClicked: {
+                                unsentBox.look()
+                                drawer.v.goToPane(drawer.it.unsent_pane)
+                            }
                         }
                         QueueButton {
                             objectName: "queueUnsentClear"
                             qv: drawer.v
                             text: qsTr("Its input box is empty")
-                            onClicked: drawer.v.act("queue_unsent_clear", drawer.it.id, {}, () => {})
+                            onClicked: drawer.v.act("queue_unsent_clear", drawer.it.id, { seen: unsentBox.seen }, () => {},
+                                                    err => {
+                                                        drawer.v.say(err || qsTr("That didn't work."), true)
+                                                        unsentBox.look()
+                                                    })
                         }
                     }
                 }
@@ -620,7 +775,7 @@ Rectangle {
                     // escalation note, or why it wasn't asked or didn't answer.
                     Text {
                         objectName: "queueLeadNote"
-                        visible: (drawer.it.lead_note || "").length > 0
+                        visible: (drawer.it.lead_note || "").length > 0 && !drawer.advice
                         width: parent.width
                         text: drawer.it.lead_note || ""
                         color: drawer.v.cSub
@@ -648,6 +803,65 @@ Rectangle {
                         text: (drawer.d.question || drawer.it.reason || "").trim()
                         color: drawer.v.cText
                         pixelSize: drawer.v.px(14)
+                    }
+                    // The lead's advice on this question, whole, and that it's
+                    // still yours: escalating isn't answering.
+                    Column {
+                        objectName: "queueLeadAdvice"
+                        visible: !!drawer.advice
+                        width: parent.width
+                        spacing: drawer.v.px(6)
+                        Rectangle { width: parent.width; height: 1; color: drawer.v.cBorder }
+                        Text {
+                            width: parent.width
+                            topPadding: drawer.v.px(4)
+                            text: qsTr("The lead's advice")
+                            color: drawer.v.cBlocked
+                            font.pixelSize: drawer.v.px(12)
+                            font.weight: Font.DemiBold
+                        }
+                        Markdown {
+                            objectName: "queueLeadAdviceText"
+                            text: drawer.advice ? drawer.advice.text : ""
+                            color: drawer.v.cText
+                            pixelSize: drawer.v.px(14)
+                        }
+                        Item {
+                            objectName: "queueLeadBackgroundToggle"
+                            signal clicked()
+                            onClicked: drawer.showBackground = !drawer.showBackground
+                            visible: !!drawer.advice && !!drawer.advice.background
+                            width: backgroundToggle.implicitWidth
+                            height: drawer.v.px(24)
+                            Text {
+                                id: backgroundToggle
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: drawer.showBackground ? qsTr("\u25be Hide the background") : qsTr("\u25b8 Show the background")
+                                color: drawer.v.cSub
+                                font.pixelSize: drawer.v.px(12)
+                            }
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            TapHandler {  // as QueueView's Tap
+                                gesturePolicy: TapHandler.ReleaseWithinBounds
+                                onPressedChanged: drawer.v.press(pressed)
+                                onTapped: parent.clicked()
+                            }
+                        }
+                        Markdown {
+                            objectName: "queueLeadBackground"
+                            visible: drawer.showBackground && !!drawer.advice && !!drawer.advice.background
+                            height: visible ? implicitHeight : 0
+                            text: (drawer.advice && drawer.advice.background) || ""
+                            color: drawer.v.cSub
+                            pixelSize: drawer.v.px(13)
+                        }
+                        Text {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: qsTr("The decision is yours. The worker hasn't been told any of this: it gets only what you send.")
+                            color: drawer.v.cSub
+                            font.pixelSize: drawer.v.px(12)
+                        }
                     }
                     Text {
                         visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "limit" || drawer.blockedKind === "idle"
@@ -748,71 +962,127 @@ Rectangle {
                             }
                         }
                     }
+                    Repeater {
+                        model: drawer.yoursNotes
+                        delegate: Text {
+                            required property var modelData
+                            objectName: "queueDraftYours"
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: qsTr("%1 says it's yours to decide: %2")
+                                      .arg(drawer.capital(drawer.draftByName(modelData.by))).arg(modelData.yours)
+                            color: drawer.v.cText
+                            font.pixelSize: drawer.v.px(13)
+                        }
+                    }
+                    // Offered, and not what's in the box (you were writing, or
+                    // another is there): to read, and to swap in.
+                    Repeater {
+                        model: drawer.offers.filter(o => !drawer.boxFrom || drawer.boxFrom.key !== o.key)
+                        delegate: Column {
+                            id: offer
+                            required property var modelData
+                            objectName: "queueOffer"
+                            width: parent.width
+                            spacing: drawer.v.px(4)
+                            Text {
+                                width: parent.width
+                                text: offer.modelData.kind === "reply"
+                                      ? qsTr("The lead's proposed reply")
+                                      : qsTr("Draft by %1").arg(drawer.draftByName(offer.modelData.by))
+                                color: drawer.v.cSub
+                                font.pixelSize: drawer.v.px(12)
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                objectName: "queueOfferText"
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                textFormat: Text.PlainText
+                                text: offer.modelData.text
+                                color: drawer.v.cText
+                                font.pixelSize: drawer.v.px(13)
+                            }
+                            Text {
+                                visible: !!offer.modelData.why
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                textFormat: Text.PlainText
+                                text: qsTr("Why: %1").arg(offer.modelData.why || "")
+                                color: drawer.v.cSub
+                                font.pixelSize: drawer.v.px(12)
+                                font.italic: true
+                            }
+                            QueueButton {
+                                objectName: "queueUseDraft"
+                                qv: drawer.v
+                                size: 28
+                                text: offer.modelData.kind === "reply" ? qsTr("Use this reply") : qsTr("Use this draft")
+                                onClicked: drawer.useOffer(offer.modelData)
+                            }
+                        }
+                    }
                     Text {
                         objectName: "queueAnswerLabel"
                         visible: drawer.blockedKind !== "prompt"
-                        text: drawer.blockedKind === "limit" ? qsTr("Once the limit resets, tell it to go on")
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: drawer.boxStale ? qsTr("You wrote this before the worker's latest question: check it before you send")
+                              : drawer.blockedKind === "limit" ? qsTr("Once the limit resets, tell it to go on")
                               : drawer.blockedKind === "idle" ? qsTr("Or tell the worker")
-                              : drawer.draftInBox
-                                ? qsTr("Drafted by %1: edit it, then send").arg(drawer.draftByName(drawer.draft.by))
-                                : qsTr("Your answer")
-                        color: drawer.draftInBox ? drawer.v.cBlocked : drawer.v.cSub
+                              : !drawer.boxFrom ? qsTr("Your answer")
+                              : drawer.boxFrom.kind === "reply" ? qsTr("Proposed by the lead, not sent: edit it, then send")
+                              : drawer.boxFrom.kind === "advice" ? qsTr("From the lead's advice, not sent: edit it into your answer, then send")
+                              : qsTr("Drafted by %1: edit it, then send").arg(drawer.draftByName(drawer.boxFrom.by))
+                        color: drawer.boxFrom || drawer.boxStale ? drawer.v.cBlocked : drawer.v.cSub
                         font.pixelSize: drawer.v.px(12)
-                        font.weight: drawer.draftInBox ? Font.DemiBold : Font.Normal
+                        font.weight: drawer.boxFrom || drawer.boxStale ? Font.DemiBold : Font.Normal
                     }
                     ThemedTextArea {
                         id: answer
                         objectName: "queueAnswer"
                         visible: drawer.blockedKind !== "prompt"
                         width: parent.width
-                        implicitHeight: drawer.v.px(64)
+                        // Room to read and edit what's in it, to a point: then it scrolls.
+                        implicitHeight: Math.max(drawer.v.px(64), Math.min(drawer.v.px(220), textArea.contentHeight + 22))
                         radius: 8
                         placeholderText: drawer.blockedKind === "limit" ? qsTr("Go on where you left off.")
                                          : drawer.blockedKind === "idle" ? qsTr("Stop what's stuck, then report.")
                                                                         : qsTr("Type the answer the worker gets…")
                     }
-                    // Emptied: what you write next is yours, not the draft.
+                    // Emptied: what you write next is yours, not the offer's.
                     Connections {
                         target: answer.textArea
-                        function onTextChanged() { if (!answer.text.trim()) drawer.answerFromDraft = false }
+                        function onTextChanged() {
+                            if (drawer.boxWriting) return
+                            drawer.boxTouched = true
+                            if (!answer.text.trim()) { drawer.boxFrom = null; drawer.boxStale = false }
+                        }
                     }
-                    // The draft's reasoning, below the box; or why it's yours
-                    // to decide; or that it's being drafted.
+                    // The draft's reasoning, below the box; or that it's being drafted.
                     Text {
                         objectName: "queueDraftWhy"
-                        visible: drawer.blockedKind === "question" && drawer.draftIn && !!drawer.draft.text
-                                 && (drawer.draft.why || "").length > 0
+                        visible: drawer.blockedKind === "question" && !!drawer.boxFrom && !!drawer.boxFrom.why
                         width: parent.width
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
-                        text: qsTr("Why: %1").arg(drawer.draft ? (drawer.draft.why || "") : "")
+                        text: qsTr("Why: %1").arg((drawer.boxFrom && drawer.boxFrom.why) || "")
                         color: drawer.v.cSub
                         font.pixelSize: drawer.v.px(12)
                         font.italic: true
                     }
                     Text {
-                        objectName: "queueDraftYours"
-                        visible: drawer.blockedKind === "question" && drawer.draftIn && !drawer.draft.text
-                        width: parent.width
-                        wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
-                        text: drawer.draft ? qsTr("%1 says it's yours to decide: %2")
-                                                 .arg(drawer.draftByName(drawer.draft.by).replace(/^./, c => c.toUpperCase()))
-                                                 .arg(drawer.draft.yours || "")
-                                           : ""
-                        color: drawer.v.cText
-                        font.pixelSize: drawer.v.px(12)
-                    }
-                    Text {
                         objectName: "queueDraftAsking"
-                        visible: drawer.blockedKind === "question" && !!drawer.draft && drawer.draft.state !== "in"
+                        visible: drawer.askingNow || (!!drawer.draft && drawer.draft.state !== "in")
                         width: parent.width
                         wrapMode: Text.WordWrap
-                        text: !drawer.draft ? ""
-                              : drawer.draftAsking ? qsTr("Asked %1 to draft an answer: it comes into the box.")
-                                                         .arg(drawer.draftByName(drawer.draft.by))
-                                                   : qsTr("%1's pane closed before it drafted an answer.")
-                                                         .arg(drawer.draftByName(drawer.draft.by).replace(/^./, c => c.toUpperCase()))
+                        text: drawer.draftAsking ? qsTr("Asked %1 to draft an answer: it's working on it, and its draft shows here.")
+                                                       .arg(drawer.draftByName(drawer.draft.by))
+                              : drawer.askingNow ? qsTr("Asking for a draft\u2026")
+                              : drawer.draft ? qsTr("%1's pane closed before it drafted an answer.")
+                                                   .arg(drawer.capital(drawer.draftByName(drawer.draft.by)))
+                                             : ""
                         color: drawer.v.cSub
                         font.pixelSize: drawer.v.px(12)
                     }
@@ -833,36 +1103,100 @@ Rectangle {
                                 if (!text) { answer.forceActiveFocus(); return }
                                 if (!drawer.it.pane) { drawer.v.say(drawer.it.resumable ? qsTr("The worker's pane is gone: resume or retry it instead.") : qsTr("The worker's pane is gone: retry instead."), true); return }
                                 const id = drawer.it.id
-                                // With the draft in the box: logged as drafted by its agent.
-                                const drafted = drawer.draftInBox ? id : ""
+                                // From an offer: logged as drafted by its agent.
+                                const from = drawer.blockedKind === "question" ? drawer.boxFrom : null
+                                const question = drawer.boxQuestion
                                 drawer.v.qmMessage(drawer.it.pane, text, () => {
-                                    if (drawer.v.selected === id) { answer.text = ""; drawer.answerFromDraft = false }
-                                }, drafted)
+                                    if (drawer.boxItem !== id) {
+                                        // You moved on: its box is done with, unless it's for another question.
+                                        const b = drawer.boxes[id]
+                                        if (b && b.question === question && b.text.trim() === text) {
+                                            const all = Object.assign({}, drawer.boxes)
+                                            all[id] = { question: question, sent: true, filled: b.filled }
+                                            drawer.boxes = all
+                                        }
+                                        return
+                                    }
+                                    if (drawer.boxQuestion === question) drawer.boxSent = true
+                                    if (answer.text.trim() === text) drawer.emptyBox()
+                                }, from ? id : "", from ? from.by : "")
                             }
                         }
-                        // A question that's yours: an agent drafts the answer
+                        // Advice with no reply to send: start from it, or have it drafted.
+                        QueueButton {
+                            objectName: "queueUseAdvice"
+                            visible: !!drawer.advice && drawer.offers.length === 0
+                                     && !(drawer.boxFrom && drawer.boxFrom.kind === "advice")
+                            qv: drawer.v
+                            text: qsTr("Edit the advice")
+                            onClicked: drawer.useOffer({ key: "advice:" + (drawer.advice.at || ""), kind: "advice", by: "lead",
+                                                         text: drawer.advice.text })
+                        }
+                        QueueButton {
+                            objectName: "queueAskDraft"
+                            visible: !!drawer.advice && drawer.offers.length === 0 && drawer.yoursNotes.length === 0
+                                     && !drawer.busyAsking
+                            qv: drawer.v
+                            text: qsTr("Ask for a draft")
+                            onClicked: drawer.askAgent(false)
+                        }
+                        // Nothing to go on yet: an agent drafts the answer
                         // (the lead, when its pane is live; else a new pane).
                         QueueButton {
                             objectName: "queueAskAgent"
-                            visible: drawer.blockedKind === "question" && !drawer.it.lead_asked && !drawer.draftAsking
+                            visible: drawer.asksYou && !drawer.advised && !drawer.busyAsking
                             qv: drawer.v
-                            text: drawer.draftIn ? qsTr("Ask again") : qsTr("Ask an agent")
-                            onClicked: {
-                                const id = drawer.it.id
-                                drawer.v.act("queue_ask_agent", id, {}, (res) => {
-                                    drawer.v.say(qsTr("Asked %1 to draft an answer.")
-                                                     .arg(drawer.draftByName(res.asked)), false)
-                                    if (drawer.v.selected === id) drawer.v.loadDetail()
-                                })
-                            }
+                            text: qsTr("Ask an agent")
+                            onClicked: drawer.askAgent(false)
                         }
                         QueueButton {
-                            objectName: "queueUseDraft"
-                            visible: drawer.blockedKind === "question" && drawer.draftIn && !!drawer.draft.text
-                                     && !drawer.answerFromDraft
+                            objectName: "queueUndoDraft"
+                            visible: !!drawer.boxBefore
                             qv: drawer.v
-                            text: qsTr("Use the draft")
-                            onClicked: drawer.useDraft()
+                            text: qsTr("Put mine back")
+                            onClicked: drawer.undoOffer()
+                        }
+                        QueueButton {
+                            id: answerMore
+                            objectName: "queueAnswerMore"
+                            visible: drawer.asksYou && drawer.advised && !drawer.busyAsking
+                            qv: drawer.v
+                            text: "\u22ef"
+                            onClicked: answerMenu.popup(answerMore, 0, answerMore.height)
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: qsTr("More")
+                        }
+                    }
+                    Menu {
+                        id: answerMenu
+                        objectName: "queueAnswerMenu"
+                        background: Rectangle {
+                            implicitWidth: drawer.v.px(220)
+                            color: appTheme.surface
+                            radius: Math.min(6, appTheme.radius)
+                            border.color: appTheme.surface0
+                        }
+                        MenuItem {
+                            id: secondOpinion
+                            objectName: "queueSecondOpinion"
+                            text: qsTr("Get a second opinion")
+                            implicitHeight: drawer.v.px(32)
+                            contentItem: Text {
+                                leftPadding: drawer.v.px(4)
+                                text: secondOpinion.text
+                                color: drawer.v.cText
+                                font.pixelSize: drawer.v.px(13)
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            background: Rectangle {
+                                color: secondOpinion.highlighted ? drawer.v.cLine : "transparent"
+                                radius: Math.min(4, appTheme.radius)
+                            }
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: qsTr("Another agent drafts an answer too. What's here stays, and so does what you wrote")
+                            onTriggered: drawer.askAgent(true)
                         }
                     }
                 }
@@ -1045,7 +1379,7 @@ Rectangle {
                             HoverHandler { id: thumbHover; cursorShape: Qt.PointingHandCursor }
                             TapHandler {
                                 gesturePolicy: TapHandler.ReleaseWithinBounds
-                                onPressedChanged: if (pressed) drawer.v.activated()
+                                onPressedChanged: drawer.v.press(pressed)
                                 onTapped: drawer.v.openEvidence(thumb.modelData)
                             }
                             ToolTip.visible: thumbHover.hovered
@@ -1074,7 +1408,7 @@ Rectangle {
                         HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
                         TapHandler {
                             gesturePolicy: TapHandler.ReleaseWithinBounds
-                            onPressedChanged: if (pressed) drawer.v.activated()
+                            onPressedChanged: drawer.v.press(pressed)
                             onTapped: drawer.v.openEvidence(fileLink.modelData)
                         }
                     }
@@ -1202,11 +1536,15 @@ Rectangle {
                     QueueButton { qv: drawer.v; shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "done"); text: qsTr("Add fix")
                         onClicked: drawer.v.addFix(drawer.it) }
                     // draft and ready
-                    QueueButton { qv: drawer.v; shown: !drawer.readOnly && drawer.state_ === "draft"; text: qsTr("Mark ready"); primary: true
+                    QueueButton { objectName: "queueDrawerReady"; qv: drawer.v; shown: !drawer.readOnly && drawer.state_ === "draft"; primary: true
+                        enabled: !drawer.v.readyBusy(drawer.it)
+                        reserveText: qsTr("Mark ready"); text: enabled ? reserveText : qsTr("Marking\u2026")
                         onClicked: drawer.v.markReady(drawer.it.id) }
                     // A ready item that hasn't started: hold it as a draft
                     // (cortlandd checks again, and says why if it's too late).
-                    QueueButton { objectName: "queueDrawerUnready"; qv: drawer.v; text: qsTr("Move to draft")
+                    QueueButton { objectName: "queueDrawerUnready"; qv: drawer.v
+                        enabled: !drawer.v.readyBusy(drawer.it)
+                        reserveText: qsTr("Move to draft"); text: enabled ? reserveText : qsTr("Moving\u2026")
                         shown: !drawer.readOnly && drawer.state_ === "ready" && !!drawer.it.unready
                         onClicked: drawer.v.moveToDraft(drawer.it.id)
                         ToolTip.visible: hovered

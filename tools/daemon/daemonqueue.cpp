@@ -63,6 +63,7 @@ std::atomic<int> gitOnMainThread{0};
 // Every git run, by subcommand (DaemonServer::queueGitRunsForTest).
 QMutex gitRunsMutex;
 QHash<QString, int> gitRuns;
+std::atomic<int> ghTimeoutForTest{0};
 void offTheEventLoop(const char* what, const QStringList& args) {
     const QCoreApplication* app = QCoreApplication::instance();
     if (!app || QThread::currentThread() != app->thread()) return;
@@ -180,6 +181,7 @@ Refs loadRefs(const QString& root) {
 // there's no gh.
 Git gh(const QString& dir, const QStringList& args, int timeoutMs) {
     const QString program = QStandardPaths::findExecutable(QStringLiteral("gh"));
+    if (const int ms = ghTimeoutForTest.load()) timeoutMs = ms;
     offTheEventLoop("gh", args);
     if (program.isEmpty()) return {false, {}, QStringLiteral("no gh")};
     QProcess p;
@@ -344,7 +346,8 @@ QJsonArray readReviews(const QString& qdir, const QString& id) {
 // The lead's answers and escalations, the fallbacks to you, and your
 // overrules, in order: reports/<id>.answers.json, entries {by ("lead",
 // "you", "Cortland"), kind (answer, escalate, fallback, overrule), text,
-// question (what was asked), at}.
+// question (what was asked), question_at (when, from its task's log: which
+// question it is), reply (an escalation's proposed reply), at}.
 QString answersPath(const QString& qdir, const QString& id) {
     return queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".answers.json");
 }
@@ -532,6 +535,8 @@ using namespace daemonqueue;
 bool DaemonServer::isQueueLead(const QString& leadPane) { return leadPane.startsWith(kLeadPrefix); }
 
 int DaemonServer::queueGitOnMainThreadForTest() { return gitOnMainThread.load(); }
+
+void DaemonServer::setQueueGhTimeoutForTest(int ms) { ghTimeoutForTest = ms; }
 
 int DaemonServer::queueGitRunsForTest(const QString& subcommand) {
     const QMutexLocker lock(&gitRunsMutex);

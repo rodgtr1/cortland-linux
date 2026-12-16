@@ -9,6 +9,7 @@
 #include "config.h"
 #include "ipcserver.h"
 #include "taskboard.h"
+#include "verify.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -82,6 +83,68 @@ void DaemonServer::gateEnter(GateCall call, const QString& worktree, const QStri
         if (!e.joined) gateGranted({e.ticket});
         else gateStart(e.ticket);
     }
+}
+
+void DaemonServer::narrowOr(GateCall call, const QString& base, const QString& worktree,
+                            std::function<void(const QString&)> started, std::function<void(const QString&)> full) {
+    const DaemonSession* s = call.pane.isEmpty() ? nullptr : findSessionByPaneId(call.pane);
+    if (!s || base.isEmpty() || worktree.isEmpty()) return full({});
+    const QString checkout = QDir::cleanPath(worktree);
+    const QString fileRoot = verify::repoFileRoot(checkout, verify::mainRepository(checkout));
+    const verify::RepoFile file = verify::readRepoFile(fileRoot);
+    if (!file.error.isEmpty() || file.settings.narrow.isEmpty()) return full({});
+    QString in = s->repoRoot();
+    if (in.isEmpty()) in = queue::checkoutOf(s->isSandboxed() ? s->sandboxRoot() : s->currentCwd());
+    const QString canonical = QFileInfo(checkout).canonicalFilePath();
+    if (canonical.isEmpty() || QFileInfo(in).canonicalFilePath() != canonical)
+        return full(QStringLiteral("its pane isn't in its worktree"));
+    // Git runs out here, so only where no sandboxed agent can write its config.
+    for (const DaemonSession* other : std::as_const(m_sessions)) {
+        if (!other->isSandboxed() || other->exited || other->sandboxGitConfigProtected()) continue;
+        if (other == s || QFileInfo(other->sandboxRoot()).canonicalFilePath() == canonical ||
+            QFileInfo(other->repoRoot()).canonicalFilePath() == canonical)
+            return full(QStringLiteral("a sandboxed agent there can write its git config"));
+    }
+    const QString busy = QStringLiteral("other checks wait or run in its worktree");
+    if (m_gate.ticketFor(checkout)) return full(busy);
+    inBackground(
+        this, [checkout, base, rules = file.settings.narrow, fileRoot] { return verify::narrowFor(checkout, base, rules, fileRoot); },
+        [this, call, base, checkout, busy, started, full](const verify::Narrowed& n) {
+            if (call.alive && !call.alive()) return;
+            if (!n.ok) return full(n.why);
+            if (m_gate.ticketFor(checkout)) return full(busy);
+            const DaemonSession* s = findSessionByPaneId(call.pane);
+            if (!s) return full({});
+            const QString what = QStringLiteral("only %1 runs, without waiting for heavy checks: the whole change since %2 "
+                                                "(%3) is in %4")
+                                     .arg(n.rule.check, base.left(12),
+                                          n.files == 1 ? QStringLiteral("1 file") : QStringLiteral("%1 files").arg(n.files),
+                                          n.rule.paths.join(QStringLiteral(", ")));
+            qInfo("cortlandd: checks for %s: %s", qPrintable(checkout), qPrintable(what));
+            if (started) started(what);
+            auto answer = [call, full](const QJsonObject& resp) {
+                if (resp.value(QStringLiteral("ok")).toBool()) return call.done(resp, 0);
+                // It didn't run to an end. Nothing is known from it.
+                if (call.alive && !call.alive()) return;
+                full(resp.value(QStringLiteral("error")).toString());
+            };
+            initChecks();
+            if (ownsChecks(s)) {
+                return m_verify->runNarrow(call.pane, base, [answer](const QVariantMap& r) {
+                    if (!r.value(QStringLiteral("ok")).toBool()) return answer(qFail(r.value(QStringLiteral("error")).toString()));
+                    answer(qOk(verify::resultJson(r)));
+                });
+            }
+            // Its own action: a window from before this refuses it, rather
+            // than run the full checks with no permit.
+            DaemonClient* win = windowForSession(s, false);
+            if (!win) win = activeWindowClient(false);
+            forwardToWindow(nullptr,
+                            {{QStringLiteral("action"), QStringLiteral("verify_narrow")},
+                             {QStringLiteral("pane_id"), call.pane},
+                             {QStringLiteral("base"), base}},
+                            QString(), answer, win);
+        });
 }
 
 void DaemonServer::gateGranted(const QList<quint64>& tickets) {

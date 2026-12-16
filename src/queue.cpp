@@ -2109,6 +2109,7 @@ QJsonObject toJson(const Item& it, bool body) {
     if (!it.unsent.isEmpty()) {
         put("unsent_pane", it.unsentPane);
         put("unsent_note", it.unsentNote);
+        put("unsent_stage", unsentStage(it.unsentNote));
     }
     put("worker_conversation", it.workerConversation);
     put("worker_workspace", it.workerWorkspace);
@@ -3047,7 +3048,8 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
         out[QStringLiteral("remote_head")] = remoteHead;  // empty: origin has no such branch
 
     // Where each item's accepted commit is: merged (in the default branch,
-    // or in what a merged PR had), on the PR (origin's head branch has it),
+    // or in what a PR merged into it had), other_branch (in what a PR merged
+    // into another branch had), on the PR (origin's head branch has it),
     // published (by Cortland's record, while the evidence isn't fresh), no,
     // or unknown. Never trusted from a name: always by commit.
     QStringList mergedTargets;
@@ -3056,6 +3058,10 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     const QString prMergedHead = hasPr && githubState == QLatin1String("fresh") && f.pr.state == QLatin1String("MERGED")
                                      ? f.pr.headRefOid
                                      : QString();
+    // Merged is into the default branch only: a PR onto a parent's branch
+    // and merged there put nothing in it.
+    const QString prInto = f.pr.baseRefName.isEmpty() ? QStringLiteral("an unknown branch") : f.pr.baseRefName;
+    const bool prElsewhere = !prMergedHead.isEmpty() && f.pr.baseRefName != f.defaultBranch;
     const bool headFresh = hasPr && originState == QLatin1String("fresh");
     // A PR GitHub says is closed or merged holds nothing any more by being
     // on origin or published: only merged proof counts for it.
@@ -3071,7 +3077,7 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
         return false;
     };
     QJsonArray itemsOut, outstanding;
-    QStringList notIn, unknownIn, missingCommit, mergedIds;
+    QStringList notIn, elsewhereIn, unknownIn, missingCommit, mergedIds;
     QString firstOpenPhase, inLineFix, draftFix;
     bool allMerged = true, anyDone = false;
     for (const QString& id : u.order) {
@@ -3113,8 +3119,10 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             } else if (inTarget && *inTarget) {
                 where = QStringLiteral("merged");
             } else if (!prMergedHead.isEmpty() && yes(contains(c, prMergedHead))) {
-                where = QStringLiteral("merged");
-                why = QStringLiteral("in %1, merged").arg(number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("the PR"));
+                const QString pr = number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("the PR");
+                where = prElsewhere ? QStringLiteral("other_branch") : QStringLiteral("merged");
+                why = prElsewhere ? QStringLiteral("in %1, merged into %2, not %3").arg(pr, prInto, f.defaultBranch)
+                                  : QStringLiteral("in %1, merged").arg(pr);
             } else if (prOpen && headFresh && !remoteHead.isEmpty() && yes(contains(c, remoteHead))) {
                 where = QStringLiteral("on_pr");
             } else if (prOpen && !headFresh && contains(c, u.publishedCommit).value_or(false)) {
@@ -3129,6 +3137,7 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             if (where != QLatin1String("merged")) allMerged = false;
             else mergedIds << id;
             if (where == QLatin1String("no")) notIn << id;
+            if (where == QLatin1String("other_branch")) elsewhereIn << id;
             if (where == QLatin1String("unknown") && !c.isEmpty()) unknownIn << id;
         }
         o[QStringLiteral("in")] = where;
@@ -3178,7 +3187,7 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                            .arg(f.defaultBranch, titled(inLineFix), fixStands(inLineFix)),
                        QStringLiteral("wait"));
         QString reason = QStringLiteral("Everything accepted is in %1").arg(f.defaultBranch);
-        if (!prMergedHead.isEmpty()) reason += QStringLiteral(" (%1 was merged)").arg(prName);
+        if (!prMergedHead.isEmpty() && !prElsewhere) reason += QStringLiteral(" (%1 was merged)").arg(prName);
         if (!draftFix.isEmpty()) reason += QStringLiteral("; fix %1 is a draft, not marked ready").arg(titled(draftFix));
         return set(QStringLiteral("merged"), reason, QStringLiteral("none"));
     }
@@ -3234,14 +3243,23 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                                       "is in it")
                            .arg(prName, missing.join(QStringLiteral(", "))),
                        QStringLiteral("refresh"));
+        const QString merged = prElsewhere ? QStringLiteral("%1 was merged into %2, not %3,").arg(prName, prInto, f.defaultBranch)
+                                           : QStringLiteral("%1 was merged").arg(prName);
         if (!unknownIn.isEmpty())
             return set(QStringLiteral("unknown"),
-                       QStringLiteral("%1 was merged at %2, which this repository doesn't have: fetch origin to tell "
+                       QStringLiteral("%1 at %2, which this repository doesn't have: fetch origin to tell "
                                       "whether %3 is in it")
-                           .arg(prName, sha7(f.pr.headRefOid), unknownIn.join(QStringLiteral(", "))),
+                           .arg(merged, sha7(f.pr.headRefOid), unknownIn.join(QStringLiteral(", "))),
                        QStringLiteral("resolve"));
+        // All of it is in the branch the PR went onto: it gets to the default
+        // branch with that one.
+        if (notIn.isEmpty())
+            return set(QStringLiteral("waiting"),
+                       QStringLiteral("%1 was merged into %2, not %3: %3 gets %4 once %2 is merged into it")
+                           .arg(prName, prInto, f.defaultBranch, elsewhereIn.join(QStringLiteral(", "))),
+                       QStringLiteral("wait"));
         return set(QStringLiteral("outstanding"),
-                   QStringLiteral("%1 was merged without %2: it needs a new PR").arg(prName, notIn.join(QStringLiteral(", "))),
+                   QStringLiteral("%1 without %2: it needs a new PR").arg(merged, notIn.join(QStringLiteral(", "))),
                    QStringLiteral("open_new_pr"));
     }
     if (originState != QLatin1String("fresh")) return notKnown(originState, QStringLiteral("origin"), f.heads.error, f.heads.at);
@@ -3742,16 +3760,70 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     for (const QJsonValue& v : needs)
         if (v.toObject().value(QStringLiteral("kind")).toString() == QLatin1String("Unsent")) sortedNeeds << v;
 
+    // Loose items as trees: a fix hangs off the loose item it fixes (itself
+    // a fix or not). One whose owner is gone, dropped or in a stack stands
+    // on its own, so it's never lost with it.
+    auto looseOwner = [&](const QString& id) -> QString {
+        const QJsonObject o = byId.value(id);
+        const QString f = str(o, "fix_of");
+        const QJsonObject owner = byId.value(f);
+        if (f.isEmpty() || owner.isEmpty() || !str(o, "stack").isEmpty() || !str(owner, "stack").isEmpty() ||
+            str(o, "state") == QLatin1String("dropped") || str(owner, "state") == QLatin1String("dropped"))
+            return {};
+        return f;
+    };
+    QHash<QString, QStringList> looseFixesOf;  // owner → its own fixes, in panel order
+    for (const QString& id : order)
+        if (const QString f = looseOwner(id); !f.isEmpty()) looseFixesOf[f] << id;
+    // Items (hand edited) that fix each other have no top: the first one is.
+    auto fixesItself = [&](const QString& id) {
+        QSet<QString> seen;
+        for (QString at = looseOwner(id); !at.isEmpty() && !seen.contains(at); at = looseOwner(at)) {
+            if (at == id) return true;
+            seen.insert(at);
+        }
+        return false;
+    };
+    QSet<QString> placedLoose;  // drawn under Loose items: not in Past runs too
+
     QJsonArray tracks, loose, units;
     QSet<QString> seenStacks;
     for (const QString& id : order) {
         const QJsonObject o = byId.value(id);
         const QString sid = str(o, "stack");
         if (sid.isEmpty()) {
-            const QString st = str(o, "state");
-            if (st == QLatin1String("done") || st == QLatin1String("dropped")) continue;
-            loose << station(id);
-            units << QJsonObject{{QStringLiteral("item"), id}};
+            if (placedLoose.contains(id) || (!looseOwner(id).isEmpty() && !fixesItself(id))) continue;
+            // The item, then each fix right after what it fixes, with how
+            // deep it hangs (1: a fix of the item, 2: a fix of that, …).
+            QList<std::pair<QString, int>> tree, todo{{id, 0}};
+            QSet<QString> inTree;
+            bool anyOpen = false;
+            while (!todo.isEmpty()) {
+                const auto [at, depth] = todo.takeLast();
+                if (inTree.contains(at)) continue;
+                inTree.insert(at);
+                tree << std::pair(at, depth);
+                const QString st = str(byId.value(at), "state");
+                if (st != QLatin1String("done") && st != QLatin1String("dropped")) anyOpen = true;
+                const QStringList its = looseFixesOf.value(at);
+                for (auto f = its.crbegin(); f != its.crend(); ++f) todo << std::pair(*f, depth + 1);
+            }
+            // Accepted, it stays as context while any fix under it is open.
+            if (!anyOpen) continue;
+            placedLoose.unite(inTree);
+            QJsonArray fixes;
+            QStringList ids;
+            for (const auto& [at, depth] : std::as_const(tree)) {
+                ids << at;
+                if (depth == 0) continue;
+                QJsonObject f = station(at);
+                f[QStringLiteral("depth")] = depth;
+                fixes << f;
+            }
+            QJsonObject s = station(id);
+            s[QStringLiteral("fixes")] = fixes;  // stations, not the item's own list of ids
+            loose << s;
+            units << QJsonObject{{QStringLiteral("item"), id}, {QStringLiteral("items"), QJsonArray::fromStringList(ids)}};
             continue;
         }
         if (seenStacks.contains(sid)) continue;
@@ -3826,7 +3898,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         const QJsonObject o = byId.value(id);
         const QString sid = str(o, "stack");
         if (sid.isEmpty()) {
-            if (!over(o)) continue;
+            if (!over(o) || placedLoose.contains(id)) continue;
             past << QJsonObject{{QStringLiteral("kind"), QStringLiteral("item")},
                                 {QStringLiteral("id"), id},
                                 {QStringLiteral("title"), str(o, "title")},
@@ -4204,6 +4276,11 @@ QString idleBlockedReason(const QString& shortPane) {
 
 // ---- The lead ----
 
+QString unsentStage(const QString& note) {
+    if (note.isEmpty()) return {};
+    return note.startsWith(QLatin1String("Waiting")) ? QStringLiteral("held") : QStringLiteral("unconfirmed");
+}
+
 QString leadOf(const Item& it) {
     const QString l = it.lead.trimmed();
     return l.compare(QLatin1String(kNoLead), Qt::CaseInsensitive) == 0 ? QString() : l;
@@ -4396,15 +4473,54 @@ QString leadTimeoutReason(const Item& it, const QDateTime& now, const QString& t
         .arg(parsed && *parsed > 0 ? timeout.trimmed() : QStringLiteral("10m"));
 }
 
-QString leadQuestion(const Item& it, const QString& question) {
+QString leadQuestion(const Item& it, const QString& question, const QString& key) {
+    const QString forIt = key.isEmpty() ? QString() : QStringLiteral(" --for ") + key;
     return QStringLiteral(
                "%1's worker asks (queue item %1, \"%2\"; you added it, so you're its lead):\n\n%3\n\n"
-               "Answer what your plan and what you know of the work settle: cortland-ctl queue answer %1 "
+               "Answer what your plan and what you know of the work settle: cortland-ctl queue answer %1%4 "
                "\"<answer>\" (it goes to the worker, and the person sees it on the item). Escalate scope changes, "
-               "product choices and anything the plan doesn't settle: cortland-ctl queue escalate %1 \"<why>\" "
-               "(the question goes to the person, with your note). Don't answer from a guess. The queue never "
+               "product choices and anything the plan doesn't settle: cortland-ctl queue escalate %1%4 \"<why>\" "
+               "--reply \"<the reply you propose>\" (the question goes to the person with your whole note: each "
+               "decision it needs and what you recommend; put long evidence last, after a line \"Background:\". "
+               "--reply is optional: a short answer, written to the worker and covering every question it asked, for "
+               "the person to edit and send; leave it out when you recommend nothing). Don't answer from a guess. The queue never "
                "merges: earlier phases of a stack are on the branch this one stacks on.")
-        .arg(it.id, it.title, question.trimmed());
+        .arg(it.id, it.title, question.trimmed(), forIt);
+}
+
+QString questionKey(const QString& questionAt) {
+    const QDateTime at = QDateTime::fromString(questionAt, Qt::ISODateWithMs);
+    return at.isValid() ? QString::number(at.toMSecsSinceEpoch(), 36) : QString();
+}
+
+QJsonObject leadAdvice(const QJsonArray& answers, const QString& questionAt) {
+    const QDateTime asked = QDateTime::fromString(questionAt, Qt::ISODateWithMs);
+    if (!asked.isValid()) return {};
+    for (auto v = answers.end(); v != answers.begin();) {
+        const QJsonObject a = (--v)->toObject();
+        if (a.value(QStringLiteral("kind")).toString() != QLatin1String("escalate")) continue;
+        const QString at = a.value(QStringLiteral("at")).toString();
+        // One logged before question_at was: the question open then is this
+        // one if it was asked first (`at` has whole seconds).
+        const QString of = a.value(QStringLiteral("question_at")).toString();
+        const bool same = of.isEmpty() ? QDateTime::fromString(at, Qt::ISODate).toSecsSinceEpoch() >= asked.toSecsSinceEpoch()
+                                       : of == questionAt;
+        if (!same) return {};
+        QString text = a.value(QStringLiteral("text")).toString().trimmed(), background;
+        static const QRegularExpression mark(QStringLiteral("^[ \\t]*(?:#+[ \\t]*)?(?:\\*\\*)?Background:?(?:\\*\\*)?:?[ \\t]*$"),
+                                             QRegularExpression::MultilineOption | QRegularExpression::CaseInsensitiveOption);
+        // Only after some advice: a note that is all background shows whole.
+        if (const auto m = mark.match(text); m.hasMatch() && !text.left(m.capturedStart()).trimmed().isEmpty()) {
+            background = text.mid(m.capturedEnd()).trimmed();
+            text = text.left(m.capturedStart()).trimmed();
+        }
+        QJsonObject out{{QStringLiteral("text"), text}, {QStringLiteral("at"), at}};
+        if (!background.isEmpty()) out[QStringLiteral("background")] = background;
+        if (const QString reply = a.value(QStringLiteral("reply")).toString().trimmed(); !reply.isEmpty())
+            out[QStringLiteral("reply")] = reply;
+        return out;
+    }
+    return {};
 }
 
 QString overruleText(const QString& correction) {
@@ -4443,6 +4559,8 @@ QString answersText(const QJsonArray& answers) {
             who = QStringLiteral("Cortland");
         }
         out += QStringLiteral("- %1: %2\n").arg(who, draftCut(text, 2000));
+        if (const QString reply = a.value(QStringLiteral("reply")).toString().simplified(); !reply.isEmpty())
+            out += QStringLiteral("  (the lead's proposed reply, not sent: %1)\n").arg(draftCut(reply, 2000));
         const QString q = a.value(QStringLiteral("question")).toString().simplified();
         if (!q.isEmpty()) out += QStringLiteral("  (asked: %1)\n").arg(shortReason(q, 300));
     }

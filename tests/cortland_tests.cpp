@@ -127,6 +127,7 @@ class FakeQueueModel : public QObject {
     Q_PROPERTY(bool loading READ loading NOTIFY changed)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
     Q_PROPERTY(QVariantList proposals READ proposals NOTIFY changed)
+    Q_PROPERTY(bool held MEMBER m_held NOTIFY heldChanged)
 
 public:
     static inline QVariantList s_proposals;  // proposed plans (queue::proposalPreview)
@@ -169,7 +170,14 @@ public:
 
     static inline int s_remoteRefreshes = 0;  // refreshRemote() calls
     Q_INVOKABLE void refresh() {}
-    Q_INVOKABLE void refreshRemote() { ++s_remoteRefreshes; }
+    // Both answer at once, as a refresh that brought the same view.
+    Q_INVOKABLE void refreshRemote(const QJSValue& callback = QJSValue()) {
+        ++s_remoteRefreshes;
+        whenCurrent(callback);
+    }
+    Q_INVOKABLE void whenCurrent(const QJSValue& callback) {
+        if (QJSValue cb = callback; cb.isCallable()) cb.call({QJSValue(true)});
+    }
     Q_INVOKABLE QVariantMap nextStep(const QVariantMap& integration) const {
         return queue::nextStep(QJsonObject::fromVariantMap(integration), s_gh).toVariantMap();
     }
@@ -189,14 +197,26 @@ public:
         s_videoOpens << id + QLatin1Char(' ') + path;
         return s_videoOk;
     }
-    Q_INVOKABLE void message(const QString&, const QString&, const QJSValue& = QJSValue()) {}
+    static inline QList<QStringList> s_messages;  // each message: pane, text, draftOf, draftBy
+    Q_INVOKABLE void message(const QString& pane, const QString& text, const QJSValue& callback = QJSValue(),
+                             const QString& draftOf = {}, const QString& draftBy = {}) {
+        s_messages << QStringList{pane, text, draftOf, draftBy};
+        QJSValue cb = callback;
+        auto answer = [this, cb]() mutable {
+            if (cb.isCallable()) cb.call({QJSValue(s_requestOk), qjsEngine(this)->toScriptValue(s_result)});
+        };
+        if (s_defer) s_pending << answer;
+        else answer();
+    }
     Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& = QJSValue()) { s_order = ids; }
     Q_INVOKABLE QString checksFile() { ++s_checksFileCalls; return {}; }
 
 signals:
     void changed();
+    void heldChanged();
 
 private:
+    bool m_held = false;
     QString m_directory;
     QString m_paneId;
     bool m_active = false;
@@ -299,6 +319,7 @@ struct QueueHarness {
                                                 {"stations", QVariantList{station("q4", "waiting", "ready", "ring")}}}}}};
         FakeQueueModel::s_actions.clear();
         FakeQueueModel::s_requests.clear();
+        FakeQueueModel::s_messages.clear();
         FakeQueueModel::s_checksFileCalls = 0;
         FakeQueueModel::s_requestOk = false;
         FakeQueueModel::s_result.clear();
@@ -380,6 +401,72 @@ struct QueueHarness {
     }
 };
 
+// A worker's question that's yours (item q6), with the lead's advice on it,
+// in the drawer.
+static QVariantMap adviceItem(const char* id = "q6") {
+    return {{"id", id}, {"title", "Export the report"}, {"state", "blocked"}, {"role", "blocked"}, {"dot", "halo"},
+            {"status", "Blocked \u00b7 asks you"}, {"reason", "Two product questions"}, {"blocked_kind", "question"},
+            {"pane", QString("p-") + id}, {"lead", "lead-pane"},
+            {"lead_note", "The lead escalated: Two product decisions, both yours. 1. The default format\u2026"}};
+}
+static QVariantMap adviceDetail(const QString& at, const QVariantMap& more, const QString& question = {}) {
+    QVariantMap d{{"id", "q6"}, {"state", "blocked"}, {"blocked_kind", "question"}, {"spec", "Export the report."},
+                  {"question_at", at},
+                  {"question", question.isEmpty() ? QStringLiteral(
+                       "Two product questions before I go on:\n\n1. Which format does Export use by default, CSV or "
+                       "XLSX?\n2. Are archived projects in the export, or left out?")
+                                                  : question}};
+    d.insert(more);
+    return d;
+}
+static QString longAdvice() {
+    return QStringLiteral(
+        "Two product decisions, both yours: the plan settles neither.\n\n"
+        "**1. The default format.** I recommend CSV. Every tool the report goes to today reads it, it needs no new "
+        "dependency, and a person who wants XLSX can still pick it from the menu. The cost is that a spreadsheet "
+        "guesses the column types, so long ids may show as numbers until the column is set to text.\n\n"
+        "**2. Archived projects.** I recommend leaving them out, with an Include archived checkbox that is off. The "
+        "totals then match the dashboard, which doesn't count them. The cost is one more control, and a person who "
+        "expects everything has to notice it.");
+}
+struct AdviceDrawer {
+    QueueHarness h;
+    explicit AdviceDrawer(int width) : h(width) {}
+    bool open(const QVariantMap& detail, const char* id = "q6") {
+        if (!QTest::qWaitForWindowExposed(&h.window)) return false;
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, id));
+        h.view->setProperty("detail", detail);
+        return QTest::qWaitFor([&] { return h.find("queueDrawer")->property("opacity").toReal() == 1.0; });
+    }
+    void detail(const QVariantMap& d) { h.view->setProperty("detail", d); }
+    bool shown(const char* name) { QQuickItem* i = h.find(name); return i && i->isVisible(); }
+    QString text(const char* name) { QQuickItem* i = h.find(name); return i ? i->property("text").toString() : QString(); }
+    QString box() { return text("queueAnswer"); }
+    void type(const QString& t) { h.find("queueAnswer")->setProperty("text", t); }
+    void click(const char* name) { QMetaObject::invokeMethod(h.find(name), "clicked"); }
+    qreal top(const char* name) { return h.find(name)->mapToItem(h.find("queueDrawer"), QPointF(0, 0)).y(); }
+    // Cortland redraws the panel: the list and the same detail again.
+    void refresh(const QVariantMap& d) { h.view->setProperty("detail", QVariantMap()); h.view->setProperty("detail", d); }
+    // Saved for a review, with CORTLAND_QUEUE_SHOT=<base>.png.
+    void shot(const QString& name) {
+        const QString base = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        if (base.isEmpty()) return;
+        QTest::qWait(350);
+        h.window.grabWindow().save(QString(base).replace(".png", "-" + name + ".png"));
+    }
+};
+// Restores the fake queue after one of these.
+static auto adviceReset() {
+    return qScopeGuard([] {
+        FakeQueueModel::s_loose.clear();
+        FakeQueueModel::s_needs.clear();
+        FakeQueueModel::s_requestOk = false;
+        FakeQueueModel::s_defer = false;
+        FakeQueueModel::s_pending.clear();
+        FakeQueueModel::s_result.clear();
+    });
+}
+
 // Finished runs, as queue::panelView shapes them: a stack of two phases
 // (a fix on the first, a PR) and a loose item dropped; and one open item.
 static QVariantMap pastQueueView() {
@@ -437,6 +524,35 @@ static QVariantMap stackedQueueView(const QString& next = "draft") {
                                                 {"progress", 0.25}, {"stations", QVariantList{q1, q2, q3, q4}}},
                                     QVariantMap{{"stack", "t"}, {"title", "Other"}, {"done", 0}, {"total", 1},
                                                 {"progress", 0.0}, {"stations", QVariantList{q5}}}}}};
+}
+
+// Loose items as qvysu and its draft fix q3tfu were, shaped by the real
+// queue::panelView: four loose items, the second one's fix in the list after
+// them. `nested`: the second is accepted, with a second fix and a fix of the
+// first fix.
+static QVariantMap looseFixesView(bool nested = false) {
+    auto item = [](const char* id, const char* title, const char* state, const char* fixOf = "",
+                   const QStringList& fixes = {}) {
+        QJsonObject o{{"id", id}, {"title", title}, {"state", state}, {"file", QString("/tmp/fake-queue-repo/") + id + ".md"}};
+        if (*fixOf) o["fix_of"] = fixOf;
+        if (!fixes.isEmpty()) o["fixes"] = QJsonArray::fromStringList(fixes);
+        return o;
+    };
+    QJsonArray items{
+        item("qaaaa", "Explain and recover held answers", "running"),
+        item("qvysu", "Make Mark ready and Open PR respond on the first click", nested ? "done" : "running", "",
+             nested ? QStringList{"q3tfu", "qfix2"} : QStringList{"q3tfu"}),
+        item("qbbbb", "Show loose fixes beneath their parent", "ready"),
+        item("qcccc", "Show the lead's full recommendation", "draft"),
+        item("q3tfu", "Fix: Make Mark ready and Open PR respond on the first click", nested ? "running" : "draft", "qvysu"),
+    };
+    if (nested) {
+        items << item("qnest", "Cover the slow daemon", "draft", "q3tfu");
+        QJsonObject held = item("qfix2", "Say why Open PR is off", "ready", "qvysu");
+        held["unready"] = true;
+        items << held;
+    }
+    return queue::panelView(items, {}, 0, "claude").toVariantMap();
 }
 
 // --- cortland doctor helpers -------------------------------------------------------
@@ -1216,7 +1332,7 @@ private slots:
         QVERIFY(agentmail::inputLeavesDraft("half a thought", false));
         QVERIFY(!agentmail::inputLeavesDraft("sent it\r", false));
         QVERIFY(agentmail::inputLeavesDraft("sent\rand more", false));
-        // Ctrl-C and Ctrl-U clear the box; Backspace can't be told apart from editing.
+        // Ctrl-C and Ctrl-U clear the box; Backspace may leave some of it.
         QVERIFY(!agentmail::inputLeavesDraft("x\x03", false));
         QVERIFY(!agentmail::inputLeavesDraft("x\x15", false));
         QVERIFY(agentmail::inputLeavesDraft("\x7f", true));
@@ -1226,6 +1342,93 @@ private slots:
         // A paste is text, and Enter inside it is a newline, not a send.
         QVERIFY(agentmail::inputLeavesDraft("\x1b[200~line one\rline two\x1b[201~", false));
         QVERIFY(!agentmail::inputLeavesDraft("\x1b[200~pasted\x1b[201~\r", false));
+    }
+
+    // Each (after "reset"): keys, one write a string, and whether the box may
+    // hold text then.
+    void agentMailInputBoxFollowsKeys_data() {
+        QTest::addColumn<QList<QByteArray>>("writes");
+        QTest::addColumn<bool>("draft");
+        auto row = [](const char* name, const QList<QByteArray>& writes, bool draft) { QTest::newRow(name) << writes << draft; };
+        row("typed and deleted", {"a", "b", "\x7f", "\x7f"}, false);
+        row("one left", {"a", "b", "\x7f"}, true);
+        row("UTF-8 deleted", {"\xc3\xa9", "\x7f"}, false);
+        row("deleted after a cursor move", {"ab", "\x1b[D", "\x7f", "\x7f"}, true);
+        row("deleted after Escape (vim)", {"ab", "\x1b", "\x7f", "\x7f"}, true);
+        row("a completion deleted", {"a", "\t", "\x7f", "\x7f"}, true);
+        row("cut and put back", {"ab", "\x15", "\x19"}, true);
+        row("an image pasted", {"\x16"}, true);
+        row("Ctrl-U on one line", {"ab", "\x15"}, false);
+        row("Ctrl-U on two", {"ab", "\x1b\r", "cd", "\x15"}, true);
+        row("backslash Enter", {"ab\\", "\r"}, true);
+        row("Shift+Enter", {"ab", "\x1b[13;2u"}, true);
+        row("kitty Enter", {"ab", "\x1b[13u"}, false);
+        row("kitty Ctrl-C", {"ab", "\x1b[99;5u"}, false);
+        row("kitty Ctrl-C, Num Lock on", {"ab", "\x1b[99;133u"}, false);
+        row("kitty Ctrl-C let go", {"ab", "\x1b[99;5:3u"}, true);
+        row("kitty letter", {"\x1b[97;;97u"}, true);
+        row("kitty Backspace", {"a", "\x1b[127u"}, false);
+        row("xterm Ctrl-C", {"ab", "\x1b[27;5;99~"}, false);
+        row("Shift+Tab", {"\x1b[Z"}, false);
+        row("color reply, split", {"\x1b]11;rgb:1e1e", "/1e1e/2e2e\x1b", "\\"}, false);
+        row("color reply, BEL", {"\x1b]11;rgb:1e1e/1e1e/2e2e\x07"}, false);
+        row("version reply", {"\x1bP>|cortland 1.0\x1b\\"}, false);
+        row("device reply", {"\x1b[?62;22c\x1b[?2026;2$y\x1b[1;1R"}, false);
+        row("legacy mouse", {"\x1b[M !!", "\x1b[M", "#!!"}, false);
+        row("a reply, then text", {"\x1b]11;rgb:0/0/0\x1b\\hi"}, true);
+        row("Alt+] then text", {"\x1b]", "hi"}, true);
+        row("paste, split", {"\x1b[200~one\r", "two\x1b[20", "1~"}, true);
+        row("paste, split, sent", {"\x1b[200~one\r", "two\x1b[20", "1~", "\r"}, false);
+    }
+    void agentMailInputBoxFollowsKeys() {
+        QFETCH(QList<QByteArray>, writes);
+        QFETCH(bool, draft);
+        agentmail::InputBox box;
+        for (const QByteArray& w : writes) box.feed(w);
+        QCOMPARE(box.draft(), draft);
+        // Enter and Ctrl-C at the prompt always settle it.
+        box.feed("x");
+        box.feed("\x03");
+        QVERIFY(!box.draft());
+    }
+
+    void agentMailInputBoxKeepsWhatIsUnderneath() {
+        using Box = agentmail::InputBox;
+        // Busy: Ctrl-C stops the turn, the box stays; Enter sends it.
+        Box busy;
+        busy.feed("mine", Box::Busy);
+        busy.feed("\x03", Box::Busy);
+        QVERIFY(busy.draft());
+        busy.feed("\r", Box::Busy);
+        QVERIFY(!busy.draft());
+        // A menu's answer isn't the box's, with or without text under it.
+        Box menu;
+        menu.feed("1", Box::AtMenu);
+        QVERIFY(!menu.draft());
+        menu.feed("mine");
+        menu.feed("no, wait", Box::AtMenu);
+        menu.feed("\r", Box::AtMenu);
+        QVERIFY(menu.draft() && menu.typed());
+        menu.feed("\r");
+        QVERIFY(!menu.draft());
+        // Cortland's message: taken, only what was typed after it is left.
+        Box mail;
+        mail.setUnknown();
+        QVERIFY(mail.draft() && !mail.typed());
+        mail.entered();
+        QVERIFY(mail.draft());
+        mail.feed("x");
+        mail.taken();
+        QVERIFY(mail.draft() && mail.typed());
+        mail.feed("\x7f");
+        QVERIFY(!mail.draft());
+        // Text that came in since is noticed; reports and deletions aren't text.
+        const quint64 seen = mail.changes();
+        QVERIFY(!mail.feed("\x1b[I\x1b[<0;1;1M"));
+        QVERIFY(mail.feed("\x7f"));
+        QCOMPARE(mail.changes(), seen);
+        mail.feed("y");
+        QVERIFY(mail.changes() != seen);
     }
 
     // When mail may be typed into a pane, and whether it waits on the
@@ -11104,6 +11307,10 @@ private slots:
         running.start(a + "/cortlandd", {"30"});
         QVERIFY(running.waitForStarted());
         auto stop = qScopeGuard([&] { running.kill(); running.waitForFinished(); });
+        // waitForStarted() can return just before the kernel switches the
+        // child to the new program; until then its exe is still this test's.
+        QTRY_COMPARE_WITH_TIMEOUT(QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(running.processId())),
+                                  QFileInfo(a + "/cortlandd").canonicalFilePath(), 10000);
         const QString b = portableruntime::stage(bundle, root, "0.1.3-bbb");
         QCOMPARE(QFileInfo(root + "/current").symLinkTarget(), b);
         QVERIFY(QFileInfo::exists(a));
@@ -12181,6 +12388,95 @@ private slots:
         }
     }
 
+    // A loose item's fixes are drawn right under it, once each, wide and
+    // narrow: a title to read, its status, its own drawer and Mark ready or
+    // Move to draft; and dragging works by the items' ids, fixes along.
+    void queueLooseFixesUnderTheirParent() {
+        auto lastRequest = [] { return FakeQueueModel::s_requests.isEmpty() ? QVariantMap() : FakeQueueModel::s_requests.last().toMap(); };
+        const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        for (const bool nested : {false, true})
+            for (const int width : {280, 400, 1200}) {
+                QueueHarness h(width);
+                QVERIFY(h.view);
+                QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+                const bool wide = width == 1200;
+                QCOMPARE(h.view->property("narrow").toBool(), !wide);
+                h.setView(looseFixesView(nested));
+                auto parentItem = [&](const QString& id) { return h.find((wide ? "queueStation:" : "queueLooseLine:") + id); };
+                const QString fixName = wide ? "queueFix:" : "queueTrackRow:";
+                auto rect = [](QQuickItem* i) { return i->mapRectToScene(QRectF(0, 0, i->width(), i->height())); };
+                QTRY_VERIFY(parentItem("qvysu") && parentItem("qvysu")->isVisible() && parentItem("qvysu")->height() > 0);
+                if (!shot.isEmpty()) {
+                    QTest::qWait(300);
+                    h.window.grabWindow().save(QString(shot).replace(
+                        ".png", QString("-loose-%1-%2.png").arg(nested ? "nested" : "fix").arg(width)));
+                }
+                const QStringList fixes = nested ? QStringList{"q3tfu", "qnest", "qfix2"} : QStringList{"q3tfu"};
+                qreal above = -1;
+                for (const QString& id : fixes) {
+                    QVERIFY2(!parentItem(id), qPrintable(id + " is a loose item of its own too"));
+                    const QList<QQuickItem*> rows = h.findAll(fixName + id);
+                    QCOMPARE(rows.size(), 1);
+                    QVERIFY(rows[0]->isVisible());
+                    // Inside its parent's column or line, in order, below one another.
+                    const QRectF r = rect(rows[0]), p = rect(parentItem("qvysu"));
+                    QVERIFY2(p.adjusted(-1, -1, 1, 1).contains(r), qPrintable(id));
+                    QVERIFY(r.top() > above && r.top() >= p.top() + 20);
+                    above = r.bottom() - 1;
+                    QCOMPARE(h.findAll("queueFixCorner", rows[0]).size(), 1);  // its spur
+                }
+                // Its title and status are there to read, not an empty row.
+                QQuickItem* title = h.findText("Fix: Make Mark ready and Open PR respond on the first click", h.find(fixName + "q3tfu"));
+                QVERIFY(title && title->width() > 60);
+                QVERIFY(h.findText(nested ? "Running" : "Draft", h.find(fixName + "q3tfu")));
+                // Open ones: the accepted parent is context, not work.
+                if (wide) QCOMPARE(h.find("queueLooseCount")->property("text").toString(), nested ? QString("6 open") : QString("5 open"));
+                QVERIFY(h.view->property("past").toList().isEmpty());
+
+                // Mark ready (and Move to draft) act on the fix, opening nothing.
+                const QString draft = nested ? "qnest" : "q3tfu";
+                QQuickItem* ready = h.find("queueReady:" + draft);
+                QVERIFY(ready && ready->isVisible());
+                QVERIFY2(rect(ready).right() <= width + 0.5, qPrintable(QString::number(width)));
+                h.tap(ready);
+                QTRY_COMPARE(lastRequest(), (QVariantMap{{"action", "queue_ready"}, {"id", draft}}));
+                if (nested) {
+                    QQuickItem* hold = h.find("queueUnready:qfix2");
+                    QVERIFY(hold && hold->isVisible());
+                    h.tap(hold);
+                    QTRY_COMPARE(lastRequest(), (QVariantMap{{"action", "queue_unready"}, {"id", "qfix2"}}));
+                }
+                QCOMPARE(h.view->property("selected").toString(), QString());
+
+                // Dragged past the next loose item: the item then its fixes, by id.
+                QQuickItem* from = h.findText("Make Mark ready and Open PR respond on the first click", parentItem("qvysu"));
+                QVERIFY(from);
+                const QPoint a = rect(from).center().toPoint();
+                const QPoint b = wide ? QPoint(int(rect(parentItem("qcccc")).left()) - 60, a.y())
+                                      : QPoint(a.x(), int(rect(parentItem("qcccc")).top()) + a.y()
+                                                          - int(rect(parentItem("qvysu")).center().y()) - 4);
+                QTest::mousePress(&h.window, Qt::LeftButton, {}, a);
+                for (int i = 1; i <= 20; ++i) QTest::mouseMove(&h.window, a + (b - a) * i / 20, 5);
+                QTest::mouseRelease(&h.window, Qt::LeftButton, {}, b);
+                QTRY_COMPARE(FakeQueueModel::s_order, QStringList({"qaaaa", "qbbbb", "qvysu"}) + fixes + QStringList{"qcccc"});
+                QCOMPARE(h.view->property("selected").toString(), QString());
+
+                // A tap opens the fix's own drawer; Escape closes it.
+                h.tap(title);
+                QTRY_COMPARE(h.view->property("selected").toString(), QString("q3tfu"));
+                QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+                QCOMPARE(h.view->property("sel").toMap()["title"].toString(), title->property("text").toString());
+                if (!shot.isEmpty() && wide) {
+                    QTest::qWait(400);
+                    h.window.grabWindow().save(QString(shot).replace(
+                        ".png", QString("-loose-%1-drawer.png").arg(nested ? "nested" : "fix")));
+                }
+                qobject_cast<QQuickItem*>(h.view)->forceActiveFocus();
+                QTest::keyClick(&h.window, Qt::Key_Escape);
+                QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
+            }
+    }
+
     // Accept & start next, on a stack whose next phase is a draft: Accept,
     // then Mark ready on that phase, from the review box and the drawer;
     // not offered when the next phase isn't a draft, or off a stack.
@@ -12615,6 +12911,313 @@ private slots:
         }
     }
 
+    // A question of yours, from the blocked item alone: the question, the
+    // lead's whole advice on it (its background behind a toggle), then the
+    // reply it proposes in the box, sent only by Send answer.
+    void queueDrawerLeadAdviceAndReply() {
+        auto reset = adviceReset();
+        FakeQueueModel::s_loose = {adviceItem()};
+        const QString at = "2026-12-15T10:00:00.123Z";
+        const QString reply = "1. CSV by default; keep XLSX in the menu.\n2. Leave archived projects out, with an "
+                              "Include archived checkbox, off by default.";
+        const QString background = "The dashboard's totals come from projects_active. Export reads projects.";
+        const QVariantMap advice{{"text", longAdvice()}, {"background", background}, {"reply", reply}, {"at", "2026-12-15T10:02:00Z"}};
+        const QVariantList answers{QVariantMap{{"by", "lead"}, {"kind", "escalate"}, {"text", longAdvice()},
+                                               {"at", "2026-12-15T10:02:00Z"}}};
+        const QVariantMap detail = adviceDetail(at, {{"lead_advice", advice}, {"answers", answers}});
+        for (const int width : {400, 1000}) {
+            AdviceDrawer a(width);
+            a.h.window.resize(width, 1100);
+            QVERIFY(a.open(detail));
+            QTRY_VERIFY(a.shown("queueLeadAdvice"));
+            // All of it, both decisions, and not the cut note.
+            QCOMPARE(a.text("queueLeadAdviceText"), longAdvice());
+            QVERIFY(!a.shown("queueLeadNote"));
+            // The question, the advice, the reply: in that order, and the
+            // advice isn't repeated in the history below.
+            QTRY_VERIFY(a.top("queueQuestion") < a.top("queueLeadAdvice"));
+            QVERIFY(a.top("queueLeadAdvice") < a.top("queueAnswer"));
+            QVERIFY(a.top("queueAnswer") < a.top("queueSendAnswer"));
+            QVERIFY(!a.shown("queueLeadAnswers"));
+            // The evidence, when asked for.
+            QVERIFY(!a.shown("queueLeadBackground"));
+            QVERIFY(a.shown("queueLeadBackgroundToggle"));
+            a.click("queueLeadBackgroundToggle");
+            QTRY_VERIFY(a.shown("queueLeadBackground"));
+            QCOMPARE(a.text("queueLeadBackground"), background);
+            a.click("queueLeadBackgroundToggle");
+            // The reply it proposes: in the box, said to be the lead's, not sent.
+            QCOMPARE(a.box(), reply);
+            QCOMPARE(a.text("queueAnswerLabel"), QString("Proposed by the lead, not sent: edit it, then send"));
+            QVERIFY(FakeQueueModel::s_messages.isEmpty());
+            // Nothing in the row but sending it, and more behind its menu.
+            QVERIFY(a.shown("queueSendAnswer"));
+            for (const char* no : {"queueAskAgent", "queueAskDraft", "queueUseAdvice", "queueUseDraft"}) QVERIFY2(!a.shown(no), no);
+            QVERIFY(a.shown("queueAnswerMore"));
+            a.shot(width == 400 ? "advice-narrow" : "advice-wide");
+
+            // Edited, it stays through refreshes; emptied, it isn't filled again.
+            a.type("1. CSV.\n2. Leave them out, no checkbox.");
+            a.refresh(detail);
+            QTest::qWait(30);
+            QCOMPARE(a.box(), QString("1. CSV.\n2. Leave them out, no checkbox."));
+            a.type("");
+            a.refresh(detail);
+            QTest::qWait(30);
+            QCOMPARE(a.box(), QString());
+            QCOMPARE(a.text("queueAnswerLabel"), QString("Your answer"));
+            QVERIFY(a.shown("queueUseDraft"));
+            a.click("queueUseDraft");
+            QCOMPARE(a.box(), reply);
+
+            // Send answer sends it, once, as the lead's draft; the box doesn't refill.
+            a.type("1. CSV.\n2. Leave them out.");
+            FakeQueueModel::s_requestOk = true;
+            a.click("queueSendAnswer");
+            QCOMPARE(FakeQueueModel::s_messages,
+                     (QList<QStringList>{{"p-q6", "1. CSV.\n2. Leave them out.", "q6", "lead"}}));
+            QCOMPARE(a.box(), QString());
+            a.refresh(detail);
+            QTest::qWait(30);
+            QCOMPARE(a.box(), QString());
+            QCOMPARE(FakeQueueModel::s_messages.size(), 1);
+        }
+    }
+
+    // Advice with no proposed reply: shown whole, the box empty, with ways to
+    // start from it or have it drafted; what you typed can be put back.
+    void queueDrawerLeadAdviceWithNoReply() {
+        auto reset = adviceReset();
+        FakeQueueModel::s_loose = {adviceItem()};
+        const QString at = "2026-12-15T10:00:00.123Z";
+        const QVariantMap advice{{"text", longAdvice()}, {"at", "2026-12-15T10:02:00Z"}};
+        const QVariantMap detail = adviceDetail(at, {{"lead_advice", advice}});
+        for (const int width : {400, 1000}) {
+            AdviceDrawer a(width);
+            a.h.window.resize(width, 1100);
+            QVERIFY(a.open(detail));
+            QTRY_VERIFY(a.shown("queueLeadAdvice"));
+            QCOMPARE(a.box(), QString());
+            QVERIFY(!a.shown("queueLeadBackgroundToggle"));
+            QVERIFY(a.shown("queueUseAdvice") && a.shown("queueAskDraft") && a.shown("queueAnswerMore"));
+            QVERIFY(!a.shown("queueAskAgent"));
+            a.shot(width == 400 ? "no-reply-narrow" : "no-reply-wide");
+
+            a.type("Mine.");
+            a.click("queueUseAdvice");
+            QCOMPARE(a.box(), longAdvice());
+            QVERIFY(a.text("queueAnswerLabel").startsWith("From the lead's advice, not sent"));
+            QVERIFY(a.shown("queueLeadAdvice"));
+            a.click("queueUndoDraft");
+            QCOMPARE(a.box(), QString("Mine."));
+            QCOMPARE(a.text("queueAnswerLabel"), QString("Your answer"));
+            QVERIFY(FakeQueueModel::s_messages.isEmpty());
+
+            // A draft, asked for in place: from the lead if it can, progress
+            // meanwhile, and into the box only if it's empty.
+            a.type("");
+            FakeQueueModel::s_requestOk = true;
+            FakeQueueModel::s_defer = true;
+            FakeQueueModel::s_result = {{"asked", "lead"}};
+            FakeQueueModel::s_requests.clear();
+            a.click("queueAskDraft");
+            QCOMPARE(FakeQueueModel::s_requests, (QVariantList{QVariantMap{{"action", "queue_ask_agent"}, {"id", "q6"}}}));
+            QVERIFY(a.shown("queueDraftAsking"));
+            QVERIFY(!a.shown("queueAskDraft") && !a.shown("queueAnswerMore"));
+            FakeQueueModel::s_defer = false;
+            FakeQueueModel::s_result.clear();
+            FakeQueueModel::s_pending.clear();
+            QVariantMap d = adviceDetail(at, {{"lead_advice", advice}, {"draft", QVariantMap{{"by", "lead"}, {"state", "asking"}}}});
+            a.h.find("queueDrawer")->setProperty("askingNow", false);
+            a.detail(d);
+            QTRY_VERIFY(a.text("queueDraftAsking").startsWith("Asked the lead to draft an answer"));
+            QVERIFY(!a.shown("queueAskDraft") && !a.shown("queueAskAgent") && !a.shown("queueAnswerMore"));
+            QVERIFY(a.shown("queueLeadAdvice"));
+            a.shot(width == 400 ? "drafting-narrow" : "drafting-wide");
+            a.detail(adviceDetail(at, {{"lead_advice", advice},
+                                       {"draft", QVariantMap{{"by", "lead"}, {"state", "in"}, {"text", "1. CSV. 2. Out."},
+                                                             {"why", "As the dashboard counts."}, {"at", "t1"}}}}));
+            QTRY_COMPARE(a.box(), QString("1. CSV. 2. Out."));
+            QCOMPARE(a.text("queueAnswerLabel"), QString("Drafted by the lead: edit it, then send"));
+            QVERIFY(a.shown("queueDraftWhy"));
+            QVERIFY(!a.shown("queueAskDraft") && a.shown("queueAnswerMore"));
+        }
+    }
+
+    // Get a second opinion: behind the row's menu, from another agent. The
+    // advice and what's in the box stay, and its draft shows beside them.
+    void queueDrawerSecondOpinion() {
+        auto reset = adviceReset();
+        FakeQueueModel::s_loose = {adviceItem()};
+        const QString at = "2026-12-15T10:00:00.123Z";
+        const QVariantMap advice{{"text", longAdvice()}, {"reply", "CSV, and leave them out."}, {"at", "2026-12-15T10:02:00Z"}};
+        AdviceDrawer a(1000);
+        a.h.window.resize(1000, 1100);
+        QVERIFY(a.open(adviceDetail(at, {{"lead_advice", advice}})));
+        QTRY_COMPARE(a.box(), QString("CSV, and leave them out."));
+        a.type("CSV, and leave them out. Both, please.");
+        FakeQueueModel::s_requestOk = true;
+        FakeQueueModel::s_result = {{"asked", "opus"}};
+        a.click("queueAnswerMore");
+        QObject* menu = a.h.view->findChild<QObject*>("queueAnswerMenu");
+        QVERIFY(menu);
+        QTRY_VERIFY(menu->property("visible").toBool());
+        a.shot("second-opinion-menu");
+        QObject* second = a.h.view->findChild<QObject*>("queueSecondOpinion");
+        QVERIFY(second);
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(second, "triggered");
+        QMetaObject::invokeMethod(menu, "close");
+        QCOMPARE(FakeQueueModel::s_requests.first(),
+                 QVariant(QVariantMap{{"action", "queue_ask_agent"}, {"id", "q6"}, {"another", true}}));
+        FakeQueueModel::s_result.clear();
+        const QVariantMap draft{{"by", "opus"}, {"state", "in"}, {"text", "XLSX keeps long ids whole."}, {"why", "Ids have 18 digits."}, {"at", "t1"}};
+        a.detail(adviceDetail(at, {{"lead_advice", advice}, {"draft", QVariantMap{{"by", "opus"}, {"state", "asking"}}}}));
+        QTRY_VERIFY(a.text("queueDraftAsking").startsWith("Asked opus"));
+        QCOMPARE(a.box(), QString("CSV, and leave them out. Both, please."));
+        a.detail(adviceDetail(at, {{"lead_advice", advice}, {"draft", draft}}));
+        QTRY_COMPARE(a.text("queueOfferText"), QString("XLSX keeps long ids whole."));
+        QVERIFY(a.shown("queueLeadAdvice"));
+        QCOMPARE(a.box(), QString("CSV, and leave them out. Both, please."));
+        QVERIFY(a.text("queueAnswerLabel").startsWith("Proposed by the lead"));
+        a.shot("second-opinion");
+        // Still the lead's when sent; the other's once you take it.
+        FakeQueueModel::s_requestOk = false;
+        a.click("queueSendAnswer");
+        QCOMPARE(FakeQueueModel::s_messages.last().mid(2), (QStringList{"q6", "lead"}));
+        QCOMPARE(a.box(), QString("CSV, and leave them out. Both, please."));  // not sent: kept
+        a.click("queueUseDraft");
+        QCOMPARE(a.box(), QString("XLSX keeps long ids whole."));
+        a.click("queueSendAnswer");
+        QCOMPARE(FakeQueueModel::s_messages.last().mid(2), (QStringList{"q6", "opus"}));
+        a.click("queueUndoDraft");
+        QCOMPARE(a.box(), QString("CSV, and leave them out. Both, please."));
+    }
+
+    // Ask an agent only when there's nothing to go on: not while the lead has
+    // the question, and back when the lead couldn't be asked. Running again
+    // (the lead answered), there's nothing to do.
+    void queueDrawerAskAgentOnlyWithNoAdvice() {
+        auto reset = adviceReset();
+        const QString at = "2026-12-15T10:00:00.123Z";
+        const char* row[] = {"queueAskAgent", "queueAskDraft", "queueUseAdvice", "queueAnswerMore"};
+        QVariantMap waiting = adviceItem(), fallback = adviceItem(), running = adviceItem(), mine = adviceItem();
+        waiting.remove("lead_note");
+        waiting["lead_asked"] = waiting["lead_delivered"] = "2026-12-15T10:00:01Z";
+        fallback["lead_note"] = "Not asked the lead: its pane is closed";
+        mine.remove("lead_note");
+        running.remove("lead_note");
+        running["state"] = running["role"] = "running";
+        running.remove("blocked_kind");
+        {
+            FakeQueueModel::s_loose = {waiting};
+            AdviceDrawer a(1000);
+            QVERIFY(a.open(adviceDetail(at, {})));
+            QTRY_COMPARE(a.text("queueBlockedHeading"), QString("The worker asks \u00b7 asked the lead"));
+            for (const char* no : row) QVERIFY2(!a.shown(no), no);
+            QVERIFY(a.shown("queueAnswer"));
+            a.shot("awaiting-lead");
+        }
+        for (const QVariantMap& item : {fallback, mine}) {
+            FakeQueueModel::s_loose = {item};
+            AdviceDrawer a(1000);
+            QVERIFY(a.open(adviceDetail(at, {})));
+            QTRY_VERIFY(a.shown("queueAskAgent"));
+            QVERIFY(!a.shown("queueAnswerMore") && !a.shown("queueAskDraft") && !a.shown("queueUseAdvice"));
+            QCOMPARE(a.shown("queueLeadNote"), item.contains("lead_note"));
+            if (item.contains("lead_note")) a.shot("lead-unavailable");
+            // The agent asked went without drafting: it can be asked again.
+            a.detail(adviceDetail(at, {{"draft", QVariantMap{{"by", "opus"}, {"state", "gone"}}}}));
+            QTRY_COMPARE(a.text("queueDraftAsking"), QString("Opus's pane closed before it drafted an answer."));
+            QVERIFY(a.shown("queueAskAgent"));
+            // It says it's yours: that's advice.
+            a.detail(adviceDetail(at, {{"draft", QVariantMap{{"by", "opus"}, {"state", "in"}, {"yours", "A matter of taste."}, {"at", "t"}}}}));
+            QTRY_COMPARE(a.text("queueDraftYours"), QString("Opus says it's yours to decide: A matter of taste."));
+            QVERIFY(!a.shown("queueAskAgent") && a.shown("queueAnswerMore"));
+            QCOMPARE(a.box(), QString());
+        }
+        {
+            FakeQueueModel::s_loose = {running};
+            AdviceDrawer a(1000);
+            QVERIFY(a.open({{"id", "q6"}, {"state", "running"}, {"spec", "x"},
+                            {"answers", QVariantList{QVariantMap{{"by", "lead"}, {"kind", "answer"}, {"text", "CSV."}}}}}));
+            QTRY_VERIFY(a.shown("queueLeadAnswers"));
+            for (const char* no : row) QVERIFY2(!a.shown(no), no);
+            QVERIFY(!a.shown("queueAnswer") && !a.shown("queueSendAnswer"));
+        }
+    }
+
+    // A new question starts over, even one in the same words: an untouched
+    // proposal goes with its question, what you wrote stays and says so, and
+    // a proposal that comes later never replaces what you typed. Another
+    // item and back, the box is as you left it.
+    void queueDrawerAnswerFollowsItsQuestion() {
+        auto reset = adviceReset();
+        FakeQueueModel::s_loose = {adviceItem(), adviceItem("q7")};
+        const QString t1 = "2026-12-15T10:00:00.123Z", t2 = "2026-12-15T11:00:00.456Z", t3 = "2026-12-15T12:00:00.789Z";
+        auto advised = [](const QString& at, const QString& reply) {
+            return adviceDetail(at, {{"lead_advice", QVariantMap{{"text", "Yours."}, {"reply", reply}, {"at", at}}}}, "Which one?");
+        };
+        AdviceDrawer a(1000);
+        QVERIFY(a.open(advised(t1, "The first.")));
+        QTRY_COMPARE(a.box(), QString("The first."));
+        // Asked again in the same words, nothing offered yet.
+        a.detail(adviceDetail(t2, {}, "Which one?"));
+        QTRY_COMPARE(a.box(), QString());
+        QVERIFY(!a.shown("queueLeadAdvice"));
+        QVERIFY(a.shown("queueAskAgent"));
+        QCOMPARE(a.text("queueAnswerLabel"), QString("Your answer"));
+        // The same reply, proposed for this one: filled again, once.
+        a.detail(advised(t2, "The first."));
+        QTRY_COMPARE(a.box(), QString("The first."));
+        // Edited, and then another question: kept, and said to be old.
+        a.type("The first, then the second.");
+        a.detail(advised(t3, "The third."));
+        QTRY_VERIFY(a.text("queueAnswerLabel").startsWith("You wrote this before the worker's latest question"));
+        QCOMPARE(a.box(), QString("The first, then the second."));
+        QCOMPARE(a.text("queueOfferText"), QString("The third."));
+        a.shot("typed-text-kept");
+        a.click("queueUseDraft");
+        QCOMPARE(a.box(), QString("The third."));
+        a.type("The third, mostly.");
+        // To another item and back.
+        QMetaObject::invokeMethod(a.h.view, "select", Q_ARG(QVariant, "q7"));
+        QCOMPARE(a.box(), QString());
+        a.type("For q7.");
+        QMetaObject::invokeMethod(a.h.view, "select", Q_ARG(QVariant, "q6"));
+        a.detail(advised(t3, "The third."));
+        QTest::qWait(30);
+        QCOMPARE(a.box(), QString("The third, mostly."));
+        QMetaObject::invokeMethod(a.h.view, "closeDrawer");
+        QMetaObject::invokeMethod(a.h.view, "select", Q_ARG(QVariant, "q7"));
+        QCOMPARE(a.box(), QString("For q7."));
+        QMetaObject::invokeMethod(a.h.view, "select", Q_ARG(QVariant, "q6"));
+        a.detail(advised(t3, "The third."));
+
+        // Typing before the proposal comes: yours stays.
+        const QString t4 = "2026-12-15T13:00:00.000Z";
+        a.type("");
+        a.detail(adviceDetail(t4, {}, "And now?"));
+        a.type("Mine.");
+        a.detail(advised(t4, "The lead's."));
+        QTest::qWait(30);
+        QCOMPARE(a.box(), QString("Mine."));
+        QCOMPARE(a.text("queueOfferText"), QString("The lead's."));
+
+        // Sent, and another question comes before the reply says so: the new
+        // question's proposal isn't emptied by it.
+        FakeQueueModel::s_requestOk = true;
+        FakeQueueModel::s_defer = true;
+        a.click("queueSendAnswer");
+        QCOMPARE(FakeQueueModel::s_messages.last(), (QStringList{"p-q6", "Mine.", "", ""}));
+        a.type("");
+        a.detail(advised("2026-12-15T14:00:00.000Z", "For the new one."));
+        QTRY_COMPARE(a.box(), QString("For the new one."));
+        FakeQueueModel::flush();
+        QTest::qWait(30);
+        QCOMPARE(a.box(), QString("For the new one."));
+    }
+
     // Cortland's message it couldn't confirm was sent: a Needs you card
     // ("Unsent") naming the item and the pane, and in the drawer the note,
     // Go to pane (to that pane) and "Its input box is empty", which clears
@@ -12635,7 +13238,14 @@ private slots:
         card["kind"] = "Unsent";
         card["where"] = "Loose item";
         card["meta"] = note;
-        FakeQueueModel::s_loose = {item,
+        // Held: never typed, so the guidance is another.
+        const QString heldNote = "Waiting to type the lead's answer to the worker into pane 7c3e: its input box may hold "
+                                 "text nobody sent. It hasn't been typed yet.";
+        QVariantMap held{{"id", "q13"}, {"title", "Draw the chart"}, {"state", "running"}, {"role", "running"},
+                         {"dot", "filled"}, {"status", "Running · 9m"}, {"pane", "p9"}, {"unsent", "answer"},
+                         {"unsent_pane", "7c3e0000-0000-4000-8000-000000000000"}, {"unsent_note", heldNote},
+                         {"unsent_stage", "held"}};
+        FakeQueueModel::s_loose = {item, held,
                                    QVariantMap{{"id", "q10"}, {"title", "Ask about the cache"}, {"state", "blocked"},
                                                {"role", "blocked"}, {"dot", "halo"},
                                                {"status", "Blocked · on its way to the lead"}, {"reason", "Which cache?"},
@@ -12667,12 +13277,38 @@ private slots:
         QMetaObject::invokeMethod(h.find("queueUnsentGoToPane"), "clicked");
         QTRY_COMPARE(went.size(), 1);
         QCOMPARE(went.first().first().toString(), QString("7c3e0000-0000-4000-8000-000000000000"));
+        // Going to the pane notes what Cortland knows of its box, and saying
+        // it's empty carries that; refused (text since), it says so and looks again.
+        QVERIFY(h.find("queueUnsentHelp")->property("text").toString().contains("Cortland never types it again"));
+        auto ok = qScopeGuard([] { FakeQueueModel::s_requestOk = false; FakeQueueModel::s_result.clear(); });
+        FakeQueueModel::s_requestOk = true;
+        FakeQueueModel::s_result = {{"seen", "1:s:7"}};
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(h.find("queueUnsentGoToPane"), "clicked");
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("look").toBool(), true);
+        FakeQueueModel::s_requestOk = false;
         FakeQueueModel::s_requests.clear();
         QMetaObject::invokeMethod(h.find("queueUnsentClear"), "clicked");
-        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 2);
         const QVariantMap req = FakeQueueModel::s_requests.first().toMap();
         QCOMPARE(req.value("action").toString(), QString("queue_unsent_clear"));
         QCOMPARE(req.value("id").toString(), QString("q9"));
+        QCOMPARE(req.value("seen").toString(), QString("1:s:7"));
+        QVERIFY(!req.contains("look"));
+        QCOMPARE(FakeQueueModel::s_requests.last().toMap().value("look").toBool(), true);
+        QCOMPARE(h.view->property("notice").toString(), QString("fake"));
+        QVERIFY(h.view->property("noticeIsError").toBool());
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q13"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q13"}, {"state", "running"}, {"spec", "Draw it."}});
+        QTRY_COMPARE(h.find("queueUnsentHeading")->property("text").toString(), QString("Cortland hasn't typed its message yet"));
+        QCOMPARE(h.find("queueUnsentNote")->property("text").toString(), heldNote);
+        QVERIFY(h.find("queueUnsentHelp")->property("text").toString().contains("not by what the box shows"));
+        QVERIFY(h.find("queueUnsentHelp")->property("text").toString().contains("types the message, once"));
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-held-drawer.png"));
 
         // On its way to the lead: not yet the lead's, and never typed over your text.
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q10"));
@@ -13513,6 +14149,27 @@ private slots:
             if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-diverged.png")); }
         }
 
+        // Merged into its parent's branch: not merged, and where it went.
+        {
+            QJsonObject intoParent = pr;
+            intoParent["state"] = "MERGED";
+            intoParent["base"] = "queue/qp-parent";
+            FakeQueueModel::s_needs = {cardFor(integ(
+                "waiting", "wait", "PR #7 was merged into queue/qp-parent, not main: main gets qf once queue/qp-parent is merged into it",
+                {{"pr", intoParent}, {"target", QJsonObject{{"branch", "main"}}},
+                 {"outstanding", QJsonArray{QJsonObject{{"id", "qf"}, {"kind", "fix"}, {"title", "Cover the empty case"},
+                                                        {"state", "done"}, {"in", "other_branch"},
+                                                        {"why", "in PR #7, merged into queue/qp-parent, not main"}}}}}))};
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QVERIFY(!h.find("queueStackPr:sstak")->isVisible());
+            QCOMPARE(h.find("queueNextHeadline:sstak")->property("text").toString(),
+                     QString("PR #7 was merged into queue/qp-parent, not main"));
+            QCOMPARE(h.find("queueNextRemains:qf")->property("text").toString(),
+                     QString("• qf · Cover the empty case (fix): in PR #7, merged into queue/qp-parent, not main"));
+            if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-other-branch.png")); }
+        }
+
         // Someone else pushed: Preview update, then Push to PR with what it showed.
         FakeQueueModel::s_needs = {cardFor(integ("outstanding", "push_to_pr", why, {{"external_push", true}}))};
         {
@@ -13828,11 +14485,12 @@ private slots:
         FakeQueueModel::s_requestOk = true;
         FakeQueueModel::s_result = {{"url", "https://github.com/o/r/pull/8"}, {"existing", false},
                                     {"branch", "queue/qb-grammar"}, {"base", "main"}};
-        h.view->setProperty("openingPr", "sstak");  // while it works
-        QCOMPARE(open->property("text").toString(), QString("Opening PR\u2026"));
-        QVERIFY(!open->isEnabled());
-        h.view->setProperty("openingPr", "");
+        FakeQueueModel::s_defer = true;  // while it works
         h.tap(open);
+        QTRY_COMPARE(open->property("text").toString(), QString("Opening PR\u2026"));
+        QVERIFY(!open->isEnabled());
+        FakeQueueModel::s_defer = false;
+        FakeQueueModel::flush();
         QTRY_COMPARE(catcher.urls.size(), 1);
         QCOMPARE(catcher.urls.first().toString(), QString("https://github.com/o/r/pull/8"));
         QCOMPARE(FakeQueueModel::s_requests.last().toMap(), (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}}));
@@ -14525,6 +15183,77 @@ private slots:
         }
     }
 
+    // What a check couldn't learn is said to be unknown, never guessed, and a
+    // row that is ok is right: the cases found auditing the report.
+    void doctorSaysWhatItCantTell() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString bin = dir.filePath("bin"), helpers = dir.filePath(".local/bin");
+        doctortest::EnvGuard env;
+        env.set("PATH", QFile::encodeName(bin));
+        env.set("QSG_RHI_BACKEND", "gl");
+        for (const char* v : {"QT_QUICK_BACKEND", "CORTLAND_DAEMON_BIN", "CORTLAND_DAEMON_BUILD_ID"}) env.unset(v);
+        Sandbox::setBwrapPathOverride(QString());
+        // Both tools are there and fail at once, rather than time out.
+        doctortest::writeFile(bin + "/git", "#!/bin/sh\nexit 1\n", true);
+        doctortest::writeFile(bin + "/xdg-terminal-exec", "#!/bin/sh\nexit 1\n", true);
+        // Hooks, with only one of the two helpers they run.
+        doctortest::writeFile(dir.filePath(".claude/settings.json"), "{\"hooks\":\"cortland-agent-status\"}");
+        doctortest::writeFile(helpers + "/cortland-agent-status", "#!/bin/sh\n", true);
+
+        doctor::Options o;
+        o.home = dir.path();
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        using S = doctor::Status;
+        QList<doctor::Check> checks;
+        auto row = [&](const char* id) {
+            const doctor::Check* c = doctortest::find(checks, QString::fromLatin1(id));
+            return c ? *c : doctor::Check{};
+        };
+        {
+            // A daemon that answers without a build id isn't "same build".
+            doctortest::FakeDaemon anonymous;
+            QVERIFY(anonymous.listen(o.daemonSocket, cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true)));
+            checks = doctor::run(o);
+        }
+        QCOMPARE(row("daemon.running").status, S::Unknown);
+        QVERIFY(!row("daemon.running").detail.contains("same build"));
+        QCOMPARE(row("git").status, S::Unknown);
+        QCOMPARE(row("git").detail, QString("found, but `git --version` failed"));
+        QCOMPARE(row("desktop.terminal").status, S::Unknown);
+        QCOMPARE(row("display.renderer").detail, QString("opengl (forced by QSG_RHI_BACKEND)"));
+        QCOMPARE(row("app.install").detail, QString("a build directory or a copy made by hand"));
+        QCOMPARE(row("agent.helper").status, S::Warn);
+        QVERIFY(row("agent.helper").detail.contains("cortland-telemetry"));
+        doctortest::writeFile(helpers + "/cortland-telemetry", "#!/bin/sh\n", true);
+
+        // A key is a plain token as well, but it is no build id. Nor does
+        // the remedy for a broken daemon hide that it ends sessions.
+        const QString key = QStringLiteral("sk-") + QStringLiteral("ant-api03-SEEDEDSECRET");
+        env.set("CORTLAND_DAEMON_BUILD_ID", key.toLatin1());
+        QCOMPARE(Diagnostics(o).buildId(), QString("unrecognized"));
+        QFile::remove(o.daemonSocket);
+        {
+            doctortest::FakeDaemon other;
+            QVERIFY(other.listen(o.daemonSocket,
+                                 cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {}, key + "-other")));
+            checks = doctor::run(o);
+        }
+        QVERIFY2(!doctor::format(checks).contains("SEEDEDSECRET"), qPrintable(doctor::format(checks)));
+        QCOMPARE(row("daemon.running").status, S::Warn);
+        QCOMPARE(row("agent.helper").status, S::Ok);
+        QFile::remove(o.daemonSocket);
+        {
+            doctortest::FakeDaemon refusing;
+            QVERIFY(refusing.listen(o.daemonSocket, cortlandd::encodeHelloAck(99, false, "no")));
+            checks = doctor::run(o);
+        }
+        QCOMPARE(row("daemon.running").status, S::Fail);
+        QVERIFY(row("daemon.running").remedy.contains("ends any sessions"));
+    }
+
     // Secrets seeded in settings, the environment, a tool's output and the
     // daemon's answers never reach the report, nor do the home path or user.
     void doctorRedactsSecrets() {
@@ -14589,6 +15318,7 @@ private slots:
         QCOMPARE(doctor::safeToken("2.47.1"), QString("2.47.1"));
         QCOMPARE(doctor::safeToken("../etc"), QString("unrecognized"));
         QCOMPARE(doctor::safeToken("a b"), QString("unrecognized"));
+        QCOMPARE(doctor::safeToken("2.47.1\n"), QString("unrecognized"));
         QCOMPARE(doctor::safeToken(QString(65, 'a')), QString("unrecognized"));
     }
 

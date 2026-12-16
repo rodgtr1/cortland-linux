@@ -376,6 +376,18 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
     });
 }
 
+QJsonObject DaemonServer::withPublish(const QString& root, QJsonObject integration) const {
+    const auto q = m_queues.constFind(root);
+    if (q == m_queues.cend()) return integration;
+    const auto p = q->publishes.constFind(integration.value(QStringLiteral("unit")).toString());
+    if (p == q->publishes.cend()) return integration;
+    if (p->working) integration[QStringLiteral("publishing")] = true;
+    // Something else was accepted since: that failure says nothing of it.
+    else if (p->commit == integration.value(QStringLiteral("accepted")).toObject().value(QStringLiteral("commit")).toString())
+        integration[QStringLiteral("publish_error")] = p->error;
+    return integration;
+}
+
 void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root,
                                bool agent, const QString& adder, bool restricted) {
     const QString qdir = queue::queueDir(root);
@@ -757,19 +769,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 };
                 // The task's latest question, when the item's reason is cut from it
                 // (an older one, or a reason from elsewhere, isn't what it waits on).
-                auto latestQuestion = [this](const QJsonObject& o) {
-                    const QString task = o.value(QStringLiteral("task")).toString();
-                    if (task.isEmpty() || !m_tasks.contains(task)) return QString();
-                    const auto& log = m_tasks[task].log;
-                    for (auto e = log.crbegin(); e != log.crend(); ++e) {
-                        if (e->kind != QLatin1String("question")) continue;
-                        // The item file keeps the reason on one line.
-                        const QString full = e->text.trimmed();
-                        QString reason = o.value(QStringLiteral("reason")).toString().simplified();
-                        if (reason.endsWith(QChar(0x2026))) reason.chop(1);
-                        return full.simplified().startsWith(reason.trimmed()) ? full : QString();
-                    }
-                    return QString();
+                auto latestQuestion = [](const QJsonObject& o, const QString& asked) {
+                    // The item file keeps the reason on one line.
+                    const QString full = asked.trimmed();
+                    QString reason = o.value(QStringLiteral("reason")).toString().simplified();
+                    if (reason.endsWith(QChar(0x2026))) reason.chop(1);
+                    return full.simplified().startsWith(reason.trimmed()) ? full : QString();
                 };
                 if (res.contains(QStringLiteral("item"))) {
                     QJsonObject item = withPane(res.value(QStringLiteral("item")).toObject());
@@ -778,25 +783,53 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     const QString kind = item.value(QStringLiteral("blocked_kind")).toString();
                     // Blocked on the worker's question (or a denial it asked
                     // about): the whole latest question, which the reason cuts short.
-                    if (kind == QLatin1String("question") || kind == QLatin1String("sandbox")) {
-                        const QString question = latestQuestion(item);
+                    const QString qdir = queue::queueDir(root);
+                    const auto cur = kind == QLatin1String("question") || kind == QLatin1String("sandbox")
+                                         ? queue::loadItem(qdir, item.value(QStringLiteral("id")).toString())
+                                         : std::nullopt;
+                    if (cur) {
+                        const auto [asked, askedAt] = queueOpenQuestion(*cur, qdir);
+                        const QString question = latestQuestion(item, asked);
                         if (!question.isEmpty()) item[QStringLiteral("question")] = question;
-                    }
-                    // An agent's draft of your answer (Ask an agent), asked for or in.
-                    if (kind == QLatin1String("question"))
-                        if (const auto cur = queue::loadItem(queue::queueDir(root), item.value(QStringLiteral("id")).toString()))
-                            if (const QJsonObject d = queueDraftJson(queue::queueDir(root), *cur); !d.isEmpty())
+                        if (kind == QLatin1String("question")) {
+                            // Which question it is: the same words asked again are another.
+                            if (!askedAt.isEmpty()) item[QStringLiteral("question_at")] = askedAt;
+                            // The lead's escalation of it, and an agent's draft
+                            // of your answer (Ask an agent), asked for or in.
+                            if (const QJsonObject a = queueLeadAdvice(qdir, *cur); !a.isEmpty())
+                                item[QStringLiteral("lead_advice")] = a;
+                            if (const QJsonObject d = queueDraftJson(qdir, *cur); !d.isEmpty())
                                 item[QStringLiteral("draft")] = d;
+                        }
+                    }
                     if (!kind.isEmpty() && kind != QLatin1String("question")) {
                         if (const DaemonSession* s = findSessionByPaneId(item.value(QStringLiteral("pane")).toString()))
                             item[QStringLiteral("screen")] =
                                 headlessvt::readVisible(s->replay.snapshot(), s->lastCols, s->lastRows, 14);
                     }
+                    if (item.contains(QStringLiteral("integration")))
+                        item[QStringLiteral("integration")] =
+                            withPublish(root, item.value(QStringLiteral("integration")).toObject());
                     res[QStringLiteral("item")] = item;
                 } else {
                     QJsonArray items;
                     for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray()) items << withPane(v.toObject());
                     res[QStringLiteral("items")] = items;
+                    // Open PR at work, on each view and on its card's copy of it.
+                    if (!m_queues[root].publishes.isEmpty()) {
+                        QJsonArray views, stacks;
+                        for (const QJsonValue& v : res.value(QStringLiteral("integration")).toArray())
+                            views << withPublish(root, v.toObject());
+                        for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray()) {
+                            QJsonObject so = v.toObject();
+                            if (so.contains(QStringLiteral("integration")))
+                                so[QStringLiteral("integration")] =
+                                    withPublish(root, so.value(QStringLiteral("integration")).toObject());
+                            stacks << so;
+                        }
+                        if (!views.isEmpty()) res[QStringLiteral("integration")] = views;
+                        res[QStringLiteral("stacks")] = stacks;
+                    }
                     if (res.contains(QStringLiteral("proposals"))) {
                         QJsonArray proposals;
                         for (const QJsonValue& v : res.value(QStringLiteral("proposals")).toArray())
@@ -1004,6 +1037,23 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 return failC(QStringLiteral("Nothing was pushed: the commit to publish changed since the preview (%1 then, "
                                             "%2 now). Preview again.")
                                  .arg(expectCommit.left(7), commit.isEmpty() ? QStringLiteral("none") : commit.left(7)));
+            // One at a time per unit: the same click twice, the card and the
+            // drawer, another window, or a retry after the window stopped
+            // waiting. Checked here, with nothing in between, on the event loop.
+            if (pr) {
+                QueueRunner& run = m_queues[root];
+                if (run.publishes.value(sid).working) {
+                    QJsonObject busy = qFail(QStringLiteral("%1's pull request is already being opened or updated: nothing "
+                                                            "was sent again. Its card says when it's done.")
+                                                 .arg(sid));
+                    busy[QStringLiteral("code")] = QStringLiteral("publishing");
+                    return replyC(busy);
+                }
+                if (!preview) {
+                    run.publishes.insert(sid, {true, commit, {}});
+                    queueChanged(root);
+                }
+            }
             inBackground(
                 this,
                 [root, branch, base, def, owner, pr, title, body, recUrl, recBranch, recPublished, commit, commitOf,
@@ -1092,6 +1142,18 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     QString url;
                     for (const QString& line : create.out.split(QLatin1Char('\n')))
                         if (line.trimmed().startsWith(QLatin1String("https://"))) url = line.trimmed();
+                    // gh stopped for taking too long: GitHub may have made it
+                    // all the same, so it's asked before this is a failure.
+                    if (!create.ok && create.code < 0) {
+                        const Git again = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), branch,
+                                                    QStringLiteral("--json"), QStringLiteral("url,state")});
+                        const QJsonObject made = QJsonDocument::fromJson(again.out.toUtf8()).object();
+                        if (again.ok && made.value(QStringLiteral("state")).toString() == QLatin1String("OPEN")) {
+                            out[QStringLiteral("url")] = made.value(QStringLiteral("url")).toString();
+                            out[QStringLiteral("existing")] = true;
+                            return out;
+                        }
+                    }
                     if (!create.ok || url.isEmpty()) {
                         const QString why = queue::ghFailure(create.err.trimmed().isEmpty() ? create.out : create.err);
                         return {{QStringLiteral("error"), QStringLiteral("gh couldn't create the pull request: %1")
@@ -1101,7 +1163,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     out[QStringLiteral("existing")] = false;
                     return out;
                 },
-                [this, c, root, qdir, sid, isLoose = loose.has_value(), branch, recUrl, preview, held](const QJsonObject& res) {
+                [this, c, root, qdir, sid, isLoose = loose.has_value(), branch, recUrl, preview, pr, commit, held](const QJsonObject& res) {
+                    if (pr && !preview) {
+                        // A failure nobody is waiting for any more is kept for the card.
+                        QueueRunner& run = m_queues[root];
+                        run.publishes.remove(sid);
+                        if (const QString e = res.value(QStringLiteral("error")).toString();
+                            !e.isEmpty() && (!c || c->peerGone()))
+                            run.publishes.insert(sid, {false, commit, e});
+                        if (!res.value(QStringLiteral("error")).toString().isEmpty()) queueChanged(root);
+                    }
                     // The PR it opened is kept on the stack (or loose item), with
                     // its head branch on origin and the branch whose commit that
                     // head has: the card says "PR opened" from then on, until a
@@ -1637,22 +1708,51 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)}}));
     }
 
-    if (action == QLatin1String("queue_ask_agent")) return queueAskAgent(conn, root, it);
+    if (action == QLatin1String("queue_ask_agent"))
+        return queueAskAgent(conn, root, it, r.value(QStringLiteral("another")).toBool());
 
     if (action == QLatin1String("queue_unsent_clear")) {
-        // You looked at the pane Cortland's message may sit unsent in, and
-        // sent or cleared it there: the note goes, and so does what kept
-        // later mail out of that pane's input box.
+        // You looked at the pane and its input box is empty: the note goes,
+        // and so does what kept later mail out of that box. `look` comes
+        // first and changes nothing: what Cortland knows of the box as you
+        // look (`seen`), so text that came in since, yours or a message of
+        // Cortland's own, isn't taken for empty too.
+        const QString pane = it.unsentPane;
+        DaemonSession* s = findSessionByPaneId(pane);
+        if (s && s->exited) s = nullptr;
+        const QString seen = s ? QStringLiteral("%1:%2:%3").arg(QCoreApplication::applicationPid())
+                                     .arg(s->id).arg(s->inputBox.changes())
+                               : QString();
+        if (r.value(QStringLiteral("look")).toBool())
+            return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("seen"), seen},
+                              {QStringLiteral("draft"), s && s->inputBox.draft()}}));
         if (it.unsent.isEmpty()) return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("cleared"), false}}));
-        if (DaemonSession* s = findSessionByPaneId(it.unsentPane); s && !s->exited) {
-            s->inputDraft = false;
-            if (m_outbox.contains(it.unsentPane)) flushOutbox(it.unsentPane);
+        if (s && s->inputBox.draft()) {
+            const bool looked = r.contains(QStringLiteral("seen"));
+            if (looked ? r.value(QStringLiteral("seen")).toString() != seen : s->inputBox.typed())
+                return fail(QStringLiteral("Text may have come into pane %1's input box since you looked at it. Look again, "
+                                           "then say it's empty.").arg(shortIdOf(pane)));
         }
         it.unsent.clear();
         it.unsentPane.clear();
         it.unsentNote.clear();
         QString error;
+        // Saved before any mail goes: what becomes of that mail is saved
+        // after it, never under it.
         if (!queue::saveItem(qdir, it, &error)) return fail(error);
+        if (s) {
+            auto box = m_outbox.find(pane);
+            // A message being typed right now is in the box: not cleared.
+            const bool typing = box != m_outbox.end() && !box->isEmpty() && box->first().stage != OutMail::Queued;
+            if (!typing) s->inputBox.clear();
+            if (box != m_outbox.end() && !typing) {
+                // Still waiting on you after this (a prompt, say): said anew.
+                OutMail& next = box->first();
+                next.heldReported = false;
+                next.heldSinceMs = 0;
+                flushOutbox(pane);
+            }
+        }
         queueChanged(root);
         return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("cleared"), true}}));
     }

@@ -48,6 +48,11 @@ Rectangle {
     // A press on one of its controls, which keep the press to themselves:
     // QueuePane makes itself the active pane on it.
     signal activated()
+    // Such a control is pressed, or let go.
+    function press(on) {
+        qm.held = on
+        if (on) activated()
+    }
 
     color: narrow ? appTheme.mantle : appTheme.background
     clip: true
@@ -216,7 +221,10 @@ Rectangle {
                 if (st.id === id) return st
                 for (const f of (st.fixes || [])) if (f.id === id) return f
             }
-        for (const l of loose) if (l.id === id) return l
+        for (const l of loose) {
+            if (l.id === id) return l
+            for (const f of (l.fixes || [])) if (f.id === id) return f
+        }
         for (const n of needs) {
             if (n.id === id) return n
             // A Stack ready card's items left with uncommitted changes.
@@ -255,6 +263,7 @@ Rectangle {
     Connections {
         target: qm
         function onChanged() {
+            view.settlePrProblems()
             if (view.selected && view.sel === null && qm.loaded) view.closeDrawer()
             else view.loadDetail()
         }
@@ -275,6 +284,10 @@ Rectangle {
             view.say("", false)
             if (then) then(res)
         })
+    }
+    // A question to cortlandd that says nothing either way.
+    function ask(action, id, extra, then) {
+        qm.request(Object.assign({ action: action, id: id }, extra || {}), (ok, res) => { if (ok) then(res) })
     }
     // Review's actions, the drawer's and the review box's alike. Send back
     // takes its feedback from `field` (a text box), which it empties when
@@ -307,28 +320,100 @@ Rectangle {
     function openStackDiff(stack) {
         act("queue_stack_diff", stack, {}, (res) => openDiff(res.worktree, res.base || qm.defaultBranch))
     }
-    // The stack whose Open PR is at work (a push and gh take a while).
-    property string openingPr: ""
+    // --- what's at work on its PR: Open PR, Push to PR, Preview, Refresh --------------------------
+    // By unit (a stack or a loose item), so one card's push (git and gh can
+    // take a minute) never swallows a click on another's, and its card and
+    // the drawer say the same. {phase}: "opening", "updating", "previewing",
+    // "checking" (origin and GitHub asked what became of it) or "unsure"
+    // (they couldn't be: only Check again is offered, never a second push).
+    property var prWork: ({})
+    // Why the last one failed, by unit, beside its button until the next try.
+    property var prProblems: ({})
+    function withKey(map, key, value) {
+        const m = Object.assign({}, map)
+        if (value) m[key] = value
+        else delete m[key]
+        return m
+    }
+    function setPrWork(unit, phase) { prWork = withKey(prWork, unit, phase ? { phase: phase } : null) }
+    function setPrProblem(unit, text) { prProblems = withKey(prProblems, unit, text) }
+    function prPhase(unit) { return (prWork[unit] || {}).phase || "" }
+    function prBusy(unit) { return !!prWork[unit] && prPhase(unit) !== "unsure" }
+    function prLabel(unit, label) {
+        const p = prPhase(unit)
+        return p === "opening" ? qsTr("Opening PR\u2026") : p === "updating" ? qsTr("Updating PR\u2026")
+             : p === "unsure" ? qsTr("Check again") : p ? qsTr("Checking\u2026") : label
+    }
+    // What's beside the button: this panel's failure, else one cortlandd
+    // kept as nobody was waiting for it any more.
+    function prProblem(unit, next) {
+        if (prProblems[unit]) return prProblems[unit]
+        return !prWork[unit] && next && next.problem ? next.problem : ""
+    }
+    // A failure is over once its PR is there, or someone is at it again.
+    function settlePrProblems() {
+        for (const n of needs)
+            if (prProblems[n.id] && !prWork[n.id] && n.next && (n.next.action === "view_pr" || n.next.action === "publishing"))
+                setPrProblem(n.id, "")
+    }
+    // The unit's next step as shown now: its card's, else the drawer's.
+    function nextOf(unit) {
+        for (const n of needs) if (n.id === unit && n.next) return n.next
+        const i = detail ? detail.integration : null
+        return i && i.unit === unit ? qm.nextStep(i) : null
+    }
     // `expect`: what the card showed, which the push must still find
     // (expect_commit, expect_base, and after a preview expect_remote).
     // Whatever happens, origin and GitHub are asked again after it, so the
     // card says what it did, or didn't.
-    function openStackPr(stack, expect) {
-        if (openingPr) return
-        openingPr = stack
-        say(qsTr("Pushing the branch and opening its pull request\u2026"), false)
+    function openStackPr(stack, expect, update) {
+        if (prBusy(stack)) return  // its buttons say so, disabled
+        setPrWork(stack, update ? "updating" : "opening")
+        setPrProblem(stack, "")
+        say(update ? qsTr("Pushing the branch and updating its pull request\u2026")
+                   : qsTr("Pushing the branch and opening its pull request\u2026"), false)
         const req = Object.assign({ action: "queue_stack_pr", id: stack }, expect || {})
-        qm.request(req, (ok, res) => {
-            openingPr = ""
-            confirmPush = null
-            qm.refreshRemote()
-            if (!ok) { say(String(res), true); return }
+        qm.request(req, (ok, res, unanswered) => {
+            if (confirmPush && confirmPush.stack === stack) confirmPush = null
+            if (unanswered) { findOutPr(stack, String(res)); return }
+            if (!ok) {
+                setPrWork(stack, "")
+                setPrProblem(stack, String(res))
+                say(String(res), true)
+                qm.refreshRemote()
+                return
+            }
+            // Until the card shows the PR: not Open PR again meanwhile.
+            setPrWork(stack, "checking")
+            qm.refreshRemote(() => setPrWork(stack, ""))
             Qt.openUrlExternally(res.url)
             // Push to PR: the fix's commit went onto the PR's own branch.
             const onto = res.pr_branch && res.pr_branch !== res.branch
             say(onto ? qsTr("Pushed %1 to %2 and opened its pull request.").arg(res.branch).arg(res.pr_branch)
                 : res.existing ? qsTr("Pushed %1 and opened its pull request.").arg(res.branch)
                 : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base), false)
+        })
+    }
+    // It was sent and no answer came (`why`), so it may have gone through or
+    // be at it still: cortlandd, origin and GitHub are asked, and nothing is
+    // sent again but by another click, on what they say.
+    function findOutPr(unit, why) {
+        const told = (text, isError) => { setPrProblem(unit, isError ? text : ""); say(text, isError) }
+        setPrWork(unit, "checking")
+        told(qsTr("%1 Checking what became of it before anything is sent again\u2026").arg(why), true)
+        qm.refreshRemote(ok => {
+            if (!ok) {
+                setPrWork(unit, "unsure")
+                told(qsTr("Couldn't find out whether its pull request was opened or updated. Check again before another try."), true)
+                return
+            }
+            setPrWork(unit, "")
+            const n = nextOf(unit)
+            if (n && n.action === "view_pr") told(qsTr("No answer came, but its pull request is there with everything accepted."), false)
+            else if (n && n.action === "publishing") told(qsTr("Cortland is still at it: the card shows the pull request when it's done."), false)
+            else if (n && n.problem) { setPrProblem(unit, ""); say(n.problem, true) }
+            else if (n && n.enabled) told(qsTr("No answer came, and nothing shows it went through. You can try %1 again.").arg(n.label), true)
+            else told("", false)
         })
     }
     function dismissStack(stack) { act("queue_stack_dismiss", stack) }
@@ -342,10 +427,12 @@ Rectangle {
         return e
     }
     function runNext(stack, next) {
+        if (prPhase(stack) === "unsure") { findOutPr(stack, qsTr("No answer came.")); return }
         if (!next || !next.enabled) return
-        if (next.action === "open_pr" || next.action === "push_to_pr") openStackPr(stack, expectOf(next))
+        if (next.action === "open_pr" || next.action === "push_to_pr")
+            openStackPr(stack, expectOf(next), next.action === "push_to_pr")
         else if (next.action === "preview_push") previewPush(stack, next)
-        else if (next.action === "refresh") refreshRemote()
+        else if (next.action === "refresh") refreshRemote(stack)
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
     }
     // Merge readiness's own button: check the accepted work combined with
@@ -358,23 +445,38 @@ Rectangle {
                     : qsTr("Checking it with %1. Nothing is pushed or merged.").arg(merge.target_branch), false)
             })
         else if (merge.action === "cancel") act("queue_merge_check", unit, { cancel: true })
-        else if (merge.action === "refresh") refreshRemote()
+        else if (merge.action === "refresh") refreshRemote(unit)
     }
-    function refreshRemote() {
+    function refreshRemote(unit) {
+        if (prBusy(unit)) return
+        setPrWork(unit, "checking")
+        setPrProblem(unit, "")
         say(qsTr("Asking origin and GitHub\u2026"), false)
-        qm.refreshRemote()
+        qm.refreshRemote(ok => {
+            setPrWork(unit, "")
+            const text = ok ? "" : qsTr("Couldn't ask origin and GitHub. Try again.")
+            setPrProblem(unit, text)
+            say(text, !ok)
+        })
     }
     // Someone else pushed to the PR's branch: the preview checks
     // everything and pushes nothing; what it found is shown with Push
     // anyway, which pushes only if origin still has what it showed.
     property var confirmPush: null  // {stack, note, expect}
     function previewPush(stack, next) {
-        if (openingPr) return
-        openingPr = stack
+        if (prBusy(stack)) return
+        setPrWork(stack, "previewing")
+        setPrProblem(stack, "")
         const req = Object.assign({ action: "queue_stack_pr", id: stack, preview: true }, expectOf(next))
         qm.request(req, (ok, res) => {
-            openingPr = ""
-            if (!ok) { confirmPush = null; qm.refreshRemote(); say(String(res), true); return }
+            setPrWork(stack, "")
+            if (!ok) {  // a preview pushes nothing, answered or not
+                if (confirmPush && confirmPush.stack === stack) confirmPush = null
+                setPrProblem(stack, String(res))
+                say(String(res), true)
+                qm.refreshRemote()
+                return
+            }
             const expect = expectOf(next)
             expect.expect_remote = res.remote_head || ""
             confirmPush = { stack: stack, expect: expect,
@@ -469,6 +571,43 @@ Rectangle {
                    : "\n" + qsTr("Runs last")
         return qsTr("Fix for phase %1 · %2").arg(phaseNumber).arg(state) + when + "\n" + (fix.title || "")
     }
+    // Open loose items, their fixes counted too; one accepted and shown only
+    // for the open fix under it isn't.
+    readonly property int looseOpen: {
+        let n = 0
+        for (const l of loose)
+            for (const i of [l].concat(l.fixes || [])) if (i.state !== "done") ++n
+        return n
+    }
+    // An item's fixes as rows, each with the lines drawn beside it: its depth
+    // (a loose item's fix of a fix hangs under that one; past three deep they
+    // share an indent), whether another fix follows at its depth (`more`),
+    // the shallower depths whose line runs on past it (`through`), and
+    // whether a fix hangs under it (`child`).
+    function fixRows(fixes) {
+        const list = fixes || []
+        const depths = list.map(f => Math.min(3, f.depth || 1))
+        const goesOn = (i, depth) => {
+            for (let j = i + 1; j < depths.length; ++j) if (depths[j] <= depth) return depths[j] === depth
+            return false
+        }
+        return list.map((f, i) => {
+            const through = []
+            for (let k = 1; k < depths[i]; ++k) if (goesOn(i, k)) through.push(k)
+            return { fix: f, depth: depths[i], more: goesOn(i, depths[i]), through: through,
+                     child: i + 1 < depths.length && depths[i + 1] > depths[i] }
+        })
+    }
+    // A fix's status in its row: a loose one hangs under what it fixes, so
+    // "Draft · fix for <its title>" is just "Draft" there.
+    function fixStatus(fix) {
+        const s = String(fix.status || "")
+        return fix.depth && fix.state === "draft" ? s.split(" · ")[0] : s
+    }
+    function looseFixTip(fix) {
+        const owner = itemById(fix.fix_of)
+        return qsTr("Fix for %1 · %2").arg(owner ? owner.title : fix.fix_of).arg(fixStatus(fix)) + "\n" + (fix.title || "")
+    }
     // Drafts on a track (phases or fixes): its Mark ready marks them all.
     function trackHasDrafts(t) {
         for (const s of (t && t.stations) || []) {
@@ -480,20 +619,51 @@ Rectangle {
     // A fix marked ready moves up to run next (cortlandd's queue::placeFix):
     // say where it went, since nothing else on the track shows the move.
     function markReady(id) {
-        act("queue_ready", id, {}, (res) => {
+        changeReady(id, "ready", (res) => {
             const moved = (res && res.moved) || []
             if (moved.length === 0) return
             const m = moved[moved.length - 1]
             say(qsTr("Fix for %1 runs next, before %2").arg(stationName(m.fix_of)).arg(stationName(m.before)), false)
-        })
+        }, (err) => say(err || qsTr("That didn't work."), true))
     }
     // Move to draft (cortlandd's queue_unready): a hold on a ready item that
     // hasn't started. cortlandd decides against the item and the runner as
     // they are now, so a stale panel's tap is refused with why (its launch
     // won, say), and the item is left as it is.
     function moveToDraft(id) {
-        act("queue_unready", id, {}, () => say(qsTr("%1 is a draft again: it waits until you mark it ready.").arg(id), false),
+        changeReady(id, "draft", () => say(qsTr("%1 is a draft again: it waits until you mark it ready.").arg(id), false),
             (err) => say(qsTr("Couldn't move %1 to draft: %2").arg(id).arg(err || qsTr("it changed meanwhile")), true))
+    }
+    // Mark ready and Move to draft at work, by item or stack: {what}. The
+    // buttons say so from the click until the panel shows what cortlandd
+    // made of it; the item itself shows only what cortlandd says it is.
+    property var readying: ({})
+    function changeReady(id, what, then, failed) {
+        if (readying[id] && readying[id].what === what) return  // its buttons say so, disabled
+        const work = { what: what }
+        const over = () => { if (readying[id] === work) readying = withKey(readying, id, null) }
+        readying = withKey(readying, id, work)
+        say("", false)
+        qm.request({ action: what === "ready" ? "queue_ready" : "queue_unready", id: id }, (ok, res, unanswered) => {
+            const err = ok || res === undefined || res === null ? "" : String(res)
+            if (!ok && !unanswered) { over(); failed(err); return }
+            if (ok) then(res)
+            qm.whenCurrent(() => {
+                over()
+                if (ok) return
+                // No answer came: the queue, asked again, says if it was done.
+                const t = tracks.find(x => x.stack === id), it = itemById(id)
+                if (t ? trackHasDrafts(t) : !it || it.state !== what) failed(err)
+            })
+        })
+    }
+    // Whether `item`'s Mark ready or Move to draft is at work, its track's
+    // Mark ready included: over as soon as the item shows the new state.
+    function readyBusy(item) {
+        if (!item || !item.id) return false
+        const own = (readying[item.id] || {}).what
+        if (item.state === "draft") return own === "ready" || !!(item.stack && readying[item.stack])
+        return item.state === "ready" && own === "draft"
     }
     // "phase 2", or "the fix for phase 1", by its place on its track.
     function stationName(id) {
@@ -718,13 +888,13 @@ Rectangle {
         })
     }
     // `drafted`: the item whose agent-drafted answer this is (Ask an agent),
-    // logged in its answers as yours, drafted by the agent.
-    function qmMessage(pane, text, then, drafted) {
+    // logged in its answers as yours, drafted by the agent (`draftedBy`).
+    function qmMessage(pane, text, then, drafted, draftedBy) {
         qm.message(pane, text, (ok, res) => {
             if (!ok) { view.say(String(res), true); return }
             view.say(qsTr("Sent to the worker."), false)
             if (then) then(res)
-        }, drafted || "")
+        }, drafted || "", draftedBy || "")
     }
     // "Set up checks →": the repository's verify.toml (a starter when it has
     // none), in the editor.
@@ -757,7 +927,7 @@ Rectangle {
         }
         list.splice(to, 0, moving)
         let ids = []
-        for (const u of list) ids = ids.concat(u.stack ? u.items : [u.item])
+        for (const u of list) ids = ids.concat(u.items || [u.item])
         qm.reorder(ids, (ok, res) => { if (!ok) view.say(String(res), true) })
     }
 
@@ -772,7 +942,7 @@ Rectangle {
     // cancelled. Put the Text in an Item and the handler on the Item.
     component Tap: TapHandler {
         gesturePolicy: TapHandler.ReleaseWithinBounds
-        onPressedChanged: if (pressed) view.activated()
+        onPressedChanged: view.press(pressed)
     }
     // Mark ready on a draft in the tracks list (a station, a fix, a loose
     // item), so you can switch drafts on without opening each drawer. Start
@@ -787,7 +957,9 @@ Rectangle {
         qv: view
         shown: item.state === "draft" || hold
         size: 24
-        text: hold ? qsTr("Move to draft") : qsTr("Mark ready")
+        pending: view.readyBusy(item)
+        reserveText: hold ? qsTr("Move to draft") : qsTr("Mark ready")
+        text: pending ? (hold ? qsTr("Moving\u2026") : qsTr("Marking\u2026")) : reserveText
         onClicked: hold ? view.moveToDraft(item.id) : view.markReady(item.id)
         ToolTip.visible: hovered
         ToolTip.delay: 600
@@ -1015,6 +1187,66 @@ Rectangle {
         }
     }
 
+    // The dashed lines beside a fix's row (one of fixRows): its own corner
+    // from the line down its owner's dot, and the lines that run on past it
+    // or start at its dot for a fix under it, so a fix always connects up.
+    component FixLines: Item {
+        id: lines
+        property var row: ({ depth: 1, more: false, through: [], child: false })
+        property real x0: 0      // the first depth's line: its owner's dot's middle
+        property real step: 22   // from one depth to the next
+        property real dotY: 0    // the middle of this row's dot
+        property real dotR: 6    // room left around the dot
+        property real lead: 0    // how far above the row its line starts
+        function lineX(depth) { return x0 + (depth - 1) * step - 0.75 }
+        Repeater {
+            model: {
+                const out = lines.row.through.map(d => ({ x: lines.lineX(d), from: 0, to: lines.height }))
+                if (lines.row.more) out.push({ x: lines.lineX(lines.row.depth), from: -lines.lead, to: lines.height })
+                if (lines.row.child)
+                    out.push({ x: lines.lineX(lines.row.depth + 1), from: lines.dotY + lines.dotR, to: lines.height })
+                return out
+            }
+            delegate: DashLine { required property var modelData; x: modelData.x; y: modelData.from; height: modelData.to - modelData.from }
+        }
+        Shape {
+            id: corner
+            objectName: "queueFixCorner"
+            // With a line running on, only the turn off it.
+            readonly property real from: lines.row.more ? lines.dotY - 9 : -lines.lead
+            x: lines.lineX(lines.row.depth)
+            y: from
+            width: lines.step - lines.dotR
+            height: lines.dotY - from + 0.75
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeColor: view.cMuted
+                strokeWidth: 1.5
+                fillColor: "transparent"
+                strokeStyle: ShapePath.DashLine
+                dashPattern: [2, 2]
+                startX: 0.75; startY: 0
+                PathLine { x: 0.75; y: Math.max(0, corner.height - 9.75) }
+                PathArc { x: 9.75; y: corner.height - 0.75; radiusX: 9; radiusY: 9; direction: PathArc.Counterclockwise }
+                PathLine { x: corner.width; y: corner.height - 0.75 }
+            }
+        }
+    }
+    component DashLine: Shape {
+        id: dash
+        width: 1.5
+        preferredRendererType: Shape.CurveRenderer
+        ShapePath {
+            strokeColor: view.cMuted
+            strokeWidth: 1.5
+            fillColor: "transparent"
+            strokeStyle: ShapePath.DashLine
+            dashPattern: [2, 2]
+            startX: 0.75; startY: 0
+            PathLine { x: 0.75; y: dash.height }
+        }
+    }
+
     // --- layout --------------------------------------------------------------------------------------
     readonly property real drawerWidth: narrow ? width : Math.min(440, Math.max(380, width * 0.3))
 
@@ -1126,6 +1358,7 @@ Rectangle {
             // empty queue it sits under the empty message), files that couldn't be read
             // or adopted, or why there's nothing to show at all.
             Column {
+                id: notesCol
                 width: parent.width
                 spacing: view.px(8)
                 readonly property bool showPaused: view.hasItems && !view.runnerOn
@@ -1234,6 +1467,7 @@ Rectangle {
                     }
                 }
                 Text {
+                    id: noticeLine
                     width: parent.width
                     visible: parent.showNotice
                     text: view.notice
@@ -1668,7 +1902,9 @@ Rectangle {
                                                 QueueButton {
                                                     objectName: "queueStackHeldReady:" + draftRow.modelData.id
                                                     qv: view
-                                                    text: qsTr("Mark ready"); primary: true; size: 32
+                                                    pending: view.readyBusy({ id: draftRow.modelData.id, stack: card.n.id, state: "draft" })
+                                                    reserveText: qsTr("Mark ready")
+                                                    text: pending ? qsTr("Marking\u2026") : reserveText; primary: true; size: 32
                                                     onClicked: view.markReady(draftRow.modelData.id)
                                                 }
                                                 QueueButton {
@@ -1727,15 +1963,14 @@ Rectangle {
                                                      : (opened || (!!view.status.gh && !r.pr_waits)))
                                         readonly property var r: card.n.ready || ({})
                                         readonly property bool opened: nx ? nx.action === "view_pr" : (!!r.pr_url && !!r.pr_current)
-                                        readonly property bool busy: view.openingPr === card.n.id
-                                        enabled: !busy && (!nx || !!nx.enabled)
-                                        text: busy ? (nx && nx.action !== "open_pr" ? qsTr("Working\u2026") : qsTr("Opening PR\u2026"))
-                                              : nx ? nx.label
+                                        readonly property bool unsure: view.prPhase(card.n.id) === "unsure"
+                                        enabled: !view.prBusy(card.n.id) && (unsure || !nx || !!nx.enabled)
+                                        text: view.prLabel(card.n.id, nx ? nx.label
                                               : opened ? qsTr("View PR")
-                                              : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR")
+                                              : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR"))
                                         primary: !opened; size: 32
-                                        onClicked: nx ? view.runNext(card.n.id, nx)
-                                                      : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id)
+                                        onClicked: nx || unsure ? view.runNext(card.n.id, nx)
+                                                      : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
                                     }
                                     // After a preview: what's on origin, and the push
                                     // that goes only if it's still there.
@@ -1743,14 +1978,15 @@ Rectangle {
                                         objectName: "queueStackPushAnyway:" + card.n.id
                                         qv: view
                                         visible: !!view.confirmPush && view.confirmPush.stack === card.n.id
-                                        enabled: view.openingPr !== card.n.id
-                                        text: qsTr("Push to PR"); primary: true; size: 32
-                                        onClicked: view.openStackPr(card.n.id, view.confirmPush.expect)
+                                        enabled: !view.prBusy(card.n.id)
+                                        text: view.prLabel(card.n.id, qsTr("Push to PR")); primary: true; size: 32
+                                        onClicked: view.openStackPr(card.n.id, view.confirmPush.expect, true)
                                     }
                                     QueueButton {
                                         objectName: "queueStackPushCancel:" + card.n.id
                                         qv: view
                                         visible: !!view.confirmPush && view.confirmPush.stack === card.n.id
+                                        enabled: !view.prBusy(card.n.id)
                                         text: qsTr("Cancel"); size: 32
                                         onClicked: view.confirmPush = null
                                     }
@@ -1803,6 +2039,20 @@ Rectangle {
                                         text: qsTr("Retry"); primary: true; fill: view.cBlocked; size: 32
                                         onClicked: view.act("queue_retry", card.n.id)
                                     }
+                                }
+                                // Why its PR button did nothing, or isn't there.
+                                Text {
+                                    objectName: "queueStackPrProblem:" + card.n.id
+                                    readonly property var r: card.n.ready || ({})
+                                    readonly property bool noGh: !card.n.next && view.status.gh === false && !r.pr_waits
+                                                                 && !(r.pr_url && r.pr_current)
+                                    width: parent.width
+                                    visible: card.n.role === "stack_ready" && text.length > 0
+                                    text: view.prProblem(card.n.id, card.n.next)
+                                          || (noGh ? qsTr("Open PR needs the GitHub CLI (gh) on cortlandd's PATH") : "")
+                                    color: noGh && !view.prProblem(card.n.id, null) ? view.cBlocked : view.cDanger
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: view.px(12)
                                 }
                             }
                         }
@@ -1894,7 +2144,9 @@ Rectangle {
                                         qv: view
                                         shown: view.trackHasDrafts(track.t)
                                         size: 26
-                                        text: qsTr("Mark track ready")
+                                        pending: !!view.readying[track.t.stack]
+                                        reserveText: qsTr("Mark track ready")
+                                        text: pending ? qsTr("Marking\u2026") : reserveText
                                         onClicked: view.markReady(track.t.stack)
                                         ToolTip.visible: hovered
                                         ToolTip.delay: 600
@@ -1946,7 +2198,8 @@ Rectangle {
                             }
                         }
                     }
-                    // Loose items: their own row, each its own station.
+                    // Loose items: their own row, each its own station with
+                    // its fixes under it.
                     Item {
                         id: looseTrack
                         visible: view.loose.length > 0
@@ -1973,7 +2226,8 @@ Rectangle {
                                     ToolTip.text: view.termTip("item") + "\n" + qsTr("Loose items aren't part of a stack.")
                                 }
                                 Text {
-                                    text: qsTr("%1 open").arg(view.loose.length)
+                                    objectName: "queueLooseCount"
+                                    text: qsTr("%1 open").arg(view.looseOpen)
                                     color: view.cSub
                                     font.pixelSize: view.px(12)
                                 }
@@ -2020,13 +2274,22 @@ Rectangle {
                                                 // Rows wrap: the first item on a later row, or left
                                                 // of the pointer's middle on its row, is where it lands.
                                                 const xMid = looseStation.x + looseStation.width / 2 + translation.x
-                                                const yMid = looseStation.y + looseStation.height / 2 + translation.y
+                                                // By the item itself, not the fixes under it, and by
+                                                // how tall the row is, not each item on it: one with
+                                                // fixes is much taller than its neighbours.
+                                                const yMid = looseStation.y + Math.min(looseStation.height / 2, view.px(40))
+                                                             + translation.y
+                                                const bottoms = {}
+                                                for (let i = 0; i < looseRepeater.count; ++i) {
+                                                    const it = looseRepeater.itemAt(i)
+                                                    if (it) bottoms[it.y] = Math.max(bottoms[it.y] || 0, it.y + it.height)
+                                                }
                                                 let to = looseRepeater.count
                                                 for (let i = 0; i < looseRepeater.count; ++i) {
                                                     const it = looseRepeater.itemAt(i)
                                                     if (!it) continue
                                                     if (yMid < it.y
-                                                        || (yMid < it.y + it.height && xMid < it.x + it.width / 2)) { to = i; break }
+                                                        || (yMid < bottoms[it.y] && xMid < it.x + it.width / 2)) { to = i; break }
                                                 }
                                                 looseRow.dropIndex = to
                                             }
@@ -2039,7 +2302,7 @@ Rectangle {
                 }
 
                 // Narrow: one line per stack (title, dots, n/m), then a line
-                // per loose item. Drag a line to reorder.
+                // per loose item, its fixes under it. Drag a line to reorder.
                 Column {
                     id: narrowTracks
                     visible: view.narrow
@@ -2082,7 +2345,9 @@ Rectangle {
                             // What Mark ready (or the edge) takes on the right.
                             readonly property real rightReserve: trackReady.visible ? trackReady.width + view.px(12) : view.px(4)
                             width: narrowTracks.width
+                            objectName: isStack ? "" : "queueLooseLine:" + r.t.id
                             height: head.height + (phases.visible ? phases.height : 0)
+                                    + (looseFixes.visible ? looseFixes.height : 0)
                             z: lineDrag.active ? 10 : 0
                             transform: Translate { y: lineDrag.active ? lineDrag.translation.y : 0 }
                             Rectangle { width: parent.width; height: 1; color: view.cLine }
@@ -2262,12 +2527,20 @@ Rectangle {
                                         anchors.right: parent.right
                                         anchors.rightMargin: view.px(4)
                                         y: line.lowMid - height / 2
-                                        text: qsTr("Mark ready")
+                                        pending: line.isStack && !!view.readying[line.r.t.stack]
+                                        reserveText: qsTr("Mark ready")
+                                        text: pending ? qsTr("Marking\u2026") : reserveText
                                         onClicked: view.markReady(line.r.t.stack)
                                         ToolTip.visible: hovered
                                         ToolTip.delay: 600
                                         ToolTip.text: qsTr("Mark every draft on this track ready (Start runner starts them)")
                                     }
+                                }
+                                DashLine {  // from its dot down to its first fix
+                                    visible: looseFixes.visible
+                                    x: looseDot.width / 2 - 0.75
+                                    y: head.height / 2 + looseDot.height / 2
+                                    height: head.height - y
                                 }
                                 // A loose item: its dot, title and status, and Mark ready on a draft.
                                 Row {
@@ -2280,6 +2553,7 @@ Rectangle {
                                     // leaves the title up to half, and elides in the rest.
                                     readonly property real textWidth: Math.max(0, width - view.px(30) - readyWidth)
                                     Dot {
+                                        id: looseDot
                                         anchors.verticalCenter: parent.verticalCenter
                                         role: line.isStack ? "waiting" : line.r.t.role
                                         kind: line.isStack ? "ring" : line.r.t.dot
@@ -2348,6 +2622,33 @@ Rectangle {
                                             if (it && yMid < it.y + it.height / 2) { to = i; break }
                                         }
                                         narrowTracks.dropIndex = to
+                                    }
+                                }
+                            }
+                            // A loose item's fixes, always shown: there's one
+                            // place to find each.
+                            Column {
+                                id: looseFixes
+                                visible: !line.isStack && (line.r.t.fixes || []).length > 0
+                                y: head.height
+                                width: parent.width
+                                bottomPadding: view.px(4)
+                                Repeater {
+                                    model: line.isStack ? [] : view.fixRows(line.r.t.fixes)
+                                    delegate: PhaseRow {
+                                        id: looseFix
+                                        required property var modelData
+                                        item: modelData.fix
+                                        looseRow: modelData
+                                        indent: looseDot.width / 2 + modelData.depth * looseLines.step - dotWidth / 2
+                                        FixLines {
+                                            id: looseLines
+                                            row: looseFix.modelData
+                                            height: parent.height
+                                            x0: looseDot.width / 2
+                                            step: view.px(18)
+                                            dotY: height / 2
+                                        }
                                     }
                                 }
                             }
@@ -2951,44 +3252,82 @@ Rectangle {
                 HoverHandler { cursorShape: station.item.id ? Qt.PointingHandCursor : Qt.ArrowCursor }
                 Tap { enabled: !!station.item.id; onTapped: view.select(station.item.id) }
             }
-            Repeater {
-                model: station.item.fixes || []
-                delegate: Row {
-                    required property var modelData
-                    x: 10
-                    spacing: 8
-                    Spur {}
-                    Column {
-                        topPadding: 6
-                        spacing: 2
-                        Row {
-                            spacing: 6
-                            Dot {
-                                anchors.verticalCenter: parent.verticalCenter
-                                role: modelData.role
-                                kind: modelData.dot
-                                scaleBy: 0.7
-                                width: 11; height: 11
+            Column {
+                visible: (station.item.fixes || []).length > 0
+                width: parent.width
+                Repeater {
+                    model: view.fixRows(station.item.fixes)
+                    delegate: Item {
+                        id: fixRow
+                        required property var modelData
+                        required property int index
+                        readonly property var fix: modelData.fix
+                        objectName: "queueFix:" + fix.id
+                        width: parent.width
+                        height: fixCol.y + fixCol.implicitHeight + view.px(8)
+                        FixLines {
+                            id: fixLines
+                            row: fixRow.modelData
+                            height: parent.height
+                            x0: 11  // the station's dot's middle
+                            dotY: fixCol.y + fixTitle.firstLineHeight / 2
+                            dotR: 7
+                            lead: fixRow.index === 0 ? stationCol.spacing - 3 : 0
+                        }
+                        Dot {
+                            id: fixDot
+                            x: fixLines.x0 + fixRow.modelData.depth * fixLines.step - width / 2
+                            y: fixLines.dotY - height / 2
+                            role: fixRow.fix.role
+                            kind: fixRow.fix.dot
+                            strong: fixRow.fix.state === "ready" && !fixRow.fix.waiting
+                            scaleBy: 0.7
+                            Rectangle {  // selected
+                                anchors.centerIn: parent
+                                width: 20; height: 20; radius: 10
+                                color: "transparent"
+                                border.width: 2
+                                border.color: appTheme.accent
+                                visible: view.selected === fixRow.fix.id
                             }
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            Tap { onTapped: view.select(fixRow.fix.id) }
+                        }
+                        Column {
+                            id: fixCol
+                            x: fixDot.x + fixDot.width + 3
+                            y: 6
+                            width: parent.width - x - 4
+                            spacing: 2
                             Text {
-                                width: Math.min(implicitWidth, station.width - 46)
+                                id: fixTitle
+                                readonly property real firstLineHeight: lineCount > 0 ? implicitHeight / lineCount : implicitHeight
+                                width: parent.width
                                 wrapMode: Text.WordWrap
-                                maximumLineCount: 2
+                                maximumLineCount: 3
                                 elide: Text.ElideRight
-                                text: modelData.title
+                                text: fixRow.fix.title || fixRow.fix.id
                                 color: view.cText
                                 font.pixelSize: view.px(12)
                                 font.weight: Font.Medium
                             }
+                            Text {
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                                text: view.fixStatus(fixRow.fix)
+                                textFormat: Text.PlainText
+                                color: view.tone(fixRow.fix.role)
+                                font.pixelSize: view.px(11)
+                            }
+                            ReadyButton { item: fixRow.fix }
+                            HoverHandler { id: fixHover; cursorShape: Qt.PointingHandCursor }
+                            Tap { onTapped: view.select(fixRow.fix.id) }
                         }
-                        Text {
-                            text: modelData.status
-                            color: view.cSub
-                            font.pixelSize: view.px(11)
-                        }
-                        ReadyButton { item: modelData }
-                        HoverHandler { cursorShape: Qt.PointingHandCursor }
-                        Tap { onTapped: view.select(modelData.id) }
+                        ToolTip.visible: fixHover.hovered && !!fixRow.fix.depth
+                        ToolTip.delay: 600
+                        ToolTip.text: fixRow.fix.depth ? view.looseFixTip(fixRow.fix) : ""
                     }
                 }
             }
@@ -2997,15 +3336,20 @@ Rectangle {
 
     // An expanded compact track's row (QueueView's narrow tracks): a phase,
     // or a fix (`fixOf`, the phase it fixes) on a spur under its phase; its
-    // dot, title and status, and Mark ready on a draft. A tap opens it.
+    // dot, title and status, and Mark ready on a draft. A tap opens it. Also
+    // a loose item's fix (`looseRow`, one of fixRows; its lines are drawn
+    // around it), whose title may take a second line.
     component PhaseRow: Item {
         id: pr
         property var item: ({})
         property int fixOf: 0
+        property var looseRow: null
+        readonly property bool isFix: fixOf > 0 || looseRow !== null
+        readonly property alias dotWidth: prDot.width
         property real indent: 0
         objectName: "queueTrackRow:" + (item.id || "")
         width: parent ? parent.width : 0
-        height: view.px(30)
+        height: Math.max(view.px(30), looseRow !== null ? prTitle.implicitHeight + view.px(8) : 0)
         Rectangle {
             anchors.fill: parent
             visible: prHover.hovered || view.selected === pr.item.id
@@ -3023,17 +3367,20 @@ Rectangle {
             role: pr.item.role || "waiting"
             kind: pr.item.dot || "ring"
             strong: pr.item.state === "ready" && !pr.item.waiting
-            scaleBy: pr.fixOf > 0 ? 0.55 : 0.7
+            scaleBy: pr.isFix ? 0.55 : 0.7
         }
         Text {
+            id: prTitle
             x: prDot.x + prDot.width + view.px(6)
             anchors.verticalCenter: parent.verticalCenter
             width: Math.max(0, prStatus.x - x - view.px(8))
-            text: pr.fixOf > 0 ? (pr.item.title || "") : (pr.item.label || pr.item.title || "")
+            text: pr.isFix ? (pr.item.title || "") : (pr.item.label || pr.item.title || "")
+            wrapMode: pr.looseRow !== null ? Text.WordWrap : Text.NoWrap
+            maximumLineCount: pr.looseRow !== null ? 2 : 1
             elide: Text.ElideRight
             color: view.cText
             font.pixelSize: view.px(12)
-            font.weight: pr.fixOf > 0 ? Font.Normal : Font.Medium
+            font.weight: pr.isFix ? Font.Normal : Font.Medium
         }
         Text {
             id: prStatus
@@ -3053,9 +3400,36 @@ Rectangle {
         }
         HoverHandler { id: prHover; cursorShape: Qt.PointingHandCursor }
         Tap { onTapped: view.select(pr.item.id) }
-        ToolTip.visible: prHover.hovered && pr.fixOf > 0
+        ToolTip.visible: prHover.hovered && pr.isFix
         ToolTip.delay: 300
-        ToolTip.text: pr.fixOf > 0 ? view.fixTip(pr.fixOf, pr.item) : ""
+        ToolTip.text: pr.fixOf > 0 ? view.fixTip(pr.fixOf, pr.item) : pr.looseRow !== null ? view.looseFixTip(pr.item) : ""
+    }
+
+    // What an action said, when its line at the top is scrolled out of sight:
+    // at the bottom, so a button further down never seems to do nothing. A
+    // tap puts it away.
+    Rectangle {
+        objectName: "queueNoticeFloat"
+        visible: notesCol.showNotice && mainFlick.contentY > mainCol.y + notesCol.y + noticeLine.y
+        x: mainCol.x
+        width: mainCol.width
+        height: floatText.implicitHeight + 2 * view.px(11)
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: view.px(12)
+        radius: view.px(10)
+        color: view.cNote
+        border.width: 1
+        border.color: view.noticeIsError ? view.cDanger : view.cBorder
+        Text {
+            id: floatText
+            x: view.px(12); y: view.px(11)
+            width: parent.width - 2 * x
+            text: view.notice
+            color: view.noticeIsError ? view.cDanger : view.cText
+            wrapMode: Text.WordWrap
+            font.pixelSize: view.px(12)
+        }
+        Tap { onTapped: view.say("", false) }
     }
 
     // --- the detail drawer -----------------------------------------------------------------------------

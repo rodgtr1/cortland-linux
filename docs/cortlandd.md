@@ -716,11 +716,20 @@ frames (`kProtocolVersion` remains `2`):
      that agent is at its prompt (`done`, or `ready` from a hook with no
      permission prompt or menu on screen: typed text would answer one), no
      one typed there in the last 1.5 s, and its input box holds nothing
-     unsent. The last is `DaemonSession::inputDraft`, from the keys
-     `handleInput` and `pane_send_text`/`pane_run`/`pane_send_key` pass on
-     (`agentmail::inputLeavesDraft`: text leaves a draft; Enter, Ctrl-C and
-     Ctrl-U clear it), kept across `--takeover`. Cortland's own paste sets
-     it too, until the agent takes the message.
+     unsent. The last is `DaemonSession::inputBox` (`agentmail::InputBox`),
+     told from the keys `handleInput` and `pane_send_text`/`pane_run`/
+     `pane_send_key` pass on; Cortland never reads the box itself. Text leaves
+     a draft. Enter clears it, and so do Ctrl-C (unless the agent is working,
+     when it stops the turn and leaves the box), Ctrl-U on a single line, and
+     deleting as many characters as were typed. Keys whose effect isn't
+     certain (a cursor move, a completion, a word deleted, Escape) leave it a
+     draft, so it can stand over a box that looks empty. Keys pressed at a
+     permission prompt or menu are the prompt's, and what the window's
+     terminal sends by itself (focus and mouse reports, replies to queries)
+     is neither text nor typing. Both key encodings count (legacy, and the
+     kitty protocol's `CSI … u`). Whether there's a draft is kept across
+     `--takeover`. Cortland's own paste sets it too, until the agent takes
+     the message.
      The envelope goes as one write, inside bracketed paste when the agent
      turned it on, so none of its newlines submits early. While the agent
      works it waits: it goes when the turn ends.
@@ -734,9 +743,16 @@ frames (`kProtocolVersion` remains `2`):
   Nothing is retried. A paste never pressed or an Enter never confirmed may
   sit in the box, so the pane goes on holding a draft (no more mail goes
   until someone presses Enter or Ctrl-C there, or says it's empty from the
-  Queue; a key pressed there meanwhile already settled it), and mail tied to a queue item (a lead's question, an answer,
+  Queue; a key pressed there meanwhile already settled it). The agent starting
+  a turn later doesn't settle it: something else may have started that turn.
+  Mail tied to a queue item (a lead's question, an answer,
   feedback, a proposal's notice) marks the item `unsent` with the pane and
-  why: a Needs you card in Queue, with Go to pane. A question that can't go
+  why: a Needs you card in Queue, with Go to pane. Mail never typed that waits
+  20 s on the person marks it too, as `held` rather than `unconfirmed`
+  (`unsent_stage`); that note goes by itself once the mail waits only on the
+  agent, or is typed. `queue_unsent_clear` says the box is empty: refused when
+  text may have come in since the person looked (`look`, `seen`), saved before
+  any mail goes, and never applied to a message being typed. A question that can't go
   (waiting 20 s on the person's draft, typing or prompt, or unconfirmed)
   falls back to the person at once, so its lead never answers a stale copy;
   one settled while it waits is never typed. Mail waiting on the agent
