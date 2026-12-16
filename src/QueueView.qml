@@ -1115,10 +1115,12 @@ Rectangle {
         // Its handlers on an Item around the Text (as every tappable text here).
         Item {
             objectName: "queueSetUpChecks"
-            width: setUpText.implicitWidth
+            width: Math.min(setUpText.implicitWidth, parent.width)
             height: setUpText.implicitHeight
             Text {
                 id: setUpText
+                width: parent.width
+                wrapMode: Text.Wrap
                 text: qsTr("Set up checks →")
                 color: setUpHover.hovered ? appTheme.foreground : view.cRunning
                 font.pixelSize: view.px(12)
@@ -1367,29 +1369,35 @@ Rectangle {
                     id: narrowHead
                     visible: view.narrow
                     width: parent.width
-                    height: narrowRunner.height
-                    // Too narrow for "Pause runner" beside + Add: "Pause"
-                    // (the glyph and tooltip say the rest).
-                    readonly property bool tight: fullRunner.width + view.px(60) + view.px(10) + narrowAdd.width > width
-                    TextMetrics {
-                        id: fullRunner
-                        font.pixelSize: view.px(13)
-                        text: view.runnerOn ? qsTr("Pause runner") : qsTr("Start runner")
-                    }
+                    height: stacked ? narrowAdd.y + narrowAdd.height : narrowRunner.height
+                    // The runner's label is the long one where it fits beside
+                    // + Add, else "Pause" (the glyph and tooltip say the
+                    // rest). Where not even that fits, + Add goes below, and
+                    // the runner has the row.
+                    readonly property string longLabel: view.runnerOn ? qsTr("Pause runner") : qsTr("Start runner")
+                    readonly property string shortLabel: view.runnerOn ? qsTr("Pause") : qsTr("Start")
+                    readonly property real longWidth: narrowRunner.chrome + Math.ceil(longMetrics.advanceWidth)
+                    readonly property real shortWidth: narrowRunner.chrome + Math.ceil(shortMetrics.advanceWidth)
+                    readonly property real besideAdd: width - narrowAdd.width - view.px(6)
+                    readonly property bool stacked: shortWidth > besideAdd
+                    TextMetrics { id: longMetrics; font: narrowRunner.labelFont; text: narrowHead.longLabel }
+                    TextMetrics { id: shortMetrics; font: narrowRunner.labelFont; text: narrowHead.shortLabel }
                     RunnerPill {
                         id: narrowRunner
                         objectName: "queueNarrowRunner"
-                        anchors.left: parent.left
-                        text: narrowHead.tight ? (view.runnerOn ? qsTr("Pause") : qsTr("Start"))
-                                               : (view.runnerOn ? qsTr("Pause runner") : qsTr("Start runner"))
+                        anchors.verticalCenter: undefined
+                        maxWidth: narrowHead.width
+                        text: narrowHead.longWidth <= (narrowHead.stacked ? narrowHead.width : narrowHead.besideAdd)
+                              ? narrowHead.longLabel : narrowHead.shortLabel
                     }
                     QueueButton {
                         id: narrowAdd
                         objectName: "queueNarrowAdd"
                         qv: view
                         size: 34
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
+                        maxWidth: narrowHead.width
+                        x: narrowHead.stacked ? 0 : narrowHead.width - width
+                        y: narrowHead.stacked ? narrowRunner.height + view.px(8) : 0
                         text: qsTr("+ Add")
                         onClicked: view.addItem()
                     }
@@ -1582,6 +1590,7 @@ Rectangle {
                         // Letter spacing isn't in a Text's width: measure the title's ink.
                         x: needsTitleMetrics.advanceWidth + view.px(12)
                         width: Math.max(0, parent.width - x)
+                        visible: width > view.px(16)  // none left beside the title
                         anchors.verticalCenter: parent.verticalCenter
                         horizontalAlignment: Text.AlignRight
                         elide: Text.ElideRight
@@ -2381,6 +2390,8 @@ Rectangle {
                     width: parent.width
                     property int dragIndex: -1
                     property int dropIndex: -1
+                    // How far a fix's row sits in from what it fixes.
+                    readonly property real fixStep: Math.max(16, Math.min(view.px(18), width / 12))
                     // Stacks then loose items, each a row: {kind, key, data}.
                     readonly property var rows: {
                         const out = []
@@ -2404,22 +2415,54 @@ Rectangle {
                             // ticks hang below on spurs, so a track with fixes
                             // is a little taller.
                             readonly property real mid: view.px(20)
+                            // A station's width in the dots: its dot and the line on to
+                            // the next, or its fixes, which wrap in `room` when given.
+                            readonly property real dotSize: 22 * 0.7
+                            readonly property real tickSize: 22 * 0.5
+                            readonly property real ticksX: dotSize / 2 - 0.75 + 14 * 0.8
+                            function ticksWidth(n, room) {
+                                const gap = view.px(2)
+                                const fit = room > 0 ? Math.max(1, Math.floor((room - ticksX - view.px(3) + gap) / (tickSize + gap))) : n
+                                const across = Math.min(n, fit)
+                                return across * (tickSize + gap) - gap
+                            }
+                            function stationWidth(i, room) {
+                                const st = r.t.stations, n = (st[i].fixes || []).length
+                                return Math.max(dotSize + (i < st.length - 1 ? view.px(8) : 0),
+                                                n > 0 ? ticksX + ticksWidth(n, room) + view.px(3) : 0)
+                            }
+                            readonly property real dotsWidth: {
+                                let w = 0
+                                if (isStack) for (let i = 0; i < r.t.stations.length; ++i) w += stationWidth(i, 0)
+                                return w
+                            }
                             // Too narrow for the title beside the dots, count
                             // and Mark ready: the title gets its own line and
                             // the rest moves to a second one below it.
                             readonly property real besideWidth: isStack
-                                ? dots.width + view.px(8) + count.implicitWidth
+                                ? dotsWidth + view.px(8) + count.implicitWidth
                                   + (trackReady.visible ? view.px(8) + trackReady.width + view.px(4) : view.px(4))
                                 : 0
                             readonly property bool tight: isStack
                                 && width - view.px(18) - besideWidth - view.px(8) < view.px(110)
                             readonly property real lowMid: tight ? mid + view.px(28) : mid
-                            // Tight, and the dots alone fill the second line (a
-                            // track with many fixes): the count and Mark ready
-                            // sit beside the title instead of over the dots.
-                            readonly property bool packed: tight
-                                && chevron.width + dots.width + view.px(8) + count.implicitWidth + view.px(8) + rightReserve > width
-                            readonly property real sideMid: packed ? mid : lowMid
+                            // Tight, and the dots leave no room on the second line (a
+                            // track with many fixes): the count and Mark ready sit
+                            // beside the title where that leaves it readable.
+                            readonly property bool crowded: tight
+                                && view.px(18) + dotsWidth + view.px(8) + count.implicitWidth + view.px(8) + rightReserve > width
+                            readonly property bool packed: crowded
+                                && width - view.px(18) - view.px(8) - count.implicitWidth - rightReserve >= view.px(110)
+                            // Else they go below the dots, the count on a line above
+                            // Mark ready where even those two don't fit on one.
+                            readonly property bool footed: crowded && !packed
+                            readonly property bool footSplit: footed && trackReady.visible
+                                && view.px(18) + count.implicitWidth + view.px(8) + rightReserve > width
+                            readonly property real dotsBottom: dots.y + dots.height
+                            readonly property real countMid: packed ? mid : !footed ? lowMid
+                                : dotsBottom + view.px(8) + (trackReady.visible && !footSplit ? trackReady.height : count.height) / 2
+                            readonly property real readyMid: footSplit ? countMid + count.height / 2 + view.px(6) + trackReady.height / 2
+                                                                       : countMid
                             // What Mark ready (or the edge) takes on the right.
                             readonly property real rightReserve: trackReady.visible ? trackReady.width + view.px(12) : view.px(4)
                             width: narrowTracks.width
@@ -2436,7 +2479,13 @@ Rectangle {
                             Item {
                                 id: head
                                 width: parent.width
-                                height: view.px(!line.isStack ? 38 : line.hasFixes ? 48 : 40) + (line.tight ? view.px(28) : 0)
+                                // Grows with what wraps: a loose item's title, a track's dots.
+                                height: !line.isStack ? Math.max(view.px(38), looseRow.height + (looseRow.tight ? view.px(16) : 0))
+                                    : Math.max(view.px(line.hasFixes ? 48 : 40) + (line.tight ? view.px(28) : 0),
+                                               line.dotsBottom + view.px(6),
+                                               !line.footed ? 0
+                                               : (trackReady.visible ? line.readyMid + trackReady.height / 2
+                                                                     : line.countMid + count.height / 2) + view.px(8))
                                 Rectangle {
                                     anchors.fill: parent
                                     anchors.topMargin: 1
@@ -2476,6 +2525,12 @@ Rectangle {
                                         y: line.mid - height / 2
                                         width: Math.max(0, Math.min(implicitWidth,
                                             (line.packed ? count.x - view.px(8) : line.tight ? parent.width - view.px(4) : dots.x - view.px(8)) - x))
+                                        Accessible.role: Accessible.StaticText
+                                        Accessible.name: text  // whole, however it's elided
+                                        HoverHandler { id: stackTitleHover }
+                                        ToolTip.visible: stackTitleHover.hovered && truncated
+                                        ToolTip.delay: 600
+                                        ToolTip.text: text
                                         visible: width > 0
                                         text: line.isStack ? line.r.t.title : ""
                                         elide: Text.ElideRight
@@ -2486,10 +2541,13 @@ Rectangle {
                                     // Beside the title: dots, count and Mark ready on the
                                     // right. Tight (the title on its own line): dots and
                                     // count start under the title, Mark ready stays right.
-                                    Row {
+                                    // They wrap where one line can't hold them.
+                                    Flow {
                                         id: dots
+                                        readonly property real room: line.width - chevron.width - view.px(4)
+                                        width: Math.min(line.dotsWidth, line.tight ? room : Infinity)
                                         x: line.tight ? chevron.width
-                                                      : parent.width - line.rightReserve - count.implicitWidth - view.px(8) - width
+                                                      : parent.width - line.rightReserve - count.implicitWidth - view.px(8) - line.dotsWidth
                                         y: line.lowMid - view.px(22 * 0.7) / 2
                                         spacing: 0
                                         Repeater {
@@ -2503,9 +2561,9 @@ Rectangle {
                                                 required property int index
                                                 readonly property var fixes: modelData.fixes || []
                                                 readonly property bool notLast: index < line.r.t.stations.length - 1
-                                                width: Math.max(stDot.width + (notLast ? view.px(8) : 0),
-                                                                fixes.length > 0 ? fixTicks.x + fixTicks.width + view.px(3) : 0)
-                                                height: stDot.height
+                                                readonly property real room: line.tight ? dots.room : 0
+                                                width: line.stationWidth(index, room)
+                                                height: fixes.length > 0 ? fixTicks.y + fixTicks.height : stDot.height
                                                 Rectangle {
                                                     visible: stn.notLast
                                                     x: stDot.width
@@ -2548,11 +2606,12 @@ Rectangle {
                                                     scale: 0.8
                                                     transformOrigin: Item.TopLeft
                                                 }
-                                                Row {
+                                                Flow {
                                                     id: fixTicks
+                                                    width: line.ticksWidth(stn.fixes.length, stn.room) + 0.5
                                                     visible: stn.fixes.length > 0
                                                     x: fixSpur.x + fixSpur.width
-                                                    y: fixSpur.y + 13.25 * 0.8 - height / 2
+                                                    y: fixSpur.y + 13.25 * 0.8 - line.tickSize / 2
                                                     spacing: view.px(2)
                                                     Repeater {
                                                         model: stn.fixes
@@ -2585,9 +2644,10 @@ Rectangle {
                                     Text {
                                         id: count
                                         objectName: line.isStack ? "queueTrackCount:" + line.r.t.stack : ""
-                                        x: line.tight && !line.packed ? chevron.width + dots.width + view.px(8)
-                                                                      : parent.width - line.rightReserve - implicitWidth
-                                        y: line.sideMid - height / 2
+                                        x: line.footed ? chevron.width
+                                            : line.tight && !line.packed ? chevron.width + dots.width + view.px(8)
+                                                                         : parent.width - line.rightReserve - implicitWidth
+                                        y: line.countMid - height / 2
                                         text: line.isStack ? view.trackCountText(line.r.t) : ""
                                         color: view.cSub
                                         font.pixelSize: view.px(12)
@@ -2604,7 +2664,8 @@ Rectangle {
                                         size: 24
                                         anchors.right: parent.right
                                         anchors.rightMargin: view.px(4)
-                                        y: line.sideMid - height / 2
+                                        maxWidth: line.width - view.px(4)
+                                        y: line.readyMid - height / 2
                                         pending: line.isStack && !!view.readying[line.r.t.stack]
                                         reserveText: qsTr("Mark ready")
                                         text: pending ? qsTr("Marking\u2026") : reserveText
@@ -2617,22 +2678,38 @@ Rectangle {
                                 DashLine {  // from its dot down to its first fix
                                     visible: looseFixes.visible
                                     x: looseDot.width / 2 - 0.75
-                                    y: head.height / 2 + looseDot.height / 2
+                                    y: looseRow.y + looseDot.y + looseDot.height
                                     height: head.height - y
                                 }
-                                // A loose item: its dot, title and status, and Mark ready on a draft.
-                                Row {
+                                // A loose item: its dot, title and status, and Mark ready on a
+                                // draft, in one line; tight, the title has its own (two, if it
+                                // needs them), and the status and button go below it.
+                                Item {
+                                    id: looseRow
                                     visible: !line.isStack
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: parent.width
-                                    spacing: view.px(6)
-                                    readonly property real readyWidth: looseReady.visible ? looseReady.width + spacing : 0
-                                    // What the title and status share. A long status (why it waits)
-                                    // leaves the title up to half, and elides in the rest.
+                                    height: tight ? lowY + (split ? looseStatus.height + view.px(4) + looseReady.height
+                                                                  : Math.max(looseStatus.height, looseReady.visible ? looseReady.height : 0))
+                                                  : Math.max(looseTitle.height, looseReady.visible ? looseReady.height : 0)
+                                    readonly property real gap: view.px(6)
+                                    readonly property real textX: looseDot.width + gap
+                                    readonly property real readyWidth: looseReady.visible ? looseReady.width + gap : 0
+                                    // What the title and status share on one line. A long status (why
+                                    // it waits) leaves the title up to half, and elides in the rest.
                                     readonly property real textWidth: Math.max(0, width - view.px(30) - readyWidth)
+                                    readonly property real titleRoom: Math.max(textWidth / 2, textWidth - looseStatus.implicitWidth)
+                                    readonly property bool tight: titleRoom < Math.min(looseTitle.implicitWidth, view.px(110))
+                                    // Below the title: the status beside the button, or over it when
+                                    // that would leave too little of a long one.
+                                    readonly property real lowWidth: width - textX - view.px(4)
+                                    readonly property real lowStatus: lowWidth - readyWidth
+                                    readonly property bool split: tight && looseReady.visible
+                                        && lowStatus < Math.min(looseStatus.implicitWidth, view.px(70))
+                                    readonly property real lowY: looseTitle.height + view.px(4)
                                     Dot {
                                         id: looseDot
-                                        anchors.verticalCenter: parent.verticalCenter
+                                        y: ((looseRow.tight ? looseTitle.height / looseTitle.lineCount : looseRow.height) - height) / 2
                                         role: line.isStack ? "waiting" : line.r.t.role
                                         kind: line.isStack ? "ring" : line.r.t.dot
                                         strong: !line.isStack && line.r.t.state === "ready" && !line.r.t.waiting
@@ -2641,28 +2718,50 @@ Rectangle {
                                     Text {
                                         id: looseTitle
                                         objectName: line.isStack ? "" : "queueLooseTitle:" + line.r.t.id
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: Math.min(implicitWidth, Math.max(parent.textWidth / 2, parent.textWidth - looseStatus.implicitWidth))
+                                        x: looseRow.textX
+                                        y: looseRow.tight ? 0 : (looseRow.height - height) / 2
+                                        width: looseRow.tight ? looseRow.lowWidth : Math.min(implicitWidth, looseRow.titleRoom)
                                         text: line.isStack ? "" : line.r.t.title
+                                        textFormat: Text.PlainText
+                                        wrapMode: looseRow.tight ? Text.Wrap : Text.NoWrap
+                                        maximumLineCount: looseRow.tight ? 2 : 1
                                         elide: Text.ElideRight
                                         color: view.cText
                                         font.pixelSize: view.px(13)
+                                        Accessible.role: Accessible.StaticText
+                                        Accessible.name: text  // whole, however it's elided
+                                        HoverHandler { id: looseTitleHover }
+                                        ToolTip.visible: looseTitleHover.hovered && truncated
+                                        ToolTip.delay: 600
+                                        ToolTip.text: text
                                     }
                                     Text {
                                         id: looseStatus
                                         objectName: line.isStack ? "" : "queueLooseStatus:" + line.r.t.id
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: parent.textWidth - looseTitle.width
-                                        horizontalAlignment: Text.AlignRight
+                                        x: looseRow.tight ? looseRow.textX : looseTitle.x + looseTitle.width + looseRow.gap
+                                        y: !looseRow.tight ? (looseRow.height - height) / 2
+                                            : looseRow.split || !looseReady.visible ? looseRow.lowY
+                                                                                    : looseRow.lowY + (looseReady.height - height) / 2
+                                        width: !looseRow.tight ? looseRow.textWidth - looseTitle.width
+                                            : Math.min(implicitWidth, looseRow.split ? looseRow.lowWidth : looseRow.lowStatus)
+                                        horizontalAlignment: looseRow.tight ? Text.AlignLeft : Text.AlignRight
                                         elide: Text.ElideRight
                                         text: line.isStack ? "" : line.r.t.status.split(" · ")[0]
                                         color: line.isStack ? view.cSub : view.tone(line.r.t.role)
                                         font.pixelSize: view.px(11)
+                                        HoverHandler { id: looseStatusHover }
+                                        ToolTip.visible: looseStatusHover.hovered && truncated
+                                        ToolTip.delay: 600
+                                        ToolTip.text: line.isStack ? "" : line.r.t.status
                                     }
                                     ReadyButton {
                                         id: looseReady
-                                        anchors.verticalCenter: parent.verticalCenter
                                         item: line.isStack ? ({}) : line.r.t
+                                        maxWidth: looseRow.width - view.px(4)
+                                        x: looseRow.tight ? looseRow.width - view.px(4) - width
+                                                          : looseStatus.x + looseStatus.width + looseRow.gap
+                                        y: !looseRow.tight ? (looseRow.height - height) / 2
+                                            : looseRow.lowY + (looseRow.split ? looseStatus.height + view.px(4) : 0)
                                     }
                                 }
                                 HoverHandler { id: lineHover; cursorShape: lineDrag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor }
@@ -2721,7 +2820,7 @@ Rectangle {
                                             row: looseFix.modelData
                                             height: parent.height
                                             x0: looseDot.width / 2
-                                            step: view.px(18)
+                                            step: narrowTracks.fixStep
                                             dotY: height / 2
                                         }
                                     }
@@ -2758,7 +2857,7 @@ Rectangle {
                                                     row: phaseFix.modelData
                                                     height: parent.height
                                                     x0: phaseRow.indent + phaseRow.dotWidth / 2
-                                                    step: view.px(18)
+                                                    step: narrowTracks.fixStep
                                                     dotY: height / 2
                                                 }
                                             }
@@ -3453,12 +3552,23 @@ Rectangle {
         property real indent: 0
         objectName: "queueTrackRow:" + (item.id || "")
         width: parent ? parent.width : 0
-        // Too narrow for a fix's title beside its status and button: the
-        // button goes under the title.
+        // Too narrow for its title beside its status and button: the button
+        // goes under the title, and where the title still has little room
+        // beside the status, the status does too (above the button, when
+        // they don't fit side by side).
         readonly property real textsX: prDot.x + prDot.width + view.px(6)
-        readonly property bool low: isFix && prReady.visible
-            && width - textsX - prStatus.implicitWidth - prReady.width - view.px(20) < view.px(120)
-        height: Math.max(view.px(30), prTexts.height + view.px(8) + (low ? prReady.height + view.px(4) : 0))
+        readonly property real lowWidth: width - textsX - view.px(4)
+        readonly property real titleNeeds: isFix ? view.px(120) : Math.min(prTitle.implicitWidth, view.px(120))
+        readonly property bool low: prReady.visible
+            && width - textsX - prStatus.implicitWidth - prReady.width - view.px(20) < titleNeeds
+        readonly property bool statusLow: (low || !prReady.visible)
+            && lowWidth - prStatus.implicitWidth - view.px(8) < Math.min(prTitle.implicitWidth, view.px(90))
+        readonly property bool split: low && statusLow
+            && prStatus.implicitWidth + view.px(8) + prReady.width > lowWidth
+        readonly property real lowY: prTexts.y + prTexts.height + view.px(4)
+        height: Math.max(view.px(30), prTexts.height + view.px(8)
+                         + (low ? prReady.height + view.px(4) : 0)
+                         + (statusLow && (split || !low) ? prStatus.height + view.px(4) : 0))
         Rectangle {
             anchors.fill: parent
             visible: prHover.hovered || view.selected === pr.item.id
@@ -3476,9 +3586,11 @@ Rectangle {
         Column {
             id: prTexts
             x: pr.textsX
-            y: pr.low ? view.px(4) : (pr.height - height) / 2
-            width: Math.max(0, prStatus.x - x - view.px(8))
+            y: pr.low || pr.statusLow ? view.px(4) : (pr.height - height) / 2
+            width: Math.max(0, pr.statusLow ? pr.lowWidth : prStatus.x - x - view.px(8))
             Text {
+                id: prTitle
+                objectName: "queueTrackRowTitle:" + (pr.item.id || "")
                 width: parent.width
                 text: pr.isFix ? view.fixName(pr.item) : pr.item.is_fix ? view.fixHeading(pr.item) : (pr.item.label || pr.item.title || "")
                 textFormat: Text.PlainText
@@ -3502,8 +3614,13 @@ Rectangle {
         }
         Text {
             id: prStatus
-            x: (prReady.visible && !pr.low ? prReady.x - view.px(8) : pr.width - view.px(4)) - width
-            anchors.verticalCenter: prTexts.verticalCenter
+            objectName: "queueTrackRowStatus:" + (pr.item.id || "")
+            x: pr.statusLow ? pr.textsX
+                            : (prReady.visible && !pr.low ? prReady.x - view.px(8) : pr.width - view.px(4)) - width
+            y: !pr.statusLow ? prTexts.y + (prTexts.height - height) / 2
+                : pr.lowY + (pr.low && !pr.split ? (prReady.height - height) / 2 : 0)
+            width: pr.statusLow ? Math.min(implicitWidth, pr.lowWidth) : implicitWidth
+            elide: Text.ElideRight
             text: String(pr.item.status || "").split(" · ")[0]
             color: view.tone(pr.item.role)
             font.pixelSize: view.px(11)
@@ -3511,8 +3628,11 @@ Rectangle {
         ReadyButton {
             id: prReady
             item: pr.item
-            x: pr.low ? pr.textsX : pr.width - view.px(4) - width
-            y: pr.low ? prTexts.y + prTexts.height + view.px(4) : (pr.height - height) / 2
+            maxWidth: pr.width - view.px(4)
+            // Under the title, or to the right of a status that's there too.
+            x: pr.low && !(pr.statusLow && !pr.split) ? Math.min(pr.textsX, pr.width - view.px(4) - width)
+                                                      : pr.width - view.px(4) - width
+            y: !pr.low ? (pr.height - height) / 2 : pr.lowY + (pr.split ? prStatus.height + view.px(4) : 0)
         }
         HoverHandler { id: prHover; cursorShape: Qt.PointingHandCursor }
         Tap { onTapped: view.select(pr.item.id) }
