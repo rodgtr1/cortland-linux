@@ -47,4 +47,7 @@ QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
 // evidence, one per line, indented. Ends with a newline.
 QString integrationText(const QJsonObject& integration, bool gh = true);
 
+// The landed-work audit (queueaudit.h's audit) as text for a terminal.
+QString auditText(const QJsonObject& audit);
+
 }  // namespace queue

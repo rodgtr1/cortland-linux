@@ -20,7 +20,7 @@ Check first: `test "$CORTLAND_ENV" = 1 && cortland-ctl queue status`. If that fa
 "The queue is off", tell the person it's turned on in Preferences > Agents > Work queue;
 don't work around it.
 
-From an agent's pane you can **propose and read** (`propose`, `list`, `show`, `status`),
+From an agent's pane you can **propose and read** (`propose`, `list`, `show`, `status`, `audit`),
 and a queue worker or reviewer can add fix items (`add --fix-of`). Adding a plan, marking
 ready, starting the runner, accepting and sending back are the person's.
 

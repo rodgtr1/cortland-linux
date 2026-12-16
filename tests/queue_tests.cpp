@@ -9,6 +9,7 @@
 
 #include "nestedfixstack.h"
 #include "queue.h"
+#include "queueaudit.h"
 #include "queuecandidate.h"
 #include "queuenext.h"
 #include "queueoverlap.h"
@@ -2869,7 +2870,7 @@ private slots:
     }
 
     void agentMay_onlyDraftsAndReads() {
-        for (const char* a : {"queue_add", "queue_propose", "queue_list", "queue_show", "queue_status"})
+        for (const char* a : {"queue_add", "queue_propose", "queue_list", "queue_show", "queue_status", "queue_audit"})
             QVERIFY(agentMay(QLatin1String(a)));
         for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
                               "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
@@ -6342,6 +6343,187 @@ private slots:
         text = integrationText(open);
         QVERIFY2(text.contains("Check with main: cortland-ctl queue check-merge sabcd\n"), qPrintable(text));
         QVERIFY(!nextStep(QJsonObject{{"status", "published"}}).contains("merge"));
+    }
+
+    // ---- Landed work (docs/queue.md, "Landed work") ----
+
+    // What each kind of evidence comes to, over a made-up history: only proof
+    // is landed, and nothing missing, stale or contradictory is all clear.
+    void landedAuditClassifiesEvidence() {
+        auto sha = [](char c) { return QString(40, QLatin1Char(c)); };
+        const QString c = sha('c'), target = sha('a'), head = sha('b'), merge = sha('d');
+        const QString url = "https://github.com/o/r/pull/7";
+        const qint64 now = 10'000'000;
+        Item one = make("qonee", State::Done, {}, "queue/qonee");
+        one.acceptedCommit = c;
+        one.prUrl = url;
+        one.prBranch = "queue/qonee";
+        QSet<std::pair<QString, QString>> in;  // a is in b
+        QSet<QString> gone;                    // not in this repository
+        auto facts = [&] {
+            AuditFacts f;
+            f.localDefault = f.defaultBranch = "main";
+            f.heads.asked = f.heads.ok = true;
+            f.heads.at = f.now = now;
+            f.heads.heads.insert("main", target);
+            f.targetAfter = target;
+            f.targetHere = true;
+            f.contains = [&](const QString& a, const QString& b) -> std::optional<bool> {
+                if (gone.contains(a) || gone.contains(b)) return std::nullopt;
+                return in.contains({a, b});
+            };
+            RemotePr p;
+            p.asked = p.ok = true;
+            p.at = now;
+            p.url = url;
+            p.number = 7;
+            p.state = "MERGED";
+            p.headRefName = "queue/qonee";
+            p.headRefOid = head;
+            p.baseRefName = "main";
+            p.mergeCommit = merge;
+            f.prs.insert(url, p);
+            return f;
+        };
+        auto status = [](const QJsonObject& a) { return a["accepted"][0]["status"].toString(); };
+#define IS(facts, want, result) do { const QJsonObject a_ = audit({}, {one}, facts); \
+            QCOMPARE(status(a_), QString(want)); QCOMPARE(a_["outcome"].toString(), QString(result)); \
+            QCOMPARE(a_["all_clear"].toBool(), QString(result) == "all_clear"); } while (false)
+
+        // A squash: the PR's head had it, and main has the commit it became.
+        in = {{c, head}, {merge, target}};
+        IS(facts(), "landed", "all_clear");
+        QCOMPARE(audit({}, {one}, facts())["accepted"][0]["how"].toString(), QString("pr"));
+        // The same answer is no proof once any link of it doesn't hold.
+        auto pr = [&](auto change) { AuditFacts f = facts(); change(f.prs[url]); return f; };
+        IS(pr([](RemotePr& p) { p.headRefName = "other"; }), "unverifiable", "unverified");
+        IS(pr([](RemotePr& p) { p.crossRepository = true; }), "unverifiable", "unverified");
+        IS(pr([](RemotePr& p) { p.number = 8; }), "unverifiable", "unverified");
+        IS(pr([](RemotePr& p) { p.mergeCommit.clear(); }), "unverifiable", "unverified");
+        IS(pr([](RemotePr& p) { p.headRefOid.clear(); }), "unverifiable", "unverified");
+        IS(pr([](RemotePr& p) { p.ok = false; p.error = "gh failed"; }), "unknown", "unverified");
+        IS(pr([](RemotePr& p) { p.asked = false; }), "unknown", "unverified");
+        IS(pr([](RemotePr& p) { p.state = "OPEN"; }), "absent", "outstanding");
+        IS(pr([](RemotePr& p) { p.state = "OPEN"; p.at = 1; p.mergeCommit.clear(); }), "unknown", "unverified");  // stale
+        IS(pr([](RemotePr& p) { p.state = "CLOSED"; }), "absent", "outstanding");
+        // Merged there, but main doesn't have that merge: rewritten since; or
+        // into another branch, which is only coverage.
+        in = {{c, head}};
+        IS(facts(), "unverifiable", "unverified");
+        IS(pr([](RemotePr& p) { p.baseRefName = "queue/parent"; }), "absent", "outstanding");
+        // Merged before it was accepted; or at a head unrelated to it.
+        in = {{head, c}, {merge, target}};
+        IS(facts(), "absent", "outstanding");
+        in = {{merge, target}};
+        IS(facts(), "unverifiable", "unverified");
+        gone = {head};
+        IS(facts(), "unknown", "unverified");
+        gone.clear();
+
+        // In main's own history, whatever GitHub says.
+        in = {{c, target}};
+        IS(facts(), "landed", "all_clear");
+        IS(pr([](RemotePr& p) { p.ok = false; }), "landed", "all_clear");
+        auto with = [&](auto change) { AuditFacts f = facts(); change(f); return f; };
+        // But only as origin is now, at one commit this repository can read.
+        IS(with([](AuditFacts& f) { f.heads.ok = false; f.heads.error = "no route"; }), "unknown", "unverified");
+        IS(with([](AuditFacts& f) { f.heads.asked = false; }), "unknown", "unverified");
+        IS(with([](AuditFacts& f) { f.heads.at = 1; }), "unknown", "unverified");
+        IS(with([](AuditFacts& f) { f.defaultBranch.clear(); }), "unknown", "unverified");
+        IS(with([](AuditFacts& f) { f.heads.heads.clear(); }), "unknown", "unverified");
+        IS(with([](AuditFacts& f) { f.targetHere = false; }), "unknown", "unverified");
+        IS(with([&](AuditFacts& f) { f.targetAfter = merge; }), "landed", "unverified");
+        IS(with([](AuditFacts& f) { f.targetAfter.clear(); }), "landed", "unverified");
+        IS(with([](AuditFacts& f) { f.queueMoved = true; }), "landed", "unverified");
+        IS(with([](AuditFacts& f) { f.errors = QStringList{"qbadd.md: bad state"}; }), "landed", "unverified");
+        gone = {c};
+        IS(facts(), "unknown", "unverified");
+        gone.clear();
+
+        // Not there, and no PR recorded: apart from a confirmed absence.
+        in.clear();
+        one.prUrl.clear();
+        IS(facts(), "no_record", "unverified");
+        IS(with([](AuditFacts& f) { f.copied = [](const QString&, const QString&) { return true; }; }), "unverifiable", "unverified");
+        IS(with([](AuditFacts& f) { f.shallow = true; }), "unknown", "unverified");
+        one.acceptedCommit = "main";  // a name isn't a commit
+        IS(facts(), "unverifiable", "unverified");
+        one.acceptedCommit.clear();
+        IS(facts(), "unverifiable", "unverified");
+#undef IS
+        QVERIFY(!audit({}, {}, facts())["all_clear"].toBool());
+    }
+
+    // Every record counts, whatever the cards leave out: work under a dropped
+    // fix, dismissed, with its stack's file or the item it fixes gone.
+    void landedAuditListsEveryRecord() {
+        const QString target(40, 'a');
+        auto done = [](const QString& id, const QString& stack, const QString& fixOf) {
+            Item it = make(id, State::Done, {}, "queue/" + id);
+            it.acceptedCommit = QString(40, 'c');
+            it.stack = stack;
+            it.fixOf = fixOf;
+            return it;
+        };
+        AuditFacts f;
+        f.localDefault = f.defaultBranch = "main";
+        f.heads.asked = f.heads.ok = f.targetHere = true;
+        f.heads.heads.insert("main", target);
+        f.targetAfter = target;
+        f.contains = [](const QString&, const QString&) { return true; };
+        Stack st;
+        st.id = "sones";
+        st.title = "One";
+        st.items = QStringList{"qphas"};
+        st.dismissed = "queue/qphas";
+        f.stacks = {st};
+        Item gone = done("qgone", "sones", "qphas");
+        gone.state = State::Dropped;
+        const QList<Item> items{done("qphas", "sones", {}), gone, done("qnest", "sones", "qgone"), done("qlone", {}, {}), done("qlfix", {}, "qlone")};
+        auto ids = [](const QJsonValue& list) {
+            QStringList l;
+            for (const QJsonValue& v : list.toArray()) l << v["id"].toString();
+            l.sort();
+            return l;
+        };
+        QJsonObject a = audit({}, items, f);
+        QCOMPARE(ids(a["accepted"]), (QStringList{"qlfix", "qlone", "qnest", "qphas"}));
+        QCOMPARE(ids(a["excluded"]), QStringList{"qgone"});
+        QVERIFY(a["all_clear"].toBool());
+        QCOMPARE(a["missing_prs"].toArray().size(), 2);  // said, though all of it landed
+        a = audit("sones", items, f);
+        QCOMPARE(ids(a["accepted"]), (QStringList{"qnest", "qphas"}));
+        for (const QJsonValue& v : a["accepted"].toArray()) {
+            QVERIFY(v["dismissed"].toBool());
+            QCOMPARE(v["under_dropped"].toBool(), v["id"].toString() == "qnest");
+        }
+        QCOMPARE(auditUnit("qlfix", items, f.stacks), QString("qlone"));
+        QCOMPARE(auditUnit("qnone", items, f.stacks), QString());
+        QCOMPARE(auditUnit("snone", items, f.stacks), QString());
+
+        // An open draft isn't accepted work, but it isn't all clear either.
+        Item draft = make("qdraf", State::Draft);
+        draft.fixOf = "qlone";
+        a = audit("qlone", items + QList<Item>{draft}, f);
+        QCOMPARE(a["outcome"].toString(), QString("landed_open"));
+        QCOMPARE(ids(a["unresolved"]), QStringList{"qdraf"});
+
+        // What's gone can't be vouched for.
+        auto gap = [&](const QList<Item>& its, const AuditFacts& facts, const QString& scope = {}) {
+            const QJsonObject r = audit(scope, its, facts);
+            return r["outcome"].toString() == "unverified" ? r["gaps"][0]["kind"].toString() : r["outcome"].toString();
+        };
+        AuditFacts none = f;
+        none.stacks.clear();
+        QCOMPARE(gap(items, none), QString("missing_unit"));
+        QCOMPARE(gap(items, none, "sones"), QString("missing_unit"));
+        QCOMPARE(gap(items, none, "qlone"), QString("all_clear"));
+        QCOMPARE(gap({done("qorph", {}, "qaway")}, none), QString("missing_unit"));
+        AuditFacts lists = f;
+        lists.stacks[0].items << "qmiss";
+        QCOMPARE(gap(items, lists), QString("missing_item"));
+        lists.stacks[0].items = QStringList{"qphas", "qlone"};
+        QCOMPARE(gap(items, lists), QString("conflict"));
     }
 };
 

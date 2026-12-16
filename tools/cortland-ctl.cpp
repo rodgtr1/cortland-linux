@@ -455,6 +455,17 @@ QJsonObject queueRequest(QStringList args) {
         }
         return r;
     }
+    // Whether every accepted revision reached origin's default branch
+    // (docs/queue.md, "Landed work"). Reads only.
+    if (sub == "audit") {
+        r["action"] = "queue_audit";
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == "--json") continue;
+            if (args[i].startsWith("--") || r.contains("id")) throw CliError{"queue audit supports only [stack or item id] and --json"};
+            r["id"] = args[i];
+        }
+        return r;
+    }
     // The accepted work's checks combined with its target as it is now
     // (docs/queue.md, "Merge readiness"). Publishes and merges nothing.
     if (sub == "check-merge") {
@@ -933,6 +944,11 @@ QJsonObject makeRequest(const QStringList& args) {
                       what each stack's (or loose item's) accepted work still needs: its PR,
                       what remains, why, and the one next step (text; --json: the views
                       with their `next`)
+  queue audit [stack|id] [--json]
+                      whether every accepted revision (dismissed and past work too) reached origin's
+                      default branch, at the commit it's at now; what hasn't or can't be verified, why,
+                      and what to do. Asks origin and GitHub; fetches, pushes and merges nothing.
+                      Exit 1 unless all clear: everything accepted landed and nothing is unresolved
   queue check-merge <stack|id> [--wait] | queue check-merge <stack|id> --cancel
                       yours: run the checks on its accepted commit combined with its target (main) as
                       both are now, in a checkout of their own; only a pass makes it ready to merge, and
@@ -1279,6 +1295,10 @@ int main(int argc, char** argv) {
                                                           queue::integrationText(v.toObject(), gh);
                 fputs(text.toUtf8().constData(), stdout);
             }
+        } else if (a1 == "audit") {
+            if (args.contains("--json")) printJson(result);
+            else fputs(queue::auditText(result).toUtf8().constData(), stdout);
+            if (!result.value("all_clear").toBool()) return 1;
         } else if (a1 == "overlap") {
             const QJsonArray items = result.contains("item") ? QJsonArray{result.value("item")} : result.value("items").toArray();
             QJsonArray out;

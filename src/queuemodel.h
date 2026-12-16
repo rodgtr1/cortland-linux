@@ -67,6 +67,9 @@ class QueueModel : public QObject {
     // Plans agents proposed, for the preview (queue_list's proposals, each
     // with its phases, suggestions, defaults, modes and pickers' choices).
     Q_PROPERTY(QVariantList proposals READ proposals NOTIFY changed)
+    // What was accepted, resolved and recorded as of the list shown: another
+    // value once any of it changed, so what was found for it no longer holds.
+    Q_PROPERTY(QString revision READ revision NOTIFY changed)
     // Why there's nothing to show (the queue is off, not a repository, …).
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
@@ -102,6 +105,7 @@ public:
     QVariantMap status() const { return m_status; }
     QStringList errors() const { return m_errors; }
     QVariantList proposals() const { return m_proposals; }
+    QString revision() const { return m_revision; }
     QString error() const { return m_error; }
     bool loading() const { return m_refreshes > 0; }
     bool loaded() const { return m_loaded; }
@@ -209,6 +213,7 @@ private:
     QVariantMap m_status;
     QStringList m_errors;
     QVariantList m_proposals;
+    QString m_revision;
     QString m_error;
     // Refreshes: one plain one at a time, another right after it when the
     // queue changed meanwhile (m_again), so a stream of changes delays what's

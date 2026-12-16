@@ -869,6 +869,19 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return reply(qOk({{QStringLiteral("unit"), unit}, {QStringLiteral("cancelled"), true}}));
     }
 
+    // The landed-work audit (docs/queue.md, "Landed work"): reads only.
+    if (action == QLatin1String("queue_audit")) {
+        const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
+        if (!id.isEmpty() && !queue::isStackId(id) && !queue::isItemId(id))
+            return fail(QStringLiteral("audit takes a stack id (s…), an item id (q…), or neither for the whole queue"));
+        const std::shared_ptr<IntegrationCache> cache = queueIntegrationCache();
+        inBackground(this, [root, id, cache] { return landedAudit(root, id, *cache); },
+                     [c](const QJsonObject& o) {
+                         if (c && !c->closed()) c->reply(o);
+                     });
+        return;
+    }
+
     const bool hasChecks = repoHasChecks(root, m_config);
 
     if (action == QLatin1String("queue_add")) return reply(queueAdd(root, r, agent, false, adder, restricted));

@@ -54,6 +54,7 @@ HEADERS += \
     ../src/sshhosts.h \
     ../src/taskboard.h \
     ../src/queue.h \
+    ../src/queueaudit.h \
     ../src/textdiff.h \
     ../src/turncoordinator.h \
     ../src/turnsnapshots.h \
@@ -109,6 +110,7 @@ SOURCES += \
     ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
+    ../src/queueaudit.cpp \
     ../src/queuenext.cpp \
     ../src/queueoverlap.cpp \
     ../src/queuecandidate.cpp \
@@ -129,6 +131,7 @@ SOURCES += \
     ../tools/daemon/daemonqueue_runner.cpp \
     ../tools/daemon/daemonqueue_review.cpp \
     ../tools/daemon/daemonqueue_integration.cpp \
+    ../tools/daemon/daemonqueue_audit.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemongate.cpp \
     ../tools/daemon/daemonbaseline.cpp \

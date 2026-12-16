@@ -21,6 +21,7 @@
         <file alias="QueueButton.qml">QueueButton.qml</file>
         <file alias="QueueVerdict.qml">QueueVerdict.qml</file>
         <file alias="QueueNext.qml">QueueNext.qml</file>
+        <file alias="QueueAudit.qml">QueueAudit.qml</file>
         <file alias="QueueMarkdown.qml">QueueMarkdown.qml</file>
         <file alias="QueuePane.qml">QueuePane.qml</file>
         <file alias="QueueProposal.qml">QueueProposal.qml</file>

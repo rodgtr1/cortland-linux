@@ -345,6 +345,11 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status) {
     m_items = res.value(QStringLiteral("items")).toArray();
     m_stacks = res.value(QStringLiteral("stacks")).toArray();
     m_proposals = res.value(QStringLiteral("proposals")).toArray().toVariantList();
+    QStringList revision{m_root};
+    for (const QJsonArray& list : {m_items, m_stacks})
+        for (const QJsonValue& v : list)
+            for (const char* k : {"id", "state", "accepted_commit", "stack", "fix_of", "pr_url", "pr"}) revision << v[QLatin1String(k)].toString();
+    m_revision = QString::number(qHash(revision.join(QLatin1Char('\n')), 0), 16);
     m_errors.clear();
     for (const QJsonValue& e : res.value(QStringLiteral("errors")).toArray()) m_errors << e.toString();
     m_status = status.value(QStringLiteral("ok")).toBool()
@@ -371,7 +376,8 @@ void QueueModel::call(const QJsonObject& request, const QJSValue& callback) {
     // Only reading changes nothing to refresh for: the drawer reads its item
     // on every refresh, so refreshing for that would never end.
     const QString action = request.value(QStringLiteral("action")).toString();
-    const bool reads = action == QLatin1String("queue_show") || action == QLatin1String("queue_lead_panes");
+    const bool reads = action == QLatin1String("queue_show") || action == QLatin1String("queue_lead_panes") ||
+                       action == QLatin1String("queue_audit");
     send(request, this, [self, callback, reads](const QJsonObject& r) {
         if (!self) return;
         const bool ok = r.value(QStringLiteral("ok")).toBool();
