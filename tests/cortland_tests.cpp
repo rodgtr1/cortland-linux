@@ -656,6 +656,10 @@ private slots:
         // Never touch the user's running cortlandd during unit tests.
         DaemonPty::setAutoStartEnabled(false);
         DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        // The app's style (main.cpp) for every test. Otherwise the first QML
+        // to import Controls picks it for the whole process, and so which
+        // tests ran before (bin/test's shards differ in that) decides it.
+        qputenv("QT_QUICK_CONTROLS_STYLE", "Material");
     }
 
     // --- theme -------------------------------------------------------------------
@@ -14520,7 +14524,13 @@ private slots:
         QCOMPARE(req.value("id").toString(), QString("q3"));
         QCOMPARE(req.value("pane").toString(), QString("lead-2"));
         QTRY_COMPARE(h.view->property("notice").toString(), QString("#482 now leads s1."));
-        // None: its questions are yours.
+        // None: its questions are yours. Once the menu and the picker have
+        // faded out: a tap on ⋯ while they do doesn't open the menu again.
+        for (const char* popup : {"queueDrawerLeadMenu", "queueLeadPicker"}) {
+            auto* closing = h.view->findChild<QObject*>(popup);
+            QVERIFY2(closing, popup);
+            QTRY_VERIFY2(!closing->property("visible").toBool(), popup);
+        }
         h.tap(h.find("queueDrawerReviewMore"));
         QTRY_VERIFY((change = h.find("queueDrawerChangeLead", h.window.contentItem())) && change->isVisible());
         QTest::qWait(300);
