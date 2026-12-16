@@ -711,12 +711,22 @@ target branch is the PR's base, else where Open PR aims.
 It's there for work that's accepted and still to be merged: not while a
 phase or fix is open, and not for a merged, closed or diverged PR.
 
+**On the card** it shows only when there's something to act on: a conflict,
+a check that failed or couldn't finish, an answer that isn't known, or a
+target that has moved since the work was made. While the work has all of its
+target (the target is still at a commit one of its items was branched from,
+`base_commit`, and the branch isn't behind the default branch if that's the
+target) and merges cleanly, the card leaves it out; the drawer always has it,
+with Check with main (read only under Past runs too: checking changes no item
+or branch). When Cortland can't tell whether the target moved, the
+card shows it.
+
 **The merge** is tried for every view, with `git merge-tree --write-tree`
 (git 2.38 or later; an older one gives `unknown`), which touches no ref,
 index or worktree. The answer is kept in memory per pair of commits.
 
-**The checks** run when you ask: **Check with main** on the card or in the
-drawer, or `cortland-ctl queue check-merge <stack|id> [--wait]`. Not from
+**The checks** run when you ask: **Check with main** in the drawer (or on
+the card, when it shows there), or `cortland-ctl queue check-merge <stack|id> [--wait]`. Not from
 an agent's pane. Origin and the PR are asked first. cortlandd makes the
 merge commit with no ref naming it, checks it out detached in
 `.cortland/queue/candidate-runs/`, and runs every check there under the
@@ -2008,11 +2018,11 @@ A sidebar panel (QML, next to Agents) for the focused pane's repo:
 
 A finished run stays in `.cortland/queue/` (item files with state `done` or
 `dropped`, reports, evidence) and shows under Past runs. `[queue]
-retain_days` (default `90`; `0` keeps them forever) says for how long:
+retain_days` (default `14`; `0` keeps them forever) says for how long:
 
 ```toml
 [queue]
-retain_days = 90
+retain_days = 14
 ```
 
 `cortlandd` prunes when it watches a repository's queue (as it starts or

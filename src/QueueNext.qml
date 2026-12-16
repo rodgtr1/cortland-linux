@@ -16,7 +16,9 @@ import QtQuick.Controls
 // `brief` (the sidebar's cards): the headline and a short why only where no
 // button says what's next; the rest is the headline's tooltip, and the
 // drawer, which isn't brief, has it all. `card`: a Needs you card, at any
-// width.
+// width. With no PR yet its headline says so, so why (the same again) is the
+// headline's tooltip; and while its work has all of its target (`atTarget`)
+// and merges cleanly, that part is the drawer's alone.
 Column {
     id: box
     property var qv
@@ -25,8 +27,11 @@ Column {
     property bool readOnly: false
     property bool brief: false
     property bool card: false
+    property bool atTarget: false
     readonly property var n: next || ({})
     readonly property var pr: n.pr || null
+    // Its reason is the headline in more words, and the button is right there.
+    readonly property bool plain: card && n.status === "not_published" && !!n.label
     // What a preview found, before Push to PR: always whole.
     readonly property bool previewed: !!n.label && !!qv.confirmPush && qv.confirmPush.stack === unit
     spacing: qv.px(4)
@@ -52,16 +57,16 @@ Column {
         wrapMode: Text.WordWrap
         font.pixelSize: box.qv.px(12)
         font.weight: Font.Medium
-        HoverHandler { id: headlineHover; enabled: box.brief }
+        HoverHandler { id: headlineHover; enabled: box.brief || box.plain }
         ToolTip.visible: headlineHover.hovered && ToolTip.text.length > 0
         ToolTip.delay: 600
-        ToolTip.text: !box.brief ? ""
+        ToolTip.text: !(box.brief || box.plain) ? ""
             : [box.n.reason || ""].concat((box.n.remains || []).map(r => "• " + r.line)).filter(x => x).join("\n")
     }
     Text {
         objectName: "queueNextWhy:" + box.unit
         width: parent.width
-        visible: text.length > 0 && !(box.brief && (box.n.label || note.text))
+        visible: text.length > 0 && !box.plain && !(box.brief && (box.n.label || note.text))
         text: box.n.reason || ""
         color: box.qv.cSub
         wrapMode: Text.WordWrap
@@ -112,7 +117,11 @@ Column {
         readonly property bool folded: box.brief || (box.card && m.state === "conflict")
         readonly property var fileLines: (m.files || []).map(f => f.line)
         readonly property string why: [m.reason, m.note].filter(x => x).join("\n")
-        visible: !!box.n.merge
+        // Something to act on, or not known: a conflict, a check that failed
+        // or couldn't finish (unchecked, with when it was tried).
+        readonly property bool pressing: ["conflict", "failed", "unknown"].includes(m.state)
+                                         || (m.state === "unchecked" && !!m.checked_at)
+        visible: !!box.n.merge && (!box.card || !box.atTarget || pressing)
         width: parent.width
         topPadding: box.qv.px(6)
         spacing: box.qv.px(4)
@@ -157,8 +166,11 @@ Column {
             objectName: "queueMergeAction:" + box.unit
             qv: box.qv
             size: 32
-            // The caller's button is this one already: one is enough.
-            visible: !box.readOnly && !!merge.m.action && merge.m.action !== box.n.action
+            maxWidth: parent.width
+            // The caller's button is this one already: one is enough. Read
+            // only (a past run's drawer, where work ready for its PR is too)
+            // it still checks: that changes no item or branch.
+            visible: (!box.readOnly || merge.m.action !== "fix_conflicts") && !!merge.m.action && merge.m.action !== box.n.action
             enabled: merge.m.action !== "fix_conflicts" || !box.qv.prBusy(box.unit)
             text: merge.m.label || ""
             onClicked: box.qv.runMerge(box.unit, merge.m)

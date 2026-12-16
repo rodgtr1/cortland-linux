@@ -335,7 +335,7 @@ struct QueueHarness {
         config.insert("sidebarTextScale", 1.0);
         config.insert("queueEnabled", true);
         config.insert("queueMaxRunning", 2);
-        config.insert("queueRetainDays", 90);
+        config.insert("queueRetainDays", 14);
         window.rootContext()->setContextProperty("appTheme", &theme);
         window.rootContext()->setContextProperty("config", &config);
         window.rootContext()->setContextProperty("desktop", &desktop);
@@ -11990,6 +11990,7 @@ private slots:
         const QString path = dir.path() + "/config.toml";
         Config config(path);
         QVERIFY(!config.queueEnabled());
+        QCOMPARE(config.queueRetainDays(), 14);  // unset
         QTemporaryDir themeDir;
         Theme theme(themeDir.path());
         QQmlPropertyMap stub;
