@@ -24,14 +24,21 @@ Rectangle {
     // nothing with them: a disabled item lets them through to what's under
     // it, so a double click on Mark ready would open the item's drawer.
     property bool pending: false
+    // The room it has, where that can be less than its label takes (a narrow
+    // sidebar with large text): its padding gives way first, then the label
+    // elides.
+    property real maxWidth: Infinity
+    // What it takes besides its label, and its label's font, so a layout can
+    // tell how wide another label would make it.
+    readonly property real chrome: 2 * qv.px(primary ? (size > 32 ? 18 : 14) : (size > 32 ? 16 : 12))
+                                   + (glyph ? qv.px(10) + content.spacing - qv.px(2) : 0)
+    readonly property alias labelFont: label.font
     readonly property alias hovered: hover.hovered
     signal clicked()
 
     visible: shown
-    implicitWidth: content.implicitWidth + Math.max(0, Math.ceil(reserve.advanceWidth) - label.implicitWidth)
-                   + 2 * qv.px(primary ? (size > 32 ? 18 : 14) : (size > 32 ? 16 : 12))
-                   - (glyph ? qv.px(2) : 0)
-    TextMetrics { id: reserve; font: label.font; text: pill.reserveText }
+    implicitWidth: Math.min(maxWidth, chrome + Math.max(label.implicitWidth, reserve.implicitWidth))
+    Text { id: reserve; visible: false; font: label.font; text: pill.reserveText }
     implicitHeight: qv.px(size)
     radius: height / 2
     color: primary ? fill : (hover.hovered ? qv.cLine : "transparent")
@@ -74,6 +81,9 @@ Rectangle {
             id: label
             anchors.verticalCenter: parent.verticalCenter
             text: pill.text
+            width: Math.min(implicitWidth, Math.max(0, pill.maxWidth - 2 * pill.qv.px(6)
+                                                       - (pill.glyph ? pill.qv.px(10) + content.spacing : 0)))
+            elide: Text.ElideRight
             color: pill.primary ? pill.qv.cOnFill : pill.danger ? pill.qv.cDanger : pill.qv.cText
             font.pixelSize: pill.qv.px(pill.size > 32 ? 13 : 12)
             font.weight: pill.primary ? Font.DemiBold : Font.Normal

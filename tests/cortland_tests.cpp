@@ -97,6 +97,7 @@
 #include <QJSValue>
 #include <QRegularExpression>
 #include <QQuickView>
+#include <QAccessible>
 #include <QDesktopServices>
 #include <QImage>
 
@@ -12212,6 +12213,224 @@ private slots:
                          qPrintable(QString("runner %1 to %2, Add from %3 at width %4").arg(a.left()).arg(a.right()).arg(b.left()).arg(width)));
                 if (width >= 400) QVERIFY(runner->property("text").toString().endsWith("runner"));
             }
+    }
+
+    // The sidebar's queue at its default 240, its minimum 180 and 360, with
+    // the sidebar's text as it comes, larger and at its largest: the header's
+    // buttons, a loose item's title, status and button, a track's title, dots,
+    // count and Mark ready, and the rows it opens to never draw over one
+    // another or past the margins, pending or not.
+    void queueNarrowRowsFitTheSidebar_data() {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<double>("font");
+        for (const int width : {180, 240, 360})
+            for (const double font : {13.0, 17.0, 24.0})
+                QTest::addRow("%d wide, %g px text", width, font) << width << font;
+    }
+    void queueNarrowRowsFitTheSidebar() {
+        QFETCH(int, width);
+        QFETCH(double, font);
+        auto reset = qScopeGuard([] { FakeQueueModel::s_running = FakeQueueModel::s_defer = false; });
+        const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
+        auto rect = [](QQuickItem* i) { return i->mapRectToScene(QRectF(0, 0, i->width(), i->height())); };
+        auto say = [](const QString& what, const QRectF& r) {
+            return QString("%1 %2,%3 %4x%5").arg(what).arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height());
+        };
+        const QString longTitle = "Verify all accepted work reached the remote default branch";
+        const QString why = "Waiting: Parser rework's branch moved since it was accepted";
+        FakeQueueModel::s_running = true;
+        QueueHarness h(width);
+        QVERIFY(h.view);
+        h.window.resize(width, 7000);  // every row on screen, for the taps
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.config.insert("sidebarTextScale", font / 13.0);
+        const qreal s = font / 13.0, margin = qRound(12 * s);
+
+        // sdbqm with more fixes of phase 3 (its dots need a second row), and
+        // loose items: a draft, one to hold back, one with a long wait, a
+        // short one.
+        NestedFixStack stack;
+        for (const char* id : {"qfxd4", "qfxe5", "qfxf6", "qfxg7"})
+            stack.add(id, "Fix: Phase 3: Show the proof card", queue::State::Done, "qphs3", "One more.");
+        auto loose = [&](const char* id, const QString& title, queue::State state) {
+            queue::Item it;
+            it.id = id;
+            it.title = title;
+            it.state = state;
+            it.order = int(stack.items.size()) + 1;
+            stack.items << it;
+        };
+        loose("q2863", longTitle, queue::State::Draft);
+        loose("qhold", "Clearer parse errors in the editor pane", queue::State::Ready);
+        loose("qwait", "Say which branch moved, and how to put it back", queue::State::Ready);
+        loose("qtidy", "Tidy", queue::State::Draft);
+        QVariantMap v = stack.view().toVariantMap();
+        QVariantList rows = v["loose"].toList();
+        QCOMPARE(rows.size(), 4);
+        for (QVariant& r : rows) {
+            QVariantMap m = r.toMap();
+            if (m["state"] == "ready") m["unready"] = true;
+            if (m["id"] == "qwait") m["status"] = why;
+            r = m;
+        }
+        v["loose"] = rows;
+        h.setView(v);
+        QTRY_VERIFY(h.find("queueLooseLine:qtidy") && h.find("queueLooseLine:qtidy")->height() > 0);
+        QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+        auto save = [&](const char* what) {
+            if (shot.isEmpty()) return;
+            QTest::qWait(300);
+            h.window.grabWindow().save(QString(shot).replace(
+                ".png", QString("-fit-%1-%2-%3.png").arg(what).arg(width).arg(font)));
+        };
+        save("folded");
+
+        // Each on screen, inside the margins, and clear of the others.
+        auto apart = [&](const QList<QQuickItem*>& items) {
+            for (int i = 0; i < items.size(); ++i) {
+                const QRectF a = rect(items[i]);
+                const QString name = items[i]->objectName();
+                QVERIFY2(items[i]->isVisible() && a.width() >= 5 && a.height() >= 5, qPrintable(say(name, a)));
+                QVERIFY2(a.left() >= margin - 0.5 && a.right() <= width - margin + 0.5, qPrintable(say(name, a)));
+                for (int j = i + 1; j < items.size(); ++j) {
+                    const QRectF b = rect(items[j]);
+                    QVERIFY2(!a.intersects(b), qPrintable(say(name, a) + " over " + say(items[j]->objectName(), b)));
+                }
+            }
+        };
+        auto lastRequest = [] { return FakeQueueModel::s_requests.isEmpty() ? QVariantMap() : FakeQueueModel::s_requests.last().toMap(); };
+        auto request = [](const char* action, const QString& id) { return QVariantMap{{"action", action}, {"id", id}}; };
+        // A tap opens the item's drawer, over the panel; Escape puts it away.
+        auto opens = [&](QQuickItem* item, const QString& id) {
+            h.tap(item);
+            QTRY_COMPARE(h.view->property("selected").toString(), id);
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            qobject_cast<QQuickItem*>(h.view)->forceActiveFocus();
+            QTest::keyClick(&h.window, Qt::Key_Escape);
+            QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+            QCOMPARE(h.view->property("selected").toString(), QString());
+        };
+
+        // The header, the runner on and off: a gap between, and each its own click.
+        for (const bool running : {true, false}) {
+            FakeQueueModel::s_running = running;
+            h.setView(v);
+            QQuickItem *runner = h.find("queueNarrowRunner"), *add = h.find("queueNarrowAdd");
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            apart({runner, add});
+            if (QTest::currentTestFailed()) return;
+            const QRectF a = rect(runner), b = rect(add);
+            QVERIFY2(a.right() + 5 <= b.left() || a.bottom() + 4 <= b.top(), qPrintable(say("runner", a) + say(", add", b)));
+            QVERIFY(runner->property("text").toString().startsWith(running ? "Pause" : "Start"));
+            if (width == 360 && font == 13) QVERIFY(runner->property("text").toString().endsWith("runner"));
+            h.tap(runner);
+            QTRY_COMPARE(lastRequest()["action"].toString(), QString(running ? "queue_stop" : "queue_start"));
+            h.tap(add);
+            QTRY_COMPARE(lastRequest()["action"].toString(), QString("queue_template"));
+            save(running ? "running" : "paused");
+        }
+
+        // Loose items.
+        const qreal content = width - 2 * margin;
+        qreal above = 0;
+        for (const QString& id : {QString("q2863"), QString("qhold"), QString("qwait"), QString("qtidy")}) {
+            const bool ready = id == "qhold" || id == "qwait";
+            const QString button = (ready ? "queueUnready:" : "queueReady:") + id;
+            h.view->setProperty("notice", QString());  // the last tap's, over the rows
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            auto parts = [&] { return QList<QQuickItem*>{h.find("queueLooseTitle:" + id), h.find("queueLooseStatus:" + id), h.find(button)}; };
+            apart(parts());
+            if (QTest::currentTestFailed()) return;
+            QQuickItem *title = parts()[0], *status = parts()[1];
+            const QRectF line = rect(h.find("queueLooseLine:" + id));
+            QVERIFY(line.top() >= above - 0.5);
+            above = line.bottom();
+            for (QQuickItem* p : parts()) QVERIFY2(line.contains(rect(p)), qPrintable(say(p->objectName(), rect(p)) + " outside " + say("line", line)));
+            // Room to read it, and the whole of it on hover and to a screen reader.
+            QVERIFY2(title->width() >= qMin(title->implicitWidth(), qMin(content * 0.7, 110 * s)) - 1, qPrintable(say(id, rect(title))));
+            if (id == "q2863") QCOMPARE(title->property("text").toString(), longTitle);
+            QCOMPARE(h.tooltipOf(title), title->property("text").toString());
+            QCOMPARE(h.tooltipOf(status), status->property("text").toString());
+            QAccessibleInterface* spoken = QAccessible::queryAccessibleInterface(title);
+            QVERIFY(spoken);
+            QCOMPARE(spoken->text(QAccessible::Name), title->property("text").toString());
+
+            // Its button acts and opens nothing; pending, nothing moves.
+            QList<QRectF> before;
+            for (QQuickItem* p : parts()) before << rect(p);
+            FakeQueueModel::s_requests.clear();
+            FakeQueueModel::s_defer = true;
+            h.tap(parts()[2]);
+            QTRY_COMPARE(lastRequest(), request(ready ? "queue_unready" : "queue_ready", id));
+            QCOMPARE(parts()[2]->property("text").toString(), ready ? QString("Moving…") : QString("Marking…"));
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            for (int i = 0; i < 3; ++i) QCOMPARE(rect(parts()[i]), before[i]);
+            if (id == "q2863") save("pending");
+            h.tap(parts()[2]);
+            QTest::qWait(30);
+            QCOMPARE(FakeQueueModel::s_requests.size(), 1);
+            FakeQueueModel::s_defer = false;
+            FakeQueueModel::flush();
+            QCOMPARE(h.view->property("selected").toString(), QString());
+            // Its title and its status open it.
+            opens(parts()[0], id);
+            opens(parts()[1], id);
+            if (QTest::currentTestFailed()) return;
+        }
+
+        // Dragged by its title past the next one, however tall each is.
+        {
+            const QPoint a = rect(h.find("queueLooseTitle:q2863")).center().toPoint();
+            const QRectF from = rect(h.find("queueLooseLine:q2863")), over = rect(h.find("queueLooseLine:qhold"));
+            const QPoint b(a.x(), a.y() + int(over.center().y() + 6 - from.center().y()));
+            QTest::mousePress(&h.window, Qt::LeftButton, {}, a);
+            for (int i = 1; i <= 20; ++i) QTest::mouseMove(&h.window, a + (b - a) * i / 20, 5);
+            QTest::mouseRelease(&h.window, Qt::LeftButton, {}, b);
+            QTRY_VERIFY(FakeQueueModel::s_order.contains("q2863"));
+            QCOMPARE(FakeQueueModel::s_order.mid(FakeQueueModel::s_order.size() - 4),
+                     QStringList({"qhold", "q2863", "qwait", "qtidy"}));
+            QCOMPARE(h.view->property("selected").toString(), QString());
+        }
+
+        // The track: title, every dot and fix, count and Mark ready.
+        QList<QQuickItem*> track{h.find("queueTrackTitle:sdbqm"), h.find("queueTrackCount:sdbqm"), h.find("queueTrackReady:sdbqm")};
+        for (const queue::Item& it : stack.items)
+            if (it.stack == "sdbqm") track << h.find((it.fixOf.isEmpty() ? "queueTrackDot:" : "queueTrackFix:") + it.id);
+        QVERIFY(!track.contains(nullptr));
+        apart(track);
+        if (QTest::currentTestFailed()) return;
+        QVERIFY2(track[0]->width() >= qMin(track[0]->implicitWidth(), qMin(content * 0.6, 110 * s)) - 1, qPrintable(say("title", rect(track[0]))));
+        QCOMPARE(h.tooltipOf(track[0]), track[0]->property("text").toString());
+        // The line grew to hold them: what's below starts under the last.
+        for (QQuickItem* p : track)
+            QVERIFY2(rect(p).bottom() <= rect(h.find("queueLooseLine:q2863")).top(), qPrintable(say(p->objectName(), rect(p))));
+        FakeQueueModel::s_requests.clear();
+        h.tap(track[2]);
+        QTRY_COMPARE(lastRequest(), request("queue_ready", "sdbqm"));
+        QCOMPARE(h.view->property("selected").toString(), QString());
+        for (const char* dot : {"queueTrackDot:qphs1", "queueTrackDot:qphs4", "queueTrackFix:qfxa1", "queueTrackFix:qfxg7", "queueTrackFix:q3ubf"})
+            opens(h.find(dot), QString(dot).section(':', 1));
+        if (QTest::currentTestFailed()) return;
+
+        // Opened: each phase's and fix's title, status and button.
+        h.tap(h.find("queueTrackExpand:sdbqm"));
+        QTRY_VERIFY(h.find("queueTrackRow:qr5m5") && h.find("queueTrackRow:qr5m5")->height() > 0);
+        QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+        save("open");
+        for (const queue::Item& it : stack.items) {
+            if (it.stack != "sdbqm") continue;
+            QList<QQuickItem*> parts{h.find("queueTrackRowTitle:" + it.id), h.find("queueTrackRowStatus:" + it.id)};
+            if (it.state == queue::State::Draft) parts << h.find("queueReady:" + it.id, h.find("queueTrackRow:" + it.id));
+            QVERIFY2(!parts.contains(nullptr), qPrintable(it.id));
+            apart(parts);
+            if (QTest::currentTestFailed()) return;
+            const QRectF row = rect(h.find("queueTrackRow:" + it.id));
+            for (QQuickItem* p : parts) QVERIFY2(row.contains(rect(p)), qPrintable(say(p->objectName(), rect(p)) + " outside " + say("row", row)));
+        }
+        FakeQueueModel::s_requests.clear();
+        h.tap(h.find("queueReady:qr5m5", h.find("queueTrackRow:qr5m5")));
+        QTRY_COMPARE(lastRequest(), request("queue_ready", "qr5m5"));
+        opens(h.find("queueTrackRowTitle:qr5m5"), "qr5m5");
     }
 
     // Mark ready from the tracks list: a track's button marks its stack

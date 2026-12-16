@@ -1766,7 +1766,11 @@ sketched below where they differ.
 - No boxes or gridlines on the tracks. The accent colour appears only on
   what needs you. Small motion: running pulses, the drawer slides.
 - The same component in the sidebar at narrow width (tracks shrink to one
-  line per stack) and full width as a pane.
+  line per stack) and full width as a pane. Where the sidebar is too narrow
+  for a line (its default 240 px, less with larger text), the line grows
+  instead of drawing over itself: + Add goes under the runner's button, a
+  title gets its own line with the status and Mark ready below it, and a
+  track's dots wrap. A title that's still cut off is whole in its tooltip.
 - **Empty and first-item states** (`docs/design/queue-empty-states-mock.html`):
   an empty queue shows one centred message with "Plan work with an agent"
   (the primary action; Plan work with an agent), "+ Add item" under it, and
