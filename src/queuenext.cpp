@@ -278,4 +278,49 @@ QString integrationText(const QJsonObject& v, bool gh) {
     return out;
 }
 
+QString auditText(const QJsonObject& a) {
+    QString out;
+    const QJsonObject scope = a.value(QStringLiteral("scope")).toObject();
+    const QString id = str(scope, "id");
+    out += QStringLiteral("%1: %2\n").arg(id.isEmpty() ? QStringLiteral("Whole queue")
+                                          : QStringLiteral("%1 (%2 %3)").arg(str(scope, "title"), str(scope, "kind"), id),
+                                          str(a, "headline"));
+    const QJsonObject target = a.value(QStringLiteral("target")).toObject(), ev = a.value(QStringLiteral("evidence")).toObject();
+    out += QStringLiteral("  Target:   origin's %1 at %2\n")
+               .arg(str(target, "branch"), str(target, "commit").isEmpty() ? QStringLiteral("an unknown commit") : str(target, "commit"));
+    out += QStringLiteral("  Evidence: %1%2\n").arg(str(ev, "state"), str(ev, "checked_at").isEmpty() ? QString()
+                                                                        : QStringLiteral(", checked ") + str(ev, "checked_at"));
+    auto section = [&out](const QString& title, const QStringList& lines) {
+        if (lines.isEmpty()) return;
+        out += QStringLiteral("\n%1 (%2)\n").arg(title).arg(lines.size());
+        for (const QString& l : lines) out += QStringLiteral("  %1\n").arg(l);
+    };
+    auto lines = [&a](const char* key, const char* field = "line", const QString& status = {}) {
+        QStringList l;
+        for (const QJsonValue& v : a.value(QLatin1String(key)).toArray())
+            if (status.isEmpty() || str(v.toObject(), "status") == status) l << str(v.toObject(), field);
+        return l;
+    };
+    section(QStringLiteral("Not landed"), lines("accepted", "line", QStringLiteral("absent")));
+    section(QStringLiteral("Not found, no PR recorded"), lines("accepted", "line", QStringLiteral("no_record")));
+    section(QStringLiteral("Can't be verified"), lines("accepted", "line", QStringLiteral("unverifiable")));
+    section(QStringLiteral("Unknown"), lines("accepted", "line", QStringLiteral("unknown")));
+    section(QStringLiteral("Records missing"), lines("gaps", "text"));
+    section(QStringLiteral("Unresolved"), lines("unresolved"));
+    section(QStringLiteral("Landed"), lines("accepted", "line", QStringLiteral("landed")));
+    section(QStringLiteral("Left out"), lines("excluded"));
+    section(QStringLiteral("PRs (having a commit isn't landing it)"), lines("prs"));
+    section(QStringLiteral("No PR recorded"), lines("missing_prs"));
+    QStringList next;
+    for (const QJsonValue& v : a.value(QStringLiteral("next")).toArray()) {
+        const QJsonObject o = v.toObject();
+        next << str(o, "text");
+        if (!str(o, "url").isEmpty()) next.last() += QStringLiteral("\n      ") + str(o, "url");
+        if (!str(o, "command").isEmpty()) next.last() += QStringLiteral("\n      $ ") + str(o, "command");
+    }
+    section(QStringLiteral("Next, yours to do"), next);
+    out += QStringLiteral("\n%1\n").arg(str(a, "note"));
+    return out;
+}
+
 }  // namespace queue

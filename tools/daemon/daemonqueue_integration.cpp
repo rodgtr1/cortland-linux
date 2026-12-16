@@ -61,13 +61,17 @@ QString lastLineOf(const QString& err, const QString& fallback) {
 // changes once it says which commit it had, and which one merged it.
 bool due(const queue::RemoteLook& l, qint64 now) { return !l.asked || now - l.at > queue::kIntegrationFreshMs; }
 bool due(const queue::RemotePr& p, qint64 now) {
-    if (p.ok && p.state == QLatin1String("MERGED") && !p.headRefOid.isEmpty() && !p.mergeCommit.isEmpty()) return false;
+    if (settled(p)) return false;
     return due(static_cast<const queue::RemoteLook&>(p), now);
 }
 
 }  // namespace
 
 namespace daemonqueue {
+
+bool settled(const queue::RemotePr& p) {
+    return p.ok && p.state == QLatin1String("MERGED") && !p.headRefOid.isEmpty() && !p.mergeCommit.isEmpty();
+}
 
 bool integrationLookUp(const QString& root, const IntegrationLookups& what, IntegrationCache& cache) {
     bool changed = false;

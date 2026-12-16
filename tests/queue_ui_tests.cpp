@@ -740,6 +740,87 @@ private slots:
         p.type("ght");
         QCOMPARE(p.find("queueFeedback")->property("text").toString(), QString("half a thought"));
     }
+
+    // Verify landed work: what's missing shows first, and what it found stops
+    // reading as settled once the queue changes or another scope is picked.
+    void landedAuditShowsWhatsMissing_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1000;
+        QTest::newRow("sidebar") << 360;
+    }
+    void landedAuditShowsWhatsMissing() {
+        QFETCH(int, width);
+        Panel p;
+        p.open(width, 2000);
+        const QString sha = "4e1f4f5c78fbc928f151783e9eaa03d09fbfcede";
+        auto row = [](const QString& id, const QString& status, const QString& line) {
+            return QJsonObject{{"id", id}, {"status", status}, {"line", line}};
+        };
+        const QJsonObject missing{
+            {"outcome", "outstanding"}, {"all_clear", false}, {"tone", "blocked"}, {"headline", "1 of 3 accepted items isn't in main at 4e1f4f5; 1 more can't be verified"},
+            {"target", QJsonObject{{"branch", "main"}, {"commit", sha}}},
+            {"accepted", QJsonArray{row("qone1", "absent", "qone1 · Parser errors at 3010db4: PR #3 was merged into queue/qpaaa, not main, and main doesn't have that merge (f7d719b)"),
+                                    row("qtwo1", "no_record", "qtwo1 · Retry on timeout at 21ad5e3: not in main's history, and no PR is recorded for it"),
+                                    row("qdon1", "landed", "qdon1 · Item qdon1 at acf3f20: in main's history")}},
+            {"unresolved", QJsonArray{QJsonObject{{"id", "qdra1"}, {"line", "qdra1 · Item qdra1 (fix of qdon1): a draft, not marked ready"}}}},
+            {"excluded", QJsonArray{QJsonObject{{"id", "qdrop"}, {"line", "qdrop · Old idea: dropped"}}}},
+            {"prs", QJsonArray{QJsonObject{{"line", "PR #3, merged into queue/qpaaa; has qone1"}}}},
+            {"next", QJsonArray{QJsonObject{{"text", "Open a PR from queue/qpaaa onto main, and merge it: it has work that was merged there and not into main"},
+                                            {"command", "git log --oneline 4e1f4f5..f7d719b"}, {"url", "https://example.invalid/pull/3"}}}},
+            {"note", "About integration history: whether each accepted commit reached main, not whether something reverted it since."}};
+        const QJsonObject clear{{"outcome", "all_clear"}, {"all_clear", true}, {"tone", "done"}, {"headline", "All 2 accepted items reached main at 4e1f4f5"},
+                                {"target", QJsonObject{{"branch", "main"}, {"commit", sha}}}, {"accepted", QJsonArray{row("qdon1", "landed", "qdon1: in main's history")}}};
+        auto color = [&](const QString& name) { return p.find(name)->property("color").value<QColor>(); };
+
+        p.tap("queueAuditRun");
+        QTRY_COMPARE(p.daemon.waiting.size(), 1);
+        QCOMPARE(p.text("queueAuditRun"), QString("Verifying…"));
+        p.tap("queueAuditRun");  // one at a time
+        QCOMPARE(p.daemon.asked[0]["action"].toString(), QString("queue_audit"));
+        QVERIFY(!p.daemon.asked[0].contains("id"));
+        p.daemon.ok(0, missing);
+        QTRY_VERIFY(p.shown("queueAuditLine:qone1"));
+        QVERIFY(p.shown("queueAuditLine:qtwo1") && p.shown("queueAuditLine:qdra1") && p.shown("queueAuditNext:0"));
+        QVERIFY(!p.shown("queueAuditLine:qdon1") && !p.shown("queueAuditLine:qdrop"));
+        QVERIFY(p.text("queueAuditTarget").contains(sha));
+        p.shot(QString("audit-outstanding-%1").arg(width));
+        p.tap("queueAuditAll");
+        QTRY_VERIFY(p.shown("queueAuditLine:qdon1") && p.shown("queueAuditLine:qdrop"));
+        p.shot(QString("audit-everything-%1").arg(width));
+        QCOMPARE(p.daemon.waiting.size(), 1);
+
+        // One stack; picking it drops what was said of the whole queue.
+        p.tap("queueAuditScope");
+        QTRY_VERIFY(p.shown("queueAuditScope:strak"));
+        p.shot(QString("audit-scope-%1").arg(width));
+        p.tap("queueAuditScope:strak");
+        QTRY_VERIFY(!p.shown("queueAuditHeadline"));
+        p.tap("queueAuditRun");
+        QTRY_COMPARE(p.daemon.waiting.size(), 2);
+        QCOMPARE(p.daemon.asked[1]["id"].toString(), QString("strak"));
+        p.daemon.ok(1, clear);
+        QTRY_VERIFY(p.shown("queueAuditHeadline"));
+        const QColor done = color("queueAuditHeadline");
+        QVERIFY(!p.shown("queueAuditOutdated"));
+        p.shot(QString("audit-clear-%1").arg(width));
+        // A refresh with nothing new leaves it; a change in the queue doesn't.
+        p.daemon.changed();
+        p.settle();
+        QVERIFY(!p.shown("queueAuditOutdated"));
+        p.daemon.state["qdra1"] = "done";
+        p.daemon.changed();
+        QTRY_VERIFY(p.shown("queueAuditOutdated"));
+        QVERIFY(color("queueAuditHeadline") != done);
+        p.shot(QString("audit-outdated-%1").arg(width));
+
+        p.tap("queueAuditRun");
+        QTRY_COMPARE(p.daemon.waiting.size(), 3);
+        p.daemon.fail(2, "The queue is off");
+        QTRY_COMPARE(p.text("queueAuditError"), QString("The queue is off"));
+        QVERIFY(!p.shown("queueAuditHeadline"));
+        QCOMPARE(p.daemon.count("queue_audit"), 3);
+        QCOMPARE(p.daemon.asked.size(), 3);  // and nothing else was asked for
+    }
 };
 
 QTEST_MAIN(QueueUiTests)

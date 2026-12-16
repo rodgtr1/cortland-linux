@@ -5052,7 +5052,8 @@ QStringList agentChoices(const Installed& installed) {
 bool agentMay(const QString& action) {
     // queue_verdict isn't here: it's the item's reviewer's alone (cortlandd checks).
     return action == QLatin1String("queue_add") || action == QLatin1String("queue_propose") || action == QLatin1String("queue_list") ||
-           action == QLatin1String("queue_show") || action == QLatin1String("queue_status");
+           action == QLatin1String("queue_show") || action == QLatin1String("queue_status") ||
+           action == QLatin1String("queue_audit");
 }
 
 }  // namespace queue

@@ -2833,6 +2833,7 @@ Rectangle {
                 height: Math.max(0, emptyCol.anchors.topMargin + emptyCol.height + view.px(24)
                                     - (view.narrow ? mainCol.y : mainCol.spacing))
             }
+            QueueAudit { qv: view; model: qm }
             PastRuns {}
         }
     }

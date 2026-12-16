@@ -207,6 +207,14 @@ QString branchCommit(const QString& root, const QString& ref);
 // A local branch's commit (queue::Tip), each asked of git once.
 queue::Tip tipsOf(const QString& root);
 void queueTrust(const QString& root, const queue::Item& item);
+// A merged PR whose answer says which commit it had and which one merged it:
+// it never changes, so it's never asked about again.
+bool settled(const queue::RemotePr& pr);
+// Off the event loop: queue_audit's whole reply for `id` (a stack or item;
+// empty: the whole queue). Asks origin before and after, and GitHub about the
+// recorded PRs; never fetches, pushes or writes anything but `cache`
+// (daemonqueue_audit.cpp).
+QJsonObject landedAudit(const QString& root, const QString& id, IntegrationCache& cache);
 
 }  // namespace daemonqueue
 }  // namespace cortlandd

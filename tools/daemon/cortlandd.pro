@@ -43,6 +43,7 @@ HEADERS += \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
     ../../src/queue.h \
+    ../../src/queueaudit.h \
     ../../src/textdiff.h \
     ../../src/turncoordinator.h \
     ../../src/turnsnapshots.h \
@@ -64,6 +65,7 @@ SOURCES += \
     daemonqueue_runner.cpp \
     daemonqueue_review.cpp \
     daemonqueue_integration.cpp \
+    daemonqueue_audit.cpp \
     daemonqueue_followup.cpp \
     daemonchecks.cpp \
     daemongate.cpp \
@@ -94,6 +96,7 @@ SOURCES += \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \
     ../../src/queue.cpp \
+    ../../src/queueaudit.cpp \
     ../../src/queuenext.cpp \
     ../../src/queueoverlap.cpp \
     ../../src/queuefollowup.cpp \

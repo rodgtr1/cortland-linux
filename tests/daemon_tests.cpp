@@ -10616,6 +10616,239 @@ private slots:
         QVERIFY(queue::loadAttempts(r.q.qdir, id).isEmpty());
     }
 
+    // ---- Landed work (docs/queue.md, "Landed work") ----
+
+    // Child PRs merged into their parents' branches after the parents had
+    // landed: GitHub calls them merged, and main has none of it until a later
+    // PR brings both branches in. Then a late nested fix, a squash, direct
+    // commits, and each way the evidence can fall short. All in a disposable
+    // repository and origin; the audit itself changes neither.
+    void queueAuditFollowsWorkToTheDefaultBranch() {
+        MergeRig m;
+        wire(m.rig);
+        QVERIFY(m.setUp(false, "true"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        QFile::remove(m.qdir + QStringLiteral("/qsixt.md"));
+        QFile::remove(m.qdir + QStringLiteral("/stacks/ssixt.md"));
+        m.rig.git({"--git-dir", m.origin, "symbolic-ref", "HEAD", "refs/heads/main"});
+        m.rig.write("bin/gh", "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                              "[ -e \"$d/hook\" ] && sh \"$d/hook\"\n"
+                              "[ \"$1 $2\" = 'pr view' ] && cat \"$d/pr$(basename \"$3\").json\" && exit 0\nexit 1\n");
+        auto pr = [&](int n, const QString& state, const QString& branch, const QString& head, const QString& base, const QString& merge) {
+            QJsonObject o{{"url", QString("https://github.com/o/r/pull/%1").arg(n)}, {"number", n}, {"state", state}, {"headRefName", branch},
+                          {"headRefOid", head}, {"baseRefName", base}, {"isCrossRepository", false}};
+            if (!merge.isEmpty()) o["mergeCommit"] = QJsonObject{{"oid", merge}};
+            m.rig.write(QString("bin/pr%1.json").arg(n), QJsonDocument(o).toJson());
+        };
+        auto push = [&](const QString& what, const QString& to) { m.rig.git({"push", "-q", "-f", "origin", what + ":refs/heads/" + to}); };
+        auto save = [&](const QString& id, const QString& base, const QString& commit, int prNo = 0, const QString& fixOf = {}) {
+            queue::Item it;
+            it.id = id;
+            it.title = "Item " + id;
+            it.state = commit.isEmpty() ? queue::State::Draft : queue::State::Done;
+            it.base = base;
+            it.fixOf = fixOf;
+            it.branch = "queue/" + id;
+            it.acceptedCommit = commit;
+            if (prNo) {
+                it.prUrl = QString("https://github.com/o/r/pull/%1").arg(prNo);
+                it.prBranch = it.branch;
+                it.publishedCommit = commit;
+            }
+            return queue::saveItem(m.qdir, it);
+        };
+        auto edit = [&](const QString& id, auto change) {
+            auto it = queue::loadItem(m.qdir, id);
+            if (!it) return false;
+            change(*it);
+            return queue::saveItem(m.qdir, *it);
+        };
+        auto run = [&](const QString& id = {}) {
+            QJsonObject r{{"action", "queue_audit"}, {"cwd", m.root}};
+            if (!id.isEmpty()) r["id"] = id;
+            return m.rig.ipc(r)["result"].toObject();
+        };
+        auto row = [](const QJsonObject& a, const QString& id) {
+            for (const QJsonValue& v : a["accepted"].toArray())
+                if (v["id"].toString() == id) return v.toObject();
+            return QJsonObject();
+        };
+        auto is = [&](const QJsonObject& a, const QString& id) { return row(a, id)["status"].toString(); };
+        auto steps = [](const QJsonObject& a) {
+            QString s;
+            for (const QJsonValue& v : a["next"].toArray()) s += v["text"].toString() + " [" + v["command"].toString() + "]\n";
+            return s;
+        };
+        auto covers = [](const QJsonObject& a, int n) {
+            QStringList l;
+            for (const QJsonValue& v : a["prs"].toArray())
+                if (v["number"].toInt() == n)
+                    for (const QJsonValue& id : v["covers"].toArray()) l << id.toString();
+            l.sort();
+            return l;
+        };
+        auto untouched = [&] {
+            QByteArray s = m.rig.git({"for-each-ref"}) + m.rig.git({"--git-dir", m.origin, "for-each-ref"}) + m.rig.git({"status", "--porcelain"});
+            for (const QFileInfo& f : QDir(m.qdir).entryInfoList({"*.md"}, QDir::Files)) {
+                QFile file(f.filePath());
+                if (file.open(QIODevice::ReadOnly)) s += f.fileName().toUtf8() + file.readAll();
+            }
+            return s + (QFileInfo::exists(m.root + "/.git/FETCH_HEAD") ? "fetched" : "");
+        };
+
+        // The parents land with their PRs, then each child's PR is merged
+        // into its parent's branch.
+        const QString m0 = m.sha("main");
+        const QString p1 = m.commit({m0}, {{"p1", "1"}}, "parent 1"), p2 = m.commit({m0}, {{"p2", "2"}}, "parent 2");
+        const QString k1 = m.commit({p1}, {{"k1", "1"}}, "child 1"), k2 = m.commit({p2}, {{"k2", "2"}}, "child 2");
+        const QString m1 = m.commit({m0, p1}, {{"p1", "1"}}, "Merge #1"), m2 = m.commit({m1, p2}, {{"p2", "2"}}, "Merge #2");
+        const QString into1 = m.commit({p1, k1}, {{"k1", "1"}}, "Merge #3"), into2 = m.commit({p2, k2}, {{"k2", "2"}}, "Merge #4");
+        push(m2, "main");
+        push(into1, "queue/qpaaa");
+        push(into2, "queue/qpbbb");
+        pr(1, "MERGED", "queue/qpaaa", p1, "main", m1);
+        pr(2, "MERGED", "queue/qpbbb", p2, "main", m2);
+        pr(3, "MERGED", "queue/qkaaa", k1, "queue/qpaaa", into1);
+        pr(4, "MERGED", "queue/qkbbb", k2, "queue/qpbbb", into2);
+        QVERIFY(save("qpaaa", "main", p1, 1) && save("qpbbb", "main", p2, 2));
+        QVERIFY(save("qkaaa", "queue/qpaaa", k1, 3) && save("qkbbb", "queue/qpbbb", k2, 4));
+        QVERIFY(edit("qkaaa", [](queue::Item& it) { it.prDismissed = "queue/qkaaa"; it.finished = QDateTime::currentDateTimeUtc().addDays(-2).toString(Qt::ISODate); }));
+
+        const QByteArray before = untouched();
+        QJsonObject a = run();
+        QCOMPARE(a.value("target")["commit"].toString(), m2);
+        QCOMPARE(a["outcome"].toString(), QString("outstanding"));
+        QCOMPARE(is(a, "qpaaa") + is(a, "qpbbb"), QString("landedlanded"));
+        QCOMPARE(is(a, "qkaaa") + is(a, "qkbbb"), QString("absentabsent"));
+        QVERIFY(row(a, "qkaaa")["dismissed"].toBool());
+        QVERIFY2(row(a, "qkaaa")["why"].toString().contains("merged into queue/qpaaa, not main"), qPrintable(row(a, "qkaaa")["why"].toString()));
+        QCOMPARE(covers(a, 3), QStringList{"qkaaa"});  // covered, not landed
+        QCOMPARE(covers(a, 1), QStringList{"qpaaa"});
+        QVERIFY2(steps(a).contains("Open a PR from queue/qpaaa onto main") && steps(a).contains("Open a PR from queue/qpbbb onto main"), qPrintable(steps(a)));
+        QCOMPARE(run("qkbbb").value("counts")["accepted"].toInt(), 1);
+        QCOMPARE(run("qpaaa")["outcome"].toString(), QString("all_clear"));
+
+        // A nested fix accepted late, then one PR brings both branches in.
+        const QString f1 = m.commit({k1}, {{"f1", "1"}}, "fix"), f2 = m.commit({f1}, {{"f2", "2"}}, "fix of the fix");
+        QVERIFY(save("qfaaa", "queue/qkaaa", f1, 0, "qkaaa") && save("qfbbb", "queue/qfaaa", f2, 0, "qfaaa"));
+        const QString both = m.commit({into1, into2}, {{"k2", "2"}, {"p2", "2"}}, "both"), m5 = m.commit({m2, both}, {{"k1", "1"}, {"k2", "2"}}, "Merge #5");
+        push(m5, "main");
+        pr(5, "MERGED", "queue/qintg", both, "main", m5);
+        a = run();
+        QCOMPARE(is(a, "qkaaa") + is(a, "qkbbb"), QString("landedlanded"));
+        QCOMPARE(is(a, "qfaaa") + is(a, "qfbbb"), QString("absentabsent"));
+        QVERIFY(row(a, "qfbbb")["why"].toString().contains("before this was accepted"));
+        // One PR carries both, from the newer one's branch.
+        QCOMPARE(a.value("next").toArray().size(), 1);
+        QVERIFY2(steps(a).contains("Open a PR from queue/qfbbb") && steps(a).contains("it has qfaaa, qfbbb"), qPrintable(steps(a)));
+        // Recorded for an item of its own, that one PR covers them both.
+        QVERIFY(save("qintg", "main", both, 5));
+        a = run();
+        QCOMPARE(covers(a, 5), (QStringList{"qintg", "qkaaa", "qkbbb"}));
+        QCOMPARE(a["outcome"].toString(), QString("outstanding"));
+        QCOMPARE(run("qkbbb")["outcome"].toString(), QString("all_clear"));
+
+        // The fixes squashed in by a PR whose head had both; a commit put on
+        // main directly, with no PR, is there all the same, and says so.
+        const QString squash = m.commit({m5}, {{"f1", "1"}, {"f2", "2"}}, "Squash #6");
+        const QString direct = m.commit({squash}, {{"direct", "1"}}, "direct");
+        push(direct, "main");
+        pr(6, "MERGED", "queue/qsqsh", f2, "main", squash);
+        QVERIFY(save("qsqsh", "main", f2, 6) && save("qdirc", "main", direct));
+        a = run();
+        QVERIFY2(a["all_clear"].toBool(), qPrintable(a["headline"].toString() + steps(a)));
+        QCOMPARE(row(a, "qfaaa")["how"].toString(), QString("pr"));
+        QCOMPARE(row(a, "qdirc")["how"].toString(), QString("ancestry"));
+        QCOMPARE(row(a, "qdirc")["pr_record"].toString(), QString("missing"));
+        // Read by the same PR, kept: another head for it is no proof.
+        QVERIFY(edit("qsqsh", [](queue::Item& it) { it.prBranch = "queue/another"; }));
+        a = run("qkaaa");
+        QVERIFY(is(a, "qfaaa") != "landed" && !a["all_clear"].toBool());
+        QVERIFY(edit("qsqsh", [](queue::Item& it) { it.prBranch = "queue/qsqsh"; }));
+
+        // cortland-ctl says the same, and its exit code.
+        int code = -1;
+        QString text = m.ctl({"queue", "audit"}, &code);
+        QCOMPARE(code, 0);
+        QVERIFY2(text.contains("reached main at " + direct.left(7)) && text.contains(direct) && text.contains("not whether something reverted it"), qPrintable(text));
+
+        // Rebased in by hand: the same change under another commit, no PR.
+        const QString mine = m.commit({m5}, {{"hand", "1"}}, "by hand"), copy = m.commit({direct}, {{"hand", "1"}}, "by hand");
+        QVERIFY(save("qhand", "main", mine));
+        QCOMPARE(is(run("qhand"), "qhand"), QString("no_record"));
+        push(copy, "main");
+        a = run("qhand");
+        QCOMPARE(is(a, "qhand"), QString("unverifiable"));
+        QVERIFY(row(a, "qhand")["why"].toString().contains("identical change"));
+        QFile::remove(m.qdir + "/qhand.md");
+        QVERIFY(run()["all_clear"].toBool());
+
+        // A commit this repository doesn't have, an open draft, a stack whose
+        // file is gone, and a dropped item: each said, none all clear but the last.
+        QVERIFY(save("qmiss", "main", QString(40, '7')));
+        a = run();
+        QCOMPARE(is(a, "qmiss"), QString("unknown"));
+        QVERIFY(!a["all_clear"].toBool() && steps(a).contains("git fetch origin 7777"));
+        QFile::remove(m.qdir + "/qmiss.md");
+        QVERIFY(save("qdraf", "main", {}, 0, "qkbbb"));
+        QCOMPARE(run()["outcome"].toString(), QString("landed_open"));
+        QVERIFY(edit("qdraf", [](queue::Item& it) { it.state = queue::State::Dropped; }));
+        a = run();
+        QVERIFY(a["all_clear"].toBool());
+        QCOMPARE(a["excluded"].toArray().size(), 1);
+        QVERIFY(edit("qdirc", [](queue::Item& it) { it.stack = "sgone"; }));
+        a = run();
+        QCOMPARE(a["outcome"].toString(), QString("unverified"));
+        QCOMPARE(a.value("gaps")[0]["kind"].toString(), QString("missing_unit"));
+        QCOMPARE(row(a, "qdirc")["pr_record"].toString(), QString("unit_missing"));
+        QCOMPARE(run("sgone")["outcome"].toString(), QString("unverified"));
+        QVERIFY(edit("qdirc", [](queue::Item& it) { it.stack.clear(); }));
+        QVERIFY(!m.rig.ipc({{"action", "queue_audit"}, {"cwd", m.root}, {"id", "qnone"}})["ok"].toBool());
+
+        // main moves during the audit: an open PR is asked about each time,
+        // and someone merges while it is.
+        const QString ahead = m.commit({copy}, {{"ahead", "1"}}, "ahead");
+        push(ahead, "spare");
+        pr(9, "OPEN", "queue/qopen", copy, "main", {});
+        QVERIFY(save("qopen", "main", copy, 9));
+        QVERIFY(run()["all_clear"].toBool());  // open, but its commit is there
+        m.rig.write("bin/hook", "git --git-dir=" + m.origin.toUtf8() + " update-ref refs/heads/main " + ahead.toUtf8() + "\n");
+        a = run();
+        QCOMPARE(a.value("evidence")["state"].toString(), QString("moved"));
+        QVERIFY(!a["all_clear"].toBool());
+        QFile::remove(m.bin + "/hook");
+        QVERIFY(run()["all_clear"].toBool());
+
+        // Moved by someone else, to a commit that isn't here: not guessed at
+        // from the main this repository knows, until it's fetched.
+        const QString clone = m.rig.dir.filePath("clone");
+        m.rig.git({"clone", "-q", m.origin, clone});
+        m.rig.git({"-C", clone, "commit", "-q", "--allow-empty", "-m", "elsewhere"});
+        m.rig.git({"-C", clone, "push", "-q", "origin", "main"});
+        a = run();
+        QCOMPARE(a.value("evidence")["state"].toString(), QString("missing"));
+        QCOMPARE(a["outcome"].toString(), QString("unverified"));
+        QVERIFY(steps(a).contains("[git fetch origin]"));
+        QVERIFY(untouched() != before && !untouched().endsWith("fetched"));  // the audit didn't
+        m.rig.git({"fetch", "-q", "origin"});
+        QVERIFY(run()["all_clear"].toBool());
+
+        // Offline; and every audit so far left both repositories alone.
+        const QByteArray still = untouched();
+        run();
+        m.ctl({"queue", "audit", "--json"}, &code);
+        m.rig.git({"remote", "set-url", "origin", m.rig.dir.filePath("nowhere.git")});
+        a = run();
+        QCOMPARE(a.value("evidence")["state"].toString(), QString("offline"));
+        QCOMPARE(a.value("counts")["unknown"].toInt(), a.value("counts")["accepted"].toInt());
+        text = m.ctl({"queue", "audit"}, &code);
+        QCOMPARE(code, 1);
+        QVERIFY2(text.contains("Can't verify: couldn't ask origin"), qPrintable(text));
+        QCOMPARE(untouched(), still);
+        for (const QByteArray& line : m.rig.read("bin/gh.log").split('\n')) QVERIFY2(line.isEmpty() || line.startsWith("pr view "), line);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
     // ---- Merge readiness (docs/queue.md, "Merge readiness") ----
 
     // main moves cleanly, then with a conflicting edit to the same block; a

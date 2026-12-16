@@ -824,6 +824,61 @@ cortland-api's `GET /v1/events?type=queue`) as `{type: "queue", root, repo,
 needs?, at}`, so a phone or a script can refresh or notify without a
 window (protocol.md §4.3).
 
+### Landed work
+
+The integration view is about one unit and its PR. The last question is
+about all of it: did everything you accepted reach origin's default branch?
+A PR that GitHub calls merged may have gone into a parent's branch after the
+parent had landed, and a fix may have been accepted after its PR merged.
+
+**Verify landed work**, above Past runs in the panel, or
+
+```sh
+cortland-ctl queue audit [stack|id] [--json]
+```
+
+checks the whole queue, or one stack or loose item. It reads only: origin is
+asked (`git ls-remote`) at the start and again at the end, GitHub about the
+recorded PRs, and the rest is this repository's history. It fetches, pushes
+and merges nothing, and offers no button that does. Agents' panes may run it.
+
+**What it goes through** is the item and stack files, not the cards and
+tracks: every accepted phase, loose item and fix at any depth, those whose
+card you dismissed, under Past runs or under a dropped fix included. Each is
+looked for by its `accepted_commit` in the default branch, as origin names
+it, at the one commit the answer names:
+
+| status | when |
+|---|---|
+| `landed` | the commit is in the branch's history, however it got there (a commit put there directly counts); or a recorded PR had it and was merged as a commit that is |
+| `absent` | it isn't, and its PR says where it is: open, closed, merged into another branch, or merged before this was accepted |
+| `no_record` | it isn't, and no PR is recorded: never published, or squashed by hand, which can't be told apart |
+| `unverifiable` | the evidence doesn't tie up: no accepted commit on record, a PR whose head or identity isn't the recorded one, a head rewritten before it merged, a merge the branch no longer has, or the same changes there under other commits (rebased or cherry-picked by hand) |
+| `unknown` | it can't be looked for now: offline, GitHub didn't answer, a commit this repository doesn't have, a shallow clone |
+
+A squash leaves no ancestry, so it counts only by its PR: the recorded URL
+and head branch, a head that has the accepted commit, and a merge commit in
+the default branch. A squash into a parent's branch is followed the same way
+to where that branch went.
+
+**PR coverage is listed apart**: which of the accepted work each PR brought,
+one PR often several items', whatever became of it. An item with no PR
+recorded is listed too, landed or not.
+
+**All clear** takes all of this, and otherwise the answer says what's missing:
+every accepted commit landed, nothing unresolved (a draft, or work not
+accepted yet: "landed, with items unresolved"), every record there (a stack
+file or item that's gone or unreadable is named), and origin and the queue the
+same at the end as at the start. `cortland-ctl` exits 0 only then. In the
+panel an answer stops counting after 2 minutes, or once the queue changes.
+Dropped items are listed as left out.
+
+**What's next** is for you to do: merge this PR, open one from that branch,
+fetch and verify again. Commands given with it only read or fetch.
+
+It is about integration history: a commit that landed and was reverted later
+still landed. Runs that retention removed have no files left to check.
+
 ## When a phase surfaces a bug
 
 The rule: **fix in place while nothing is built on top yet. Once something
@@ -1767,6 +1822,7 @@ cortland-ctl queue recheck <id>            # in review: its checks again, worktr
 cortland-ctl queue update <id> [--expect-head C --expect-onto C]
                                            # as queue why offers: onto its base branch, then recheck (not from agent panes)
 cortland-ctl queue integration [stack|id] [--refresh] [--json]   # each PR's next step, in words
+cortland-ctl queue audit [stack|id] [--json]   # whether everything accepted reached origin's default branch
 cortland-ctl queue check-merge <stack|id> [--wait|--cancel]   # its checks, combined with its target (not from agent panes)
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
 cortland-ctl queue unready <id>            # ready → draft, before it starts: Move to draft (not from agent panes)

@@ -388,6 +388,23 @@ struct QueueHarness {
         const QPointF c = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
         QTest::mouseClick(&window, Qt::LeftButton, {}, c.toPoint());
     }
+    // Wrapped content can push the next action below the viewport.
+    // Scroll as a user would, then exercise the actual pointer target.
+    void tapVisible(QQuickItem* item) {
+        QVERIFY(item);
+        QVERIFY(QQuickTest::qWaitForPolish(&window));
+        for (auto* f = item->parentItem(); f; f = f->parentItem()) {
+            if (!f->inherits("QQuickFlickable")) continue;
+            const QRectF at = item->mapRectToItem(f, item->boundingRect());
+            if (at.top() >= 0 && at.bottom() <= f->height()) continue;
+            const qreal limit = std::max(0.0, f->property("contentHeight").toReal() - f->height());
+            const qreal y = f->property("contentY").toReal() + at.center().y() - f->height() / 2;
+            f->setProperty("contentY", std::clamp(y, 0.0, limit));
+            QVERIFY(QQuickTest::qWaitForPolish(&window));
+        }
+        QVERIFY2(QRectF(QPointF(), window.size()).contains(item->mapToScene(item->boundingRect().center())), qPrintable(item->objectName()));
+        tap(item);
+    }
     // Show `view` (QueueModel.view) instead of the harness's own.
     void setView(const QVariantMap& v) {
         FakeQueueModel::s_view = v;
@@ -11650,6 +11667,7 @@ private slots:
         for (const int width : {1100, 400}) {
             QueueHarness h(width);
             QVERIFY(h.view);
+            if (width == 400) h.window.resize(width, 480);  // exercise scrolling past the audit section
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
             h.setView(pastQueueView());
             QQuickItem* toggle = nullptr;
@@ -11657,7 +11675,7 @@ private slots:
             QCOMPARE(h.find("queuePastCount")->property("text").toString(), QString("2"));
             // Folded: no runs until it's opened.
             QVERIFY(!h.find("queuePastRun:sdone"));
-            h.tap(toggle);
+            h.tapVisible(toggle);
             QQuickItem* stackRun = nullptr;
             QTRY_VERIFY((stackRun = h.find("queuePastRun:sdone")) && stackRun->isVisible());
             QQuickItem* looseRun = h.find("queuePastRun:qloo1");
@@ -11668,7 +11686,7 @@ private slots:
             if (width == 400) {
                 // Narrow: a tap on the run shows its phases.
                 QVERIFY(!h.find("queuePastRow:qst01") || !h.find("queuePastRow:qst01")->isVisible());
-                h.tap(h.findText("Search sort"));
+                h.tapVisible(h.findText("Search sort"));
             }
             QQuickItem* phase = nullptr;
             QTRY_VERIFY((phase = h.find("queuePastRow:qst01")) && phase->isVisible());
@@ -11678,13 +11696,13 @@ private slots:
             QCOMPARE(h.find("queuePastBranch:sdone")->property("text").toString(), QString("queue/qst02"));
             QVERIFY(h.find("queuePastPr:sdone")->isVisible());
             QCOMPARE(h.tooltipOf(h.find("queuePastPr:sdone")), QString("https://github.com/o/r/pull/9"));
-            h.tap(h.find("queuePastBranch:sdone"));  // copies it
+            h.tapVisible(h.find("queuePastBranch:sdone"));  // copies it
             QTRY_COMPARE(h.desktop.copied.value(h.desktop.copied.size() - 1), QString("queue/qst02"));
             if (width == 1100) QVERIFY(h.findText("Looks right: tests cover it."));  // the sign-off, full width
 
             // A phase opens the drawer, read only.
             FakeQueueModel::s_actions.clear();
-            h.tap(phase);
+            h.tapVisible(phase);
             QTRY_COMPARE(h.view->property("selected").toString(), QString("qst01"));
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             QVERIFY(h.view->property("pastSelected").toBool());
@@ -11703,7 +11721,7 @@ private slots:
             QVERIFY(!h.view->property("pastSelected").toBool());
             QTRY_VERIFY(!h.find("queueDrawer")->isVisible());  // faded out: it no longer takes the tap
             // Folding hides the runs again.
-            h.tap(toggle);
+            h.tapVisible(toggle);
             QTRY_VERIFY(!h.find("queuePastRun:sdone"));
         }
     }
@@ -12494,23 +12512,6 @@ private slots:
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
             h.window.resize(width, width == 1200 ? 1300 : width == 280 ? 700 : 1150);
             const bool wide = width == 1200;
-            // A wrapped fix can push the next action below the viewport.
-            // Scroll as a user would, then exercise the actual pointer target.
-            auto tapVisible = [&](QQuickItem* item) {
-                QVERIFY(item);
-                QVERIFY(QQuickTest::qWaitForPolish(&h.window));
-                for (auto* f = item->parentItem(); f; f = f->parentItem()) {
-                    if (!f->inherits("QQuickFlickable")) continue;
-                    const QRectF at = item->mapRectToItem(f, item->boundingRect());
-                    if (at.top() >= 0 && at.bottom() <= f->height()) continue;
-                    const qreal limit = std::max(0.0, f->property("contentHeight").toReal() - f->height());
-                    const qreal y = f->property("contentY").toReal() + at.center().y() - f->height() / 2;
-                    f->setProperty("contentY", std::clamp(y, 0.0, limit));
-                    QVERIFY(QQuickTest::qWaitForPolish(&h.window));
-                }
-                QVERIFY2(QRectF(QPointF(), h.window.size()).contains(rect(item).center()), qPrintable(item->objectName()));
-                h.tap(item);
-            };
             auto save = [&](const char* what) {
                 if (shot.isEmpty()) return;
                 QTest::qWait(350);
@@ -12535,7 +12536,7 @@ private slots:
                 QCOMPARE(h.tooltipOf(h.find("queueTrackFix:qr5m5")),
                          "Fix for the phase 3 fix q6psn · draft\nWaits for the phase 4 fix q3ubf (running)\n" + name);
                 save("folded");
-                tapVisible(h.find("queueTrackExpand:sdbqm"));
+                h.tapVisible(h.find("queueTrackExpand:sdbqm"));
                 QTRY_VERIFY(h.find(rowName + "qr5m5"));
             }
             QTRY_VERIFY(h.find(rowName + "qr5m5")->isVisible() && h.find(rowName + "qr5m5")->height() > 0);
@@ -12564,18 +12565,18 @@ private slots:
             const QVariantMap ready{{"action", "queue_ready"}, {"id", "qr5m5"}}, drop{{"action", "queue_drop"}, {"id", "qr5m5"}};
             QQuickItem* button = h.find("queueReady:qr5m5", row);
             QVERIFY(button && button->isVisible() && rect(button).right() <= width + 0.5);
-            tapVisible(button);
+            h.tapVisible(button);
             QTRY_COMPARE(lastRequest(), ready);
             QCOMPARE(h.view->property("selected").toString(), QString());
             FakeQueueModel::s_requests.clear();
             QTRY_VERIFY(h.find("queueStackHeldReady:qr5m5")->isEnabled());
-            tapVisible(h.find("queueStackHeldReady:qr5m5"));
+            h.tapVisible(h.find("queueStackHeldReady:qr5m5"));
             QTRY_COMPARE(lastRequest(), ready);
-            tapVisible(h.find("queueStackHeldDrop:qr5m5"));
+            h.tapVisible(h.find("queueStackHeldDrop:qr5m5"));
             QTRY_COMPARE(h.find("queueStackHeldDrop:qr5m5")->property("text").toString(), QString("Click again to drop"));
-            tapVisible(h.find("queueStackHeldDrop:qr5m5"));
+            h.tapVisible(h.find("queueStackHeldDrop:qr5m5"));
             QTRY_COMPARE(lastRequest(), drop);
-            tapVisible(title);
+            h.tapVisible(title);
             QTRY_COMPARE(h.view->property("selected").toString(), QString("qr5m5"));
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
@@ -12585,9 +12586,9 @@ private slots:
             FakeQueueModel::s_requests.clear();
             QQuickItem* drawerDrop = h.find("queueDrawerDrop");
             QVERIFY(drawerDrop && drawerDrop->isVisible());
-            tapVisible(drawerDrop);
+            h.tapVisible(drawerDrop);
             QTest::qWait(50);
-            if (lastRequest().isEmpty()) tapVisible(h.find("queueDrawerDrop"));  // a second click, if it asks
+            if (lastRequest().isEmpty()) h.tapVisible(h.find("queueDrawerDrop"));  // a second click, if it asks
             QTRY_COMPARE(lastRequest(), drop);
             QMetaObject::invokeMethod(h.view, "closeDrawer");
             QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
@@ -12602,7 +12603,7 @@ private slots:
             QVERIFY(h.findText("Can run once marked ready", h.find(rowName + "qr5m5")));
             save("alone");
             if (!wide) {
-                tapVisible(h.find("queueTrackTitle:sdbqm"));
+                h.tapVisible(h.find("queueTrackTitle:sdbqm"));
                 QTRY_COMPARE(h.view->property("selected").toString(), QString("qr5m5"));
                 QMetaObject::invokeMethod(h.view, "closeDrawer");
                 QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
