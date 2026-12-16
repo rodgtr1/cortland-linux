@@ -759,6 +759,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `open_pr` | **Open PR** | accepted, no PR yet |
 | `push_to_pr` | **Push to PR** | the recorded PR is open and lacks later accepts |
 | `push_to_pr` with `external_push` | **Preview update**, then **Push to PR** / Cancel | someone else pushed to the PR's branch (it's in the accepted commit) |
+| any of the three above, with the merge in conflict | **Fix conflicts** | the accepted work conflicts with the branch its PR goes onto ("Before a PR is pushed" above) |
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
 | any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |

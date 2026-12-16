@@ -10,12 +10,13 @@ import QtQuick.Controls
 // it found. The action's button is the caller's.
 // Under it, apart from what's accepted or on the PR, whether it merges into
 // its target as both are now (docs/queue.md, "Merge readiness"): each file
-// in conflict (in the sidebar only how many: which is the tooltip's and the
+// in conflict (on a card only how many: which is the tooltip's and the
 // drawer's), or each check the combination fails, and its own button,
 // which never publishes.
 // `brief` (the sidebar's cards): the headline and a short why only where no
 // button says what's next; the rest is the headline's tooltip, and the
-// drawer, which isn't brief, has it all.
+// drawer, which isn't brief, has it all. `card`: a Needs you card, at any
+// width.
 Column {
     id: box
     property var qv
@@ -23,6 +24,7 @@ Column {
     property var next: null
     property bool readOnly: false
     property bool brief: false
+    property bool card: false
     readonly property var n: next || ({})
     readonly property var pr: n.pr || null
     // What a preview found, before Push to PR: always whole.
@@ -106,6 +108,8 @@ Column {
         readonly property var m: box.n.merge || ({})
         // "name: what happened" for each check that didn't pass.
         readonly property var failing: (m.checks || []).map(c => c.name + ": " + (c.reason || c.state))
+        // A conflict on a card is one line, the rest in its tooltip.
+        readonly property bool folded: box.brief || (box.card && m.state === "conflict")
         readonly property var fileLines: (m.files || []).map(f => f.line)
         readonly property string why: [m.reason, m.note].filter(x => x).join("\n")
         visible: !!box.n.merge
@@ -121,13 +125,13 @@ Column {
             wrapMode: Text.WordWrap
             font.pixelSize: box.qv.px(12)
             font.weight: Font.Medium
-            HoverHandler { id: mergeHover; enabled: box.brief }
+            HoverHandler { id: mergeHover; enabled: merge.folded }
             ToolTip.visible: mergeHover.hovered && merge.why.length > 0
             ToolTip.delay: 600
-            ToolTip.text: box.brief ? merge.fileLines.map(l => "• " + l).concat(merge.why).join("\n") : ""
+            ToolTip.text: merge.folded ? merge.fileLines.map(l => "• " + l).concat(merge.why).join("\n") : ""
         }
         Repeater {
-            model: (box.brief ? [] : merge.fileLines).concat(merge.failing)
+            model: (merge.folded ? [] : merge.fileLines).concat(merge.failing)
             delegate: Text {
                 required property var modelData
                 required property int index
@@ -143,7 +147,7 @@ Column {
         Text {
             objectName: "queueMergeWhy:" + box.unit
             width: parent.width
-            visible: !box.brief && text.length > 0
+            visible: !merge.folded && text.length > 0
             text: merge.why
             color: box.qv.cSub
             wrapMode: Text.WordWrap

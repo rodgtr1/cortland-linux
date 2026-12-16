@@ -14998,14 +14998,8 @@ private slots:
                 QVERIFY(h.find("queueStackPr:sstak")->isVisible());
                 QCOMPARE(h.find("queueStackPr:sstak")->property("text").toString(),
                          QString(QString(name) == "conflict" ? "Fix conflicts" : "Open PR"));
-                if (QString(name) == "conflict" && width == 360) {
-                    QVERIFY(!h.find("queueMergeLine:0"));  // the sidebar only counts them
-                } else if (QString(name) == "conflict") {
-                    QQuickItem* line = h.find("queueMergeLine:0");
-                    QVERIFY(line && line->isVisible());
-                    QCOMPARE(line->property("text").toString(), "• " + m["files"][0]["line"].toString());
-                    QVERIFY(!line->property("truncated").toBool());
-                    QVERIFY(line->property("contentWidth").toReal() <= line->width() + 0.5);
+                if (QString(name) == "conflict") {
+                    QVERIFY(!h.find("queueMergeLine:0"));  // the card only counts them
                 } else if (QString(name) == "failed") {
                     QCOMPARE(h.find("queueMergeLine:0")->property("text").toString(), QString("• app tests: exit code 1"));
                 }
@@ -15031,7 +15025,11 @@ private slots:
         QTRY_VERIFY(h.find("queueDrawerIntegration")->isVisible());
         QQuickItem* drawer = h.find("queueDrawer");
         QCOMPARE(h.find("queueMergeHeadline:sstak", drawer)->property("text").toString(), QString("Conflict with main · 1 file"));
-        QVERIFY(h.find("queueMergeLine:0", drawer)->isVisible());  // which, and why
+        QQuickItem* line = h.find("queueMergeLine:0", drawer);  // which, and why
+        QVERIFY(line && line->isVisible());
+        QCOMPARE(line->property("text").toString(), "• " + queue::candidateView(conflict)["files"][0]["line"].toString());
+        QVERIFY(line->property("contentWidth").toReal() <= line->width() + 0.5);
+        QCOMPARE(h.find("queueDrawerNext")->property("text").toString(), QString("Fix conflicts"));
         if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(shots + "/merge-conflict-drawer.png"); }
     }
 

@@ -1890,6 +1890,7 @@ Rectangle {
                                         qv: view
                                         unit: card.n.id
                                         next: card.n.next || null
+                                        card: true
                                         brief: view.narrow
                                     }
                                     // Each phase's sign-off, and the fixes. In the

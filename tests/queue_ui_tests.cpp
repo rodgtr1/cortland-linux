@@ -739,7 +739,7 @@ private slots:
 
     // Its work conflicts with main: the card says with what and in how many
     // files, and Fix conflicts is the one button in Open PR's place. Which
-    // files is the drawer's (and the tooltip's) in the sidebar. One request a
+    // files is the drawer's (and the tooltip's) at any width. One request a
     // click, and what came of it is said.
     void conflictOffersOneFix_data() {
         QTest::addColumn<int>("width");
@@ -748,7 +748,6 @@ private slots:
     }
     void conflictOffersOneFix() {
         QFETCH(int, width);
-        const bool brief = width < 620;
         queue::CandidateFacts f;
         f.branch = "queue/qone1";
         f.head = f.branchTip = "f00dfeed";
@@ -775,12 +774,12 @@ private slots:
         QVERIFY(!p.find("queueMergeHeadline:sone1")->property("truncated").toBool());
         QCOMPARE(p.find("queueMergeHeadline:sone1")->property("lineCount").toInt(), 1);
         QVERIFY(!p.shown("queueMergeAction:sone1"));  // one button, not two
-        QCOMPARE(p.shown("queueMergeLine:0"), !brief);
+        QVERIFY(!p.shown("queueMergeLine:0") && !p.shown("queueMergeWhy:sone1"));
         p.shot(QString("conflict-card-%1").arg(width));
 
         // The drawer has every file.
-        QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qone1"));
-        QTRY_COMPARE(p.text("queueDrawerNext"), QString("Fix conflicts"));
+        QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
+        QTRY_VERIFY(p.shown("queueDrawerIntegration"));
         QTest::qWait(350);
         QQuickItem* drawer = p.find("queueDrawer");
         for (int i = 0; i < 3; ++i) {
