@@ -1910,7 +1910,7 @@ private slots:
                                     {"asked": "looks right", "kind": "screenshot", "proof": "I looked"}]})",
                               &p, &error),
                  qPrintable(error));
-        const QList<proof::Step>& steps = p.parts[0].steps;
+        const QList<proof::Step> steps = p.parts[0].steps;  // p is replaced by the site check below.
         QCOMPARE(steps.size(), 7);
         QCOMPARE(steps[0], (proof::Step{"open", "/settings", {}, -1}));
         QCOMPARE(steps[1], (proof::Step{"type", "Ada", "#name", -1}));
