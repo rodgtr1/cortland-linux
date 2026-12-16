@@ -435,6 +435,18 @@ Rectangle {
         else if (next.action === "refresh") refreshRemote(stack)
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
     }
+    // Merge readiness's own button: check the accepted work combined with
+    // its target, stop that, or ask origin again. None of them publishes.
+    function runMerge(unit, merge) {
+        if (merge.action === "check")
+            act("queue_merge_check", unit, {}, (res) => {
+                const c = (res || {}).candidate || {}
+                say(res && res.started === false ? (c.headline || "")
+                    : qsTr("Checking it with %1. Nothing is pushed or merged.").arg(merge.target_branch), false)
+            })
+        else if (merge.action === "cancel") act("queue_merge_check", unit, { cancel: true })
+        else if (merge.action === "refresh") refreshRemote(unit)
+    }
     function refreshRemote(unit) {
         if (prBusy(unit)) return
         setPrWork(unit, "checking")
@@ -879,13 +891,13 @@ Rectangle {
         })
     }
     // `drafted`: the item whose agent-drafted answer this is (Ask an agent),
-    // logged in its answers as yours, drafted by the agent.
-    function qmMessage(pane, text, then, drafted) {
+    // logged in its answers as yours, drafted by the agent (`draftedBy`).
+    function qmMessage(pane, text, then, drafted, draftedBy) {
         qm.message(pane, text, (ok, res) => {
             if (!ok) { view.say(String(res), true); return }
             view.say(qsTr("Sent to the worker."), false)
             if (then) then(res)
-        }, drafted || "")
+        }, drafted || "", draftedBy || "")
     }
     // "Set up checks →": the repository's verify.toml (a starter when it has
     // none), in the editor.
@@ -1361,7 +1373,8 @@ Rectangle {
                     && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
                 readonly property bool showChecks: view.noChecks && view.hasItems
                 readonly property bool showNotice: view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen && !view.empty
-                visible: qm.error.length > 0 || showPaused || showMoving || showWhy || showChecks
+                readonly property var overlaps: view.hasItems ? view.vd.overlaps || [] : []
+                visible: qm.error.length > 0 || showPaused || showMoving || showWhy || showChecks || overlaps.length > 0
                          || qm.errors.length > 0 || showNotice
                 Text {
                     width: parent.width
@@ -1400,6 +1413,49 @@ Rectangle {
                     visible: parent.showWhy
                     dot: view.cMuted
                     text: "<font color='" + view.cText + "'>" + qsTr("Nothing starts:") + "</font> " + view.esc(view.status.why || "")
+                }
+                // Items touching the same files with no order between them
+                // (docs/queue.md, "Overlapping work"). Advice: none of them
+                // waits for it. A tap opens the first, whose drawer says more.
+                Note {
+                    id: overlapNote
+                    objectName: "queueOverlapNote"
+                    readonly property var pairs: parent.overlaps
+                    visible: pairs.length > 0
+                    dot: view.cNeeds
+                    text: "<font color='" + view.cText + "'>" + qsTr("Same files, no order set.") + "</font> "
+                          + qsTr("These can still run together; merge one, then update the other.")
+                    Repeater {
+                        model: overlapNote.pairs.slice(0, 3)
+                        delegate: Item {
+                            id: pairLine
+                            required property var modelData
+                            objectName: "queueOverlap:" + modelData.id + ":" + modelData.other
+                            width: parent.width
+                            height: pairText.implicitHeight
+                            Text {
+                                id: pairText
+                                width: parent.width
+                                text: pairLine.modelData.id + " + " + pairLine.modelData.other + ": " + pairLine.modelData.files
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: pairHover.hovered ? appTheme.foreground : view.cText
+                                font.family: view.mono
+                                font.pixelSize: view.px(11)
+                            }
+                            HoverHandler { id: pairHover; cursorShape: Qt.PointingHandCursor }
+                            Tap { onTapped: view.select(pairLine.modelData.id) }
+                            ToolTip.visible: pairHover.hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: pairLine.modelData.tip
+                        }
+                    }
+                    Text {
+                        visible: overlapNote.pairs.length > 3
+                        text: qsTr("and %1 more: cortland-ctl queue overlap").arg(overlapNote.pairs.length - 3)
+                        color: view.cSub
+                        font.pixelSize: view.px(11)
+                    }
                 }
                 ChecksNote { visible: parent.showChecks }
                 Repeater {
@@ -2496,6 +2552,9 @@ Rectangle {
                                     width: parent.width
                                     spacing: view.px(6)
                                     readonly property real readyWidth: looseReady.visible ? looseReady.width + spacing : 0
+                                    // What the title and status share. A long status (why it waits)
+                                    // leaves the title up to half, and elides in the rest.
+                                    readonly property real textWidth: Math.max(0, width - view.px(30) - readyWidth)
                                     Dot {
                                         id: looseDot
                                         anchors.verticalCenter: parent.verticalCenter
@@ -2506,8 +2565,9 @@ Rectangle {
                                     }
                                     Text {
                                         id: looseTitle
+                                        objectName: line.isStack ? "" : "queueLooseTitle:" + line.r.t.id
                                         anchors.verticalCenter: parent.verticalCenter
-                                        width: Math.min(implicitWidth, parent.width - looseStatus.implicitWidth - view.px(30) - parent.readyWidth)
+                                        width: Math.min(implicitWidth, Math.max(parent.textWidth / 2, parent.textWidth - looseStatus.implicitWidth))
                                         text: line.isStack ? "" : line.r.t.title
                                         elide: Text.ElideRight
                                         color: view.cText
@@ -2515,8 +2575,9 @@ Rectangle {
                                     }
                                     Text {
                                         id: looseStatus
+                                        objectName: line.isStack ? "" : "queueLooseStatus:" + line.r.t.id
                                         anchors.verticalCenter: parent.verticalCenter
-                                        width: parent.width - looseTitle.width - view.px(30) - parent.readyWidth
+                                        width: parent.textWidth - looseTitle.width
                                         horizontalAlignment: Text.AlignRight
                                         elide: Text.ElideRight
                                         text: line.isStack ? "" : line.r.t.status.split(" · ")[0]

@@ -176,6 +176,8 @@ worker: claude --model sonnet   # who does it (suggested; the person picks in th
 review_by: claude --model opus  # who reviews it once checks pass (suggested; default: another model)
 after: [q7k2m]       # start on top of this unfinished item instead of main
 after_mode: checks   # start once what it's after passes its checks (default: once accepted)
+                     # or merged: once the default branch has its accepted commit, starting from there
+paths: [src/search/, docs/search.md]  # the files and folders it will change, from the repository's top
 done_when: "…"       # when not "the checks pass" (verify)
 timeout: 2h          # the worker is stopped after this, and the item goes to review
 budget_usd: 10       # likewise once its cost crosses this
@@ -184,11 +186,21 @@ sandbox: false       # only when it truly needs the host (sandboxed is the defau
 ```
 
 The hands-off choice sets `review` and `after_mode` for every phase, and the person
-makes it in the preview: write your recommendation in your message, not in the file.
+makes it in the preview: write your recommendation in your message, not in the file. Only
+`after_mode: merged` stays as the plan has it: use it for work that must start from the
+merged result of another stack or item, under the first phase's heading (as a default it
+would make every phase wait for the one before to be merged).
+
+Give `paths` whenever you know them (no wildcards; a folder covers what's in it). Cortland
+compares them with what other open items plan and have changed, and tells the person where
+two with no order between them touch the same file. It's advice: both still run, and paths
+limit nothing. Before proposing, `cortland-ctl queue list` shows open items' `paths`: if yours
+must come after one that touches the same files, say so with `after`; otherwise leave them
+independent.
 
 A stack is one file with `stack: true` and one `##` section per phase; each phase
 builds on the one before it, and `after:` at the top applies to the first. A phase can
-override `worker`, `review_by`, `done_when`, `after_mode`, `timeout`, `budget_usd` or
+override `worker`, `review_by`, `done_when`, `after_mode`, `paths`, `timeout`, `budget_usd` or
 `sandbox` with `key: value` lines right under its heading:
 
 ```markdown
@@ -237,15 +249,27 @@ from this pane:
 
 ```sh
 cortland-ctl queue answer q7k2m "<the answer>"     # what the plan settles
-cortland-ctl queue escalate q7k2m "<why it's the person's>"
+cortland-ctl queue escalate q7k2m "<why it's the person's>" --reply "<the reply you propose>"
 ```
+
+The question's message gives both commands with `--for <key>`, which names that
+question: keep it, so a late reply can't land on the worker's next question.
 
 - **Answer** what the plan and the discussion behind it settle, and what follows from
   how the queue works: the queue never merges; a later phase works on a branch stacked
   on the earlier phases, which hold their work; the worker commits on its own branch and
   never merges, rebases or pushes.
 - **Escalate** scope changes, product choices, anything the plan doesn't settle, and
-  anything you'd be guessing at. The person gets the question with your note.
+  anything you'd be guessing at. The person decides from your note alone, without
+  opening your pane, and sees all of it beside the question:
+  - Name each decision the worker needs, in its order, with what you recommend and the
+    trade-off. Put long evidence last, after a line that says only `Background:`; the
+    person opens that part when they want it.
+  - `--reply` (optional) is the answer you propose, apart from your reasons: short, written
+    to the worker, covering every question it asked. It goes into the person's answer box,
+    marked as yours, for them to edit and send. Leave it out when you recommend nothing.
+  - Escalating approves nothing, and the worker gets neither your note nor your reply.
+    Don't tell it to go ahead.
 - Don't fix the worker's code or start other agents to answer; don't answer from a
   guess. Every answer is logged and shown on the item, and the person can overrule it
   (the worker gets their correction).
@@ -255,7 +279,7 @@ cortland-ctl queue escalate q7k2m "<why it's the person's>"
 ## Asked to draft an answer
 
 The person can ask an agent to draft their answer to a worker's question that's theirs
-(Ask an agent, in the queue drawer). You're asked either as the stack's lead
+(Ask an agent, Ask for a draft or Get a second opinion, in the queue drawer). You're asked either as the stack's lead
 (`<cortland from="the person" … queue="q7k2m" kind="draft">` with the answers so far and
 the question) or in a pane Cortland opened for it, whose brief ("Read … whole: it's your
 brief") holds the stack's intro, the spec, the earlier phases' specs and reports, the

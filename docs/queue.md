@@ -41,7 +41,8 @@ title: Sort search results by updated_at
 state: ready            # see States
 worker: claude --model opus
 after: [q7k2m]          # optional: items this builds on
-after_mode: accept      # accept (default) | checks
+after_mode: accept      # accept (default) | checks | merged
+paths: [src/search/, docs/search.md]   # optional: what it plans to change (Overlapping work)
 stack: s9qd2            # set when the item belongs to a stack
 done_when: verify       # default; or a sentence the worker reports against
 timeout: 2h             # phase 4
@@ -219,6 +220,8 @@ cortland-ctl queue propose --file plan.md     # or - for stdin; one item or stac
     `after_mode: accept`; you review the stack on its Stack ready card.
   - *Overnight* (`overnight`): `review: accept`, `after_mode: checks`, and
     every phase marked ready on Add; start the runner and come back.
+  A phase the plan has at `after_mode: merged` keeps it in every mode (its
+  preview says so); only an explicit `--after-mode` changes it.
   The preselected one is `signoff` when `[queue] review = "accept"`, else
   `check`. The review mode can still be changed after picking one.
 - **Add** turns the proposal into items exactly as `queue add` from the
@@ -234,7 +237,7 @@ cortland-ctl queue propose --file plan.md     # or - for stdin; one item or stac
 
 From the terminal, the same as the panel's buttons: `cortland-ctl queue
 proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by
-cmd] [--review mode] [--after-mode accept|checks] [--unsandboxed]`, `queue
+cmd] [--review mode] [--after-mode accept|checks|merged] [--unsandboxed]`, `queue
 proposal change <p…> [text]`, `queue proposal discard <p…>` (not from agent
 panes). Without `--worker` / `--review-by`, it takes the plan's suggestion
 when it's one of Cortland's choices (as the panel preselects it), else
@@ -255,8 +258,12 @@ things: when it starts, and what branch it starts from.
   Use this for chains that should keep moving with nobody around (overnight).
   The risk is that more bugs get found after something is already built on
   top (see "When a phase surfaces a bug").
+- `merged` (opt in): once every item it's after is accepted **and** the
+  default branch has that accepted commit. It never stacks: it starts from
+  the default branch, at the commit that was checked. See "Waiting for the
+  merge".
 
-**What it starts from** (the `base`):
+**What it starts from** (the `base`), in `accept` and `checks` mode:
 - All dependencies merged into the default branch: start from the default
   branch head.
 - Exactly one dependency unmerged: start from that item's branch (stacking).
@@ -264,6 +271,56 @@ things: when it starts, and what branch it starts from.
 - Two or more unmerged: the item waits, with "merge q… or q… first" in the
   panel. Combining branches automatically would mean resolving conflicts
   with nobody watching, so v1 doesn't do it.
+
+- A dependency's branch that isn't at its accepted commit any more (commits
+  added, or rewritten): the item waits and says so, as Open PR refuses that
+  branch. Move it back (`git branch -f`), or put the new commits in a fix
+  item and accept that. The same for a branch that's gone.
+
+**Before it starts** (the launch boundary). An item is picked on its
+dependencies and its base as they were then, the base pinned to one commit.
+`cortlandd` looks at them again just before it makes the item's branch, and at
+the queue's files once more before the worker's pane opens (it may have
+waited for its tab): each dependency must be the same run, report and
+accepted commit, still meet `after_mode`, and the base must be the same
+branch at the same commit. Anything that moved: nothing starts, a branch this
+launch had made is removed, the slot is free, and the runner picks again from
+how things are now (so a newer base or a newly accepted commit is what the
+worker gets). The branch is made at the pinned commit, never at wherever the
+branch is by then. A dependency retried or dropped while the pane was opening
+leaves the item `stale`, as one that had started. While the runner is on, an
+item that waits on a moved branch, or for one of two branches to be merged,
+is looked at again every 10 seconds or so.
+
+**Waiting for the merge** (`after_mode: merged`, `queue::landing`). What
+counts is the commit you accepted (`accepted_commit`), never a branch's name
+or its latest commit, and *your* copy of the default branch, as that's what
+the worker starts from. One of two proofs, for every item it's after:
+- the default branch contains the accepted commit (a merge or fast-forward);
+- for a squash or rebase merge, which leaves no ancestry: the PR recorded for
+  its stack (or loose item) was merged into the default branch, its head had
+  the accepted commit when it merged, and the default branch contains the
+  commit GitHub says merged it.
+
+Without proof it waits, and says why: the PR is open, closed, merged into
+another branch or merged at an earlier commit; GitHub couldn't be asked; no
+accepted commit is recorded; or it's merged on origin and you haven't pulled.
+Squashed by hand, with no PR opened from Cortland, there's no proof: take the
+item out of `after`, or change its `after_mode`. Cortland never fetches or
+pulls for this. While the runner is on it looks at your default branch every
+10 seconds or so, and asks GitHub about the PR at most every 2 minutes.
+
+Use it for work that comes after *another* stack or loose item. Between two
+phases of one stack it works only if you merge the first phase yourself:
+Stack ready, and its Open PR, wait for every phase. In a stack plan, put
+`after_mode: merged` under the first phase's heading, not at the top, where
+it would be every phase's.
+
+**Why a ready item waits** is on its station (the start of it) and whole at the
+top of its drawer, and in `cortland-ctl queue show` and `queue list` (`waiting`). What won't
+clear by itself comes first: every item in `after` that's missing or was
+dropped, then a cycle, written out (`qa → qb → qa`). Otherwise it's what it
+waits for; in `merged` mode, each item not merged yet with its reason.
 
 **Handoff:** the worker's brief names each dependency (id, title, file path)
 and says to read its spec and report first, so it knows what already exists.
@@ -275,6 +332,49 @@ the new base or drop it. Nothing is rebased automatically.
 
 **Review of a stacked item** shows only its own changes on top of its base,
 not the dependency's again. You merge in order.
+
+### Overlapping work
+
+Two items with no order between them can change the same file. They may still
+run together: each has its own worktree, and whichever is merged second may
+need an update. Cortland says so; it never holds an item back for it, starts
+one, or touches its `after`. Only `after` orders items.
+
+**Planned paths.** `paths` in an item's front matter (a plan's is every
+phase's default; a phase's own goes under its heading), or `queue add --paths
+a,b`, names the files and folders it plans to change, from the repository's
+top folder. A folder covers everything in it. Absolute paths, `..`, the whole
+repository and wildcards are refused when the item is added; in a file edited
+later, one only makes the item's paths unknown. They aren't a limit: the
+worker may touch other files, and the spec still says what it mustn't.
+
+**What's compared** (`queue::overlaps`, src/queueoverlap.cpp), for every open
+item: loose items, phases and fixes alike:
+- not started: its planned paths;
+- at work (running, checking, blocked, stale): its planned paths and what it
+  has changed so far, committed on its branch or not yet;
+- in review or accepted: what it changed, whatever was planned.
+
+Left out: pairs where one is after the other, directly or through others
+(that order is yours, so a stack's phases aren't compared with each other);
+dropped items; and accepted work that's merged (as the integration view has
+it, squash merges included), or whose branch is deleted and on no open PR.
+Two fixes of one loose item have no order between them, so they are compared.
+
+**Not known is said.** An item with no planned paths that hasn't started, one
+at work without them (more may come), and one whose changes git couldn't read
+are named as ones it can't tell about. No line ever says there's no overlap:
+only "none found in what's planned and changed so far".
+
+**Where it shows.** The panel has one note, "Same files, no order set", with
+each pair's ids and paths (the first three; a tap opens the item; pairs both
+accepted are left out). The drawer has the item's planned paths and, under
+Overlap, each other item with the paths and what to do: add `after` to run
+them in order, or merge one and update the other. `cortland-ctl queue overlap
+[id]` prints the same for every open item, and `queue list` and `queue show`
+have it as `overlap`. A path without "(planned)" has been changed by both.
+A proposed plan's preview shows its planned paths; they're compared once the
+plan is added.
 
 ## Stacks
 
@@ -447,6 +547,29 @@ the default branch on its own: a PR onto main from a branch that carries an
 unmerged stack's work would duplicate that stack's PR. When `gh` still
 fails, the card shows its first meaningful line, not GraphQL's whole list.
 
+**One at a time per branch.** Open PR, Push to PR and Update onto its base
+each change one branch: the PR's head on origin, or the item's branch here.
+`cortlandd` runs one of them at a time per repository and branch, whichever
+window or command asked (`refEnter`, the heavy checks' gate with a line per
+branch). Duplicate requests for a publishing unit get an immediate
+`publishing` reply. A different unit targeting that branch waits its turn,
+then reads the files and origin again to avoid creating a second PR. Other
+branches don't wait, and a wait holds no runner slot. It ends when the one
+before it ends, however that went; after 10 minutes it gives up with nothing
+done. A client that's gone by its turn is skipped. The line is in memory: a
+restart of `cortlandd` holds nothing, and the checks above (the lease, the
+commits you were shown) still guard against a push that outlived it.
+`queue_status` lists them (`integrating`). While an item is updated onto its
+base, nothing starts from its branch, and accept, send back and retry say to
+wait; an item starting after it refuses the update. Two PRs onto the same
+base don't wait for each other: opening a PR doesn't change its base.
+
+The Changes panel's merge into the main checkout also goes one at a time per
+repository, across windows, by a lock file in the git folder
+(`cortland-merge.lock`, free again if its holder dies); a second merge waits
+up to a minute. A repository on another host has no such lock. A failed merge
+aborts only itself, never one somebody else has going there.
+
 **A loose item gets one too.** An item in no stack, once accepted with a
 branch, gets the same card as a stack of one, **Ready for PR**: its title,
 branch and base, its verdict and sign-off, its fix items (a fix of it in
@@ -527,6 +650,64 @@ bounded (20 seconds, at most 8 PRs a round), never on the event loop; when
 it tells something new, a `queue` event follows so the panel refreshes.
 `refresh` (`--refresh`) asks first, on the request's own background thread.
 
+### Merge readiness
+
+Accepted says someone took the work as it was, on the base it was made
+on. It doesn't say the work merges into its target as that is now, or that
+the two pass their checks together. The view's `candidate` says that, apart
+from `status`, which it never changes (`queue::candidateView`,
+src/queuecandidate.cpp). It's about one pair of commits: the accepted
+commit (`head`) and the commit the target branch is at (`target`). The
+target branch is the PR's base, else where Open PR aims.
+
+| state | when | offers |
+|---|---|---|
+| `ready` | every check passed on exactly these two combined, origin was asked in the last 2 minutes, and the PR, if there is one, is at the accepted commit. Only here is `ready` true | |
+| `passed` | they passed, but origin's answer isn't fresh, or the PR doesn't have the accepted commit yet | Refresh, for the first |
+| `unchecked` | no conflict, and no finished check of these two | Check with main |
+| `waiting`, `checking` | the check waits for its heavy-check permit, or runs | Stop checking |
+| `failed` | no conflict, and a check didn't pass (each is named) | Check again |
+| `conflict` | they don't merge: each file, why, and the latest commits on each side that changed it | |
+| `unknown` | the target's commit isn't in this repository yet (`git fetch origin`), the accepted branch has moved past what was accepted, or git couldn't try the merge | Refresh |
+
+It's there for work that's accepted and still to be merged: not while a
+phase or fix is open, and not for a merged, closed or diverged PR.
+
+**The merge** is tried for every view, with `git merge-tree --write-tree`
+(git 2.38 or later; an older one gives `unknown`), which touches no ref,
+index or worktree. The answer is kept in memory per pair of commits.
+
+**The checks** run when you ask: **Check with main** on the card or in the
+drawer, or `cortland-ctl queue check-merge <stack|id> [--wait]`. Not from
+an agent's pane. Origin and the PR are asked first. cortlandd makes the
+merge commit with no ref naming it, checks it out detached in
+`.cortland/queue/candidate-runs/`, and runs every check there under the
+heavy-check permit (below). It follows the same rules as a worker's checks:
+
+- A `verify.toml` that came from a remote runs only once you've allowed it.
+- If any item in the unit, or one it was built on, ran in a sandbox, the
+  checks do too, with this checkout as the workspace. The repository's git
+  data is read-only to them, so they can't move a ref. An item's
+  `sandbox_allow` folders aren't passed on.
+- They count as passed only if they ran on exactly the combined commit and
+  left its checkout as it was.
+
+No branch, worktree or PR of yours is changed, and nothing is fetched,
+pushed or merged. The checkout goes when the checks end, when you stop
+them (`--cancel`), and at the next start after cortlandd stopped
+mid-check. The commit is left for git's own garbage collection.
+
+**When either side moves**, the result no longer counts: the view goes back
+to `unchecked` (or `conflict`), and `outdated` says what moved and what the
+earlier check found. A check still running for the old pair is stopped once
+a view sees the move, and its result is dropped. A fix accepted later is a
+new accepted commit, so it needs its own check. The last result per unit is
+kept in `~/.local/state/cortland/queue-candidates/`, outside the repository,
+so a clone can't bring one along.
+
+To settle a conflict, add a fix item that merges the target into the
+accepted branch, accept it, and check again.
+
 ### The next step
 
 The card, the item drawer and `cortland-ctl queue integration` all say the
@@ -571,8 +752,8 @@ PR again once the PR has the commit pushes nothing and creates nothing.
 window, a retry after the panel stopped waiting) is refused with `code:
 "publishing"` and nothing is sent. Meanwhile its integration view has
 `publishing: true`, and the next step is `publishing`: a disabled
-**Opening PR…** or **Updating PR…**, in every window. Units don't wait for
-each other. If it fails once the window that asked is gone, the view keeps
+**Opening PR…** or **Updating PR…**, in every window. Units on different branches
+run independently. If it fails once the window that asked is gone, the view keeps
 why (`publish_error`, shown as "The last try failed: …") until the next try
 or accept. A `gh pr create` stopped for taking too long isn't taken for a
 failure before GitHub was asked whether the PR is there.
@@ -604,9 +785,14 @@ Parser (stack snm4z): PR #7 is missing 1 accepted item
   Evidence:  fresh, checked 4 s ago
 ```
 
+With a `candidate` (see "Merge readiness"), a **Merge** section after Why
+says whether it merges, with a line per file in conflict or check that
+failed. The card and drawer show the same under the next step, with its own
+button.
+
 `--json` prints the views instead, each with its `next` (nextStep's
 object: `action`, `label`, `enabled`, `headline`, `tone`, `remains`, `pr`,
-`onto`, `note?`, `expect_commit?`, `expect_base?`). `queue list` and `queue
+`onto`, `note?`, `expect_commit?`, `expect_base?`, `merge?`). `queue list` and `queue
 show` print what they always did. cortland-ctl doesn't publish: Open PR and
 Push to PR stay the card's (and the drawer's) buttons, which you click.
 
@@ -1248,10 +1434,32 @@ questions; the reviewer checks the work.
   - `cortland-ctl queue answer <id> "<answer>"`: what the plan settles. It
     goes to the worker as the drawer's answer box sends it (`from="lead"`),
     and the item runs again.
-  - `cortland-ctl queue escalate <id> "<why>"`: scope changes, product
-    choices and anything the plan doesn't settle. The question is yours (a
-    Needs you card and notification, as before), with "The lead escalated:
-    <why>" above it.
+  - `cortland-ctl queue escalate <id> "<why>" [--reply "<reply>"]`: scope
+    changes, product choices and anything the plan doesn't settle. The
+    question is yours (a Needs you card and notification, as before; the card
+    has "The lead escalated: <why>", cut short). `--reply` is the answer the
+    lead proposes you send, apart from its reasons. Neither reaches the
+    worker, and escalating approves nothing.
+  - The question's message gives both commands with `--for <key>`, the
+    question's own key: a reply that comes once the worker has asked another
+    question is refused, not taken as that one's. Without `--for` (an older
+    skill) the reply is for the question waiting now, as before.
+- **Deciding in the drawer:** the question, **The lead's advice** (the whole of
+  it, what it recommends for each decision), and then your answer box, in that
+  order. What the lead put after a line that says only `Background:` is behind
+  **Show the background**. The advice is matched to the question by when it was
+  asked, so an earlier question's never shows, not even when the worker asks
+  the same words again.
+  - **With a proposed reply:** it goes into the box once, if you haven't
+    touched it, labeled "Proposed by the lead, not sent: edit it, then send".
+    If you had typed something, yours stays and the reply shows above the box
+    with **Use this reply** (**Put mine back** undoes that).
+  - **With advice only:** **Edit the advice** copies it into the box to edit,
+    and **Ask for a draft** asks for a reply (below).
+  - Nothing goes to the worker until you press **Send answer**.
+  - Your edits stay through refreshes, and when you open another item and come
+    back (until Cortland closes). On a new question, a proposal you didn't
+    change goes; what you wrote stays, marked as written for an earlier one.
 - **Falls back to you** with the reason above the question when the lead's
   pane is closed and no other pane has its conversation, or runs no agent
   ("Not asked the lead: its pane is closed"), when more than one pane has
@@ -1281,7 +1489,7 @@ questions; the reviewer checks the work.
   the drawer or pressed Go to pane, Cortland asks you to look again instead.
 - **Logged and shown:** every answer, escalation and fallback goes in the
   task file and in `.cortland/queue/reports/<id>.answers.json` (`queue
-  show`'s `answers`: `{by, kind, text, question, at}`); a retry starts the
+  show`'s `answers`: `{by, kind, text, question, question_at, reply?, at}`); a retry starts the
   file over (the task file keeps them). The drawer lists them, "Answered by
   lead: …" with what was asked, and **Overrule…** sends your correction to the
   worker as "Correction from the person, overruling the lead: …"
@@ -1315,9 +1523,21 @@ pane of any task (the drawer lists only those that may lead, and None).
 ### Ask an agent
 
 A question that's yours (no lead, the lead escalated, or it fell back to you)
-can still be one an agent could settle. **Ask an agent**, beside the answer
-box in the drawer, gets a draft of your answer; you edit it and send it with
-Send answer as usual. Nothing reaches the worker until you do.
+can still be one an agent could settle. The drawer offers it by what there is
+to go on; whatever you ask for, you edit the draft and send it with Send answer
+as usual. Nothing reaches the worker until you do.
+
+- **Ask an agent**, beside the answer box: when there's no advice or draft for
+  the question (no lead, or it couldn't be asked or didn't answer).
+- **Ask for a draft**: when the lead gave advice but no reply to send.
+- **Get a second opinion**, in the row's ⋯ menu: once there's advice or a
+  draft. It always asks a new agent, never the lead; the advice, the earlier
+  drafts and what's in your box stay, and its draft shows beside them.
+- While the lead has the question, or an agent drafts, none of these: the
+  drawer says who has it. When the lead answers the worker itself, the item
+  runs again and there's nothing to do.
+
+How it works:
 
 - **Who drafts:** the stack's lead, when its pane is live and runs an agent,
   or the one pane its conversation moved to (as for a question, above: `lead:`
@@ -1339,12 +1559,12 @@ Send answer as usual. Nothing reaches the worker until you do.
   item is still blocked on that same question and it's yours, and only once.
   It doesn't unblock the item and doesn't reach the worker.
 - **In the drawer:** while it drafts, "Asked <agent> to draft an answer"; a
-  pane that closes without drafting says so, and Ask an agent is back. The
+  pane that closes without drafting says so, and you can ask again. The
   draft goes into the answer box (an empty one; what you typed stays, and
-  **Use the draft** swaps it in), labeled "Drafted by <agent>: edit it, then
+  **Use this draft** swaps it in), labeled "Drafted by <agent>: edit it, then
   send", with its reasoning below ("Why: …"). A `--yours` reply puts nothing
   in the box: "<Agent> says it's yours to decide: …". A pane Cortland opened
-  closes once its draft is in. **Ask again** asks for another.
+  closes once its draft is in.
 - **Logged:** the draft goes in the task file. Sent with the draft in the box
   (edited or not), your answer goes in the answers as `{by: "you", kind:
   "answer", drafted_by: "<agent>", text, question}` ("lead", or the worker
@@ -1442,19 +1662,22 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
 ## cortland-ctl
 
 ```
-cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks]
+cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks|merged]
+                                                  [--paths file[,folder…]]
                                                   [--worker CMD] [--ready] [--fix-of q…]
 cortland-ctl queue propose <plan> | --file plan.md   # a plan for you to preview and add (agents' panes too)
 cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worker CMD] [--review-by CMD]
-                                [--review R] [--after-mode accept|checks] [--unsandboxed]   (yours)
+                                [--review R] [--after-mode accept|checks|merged] [--unsandboxed]   (yours)
 cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--refresh] [--json]
 cortland-ctl queue show <id> [--refresh]
+cortland-ctl queue overlap [id] [--json]   # what else touches the same files, and what to do (advice only)
 cortland-ctl queue why <id> [--json]       # why its checks came to what they did, and what's next
 cortland-ctl queue recheck <id>            # in review: its checks again, worktree as it is (not from agent panes)
 cortland-ctl queue update <id> [--expect-head C --expect-onto C]
                                            # as queue why offers: onto its base branch, then recheck (not from agent panes)
 cortland-ctl queue integration [stack|id] [--refresh] [--json]   # each PR's next step, in words
+cortland-ctl queue check-merge <stack|id> [--wait|--cancel]   # its checks, combined with its target (not from agent panes)
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
 cortland-ctl queue unready <id>            # ready → draft, before it starts: Move to draft (not from agent panes)
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)
@@ -1468,7 +1691,8 @@ cortland-ctl queue start | stop | status
 cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
                                            # the item's reviewer only, from its pane
 cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
-cortland-ctl queue escalate <id> "<why>"   # the item's lead only: the question is yours
+cortland-ctl queue escalate <id> "<why>" [--reply "<reply>"]   # the item's lead only: the question is yours,
+                                           # with the reply it proposes (both take --for <key> after the id)
 cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
 cortland-ctl queue draft <id> "<answer>" --why "<why>"   # the pane asked to draft only (Ask an agent)
 cortland-ctl queue draft <id> --yours "<why it's yours>"  # …: it's the person's to decide
@@ -1620,8 +1844,8 @@ logged by `cortlandd` with the ids it removed.
    agent "factory" for the Rust storefront rewrite
    (https://shopify.engineering/rust), not yet decided or ordered:
    - Declared files: `touch:` / `dont_touch:` patterns in the spec. A diff
-     outside them can't pass checks, and the runner won't run two items with
-     overlapping patterns at once (it shows "waits: overlaps q…").
+     outside them can't pass checks. (Two items on the same files: decided,
+     they're warned about and still run; see Overlapping work.)
    - A failing test as done-when: `done_when: test <name>` must fail on the
      base and pass after the report, with the test file unchanged by the
      worker. Plus a "test first" stack template (write the failing test,

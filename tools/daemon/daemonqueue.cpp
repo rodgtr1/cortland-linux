@@ -100,6 +100,9 @@ Git git(const QString& dir, const QStringList& args, int timeoutMs) {
     p.setWorkingDirectory(dir);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+    // A status never takes the index's lock to refresh it: the worker may be
+    // at work in that worktree, and its own commit would fail on the lock.
+    env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
     p.setProcessEnvironment(env);
     p.start(QStringLiteral("git"), args);
     if (!p.waitForFinished(timeoutMs)) {
@@ -163,10 +166,14 @@ int behindExisting(const QString& root, const QString& branch, const QString& in
 // as the last push or fetch.
 Refs loadRefs(const QString& root) {
     Refs r;
-    const Git g = git(root, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname)"),
+    const Git g = git(root, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname) %(objectname)"),
                              QStringLiteral("refs/heads"), QStringLiteral("refs/remotes/origin")});
     if (!g.ok) return r;
-    for (const QString& line : g.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) r.names.insert(line.trimmed());
+    for (const QString& line : g.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const QString name = line.section(QLatin1Char(' '), 0, 0).trimmed();
+        r.names.insert(name);
+        r.commits.insert(name, line.section(QLatin1Char(' '), 1).trimmed());
+    }
     return r;
 }
 
@@ -339,7 +346,8 @@ QJsonArray readReviews(const QString& qdir, const QString& id) {
 // The lead's answers and escalations, the fallbacks to you, and your
 // overrules, in order: reports/<id>.answers.json, entries {by ("lead",
 // "you", "Cortland"), kind (answer, escalate, fallback, overrule), text,
-// question (what was asked), at}.
+// question (what was asked), question_at (when, from its task's log: which
+// question it is), reply (an escalation's proposed reply), at}.
 QString answersPath(const QString& qdir, const QString& id) {
     return queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".answers.json");
 }
@@ -363,15 +371,17 @@ void appendAnswer(const QString& qdir, const QString& id, const QJsonObject& ent
 // The worktree's changed and untracked files, as git status lists them
 // (files git ignores aren't). `ok` false: git status failed (no worktree, or
 // not a git checkout). git, so off the event loop only.
-WorktreeStatus worktreeStatus(const QString& worktree) {
+WorktreeStatus worktreeStatus(const QString& worktree, bool renamesAsBoth) {
     WorktreeStatus s;
     if (worktree.isEmpty() || !QFileInfo(worktree).isDir()) {
         s.error = worktree.isEmpty() ? QStringLiteral("the item has no worktree")
                                      : QStringLiteral("its worktree %1 is gone").arg(worktree);
         return s;
     }
-    const Git st = git(worktree, {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
-                                  QStringLiteral("--untracked-files=all")});
+    QStringList args{QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
+                     QStringLiteral("--untracked-files=all")};
+    if (renamesAsBoth) args << QStringLiteral("--no-renames");
+    const Git st = git(worktree, args);
     s.ok = st.ok;
     if (!st.ok) s.error = st.err.trimmed().isEmpty() ? QStringLiteral("git status failed") : st.err.trimmed();
     const QStringList entries = st.out.split(QLatin1Char('\0'), Qt::SkipEmptyParts);

@@ -37,6 +37,9 @@ namespace queue {
 // (queue_stack_pr's expect_commit and expect_base): the accepted commit
 // and the base the card showed, so it never publishes or aims elsewhere.
 // `tone`: done, needs, blocked or sub, for the panel's colours.
+// `merge`: the view's `candidate` as it is (queuecandidate.h), when it has one:
+// whether the accepted commit merges into its target as both are now. Its
+// own action (check, cancel, refresh) never publishes.
 QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
 
 // The view as text for a terminal: a heading line ("<title> (stack s…):

@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QLockFile>
 #include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
@@ -278,10 +279,28 @@ QStringList uncommittedFiles(const QString& path, int limit) {
     return out;
 }
 
-Result<QString> merge(const QString& branch, const QString& directory) {
+QString mergeLockPath(const QString& directory) {
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) return {};
+#endif
+    const Git g = git(directory, {"rev-parse", "--path-format=absolute", "--git-common-dir"});
+    return g.ok ? QDir(g.out.trimmed()).filePath(QStringLiteral("cortland-merge.lock")) : QString();
+}
+
+Result<QString> merge(const QString& branch, const QString& directory, int waitMs) {
     if (!isValidBranchName(branch)) return Result<QString>::fail("invalid branch name: " + branch);
     const QString root = repositoryRoot(directory);
     if (root.isEmpty()) return Result<QString>::fail(kNotARepository);
+    // Held from the first look at the checkout to the end: a merge going on
+    // elsewhere would read as uncommitted changes.
+    const QString lockPath = mergeLockPath(root);
+    QLockFile lock(lockPath);
+    lock.setStaleLockTime(0);  // only its holder's death frees it, not its age
+    if (!lockPath.isEmpty() && !lock.tryLock(waitMs))
+        return Result<QString>::fail(
+            lock.error() == QLockFile::LockFailedError
+                ? QStringLiteral("Another merge is still going on in this repository; try again once it's done.")
+                : QStringLiteral("Couldn't lock %1 to merge.").arg(lockPath));
     // The merge lands in the primary checkout (the first non-bare entry),
     // even when `directory` is inside a linked worktree.
     QString primary;
@@ -312,7 +331,10 @@ Result<QString> merge(const QString& branch, const QString& directory) {
     }
     const Git g = git(primary, {"merge", "--no-stat", "--end-of-options", branch});
     if (!g.ok) {
-        git(primary, {"merge", "--abort"});
+        // Only this merge, never one somebody else has going there.
+        const Git ours = git(primary, {"rev-parse", "--verify", "--quiet", branch + "^{commit}"});
+        const Git merging = git(primary, {"rev-parse", "--verify", "--quiet", "MERGE_HEAD"});
+        if (ours.ok && merging.ok && ours.out == merging.out) git(primary, {"merge", "--abort"});
         return Result<QString>::fail(trimmedOr(g.out + "\n" + g.err, "git merge failed"));
     }
     return Result<QString>::ok(g.out.trimmed());

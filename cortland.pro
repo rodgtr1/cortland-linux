@@ -78,6 +78,7 @@ HEADERS += \
     src/taskboard.h \
     src/queue.h \
     src/queuenext.h \
+    src/queueoverlap.h \
     src/queueexplain.h \
     src/queuemodel.h \
     src/markdowntext.h \
@@ -174,6 +175,7 @@ SOURCES += \
     src/taskboard.cpp \
     src/queue.cpp \
     src/queuenext.cpp \
+    src/queueoverlap.cpp \
     src/queueexplain.cpp \
     src/queuemodel.cpp \
     src/markdowntext.cpp \
