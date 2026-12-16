@@ -49,8 +49,12 @@ Result<QString> ensure(const QString& branch, const QString& directory);
 Result<QString> remove(const QString& branch, const QString& directory, bool force);
 Result<QString> prune(const QString& directory);
 // Merges `branch` into the primary checkout, which must be clean; a failed
-// merge is aborted so the primary checkout is left as it was.
-Result<QString> merge(const QString& branch, const QString& directory);
+// merge is aborted so the primary checkout is left as it was. One at a time
+// per repository, whichever window or process asks (a lock file in its git
+// folder, let go if its holder dies): a second one waits up to `waitMs`, then
+// looks at the checkout as the first left it.
+Result<QString> merge(const QString& branch, const QString& directory, int waitMs = 60000);
+QString mergeLockPath(const QString& directory);  // that lock file; empty for a repository on another host
 // Stages all changes in `path` (`git add -A`) and commits with `message`.
 Result<QString> commitAll(const QString& path, const QString& message);
 // Commits on `branch` not yet reachable from `target` (0 on error or equal).

@@ -8,7 +8,9 @@
 #include <QtTest>
 
 #include "queue.h"
+#include "queuecandidate.h"
 #include "queuenext.h"
+#include "queueoverlap.h"
 #include "queueexplain.h"
 
 using namespace queue;
@@ -555,6 +557,353 @@ private slots:
         QCOMPARE(why, QStringLiteral("qzzzz not found"));
     }
 
+    void depsRule_namesEveryMissingParentFirst() {
+        // A missing parent never turns up by itself: said before the one it
+        // would otherwise wait for, in every mode.
+        QList<Item> items{make("qaaaa", State::Running), make("qbbbb", State::Dropped)};
+        Item it = make("qcccc", State::Ready, {"qaaaa", "qzzzz", "qbbbb"});
+        for (const AfterMode m : {AfterMode::Accept, AfterMode::Checks, AfterMode::Merged}) {
+            it.afterMode = m;
+            QString why;
+            QVERIFY(!depsMet(it, lookupIn(items), &why));
+            QCOMPARE(why, QStringLiteral("qzzzz not found; qbbbb was dropped"));
+        }
+    }
+
+    void depsRule_cycles() {
+        QList<Item> items{make("qaaaa", State::Ready, {"qbbbb"}), make("qbbbb", State::Draft, {"qcccc"}),
+                          make("qcccc", State::Stale, {"qaaaa"}), make("qdddd", State::Ready, {"qaaaa"}),
+                          make("qeeee", State::Ready, {"qeeee"}), make("qffff", State::Ready)};
+        auto why = [&](int i) {
+            QString w;
+            depsMet(items.at(i), lookupIn(items), &w);
+            return w;
+        };
+        QCOMPARE(why(0), QStringLiteral("a cycle in after, so it never starts: qaaaa → qbbbb → qcccc → qaaaa"));
+        // Behind one it isn't in, and after itself.
+        QCOMPARE(why(3), QStringLiteral("a cycle in after, so it never starts: qaaaa → qbbbb → qcccc → qaaaa"));
+        QCOMPARE(why(4), QStringLiteral("a cycle in after, so it never starts: qeeee → qeeee"));
+        // What isn't in it runs.
+        QCOMPARE(pickNext(items, 2, {}, "main").id, QStringLiteral("qffff"));
+        // One of them at work waits on nothing: the rest will start.
+        items[1].state = State::Running;
+        QCOMPARE(why(0), QStringLiteral("waits for qbbbb to be accepted"));
+        // A diamond is no cycle.
+        const QList<Item> diamond{make("qaaaa", State::Draft), make("qbbbb", State::Draft, {"qaaaa"}),
+                                  make("qcccc", State::Draft, {"qaaaa"}), make("qdddd", State::Ready, {"qbbbb", "qcccc"})};
+        QVERIFY(dependencyCycle(diamond.last(), lookupIn(diamond)).isEmpty());
+    }
+
+    // after_mode: merged: accepted isn't enough, each dependency must have
+    // landed; unrelated work goes on; and it starts from the default branch.
+    void depsRule_mergedMode() {
+        QList<Item> items{make("qaaaa", State::Review, {}, "queue/a"), make("qbbbb", State::Done, {}, "queue/b"),
+                          make("qcccc", State::Ready, {"qaaaa", "qbbbb"}), make("qdddd", State::Ready)};
+        items[0].checks = "pass";
+        items[2].afterMode = AfterMode::Merged;
+        QSet<QString> in;
+        const Landed landed = [&](const Item& d) {
+            return in.contains(d.id) ? Landing{true, {}} : Landing{false, QStringLiteral("waits for %1's merge").arg(d.id)};
+        };
+        const IsMerged byBranch = [](const QString&) { return true; };  // the branch's say counts for nothing
+        auto why = [&] { return readyButWaiting(items, byBranch, "main", landed).value("qcccc"); };
+        QCOMPARE(why(), QStringLiteral("waits for qaaaa to be accepted, then merged; waits for qbbbb's merge"));
+        Pick p = pickNext(items, 2, byBranch, "main", {}, landed);
+        QCOMPARE(p.id, QStringLiteral("qdddd"));  // unrelated
+        QCOMPARE(p.waiting.keys(), QStringList{"qcccc"});
+
+        items[0].state = State::Done;  // accepted, not merged: both named
+        QCOMPARE(why(), QStringLiteral("waits for qaaaa's merge; waits for qbbbb's merge"));
+        in << "qaaaa";
+        QCOMPARE(why(), QStringLiteral("waits for qbbbb's merge"));
+        // Nobody to ask: it waits.
+        QCOMPARE(readyButWaiting(items, byBranch, "main").value("qcccc"),
+                 QStringLiteral("can't tell whether qaaaa's accepted commit is merged; "
+                                "can't tell whether qbbbb's accepted commit is merged"));
+        in << "qbbbb";
+        items.removeLast();
+        // Their branches aren't ancestors (squashed), or are gone: still main.
+        p = pickNext(items, 2, [](const QString&) { return false; }, "main", {}, landed);
+        QCOMPARE(p.id, QStringLiteral("qcccc"));
+        QCOMPARE(int(p.base.kind), int(Base::Default));
+        QCOMPARE(p.base.branch, QStringLiteral("main"));
+        // Started once: no longer ready, never picked again.
+        QVERIFY(apply(items[2], Event::Start));
+        QVERIFY(pickNext(items, 2, {}, "main", {}, landed).id.isEmpty());
+
+        // The same items in accept mode: as ever, two unmerged parents wait
+        // and one is stacked on.
+        items[2].state = State::Ready;
+        items[2].afterMode = AfterMode::Accept;
+        QCOMPARE(readyButWaiting(items, {}, "main", landed).value("qcccc"), QStringLiteral("merge qaaaa or qbbbb first"));
+        items[2].after = QStringList{"qaaaa"};
+        p = pickNext(items, 2, {}, "main", {}, landed);
+        QCOMPARE(int(p.base.kind), int(Base::Dependency));
+        QCOMPARE(p.base.branch, QStringLiteral("queue/a"));
+    }
+
+    void landing_needsProofOfTheAcceptedCommit() {
+        auto id = [](char c) { return QString(40, QLatin1Char(c)); };
+        const QString a = id('a'), head = id('b'), squash = id('c'), main0 = id('d'), main1 = id('e'), old = id('f');
+        // a is in head; main1 has squash.
+        const QSet<QString> in{a + head, squash + main1};
+        LandingFacts f;
+        f.defaultBranch = QStringLiteral("main");
+        f.target = main0;
+        f.contains = [&](const QString& x, const QString& y) -> std::optional<bool> { return in.contains(x + y); };
+        Item d = make("qaaaa", State::Done, {}, "queue/a");
+        auto why = [&] {
+            const Landing l = landing(d, f);
+            return l.landed ? QStringLiteral("landed") : l.why;
+        };
+        // No whole commit id recorded: never a branch's name in its place.
+        for (const QString& c : {QString(), QStringLiteral("main"), QStringLiteral("aaaaaaa"), a + QLatin1Char('\n')}) {
+            d.acceptedCommit = c;
+            QCOMPARE(why(), QStringLiteral("no record of which commit of qaaaa was accepted: retry it"));
+        }
+        d.acceptedCommit = a;
+        QCOMPARE(why(), QStringLiteral("waits for qaaaa (accepted aaaaaaa) to be merged into main"));
+        f.originTarget = head;
+        QCOMPARE(why(), QStringLiteral("qaaaa (accepted aaaaaaa) is merged on origin, not in your main yet: pull main"));
+        f.originTarget.clear();
+        {
+            LandingFacts g = f;  // ancestry, and the commit itself
+            g.target = head;
+            QVERIFY(landing(d, g).landed);
+            g.target = a;
+            QVERIFY(landing(d, g).landed);
+            g.target.clear();
+            QVERIFY(!landing(d, g).landed);
+            g.target = head;
+            g.contains = {};
+            QVERIFY(!landing(d, g).landed);
+        }
+
+        // Squashed: each piece of the proof missing in turn.
+        f.prUrl = QStringLiteral("https://github.com/o/r/pull/7");
+        QVERIFY(why().endsWith(QStringLiteral("asking GitHub about PR #7")));
+        f.pr.asked = true;
+        f.pr.error = QStringLiteral("no network");
+        QVERIFY(why().endsWith(QStringLiteral("couldn't ask GitHub about PR #7 (no network)")));
+        f.pr = remotePrFromJson(QJsonDocument(QJsonObject{{"url", f.prUrl}, {"number", 7}, {"state", "MERGED"},
+                                                          {"headRefOid", head}, {"baseRefName", "main"},
+                                                          {"mergeCommit", QJsonObject{{"oid", squash}}}})
+                                    .toJson(), 1);
+        QCOMPARE(f.pr.mergeCommit, squash);
+        QCOMPARE(why(), QStringLiteral("qaaaa (accepted aaaaaaa) is merged (PR #7), not in your main yet: pull main"));
+        f.target = main1;
+        QCOMPARE(why(), QStringLiteral("landed"));
+        const LandingFacts good = f;
+        auto broken = [&](const std::function<void(RemotePr&)>& change) {
+            f = good;
+            change(f.pr);
+            return why();
+        };
+        QVERIFY(broken([](RemotePr& p) { p.state = "OPEN"; }).endsWith("PR #7 isn't merged yet"));
+        QVERIFY(broken([](RemotePr& p) { p.state = "CLOSED"; }).endsWith("PR #7 was closed without merging"));
+        QVERIFY(broken([](RemotePr& p) { p.baseRefName = "queue/parent"; }).endsWith("PR #7 was merged into queue/parent"));
+        QVERIFY(broken([](RemotePr& p) { p.headRefOid.clear(); }).endsWith("GitHub didn't say which commits PR #7 merged"));
+        QVERIFY(broken([](RemotePr& p) { p.mergeCommit.clear(); }).endsWith("GitHub didn't say which commits PR #7 merged"));
+        QVERIFY(broken([](RemotePr& p) { p.number = 8; }).endsWith("GitHub's answer for PR #7 is another pull request"));
+        // Merged at another revision: before the accepted one, or unknown here.
+        QVERIFY(broken([&](RemotePr& p) { p.headRefOid = old; }).endsWith("PR #7 was merged at fffffff, without it"));
+        f = good;
+        f.contains = [&](const QString& x, const QString& y) -> std::optional<bool> {
+            if (y == head) return std::nullopt;
+            return in.contains(x + y);
+        };
+        QVERIFY(why().endsWith(QStringLiteral("which can't be compared here (fetch origin)")));
+        // Retried and accepted again since: the old merge isn't it.
+        f = good;
+        d.acceptedCommit = old;
+        QVERIFY(why().endsWith(QStringLiteral("without it")));
+    }
+
+    // Opting in is the only change to a file: plans and items written before
+    // merged mode come back byte for byte, and mean what they did.
+    void afterMode_roundTrips() {
+        for (const QString& line : {QString(), QStringLiteral("after_mode: accept\n"), QStringLiteral("after_mode: checks   # overnight\n"),
+                                    QStringLiteral("after_mode: merged\n")}) {
+            const QString text = QStringLiteral("---\ntitle: x\nstate: draft\nafter: [qaaaa]\n%1custom: kept\n---\nspec\n").arg(line);
+            QString err;
+            auto it = parseItem(text, "qbbbb", &err);
+            QVERIFY2(it, qPrintable(err));
+            QCOMPARE(renderItem(*it), text);
+            const QString mode = line.contains("checks") ? "checks" : line.contains("merged") ? "merged" : "accept";
+            QCOMPARE(afterModeName(it->afterMode), mode);
+            QCOMPARE(toJson(*it, false).value("after_mode").toString(), mode == "accept" ? QString() : mode);
+            it->state = State::Ready;  // and through a change
+            QCOMPARE(parseItem(renderItem(*it), "qbbbb")->afterMode, it->afterMode);
+        }
+        QString err;
+        QVERIFY(!parseItem("---\nafter_mode: landed\n---\n", "q", &err));
+        QCOMPARE(err, QStringLiteral("after_mode is accept, checks or merged, not 'landed'"));
+
+        // A stack plan: the first phase alone waits for the merge.
+        const auto plan = parseStackPlan("---\ntitle: p\nstack: true\nafter: [qaaaa]\n---\n"
+                                         "## One\nafter_mode: merged\nspec 1\n## Two\nspec 2\n", {}, {}, &err);
+        QVERIFY2(plan, qPrintable(err));
+        QCOMPARE(plan->items.at(0).afterMode, AfterMode::Merged);
+        QCOMPARE(plan->items.at(0).body.trimmed(), QStringLiteral("spec 1"));
+        QCOMPARE(plan->items.at(1).afterMode, AfterMode::Accept);
+        QVERIFY(!renderItem(plan->items.at(1)).contains("after_mode"));
+    }
+
+    // ---- Overlapping work (queueoverlap.h) ----
+
+    // `paths` is optional: files without it come back byte for byte, and one
+    // that can't be used stays as written without stopping the item.
+    void paths_roundTrip() {
+        for (const QString& line : {QString(), QStringLiteral("paths: \n"), QStringLiteral("paths: [./src/a.cpp, docs/]   # the plan\n"),
+                                    QStringLiteral("paths:\n  - src/a.cpp   # the parser, mostly\n  - docs\n"),
+                                    QStringLiteral("paths: [/etc/passwd]\n")}) {
+            const QString text = QStringLiteral("---\ntitle: x\nstate: ready\n%1custom: kept\n---\nspec\n").arg(line);
+            const auto it = parseItem(text, "qbbbb");
+            QVERIFY(it);
+            QCOMPARE(renderItem(*it), text);
+            const QStringList want = line.contains("src/a.cpp") ? QStringList{"src/a.cpp", "docs"}
+                                     : line.contains("passwd")  ? QStringList{"/etc/passwd"}
+                                                                : QStringList{};
+            QCOMPARE(it->paths, want);
+            QCOMPARE(parseItem(renderItem(*it), "qbbbb")->paths, want);
+            QCOMPARE(toJson(*it, false).contains("paths"), !want.isEmpty());
+            QCOMPARE(plannedPathsError(*it).isEmpty(), !line.contains("passwd"));
+        }
+        // An agent's plan may carry them; they outlive a retry.
+        Item it = make("qaaaa", State::Review);
+        it.paths = {"src/a.cpp"};
+        QVERIFY(limitAgentItem(it).isEmpty());
+        QVERIFY(apply(it, Event::Retry));
+        QCOMPARE(it.paths, QStringList{"src/a.cpp"});
+
+        // A stack plan: the plan's are every phase's default, a phase its own.
+        QString err;
+        const auto plan = parseStackPlan("---\ntitle: p\nstack: true\npaths: [src]\n---\n## One\nspec 1\n"
+                                         "## Two\npaths: [docs/queue.md]\nspec 2\n## Three\npaths:\n- a.txt\n- b/c.txt\n\n- a bullet\n",
+                                         {}, {}, &err);
+        QVERIFY2(plan, qPrintable(err));
+        QCOMPARE(plan->items.at(0).paths, QStringList{"src"});
+        QCOMPARE(plan->items.at(1).paths, QStringList{"docs/queue.md"});
+        QCOMPARE(plan->items.at(1).body.trimmed(), QStringLiteral("spec 2"));
+        QCOMPARE(plan->items.at(2).paths, (QStringList{"a.txt", "b/c.txt"}));
+        QCOMPARE(plan->items.at(2).body.trimmed(), QStringLiteral("- a bullet"));
+        QCOMPARE(parseItem(renderItem(plan->items.at(1)), "q")->paths, QStringList{"docs/queue.md"});
+    }
+
+    void plannedPath_repositoryRelativeOnly() {
+        QCOMPARE(plannedPath(" ./src//a.cpp "), QStringLiteral("src/a.cpp"));
+        QCOMPARE(plannedPath("docs/"), QStringLiteral("docs"));
+        QCOMPARE(plannedPath("src/x/../a.cpp"), QStringLiteral("src/a.cpp"));
+        QCOMPARE(plannedPath("app/[id].tsx"), QStringLiteral("app/[id].tsx"));
+        for (const char* bad : {"", "/etc/passwd", "~/x", "../other", "src/../..", ".", "./", "src/*.cpp", "\"a"}) {
+            QString why;
+            QVERIFY2(plannedPath(bad, &why).isEmpty() && !why.isEmpty(), bad);
+        }
+    }
+
+    void overlaps_planAndChanges() {
+        auto with = [](const QHash<QString, QJsonObject>& all, const QString& id) {
+            QStringList out;
+            for (const QJsonValue& v : all.value(id).value("with").toArray()) {
+                QString line = v["id"].toString();
+                for (const QJsonValue& p : v["paths"].toArray())
+                    line += " " + p["path"].toString() + ":" + p["this"].toString() + "/" + p["other"].toString();
+                out << line;
+            }
+            return out;
+        };
+        Item a = make("qaaaa", State::Ready), b = make("qbbbb", State::Running), c = make("qcccc", State::Review),
+             d = make("qdddd", State::Draft);
+        a.paths = {"src/a.cpp", "docs"};
+        b.paths = {"src/b.cpp"};
+        c.paths = {"src/a.cpp"};  // planned, and not what it did
+        OverlapFacts f;
+        f.defaultBranch = "main";
+        f.changes["qbbbb"] = {true, {"docs/x.md", "src/a.cpp"}, {}};
+        f.changes["qcccc"] = {true, {"docs/x.md"}, {}};
+        auto all = overlaps({a, b, c, d}, f);
+        // A folder covers what's in it; a running item has both its plan and its changes.
+        QCOMPARE(with(all, "qaaaa"), (QStringList{"qbbbb docs/x.md:planned/changed src/a.cpp:planned/changed",
+                                                  "qcccc docs/x.md:planned/changed"}));
+        QCOMPARE(with(all, "qbbbb"), (QStringList{"qaaaa docs/x.md:changed/planned src/a.cpp:changed/planned",
+                                                  "qcccc docs/x.md:changed/changed"}));
+        const QJsonObject first = all["qaaaa"]["with"].toArray()[0].toObject();
+        QCOMPARE(first["text"].toString(), QStringLiteral("qbbbb (qbbbb, running) touches docs/x.md (planned), src/a.cpp (planned) too"));
+        QVERIFY(first["advice"].toString().startsWith("Both can run. To run this after qbbbb instead, add after: [qbbbb]"));
+        // Similar names aren't the same path, and a/b isn't in a/bc.
+        Item e = make("qeeee", State::Ready);
+        e.paths = {"src/a.cp", "doc"};
+        QVERIFY(with(overlaps({a, e}, f), "qaaaa").isEmpty());
+
+        // Unknown is said, for it and for the others; never "no overlap".
+        QCOMPARE(all["qdddd"]["self_unknown"].toString(), QStringLiteral("no planned paths"));
+        QVERIFY(all["qdddd"]["summary"].toString().startsWith("Can't tell all it touches: no planned paths"));
+        QCOMPARE(all["qaaaa"]["unknown"].toArray(), QJsonArray{"qdddd"});
+        QCOMPARE(all["qaaaa"]["summary"].toString(), QStringLiteral("Can't tell for qdddd: not all they touch is known."));
+        // At work with no plan: its changes count, and more may come.
+        b.paths.clear();
+        all = overlaps({a, b}, f);
+        QCOMPARE(with(all, "qaaaa").size(), 1);
+        QCOMPARE(all["qaaaa"]["unknown"].toArray(), QJsonArray{"qbbbb"});
+        // Changes that couldn't be read, and a planned path that can't be used.
+        f.changes["qbbbb"] = {false, {}, "git failed"};
+        QVERIFY(overlaps({a, b}, f)["qbbbb"]["self_unknown"].toString().contains("couldn't be read (git failed)"));
+        e.paths = {"../x"};
+        QVERIFY(overlaps({a, e}, f)["qeeee"]["self_unknown"].toString().contains("outside the repository"));
+        // Known on both sides with nothing shared: what was looked at, no more.
+        e.paths = {"other"};
+        QCOMPARE(overlaps({a, e}, f)["qeeee"]["summary"].toString(), QStringLiteral("None found in what's planned and changed so far."));
+        // Nothing to compare with: nothing said.
+        QVERIFY(overlaps({a}, f).isEmpty());
+    }
+
+    // An explicit order, direct or through others, is never second-guessed;
+    // two fixes of one item have none between them, nor does a late fix and
+    // unrelated work. Merged and dropped work is out.
+    void overlaps_orderFixesAndSettled() {
+        Item a = make("qaaaa", State::Done), b = make("qbbbb", State::Draft, {"qaaaa"}), c = make("qcccc", State::Ready, {"qbbbb"}),
+             fix = make("qffff", State::Ready, {"qaaaa"}), other = make("qoooo", State::Running), gone = make("qgggg", State::Dropped);
+        fix.fixOf = "qaaaa";
+        for (Item* it : {&a, &b, &c, &fix, &other, &gone}) it->paths = {"x.txt"};
+        OverlapFacts f;
+        f.changes["qaaaa"] = {true, {"x.txt"}, {}};
+        f.changes["qoooo"] = {true, {"x.txt"}, {}};
+        const QList<Item> items{a, b, c, fix, other, gone};
+        auto ids = [&](const QString& id) {
+            QStringList out;
+            const auto all = overlaps(items, f);
+            for (const QJsonValue& v : all.value(id).value("with").toArray()) out << v["id"].toString();
+            out.sort();
+            return out.join(" ");
+        };
+        QCOMPARE(ids("qaaaa"), QStringLiteral("qoooo"));
+        QCOMPARE(ids("qcccc"), QStringLiteral("qffff qoooo"));
+        QCOMPARE(ids("qffff"), QStringLiteral("qbbbb qcccc qoooo"));
+        QCOMPARE(ids("qoooo"), QStringLiteral("qaaaa qbbbb qcccc qffff"));
+        // What starts is the same with and without paths.
+        QList<Item> bare = items;
+        for (Item& it : bare) it.paths.clear();
+        const IsMerged none = [](const QString&) { return false; };
+        QCOMPARE(pickNext(items, 5, none, "main").id, pickNext(bare, 5, none, "main").id);
+        QCOMPARE(readyButWaiting(items, none, "main"), readyButWaiting(bare, none, "main"));
+        f.settled = {"qaaaa"};
+        QCOMPARE(ids("qoooo"), QStringLiteral("qbbbb qcccc qffff"));
+        QCOMPARE(ids("qaaaa"), QString());
+
+        // The panel: each pair once.
+        QJsonArray rows;
+        const auto all = overlaps({fix, other}, f);
+        for (const Item& it : {fix, other}) {
+            QJsonObject o = toJson(it);
+            o["overlap"] = all[it.id];
+            rows << o;
+        }
+        const QJsonArray pairs = panelView(rows, {}, 0)["overlaps"].toArray();
+        QCOMPARE(pairs.size(), 1);
+        QCOMPARE(pairs[0]["files"].toString(), QStringLiteral("x.txt (planned)"));
+        QVERIFY(panelView(QJsonArray{toJson(fix), toJson(other)}, {}, 0)["overlaps"].toArray().isEmpty());
+    }
+
     // ---- Base rule ----
     void baseRule() {
         QList<Item> items{make("qaaaa", State::Done, {}, "queue/qaaaa-a"), make("qbbbb", State::Done, {}, "queue/qbbbb-b"),
@@ -621,6 +970,51 @@ private slots:
         QCOMPARE(p.waiting.value("qdddd"), QStringLiteral("waits for qaaaa to be accepted"));
         QCOMPARE(p.waiting.value("qeeee"), QStringLiteral("merge qbbbb or qcccc first"));
         QVERIFY(!p.waiting.contains("qgggg"));  // never looked at: qffff came first
+    }
+
+    // The base is pinned to the commit it was decided on; a prerequisite's
+    // branch that isn't at its accepted commit any more holds only what would
+    // build on it.
+    void pickNext_pinsTheBaseAndItsAcceptedCommit() {
+        QList<Item> items{make("qaaaa", State::Done, {}, "queue/a"), make("qbbbb", State::Ready, {"qaaaa"}), make("qcccc", State::Ready)};
+        for (int i = 0; i < items.size(); ++i) items[i].order = i;
+        items[0].acceptedCommit = "a1a1a1a1a1";
+        QHash<QString, QString> at{{"main", "m1"}, {"queue/a", "a1a1a1a1a1"}};
+        const Tip tip = [&](const QString& b) { return at.value(b); };
+        bool merged = false;
+        const IsMerged isMerged = [&](const QString&) { return merged; };
+        auto pick = [&] { return pickNext(items, 2, isMerged, "main", {}, {}, tip); };
+        QCOMPARE(pick().id, QStringLiteral("qbbbb"));
+        QCOMPARE(pick().base.commit, QStringLiteral("a1a1a1a1a1"));
+
+        at["queue/a"] = "b2b2b2b2b2";
+        QCOMPARE(pick().id, QStringLiteral("qcccc"));
+        QCOMPARE(pick().base.commit, QStringLiteral("m1"));
+        QVERIFY2(pick().waiting.value("qbbbb").startsWith("qaaaa's branch moved since it was accepted (accepted a1a1a1a, at b2b2b2b now)"),
+                 qPrintable(pick().waiting.value("qbbbb")));
+        QCOMPARE(readyButWaiting(items, isMerged, "main", {}, tip).keys(), QStringList{"qbbbb"});
+        // Not built on once it's merged, nor known for work accepted before commits were kept.
+        merged = true;
+        QCOMPARE(pick().base.commit, QStringLiteral("m1"));
+        merged = false;
+        items[0].acceptedCommit.clear();
+        QCOMPARE(pick().base.commit, QStringLiteral("b2b2b2b2b2"));
+        at.remove("queue/a");
+        QCOMPARE(pick().waiting.value("qbbbb"), QStringLiteral("the branch queue/a it would start from is gone"));
+
+        // The same revision: the same run, report and accept.
+        items[0].acceptedCommit = "a1a1a1a1a1";
+        Item now = items[0];
+        QVERIFY(sameRevision(items[0], now));
+        now.acceptedCommit = "b2b2b2b2b2";
+        QVERIFY(!sameRevision(items[0], now));
+        now = items[0];
+        now.task = "tother";
+        QVERIFY(!sameRevision(items[0], now));
+        Item review = items[0];  // picked on its checks, accepted since
+        review.state = State::Review;
+        review.acceptedCommit.clear();
+        QVERIFY(sameRevision(review, items[0]));
     }
 
     // What a paused runner holds back (the panel's "N ready items won't
@@ -5557,6 +5951,157 @@ private slots:
         const QJsonObject oldCard = panelView(items, QJsonArray{old}, 0)["needs"].toArray()[0].toObject();
         QVERIFY(!oldCard.contains("next"));
         QCOMPARE(oldCard["meta"].toString(), QString("1 phase accepted · PR #7 opened, branch changed since"));
+    }
+
+    // git merge-tree's answer, read: clean, each file in conflict once with
+    // why, and a git that couldn't say.
+    void mergeTrialReadsGit() {
+        auto z = [](const QStringList& parts) { return parts.join(QChar(u'\0')); };
+        MergeTrial t = mergeTrialFrom(z({"7ree", ""}), 0, {});
+        QVERIFY(t.ok && t.clean);
+        QCOMPARE(t.tree, QString("7ree"));
+        // As git 2.56 printed #60's merge, shortened; and a deleted file.
+        t = mergeTrialFrom(z({"7ree", "tools/daemoncontrol.cpp", "gone.txt", "odd.bin", "", "1", "docs/queue.md", "Auto-merging",
+                              "Auto-merging docs/queue.md\n", "1", "tools/daemoncontrol.cpp", "Auto-merging",
+                              "Auto-merging tools/daemoncontrol.cpp\n", "1", "tools/daemoncontrol.cpp", "CONFLICT (contents)",
+                              "CONFLICT (content): Merge conflict in tools/daemoncontrol.cpp\n", "1", "gone.txt",
+                              "CONFLICT (modify/delete)", "CONFLICT (modify/delete): gone.txt deleted in a\n", "1", "odd.bin",
+                              "CONFLICT (something new)", "CONFLICT (something new): odd.bin\n", ""}),
+                           1, {});
+        QVERIFY(t.ok && !t.clean);
+        QVERIFY(t.tree.isEmpty());
+        QCOMPARE(t.files.size(), 3);
+        QCOMPARE(conflictLine(t.files[0].toObject(), "main"), QString("tools/daemoncontrol.cpp: both changed the same lines"));
+        QCOMPARE(t.files[1].toObject()["why"].toString(), QString("one changed it, the other deleted it"));
+        QCOMPARE(t.files[2].toObject()["why"].toString(), QString("CONFLICT (something new): odd.bin"));
+        QJsonObject f = t.files[0].toObject();
+        f["target"] = QJsonArray{"9d497a9 Merge #62", "42aa83e Move to draft"};
+        f["accepted"] = QJsonArray{"437bc26 Unsent cards"};
+        QCOMPARE(conflictLine(f, "main"),
+                 QString("tools/daemoncontrol.cpp: both changed the same lines · main: 9d497a9 Merge #62, 42aa83e Move to draft · "
+                         "accepted: 437bc26 Unsent cards"));
+        // An old git, or a commit that isn't here: never clean, never a conflict.
+        t = mergeTrialFrom({}, 128, "fatal: not something we can merge\nmore");
+        QVERIFY(!t.ok && !t.clean && t.files.isEmpty());
+        QCOMPARE(t.error, QString("fatal: not something we can merge"));
+        QVERIFY(!mergeTrialFrom("partial", -1, {}).ok);
+    }
+
+    // Only every check passing, on exactly the combined commit, whole and
+    // left as it was, is a pass.
+    void candidateOutcomeNeedsTheExactCommit() {
+        auto resp = [](const QStringList& states, QJsonObject ev = {}) {
+            QJsonObject e{{"revision", "c0"}, {"revision_after", "c0"}, {"clean", true}, {"clean_after", true}};
+            for (auto i = ev.begin(); i != ev.end(); ++i) e[i.key()] = i.value();
+            QJsonArray checks;
+            for (const QString& s : states) checks << QJsonObject{{"name", "n" + QString::number(checks.size())}, {"state", s}};
+            return QJsonObject{{"ok", true}, {"result", QJsonObject{{"checks", checks}, {"evidence", e}}}};
+        };
+        QString why;
+        QCOMPARE(candidateOutcome("c0", resp({"passed", "passed"}), &why), QString("passed"));
+        QVERIFY(why.isEmpty());
+        QCOMPARE(candidateOutcome("c0", resp({"passed", "failed", "timed_out"}), &why), QString("failed"));
+        QCOMPARE(why, QString("n1, n2 didn't pass"));
+        QCOMPARE(candidateOutcome("c0", resp({}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c1", resp({"passed"}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("", resp({"passed"}, {{"revision", ""}, {"revision_after", ""}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", resp({"passed"}, {{"revision_after", "c2"}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", resp({"passed"}, {{"clean", false}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", resp({"passed"}, {{"clean_after", false}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", resp({"passed"}, {{"inputs_changed", true}}), &why), QString("error"));
+        QCOMPARE(candidateOutcome("c0", {{"ok", false}, {"error", "untrusted"}}, &why), QString("error"));
+        QCOMPARE(why, QString("untrusted"));
+    }
+
+    // Ready only for a pass of this pair of commits, with origin just asked
+    // and the PR (if any) at the accepted commit.
+    void candidateViewIsForOnePairOfCommits() {
+        CandidateFacts f;
+        f.branch = "queue/qa-x";
+        f.head = f.branchTip = "aaaaaaa1";
+        f.targetBranch = "main";
+        f.target = "bbbbbbb1";
+        f.targetHere = f.fresh = true;
+        f.trial.ok = f.trial.clean = true;
+        auto state = [&] {
+            const QJsonObject v = candidateView(f);
+            // Never ready under another name.
+            if (v["ready"].toBool() != (v["state"].toString() == "ready")) return QString("ready and state disagree");
+            return v["state"].toString() + "/" + v["action"].toString();
+        };
+        QCOMPARE(state(), QString("unchecked/check"));
+        QCOMPARE(candidateView(f)["label"].toString(), QString("Check with main"));
+        f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "passed"}, {"commit", "c0"}, {"at", "then"}};
+        QCOMPARE(state(), QString("ready/"));
+        QCOMPARE(candidateView(f)["headline"].toString(), QString("Ready to merge into main"));
+        {
+            CandidateFacts o = f;
+            o.fresh = false;
+            std::swap(f, o);
+            QCOMPARE(state(), QString("passed/refresh"));
+            f = o;
+            f.headOnPr = false;
+            QCOMPARE(state(), QString("passed/"));
+            QVERIFY(candidateView(f)["reason"].toString().contains("the PR doesn't have the accepted commit yet"));
+            f = o;
+            f.branchTip = "aaaaaaa9";
+            QCOMPARE(state(), QString("unknown/refresh"));
+            f.branchTip.clear();  // its branch deleted: the accepted commit stands
+            QCOMPARE(state(), QString("ready/"));
+            f = o;
+            f.targetHere = false;
+            QCOMPARE(state(), QString("unknown/refresh"));
+            QVERIFY(candidateView(f)["reason"].toString().contains("git fetch origin"));
+            f = o;
+            f.trial.ok = false;
+            QCOMPARE(state(), QString("unknown/refresh"));
+            f = o;
+        }
+        // main moved: the pass is for another pair, and says so.
+        f.target = "bbbbbbb2";
+        QCOMPARE(state(), QString("unchecked/check"));
+        QJsonObject v = candidateView(f);
+        QCOMPARE(v["outdated"].toObject()["moved"].toString(), QString("target"));
+        QVERIFY2(v["reason"].toString().contains("main moved from bbbbbbb to bbbbbbb") &&
+                     v["reason"].toString().contains("(it passed) no longer counts"), qPrintable(v["reason"].toString()));
+        f.head = f.branchTip = "aaaaaaa2";
+        QCOMPARE(candidateView(f)["outdated"].toObject()["moved"].toString(), QString("both"));
+        // A check of the pair before doesn't show as this one's.
+        f.running = {{"head", "aaaaaaa1"}, {"target", "bbbbbbb2"}, {"state", "checking"}};
+        QCOMPARE(state(), QString("unchecked/check"));
+        f.running = {{"head", f.head}, {"target", f.target}, {"state", "waiting"}, {"reason", "1st in line"}};
+        QCOMPARE(state(), QString("waiting/cancel"));
+        f.running["state"] = "checking";
+        QCOMPARE(state(), QString("checking/cancel"));
+        f.running = {};
+        f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "failed"}, {"why", "app didn't pass"},
+                  {"checks", QJsonArray{QJsonObject{{"name", "build"}, {"state", "passed"}}, QJsonObject{{"name", "app"}, {"state", "failed"}}}}};
+        QCOMPARE(state(), QString("failed/check"));
+        QCOMPARE(candidateView(f)["checks"].toArray().size(), 1);
+        f.last["outcome"] = "error";
+        QCOMPARE(state(), QString("unchecked/check"));
+        // A conflict, whatever passed before: its files, and no check to run.
+        f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "passed"}};
+        f.trial.clean = false;
+        f.trial.files = {QJsonObject{{"path", "a.cpp"}, {"why", "both changed the same lines"}}};
+        QCOMPARE(state(), QString("conflict/"));
+        v = candidateView(f);
+        QCOMPARE(v["headline"].toString(), QString("Conflicts with main in 1 file"));
+        QVERIFY(v["reason"].toString().contains("It stays accepted"));
+
+        // cortland-ctl says it under what's accepted, with how to act on it.
+        const QJsonObject view{{"unit", "sabcd"}, {"kind", "stack"}, {"title", "Parser"}, {"status", "published"},
+                               {"next_action", "none"}, {"reason", "PR #7 has it"}, {"candidate", v}};
+        QString text = integrationText(view);
+        QVERIFY2(text.contains("  Merge:     Conflicts with main in 1 file\n             - a.cpp: both changed the same lines\n"), qPrintable(text));
+        QCOMPARE(nextStep(view)["merge"].toObject(), v);
+        f.trial.clean = true;
+        f.last = {};
+        QJsonObject open = view;
+        open["candidate"] = candidateView(f);
+        text = integrationText(open);
+        QVERIFY2(text.contains("Check with main: cortland-ctl queue check-merge sabcd\n"), qPrintable(text));
+        QVERIFY(!nextStep(QJsonObject{{"status", "published"}}).contains("merge"));
     }
 };
 

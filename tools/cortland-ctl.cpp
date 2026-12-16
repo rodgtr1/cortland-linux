@@ -330,6 +330,10 @@ QJsonObject queueRequest(QStringList args) {
                 for (const QString& id : value().split(',', Qt::SkipEmptyParts)) after << id.trimmed();
             } else if (a == "--after-mode") {
                 r["after_mode"] = value();
+            } else if (a == "--paths") {
+                QJsonArray paths = r.value("paths").toArray();
+                for (const QString& p : value().split(',', Qt::SkipEmptyParts)) paths << p.trimmed();
+                r["paths"] = paths;
             } else if (a == "--worker") {
                 r["worker"] = value();
             } else if (a == "--done-when") {
@@ -448,6 +452,31 @@ QJsonObject queueRequest(QStringList args) {
             } else {
                 throw CliError{"queue integration supports only [stack or item id], --refresh and --json"};
             }
+        }
+        return r;
+    }
+    // The accepted work's checks combined with its target as it is now
+    // (docs/queue.md, "Merge readiness"). Publishes and merges nothing.
+    if (sub == "check-merge") {
+        r["action"] = "queue_merge_check";
+        needId("a stack or item id");
+        for (int i = 2; i < args.size(); ++i) {
+            if (args[i] == "--wait") r["wait"] = true;
+            else if (args[i] == "--cancel") r["cancel"] = true;
+            else throw CliError{"queue check-merge supports only --wait and --cancel"};
+        }
+        if (r.contains("wait") && r.contains("cancel")) throw CliError{"queue check-merge takes --wait or --cancel, not both"};
+        return r;
+    }
+    // What else in the queue touches the same files (docs/queue.md,
+    // "Overlapping work"): every open item's, or one's.
+    if (sub == "overlap") {
+        r["action"] = "queue_list";
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == "--json") continue;
+            if (args[i].startsWith("--") || r.contains("id")) throw CliError{"queue overlap supports only [item id] and --json"};
+            r["action"] = "queue_show";
+            r["id"] = args[i];
         }
         return r;
     }
@@ -881,17 +910,20 @@ QJsonObject makeRequest(const QStringList& args) {
                       ask, report and wait work the same), --pane overrides [tasks] headless_workers
   task status [task] | task note <task> <text> | task accept <worker> [message]
   task close <worker> [--force] | task done <task> [--summary text] [--force]
-  queue add <spec | -> | --file spec.md [--title t] [--after q…[,q…]] [--after-mode accept|checks]
-            [--worker command] [--done-when text] [--ready] [--fix-of q…]
+  queue add <spec | -> | --file spec.md [--title t] [--after q…[,q…]] [--after-mode accept|checks|merged]
+            [--paths file[,folder…]] [--worker command] [--done-when text] [--ready] [--fix-of q…]
                       add an item (experimental, [queue] enabled) to this repository's queue as a
                       draft (--ready: ready to start; never from an agent's pane); a --file with
-                      stack: true and one "## " section per phase adds a stack
+                      stack: true and one "## " section per phase adds a stack;
+                      --after-mode: start once what it's after is accepted (the default), has passed
+                      its checks, or is merged: the default branch has its accepted commit;
+                      --paths: what it plans to change, from the repository's top folder (queue overlap)
   queue propose <plan | -> | --file plan.md
                       propose a plan (one item, or stack: true) for the person to preview in the queue
                       panel: they choose workers, reviewers and how hands-off, then Add it; prints its id
                       (p…). Nothing is added until they do; a newer proposal from this pane replaces it
   queue proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by cmd]
-                     [--review mode] [--after-mode accept|checks] [--unsandboxed] [--ready]
+                     [--review mode] [--after-mode accept|checks|merged] [--unsandboxed] [--ready]
   queue proposal change <p…> [what to change] | queue proposal discard <p…>
                       yours, as the panel's Add, Change and Discard
   queue list [--state S] [--stack s…] [--refresh] [--json] | queue show <id> [--refresh]
@@ -901,6 +933,14 @@ QJsonObject makeRequest(const QStringList& args) {
                       what each stack's (or loose item's) accepted work still needs: its PR,
                       what remains, why, and the one next step (text; --json: the views
                       with their `next`)
+  queue check-merge <stack|id> [--wait] | queue check-merge <stack|id> --cancel
+                      yours: run the checks on its accepted commit combined with its target (main) as
+                      both are now, in a checkout of their own; only a pass makes it ready to merge, and
+                      only until either moves. Moves no branch, pushes and merges nothing. --wait: until
+                      they end, exit 1 unless it's ready. Conflicts: queue integration names the files
+  queue overlap [id] [--json]
+                      which open items plan or make changes to the same files with no order
+                      between them, and what to do about it. Advice: it never holds an item back
   queue why <id> [--json] why its checks came to what they did (wait and run time, each failure's class,
                       the attempt) and what to do next: what the queue panel says
   queue recheck <id>      in review: run its checks again as its worktree is (clean only)
@@ -1239,6 +1279,25 @@ int main(int argc, char** argv) {
                                                           queue::integrationText(v.toObject(), gh);
                 fputs(text.toUtf8().constData(), stdout);
             }
+        } else if (a1 == "overlap") {
+            const QJsonArray items = result.contains("item") ? QJsonArray{result.value("item")} : result.value("items").toArray();
+            QJsonArray out;
+            QString text;
+            for (const QJsonValue& v : items) {
+                const QJsonObject it = v.toObject(), o = it.value("overlap").toObject();
+                if (o.isEmpty()) continue;
+                QJsonObject one = o;
+                one["id"] = it.value("id");
+                out << one;
+                text += QStringLiteral("%1 (%2, %3)\n")
+                            .arg(it.value("id").toString(), it.value("title").toString(), it.value("state").toString());
+                for (const QJsonValue& w : o.value("with").toArray())
+                    text += QStringLiteral("  %1\n    %2\n").arg(w["text"].toString(), w["advice"].toString());
+                if (o.contains("summary")) text += QStringLiteral("  %1\n").arg(o.value("summary").toString());
+            }
+            if (args.contains("--json")) printJson(out);
+            else if (out.isEmpty()) printLine(QStringLiteral("No other open item to compare with."));
+            else fputs(text.toUtf8().constData(), stdout);
         } else if (a1 == "list") printJson(result.value("items").isArray() ? result.value("items") : QJsonValue(QJsonArray()));
         else if (a1 == "new") printLine(result.value("file").toString());
         else if (a1 == "show") printJson(result.value("item"));
@@ -1255,6 +1314,29 @@ int main(int argc, char** argv) {
                                      "queue why %1).")
                           .arg(result.value("id").toString(), result.value("base_commit").toString().left(12),
                                result.value("head_after").toString().left(12), result.value("head_before").toString().left(12)));
+        } else if (a1 == "check-merge") {
+            const QString unit = result.value("unit").toString();
+            if (result.value("cancelled").toBool()) {
+                printLine(QStringLiteral("%1's merge check was stopped; nothing it found is kept.").arg(unit));
+            } else if (result.value("started").toBool()) {
+                printLine(QStringLiteral("%1's accepted work is being checked with %2 (cortland-ctl queue integration %1).")
+                              .arg(unit, result.value("candidate").toObject().value("target_branch").toString()));
+            } else {
+                // Ended, or nothing to run: where it stands now, as the panel says it.
+                const bool loose = unit.startsWith('q');
+                QJsonObject look{{"action", loose ? "queue_show" : "queue_list"}, {loose ? "id" : "stack", unit}, {"cwd", request.value("cwd")},
+                                 {"refresh", true}};
+                if (request.contains("repo")) look["repo"] = request.value("repo");
+                const auto now = ipc::send(look);
+                if (!now || !now->value("ok").toBool()) fail("The check ended, but the queue couldn't be read again: cortland-ctl queue integration " + unit);
+                const QJsonObject res = now->value("result").toObject();
+                const QJsonObject view = loose ? res.value("item").toObject().value("integration").toObject()
+                                               : res.value("integration").toArray().at(0).toObject();
+                fputs(queue::integrationText(view).toUtf8().constData(), stdout);
+                const QJsonObject merge = view.value("candidate").toObject();
+                const QString state = merge.value("state").toString();
+                if (args.contains("--wait") ? !merge.value("ready").toBool() : state == "conflict") return 1;
+            }
         } else if (a1 == "recheck") {
             printLine(QStringLiteral("%1's checks run again (cortland-ctl queue why %1).").arg(result.value("id").toString()));
         }

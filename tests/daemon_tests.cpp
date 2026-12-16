@@ -230,6 +230,12 @@ struct TestDaemon {
         QMetaObject::invokeMethod(server, [this, &n] { n = server->sessionCount(); }, Qt::BlockingQueuedConnection);
         return n;
     }
+    int attachedWindowCount() {
+        int n = 0;
+        QMetaObject::invokeMethod(server, [this, &n] { n = server->attachedWindowCount(); },
+                                  Qt::BlockingQueuedConnection);
+        return n;
+    }
     void setProtocolVersionForTest(uint32_t v) {
         QMetaObject::invokeMethod(server, [this, v] { server->setProtocolVersionForTest(v); },
                                   Qt::BlockingQueuedConnection);
@@ -1271,6 +1277,138 @@ struct RiskWindow {
 // Put together here, so this file holds nothing that looks like a key.
 QByteArray fakeStripeKey() { return QByteArray("sk_") + "live_" + QByteArray("a1B2c3D4").repeated(3); }
 
+// #60 again, with disposable refs: accepted work that adds its action to
+// cortlandd's dispatch block, on a stack in a repository with an origin.
+// Its check passes while the block names both actions the code handles.
+struct MergeRig {
+    HeadlessChecksRig rig;
+    QString root, qdir, origin, bin, a;  // a: the accepted commit
+    QByteArray oldPath = qgetenv("PATH");
+    ~MergeRig() { qputenv("PATH", oldPath); }
+
+    static QByteArray dispatch(const QByteArray& actions) {
+        return "    static const QSet<QString> kQueueActions = {\n"
+               "        QStringLiteral(\"queue_draft\"), QStringLiteral(\"queue_resume\"),\n"
+               "        QStringLiteral(\"queue_update_base\")," + actions + "\n"
+               "    };\n"
+               "    if (kQueueActions.contains(action)) return handleQueue(action);\n";
+    }
+    static QByteArray unsent() { return " QStringLiteral(\"queue_unsent_clear\"),"; }
+    static QByteArray unready() { return " QStringLiteral(\"queue_unready\"),"; }
+
+    QString sha(const QString& ref) { return QString::fromUtf8(rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); }
+    // A commit on `parents` with these files changed, made without a
+    // checkout: no branch, and nothing in the main one, moves.
+    QString commit(const QStringList& parents, const QHash<QString, QByteArray>& files, const QString& msg) {
+        const QString tmp = rig.dir.filePath(QStringLiteral("tmp-") + QUuid::createUuid().toString(QUuid::Id128).left(8));
+        rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("--detach"), tmp, parents.first()});
+        for (auto f = files.cbegin(); f != files.cend(); ++f) {
+            QFile out(tmp + QLatin1Char('/') + f.key());
+            if (out.open(QIODevice::WriteOnly)) out.write(f.value());
+        }
+        rig.git({QStringLiteral("-C"), tmp, QStringLiteral("add"), QStringLiteral("-A")});
+        const QString tree = QString::fromUtf8(rig.git({QStringLiteral("-C"), tmp, QStringLiteral("write-tree")})).trimmed();
+        rig.git({QStringLiteral("worktree"), QStringLiteral("remove"), QStringLiteral("--force"), tmp});
+        QStringList args{QStringLiteral("commit-tree"), tree, QStringLiteral("-m"), msg};
+        for (const QString& p : parents) args << QStringLiteral("-p") << p;
+        return QString::fromUtf8(rig.git(args)).trimmed();
+    }
+    // main moves on origin, and this repository fetched it.
+    void moveMain(const QString& to) {
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-f"), QStringLiteral("origin"),
+                 to + QStringLiteral(":refs/heads/main")});
+    }
+    void saveItem(const QString& id, queue::State state, const QString& branch, const QString& accepted, const QString& fixOf, bool sandbox) {
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("Item ") + id;
+        it.state = state;
+        it.stack = QStringLiteral("ssixt");
+        it.fixOf = fixOf;
+        it.base = QStringLiteral("main");
+        it.branch = branch;
+        it.sandbox = sandbox;
+        it.acceptedCommit = accepted;
+        if (!accepted.isEmpty()) {
+            it.acceptedBy = QStringLiteral("you");
+            rig.git({QStringLiteral("branch"), QStringLiteral("-f"), branch, accepted});
+        }
+        queue::saveItem(qdir, it);
+    }
+    bool setUp(bool sandbox, const QByteArray& check) {
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        if (!rig.listen()) return false;
+        root = QFileInfo(rig.repo).canonicalFilePath();
+        qdir = queue::queueDir(root);
+        QDir().mkpath(qdir + QStringLiteral("/stacks"));
+        // gh only logs: nothing here may ask it to publish.
+        bin = rig.dir.filePath(QStringLiteral("bin"));
+        rig.write(QStringLiteral("bin/gh"), "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/gh.log\"\nexit 1\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        origin = rig.dir.filePath(QStringLiteral("origin.git"));
+        rig.git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        rig.write(QStringLiteral("repo/daemoncontrol.cpp"), dispatch({}));
+        rig.git({QStringLiteral("add"), QStringLiteral("-A")});
+        rig.git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("dispatch block")});
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"), "commands = [{ name = \"dispatch\", run = '''" + check + "''' }]\n");
+        a = commit({QStringLiteral("main")}, {{QStringLiteral("daemoncontrol.cpp"), dispatch(unsent())}}, QStringLiteral("Clear unsent mail"));
+        saveItem(QStringLiteral("qsixt"), queue::State::Done, QStringLiteral("queue/qsixt-unsent"), a, {}, sandbox);
+        queue::Stack st;
+        st.id = QStringLiteral("ssixt");
+        st.title = QStringLiteral("Unsent mail");
+        st.items = QStringList{QStringLiteral("qsixt")};
+        return queue::saveStack(qdir, st);
+    }
+    QJsonObject view(bool refresh = true) {
+        const QJsonObject r = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), root},
+                                       {QStringLiteral("refresh"), refresh}});
+        for (const QJsonValue& v : r.value(QStringLiteral("result")).toObject().value(QStringLiteral("integration")).toArray())
+            if (v.toObject().value(QStringLiteral("unit")).toString() == QLatin1String("ssixt")) return v.toObject();
+        return {};
+    }
+    QJsonObject merge(bool refresh = true) { return view(refresh).value(QStringLiteral("candidate")).toObject(); }
+    QString state(bool refresh = true) { return merge(refresh).value(QStringLiteral("state")).toString(); }
+    QJsonObject check(const QJsonObject& more = {}) {
+        QJsonObject r{{QStringLiteral("action"), QStringLiteral("queue_merge_check")}, {QStringLiteral("id"), QStringLiteral("ssixt")},
+                      {QStringLiteral("cwd"), root}};
+        for (auto i = more.begin(); i != more.end(); ++i) r[i.key()] = i.value();
+        return rig.ipc(r);
+    }
+    QJsonObject checked() { return check({{QStringLiteral("wait"), true}}).value(QStringLiteral("result")).toObject(); }
+    // Every ref here and on origin, every worktree, and the main checkout.
+    QByteArray refsAndTrees() {
+        const QStringList refs{QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname) %(objectname)")};
+        return rig.git(refs) + rig.git(QStringList{QStringLiteral("--git-dir"), origin} + refs) +
+               rig.git({QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--porcelain")}) +
+               rig.git({QStringLiteral("status"), QStringLiteral("--porcelain"), QStringLiteral("--untracked-files=all")}) +
+               rig.git({QStringLiteral("symbolic-ref"), QStringLiteral("HEAD")});
+    }
+    QStringList checkouts() {
+        return QDir(qdir + QStringLiteral("/candidate-runs")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    }
+    bool cleanedUp(const QByteArray& before) {
+        return QTest::qWaitFor([&] { return checkouts().isEmpty() && refsAndTrees() == before; }, 10000);
+    }
+    // cortland-ctl, as you run it in a plain terminal in the repository.
+    QString ctl(const QStringList& args, int* code = nullptr) {
+        QProcess p;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        for (const QString& k : env.keys())
+            if (k.startsWith(QLatin1String("CORTLAND_"))) env.remove(k);
+        env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), rig.ctrl);
+        p.setProcessEnvironment(env);
+        p.setWorkingDirectory(rig.repo);
+        p.start(QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl")), args);
+        p.waitForFinished(20000);
+        if (code) *code = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        return QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
+    }
+};
+static QString str(const QJsonObject& o, const char* k) { return o.value(QLatin1String(k)).toString(); }
+
 class DaemonTests : public QObject {
     Q_OBJECT
 
@@ -2090,6 +2228,10 @@ private slots:
             sid1 = c1.sessionId();
             sid2 = c2.sessionId();
         }
+        // cortlandd runs in this process, so a shell it has just forked holds
+        // a copy of its client's socket until it closes what it inherited, and
+        // the session stays attached until then.
+        QTRY_COMPARE_WITH_TIMEOUT(detachedSessionCount(sock), 2, 3000);
 
         SessionStore store(dir.filePath(QStringLiteral("session.json")));
         // When restore_session claims sid1, only sid2 is reopened (no duplicate for sid1).
@@ -2896,6 +3038,11 @@ private slots:
             // Window 1 closes (both DaemonPty and DaemonControlClient detach without killing session).
             win1.detach();
         }
+        // cortlandd runs in this process, so a shell it has just forked holds
+        // copies of Window 1's sockets until it closes what it inherited, and
+        // cortlandd counts the window and its session as attached until then.
+        QTRY_COMPARE_WITH_TIMEOUT(server.attachedWindowCount(), 0, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(detachedSessionCount(sock), 1, 3000);
 
         // While NO window is attached, a new hook arrives and flips the state to working.
         {
@@ -8391,7 +8538,7 @@ private slots:
         {
             const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
             QCOMPARE(log.count("pr create"), 1);
-            QVERIFY2(!log.contains("merge"), log.constData());
+            QVERIFY2(!log.contains("pr merge"), log.constData());
         }
 
         // Dismiss: in the stack file, and no event.
@@ -8512,7 +8659,7 @@ private slots:
         QVERIFY(!pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
         QCOMPARE(originRefs(), updated);
         QCOMPARE(q.rig.read(QStringLiteral("bin/gh.log")).count("pr create"), 1);
-        QVERIFY(!q.rig.read(QStringLiteral("bin/gh.log")).contains("merge"));
+        QVERIFY(!q.rig.read(QStringLiteral("bin/gh.log")).contains("pr merge"));
         QCOMPARE(queue::loadStack(q.qdir, st.id)->prBranch, QStringLiteral("queue/qsrab-b"));
         QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
 
@@ -10303,6 +10450,261 @@ private slots:
         QVERIFY(queue::loadAttempts(r.q.qdir, id).isEmpty());
     }
 
+    // ---- Merge readiness (docs/queue.md, "Merge readiness") ----
+
+    // main moves cleanly, then with a conflicting edit to the same block; a
+    // fix accepted later resolves it. Accepted stays accepted throughout;
+    // ready is only ever said for the two commits that were checked together.
+    void queueMergeReadinessFollowsBothCommits() {
+        MergeRig m;
+        wire(m.rig);
+        const QByteArray ran = m.rig.dir.filePath(QStringLiteral("ran")).toUtf8();
+        QVERIFY(m.setUp(false, "git rev-parse HEAD HEAD^1 HEAD^2 >> " + ran + " && grep -q queue_unsent_clear daemoncontrol.cpp"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        const QString m0 = m.sha(QStringLiteral("main"));
+
+        // Accepted, no conflict, and nobody has checked the two together.
+        QByteArray before = m.refsAndTrees();
+        QJsonObject v = m.view();
+        QCOMPARE(str(v, "status"), QStringLiteral("not_published"));
+        QJsonObject c = v.value(QStringLiteral("candidate")).toObject();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        QVERIFY(!c.value(QStringLiteral("ready")).toBool());
+        QCOMPARE(m.rig.read(QStringLiteral("ran")), QByteArray());  // looking runs nothing
+        // Checked: in a commit of exactly the two, which is gone after.
+        QJsonObject done = m.checked();
+        QCOMPARE(str(done, "outcome"), QStringLiteral("passed"));
+        QCOMPARE(str(done, "head"), m.a);
+        QCOMPARE(str(done, "target"), m0);
+        QCOMPARE(m.rig.read(QStringLiteral("ran")), (str(done, "commit") + '\n' + m0 + '\n' + m.a + '\n').toUtf8());
+        c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("ready"));
+        QVERIFY(c.value(QStringLiteral("ready")).toBool());
+        QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
+
+        // main moves by a change elsewhere: no conflict, but not ready.
+        const QString m1 = m.commit({m0}, {{QStringLiteral("code.txt"), "elsewhere\n"}}, QStringLiteral("Elsewhere"));
+        m.moveMain(m1);
+        c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        QCOMPARE(str(c, "target"), m1);
+        QCOMPARE(str(c.value(QStringLiteral("outdated")).toObject(), "moved"), QStringLiteral("target"));
+        QCOMPARE(str(c.value(QStringLiteral("outdated")).toObject(), "outcome"), QStringLiteral("passed"));
+        QCOMPARE(str(m.checked(), "target"), m1);
+        QCOMPARE(m.state(), QStringLiteral("ready"));
+
+        // The branch moves past what was accepted: that isn't what's ready.
+        const QString extra = m.commit({m.a}, {{QStringLiteral("code.txt"), "unaccepted\n"}}, QStringLiteral("extra"));
+        m.rig.git({QStringLiteral("branch"), QStringLiteral("-f"), QStringLiteral("queue/qsixt-unsent"), extra});
+        QCOMPARE(m.state(), QStringLiteral("unknown"));
+        m.rig.git({QStringLiteral("branch"), QStringLiteral("-f"), QStringLiteral("queue/qsixt-unsent"), m.a});
+        QCOMPARE(m.state(), QStringLiteral("ready"));
+
+        // #62 lands: the same line of the same block.
+        const QString m2 = m.commit({m1}, {{QStringLiteral("daemoncontrol.cpp"), MergeRig::dispatch(MergeRig::unready())}},
+                                    QStringLiteral("Move to draft"));
+        m.moveMain(m2);
+        before = m.refsAndTrees();
+        v = m.view();
+        QCOMPARE(str(v, "status"), QStringLiteral("not_published"));  // accepted as before
+        QCOMPARE(str(v.value(QStringLiteral("accepted")).toObject(), "commit"), m.a);
+        c = v.value(QStringLiteral("candidate")).toObject();
+        QCOMPARE(str(c, "state"), QStringLiteral("conflict"));
+        QVERIFY(!c.value(QStringLiteral("ready")).toBool());
+        QCOMPARE(c.value(QStringLiteral("files")).toArray().size(), 1);
+        const QString line = str(c.value(QStringLiteral("files")).toArray().first().toObject(), "line");
+        QCOMPARE(line, QStringLiteral("daemoncontrol.cpp: both changed the same lines · main: %1 Move to draft · accepted: %2 Clear unsent mail")
+                           .arg(QString::fromUtf8(m.rig.git({QStringLiteral("rev-parse"), QStringLiteral("--short"), m2})).trimmed(),
+                                QString::fromUtf8(m.rig.git({QStringLiteral("rev-parse"), QStringLiteral("--short"), m.a})).trimmed()));
+        // There's nothing to check, and asking runs nothing.
+        const QByteArray ranBefore = m.rig.read(QStringLiteral("ran"));
+        const QJsonObject asked = m.check();
+        QVERIFY(asked.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("started")).toBool());
+        QCOMPARE(m.rig.read(QStringLiteral("ran")), ranBefore);
+        QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
+        // cortland-ctl says the same.
+        int code = 0;
+        QString text = m.ctl({QStringLiteral("queue"), QStringLiteral("integration"), QStringLiteral("ssixt")}, &code);
+        QVERIFY2(code == 0 && text.contains(QStringLiteral("  Merge:     Conflicts with main in 1 file\n")) && text.contains(line), qPrintable(text));
+        text = m.ctl({QStringLiteral("queue"), QStringLiteral("check-merge"), QStringLiteral("ssixt"), QStringLiteral("--wait")}, &code);
+        QVERIFY2(code == 1 && text.contains(line), qPrintable(text));
+
+        // A late fix, not accepted yet: no readiness to speak of.
+        const QString b = m.commit({m.a, m2}, {{QStringLiteral("daemoncontrol.cpp"), MergeRig::dispatch(MergeRig::unready() + MergeRig::unsent())},
+                                               {QStringLiteral("code.txt"), "elsewhere\n"}}, QStringLiteral("Merge main, keep both"));
+        auto st = queue::loadStack(m.qdir, QStringLiteral("ssixt"));
+        st->items << QStringLiteral("qlate");
+        QVERIFY(queue::saveStack(m.qdir, *st));
+        m.saveItem(QStringLiteral("qlate"), queue::State::Draft, {}, {}, QStringLiteral("qsixt"), false);
+        v = m.view();
+        QCOMPARE(str(v, "status"), QStringLiteral("in_progress"));
+        QVERIFY(!v.contains(QStringLiteral("candidate")));
+        QVERIFY(!m.check().value(QStringLiteral("ok")).toBool());
+        // Accepted: another head, so it's checked again before it's ready.
+        m.saveItem(QStringLiteral("qlate"), queue::State::Done, QStringLiteral("queue/qlate-fix"), b, QStringLiteral("qsixt"), false);
+        c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        QCOMPARE(str(c, "head"), b);
+        QCOMPARE(str(c.value(QStringLiteral("outdated")).toObject(), "moved"), QStringLiteral("both"));
+        before = m.refsAndTrees();
+        text = m.ctl({QStringLiteral("queue"), QStringLiteral("check-merge"), QStringLiteral("ssixt"), QStringLiteral("--wait")}, &code);
+        QVERIFY2(code == 0 && text.contains(QStringLiteral("  Merge:     Ready to merge into main\n")), qPrintable(text));
+        QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
+
+        // main drops what the check needs where the branch didn't touch it:
+        // it merges cleanly, and the two together fail.
+        const QString m3 = m.commit({m2}, {{QStringLiteral("code.txt"), "elsewhere again\n"}}, QStringLiteral("Again"));
+        m.moveMain(m3);
+        m.rig.write(QStringLiteral("repo/.cortland/verify.toml"), "commands = [{ name = \"words\", run = \"grep -qx elsewhere code.txt\" }]\n");
+        QCOMPARE(str(m.checked(), "outcome"), QStringLiteral("failed"));
+        c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("failed"));
+        QCOMPARE(str(c.value(QStringLiteral("checks")).toArray().first().toObject(), "name"), QStringLiteral("words"));
+        // Nothing was ever published.
+        QVERIFY(m.rig.read(QStringLiteral("bin/gh.log")).isEmpty());
+        QCOMPARE(QString::fromUtf8(m.rig.git({QStringLiteral("--git-dir"), m.origin, QStringLiteral("for-each-ref"),
+                                              QStringLiteral("--format=%(refname) %(objectname)")})).trimmed(),
+                 QStringLiteral("refs/heads/main ") + m3);
+    }
+
+    // A check under way is for the commits it started with: stopped by you,
+    // or because main or the accepted commit moved, it leaves no result, no
+    // checkout and no process, and what it was started on isn't called ready.
+    void queueMergeCheckStopsAndCleansUp() {
+        MergeRig m;
+        wire(m.rig);
+        const QByteArray d = m.rig.dir.path().toUtf8();
+        QVERIFY(m.setUp(false, "echo $$ > " + d + "/pid; while [ -e " + d + "/slow ]; do sleep 0.05; done"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        m.rig.write(QStringLiteral("slow"), "");
+        QByteArray before = m.refsAndTrees();
+        auto started = [&] {
+            m.rig.remove(QStringLiteral("pid"));
+            const QJsonObject r = m.check();
+            return r.value(QStringLiteral("result")).toObject().value(QStringLiteral("started")).toBool() &&
+                   QTest::qWaitFor([&] { return m.rig.read(QStringLiteral("pid")).trimmed().toInt() > 0; }, 10000);
+        };
+        auto ended = [&] {
+            const pid_t pid = m.rig.read(QStringLiteral("pid")).trimmed().toInt();
+            return QTest::qWaitFor([&] { return ::kill(pid, 0) != 0; }, 10000);
+        };
+        // You stop it.
+        QVERIFY(started());
+        QCOMPARE(m.state(), QStringLiteral("checking"));
+        QCOMPARE(m.checkouts().size(), 1);
+        // Asked again for the same two commits: the one running is it.
+        QVERIFY(!m.check().value(QStringLiteral("result")).toObject().value(QStringLiteral("started")).toBool());
+        QVERIFY(m.check({{QStringLiteral("cancel"), true}}).value(QStringLiteral("ok")).toBool());
+        QVERIFY(ended());
+        QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
+        QJsonObject c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        QVERIFY(!c.contains(QStringLiteral("outdated")));
+        QVERIFY(!m.check({{QStringLiteral("cancel"), true}}).value(QStringLiteral("ok")).toBool());
+
+        // main moves while it runs: whoever waits hears why.
+        QVERIFY(started());
+        QProcess waits;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        for (const QString& k : env.keys())
+            if (k.startsWith(QLatin1String("CORTLAND_"))) env.remove(k);
+        env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), m.rig.ctrl);
+        waits.setProcessEnvironment(env);
+        waits.setWorkingDirectory(m.rig.repo);
+        waits.start(QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl")),
+                    {QStringLiteral("queue"), QStringLiteral("check-merge"), QStringLiteral("ssixt"), QStringLiteral("--wait")});
+        QVERIFY(waits.waitForStarted());
+        QTest::qWait(700);
+        QCOMPARE(waits.state(), QProcess::Running);
+        const QString m1 = m.commit({QStringLiteral("main")}, {{QStringLiteral("code.txt"), "elsewhere\n"}}, QStringLiteral("Elsewhere"));
+        m.moveMain(m1);
+        QVERIFY(m.state() != QLatin1String("ready"));
+        QVERIFY(waits.waitForFinished(10000));
+        const QString said = QString::fromUtf8(waits.readAllStandardError());
+        QVERIFY2(waits.exitCode() != 0 && said.contains(QStringLiteral("main moved from")), qPrintable(said));
+        QVERIFY(ended());
+        QTRY_VERIFY_WITH_TIMEOUT(m.checkouts().isEmpty(), 10000);
+        QCOMPARE(m.state(), QStringLiteral("unchecked"));
+
+        // A fix is accepted while it runs.
+        QVERIFY(started());
+        const QString b = m.commit({m.a}, {{QStringLiteral("late.txt"), "late\n"}}, QStringLiteral("late"));
+        auto st = queue::loadStack(m.qdir, QStringLiteral("ssixt"));
+        st->items << QStringLiteral("qlate");
+        QVERIFY(queue::saveStack(m.qdir, *st));
+        m.saveItem(QStringLiteral("qlate"), queue::State::Done, QStringLiteral("queue/qlate-fix"), b, QStringLiteral("qsixt"), false);
+        m.merge();
+        QVERIFY(ended());
+        QTRY_VERIFY_WITH_TIMEOUT(m.checkouts().isEmpty(), 10000);
+        c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        QCOMPARE(str(c, "head"), b);
+
+        // cortlandd stops with one going: the next removes what it left,
+        // and still knows no result.
+        before = m.refsAndTrees();
+        QVERIFY(started());
+        m.rig.daemon.reset();
+        QVERIFY(ended());
+        QCOMPARE(m.checkouts().size(), 1);
+        QVERIFY(m.rig.listen());
+        m.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_status")}, {QStringLiteral("cwd"), m.root}});
+        QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
+        c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        // One that couldn't finish is "unchecked" too, but with its time.
+        QVERIFY2(!c.contains(QStringLiteral("checked_at")), qPrintable(str(c, "reason")));
+        // Let through, and it's ready; a restart remembers for which commits.
+        m.rig.remove(QStringLiteral("slow"));
+        QCOMPARE(str(m.checked(), "outcome"), QStringLiteral("passed"));
+        m.rig.daemon.reset();
+        QVERIFY(m.rig.listen());
+        QCOMPARE(m.state(), QStringLiteral("ready"));
+    }
+
+    // The existing controls hold with no worker's pane: an agent's work runs
+    // in a sandbox that can't move a ref or reach the main checkout, a
+    // verify.toml that came from a remote isn't run until it's allowed, and
+    // an agent's pane can't ask.
+    void queueMergeCheckKeepsTheTrustControls() {
+        if (!Sandbox::available()) QSKIP("bubblewrap isn't installed");
+        MergeRig m;
+        wire(m.rig);
+        const QByteArray repo = QFileInfo(m.rig.repo).canonicalFilePath().toUtf8();
+        QVERIFY(m.setUp(true, "grep -q queue_unsent_clear daemoncontrol.cpp && git rev-parse -q --verify HEAD^2 && "
+                              "! git update-ref refs/heads/evil HEAD 2>/dev/null && ! git update-ref refs/heads/main HEAD^2 2>/dev/null && "
+                              "! test -e " + repo + "/code.txt && touch ignored.o && rm ignored.o"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        const QByteArray before = m.refsAndTrees();
+        const QJsonObject done = m.checked();
+        QVERIFY2(str(done, "outcome") == QLatin1String("passed"), QJsonDocument(done).toJson().constData());
+        QVERIFY(done.value(QStringLiteral("evidence")).toObject().value(QStringLiteral("sandboxed")).toBool());
+        QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
+
+        // main brings a verify.toml of its own: fetched, so asked about first.
+        const QString bad = m.rig.dir.filePath(QStringLiteral("bad"));
+        const QString tmp = m.rig.dir.filePath(QStringLiteral("other"));
+        m.rig.git({QStringLiteral("clone"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main"), m.origin, tmp});
+        m.rig.write(QStringLiteral("other/.cortland/verify.toml"), "commands = [\"touch " + bad.toUtf8() + "\"]\n");
+        m.rig.git({QStringLiteral("-C"), tmp, QStringLiteral("add"), QStringLiteral("-fA")});
+        m.rig.git({QStringLiteral("-C"), tmp, QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("checks")});
+        m.rig.git({QStringLiteral("-C"), tmp, QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("HEAD:main")});
+        // Not fetched yet: which commit main has is known, not what's in it.
+        QJsonObject c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unknown"));
+        QVERIFY2(str(c, "reason").contains(QStringLiteral("git fetch origin")), qPrintable(str(c, "reason")));
+        QVERIFY(!m.check().value(QStringLiteral("ok")).toBool());
+        m.rig.git({QStringLiteral("fetch"), QStringLiteral("-q"), QStringLiteral("origin")});
+        QCOMPARE(m.state(), QStringLiteral("unchecked"));
+        QCOMPARE(str(m.checked(), "outcome"), QStringLiteral("error"));
+        c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        QVERIFY2(str(c, "reason").contains(QStringLiteral("hasn't been allowed")), qPrintable(str(c, "reason")));
+        QVERIFY(!QFileInfo::exists(bad));
+        QVERIFY(!queue::agentMay(QStringLiteral("queue_merge_check")));
+    }
+
     // A reviewer that changes what it reviews (here: commits on the branch
     // and leaves a new file) doesn't get its verdict acted on, even with
     // review: accept: the item is yours, and says why.
@@ -10336,7 +10738,8 @@ private slots:
                      QStringLiteral("The reviewer changed the worktree (1 new commit; modified: notes.txt), so its "
                                     "verdict (approved) isn't acted on.")),
                  qPrintable(it.verdictText));
-        QVERIFY(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"));
+        // The daemon saves the verdict before the CLI writes its reply.
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"), 5000);
         const QJsonObject last = r.show(QStringLiteral("qrevc")).value(QStringLiteral("reviews")).toArray().last().toObject();
         QCOMPARE(last.value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
         QVERIFY(last.value(QStringLiteral("not_acted_on")).toBool());
@@ -14576,6 +14979,649 @@ private slots:
         QCOMPARE(q.splits().size(), 3);
         QVERIFY(running(QStringLiteral("qtabb")) && running(QStringLiteral("qtabc")));
         QTRY_VERIFY_WITH_TIMEOUT(!q.status().value(QStringLiteral("why")).toString().contains(QStringLiteral("of 2")), 5000);
+    }
+
+    // after_mode: merged (docs/queue.md, "Waiting for the merge"), through
+    // the runner: unrelated work runs, an accepted item isn't enough, nor is
+    // a PR squashed at an earlier commit or one merged but not pulled; the
+    // right merge starts each item once, from the commit that has the work.
+    void queueMergedModeWaitsForTheAcceptedCommit() {
+        QueueTabRig q;
+        wire(q.rig);
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\n[ \"$1 $2\" = 'pr view' ] && cat \"$d/pr$(basename \"$3\").json\"\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        QVERIFY(q.ready("max_running = 5\n"));
+
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto commitOn = [&](const QStringList& parents, const QString& msg) {
+            QStringList args{QStringLiteral("commit-tree"), sha(QStringLiteral("main^{tree}"))};
+            for (const QString& p : parents) args << QStringLiteral("-p") << p;
+            return QString::fromUtf8(q.rig.git(args << QStringLiteral("-m") << msg)).trimmed();
+        };
+        auto moveMain = [&](const QString& c) { q.rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/main"), c}); };
+        auto done = [&](const QString& id, const QString& commit, const QString& prUrl) {
+            q.rig.git({QStringLiteral("branch"), QStringLiteral("queue/") + id, commit});
+            queue::Item it;
+            it.id = id;
+            it.title = id;
+            it.state = queue::State::Done;
+            it.branch = QStringLiteral("queue/") + id;
+            it.base = QStringLiteral("main");
+            it.acceptedCommit = commit;
+            it.prUrl = prUrl;
+            return queue::saveItem(q.qdir, it);
+        };
+        auto after = [&](const QString& id, const QStringList& deps) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item ") + id;
+            it.state = queue::State::Ready;
+            it.after = deps;
+            it.afterMode = queue::AfterMode::Merged;
+            return queue::saveItem(q.qdir, it);
+        };
+        auto waits = [&](const QString& id, bool refresh = false) {
+            QJsonObject r{{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("cwd"), q.root}, {QStringLiteral("id"), id}};
+            if (refresh) r[QStringLiteral("refresh")] = true;
+            return q.rig.ipc(r).value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject()
+                .value(QStringLiteral("waiting")).toString();
+        };
+        auto pr = [&](const QString& head, const QString& mergeCommit) {
+            q.rig.write(QStringLiteral("bin/pr7.json"),
+                        QJsonDocument(QJsonObject{{QStringLiteral("url"), QStringLiteral("https://github.com/o/r/pull/7")},
+                                                  {QStringLiteral("number"), 7}, {QStringLiteral("state"), QStringLiteral("MERGED")},
+                                                  {QStringLiteral("headRefOid"), head}, {QStringLiteral("baseRefName"), QStringLiteral("main")},
+                                                  {QStringLiteral("mergeCommit"), QJsonObject{{QStringLiteral("oid"), mergeCommit}}}})
+                            .toJson());
+        };
+
+        const QString m0 = sha(QStringLiteral("main"));
+        const QString a1 = commitOn({m0}, QStringLiteral("a, first")), a2 = commitOn({a1}, QStringLiteral("a, accepted"));
+        const QString b1 = commitOn({m0}, QStringLiteral("b, first")), b2 = commitOn({b1}, QStringLiteral("b, accepted"));
+        QVERIFY(done(QStringLiteral("qmrga"), a2, {}));
+        QVERIFY(done(QStringLiteral("qmrgb"), b2, QStringLiteral("https://github.com/o/r/pull/7")));
+        pr(b1, m0);  // squashed before the accepted commit was on it
+        QVERIFY(after(QStringLiteral("qmwaa"), {QStringLiteral("qmrga")}));
+        QVERIFY(after(QStringLiteral("qmwab"), {QStringLiteral("qmrga"), QStringLiteral("qmrgb")}));
+        QVERIFY(after(QStringLiteral("qmwac"), {QStringLiteral("qgone"), QStringLiteral("qmrga")}));
+        q.add(QStringLiteral("qtabb"));  // unrelated
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty(), 15000);
+        QCOMPARE(waits(QStringLiteral("qmwaa")), QStringLiteral("waits for qmrga (accepted %1) to be merged into main").arg(a2.left(7)));
+        QCOMPARE(waits(QStringLiteral("qmwac")), QStringLiteral("qgone not found"));
+        const QString wrong = waits(QStringLiteral("qmwab"), true);
+        QVERIFY2(wrong.contains(QStringLiteral("qmrga (accepted")) &&
+                     wrong.endsWith(QStringLiteral("PR #7 was merged at %1, without it").arg(b1.left(7))),
+                 qPrintable(wrong));
+
+        // The wrong revision of qmrga on main: the clock looks, nothing starts.
+        const QString m1 = commitOn({m0, a1}, QStringLiteral("merge a, first"));
+        moveMain(m1);
+        QTest::qWait(16000);
+        QCOMPARE(q.splits().size(), 1);
+        // The accepted one: qmwaa starts by itself, from that commit.
+        const QString m2 = commitOn({m1, a2}, QStringLiteral("merge a"));
+        moveMain(m2);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qmwaa")).isEmpty(), 25000);
+        {
+            const queue::Item it = *queue::loadItem(q.qdir, QStringLiteral("qmwaa"));
+            QCOMPARE(it.base, QStringLiteral("main"));
+            QCOMPARE(it.baseCommit, m2);
+            QCOMPARE(sha(it.branch), m2);
+        }
+        QVERIFY(q.taskOf(QStringLiteral("qmwab")).isEmpty());
+
+        // qmrgb's PR squashed with the accepted commit, but not pulled yet.
+        const QString squash = commitOn({m2}, QStringLiteral("b (#7)"));
+        pr(b2, squash);
+        QCOMPARE(waits(QStringLiteral("qmwab"), true),
+                 QStringLiteral("qmrgb (accepted %1) is merged (PR #7), not in your main yet: pull main").arg(b2.left(7)));
+        QVERIFY(q.taskOf(QStringLiteral("qmwab")).isEmpty());
+        moveMain(squash);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qmwab")).isEmpty(), 25000);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qmwab"))->baseCommit, squash);
+
+        // Once each: more merges and ticks start nothing again.
+        const QString first = q.taskOf(QStringLiteral("qmwaa")), second = q.taskOf(QStringLiteral("qmwab"));
+        moveMain(commitOn({squash}, QStringLiteral("more")));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTest::qWait(16000);
+        QCOMPARE(q.splits().size(), 3);
+        QCOMPARE(q.taskOf(QStringLiteral("qmwaa")), first);
+        QCOMPARE(q.taskOf(QStringLiteral("qmwab")), second);
+        QVERIFY(q.taskOf(QStringLiteral("qmwac")).isEmpty());
+    }
+
+    // The launch boundary (docs/queue.md, "Before it starts"): what an item was
+    // picked on is looked at again before its branch is made and before its
+    // pane opens. Moved, it isn't started on the old one: it's picked again.
+    void queueLaunchRechecksWhatItWasPickedOn() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 1\n"));
+        cortlandd::DaemonServer* server = q.rig.daemon->server;
+        auto onServer = [&](const std::function<void()>& f) { QMetaObject::invokeMethod(server, f, Qt::BlockingQueuedConnection); };
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto commitOn = [&](const QString& parent, const QString& msg) {
+            return QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), sha(QStringLiteral("main^{tree}")), QStringLiteral("-p"),
+                                                parent, QStringLiteral("-m"), msg})).trimmed();
+        };
+        auto move = [&](const QString& branch, const QString& c) {
+            q.rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/") + branch, c});
+        };
+        auto done = [&](const QString& id, const QString& commit, const QString& task) {
+            move(QStringLiteral("queue/") + id, commit);
+            queue::Item it;
+            it.id = id;
+            it.title = id;
+            it.state = queue::State::Done;
+            it.task = task;
+            it.branch = QStringLiteral("queue/") + id;
+            it.base = QStringLiteral("main");
+            it.acceptedCommit = commit;
+            return queue::saveItem(q.qdir, it);
+        };
+        auto after = [&](const QString& id, const QString& dep) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item ") + id;
+            it.state = queue::State::Ready;
+            it.after = QStringList{dep};
+            return queue::saveItem(q.qdir, it);
+        };
+        auto call = [&](const char* action, const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        };
+        auto item = [&](const QString& id) { return *queue::loadItem(q.qdir, id); };
+        auto waiting = [&](const QString& id) {
+            return call("queue_show", id).value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject()
+                .value(QStringLiteral("waiting")).toString();
+        };
+        auto branchesOf = [&](const QString& id) {
+            return QString::fromUtf8(q.rig.git({QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)"),
+                                                QStringLiteral("refs/heads/queue/") + id + QLatin1Char('*')})).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        };
+        // Between the pick and the launch of `id`, the first time: `change`.
+        std::atomic<int> launches{0};
+        auto between = [&](const QString& id, std::function<void()> change) {
+            launches = 0;
+            onServer([&] {
+                server->setQueueLaunchHookForTest([&launches, id, change = std::move(change)](const QString& starting) {
+                    if (starting == id && ++launches == 1) change();
+                });
+            });
+        };
+
+        // Its base moved: it starts once, from where main is now.
+        const QString m1 = commitOn(QStringLiteral("main"), QStringLiteral("more"));
+        between(QStringLiteral("qbase"), [&] { move(QStringLiteral("main"), m1); });
+        q.add(QStringLiteral("qbase"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qbase")).isEmpty(), 15000);
+        QCOMPARE(launches.load(), 2);
+        QCOMPARE(item(QStringLiteral("qbase")).baseCommit, m1);
+        QCOMPARE(branchesOf(QStringLiteral("qbase")), QStringList{item(QStringLiteral("qbase")).branch});
+        QCOMPARE(q.splits().size(), 1);
+        QVERIFY(call("queue_drop", QStringLiteral("qbase")).value(QStringLiteral("ok")).toBool());
+
+        // A prerequisite run again and accepted at another commit: from that one.
+        const QString a1 = commitOn(QStringLiteral("main"), QStringLiteral("a1")), a2 = commitOn(QStringLiteral("main"), QStringLiteral("a2"));
+        QVERIFY(done(QStringLiteral("qdepa"), a1, QStringLiteral("t1")));
+        between(QStringLiteral("qaftr"), [&] { done(QStringLiteral("qdepa"), a2, QStringLiteral("t2")); });
+        QVERIFY(after(QStringLiteral("qaftr"), QStringLiteral("qdepa")));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qaftr")).isEmpty(), 15000);
+        QCOMPARE(launches.load(), 2);
+        QCOMPARE(item(QStringLiteral("qaftr")).base, QStringLiteral("queue/qdepa"));
+        QCOMPARE(item(QStringLiteral("qaftr")).baseCommit, a2);
+        QCOMPARE(sha(item(QStringLiteral("qaftr")).branch), a2);
+        QCOMPARE(q.splits().size(), 2);
+        QVERIFY(call("queue_drop", QStringLiteral("qaftr")).value(QStringLiteral("ok")).toBool());
+
+        // Its branch moved to a commit nobody accepted: it waits and says why,
+        // without the one slot, which an unrelated item takes.
+        const QString b1 = commitOn(QStringLiteral("main"), QStringLiteral("b1")), b2 = commitOn(b1, QStringLiteral("b2, not accepted"));
+        QVERIFY(done(QStringLiteral("qdepb"), b1, QStringLiteral("t3")));
+        between(QStringLiteral("qaftb"), [&] { move(QStringLiteral("queue/qdepb"), b2); });
+        QVERIFY(after(QStringLiteral("qaftb"), QStringLiteral("qdepb")));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(waiting(QStringLiteral("qaftb")).contains(QStringLiteral("qdepb's branch moved since it was accepted")), 15000);
+        QCOMPARE(q.status().value(QStringLiteral("busy")).toInt(), 0);
+        q.add(QStringLiteral("qfree"));
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qfree")).isEmpty(), 15000);
+        QVERIFY(q.taskOf(QStringLiteral("qaftb")).isEmpty());
+        QVERIFY(branchesOf(QStringLiteral("qaftb")).isEmpty());
+        QCOMPARE(launches.load(), 1);
+        // Moved back, the slot free: it starts by itself, from the accepted commit.
+        QVERIFY(call("queue_drop", QStringLiteral("qfree")).value(QStringLiteral("ok")).toBool());
+        move(QStringLiteral("queue/qdepb"), b1);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qaftb")).isEmpty(), 30000);
+        QCOMPARE(item(QStringLiteral("qaftb")).baseCommit, b1);
+        QVERIFY(call("queue_drop", QStringLiteral("qaftb")).value(QStringLiteral("ok")).toBool());
+        onServer([&] { server->setQueueLaunchHookForTest({}); });
+
+        // Dropped while its launch waited for its tab: no pane, and the branch
+        // the launch had made is gone with it.
+        QVERIFY(done(QStringLiteral("qdepc"), b1, QStringLiteral("t4")));
+        onServer([&] { server->setQueueOpeningTabForTest(q.root, QStringLiteral("qaftc"), true); });
+        const qsizetype panes = q.splits().size();
+        QVERIFY(after(QStringLiteral("qaftc"), QStringLiteral("qdepc")));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(branchesOf(QStringLiteral("qaftc")).size(), 1, 15000);
+        QVERIFY(call("queue_drop", QStringLiteral("qdepc")).value(QStringLiteral("ok")).toBool());
+        onServer([&] { server->setQueueOpeningTabForTest(q.root, QStringLiteral("qaftc"), false); });
+        QTRY_VERIFY_WITH_TIMEOUT(branchesOf(QStringLiteral("qaftc")).isEmpty(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(q.status().value(QStringLiteral("busy")).toInt(), 0, 15000);
+        QCOMPARE(waiting(QStringLiteral("qaftc")), QStringLiteral("qdepc was dropped"));
+        QCOMPARE(item(QStringLiteral("qaftc")).state, queue::State::Ready);
+        QCOMPARE(q.splits().size(), panes);
+
+        // Dropped while its pane was opening: it started, so it's stale.
+        QVERIFY(done(QStringLiteral("qdepd"), b1, QStringLiteral("t5")));
+        q.window->splitDelay = [](const QJsonObject&) { return 3000; };
+        QVERIFY(after(QStringLiteral("qaftd"), QStringLiteral("qdepd")));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(q.splits().size(), panes + 1, 15000);
+        QVERIFY(call("queue_drop", QStringLiteral("qdepd")).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(item(QStringLiteral("qaftd")).state, queue::State::Stale, 15000);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), 0);
+    }
+
+    // Two distinct units publishing the same branch (docs/queue.md, "One at a time per
+    // branch"): the second waits for the first and finds its PR, whatever
+    // becomes of the first; another branch doesn't wait, nor does the runner.
+    void queueIntegrationOneAtATimePerBranch() {
+        QueueTabRig q;
+        wire(q.rig);
+        // gh: a PR per head branch, in pr-<head>.json. `pr create` takes
+        // hold-<head> away and waits while held-<head> is there, then fails
+        // if fail-<head> was (once), else makes the PR.
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\nh=$(echo \"$3\" | sed 's,.*/,,')\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') [ -e \"$d/pr-$h.json\" ] && cat \"$d/pr-$h.json\" && exit 0; echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  'pr create') while [ $# -gt 0 ]; do [ \"$1\" = --head ] && b=$2; shift; done; h=$(echo \"$b\" | sed 's,.*/,,')\n"
+                    "    echo \"start $h\" >> \"$d/log\"\n"
+                    "    mv \"$d/hold-$h\" \"$d/held-$h\" 2>/dev/null && while [ -e \"$d/held-$h\" ]; do sleep 0.05; done\n"
+                    "    echo \"end $h\" >> \"$d/log\"\n"
+                    "    rm \"$d/fail-$h\" 2>/dev/null && { echo 'GitHub is down' >&2; exit 1; }\n"
+                    "    n=$(grep -c '^end' \"$d/log\"); u=https://github.com/o/r/pull/$n\n"
+                    "    echo \"{\\\"url\\\":\\\"$u\\\",\\\"number\\\":$n,\\\"state\\\":\\\"OPEN\\\",\\\"headRefName\\\":\\\"$b\\\",\\\"baseRefName\\\":\\\"main\\\",\\\"isCrossRepository\\\":false}\" > \"$d/pr-$h.json\"\n"
+                    "    echo \"$u\";;\n  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        // Blocking test clients must not consume the daemon's global pool
+        // while waiting for replies, especially on small CI runners.
+        QThreadPool clients;
+        clients.setMaxThreadCount(3);
+        // Whatever fails, no fake gh is left waiting.
+        auto letGo = qScopeGuard([&] {
+            for (const QString& f : QDir(bin).entryList({QStringLiteral("held-*"), QStringLiteral("hold-*")})) QFile::remove(bin + QLatin1Char('/') + f);
+        });
+        QVERIFY(q.ready("max_running = 1\n"));
+        const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        auto accepted = [&](const QString& id) {
+            const QString c = QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), QStringLiteral("main^{tree}"), QStringLiteral("-p"),
+                                                           QStringLiteral("main"), QStringLiteral("-m"), id})).trimmed();
+            q.rig.git({QStringLiteral("branch"), QStringLiteral("queue/") + id, c});
+            queue::Item it;
+            it.id = id;
+            it.title = id;
+            it.state = queue::State::Done;
+            it.branch = QStringLiteral("queue/") + id;
+            it.base = QStringLiteral("main");
+            it.acceptedCommit = c;
+            return queue::saveItem(q.qdir, it);
+        };
+        // Each on a connection of its own, as two windows ask.
+        auto openPr = [&](const QString& id) {
+            const QJsonObject req{{QStringLiteral("action"), QStringLiteral("queue_stack_pr")}, {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}};
+            return QtConcurrent::run(&clients, [req, ctrl = q.rig.ctrl] { return sendIpcSync(ctrl, req, 120000); });
+        };
+        auto log = [&](const QByteArray& line) { return int(q.rig.read(QStringLiteral("bin/log")).count(line + '\n')); };
+        auto hold = [&](const QString& id) { q.rig.write(QStringLiteral("bin/hold-") + id, ""); };
+        auto release = [&](const QString& id) { q.rig.remove(QStringLiteral("bin/held-") + id); };
+        // "<state> <item>" for each operation on `id`'s branch, as queue_status has them.
+        auto line = [&](const QString& id) {
+            QStringList out;
+            for (const QJsonValue& v : q.status().value(QStringLiteral("integrating")).toArray())
+                if (v[QStringLiteral("branch")].toString() == QStringLiteral("queue/") + id)
+                    out << v[QStringLiteral("state")].toString() + QLatin1Char(' ') + v[QStringLiteral("label")].toString();
+            return out;
+        };
+        auto ok = [](const QJsonObject& r) { return r.value(QStringLiteral("ok")).toBool(); };
+        auto urlOf = [](const QJsonObject& r) { return r.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(); };
+        auto text = [](const QJsonObject& r) { return QString::fromUtf8(QJsonDocument(r).toJson()); };
+        auto server = [&](const std::function<void(cortlandd::DaemonServer*)>& f) {
+            QMetaObject::invokeMethod(q.rig.daemon->server, [&] { f(q.rig.daemon->server); }, Qt::BlockingQueuedConnection);
+        };
+        for (const char* id : {"qonea", "qtwob", "qfail", "qlate", "qrest"}) QVERIFY(accepted(QString::fromLatin1(id)));
+
+        // Duplicate clicks for one unit fail immediately (queueOpenPrOnceAtATime).
+        // Separate units sharing a branch must wait and recheck origin.
+        for (const QString id : {QStringLiteral("qonea"), QStringLiteral("qfail"), QStringLiteral("qlate")}) {
+            auto peer = *queue::loadItem(q.qdir, id);
+            peer.id = id.left(4) + QLatin1Char('b');
+            QVERIFY(queue::saveItem(q.qdir, peer));
+        }
+        hold(QStringLiteral("qonea"));
+        QFuture<QJsonObject> first = openPr(QStringLiteral("qonea"));
+        QTRY_COMPARE_WITH_TIMEOUT(log("start qonea"), 1, 15000);
+        QFuture<QJsonObject> second = openPr(QStringLiteral("qoneb"));
+        QTRY_COMPARE_WITH_TIMEOUT(line(QStringLiteral("qonea")), (QStringList{QStringLiteral("running qonea"), QStringLiteral("waiting qoneb")}), 15000);
+        // Another branch goes on, and the runner's one slot is free.
+        QFuture<QJsonObject> other = openPr(QStringLiteral("qtwob"));
+        QTRY_VERIFY_WITH_TIMEOUT(other.isFinished(), 20000);
+        QVERIFY2(ok(other.result()), qPrintable(text(other.result())));
+        q.add(QStringLiteral("qwork"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qwork")).isEmpty(), 15000);
+        QVERIFY(!first.isFinished() && !second.isFinished());
+        QCOMPARE(log("start qonea"), 1);
+        release(QStringLiteral("qonea"));
+        QTRY_VERIFY_WITH_TIMEOUT(first.isFinished() && second.isFinished(), 20000);
+        QVERIFY2(ok(first.result()) && ok(second.result()), qPrintable(text(first.result()) + text(second.result())));
+        QCOMPARE(urlOf(second.result()), urlOf(first.result()));
+        QVERIFY(second.result().value(QStringLiteral("result")).toObject().value(QStringLiteral("existing")).toBool());
+        QVERIFY(!second.result().value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
+        QCOMPARE(log("start qonea"), 1);  // one PR
+        QTRY_VERIFY_WITH_TIMEOUT(!q.status().contains(QStringLiteral("integrating")), 5000);
+
+        // The first fails: the second has its turn.
+        hold(QStringLiteral("qfail"));
+        q.rig.write(QStringLiteral("bin/fail-qfail"), "");
+        first = openPr(QStringLiteral("qfail"));
+        QTRY_COMPARE_WITH_TIMEOUT(log("start qfail"), 1, 15000);
+        second = openPr(QStringLiteral("qfaib"));
+        QTRY_COMPARE_WITH_TIMEOUT(line(QStringLiteral("qfail")).size(), 2, 15000);
+        release(QStringLiteral("qfail"));
+        QTRY_VERIFY_WITH_TIMEOUT(first.isFinished() && second.isFinished(), 20000);
+        QVERIFY2(text(first.result()).contains(QStringLiteral("GitHub is down")), qPrintable(text(first.result())));
+        QVERIFY2(ok(second.result()), qPrintable(text(second.result())));
+        QCOMPARE(log("start qfail"), 2);
+
+        // A wait that's too long gives up, with nothing done.
+        hold(QStringLiteral("qlate"));
+        first = openPr(QStringLiteral("qlate"));
+        QTRY_COMPARE_WITH_TIMEOUT(log("start qlate"), 1, 15000);
+        server([](cortlandd::DaemonServer* s) { s->setRefWaitForTest(500); });
+        second = openPr(QStringLiteral("qlatb"));
+        QTRY_VERIFY_WITH_TIMEOUT(second.isFinished(), 10000);
+        QVERIFY2(text(second.result()).contains(QStringLiteral("still going on: nothing was done")), qPrintable(text(second.result())));
+        release(QStringLiteral("qlate"));
+        QTRY_VERIFY_WITH_TIMEOUT(first.isFinished(), 20000);
+        QVERIFY(ok(first.result()));
+        QCOMPARE(log("start qlate"), 1);
+
+        // cortlandd restarts in the middle of one: the next isn't held up.
+        hold(QStringLiteral("qrest"));
+        first = openPr(QStringLiteral("qrest"));
+        QTRY_COMPARE_WITH_TIMEOUT(log("start qrest"), 1, 15000);
+        q.win.detach();
+        q.rig.daemon.reset();
+        QVERIFY(q.rig.listen());
+        second = openPr(QStringLiteral("qrest"));
+        QTRY_VERIFY_WITH_TIMEOUT(second.isFinished(), 20000);
+        QVERIFY2(ok(second.result()), qPrintable(text(second.result())));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qrest"))->prUrl, urlOf(second.result()));
+        release(QStringLiteral("qrest"));
+        QTRY_VERIFY_WITH_TIMEOUT(first.isFinished(), 20000);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), 0);
+    }
+
+    // An update onto its base rewrites an item's branch: nothing starts from
+    // it meanwhile and it can't be accepted, an unrelated item starts, and
+    // once the update has failed the one after it starts.
+    void queueUpdateOntoBaseHoldsItsBranch() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 2\nreview = \"off\"\n"));
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto call = [&](const char* action, const QString& id, QJsonObject more = {}) {
+            more[QStringLiteral("action")] = QString::fromLatin1(action);
+            more[QStringLiteral("id")] = id;
+            more[QStringLiteral("cwd")] = q.root;
+            return more;
+        };
+        auto error = [](const QJsonObject& r) { return r.value(QStringLiteral("error")).toString(); };
+        const QString id = QStringLiteral("qupda");
+        q.add(id);
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(id).isEmpty(), 15000);
+        queue::Item it = *queue::loadItem(q.qdir, id);
+        if (!QFileInfo(it.worktree).isDir()) q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), it.worktree, it.branch});
+        q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"), QStringLiteral("work")});
+        const QString head = sha(it.branch);
+        it.state = queue::State::Review;
+        it.checks = QStringLiteral("pass");
+        QVERIFY(queue::saveItem(q.qdir, it));
+        q.rig.git({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"), QStringLiteral("main moves")});
+        // The rebase waits here, then fails.
+        q.rig.write(QStringLiteral("hold"), "");
+        const QString hold = q.rig.dir.filePath(QStringLiteral("hold"));
+        QThreadPool clients;  // A blocked IPC client must leave the daemon its global pool.
+        auto letGo = qScopeGuard([&] { QFile::remove(hold); });
+        q.rig.write(QStringLiteral("repo/.git/hooks/pre-rebase"),
+                    "#!/bin/sh\ntouch '" + hold.toUtf8() + ".seen'\nwhile [ -e '" + hold.toUtf8() + "' ]; do sleep 0.05; done\nexit 1\n");
+        QFile(q.rig.dir.filePath(QStringLiteral("repo/.git/hooks/pre-rebase")))
+            .setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QJsonObject update = call("queue_update_base", id, {{QStringLiteral("expect_head"), head}, {QStringLiteral("expect_onto"), sha(QStringLiteral("main"))}});
+        QFuture<QJsonObject> running = QtConcurrent::run(&clients, [update, ctrl = q.rig.ctrl] { return sendIpcSync(ctrl, update, 120000); });
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(hold + QStringLiteral(".seen")) || running.isFinished(), 15000);
+        if (running.isFinished()) QFAIL(QJsonDocument(running.result()).toJson().constData());
+
+        // Another client: a second update and an accept are refused.
+        QVERIFY(error(q.rig.ipc(update)).contains(QStringLiteral("being updated onto its base already")));
+        QVERIFY(error(q.rig.ipc(call("queue_accept", id))).contains(QStringLiteral("being updated onto its base")));
+        // One after it, its checks passed, would start from its branch: not now.
+        queue::Item next;
+        next.id = QStringLiteral("qnxta");
+        next.title = QStringLiteral("item qnxta");
+        next.state = queue::State::Ready;
+        next.after = QStringList{id};
+        next.afterMode = queue::AfterMode::Checks;
+        QVERIFY(queue::saveItem(q.qdir, next));
+        q.add(QStringLiteral("qaloe"));
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qaloe")).isEmpty(), 15000);
+        QTest::qWait(1000);
+        QVERIFY(q.taskOf(next.id).isEmpty());
+        if (running.isFinished()) QFAIL(QJsonDocument(running.result()).toJson().constData());
+
+        QFile::remove(hold);
+        QTRY_VERIFY_WITH_TIMEOUT(running.isFinished(), 20000);
+        QVERIFY2(error(running.result()).contains(QStringLiteral("nothing changed")), qPrintable(error(running.result())));
+        QCOMPARE(sha(it.branch), head);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(next.id).isEmpty(), 15000);
+        QCOMPARE(queue::loadItem(q.qdir, next.id)->baseCommit, head);
+        // Started on it: no update any more.
+        QVERIFY(error(q.rig.ipc(update)).contains(QStringLiteral("qnxta started on qupda's branch")));
+    }
+
+    // Overlapping work (docs/queue.md) through the runner and git: two
+    // independent items planning one file run together, so does a fix added
+    // late to one of them, and each is told of the other, by plan and then by
+    // what it changed. An explicit `after` still holds its item.
+    void queueOverlapWarnsAndNeverHolds() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 5\n"));
+        const QString a = QStringLiteral("qovaa"), b = QStringLiteral("qovbb"), c = QStringLiteral("qovcc"), d = QStringLiteral("qovdd");
+        auto put = [&](const QString& id, queue::State state, const QStringList& paths, const QStringList& after = {}) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item ") + id;
+            it.state = state;
+            it.paths = paths;
+            it.after = after;
+            return queue::saveItem(q.qdir, it);
+        };
+        auto list = [&] {
+            QHash<QString, QJsonObject> out;
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray())
+                out.insert(v.toObject().value(QStringLiteral("id")).toString(), v.toObject());
+            return out;
+        };
+        // "<other> <path>:<this>/<other>" for each, sorted.
+        auto found = [&](const QString& id) {
+            QStringList out;
+            for (const QJsonValue& v : list().value(id).value(QStringLiteral("overlap")).toObject().value(QStringLiteral("with")).toArray())
+                for (const QJsonValue& p : v.toObject().value(QStringLiteral("paths")).toArray())
+                    out << v[QStringLiteral("id")].toString() + QLatin1Char(' ') + p[QStringLiteral("path")].toString() + QLatin1Char(':') +
+                               p[QStringLiteral("this")].toString() + QLatin1Char('/') + p[QStringLiteral("other")].toString();
+            out.sort();
+            return out;
+        };
+        auto state = [&](const QString& id) { return queue::loadItem(q.qdir, id)->state; };
+        // A change committed on an item's branch, in its worktree.
+        auto commit = [&](const QString& id, const QString& file) {
+            const queue::Item it = *queue::loadItem(q.qdir, id);
+            if (!QFileInfo(it.worktree).isDir()) q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), it.worktree, it.branch});
+            QFile f(QDir(it.worktree).filePath(file));
+            QDir().mkpath(QFileInfo(f).path());
+            if (!f.open(QIODevice::WriteOnly)) return QString();
+            f.write(id.toUtf8());
+            f.close();
+            q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("add"), QStringLiteral("-A")});
+            q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("-c"), QStringLiteral("user.name=T"), QStringLiteral("-c"),
+                       QStringLiteral("user.email=t@example.com"), QStringLiteral("commit"), QStringLiteral("-qm"), id});
+            return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), it.branch})).trimmed();
+        };
+
+        const QStringList shared{QStringLiteral("lib/shared.txt")};
+        QVERIFY(put(a, queue::State::Ready, shared));
+        QVERIFY(put(b, queue::State::Ready, {QStringLiteral("lib")}));
+        QVERIFY(put(c, queue::State::Ready, shared, {b}));  // the same file, in an order you set
+        QVERIFY(put(d, queue::State::Draft, {}));           // no plan
+        QCOMPARE(found(a), (QStringList{QStringLiteral("qovbb lib/shared.txt:planned/planned"), QStringLiteral("qovcc lib/shared.txt:planned/planned")}));
+        QCOMPARE(found(c), QStringList{QStringLiteral("qovaa lib/shared.txt:planned/planned")});
+        const QJsonObject unknown = list().value(d).value(QStringLiteral("overlap")).toObject();
+        QCOMPARE(unknown.value(QStringLiteral("self_unknown")).toString(), QStringLiteral("no planned paths"));
+        QVERIFY(list().value(a).value(QStringLiteral("overlap")).toObject().value(QStringLiteral("unknown")).toArray().contains(d));
+
+        // Both start, whatever they share; the one after b waits for b.
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(a).isEmpty() && !q.taskOf(b).isEmpty(), 15000);
+        QVERIFY(state(a) == queue::State::Running && state(b) == queue::State::Running);
+        QCOMPARE(list().value(c).value(QStringLiteral("waiting")).toString(), QStringLiteral("waits for qovbb to be accepted"));
+
+        // What they change is seen: committed in one, uncommitted in the other.
+        const QString accepted = commit(a, shared.first());
+        QVERIFY(!accepted.isEmpty());
+        QVERIFY(!commit(b, QStringLiteral("lib/own.txt")).isEmpty());
+        {
+            QFile f(QDir(queue::loadItem(q.qdir, b)->worktree).filePath(shared.first()));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+        }
+        QVERIFY2(found(a).contains(QStringLiteral("qovbb lib/shared.txt:changed/changed")), qPrintable(found(a).join(QStringLiteral("; "))));
+
+        // a is accepted, and a fix for it comes late, b still at work on the file.
+        {
+            queue::Item it = *queue::loadItem(q.qdir, a);
+            it.state = queue::State::Done;
+            it.acceptedCommit = accepted;
+            QVERIFY(queue::saveItem(q.qdir, it));
+        }
+        const QJsonObject bad = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")}, {QStringLiteral("cwd"), q.root},
+                                           {QStringLiteral("text"), QStringLiteral("Fix it.")}, {QStringLiteral("paths"), QJsonArray{QStringLiteral("/lib")}}});
+        QVERIFY2(bad.value(QStringLiteral("error")).toString().contains(QStringLiteral("is absolute")), qPrintable(QString::fromUtf8(QJsonDocument(bad).toJson())));
+        const QString fix = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")}, {QStringLiteral("cwd"), q.root},
+                                       {QStringLiteral("text"), QStringLiteral("Fix the empty case.")}, {QStringLiteral("fix_of"), a},
+                                       {QStringLiteral("done_when"), QStringLiteral("It handles empty.")},
+                                       {QStringLiteral("paths"), QJsonArray::fromStringList(shared)}, {QStringLiteral("ready"), true}})
+                                .value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString();
+        QVERIFY(!fix.isEmpty());
+        if (state(fix) == queue::State::Draft)
+            QVERIFY(q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")}, {QStringLiteral("cwd"), q.root}, {QStringLiteral("id"), fix}})
+                        .value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(fix).isEmpty(), 15000);
+        QVERIFY(state(fix) == queue::State::Running && state(b) == queue::State::Running);
+        QCOMPARE(queue::loadItem(q.qdir, fix)->base, queue::loadItem(q.qdir, a)->branch);
+        // With b and the one after b; not with a, which it's after.
+        const QStringList late = found(fix);
+        QCOMPARE(late, (QStringList{QStringLiteral("qovbb lib/shared.txt:planned/changed"), QStringLiteral("qovcc lib/shared.txt:planned/planned")}));
+        QVERIFY(q.taskOf(c).isEmpty());
+
+        // queue_show says the same as queue_list.
+        auto show = [&](const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("cwd"), q.root}, {QStringLiteral("id"), id}})
+                .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+        };
+        QCOMPARE(show(b).value(QStringLiteral("overlap")), list().value(b).value(QStringLiteral("overlap")));
+        // And cortland-ctl in words (CORTLAND_QUEUE_OVERLAP_OUT=<file> keeps them).
+        if (const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+            QFileInfo(ctl).isExecutable()) {
+            auto run = [&](const QStringList& args) {
+                QProcess p;
+                QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+                env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), q.rig.ctrl);
+                env.remove(QStringLiteral("CORTLAND_PANE_ID"));
+                p.setProcessEnvironment(env);
+                p.setWorkingDirectory(q.root);
+                p.start(ctl, QStringList{QStringLiteral("queue"), QStringLiteral("overlap")} + args);
+                p.waitForFinished(15000);
+                return QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
+            };
+            const QString all = run({}), one = run({b});
+            QVERIFY2(one.startsWith(QStringLiteral("qovbb (item qovbb, running)\n")) &&
+                         one.contains(QStringLiteral("  %1 (Fix: item qovaa, running) touches lib/shared.txt (planned) too\n").arg(fix)) &&
+                         one.contains(QStringLiteral("Can't tell for qovdd")),
+                     qPrintable(one));
+            QVERIFY2(all.contains(one) && all.contains(QStringLiteral("no planned paths")), qPrintable(all));
+            QCOMPARE(QJsonDocument::fromJson(run({b, QStringLiteral("--json")}).toUtf8()).array().size(), 1);
+            if (QFile out(qEnvironmentVariable("CORTLAND_QUEUE_OVERLAP_OUT")); !out.fileName().isEmpty() && out.open(QIODevice::WriteOnly))
+                out.write(("$ cortland-ctl queue overlap\n" + all + "\n$ cortland-ctl queue overlap qovbb\n" + one).toUtf8());
+        }
+        // a merged: its work is out of it, the fix's isn't.
+        QVERIFY(!found(b).filter(a).isEmpty());
+        q.rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/main"), accepted});
+        QVERIFY(found(b).filter(a).isEmpty());
+        QCOMPARE(found(b), QStringList{fix + QStringLiteral(" lib/shared.txt:changed/planned")});
+        QVERIFY(!list().value(a).contains(QStringLiteral("overlap")));
+    }
+
+    // A plan's after_mode: merged outlives how hands-off it's added (the
+    // panel always sends a mode); the other phases take the mode's, and an
+    // after_mode of its own in the request wins over both.
+    void queueProposalKeepsMergedMode() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto add = [&](const QString& id, const QJsonObject& more) {
+            queue::Proposal p;
+            p.id = id;
+            p.text = QStringLiteral("---\ntitle: P\nstack: true\ndone_when: It sorts.\n---\n## One\nafter_mode: merged\nA.\n## Two\nB.\n");
+            p.created = QStringLiteral("2026-12-15T07:00:00Z");
+            QString modes;
+            if (!queue::saveProposal(q.qdir, p)) return modes;
+            QJsonObject r{{QStringLiteral("action"), QStringLiteral("queue_proposal_add")}, {QStringLiteral("cwd"), q.root},
+                          {QStringLiteral("id"), id}};
+            for (auto i = more.begin(); i != more.end(); ++i) r[i.key()] = i.value();
+            const QJsonObject res = q.rig.ipc(r);
+            if (!res.value(QStringLiteral("ok")).toBool()) return res.value(QStringLiteral("error")).toString();
+            for (const QJsonValue& v : res.value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray())
+                modes += queue::afterModeName(queue::loadItem(q.qdir, v.toString())->afterMode) + QLatin1Char(' ');
+            return modes.trimmed();
+        };
+        const QString mode = QStringLiteral("mode"), afterMode = QStringLiteral("after_mode");
+        QCOMPARE(add(QStringLiteral("pabcd"), {{mode, QStringLiteral("check")}}), QStringLiteral("merged accept"));
+        QCOMPARE(add(QStringLiteral("pabce"), {{mode, QStringLiteral("overnight")}}), QStringLiteral("merged checks"));
+        QCOMPARE(add(QStringLiteral("pabcf"), {{mode, QStringLiteral("check")}, {afterMode, QStringLiteral("accept")}}),
+                 QStringLiteral("accept accept"));
+        QCOMPARE(add(QStringLiteral("pabcg"), {{afterMode, QStringLiteral("soon")}}),
+                 QStringLiteral("after_mode is accept, checks or merged"));
     }
 
     // (c) You close the queue's tab: the next worker opens a fresh one, and
@@ -21302,6 +22348,13 @@ private slots:
         if (!DaemonPty::listSessions(sessions, sock, nullptr, &layouts)) return {};
         return layouts;
     }
+    static int detachedSessionCount(const QString& sock) {
+        QJsonArray sessions;
+        if (!DaemonPty::listSessions(sessions, sock)) return -1;
+        return int(std::count_if(sessions.begin(), sessions.end(), [](const QJsonValue& v) {
+            return !v.toObject().value(QStringLiteral("attached")).toBool(true);
+        }));
+    }
     static QJsonObject tabLayoutById(const QJsonArray& layouts, const QString& tabId) {
         for (const QJsonValue& v : layouts)
             if (v.toObject().value(QStringLiteral("tabId")).toString() == tabId) return v.toObject();
@@ -21341,6 +22394,10 @@ private slots:
             sids << pty.sessionId();
         }
         auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(sock); });
+        // cortlandd runs in this process, so a shell it has just forked holds
+        // a copy of its client's socket until it closes what it inherited, and
+        // the session stays attached until then.
+        QTRY_COMPARE_WITH_TIMEOUT(detachedSessionCount(sock), 4, 3000);
 
         // No layout stored (SessionList as from an older daemon): every
         // session reopens in a tab of its own.

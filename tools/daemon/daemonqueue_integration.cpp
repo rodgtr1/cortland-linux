@@ -10,14 +10,19 @@
 #include "daemonqueue_p.h"
 
 #include "queue.h"
+#include "queueoverlap.h"
 
 #include <QDateTime>
+#include <QFileInfo>
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMutexLocker>
 #include <QThreadPool>
 #include <QtConcurrent/QtConcurrentRun>
+
+#include <memory>
+#include <optional>
 
 namespace cortlandd {
 
@@ -31,6 +36,8 @@ constexpr int kLookupTimeoutMs = 20000;
 constexpr int kMaxPrLookups = 8;
 // Known ancestry answers kept per daemon, before they're forgotten.
 constexpr int kMaxAncestry = 4096;
+// And lists of changed files.
+constexpr int kMaxChanged = 512;
 
 // Background lookups share two threads, whatever the number of repositories.
 QThreadPool* lookupPool() {
@@ -51,10 +58,10 @@ QString lastLineOf(const QString& err, const QString& fallback) {
 
 // Whether a lookup is due: never made, or older than fresh (an answer that
 // failed waits as long before it's tried again). A merged PR's answer never
-// changes once it says which commit it had.
+// changes once it says which commit it had, and which one merged it.
 bool due(const queue::RemoteLook& l, qint64 now) { return !l.asked || now - l.at > queue::kIntegrationFreshMs; }
 bool due(const queue::RemotePr& p, qint64 now) {
-    if (p.ok && p.state == QLatin1String("MERGED") && !p.headRefOid.isEmpty()) return false;
+    if (p.ok && p.state == QLatin1String("MERGED") && !p.headRefOid.isEmpty() && !p.mergeCommit.isEmpty()) return false;
     return due(static_cast<const queue::RemoteLook&>(p), now);
 }
 
@@ -78,13 +85,16 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
         }
         const QMutexLocker lock(&cache.mutex);
         const queue::RemoteHeads old = cache.heads.value(root);
-        changed = changed || !old.asked || old.ok != h.ok || old.heads != h.heads || old.error != h.error;
+        // The same answer after a stale one is news too: what wasn't called
+        // current for it (merge readiness) is again.
+        changed = changed || !old.asked || at - old.at > queue::kIntegrationFreshMs || old.ok != h.ok || old.heads != h.heads ||
+                  old.error != h.error;
         cache.heads.insert(root, h);
     }
     for (const QString& url : what.prUrls.mid(0, kMaxPrLookups)) {
         const Git v = gh(root,
                          {QStringLiteral("pr"), QStringLiteral("view"), url, QStringLiteral("--json"),
-                          QStringLiteral("url,number,state,headRefName,headRefOid,baseRefName,isCrossRepository")},
+                          QStringLiteral("url,number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergeCommit")},
                          kLookupTimeoutMs);
         const qint64 at = QDateTime::currentMSecsSinceEpoch();
         queue::RemotePr p;
@@ -101,10 +111,83 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
         changed = changed || !old.asked || old.ok != p.ok || old.error != p.error || old.state != p.state ||
                   old.headRefOid != p.headRefOid || old.headRefName != p.headRefName ||
                   old.baseRefName != p.baseRefName || old.url != p.url || old.number != p.number ||
-                  old.crossRepository != p.crossRepository;
+                  old.mergeCommit != p.mergeCommit || old.crossRepository != p.crossRepository;
         cache.prs.insert(prKey(root, url), p);
     }
     return changed;
+}
+
+QString branchCommit(const QString& root, const QString& ref) {
+    const Git g = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                             ref + QStringLiteral("^{commit}")});
+    return g.ok ? g.out.trimmed() : QString();
+}
+
+queue::Tip tipsOf(const QString& root) {
+    auto known = std::make_shared<QHash<QString, QString>>();
+    return [root, known](const QString& branch) {
+        // "HEAD": the main checkout is on no branch (defaultBranch).
+        if (!known->contains(branch))
+            known->insert(branch, branchCommit(root, branch == QLatin1String("HEAD") ? branch : QStringLiteral("refs/heads/") + branch));
+        return known->value(branch);
+    };
+}
+
+queue::Landed landedCheck(const QString& root, const QList<queue::Item>& items, const QString& def, const QString& target,
+                          IntegrationCache& cache, bool refresh, IntegrationLookups* next) {
+    auto known = std::make_shared<QHash<QString, queue::Landing>>();
+    auto originTarget = std::make_shared<std::optional<QString>>();
+    return [=, &items, &cache](const queue::Item& dep) -> queue::Landing {
+        if (const auto i = known->constFind(dep.id); i != known->cend()) return *i;
+        if (!*originTarget) *originTarget = branchCommit(root, QStringLiteral("refs/remotes/origin/") + def);
+        queue::LandingFacts f;
+        f.defaultBranch = def;
+        f.target = target;
+        f.originTarget = **originTarget;
+        // Between two commits, so an answer kept never goes stale. Not the
+        // views' "once merged, always merged": the default branch may have
+        // been rewritten, and a worker starts from what it is now.
+        f.contains = [&](const QString& a, const QString& b) -> std::optional<bool> {
+            const QString key = root + QLatin1Char('\n') + a + QLatin1Char('\n') + b;
+            {
+                const QMutexLocker lock(&cache.mutex);
+                if (const auto i = cache.ancestry.constFind(key); i != cache.ancestry.cend()) return *i;
+            }
+            const Git g = git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), a, b});
+            if (g.code != 0 && g.code != 1) return std::nullopt;  // one of them isn't here
+            const QMutexLocker lock(&cache.mutex);
+            if (cache.ancestry.size() > kMaxAncestry) cache.ancestry.clear();
+            cache.ancestry.insert(key, g.code == 0);
+            return g.code == 0;
+        };
+        queue::Landing l = queue::landing(dep, f);
+        if (!l.landed) {
+            // Not by ancestry: what the PR of its stack (or loose item) says.
+            const QString unit = queue::unitIdOf(dep, items);
+            if (queue::isStackId(unit)) {
+                if (const auto st = queue::loadStack(queue::queueDir(root), unit)) f.prUrl = st->prUrl;
+            } else {
+                for (const queue::Item& it : items)
+                    if (it.id == unit) f.prUrl = it.prUrl;
+            }
+            if (!f.prUrl.isEmpty()) {
+                auto kept = [&] {
+                    const QMutexLocker lock(&cache.mutex);
+                    return cache.prs.value(prKey(root, f.prUrl));
+                };
+                f.pr = kept();
+                if (refresh) {
+                    integrationLookUp(root, {false, {f.prUrl}}, cache);
+                    f.pr = kept();
+                } else if (next && due(f.pr, QDateTime::currentMSecsSinceEpoch()) && !next->prUrls.contains(f.prUrl)) {
+                    next->prUrls << f.prUrl;
+                }
+                l = queue::landing(dep, f);
+            }
+        }
+        known->insert(dep.id, l);
+        return l;
+    };
 }
 
 QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items, const QString& def, const Refs* knownRefs,
@@ -138,12 +221,8 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
     const Refs refs = knownRefs ? *knownRefs : loadRefs(root);
     QString targetLocal;
     for (const QString& ref : {QStringLiteral("refs/remotes/origin/") + def, QStringLiteral("refs/heads/") + def}) {
-        const Git g = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
-                                 ref + QStringLiteral("^{commit}")});
-        if (g.ok && !g.out.trimmed().isEmpty()) {
-            targetLocal = g.out.trimmed();
-            break;
-        }
+        targetLocal = branchCommit(root, ref);
+        if (!targetLocal.isEmpty()) break;
     }
     queue::RemoteHeads heads;
     {
@@ -172,6 +251,7 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
     };
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const QJsonObject results = candidateResults(root);
     QJsonArray out;
     bool headsWanted = false;
     for (const queue::IntegrationUnit& u : units) {
@@ -193,7 +273,8 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
         const queue::BaseOwner owner =
             queue::baseOwner(u.base, items, [&qdir](const QString& s) { return queue::loadStack(qdir, s); });
         f.onto = queue::prOnto(u.base, def, owner, baseFacts(root, branch, u.base, def, owner, &refs));
-        const QJsonObject view = queue::integration(u, items, f);
+        QJsonObject view = queue::integration(u, items, f);
+        addCandidate(root, refs, heads, now, results, cache, view);
         out << view;
         // Look up what's due for a view that isn't settled: never for one
         // whose work is all merged.
@@ -210,6 +291,78 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
                            next->prUrls.end());
     }
     return out;
+}
+
+QHash<QString, QJsonObject> overlapViews(const QString& root, const QList<queue::Item>& items, const QString& def, const Refs& refs,
+                                         const QJsonArray& views, const queue::IsMerged& isMerged, IntegrationCache& cache) {
+    QHash<QString, QString> in;  // where each accepted commit is (integration's items[].in)
+    for (const QJsonValue& v : views)
+        for (const QJsonValue& i : v.toObject().value(QStringLiteral("items")).toArray())
+            in.insert(i.toObject().value(QStringLiteral("id")).toString(), i.toObject().value(QStringLiteral("in")).toString());
+    auto commitOf = [&refs](const QString& branch) { return refs.commits.value(QStringLiteral("refs/heads/") + branch); };
+    // Between two commits, so an answer kept never goes stale.
+    auto changed = [&](const QString& base, const QString& head, QStringList* files) {
+        const QString key = root + QLatin1Char('\n') + base + QLatin1Char('\n') + head;
+        {
+            const QMutexLocker lock(&cache.mutex);
+            if (const auto i = cache.changed.constFind(key); i != cache.changed.cend()) {
+                *files = *i;
+                return true;
+            }
+        }
+        const Git g = git(root, {QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("--no-renames"),
+                                 QStringLiteral("-z"), base + QStringLiteral("...") + head});
+        if (!g.ok) return false;
+        *files = g.out.split(QLatin1Char('\0'), Qt::SkipEmptyParts);
+        const QMutexLocker lock(&cache.mutex);
+        if (cache.changed.size() > kMaxChanged) cache.changed.clear();
+        cache.changed.insert(key, *files);
+        return true;
+    };
+
+    queue::OverlapFacts f;
+    f.defaultBranch = def;
+    for (const queue::Item& it : items) {
+        const bool done = it.state == queue::State::Done;
+        if (!done && !queue::started(it.state)) continue;
+        if (done) {
+            const QString where = in.value(it.id);
+            const bool onPr = where == QLatin1String("on_pr") || where == QLatin1String("published");
+            // Its branch deleted and on no open PR: you're done with it. Only
+            // when git could list the branches at all.
+            const bool gone = !refs.names.isEmpty() && !refs.local(it.branch) && !onPr;
+            if (where == QLatin1String("merged") || gone || (!it.branch.isEmpty() && isMerged(it.branch))) {
+                f.settled.insert(it.id);
+                continue;
+            }
+        }
+        queue::ItemChanges c;
+        const QString head = done && !it.acceptedCommit.isEmpty() ? it.acceptedCommit : commitOf(it.branch);
+        // Its own changes, as its review shows them: since it left its base
+        // branch, wherever that is now; the commit it started from once
+        // that branch is gone.
+        QString base = commitOf(it.base.isEmpty() ? def : it.base);
+        if (base.isEmpty()) base = it.baseCommit;
+        if (head.isEmpty() || base.isEmpty()) {
+            c.error = it.branch.isEmpty() ? QStringLiteral("it has no branch yet") : QStringLiteral("no commit of its branch or base");
+        } else if (!changed(base, head, &c.files)) {
+            c.error = QStringLiteral("git couldn't compare its branch with its base");
+        } else {
+            c.read = true;
+        }
+        if (!done && !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir()) {
+            const WorktreeStatus st = worktreeStatus(it.worktree, true);
+            if (st.ok) {
+                for (const QString& p : st.paths())
+                    if (!c.files.contains(p)) c.files << p;
+            } else if (c.read) {
+                c.read = false;
+                c.error = st.error.section(QLatin1Char('\n'), 0, 0);
+            }
+        }
+        f.changes.insert(it.id, c);
+    }
+    return queue::overlaps(items, f);
 }
 
 }  // namespace daemonqueue
@@ -244,7 +397,9 @@ void DaemonServer::queueIntegrationLookUp(const QString& root, const Integration
     connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, root]() {
         const bool changed = watcher->result();
         watcher->deleteLater();
-        if (changed) queueChanged(root);
+        if (!changed) return;
+        queueChanged(root);
+        queueTick(root);  // a merge it found may release an after_mode: merged item
     });
     watcher->setFuture(QtConcurrent::run(lookupPool(), [cache, root, todo, keys]() {
         const bool changed = integrationLookUp(root, todo, *cache);

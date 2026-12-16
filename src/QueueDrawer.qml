@@ -303,7 +303,8 @@ Rectangle {
     function afterOf() {
         const ids = it.after || []
         if (ids.length === 0) return qsTr("nothing")
-        return ids.map(id => { const x = v.itemById(id); return x ? x.title : id }).join(", ")
+        const names = ids.map(id => { const x = v.itemById(id); return x ? x.title : id }).join(", ")
+        return it.after_mode === "merged" ? qsTr("%1 (once merged)").arg(names) : names
     }
     function baseText() {
         if (it.base) return it.base
@@ -374,7 +375,7 @@ Rectangle {
             width: parent.width - drawer.v.px(84)
             text: parent.value
             color: drawer.v.cText
-            wrapMode: Text.WrapAnywhere
+            wrapMode: parent.mono ? Text.WrapAnywhere : Text.Wrap  // prose at its words
             font.family: parent.mono ? drawer.v.mono : Qt.application.font.family
             font.pixelSize: drawer.v.px(parent.mono ? 12 : 13)
         }
@@ -500,6 +501,21 @@ Rectangle {
                 Field { label: qsTr("Base"); value: drawer.baseText() }
                 Field { label: qsTr("After"); value: drawer.afterOf(); mono: false }
                 Field {
+                    objectName: "queueDrawerPaths"
+                    visible: (drawer.it.paths || []).length > 0
+                    label: qsTr("Plans"); value: (drawer.it.paths || []).join(", ")
+                }
+                // What else touches the same files (docs/queue.md, "Overlapping
+                // work"): advice, so in the quiet colours; nothing waits for it.
+                Field {
+                    objectName: "queueDrawerOverlap"
+                    readonly property var o: drawer.readOnly ? null : drawer.it.overlap || null
+                    visible: !!o
+                    label: qsTr("Overlap")
+                    value: o ? (o.with || []).map(w => w.text + ". " + w.advice).concat(o.summary ? [o.summary] : []).join("\n") : ""
+                    mono: false
+                }
+                Field {
                     visible: !!drawer.it.behind_text && drawer.it.behind > 0
                     label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false
                 }
@@ -568,6 +584,7 @@ Rectangle {
                     qv: drawer.v
                     unit: integrationCol.unit
                     next: integrationCol.nx
+                    readOnly: drawer.readOnly
                 }
                 Flow {
                     width: parent.width

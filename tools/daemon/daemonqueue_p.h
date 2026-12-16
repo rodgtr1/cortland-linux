@@ -63,6 +63,7 @@ int behindExisting(const QString& root, const QString& branch, const QString& in
 // The local branches and origin's copies of them, from one git run (loadRefs).
 struct Refs {
     QSet<QString> names;  // full ref names: refs/heads/…, refs/remotes/origin/…
+    QHash<QString, QString> commits;  // each one's commit
     bool local(const QString& branch) const {
         return !branch.isEmpty() && names.contains(QStringLiteral("refs/heads/") + branch);
     }
@@ -109,7 +110,8 @@ struct WorktreeStatus {
         return out;
     }
 };
-WorktreeStatus worktreeStatus(const QString& worktree);
+// `renamesAsBoth`: a renamed file as its old path and its new one.
+WorktreeStatus worktreeStatus(const QString& worktree, bool renamesAsBoth = false);
 
 // What checks_explain needs from git and the queue's files (queueexplain.h),
 // off the event loop: the facts (head, worktree, dirty, upstream, builds_on)
@@ -151,6 +153,13 @@ struct IntegrationCache {
     QHash<QString, queue::RemotePr> prs;       // root + '\n' + PR URL → the PR
     QSet<QString> inFlight;                    // lookups started and not finished, by the keys above
     QHash<QString, bool> ancestry;             // root + '\n' + a + '\n' + b → a is in b
+    QHash<QString, QStringList> changed;       // root + '\n' + a + '\n' + b → the files b changed since it left a
+    // Merge readiness (daemoncandidate.cpp): what merging two commits came
+    // to, root + '\n' + accepted + '\n' + target → {clean, tree, files}; and
+    // the checks of a combination under way, root + '\n' + unit → {head,
+    // target, state, reason?}.
+    QHash<QString, QJsonObject> trials;
+    QHash<QString, QJsonObject> candidateRuns;
 };
 // What a queue_list or queue_show should look up next: origin's heads, and
 // these PRs (those stale, missing or offline, not already being looked up).
@@ -166,9 +175,37 @@ struct IntegrationLookups {
 // `refs`: git's refs as the request loaded them (else loaded here).
 QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items, const QString& def, const Refs* refs,
                             IntegrationCache& cache, const QString& only, bool refresh, IntegrationLookups* next);
+// Off the event loop: a view's `candidate` (queuecandidate.h): whether its
+// accepted commit merges into its target as both are now, and what their
+// checks together said (`results`: candidateResults). Left out for work that
+// isn't all accepted, is merged, or whose PR needs sorting out first.
+void addCandidate(const QString& root, const Refs& refs, const queue::RemoteHeads& heads, qint64 now, const QJsonObject& results,
+                  IntegrationCache& cache, QJsonObject& view);
+QJsonObject candidateResults(const QString& root);
+// Off the event loop: a disposable worktree, its folder and git's record of
+// it gone; what went wrong, if anything. The caller checks that it's one.
+QString removeDisposable(const QString& root, const QString& dir);
 // Off the event loop: look these up now and keep the answers. True when
 // what's known changed (an answer, or whether it could be had).
 bool integrationLookUp(const QString& root, const IntegrationLookups& what, IntegrationCache& cache);
+// Off the event loop: queue::depsMet's `landed` for after_mode: merged items
+// (queue::landing), from git and what `cache` knows of GitHub, each item's
+// answer worked out once. `target` is the default branch's commit
+// (branchCommit). A PR whose answer is due goes to `next`, or with `refresh`
+// is asked about now. What it's given must outlive it.
+queue::Landed landedCheck(const QString& root, const QList<queue::Item>& items, const QString& def, const QString& target,
+                          IntegrationCache& cache, bool refresh, IntegrationLookups* next);
+// Off the event loop: every open item's `overlap` (queue::overlaps), by id.
+// What's merged comes from `views` (integrationViews of every unit) and
+// `isMerged` (its branch is in the default one); what an item changed from its
+// branch's commits (kept in `cache`) and its worktree. Advice: nothing that
+// decides what starts calls it.
+QHash<QString, QJsonObject> overlapViews(const QString& root, const QList<queue::Item>& items, const QString& def, const Refs& refs,
+                                         const QJsonArray& views, const queue::IsMerged& isMerged, IntegrationCache& cache);
+// The commit of a full ref name ("refs/heads/main"); empty when there's none.
+QString branchCommit(const QString& root, const QString& ref);
+// A local branch's commit (queue::Tip), each asked of git once.
+queue::Tip tipsOf(const QString& root);
 void queueTrust(const QString& root, const queue::Item& item);
 
 }  // namespace daemonqueue
