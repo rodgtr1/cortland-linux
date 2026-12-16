@@ -856,6 +856,10 @@ the last pass of suites that haven't changed, and lists those as `reused`, not
 build from nothing, as GitHub does. It takes far longer than a check after a
 turn should, so keep it out of `.cortland/verify.toml`.
 
+With `ccache` installed, `bin/build` and `bin/test` use it automatically, so
+a new git worktree reuses what another one compiled (`CCACHE_DISABLE=1` turns
+it off).
+
 A build started while the installed Cortland is running hands its tab to that
 one. To run it on its own, give it its own socket:
 `CORTLAND_SOCKET_PATH=$XDG_RUNTIME_DIR/cortland-dev.sock build/cortland` (this

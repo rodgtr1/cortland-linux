@@ -2,6 +2,7 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+. "$ROOT/bin/ccache-env"
 if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
     "$ROOT/bin/fetch-ghostty-vt"
 fi

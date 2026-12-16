@@ -1,8 +1,8 @@
 #!/bin/sh
 # Tests bin/test itself: what it builds and runs, in which order, and when it
-# stops; and bin/pre-publish, which runs it after bin/build. Runs copies in a
-# temporary checkout with stub qmake6, make and bin/build, so nothing is
-# compiled.
+# stops; bin/pre-publish, which runs it after bin/build; and bin/ccache-env,
+# which both source. Runs copies in a temporary checkout with stub qmake6, make,
+# ccache and bin/build, so nothing is compiled.
 #
 #   sh tests/bin_test.sh
 set -eu
@@ -20,6 +20,9 @@ mkdir -p "$root/bin" "$root/tests/fixtures" "$WORK/stubs" \
     "$root/third_party/ghostty-vt/lib" "$root/third_party/tree-sitter-grammars"
 cp "$SCRIPT" "$root/bin/test"
 cp "$SRC/bin/checkout-lock" "$SRC/bin/pre-publish" "$root/bin/"
+# The wrappers' folder is a stub one, whatever this machine has installed.
+wrappers="$WORK/ccache-wrappers"
+sed "s|/usr/lib/ccache/bin|$wrappers|g" "$SRC/bin/ccache-env" > "$root/bin/ccache-env"
 cat > "$root/bin/build" <<'STUB'
 #!/bin/sh
 echo "bin/build in $PWD" >> "$STUB_LOG"
@@ -34,6 +37,7 @@ echo fixture > "$root/tests/fixtures/one"
 cat > "$WORK/stubs/qmake6" <<'STUB'
 #!/bin/sh
 basename "$1" .pro > Makefile
+[ -z "${STUB_ENV:-}" ] || env > "$STUB_ENV"
 [ "$(cat Makefile)" != "${STUB_FAIL_QMAKE:-}" ] || exit 3
 STUB
 # "Links" a binary that logs its run, and what bin/test should have set up.
@@ -69,6 +73,8 @@ STUB
 chmod +x "$WORK/stubs/qmake6" "$WORK/stubs/make"
 export PATH="$WORK/stubs:$PATH"
 unset CORTLAND_LOCK_FD
+# CI sets these for its own build.
+unset CCACHE_DISABLE CCACHE_DIR CCACHE_BASEDIR CCACHE_NOHASHDIR CCACHE_COMPRESS
 export CORTLAND_SOCKET_PATH=/nonexistent
 
 bad=0
@@ -243,5 +249,71 @@ for args in git "--changed-only git" ""; do
     same "'$args': steps" "$log" ""
 done
 
-[ "$bad" = 0 ] && echo "bin/test and bin/pre-publish: all cases pass"
+# Sources bin/ccache-env as the scripts do, with only the given PATH and
+# settings; sets got to the PATH and CCACHE_* a command run after it is given.
+sh=$(command -v sh) env=$(command -v env)
+ccache_env() {  # PATH [NAME=value…]
+    path=$1
+    shift
+    got="$("$env" -i PATH="$path" ROOT="$root" "$@" "$sh" -euc \
+        '. "$ROOT/bin/ccache-env"; "$0"' "$env" | grep -E '^(PATH|CCACHE_[A-Z]+)=' | sort)"
+}
+with="$WORK/with-ccache" without="$WORK/without-ccache"
+mkdir -p "$with" "$without" "$wrappers"
+printf '#!/bin/sh\n' > "$with/ccache"
+chmod +x "$with/ccache"
+
+name="ccache-env: no ccache: nothing changes"
+ccache_env "$without"
+same "environment" "$got" "PATH=$without"
+
+name="ccache-env: CCACHE_DISABLE=1: nothing changes"
+ccache_env "$with" CCACHE_DISABLE=1
+same "environment" "$got" "CCACHE_DISABLE=1
+PATH=$with"
+
+defaults="CCACHE_BASEDIR=$root
+CCACHE_COMPRESS=1
+CCACHE_NOHASHDIR=1"
+
+name="ccache-env: ccache and its wrappers: wrappers first, defaults set, no CCACHE_DIR"
+ccache_env "$with"
+same "environment" "$got" "$defaults
+PATH=$wrappers:$with"
+
+name="ccache-env: wrappers already on PATH: not added again"
+ccache_env "$with:$wrappers"
+same "environment" "$got" "$defaults
+PATH=$with:$wrappers"
+
+name="ccache-env: what's already set is kept"
+ccache_env "$with" CCACHE_DIR=/my/cache CCACHE_BASEDIR=/my/base CCACHE_NOHASHDIR=yes CCACHE_COMPRESS=yes
+same "environment" "$got" "CCACHE_BASEDIR=/my/base
+CCACHE_COMPRESS=yes
+CCACHE_DIR=/my/cache
+CCACHE_NOHASHDIR=yes
+PATH=$wrappers:$with"
+
+# The real bin/build, stopped at its first make.
+cp "$SRC/bin/build" "$root/bin/real-build"
+for script in real-build test; do
+    fresh "$script: compiles with ccache-env's settings"
+    export STUB_FAIL_LINK=cortland STUB_ENV="$WORK/env"
+    rm -f "$STUB_ENV"
+    oldpath=$PATH
+    PATH="$with:$PATH"
+    if [ "$script" = test ]; then start test git; else start "$script"; fi
+    PATH=$oldpath
+    same "environment" "$(grep -E '^(PATH|CCACHE_[A-Z]+)=' "$STUB_ENV" | sort)" "$defaults
+PATH=$wrappers:$with:$PATH"
+    unset STUB_ENV
+done
+
+rmdir "$wrappers"
+name="ccache-env: ccache without the wrappers' folder: PATH left alone"
+ccache_env "$with"
+same "environment" "$got" "$defaults
+PATH=$with"
+
+[ "$bad" = 0 ] && echo "bin/test, bin/pre-publish and bin/ccache-env: all cases pass"
 exit "$bad"

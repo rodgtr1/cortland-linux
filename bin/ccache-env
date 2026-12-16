@@ -1,0 +1,21 @@
+# Sourced by bin/build and bin/test, with ROOT set: compiles through ccache
+# when it's installed, so a new git worktree reuses objects that another one
+# compiled. Without ccache, or with CCACHE_DISABLE=1, it changes nothing.
+# Anything already set wins (CI sets its own), and CCACHE_DIR is left alone.
+
+if [ "${CCACHE_DISABLE:-}" != 1 ] && command -v ccache >/dev/null 2>&1; then
+    # Arch's compiler wrappers: first on PATH, qmake's plain g++ is ccache.
+    # Where a distro keeps them elsewhere, PATH stays as it is.
+    if [ -d /usr/lib/ccache/bin ]; then
+        case ":$PATH:" in
+            *:/usr/lib/ccache/bin:*) ;;
+            *) PATH="/usr/lib/ccache/bin:$PATH" ;;
+        esac
+    fi
+    # Paths below the checkout count as relative, and the build directory
+    # doesn't count, so the same source matches in every worktree.
+    CCACHE_BASEDIR="${CCACHE_BASEDIR:-$ROOT}"
+    CCACHE_NOHASHDIR="${CCACHE_NOHASHDIR:-1}"
+    CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"
+    export PATH CCACHE_BASEDIR CCACHE_NOHASHDIR CCACHE_COMPRESS
+fi
