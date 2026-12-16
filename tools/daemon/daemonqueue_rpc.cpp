@@ -151,6 +151,38 @@ void confirmPublished(const QString& root, const QString& branch, const QString&
                                              : QStringLiteral("couldn't read %1 back from origin: %2").arg(branch, why);
 }
 
+// Why a stack or loose item (`sid`) held by an open fix, a draft included,
+// is neither published, diffed nor dismissed, whatever was shown earlier.
+QString heldText(const QString& sid, const queue::StackReady& rd) {
+    return QStringLiteral("Nothing was done: %1 isn't ready%2. Fix %3 isn't accepted yet%4; every fix is accepted or "
+                          "dropped first")
+        .arg(queue::isStackId(sid) ? QStringLiteral("stack ") + sid : sid,
+             queue::isStackId(sid) ? QString() : QStringLiteral(" for a PR"), rd.openFixes.join(QStringLiteral(", ")),
+             rd.pendingDrafts.isEmpty() ? QString()
+                                        : QStringLiteral(" (%1: a draft, Mark ready or drop it)")
+                                              .arg(rd.pendingDrafts.join(QStringLiteral(", "))));
+}
+
+// Asked right before origin or GitHub is changed, off the event loop: the
+// queue's files as they are by now, since the checks before it (git and gh)
+// take a while. Why `commit` is no longer what `sid` publishes (a fix added
+// since, an item retried or dropped); empty when it still is.
+QString publishStopped(const QString& qdir, const QString& sid, const QString& def, const QString& commit) {
+    const QList<queue::Item> items = queue::loadItems(qdir);
+    queue::StackReady rd;
+    if (queue::isStackId(sid)) {
+        if (const auto st = queue::loadStack(qdir, sid)) rd = queue::stackReady(*st, items, def);
+    } else if (const auto it = queue::loadItem(qdir, sid)) {
+        rd = queue::looseReady(*it, items, def);
+    }
+    if (rd.held) return heldText(sid, rd);
+    if (!rd.ready) return QStringLiteral("Nothing was done: %1 isn't ready for a PR any more").arg(sid);
+    if (rd.commit != commit)
+        return QStringLiteral("Nothing was done: the commit %1 publishes changed meanwhile (%2 then, %3 now). Try again.")
+            .arg(sid, shortSha(commit), shortSha(rd.commit));
+    return {};
+}
+
 // Push to PR (docs/queue.md, "Push to PR"): the PR Open PR opened before
 // (`url`, on its head branch `head`) gets the card's accepted `commit`, off
 // the event loop. The PR is looked up by its head branch in origin's
@@ -160,10 +192,11 @@ void confirmPublished(const QString& root, const QString& branch, const QString&
 // what the preview showed (`expect`). Then origin's head branch alone is
 // fast-forwarded to the commit, leased on what origin had: no other branch
 // pushed, no PR created or retargeted. Anything else answers why and leaves
-// origin as it was. `preview`: everything checked, nothing pushed.
+// origin as it was. `preview`: everything checked, nothing pushed. `stopped`:
+// asked last, right before the push (publishStopped).
 QJsonObject updatePr(const QString& root, const QString& branch, const QString& commit, const QString& onto,
                      const QString& url, const QString& head, const QString& published, const Expect& expect,
-                     bool preview, QJsonObject out) {
+                     bool preview, const std::function<QString()>& stopped, QJsonObject out) {
     auto fail = failWith;
     const int number = queue::prNumber(url);
     if (head.isEmpty() || number <= 0)
@@ -251,6 +284,7 @@ QJsonObject updatePr(const QString& root, const QString& branch, const QString& 
         out[QStringLiteral("pushed")] = false;
         return out;
     }
+    if (const QString why = stopped(); !why.isEmpty()) return fail(why);
     // Leased on what origin had as checked: should it move meanwhile, the
     // push is refused (and it's a fast-forward, checked above).
     const Git push = git(root, {QStringLiteral("push"), QStringLiteral("--force-with-lease=refs/heads/%1:%2").arg(head, remote),
@@ -662,12 +696,14 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     stacks << so;
                 }
                 // Each loose item accepted and not merged: a stack of one for
-                // its own Ready for PR card (loose: true; its id the item's).
+                // its own Ready for PR card (loose: true; its id the item's),
+                // or `held` while a fix of it is open, as a stack is: shown
+                // even if you'd dismissed it, as that was before the fix.
                 // Branches checked only for those not dismissed.
                 if (wantState.isEmpty() && wantStack.isEmpty())
                     for (const queue::Item& it : items) {
                         const queue::StackReady rd = queue::looseReady(it, items, def);
-                        if (!rd.ready || rd.dismissed || !refs->local(rd.branch) || isMerged(rd.branch)) continue;
+                        if (!(rd.held || (rd.ready && !rd.dismissed)) || !refs->local(rd.branch) || isMerged(rd.branch)) continue;
                         QJsonObject ro = readyJson(rd);
                         // One item: its title, not "1 · title".
                         QJsonArray phases = ro.value(QStringLiteral("phases")).toArray();
@@ -679,13 +715,26 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         }
                         stacks << QJsonObject{{QStringLiteral("id"), it.id}, {QStringLiteral("title"), it.title},
                                               {QStringLiteral("items"), QJsonArray{it.id}}, {QStringLiteral("loose"), true},
-                                              {QStringLiteral("ready"), ro}};
+                                              {rd.held ? QStringLiteral("held") : QStringLiteral("ready"), ro}};
                     }
                 // Every stack's and loose item's integration view, also on
                 // its stacks[] entry when it has one.
                 const QJsonArray views = integrationViews(root, items, def, &*refs, *cache, wantStack, refresh, &next);
                 QHash<QString, QJsonObject> viewOf;
                 for (const QJsonValue& v : views) viewOf.insert(v.toObject().value(QStringLiteral("unit")).toString(), v.toObject());
+                // A held loose item whose accepted work is all merged (a squash
+                // git can't tell, so not seen above) has no PR held back: its
+                // fix's own station is enough.
+                auto looseMerged = [&](const QJsonObject& so) {
+                    if (!so.value(QStringLiteral("loose")).toBool() || !so.contains(QStringLiteral("held"))) return false;
+                    const QJsonArray its = viewOf.value(so.value(QStringLiteral("id")).toString()).value(QStringLiteral("items")).toArray();
+                    return !its.isEmpty() && std::all_of(its.cbegin(), its.cend(), [](const QJsonValue& v) {
+                        const QString in = v.toObject().value(QStringLiteral("in")).toString();
+                        return in == QLatin1String("merged") || in == QLatin1String("not_accepted");
+                    });
+                };
+                for (qsizetype i = stacks.size() - 1; i >= 0; --i)
+                    if (looseMerged(stacks[i].toObject())) stacks.removeAt(i);
                 for (qsizetype i = 0; i < stacks.size(); ++i) {
                     QJsonObject so = stacks[i].toObject();
                     if (const auto v = viewOf.constFind(so.value(QStringLiteral("id")).toString()); v != viewOf.cend()) {
@@ -972,14 +1021,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 rd = queue::stackReady(*st, all, def);
                 // Held by an open fix (a draft included): nothing is dismissed,
                 // opened or pushed, whatever a card shown earlier offered.
-                if (rd.held)
-                    return failC(QStringLiteral("Nothing was done: stack %1 isn't ready. Fix %2 isn't accepted yet%3; "
-                                                "every fix is accepted or dropped first")
-                                     .arg(sid, rd.openFixes.join(QStringLiteral(", ")),
-                                          rd.pendingDrafts.isEmpty()
-                                              ? QString()
-                                              : QStringLiteral(" (%1: a draft, Mark ready or drop it)")
-                                                    .arg(rd.pendingDrafts.join(QStringLiteral(", ")))));
+                if (rd.held) return failC(heldText(sid, rd));
                 if (!rd.ready) return failC(QStringLiteral("Stack %1 isn't ready: not every phase is accepted").arg(sid));
             } else if (queue::isItemId(sid)) {
                 loose = queue::loadItem(qdir, sid, &why);
@@ -994,13 +1036,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     return failC(QStringLiteral("%1 is a fix of %2: its PR is %2's (use %2)").arg(sid, of));
                 }
                 rd = queue::looseReady(*loose, all, def);
-                if (!rd.ready) {
-                    if (loose->stack.isEmpty() && loose->state == queue::State::Done && !rd.openFixes.isEmpty())
-                        return failC(QStringLiteral("Nothing was done: %1 isn't ready for a PR while fix %2 isn't "
-                                                    "accepted yet")
-                                         .arg(sid, rd.openFixes.join(QStringLiteral(", "))));
+                if (rd.held) return failC(heldText(sid, rd));
+                if (!rd.ready)
                     return failC(QStringLiteral("%1 isn't ready for a PR: it isn't an accepted loose item").arg(sid));
-                }
                 st = queue::Stack{};
                 st->id = loose->id;
                 st->title = loose->title;
@@ -1065,7 +1103,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             inBackground(
                 this,
                 [root, branch, base, def, owner, pr, title, body, recUrl, recBranch, recPublished, commit, commitOf,
-                 accepted, preview, expect, expectBase]() -> QJsonObject {
+                 accepted, preview, expect, expectBase, qdir, sid]() -> QJsonObject {
                     if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                     if (!pr) {
                         // Its worktree if it's still there, else one made for it.
@@ -1091,10 +1129,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         return failWith(QStringLiteral("Nothing was pushed: the PR would go onto %1 now, not %2 as shown. "
                                                        "Refresh and check where it goes.")
                                             .arg(onto.onto, expectBase));
+                    auto stopped = [&] { return publishStopped(qdir, sid, def, commit); };
                     QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), onto.onto}};
                     if (!onto.note.isEmpty()) out[QStringLiteral("note")] = onto.note;
                     if (!recUrl.isEmpty())
-                        return updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, out);
+                        return updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, stopped, out);
                     out[QStringLiteral("pr_branch")] = branch;
                     out[QStringLiteral("commit")] = commit;
                     // Origin's branch of that name, as origin has it now.
@@ -1119,6 +1158,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         out[QStringLiteral("pushed")] = false;
                         return out;
                     }
+                    if (const QString why = stopped(); !why.isEmpty()) return failWith(why);
                     // The accepted commit, not the branch as it may be by now,
                     // leased on what origin had as checked. Both ends named,
                     // so push.default can't send it elsewhere.
@@ -1143,6 +1183,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         out[QStringLiteral("existing")] = true;
                         return out;
                     }
+                    // A fix added while it was being pushed: no PR for it yet.
+                    // Open PR finds the branch there once the fix is settled.
+                    if (const QString why = stopped(); !why.isEmpty())
+                        return failWith(remote == commit ? why
+                                                         : QStringLiteral("%1 was pushed, but no PR was opened. %2").arg(branch, why));
                     // Else it's created, from the stack's title and sign-offs.
                     const Git create = gh(root, {QStringLiteral("pr"), QStringLiteral("create"), QStringLiteral("--base"), onto.onto,
                                                  QStringLiteral("--head"), branch, QStringLiteral("--title"), title,

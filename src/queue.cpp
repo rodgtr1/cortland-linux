@@ -2631,18 +2631,18 @@ StackReady looseReady(const Item& item, const QList<Item>& items, const QString&
     r.phases << item.id;
     const Item* newest = &item;
     // Every fix of it, a fix of a fix included (looseFixes): the card, its
-    // actions and the integration view all follow the same chain. A fix in
-    // line (marked ready, running, in review, …) holds the card back; a
-    // draft doesn't, it's listed open; a done one moves the branch.
-    bool fixInLine = false;
+    // actions and the integration view all follow the same chain. Every one
+    // holds the card back until it's accepted or dropped, a draft included,
+    // as in a stack (stackReady); a done one moves the branch.
     for (const Item* it : looseFixes(item, items)) {
         r.fixes << it->id;
         if (it->state != State::Done) r.openFixes << it->id;
-        if (it->state != State::Done && it->state != State::Draft) fixInLine = true;
+        if (it->state == State::Draft) r.pendingDrafts << it->id;
         if (it->state == State::Done && !it->branch.isEmpty()) newest = it;
     }
-    if (fixInLine) return r;
-    r.ready = true;
+    // Held: what it has so far is filled in to be shown, never to act on.
+    r.held = !r.openFixes.isEmpty();
+    r.ready = !r.held;
     r.branch = newest->branch;
     r.commitOf = newest->id;
     r.commit = newest->acceptedCommit;
@@ -3146,7 +3146,7 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     };
     QJsonArray itemsOut, outstanding;
     QStringList notIn, elsewhereIn, unknownIn, missingCommit, mergedIds;
-    QString firstOpenPhase, inLineFix, draftFix;
+    QString firstOpenPhase, openFix;
     bool allMerged = true, anyDone = false;
     for (const QString& id : u.order) {
         const Item* it = byId.value(id);
@@ -3163,11 +3163,10 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             why = it->state == State::Draft ? QStringLiteral("a draft, not marked ready")
                                             : QStringLiteral("not accepted yet (%1)").arg(stateName(it->state));
             if (!fix && firstOpenPhase.isEmpty()) firstOpenPhase = id;
-            // A stack's draft fix holds it like one in line (docs/queue.md,
-            // "Stack ready"): nothing to publish until it's accepted or
-            // dropped. A loose item's draft fix doesn't.
-            if (fix && (it->state != State::Draft || !u.loose) && inLineFix.isEmpty()) inLineFix = id;
-            if (fix && it->state == State::Draft && draftFix.isEmpty()) draftFix = id;
+            // Any open fix holds it, a draft included, a stack's and a loose
+            // item's alike (docs/queue.md, "Stack ready"): nothing to
+            // publish until it's accepted or dropped.
+            if (fix && openFix.isEmpty()) openFix = id;
         } else {
             anyDone = true;
             const QString c = it->acceptedCommit;
@@ -3249,20 +3248,19 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                                  : QStringLiteral("is %1").arg(stateName(s));
     };
     if (allMerged) {
-        if (!inLineFix.isEmpty())
+        if (!openFix.isEmpty())
             return set(QStringLiteral("in_progress"),
                        QStringLiteral("Everything accepted is in %1; fix %2 %3: once accepted, it needs a new PR")
-                           .arg(f.defaultBranch, titled(inLineFix), fixStands(inLineFix)),
+                           .arg(f.defaultBranch, titled(openFix), fixStands(openFix)),
                        QStringLiteral("wait"));
         QString reason = QStringLiteral("Everything accepted is in %1").arg(f.defaultBranch);
         if (!prMergedHead.isEmpty() && !prElsewhere) reason += QStringLiteral(" (%1 was merged)").arg(prName);
-        if (!draftFix.isEmpty()) reason += QStringLiteral("; fix %1 is a draft, not marked ready").arg(titled(draftFix));
         return set(QStringLiteral("merged"), reason, QStringLiteral("none"));
     }
-    if (!inLineFix.isEmpty())
+    if (!openFix.isEmpty())
         return set(QStringLiteral("in_progress"),
                    QStringLiteral("Fix %1 %2: it isn't accepted yet%3")
-                       .arg(titled(inLineFix), fixStands(inLineFix),
+                       .arg(titled(openFix), fixStands(openFix),
                             hasPr ? QStringLiteral(" (%1 will need it)").arg(prName) : QString()),
                    QStringLiteral("wait"));
     if (!hasPr) {
@@ -3918,8 +3916,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         sortedNeeds << readyCard;
         counts[QStringLiteral("stack_ready")] = counts.value(QStringLiteral("stack_ready")).toInt() + 1;
     }
-    // A stack whose phases are all accepted, held by a draft fix nobody
-    // marked ready: one card naming each draft, with Mark ready and Drop.
+    // A stack whose phases are all accepted, or an accepted loose item, held
+    // by a draft fix nobody marked ready: one card naming each draft, with Mark ready and Drop.
     // Its progress, PR and evidence show; it's never called ready, and
     // nothing on it publishes. Held by a fix that's running, in review or
     // blocked: no card (its own station, or its own Needs you card).
@@ -3948,14 +3946,19 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         const int phases = int(held.value(QStringLiteral("phases")).toArray().size());
         const int fixes = int(held.value(QStringLiteral("fixes")).toArray().size());
         const int open = held.value(QStringLiteral("open_fixes")).toInt();
-        QStringList parts{phases == 1 ? QStringLiteral("1 phase accepted") : QStringLiteral("%1 phases accepted").arg(phases)};
+        const bool loose = st.value(QStringLiteral("loose")).toBool();
+        QStringList parts{loose         ? QStringLiteral("Accepted")
+                          : phases == 1 ? QStringLiteral("1 phase accepted")
+                                        : QStringLiteral("%1 phases accepted").arg(phases)};
         parts << QStringLiteral("%1 of %2 %3 accepted")
                      .arg(fixes - open)
                      .arg(fixes)
                      .arg(fixes == 1 ? QStringLiteral("fix") : QStringLiteral("fixes"));
         if (const int ev = held.value(QStringLiteral("evidence")).toInt())
             parts << (ev == 1 ? QStringLiteral("1 evidence file") : QStringLiteral("%1 evidence files").arg(ev));
-        if (!str(held, "pr_url").isEmpty()) {
+        // What GitHub last said of its PR: a merged or closed one isn't waiting.
+        const QString prState = str(st.value(QStringLiteral("integration")).toObject().value(QStringLiteral("pr")).toObject(), "state");
+        if (!str(held, "pr_url").isEmpty() && (prState.isEmpty() || prState == QLatin1String("OPEN"))) {
             const int n = held.value(QStringLiteral("pr_number")).toInt();
             parts << QStringLiteral("%1 stays as it is until then").arg(n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("its PR"));
         }
@@ -3964,7 +3967,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             {QStringLiteral("stack"), sid},
             {QStringLiteral("title"), stackTitle(sid)},
             {QStringLiteral("role"), QStringLiteral("stack_held")},
-            {QStringLiteral("kind"), QStringLiteral("Stack not ready")},
+            {QStringLiteral("kind"), loose ? QStringLiteral("Not ready for PR") : QStringLiteral("Stack not ready")},
+            {QStringLiteral("loose"), loose},
+            {QStringLiteral("pr_state"), prState},
             {QStringLiteral("where"), drafts.size() == 1 ? QStringLiteral("a draft fix waits for you")
                                                          : QStringLiteral("%1 draft fixes wait for you").arg(drafts.size())},
             {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},

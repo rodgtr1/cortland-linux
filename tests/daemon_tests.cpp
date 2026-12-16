@@ -7386,8 +7386,9 @@ private slots:
         fb.branch = S("queue/qfixb-x");
         fb.base = fa.branch;
         for (const queue::Item& it : {root, fa, fb}) QVERIFY(queue::saveItem(q.qdir, it));
-        // The nested fix in review: no card (dismissed, and a fix in line).
-        QVERIFY(cards().isEmpty());
+        // The nested fix in review: held, not ready (what was dismissed is past).
+        QCOMPARE(cards().size(), 1);
+        QVERIFY(cards()[0].toObject().contains(S("held")) && !cards()[0].toObject().contains(S("ready")));
 
         // Fake gh: PR #56 open from queue/qfixa-x onto main, from pr.json.
         const QString bin = q.rig.dir.filePath(S("bin"));
@@ -7409,7 +7410,7 @@ private slots:
         };
         prState("OPEN");
         // While the nested fix is in line, nothing is published, by any id.
-        QVERIFY(pr(S("qroot")).value(S("error")).toString().contains(S("fix qfixb isn't accepted yet")));
+        QVERIFY(pr(S("qroot")).value(S("error")).toString().contains(S("Fix qfixb isn't accepted yet")));
         QCOMPARE(originHas(S("queue/qfixa-x")), c1);
 
         // Accepted (through the daemon, as you would): the card is back, on
@@ -7522,13 +7523,177 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
+    // #83 (qfznh, qj79v), on a disposable repo, origin and gh: a reviewer's
+    // draft fix made before its loose item is accepted. The accept offers no
+    // PR: held, with the draft named, no loose_ready event, and every action
+    // refused with nothing pushed. Dropped: Open PR. A fix accepted, then a
+    // late draft of that fix: held again, PR #83 kept; also when the draft
+    // comes while Open PR or Push to PR is already asking origin or GitHub.
+    // Accepted: Push to PR moves #83 to it, and no other PR is made.
+    void queueLooseHeldByDraftFix() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        int events = 0;
+        QObject::connect(&q.win, &DaemonControlClient::stateEvent, &q.window->context, [&](const QJsonObject& e) {
+            if (e["needs"].toObject()["kind"].toString() == "loose_ready") ++events;
+        });
+        auto req = [&](const char* action, const QString& id, const QJsonObject& more = {}) {
+            QJsonObject o{{"action", action}, {"id", id}, {"cwd", q.root}};
+            for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
+            return o;
+        };
+        auto ipc = [&](const char* action, const QString& id, const QJsonObject& more = {}) { return q.rig.ipc(req(action, id, more)); };
+        auto entry = [&] {
+            for (const QJsonValue& v : q.rig.ipc({{"action", "queue_list"}, {"cwd", q.root}})["result"].toObject()["stacks"].toArray())
+                if (v.toObject()["id"].toString() == "qfzna") return v.toObject();
+            return QJsonObject();
+        };
+        auto shown = [&] { return ipc("queue_show", "qfzna")["result"].toObject()["item"].toObject()["integration"].toObject(); };
+        const QString tree = QString::fromUtf8(q.rig.git({"rev-parse", "main^{tree}"})).trimmed();
+        auto branchOn = [&](const QString& name, const QString& parent) {
+            const QString c = QString::fromUtf8(q.rig.git({"commit-tree", tree, "-p", parent, "-m", name})).trimmed();
+            q.rig.git({"branch", name, c});
+            return c;
+        };
+        const QString c0 = branchOn("queue/qfzna-x", "main"), c1 = branchOn("queue/qfixa-x", c0), c2 = branchOn("queue/qfixb-x", c1);
+        const QString origin = q.rig.dir.filePath("origin.git"), bin = q.rig.dir.filePath("bin");
+        QProcess::execute("git", {"init", "-q", "--bare", origin});
+        q.rig.git({"remote", "add", "origin", origin});
+        q.rig.git({"push", "-q", "origin", "main"});
+        auto originHead = [&] {
+            return QString::fromUtf8(q.rig.git({"--git-dir", origin, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/queue"})).trimmed();
+        };
+        // Both wait while `hold` is there, having said so in `at`.
+        const QByteArray wait = "d=" + bin.toUtf8() + "\nif [ -e \"$d/hold\" ]; then touch \"$d/at\"; n=0; "
+                                "while [ -e \"$d/hold\" ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n+1)); done; fi\n";
+        q.rig.write("bin/upload-pack", "#!/bin/sh\n" + wait + "exec git-upload-pack \"$@\"\n");
+        q.rig.write("bin/gh", "#!/bin/sh\n" + wait + "echo \"$1 $2\" >> \"$d/gh.log\"\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') [ -e \"$d/pr.json\" ] && cat \"$d/pr.json\" && exit 0; echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  'pr create') echo '{\"url\":\"https://github.com/o/r/pull/83\",\"number\":83,\"state\":\"OPEN\","
+                    "\"headRefName\":\"queue/qfzna-x\",\"baseRefName\":\"main\",\"isCrossRepository\":false}' > \"$d/pr.json\"\n"
+                    "    echo 'https://github.com/o/r/pull/83';;\n  *) exit 1;;\nesac\n");
+        for (const char* f : {"/gh", "/upload-pack"})
+            QFile(bin + f).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restore = qScopeGuard([&] { QFile::remove(bin + "/hold"); qputenv("PATH", oldPath); });
+        auto creates = [&] { return q.rig.read("bin/gh.log").count("pr create"); };
+        // An action sent, and `meanwhile` done while it asks origin or GitHub.
+        auto during = [&](const QJsonObject& more, const std::function<void()>& meanwhile) {
+            q.rig.write("bin/hold", "");
+            QFile::remove(bin + "/at");
+            QFuture<QJsonObject> f = QtConcurrent::run([o = req("queue_stack_pr", "qfzna", more), ctrl = q.rig.ctrl] {
+                return sendIpcSync(ctrl, o, 60000);
+            });
+            const bool reached = QTest::qWaitFor([&] { return QFile::exists(bin + "/at"); }, 15000);
+            meanwhile();
+            QFile::remove(bin + "/hold");
+            const bool done = QTest::qWaitFor([&] { return f.isFinished(); }, 30000);
+            return reached && done ? f.result() : QJsonObject{{"error", "never got there"}};
+        };
+        auto save = [&](const char* id, queue::State s, const QString& fixOf, const QString& branch = {}) {
+            queue::Item it;
+            it.id = id;
+            it.title = fixOf.isEmpty() ? "Explain lead changes" : "Fix: Explain lead changes";
+            it.state = s;
+            it.fixOf = fixOf;
+            if (!fixOf.isEmpty()) it.after = {fixOf};
+            it.branch = branch;
+            it.base = fixOf.isEmpty() ? "main" : queue::loadItem(q.qdir, fixOf)->branch;
+            return queue::saveItem(q.qdir, it);
+        };
+        // Nothing offered, every request refused naming `draft`, origin as it was.
+        auto held = [&](const QString& draft, const QString& commit) {
+            const QString before = originHead();
+            const int made = creates();
+            const QJsonObject e = entry();
+            if (e.contains("ready") || !e["held"].toObject()["held"].toBool()) return QString("not held");
+            const QJsonObject v = shown();
+            if (v["next_action"].toString() != "wait" || !v["reason"].toString().contains(draft)) return "view: " + v["reason"].toString();
+            for (const auto& [action, more] : QList<QPair<const char*, QJsonObject>>{
+                     {"queue_stack_pr", {}},
+                     {"queue_stack_pr", {{"preview", true}}},
+                     {"queue_stack_pr", {{"expect_commit", commit}, {"expect_base", "main"}}},
+                     {"queue_stack_diff", {}},
+                     {"queue_stack_dismiss", {}}}) {
+                const QJsonObject r = ipc(action, "qfzna", more);
+                if (r["ok"].toBool() || !r["error"].toString().contains(draft + ": a draft, Mark ready or drop it"))
+                    return QString(action) + ": " + r["error"].toString();
+            }
+            return originHead() == before && creates() == made ? QString() : QString("something was published");
+        };
+
+        // The reviewer's draft is there before the accept.
+        QVERIFY(save("qfzna", queue::State::Review, {}, "queue/qfzna-x"));
+        QVERIFY(save("qjdra", queue::State::Draft, "qfzna"));
+        QVERIFY(ipc("queue_accept", "qfzna")["ok"].toBool());
+        QTRY_COMPARE(queue::loadItem(q.qdir, "qfzna")->acceptedCommit, c0);
+        QCOMPARE(held("qjdra", c0), QString());
+        QVERIFY(originHead().isEmpty());
+        QTest::qWait(500);
+        QCOMPARE(events, 0);
+        QCOMPARE(queue::loadItem(q.qdir, "qjdra")->state, queue::State::Draft);
+
+        // Dropped: ready, told once, Open PR offered.
+        QVERIFY(ipc("queue_drop", "qjdra")["ok"].toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(events, 1, 5000);
+        QVERIFY(entry().contains("ready") && !entry().contains("held"));
+        QCOMPARE(shown()["next_action"].toString(), QString("open_pr"));
+
+        // Open PR, and a draft fix comes while origin is asked: nothing pushed.
+        q.rig.git({"config", "remote.origin.uploadpack", bin + "/upload-pack"});
+        QJsonObject r = during({{"expect_commit", c0}, {"expect_base", "main"}}, [&] { save("qjdrc", queue::State::Draft, "qfzna"); });
+        QVERIFY2(r["error"].toString().contains("qjdrc: a draft"), qPrintable(r["error"].toString()));
+        QVERIFY(originHead().isEmpty());
+        QCOMPARE(creates(), 0);
+        QVERIFY(queue::loadItem(q.qdir, "qfzna")->prUrl.isEmpty());
+        QVERIFY(ipc("queue_drop", "qjdrc")["ok"].toBool());
+        r = ipc("queue_stack_pr", "qfzna", {{"expect_commit", c0}, {"expect_base", "main"}});
+        QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
+        QCOMPARE(originHead(), "queue/qfzna-x " + c0);
+        QCOMPARE(creates(), 1);
+
+        // A fix accepted: Push to PR. A late draft of that fix: held, #83 kept.
+        QVERIFY(save("qfixa", queue::State::Review, "qfzna", "queue/qfixa-x"));
+        QVERIFY(ipc("queue_accept", "qfixa")["ok"].toBool());
+        QTRY_COMPARE(entry()["ready"].toObject()["commit"].toString(), c1);
+        r = during({{"expect_commit", c1}, {"expect_base", "main"}}, [&] { save("qfixb", queue::State::Draft, "qfixa"); });
+        QVERIFY2(r["error"].toString().contains("qfixb: a draft"), qPrintable(r["error"].toString()));
+        QCOMPARE(held("qfixb", c1), QString());
+        QCOMPARE(originHead(), "queue/qfzna-x " + c0);
+        QCOMPARE(entry()["held"].toObject()["pr_url"].toString(), QString("https://github.com/o/r/pull/83"));
+        QCOMPARE(shown()["pr"].toObject()["url"].toString(), QString("https://github.com/o/r/pull/83"));
+        QCOMPARE(queue::loadItem(q.qdir, "qfzna")->publishedCommit, c0);
+
+        // Run and accepted: Push to PR, to the newest accept, on the same PR.
+        QVERIFY(save("qfixb", queue::State::Review, "qfixa", "queue/qfixb-x"));
+        QVERIFY(entry().contains("held"));
+        QVERIFY(ipc("queue_accept", "qfixb")["ok"].toBool());
+        QTRY_COMPARE(entry()["ready"].toObject()["commit"].toString(), c2);
+        q.rig.ipc({{"action", "queue_list"}, {"cwd", q.root}, {"refresh", true}});
+        QCOMPARE(shown()["next_action"].toString(), QString("push_to_pr"));
+        r = ipc("queue_stack_pr", "qfzna", {{"expect_commit", c2}, {"expect_base", "main"}});
+        QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
+        QCOMPARE(originHead(), "queue/qfzna-x " + c2);
+        QCOMPARE(creates(), 1);
+
+        // Merged into main: no PR is held back, so a later draft has no card.
+        QVERIFY(save("qjdrd", queue::State::Draft, "qfzna"));
+        QVERIFY(entry().contains("held"));
+        q.rig.git({"update-ref", "refs/heads/main", c2});
+        QVERIFY(entry().isEmpty());
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
     // queue_list asks git about every item and card at once: one for-each-ref
     // for which branches exist (locally and on origin), and no behind for
     // done items, however many pile up. Active items and Ready for PR cards
     // still say how far behind they are; queue_show still does for any item.
     // loose_ready: accepting or dropping anywhere in a loose item's fix chain
     // tells you when its card is ready at a new commit, named for the loose
-    // item; not while a fix is still in line, not when the card is dismissed
+    // item; not while a fix is still open (a draft too), not when the card is dismissed
     // at that commit, and not when its PR already has that commit.
     void queueLooseReadyNotifiesAcrossFixChain() {
         QueueTabRig q;
@@ -15309,11 +15474,11 @@ private slots:
         auto server = [&](const std::function<void(cortlandd::DaemonServer*)>& f) {
             QMetaObject::invokeMethod(q.rig.daemon->server, [&] { f(q.rig.daemon->server); }, Qt::BlockingQueuedConnection);
         };
-        for (const char* id : {"qonea", "qtwob", "qfail", "qlate", "qrest"}) QVERIFY(accepted(QString::fromLatin1(id)));
+        for (const char* id : {"qonea", "qtwob", "qfail", "qheld", "qlate", "qrest"}) QVERIFY(accepted(QString::fromLatin1(id)));
 
         // Duplicate clicks for one unit fail immediately (queueOpenPrOnceAtATime).
         // Separate units sharing a branch must wait and recheck origin.
-        for (const QString id : {QStringLiteral("qonea"), QStringLiteral("qfail"), QStringLiteral("qlate")}) {
+        for (const QString id : {QStringLiteral("qonea"), QStringLiteral("qfail"), QStringLiteral("qheld"), QStringLiteral("qlate")}) {
             auto peer = *queue::loadItem(q.qdir, id);
             peer.id = id.left(4) + QLatin1Char('b');
             QVERIFY(queue::saveItem(q.qdir, peer));
@@ -15353,6 +15518,27 @@ private slots:
         QVERIFY2(text(first.result()).contains(QStringLiteral("GitHub is down")), qPrintable(text(first.result())));
         QVERIFY2(ok(second.result()), qPrintable(text(second.result())));
         QCOMPARE(log("start qfail"), 2);
+
+        // A draft fix added while the second waits: its turn comes, and it's
+        // refused with nothing sent.
+        hold(QStringLiteral("qheld"));
+        first = openPr(QStringLiteral("qheld"));
+        QTRY_COMPARE_WITH_TIMEOUT(log("start qheld"), 1, 15000);
+        second = openPr(QStringLiteral("qhelb"));
+        QTRY_COMPARE_WITH_TIMEOUT(line(QStringLiteral("qheld")).size(), 2, 15000);
+        queue::Item lateFix;
+        lateFix.id = QStringLiteral("qhelf");
+        lateFix.title = QStringLiteral("Late");
+        lateFix.state = queue::State::Draft;
+        lateFix.fixOf = QStringLiteral("qhelb");
+        QVERIFY(queue::saveItem(q.qdir, lateFix));
+        release(QStringLiteral("qheld"));
+        QTRY_VERIFY_WITH_TIMEOUT(first.isFinished() && second.isFinished(), 20000);
+        QVERIFY2(ok(first.result()), qPrintable(text(first.result())));
+        QVERIFY2(!ok(second.result()) && text(second.result()).contains(QStringLiteral("qhelf: a draft, Mark ready or drop it")),
+                 qPrintable(text(second.result())));
+        QVERIFY(queue::loadItem(q.qdir, QStringLiteral("qhelb"))->prUrl.isEmpty());
+        QCOMPARE(log("start qheld"), 1);
 
         // A wait that's too long gives up, with nothing done.
         hold(QStringLiteral("qlate"));
