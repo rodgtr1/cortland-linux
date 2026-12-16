@@ -47,7 +47,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    container: ghcr.io/archlinux/archlinux:latest
     steps:
       - name: Install base tools
         run: pacman -Syu --noconfirm --needed git base-devel ccache

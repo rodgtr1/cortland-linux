@@ -15,6 +15,7 @@
 #include "panenames.h"
 #include "sandbox.h"
 #include "queue.h"
+#include "queuecandidate.h"
 #include "queueoverlap.h"
 #include "queueexplain.h"
 #include "taskboard.h"
@@ -66,25 +67,6 @@ QString lastLine(const QString& err, const QString& fallback) {
 QString shortSha(const QString& sha) { return sha.isEmpty() ? QStringLiteral("nothing") : sha.left(7); }
 
 QJsonObject failWith(const QString& e) { return {{QStringLiteral("error"), e}}; }
-
-// origin's `branch` as origin has it now: its commit, empty when origin has
-// none. False, with `why`, when origin couldn't be asked or answers more
-// than one.
-bool originHead(const QString& root, const QString& branch, QString* sha, QString* why) {
-    const Git ls = git(root, {QStringLiteral("ls-remote"), QStringLiteral("--heads"), QStringLiteral("origin"),
-                              QStringLiteral("refs/heads/") + branch});
-    if (!ls.ok) {
-        *why = lastLine(ls.err, QStringLiteral("git ls-remote failed"));
-        return false;
-    }
-    const QStringList lines = ls.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    if (lines.size() > 1) {
-        *why = QStringLiteral("origin has more than one %1").arg(branch);
-        return false;
-    }
-    *sha = lines.isEmpty() ? QString() : lines.first().section(QLatin1Char('\t'), 0, 0).trimmed();
-    return true;
-}
 
 // What a PR publishes is the accepted commit (`commit`, of item `of`),
 // never the branch as it is later: checked here, in this repository, as
@@ -183,6 +165,25 @@ QString publishStopped(const QString& qdir, const QString& sid, const QString& d
     return {};
 }
 
+// Asked before `commit` is published onto origin's `onto`, a preview
+// included (docs/queue.md, "Before a PR is pushed"): the refusal when the two
+// conflict (`code`: "conflict", with the files and the target's commit) or it
+// can't be told; empty when they merge.
+QJsonObject conflictRefusal(const QString& root, const QString& commit, const QString& onto, IntegrationCache& cache) {
+    const TargetConflicts t = targetConflicts(root, commit, onto, cache);
+    if (!t.error.isEmpty()) return failWith(QStringLiteral("Nothing was pushed: %1").arg(t.error));
+    if (t.files.isEmpty()) return {};
+    QJsonObject out = failWith(QStringLiteral("Nothing was pushed: it conflicts with %1 in %2. Fix conflicts adds a fix "
+                                              "item that resolves it.")
+                                   .arg(onto, t.files.size() == 1 ? QStringLiteral("1 file")
+                                                                  : QStringLiteral("%1 files").arg(t.files.size())));
+    out[QStringLiteral("code")] = QStringLiteral("conflict");
+    out[QStringLiteral("conflict_files")] = QJsonArray::fromStringList(t.files);
+    out[QStringLiteral("target_branch")] = onto;
+    out[QStringLiteral("target_commit")] = t.target;
+    return out;
+}
+
 // Push to PR (docs/queue.md, "Push to PR"): the PR Open PR opened before
 // (`url`, on its head branch `head`) gets the card's accepted `commit`, off
 // the event loop. The PR is looked up by its head branch in origin's
@@ -193,10 +194,12 @@ QString publishStopped(const QString& qdir, const QString& sid, const QString& d
 // fast-forwarded to the commit, leased on what origin had: no other branch
 // pushed, no PR created or retargeted. Anything else answers why and leaves
 // origin as it was. `preview`: everything checked, nothing pushed. `stopped`:
-// asked last, right before the push (publishStopped).
+// asked last, right before the push (publishStopped). `conflicts`: asked
+// before anything is to be pushed or previewed (conflictRefusal).
 QJsonObject updatePr(const QString& root, const QString& branch, const QString& commit, const QString& onto,
                      const QString& url, const QString& head, const QString& published, const Expect& expect,
-                     bool preview, const std::function<QString()>& stopped, QJsonObject out) {
+                     bool preview, const std::function<QString()>& stopped,
+                     const std::function<QJsonObject()>& conflicts, QJsonObject out) {
     auto fail = failWith;
     const int number = queue::prNumber(url);
     if (head.isEmpty() || number <= 0)
@@ -278,6 +281,7 @@ QJsonObject updatePr(const QString& root, const QString& branch, const QString& 
                                    "there, then push with what the preview showed.")
                         .arg(number)
                         .arg(head, shortSha(remote), shortSha(published)));
+    if (const QJsonObject no = conflicts(); !no.isEmpty()) return no;
     out[QStringLiteral("plan")] = QStringLiteral("update");
     if (preview) {
         out[QStringLiteral("preview")] = true;
@@ -927,6 +931,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return reply(qOk({{QStringLiteral("unit"), unit}, {QStringLiteral("cancelled"), true}}));
     }
 
+    // Fix conflicts on a card whose work conflicts with its target.
+    if (action == QLatin1String("queue_fix_conflicts"))
+        return queueFixConflicts(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());
+
     // The landed-work audit (docs/queue.md, "Landed work"): reads only.
     if (action == QLatin1String("queue_audit")) {
         const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
@@ -1116,7 +1124,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             inBackground(
                 this,
                 [root, branch, base, def, owner, pr, title, body, recUrl, recBranch, recPublished, commit, commitOf,
-                 accepted, preview, expect, expectBase, qdir, sid]() -> QJsonObject {
+                 accepted, preview, expect, expectBase, qdir, sid, cache = queueIntegrationCache()]() -> QJsonObject {
                     if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                     if (!pr) {
                         // Its worktree if it's still there, else one made for it.
@@ -1143,10 +1151,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                                        "Refresh and check where it goes.")
                                             .arg(onto.onto, expectBase));
                     auto stopped = [&] { return publishStopped(qdir, sid, def, commit); };
+                    auto conflicts = [&] { return conflictRefusal(root, commit, onto.onto, *cache); };
                     QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), onto.onto}};
                     if (!onto.note.isEmpty()) out[QStringLiteral("note")] = onto.note;
                     if (!recUrl.isEmpty())
-                        return updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, stopped, out);
+                        return updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, stopped, conflicts, out);
                     out[QStringLiteral("pr_branch")] = branch;
                     out[QStringLiteral("commit")] = commit;
                     // Origin's branch of that name, as origin has it now.
@@ -1165,6 +1174,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         return failWith(QStringLiteral("Couldn't push %1: origin's %1 has commits it doesn't (pushed to "
                                                        "from elsewhere). Nothing was pushed.")
                                             .arg(branch));
+                    if (const QJsonObject no = conflicts(); !no.isEmpty()) return no;
                     out[QStringLiteral("plan")] = remote == commit ? QStringLiteral("create_pr") : QStringLiteral("push_and_create_pr");
                     if (preview) {
                         out[QStringLiteral("preview")] = true;
@@ -1230,12 +1240,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     return out;
                 },
                 [this, c, root, qdir, sid, isLoose = loose.has_value(), branch, recUrl, preview, pr, commit, held](const QJsonObject& res) {
+                    // Its card says it conflicts from now on, from what was
+                    // just fetched: not a failure to keep for it as well.
+                    const bool conflict = res.value(QStringLiteral("code")).toString() == QLatin1String("conflict");
+                    if (conflict && preview) queueChanged(root);
                     if (pr && !preview) {
                         // A failure nobody is waiting for any more is kept for the card.
                         QueueRunner& run = m_queues[root];
                         run.publishes.remove(sid);
                         if (const QString e = res.value(QStringLiteral("error")).toString();
-                            !e.isEmpty() && (!c || c->peerGone()))
+                            !e.isEmpty() && !conflict && (!c || c->peerGone()))
                             run.publishes.insert(sid, {false, commit, e});
                         if (!res.value(QStringLiteral("error")).toString().isEmpty()) queueChanged(root);
                     }
@@ -1287,7 +1301,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         queueIntegrationLookUp(root, again);
                     }
                     if (!c || c->closed()) return;
-                    if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
+                    if (res.contains(QStringLiteral("error"))) {
+                        QJsonObject no = qFail(res.value(QStringLiteral("error")).toString());
+                        for (const char* k : {"code", "conflict_files", "target_branch", "target_commit"})
+                            if (res.contains(QLatin1String(k))) no[QLatin1String(k)] = res.value(QLatin1String(k));
+                        return c->reply(no);
+                    }
                     c->reply(qOk(res));
                 });
         };
@@ -1902,6 +1921,120 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     fail(QStringLiteral("Unknown command: %1").arg(action));
 }
 
+void DaemonServer::queueFixConflicts(IpcConnection* conn, const QString& root, const QString& sid) {
+    if (!queue::isStackId(sid) && !queue::isItemId(sid))
+        return conn->reply(qFail(QStringLiteral("queue_fix_conflicts needs a stack id (s…) or an item id (q…)")));
+    // The unit as the queue's files have it: what it would publish, or why
+    // nothing can be fixed for it, or the conflict fix it has open already.
+    struct Unit {
+        QString error, title;
+        queue::StackReady rd;
+        std::optional<queue::Item> open;
+    };
+    auto read = [root, sid](const QString& def) -> Unit {
+        Unit u;
+        const QString qdir = queue::queueDir(root);
+        const QList<queue::Item> all = queue::loadItems(qdir);
+        if (queue::isStackId(sid)) {
+            const auto st = queue::loadStack(qdir, sid, &u.error);
+            if (!st) return u;
+            u.title = st->title;
+            u.rd = queue::stackReady(*st, all, def);
+        } else {
+            const auto it = queue::loadItem(qdir, sid, &u.error);
+            if (!it) return u;
+            u.title = it->title;
+            u.rd = queue::looseReady(*it, all, def);
+        }
+        for (const queue::Item& it : all)
+            if (!u.open && u.rd.openFixes.contains(it.id) && !it.mergeTarget.isEmpty()) u.open = it;
+        if (u.open) return u;
+        if (u.rd.held) u.error = heldText(sid, u.rd);
+        else if (!u.rd.ready) u.error = QStringLiteral("Nothing was done: %1 has no accepted work ready for a PR").arg(sid);
+        return u;
+    };
+    struct Found {
+        Unit unit;
+        QString def, onto;
+        TargetConflicts conflicts;
+    };
+    QPointer<IpcConnection> c(conn);
+    inBackground(
+        this,
+        [root, read, cache = queueIntegrationCache()]() -> Found {
+            Found f;
+            f.def = defaultBranch(root);
+            f.unit = read(f.def);
+            if (!f.unit.error.isEmpty() || f.unit.open) return f;
+            const queue::StackReady& rd = f.unit.rd;
+            f.unit.error = pinnedHolds(root, rd.branch, rd.commit, rd.commitOf, rd.accepted);
+            if (!f.unit.error.isEmpty()) return f;
+            // Where Open PR or Push to PR would put it.
+            const QString qdir = queue::queueDir(root);
+            const queue::BaseOwner owner =
+                queue::baseOwner(rd.base, queue::loadItems(qdir), [&qdir](const QString& s) { return queue::loadStack(qdir, s); });
+            QString asked;
+            const queue::PrOnto onto =
+                queue::prOnto(rd.base, f.def, owner, baseFacts(root, rd.branch, rd.base, f.def, owner, nullptr, &asked));
+            f.onto = onto.onto;
+            if (f.onto.isEmpty()) {
+                f.unit.error = asked.isEmpty() ? onto.waits : asked;
+                return f;
+            }
+            f.conflicts = targetConflicts(root, rd.commit, f.onto, *cache);
+            if (!f.conflicts.error.isEmpty()) f.unit.error = QStringLiteral("Nothing was added: %1").arg(f.conflicts.error);
+            return f;
+        },
+        [this, c, root, sid, read](const Found& f) {
+            auto reply = [c](const QJsonObject& o) {
+                if (c && !c->closed()) c->reply(o);
+            };
+            if (!f.unit.error.isEmpty()) return reply(qFail(f.unit.error));
+            // Against the queue as it is now, and added in the same step: the
+            // second of two clicks finds the first one's fix.
+            const Unit now = read(f.def);
+            if (now.open)
+                return reply(qOk({{QStringLiteral("unit"), sid}, {QStringLiteral("id"), now.open->id},
+                                  {QStringLiteral("state"), queue::stateName(now.open->state)},
+                                  {QStringLiteral("created"), false}, {QStringLiteral("existing"), true}}));
+            if (!now.error.isEmpty()) return reply(qFail(now.error));
+            if (f.unit.open || now.rd.commit != f.unit.rd.commit)
+                return reply(qFail(QStringLiteral("Nothing was added: %1 changed meanwhile. Try again.").arg(sid)));
+            if (m_queues[root].publishes.value(sid).working) {
+                QJsonObject busy = qFail(QStringLiteral("Nothing was added: %1's pull request is being opened or updated now").arg(sid));
+                busy[QStringLiteral("code")] = QStringLiteral("publishing");
+                return reply(busy);
+            }
+            const QString target = f.conflicts.target;
+            QJsonObject out{{QStringLiteral("unit"), sid},
+                            {QStringLiteral("conflict"), !f.conflicts.files.isEmpty()},
+                            {QStringLiteral("created"), false},
+                            {QStringLiteral("target_branch"), f.onto},
+                            {QStringLiteral("target_commit"), target}};
+            if (f.conflicts.files.isEmpty()) {
+                queueChanged(root);  // the card says so too
+                return reply(qOk(out));
+            }
+            QJsonObject add{{QStringLiteral("text"), queue::conflictFixSpec(now.title, f.onto, target, now.rd.commit, f.conflicts.files)},
+                            {QStringLiteral("title"), QStringLiteral("Resolve conflicts with %1").arg(f.onto)},
+                            {QStringLiteral("fix_of"), now.rd.commitOf},
+                            {QStringLiteral("ready"), true}};
+            // Without checks, ready needs a sentence to report against.
+            if (!repoHasChecks(root, m_config))
+                add[QStringLiteral("done_when")] =
+                    QStringLiteral("%1 at %2 is merged in with every conflict resolved, and the work is committed.").arg(f.onto, shortSha(target));
+            const QJsonObject added = queueAdd(root, add, false, false, {}, false,
+                                               {false, [&target](queue::Item& it, int) { it.mergeTarget = target; }});
+            if (!added.value(QStringLiteral("ok")).toBool()) return reply(added);
+            const QJsonObject item = added.value(QStringLiteral("result")).toObject();
+            for (const char* k : {"id", "state"}) out[QLatin1String(k)] = item.value(QLatin1String(k));
+            out[QStringLiteral("created")] = true;
+            out[QStringLiteral("fix_of")] = now.rd.commitOf;
+            out[QStringLiteral("conflict_files")] = QJsonArray::fromStringList(f.conflicts.files);
+            reply(qOk(out));
+        });
+}
+
 QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped,
                                    const QString& adder, bool restricted, const QueueAddAs& as) {
     const QString qdir = queue::queueDir(root);
@@ -2081,6 +2214,16 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
             if (!stack) return qFail(why);
         }
         queue::addFix(*owner, it, stack ? &*stack : nullptr);
+        // After the stack's last item that isn't dropped: one after a dropped
+        // item would never start.
+        if (stack)
+            for (qsizetype i = stack->items.size() - 1; i >= 0; --i) {
+                const QString& prev = stack->items.at(i);
+                if (prev == it.id) continue;
+                if (const auto p = queue::loadItem(qdir, prev); !p || p->state == queue::State::Dropped) continue;
+                it.after = {prev};
+                break;
+            }
         if (!r.contains(QStringLiteral("title"))) it.title = QStringLiteral("Fix: %1").arg(owner->title);
     }
     // A fix item is its owner's lead's, whoever adds it (its worker, its reviewer).

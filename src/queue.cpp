@@ -55,7 +55,7 @@ const QStringList kItemKeys = {
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
     QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"), QStringLiteral("checks_wait_ms"),
-    QStringLiteral("base_commit"), QStringLiteral("paths"), QStringLiteral("tests"),
+    QStringLiteral("base_commit"), QStringLiteral("paths"), QStringLiteral("tests"), QStringLiteral("merge_target"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
@@ -281,6 +281,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("commit_note")) it.commitNote = v;
     else if (key == QLatin1String("fixes")) it.fixes = listOf(value);
     else if (key == QLatin1String("fix_of")) it.fixOf = v;
+    else if (key == QLatin1String("merge_target")) it.mergeTarget = v;
     else if (key == QLatin1String("checked")) it.checked = v;
     else if (key == QLatin1String("checks_detail")) it.checksDetail = v;
     else if (key == QLatin1String("finished")) it.finished = v;
@@ -366,6 +367,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("commit_note")) return formatString(it.commitNote);
     if (key == QLatin1String("fixes")) return formatList(it.fixes);
     if (key == QLatin1String("fix_of")) return formatString(it.fixOf);
+    if (key == QLatin1String("merge_target")) return formatString(it.mergeTarget);
     if (key == QLatin1String("checked")) return formatString(it.checked);
     if (key == QLatin1String("checks_detail")) return formatString(it.checksDetail);
     if (key == QLatin1String("finished")) return formatString(it.finished);
@@ -581,7 +583,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
                          !it.acceptedBy.isEmpty() || !it.acceptedCommit.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
                          !it.leadDelivered.isEmpty() || !it.unsent.isEmpty() ||
-                         !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.workerConversation.isEmpty() ||
+                         !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.mergeTarget.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
                          !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted ||
                          !it.runningSince.isEmpty() || it.ranSecs != 0 || !it.timedOut.isEmpty() || it.checksWaitMs != 0;
@@ -592,6 +594,7 @@ QStringList limitAgentItem(Item& it) {
     it.state = state;
     it.fixes.clear();
     it.fixOf.clear();
+    it.mergeTarget.clear();
     // Cortland's, once Open PR made one: not an agent's link to put on a card.
     drop("pr_url", !it.prUrl.isEmpty());
     it.prUrl.clear();
@@ -1571,7 +1574,12 @@ QString workerPart(const Item& it, const QString& evidence) {
     if (!it.branch.isEmpty()) part += QStringLiteral(" (branch %1").arg(it.branch);
     if (!it.base.isEmpty()) part += QStringLiteral(", started from %1").arg(it.base);
     if (!it.branch.isEmpty()) part += QLatin1Char(')');
-    part += QStringLiteral(". Commit your work on this branch; never merge, rebase or push. Cortland runs the "
+    part += QStringLiteral(". Commit your work on this branch; ");
+    part += it.mergeTarget.isEmpty()
+                ? QStringLiteral("never merge, rebase or push")
+                : QStringLiteral("merge %1 into it as the request says, and never merge anything else, rebase or push")
+                      .arg(it.mergeTarget);
+    part += QStringLiteral(". Cortland runs the "
                            "repository's checks when you report, and a person reviews the result. A report with "
                            "uncommitted changes (new files included) comes back to you instead: commit first.\n"
                            "Commits are the person's: Cortland gives git their name and email. If a commit fails "
@@ -2087,6 +2095,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("commit_note", it.commitNote);
     if (!it.fixes.isEmpty()) o[QStringLiteral("fixes")] = QJsonArray::fromStringList(it.fixes);
     put("fix_of", it.fixOf);
+    put("merge_target", it.mergeTarget);
     if (!it.fixOf.isEmpty()) put("fix_summary", fixSummary(it.body));
     if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;
     put("review_by", it.reviewBy);

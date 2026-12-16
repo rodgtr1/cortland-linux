@@ -5,6 +5,7 @@
 #include "ipcserver.h"
 #include "markdowntext.h"
 #include "queue.h"
+#include "queuecandidate.h"
 #include "queuemodel.h"
 #include "theme.h"
 
@@ -265,6 +266,7 @@ struct Panel {
 };
 
 static const QString kMarking = QStringLiteral("Marking…");
+static const QString kOpenPr = QStringLiteral("Open PR");
 static const QString kOpening = QStringLiteral("Opening PR…");
 static const QString kChecking = QStringLiteral("Checking…");
 
@@ -733,6 +735,85 @@ private slots:
         QCOMPARE(p.text("queueNextWhy:sone1"), why);
         QVERIFY(p.find("queueNextWhy:sone1")->property("lineCount").toInt() <= (brief ? 2 : 100));
         p.shot(QString("next-wait-%1").arg(width));
+    }
+
+    // Its work conflicts with main: the card says with what and in how many
+    // files, and Fix conflicts is the one button in Open PR's place. Which
+    // files is the drawer's (and the tooltip's) at any width. One request a
+    // click, and what came of it is said.
+    void conflictOffersOneFix_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1300;
+        QTest::newRow("sidebar") << 360;
+    }
+    void conflictOffersOneFix() {
+        QFETCH(int, width);
+        queue::CandidateFacts f;
+        f.branch = "queue/qone1";
+        f.head = f.branchTip = "f00dfeed";
+        f.targetBranch = "main";
+        f.target = "9d497a9000";
+        f.targetHere = f.fresh = f.trial.ok = true;
+        for (const char* path : {"tools/daemon/daemonqueue_integration.cpp", "src/QueueView.qml", "docs/queue.md"})
+            f.trial.files << QJsonObject{{"path", path}, {"kind", "contents"}, {"why", "both changed the same lines"},
+                                         {"target", QJsonArray{"42aa83e Move to draft"}}, {"accepted", QJsonArray{"437bc26 Clear unsent mail"}}};
+        const QJsonObject conflict{{"candidate", queue::candidateView(f)}};
+        Panel p;
+        p.open(width);
+        QCOMPARE(p.text("queueStackPr:sone1"), kOpenPr);
+        // Open PR finds it out: refused, then the card says it, not both.
+        p.tap("queueStackPr:sone1");
+        QTRY_COMPARE(p.daemon.count("queue_stack_pr"), 1);
+        p.daemon.integ["sone1"] = conflict;
+        p.daemon.fail(0, "Nothing was pushed: it conflicts with main in 3 files.");
+        QTRY_COMPARE(p.text("queueStackPr:sone1"), QString("Fix conflicts"));
+        p.settle();
+        QCOMPARE(p.text("queueStackPrProblem:sone1"), QString());
+        QMetaObject::invokeMethod(p.view, "say", Q_ARG(QVariant, ""), Q_ARG(QVariant, false));
+        QCOMPARE(p.text("queueMergeHeadline:sone1"), QString("Conflict with main · 3 files"));
+        QVERIFY(!p.find("queueMergeHeadline:sone1")->property("truncated").toBool());
+        QCOMPARE(p.find("queueMergeHeadline:sone1")->property("lineCount").toInt(), 1);
+        QVERIFY(!p.shown("queueMergeAction:sone1"));  // one button, not two
+        QVERIFY(!p.shown("queueMergeLine:0") && !p.shown("queueMergeWhy:sone1"));
+        p.shot(QString("conflict-card-%1").arg(width));
+
+        // The drawer has every file.
+        QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
+        QTRY_VERIFY(p.shown("queueDrawerIntegration"));
+        QTest::qWait(350);
+        QQuickItem* drawer = p.find("queueDrawer");
+        for (int i = 0; i < 3; ++i) {
+            QQuickItem* line = p.find(QString("queueMergeLine:%1").arg(i), drawer);
+            QVERIFY(line && line->isVisible());
+            QVERIFY(line->property("text").toString().contains(f.trial.files[i].toObject()["path"].toString()));
+        }
+        p.shot(QString("conflict-drawer-%1").arg(width));
+        QMetaObject::invokeMethod(p.view, "closeDrawer");
+        QTest::qWait(350);
+
+        p.tap("queueStackPr:sone1");
+        p.tap("queueStackPr:sone1");
+        QTRY_COMPARE(p.daemon.count("queue_fix_conflicts", "sone1"), 1);
+        QVERIFY(!p.enabled("queueStackPr:sone1"));
+        p.daemon.ok(1, {{"created", true}, {"id", "qfix1"}, {"target_branch", "main"}});
+        QTRY_COMPARE(p.notice(), QString("Added qfix1 to resolve the conflicts with main."));
+        QCOMPARE(p.daemon.count("queue_fix_conflicts"), 1);
+        p.tap("queueStackPr:sone1");
+        QTRY_COMPARE(p.daemon.count("queue_fix_conflicts"), 2);
+        p.daemon.ok(2, {{"created", false}, {"conflict", false}, {"target_branch", "main"}});
+        QTRY_COMPARE(p.notice(), QString("It doesn't conflict with main any more."));
+        QCOMPARE(p.daemon.count("queue_stack_pr"), 1);
+
+        // On its PR already: View PR stays, and the fix has a button of its own.
+        QJsonObject onPr = published();
+        onPr["candidate"] = conflict["candidate"];
+        p.daemon.integ["sone1"] = onPr;
+        p.daemon.changed();
+        QTRY_COMPARE(p.text("queueStackPr:sone1"), QString("View PR"));
+        p.settle();
+        QCOMPARE(p.text("queueMergeAction:sone1"), QString("Fix conflicts"));
+        p.tap("queueMergeAction:sone1");
+        QTRY_COMPARE(p.daemon.count("queue_fix_conflicts"), 3);
     }
 
     // Open PR that can't: disabled, and why, where it is.

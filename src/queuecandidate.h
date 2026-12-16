@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 // Whether accepted work can be merged as its target is now (docs/queue.md,
 // "Merge readiness"): the accepted commit combined with the target branch's
@@ -16,6 +17,7 @@ struct MergeTrial {
     bool ok = false;   // git answered
     bool clean = false;
     QString error;     // why git couldn't say
+    bool tooOld = false;  // git has no merge-tree --write-tree (before 2.38)
     QString tree;      // the combined tree (clean only)
     // The files in conflict: [{path, kind ("contents", "modify/delete", …),
     // why}], each once, in git's order.
@@ -28,6 +30,12 @@ MergeTrial mergeTrialFrom(const QString& out, int exitCode, const QString& err);
 // One file in conflict as a line: "path: why · main: 1a2b3c4 subject ·
 // accepted: …", from its {path, why, target: [commits], accepted: [commits]}.
 QString conflictLine(const QJsonObject& file, const QString& targetBranch);
+
+// What Fix conflicts (docs/queue.md) asks of the worker: merge `target`,
+// origin's `targetBranch`'s commit, into its branch, which starts from the
+// accepted `head`, and settle `files` (paths) keeping what both sides meant.
+QString conflictFixSpec(const QString& title, const QString& targetBranch, const QString& target, const QString& head,
+                        const QStringList& files);
 
 // What checks on the combined commit came to, from verify's answer ({ok,
 // error, result}): "passed" only when every check passed on exactly `commit`,
@@ -43,6 +51,7 @@ struct CandidateFacts {
     QString targetBranch;  // what it would be merged into,
     QString target;        // that branch's commit (empty: not known),
     bool targetHere = false;  // and whether this repository has it
+    bool hasOrigin = true;    // false: no origin to publish to, so no Fix conflicts
     // Origin and the PR were asked just now, so `target` and what the PR has
     // are current; else nothing is called ready.
     bool fresh = false;
@@ -63,9 +72,10 @@ struct CandidateFacts {
 //        unchecked  merges cleanly; nothing has checked the combination
 //        waiting | checking   its checks wait their turn, or run
 //        failed     merges cleanly, and the combination fails its checks
-//        conflict   `files` can't be merged
+//        conflict   `files` can't be merged: Fix conflicts makes a fix item
 //        unknown    `reason` says why it can't be told
-// `ready` is true for the first alone. action: check, cancel or refresh.
+// `ready` is true for the first alone. action: check, cancel,
+// refresh or fix_conflicts.
 QJsonObject candidateView(const CandidateFacts& facts);
 
 }  // namespace queue

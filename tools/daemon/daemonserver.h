@@ -621,6 +621,9 @@ private:
     // that may be known already is refused until it says why it isn't.
     void queueAddFix(IpcConnection* conn, const QJsonObject& r, const QString& root, bool agent, const QString& adder,
                      bool restricted);
+    // Fix conflicts (docs/queue.md): one ready fix item that merges the
+    // unit's target in, unless it merges after all or has one open already.
+    void queueFixConflicts(IpcConnection* conn, const QString& root, const QString& id);
     // Proposed plans (docs/queue.md, "Proposed plans"): queue_propose from an
     // agent's pane, and the person's Add, Change and Discard from the panel.
     void queueProposal(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root,

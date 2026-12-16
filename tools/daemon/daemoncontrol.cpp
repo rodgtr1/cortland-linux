@@ -1842,6 +1842,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_set_lead"), QStringLiteral("queue_lead_panes"), QStringLiteral("queue_recheck"),
         QStringLiteral("queue_update_base"), QStringLiteral("queue_unready"), QStringLiteral("queue_unsent_clear"),
         QStringLiteral("queue_merge_check"), QStringLiteral("queue_audit"),
+        QStringLiteral("queue_fix_conflicts"),
     };
     if (kQueueActions.contains(action)) {
         handleQueue(conn, action, req, callerPaneId, callerSession);

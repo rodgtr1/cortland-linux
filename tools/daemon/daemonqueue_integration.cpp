@@ -121,6 +121,22 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
     return changed;
 }
 
+bool originHead(const QString& root, const QString& branch, QString* sha, QString* why) {
+    const Git ls = git(root, {QStringLiteral("ls-remote"), QStringLiteral("--heads"), QStringLiteral("origin"),
+                              QStringLiteral("refs/heads/") + branch});
+    if (!ls.ok) {
+        *why = lastLineOf(ls.err, QStringLiteral("git ls-remote failed"));
+        return false;
+    }
+    const QStringList lines = ls.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    if (lines.size() > 1) {
+        *why = QStringLiteral("origin has more than one %1").arg(branch);
+        return false;
+    }
+    *sha = lines.isEmpty() ? QString() : lines.first().section(QLatin1Char('\t'), 0, 0).trimmed();
+    return true;
+}
+
 QString branchCommit(const QString& root, const QString& ref) {
     const Git g = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
                              ref + QStringLiteral("^{commit}")});
