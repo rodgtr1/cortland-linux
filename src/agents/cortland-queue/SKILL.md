@@ -343,10 +343,11 @@ again, the item goes to the person.
 
   ```sh
   cortland-ctl queue add --fix-of <id of the item whose work has the bug> \
+      --test <the failing test>[,<another>] \
       "<what's wrong, where, and how to tell it's fixed>"
   ```
 
-  "How to tell it's fixed" follows the done-when rules in "Writing the spec", flaky
+  It's checked against what's known first ("Is it known already?", below). "How to tell it's fixed" follows the done-when rules in "Writing the spec", flaky
   tests included. So does a reviewer's `--fix-of` item.
 
   It's a draft at the end of that item's stack, for the person to mark ready. Mention
@@ -362,6 +363,40 @@ again, the item goes to the person.
   the person answers in your pane.
 - Told to stop because your base changed (a dependency was retried or dropped): stop;
   don't commit more.
+
+## Is it known already?
+
+A worker or reviewer on a long-lived stack keeps finding what others have: a failure
+fixed on main since the stack started, or one a fix item (maybe a fix of a fix, in another
+stack) already has. So before you add a fix item:
+
+1. Get the evidence: which test fails, with what message, on which commit, and the cause
+   if you know it. Every fix of a phase inherits its title ("Fix: Phase 3 …"), so a title
+   says nothing about whether two are the same.
+2. Add it with `--test` for each failing test and those tests only. `--check` compares
+   without adding anything. Cortland looks through every item in the queue, fixes of fixes
+   included, and the commits the default branch has that your branch doesn't. If something
+   may be the same, nothing is added and it prints what, where that is, and its spec.
+3. Read what it names (`cortland-ctl queue show <id>`, `git show <commit>`), compare the
+   failing tests and causes, then do one of these:
+   - **In the queue already**, the same failure and cause: add nothing; name the item in
+     your report or sign-off.
+   - **Fixed upstream, not on your stack**: don't fix it again. Report that the branch
+     needs the default branch brought in and the test run again after. That step is the
+     person's: you never merge or rebase.
+   - **Its fix is on your branch**: run the test again on your latest commit. If it still
+     fails, the fix didn't hold: add it, with `--distinct`.
+   - **Part of it is known**: add the rest alone, with a spec and `--test` for that part.
+     One spec never covers a test another item has.
+   - **Another problem**, though the test or file is the same: the same command with
+     `--distinct "<why, naming each item it found>"`. Two fixes of one phase are fine.
+   - **You can't tell**: the same command with `--uncertain "<what you saw and why you
+     can't tell, naming each item>"`. It's added as a draft with your reason for the person.
+
+Never leave a finding out: each is either added or in your report with what has it. A
+finding with no test is compared by its text and the files and code it names, so name them.
+If it says origin couldn't be asked, or has commits not fetched here, say in your report
+that the default branch wasn't fully checked. One look is enough: don't poll for changes.
 
 ## Reviewing a queue item
 
@@ -385,6 +420,9 @@ judge it with fresh eyes. You are in its worktree, on its branch.
   cortland-ctl queue verdict <id> needs_you "<what the person must decide>"
   ```
 
+- A follow-up is checked against what's known first ("Is it known already?", above). When
+  all that's left is known, give `accept` and name what has it: `follow_ups` needs an item
+  you added.
 - `follow_ups` when it passes but something is left; `send_back` when it doesn't do
   what the spec asks yet. `needs_you` only for what isn't yours: a change of scope, a
   product choice, something you can't judge, or a change to the interface you can't

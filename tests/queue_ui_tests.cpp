@@ -4,6 +4,7 @@
 // pushed. CORTLAND_QUEUE_UI_SHOTS names a folder for screenshots.
 #include "ipcserver.h"
 #include "markdowntext.h"
+#include "queue.h"
 #include "queuemodel.h"
 #include "theme.h"
 
@@ -46,6 +47,10 @@ public:
     QHash<QString, QString> state;    // item → its state, where it isn't "draft"
     QHash<QString, QJsonObject> integ;  // unit → what its integration view says over "not_published"
     QStringList units{"sone1"};       // the stacks with a card
+    // A loose item and its fixes, its card and view as cortlandd makes them
+    // (looseReady, integration), and origin's head of its PR #83.
+    QList<queue::Item> loose;
+    QString remoteHead;
     bool gh = true;
     int listMs = 0;                   // how long queue_list takes
     bool remoteAnswers = true;        // queue_list with refresh is answered
@@ -79,6 +84,28 @@ private:
         if (!stack.isEmpty()) o["stack"] = stack;
         return o;
     }
+    QJsonObject looseView() const {
+        queue::IntegrationFacts f;
+        f.defaultBranch = f.onto.onto = "main";
+        f.now = QDateTime::currentMSecsSinceEpoch();
+        f.targetLocal = QString(40, '0');
+        // Each commit holds those before it: 000…, aaa…, bbb…
+        f.contains = [](const QString& a, const QString& b) -> std::optional<bool> { return a <= b; };
+        f.heads.asked = f.heads.ok = true;
+        f.heads.at = f.now;
+        f.heads.heads = {{"main", f.targetLocal}, {loose[0].prBranch, remoteHead}};
+        if (!loose[0].prUrl.isEmpty()) {
+            f.pr.asked = f.pr.ok = true;
+            f.pr.at = f.now;
+            f.pr.url = loose[0].prUrl;
+            f.pr.number = queue::prNumber(f.pr.url);
+            f.pr.state = "OPEN";
+            f.pr.headRefName = loose[0].prBranch;
+            f.pr.headRefOid = remoteHead;
+            f.pr.baseRefName = "main";
+        }
+        return queue::integration(*queue::looseUnit(loose[0], loose, "main"), loose, f);
+    }
     QJsonObject list() {
         QJsonArray items{item("qdon1", "strak"), item("qdra1", "strak"), item("qdra2", "strak"), item("qlos1", {}), item("qrev1", {})};
         QJsonArray stacks{QJsonObject{{"id", "strak"}, {"title", "A track"}, {"items", QJsonArray{"qdon1", "qdra1", "qdra2"}}}};
@@ -95,6 +122,16 @@ private:
             for (auto i = more.begin(); i != more.end(); ++i) v[i.key()] = i.value();
             stacks << QJsonObject{{"id", u}, {"title", "Stack " + u}, {"items", QJsonArray{q}}, {"integration", v},
                                   {"ready", QJsonObject{{"branch", "queue/" + q}, {"base", "main"}, {"exists", true}}}};
+        }
+        for (const queue::Item& it : std::as_const(loose)) items << queue::toJson(it);
+        if (!loose.isEmpty()) {
+            const queue::StackReady r = queue::looseReady(loose[0], loose, "main");
+            QJsonObject card = queue::stackReadyJson(r, loose);
+            QJsonObject only = card["phases"].toArray()[0].toObject();
+            only["label"] = loose[0].title;
+            card["phases"] = QJsonArray{only};
+            stacks << QJsonObject{{"id", loose[0].id}, {"title", loose[0].title}, {"items", QJsonArray{loose[0].id}}, {"loose", true},
+                                  {"integration", looseView()}, {r.ready ? "ready" : "held", card}};
         }
         return {{"ok", true},
                 {"result", QJsonObject{{"root", root}, {"default_branch", "main"}, {"items", items}, {"stacks", stacks}}}};
@@ -121,6 +158,11 @@ private:
         if (action == "queue_show") {
             const QString id = r["id"].toString();
             QJsonObject o = item(id, {});
+            for (const queue::Item& it : std::as_const(loose))
+                if (it.id == id) {
+                    o = queue::toJson(it);
+                    o["integration"] = looseView();
+                }
             for (const QString& u : std::as_const(units))
                 if (id == "q" + u.mid(1))
                     for (const QJsonValue& s : list()["result"].toObject()["stacks"].toArray())
@@ -517,6 +559,133 @@ private slots:
         p.open();
         QCOMPARE(p.text("queueStackPrProblem:sone1"), QString("The last try failed: Couldn't push queue/qone1: rejected"));
         QVERIFY(p.enabled("queueStackPr:sone1"));
+    }
+
+    // #83: a loose item accepted with a reviewer's draft fix waiting. Its
+    // card and drawer offer no PR, and name the draft with Mark ready and
+    // Drop. Once it's settled they offer the PR; a late draft of a fix takes
+    // Push to PR away again, a preview's too, and keeps the PR's link.
+    void looseHeldByDraftFix_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1300;
+        QTest::newRow("sidebar") << 360;
+    }
+    void looseHeldByDraftFix() {
+        QFETCH(int, width);
+        auto fixture = [](const char* id, const char* title, queue::State s, const char* fixOf, char commit) {
+            queue::Item it;
+            it.id = id;
+            it.title = title;
+            it.state = s;
+            it.fixOf = fixOf;
+            if (s == queue::State::Done) {
+                it.branch = QString("queue/") + id;
+                it.acceptedCommit = QString(40, commit);
+            }
+            return it;
+        };
+        using S = queue::State;
+        Panel p;
+        p.daemon.units.clear();
+        queue::Item root = fixture("qfzna", "Explain lead changes on the card", S::Done, "", 'a');
+        root.followups = QStringList{"qjdra"};
+        p.daemon.loose = {root, fixture("qjdra", "Fix: Explain lead changes on the card", S::Draft, "qfzna", 'b')};
+        p.open(width);
+        auto shot = [&](const char* what) { p.shot(QString("loose-%1-%2").arg(what).arg(width)); };
+        auto refresh = [&] {
+            const int lists = p.daemon.listsShown;
+            p.daemon.changed();
+            QTRY_VERIFY(p.daemon.listsShown > lists);
+            p.settle();
+        };
+        auto drawer = [&](bool open) {
+            if (open) QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qfzna"));
+            else QMetaObject::invokeMethod(p.view, "closeDrawer");
+            QTest::qWait(350);
+            p.settle();
+        };
+        // The card's own (hidden while held) has the same name.
+        auto drawerText = [&](const char* name) {
+            QQuickItem* i = p.find(name, p.find("queueDrawer"));
+            return i && i->isVisible() ? i->property("text").toString() : QString();
+        };
+        const QStringList prButtons{"queueStackPr:qfzna", "queueStackPushAnyway:qfzna", "queueStackDiff:qfzna",
+                                    "queueStackDismiss:qfzna", "queueDrawerNext", "queueDrawerPushAnyway"};
+        auto noPr = [&] {
+            for (const QString& b : prButtons)
+                if (p.shown(b)) return b;
+            return QString();
+        };
+
+        QVERIFY(p.shown("queueStackHeld:qfzna"));
+        QCOMPARE(noPr(), QString());
+        QVERIFY(p.text("queueStackHeldReason:qjdra").contains("from its review, not marked ready"));
+        shot("held-card");
+        p.tap("queueStackHeldTitle:qjdra");  // its drawer
+        QTRY_COMPARE(p.view->property("selected").toString(), QString("qjdra"));
+        drawer(false);
+        p.tap("queueStackHeldReady:qjdra");
+        QTRY_COMPARE(p.daemon.count("queue_ready", "qjdra"), 1);
+        p.daemon.fail(0, "not now");
+        QTRY_VERIFY(p.enabled("queueStackHeldReady:qjdra"));
+        p.tap("queueStackHeldDrop:qjdra");
+        p.tap("queueStackHeldDrop:qjdra");
+        QTRY_COMPARE(p.daemon.count("queue_drop", "qjdra"), 1);
+        drawer(true);
+        QVERIFY(drawerText("queueNextWhy:qfzna").contains("qjdra"));
+        QCOMPARE(noPr(), QString());
+        shot("held-drawer");
+
+        // Dropped: Open PR, in both.
+        p.daemon.loose[1].state = S::Dropped;
+        p.daemon.ok(1);
+        refresh();
+        QTRY_COMPARE(p.text("queueDrawerNext"), QString("Open PR"));
+        drawer(false);
+        QVERIFY(!p.shown("queueStackHeld:qfzna"));
+        QCOMPARE(p.text("queueStackPr:qfzna"), QString("Open PR"));
+        shot("ready-card");
+
+        // On PR #83, a fix accepted since, and someone else pushed: previewed.
+        queue::Item& it = p.daemon.loose[0];
+        it.prUrl = "https://example.invalid/pull/83";
+        it.prBranch = it.branch;
+        it.publishedCommit = it.acceptedCommit;
+        p.daemon.remoteHead = QString(40, 'b');
+        p.daemon.loose[1] = fixture("qfixa", "Fix: Explain lead changes on the card", S::Done, "qfzna", 'c');
+        refresh();
+        QCOMPARE(p.text("queueStackPr:qfzna"), QString("Preview update"));
+        p.tap("queueStackPr:qfzna");
+        QTRY_COMPARE(p.daemon.count("queue_stack_pr"), 1);
+        p.daemon.ok(2, {{"preview", true}, {"remote_head", p.daemon.remoteHead}, {"commit", QString(40, 'c')}});
+        QTRY_COMPARE(p.text("queueStackPushAnyway:qfzna"), QString("Push to PR"));
+
+        // A late draft of that fix.
+        p.daemon.loose << fixture("qfixb", "Fix: Fix: Explain lead changes on the card", S::Draft, "qfixa", 'd');
+        refresh();
+        QCOMPARE(noPr(), QString());
+        QCOMPARE(p.text("queueStackHeldPr:qfzna"), QString("PR #83 is open, unchanged until then"));
+        shot("late-draft-card");
+        p.tap("queueStackHeldPr:qfzna");
+        QTRY_COMPARE(p.urls.urls, QStringList{"https://example.invalid/pull/83"});
+        drawer(true);
+        QCOMPARE(noPr(), QString());
+        QVERIFY(drawerText("queueNextPr:qfzna").contains("PR #83"));
+        shot("late-draft-drawer");
+        drawer(false);
+
+        // Accepted: its own preview, not the one from before it.
+        p.daemon.loose[2] = fixture("qfixb", "Fix: Fix: Explain lead changes on the card", S::Done, "qfixa", 'd');
+        refresh();
+        QCOMPARE(p.text("queueStackPr:qfzna"), QString("Preview update"));
+        QVERIFY(!p.shown("queueStackPushAnyway:qfzna"));
+        p.daemon.loose[0].publishedCommit = p.daemon.remoteHead;
+        refresh();
+        QCOMPARE(p.text("queueStackPr:qfzna"), QString("Push to PR"));
+        shot("push-card");
+        p.tap("queueStackPr:qfzna");
+        QTRY_COMPARE(p.daemon.count("queue_stack_pr"), 2);
+        QCOMPARE(p.daemon.asked.last()["expect_commit"].toString(), QString(40, 'd'));
     }
 
     // Open PR that can't: disabled, and why, where it is.

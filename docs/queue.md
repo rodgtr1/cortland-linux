@@ -57,9 +57,9 @@ how to tell it's done, what to do if stuck>
 
 Cortland adds fields as the item runs: `task`, `worker_id`, `branch`, `base`
 (branch it started from), `worktree`, `started`, `reported`, `checks`,
-`fixes` (follow-up fix items) and `fix_of` (on a fix item). The spec body
-never changes once the item is running. If a spec turns out wrong, you edit
-it and use `retry`.
+`fixes` (follow-up fix items) and `fix_of` (on a fix item, with `tests`, the
+failing tests it's for, when given). The spec body never changes once the item
+is running. If a spec turns out wrong, you edit it and use `retry`.
 
 Unlike `.cortland/tasks/`, the queue folder is **not** gitignored by default.
 Specs are worth keeping, and committing them is your choice.
@@ -467,7 +467,15 @@ dismissed it for an earlier branch; once it's dropped instead, the card
 comes with the newest accepted branch. Either way that's when the one
 `stack_ready` event goes out. A fix added after the card appeared (a late
 draft) takes the card away again until it's accepted or dropped. A loose
-item's card (below) keeps its own rule: a draft fix of it doesn't hold it.
+item's card (below) goes by the same rule.
+
+**Checked again at the last moment.** A click may have waited for its turn
+on the branch, and asking origin and GitHub takes time. So cortlandd reads
+the queue's files again when its turn comes, again right before it pushes,
+and again before it creates a PR. A fix added meanwhile, or another accepted
+commit, stops it: nothing is pushed, and the reply names the fix. (Only a fix
+added during the push itself leaves the branch pushed with no PR, and the
+reply says so. Open PR carries on from there once the fix is settled.)
 
 Actions: **Copy branch**; **Open diff**, the whole stack against its base in
 a changes pane (on the last item's worktree if it's still there, else a
@@ -572,17 +580,27 @@ aborts only itself, never one somebody else has going there.
 
 **A loose item gets one too.** An item in no stack, once accepted with a
 branch, gets the same card as a stack of one, **Ready for PR**: its title,
-branch and base, its verdict and sign-off, its fix items (a fix of it in
-line holds the card back; a done fix moves the branch), and the same Copy
+branch and base, its verdict and sign-off, its fix items (an open fix of it,
+a draft included, holds the card back; a done fix moves the branch), and the same Copy
 branch, Open diff, Open PR and Dismiss. A loose item added `after:` an
 item that's still in an unfinished stack builds on that item's branch, so
 its card waits for that stack's PR (see "Where Open PR aims" above).
 Its fix items are the whole chain: a fix of a fix (at any depth) counts
-like a fix of the item, in line holding the card back, done moving the
+like a fix of the item, open (a draft too) holding the card back, done moving the
 branch to the newest accept (the one built on the others, by `fix_of:` and
 `after:`), and the card, its actions, its notification and the
 integration view all go by the same chain. A fix under a dropped fix is
-left out with it: it's built on work that was dropped. A fix has no card
+left out with it: it's built on work that was dropped, so it holds nothing.
+While a fix is open the item is **held**, as a stack is (`held` in place of
+`ready` on its `stacks[]` entry): no Ready for PR card or `loose_ready` event,
+and Open PR, Push to PR, Open diff and Dismiss are refused, naming the fix.
+Held by a draft it has a **Not ready for PR** card, with Mark ready and Drop
+on each draft and the link to its PR if it has one. That card shows even if
+you'd dismissed the one before the draft. Accepted, the fix brings back the
+Ready for PR card at its commit, with Open PR or Push to PR; dropped, the
+card is as it was before the fix. Once everything accepted is merged no PR is
+held back, so a draft fix added then has only its own place under the item.
+A fix has no card
 of its own; `queue_stack_pr` with a fix's id says whose card it is. Once
 the item's PR is open, a fix accepted at any depth shows **Push to PR** on
 that one card, which fast-forwards the PR's own head branch to the newest
@@ -620,7 +638,7 @@ into another branch than the default one, `on_pr`, `published` by record, `no`, 
 
 | status | when | next action |
 |---|---|---|
-| `in_progress` | a phase isn't accepted, or a fix in line isn't (in a stack, a draft fix too) | `wait` |
+| `in_progress` | a phase isn't accepted, or a fix isn't (a draft fix too) | `wait` |
 | `waiting` | no PR yet, and its base has no PR (an unpublished parent); or its PR was merged into another branch (a parent's), which the default branch doesn't have yet | `wait` |
 | `not_published` | accepted, no PR recorded | `open_pr` |
 | `published` | origin's PR head is exactly the accepted commit | `none` |
@@ -725,7 +743,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
 | any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
-| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
+| `wait` | nothing: the reason says what it waits for | a phase or fix (a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
 
 Nothing else pushes: an update is offered only for `open_pr` and
@@ -881,6 +899,8 @@ is, fix on top.**
      and carries on. That creates a draft fix item at the end of the item's
      stack, after its last item. With no stack the fix stands alone, after
      the item it fixes, so it builds on that item's branch.
+     It's compared with what's known first (Before a fix item is added,
+     below).
 3. **You find it after phase 1 was accepted and phase 2 is built on it.**
    Don't slide a fix underneath phase 2, because that means rebasing a branch
    an agent is working on. Add a fix item (Panel: "Add fix" on phase 1, or
@@ -902,6 +922,70 @@ before, and the panel says where it went when it moves. A draft fix says
 when it runs on a line of its own, as its place under its parent doesn't:
 "Waits for the phase 4 fix q… (running)", from `after`, or "Once marked
 ready, runs before phase 4" when Mark ready would move it up.
+
+### Before a fix item is added
+
+A long-lived stack keeps finding what's known: a failure main fixed after the
+stack started, or one that another fix already has. (Stack sdbqm found #71's
+and #75's failures again, and one draft had a test qr5m5 had, plus one nobody
+did.) So `queue add --fix-of` compares the finding first
+(`queue::checkFollowUp`, src/queuefollowup.cpp), in one bounded look:
+
+- **By failing tests,** never titles, which every fix of a phase inherits.
+  They're the ones given with `--test` (kept as `tests:` in the item), else
+  those the spec names (`DaemonTests::x`, `test_x`, or a camelCase name in a
+  sentence about tests). `A::x` and `B::x` are two tests. With `--test`,
+  another item's test that the spec only mentions isn't what it's for.
+- **With every item in the queue:** loose, in any stack, fixes of fixes,
+  accepted and dropped ones too. A finding that names no test is compared by
+  its whole text, and with open items by the names of code in both (two or
+  more). The item it's a fix of, once started or on the branch, and its
+  finder's own don't count.
+- **With the default branch:** what it has that the finder's branch doesn't.
+  That's the item's branch for a worker or reviewer, else the newest of the
+  stack. An accepted item's commit may be on this branch, on main only, or
+  on neither (on either, a squash merge counts, as in Waiting for the
+  merge). Commits
+  that name a test, or change lines that do, or change a source file the spec
+  names (not a test file: those change all the time) count too.
+
+**What it says, and what to do:**
+
+| Found | It means | What to do |
+|---|---|---|
+| An open item has the test | in the queue already | add nothing, name it in the report |
+| Accepted, on main, not on this branch | fixed upstream, not on the stack | report that the stack needs main brought in, and the test run again |
+| Accepted, on this branch | its fix is here | run it again on the latest commit; still failing is worth adding |
+| Accepted, on neither | waits for its merge | report it as waiting on that |
+| Dropped | you decided against it | say what has changed |
+| A commit on main names the test or changes the file | may be fixed there | read it, test on main if possible |
+
+**An agent's is held, never dropped.** When anything is found, an agent's
+command adds nothing and fails with the list: each item with its spec, where
+it is, and what to do. The agent then adds nothing and says so in its report;
+or adds only the part nothing has (the message names those tests); or runs it
+again with a reason, `--distinct "<why>"` (another problem, or it fails with
+that fix in) or `--uncertain "<why>"` (it can't tell). The reason must name
+every item found, so one added since the agent looked holds it again. With
+its reason it's added as a draft like any other, and the spec ends with
+**Checked before it was added**: the reason, what it was compared with, the
+tests left to other items, and the main commit it was compared with. You see
+that in the drawer, and its worker reads it. What you add yourself is never
+held; `queue add` only says what was found (`checked`).
+
+**Two reports at once:** the comparison with the queue and the adding are one
+step in cortlandd, so the second of two reports of one failure sees the first.
+
+**Bounds, and what it can't see.** At most 8 tests and 8 files are looked up
+in git, 5 commits for each, 15 seconds in all, plus 8 seconds to ask origin
+whether main has moved. It never fetches. When origin's main is past the copy
+here, or can't be asked, or a search didn't finish, the reply and the draft
+say what wasn't checked; that alone never holds a finding. A test named by
+neither spec isn't seen as shared.
+
+Nothing here merges, rebases, drops an item, marks one ready or changes what
+an agent may do: its items are still drafts with the same fields left out.
+`--check` compares and prints JSON without adding.
 
 ## States
 
@@ -1351,7 +1435,9 @@ reviewer can't start, the item is yours as soon as its checks pass.
     (only on a `follow_ups` verdict that's acted on: with any other verdict,
     or one not acted on because the reviewer changed the worktree, they stay
     drafts).
-    `follow_ups` with no fix item added since the review started is refused.
+    `follow_ups` with no fix item added since the review started is refused:
+    when all that's left is known already (Before a fix item is added), the
+    verdict is `accept`, naming what has it.
   - `send_back`, with its feedback to the worker.
   - `needs_you`: only for a change of scope, a product choice, something it
     can't judge, or an interface change it can't see (no screenshots in the
@@ -1722,7 +1808,8 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
 ```
 cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks|merged]
                                                   [--paths file[,folder…]]
-                                                  [--worker CMD] [--ready] [--fix-of q…]
+                                                  [--worker CMD] [--ready]
+                                                  [--fix-of q… [--test T[,T…]] [--distinct WHY | --uncertain WHY] [--check]]
 cortland-ctl queue propose <plan> | --file plan.md   # a plan for you to preview and add (agents' panes too)
 cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worker CMD] [--review-by CMD]
                                 [--review R] [--after-mode accept|checks|merged] [--unsandboxed]   (yours)

@@ -66,6 +66,7 @@ SOURCES += \
     daemonqueue_review.cpp \
     daemonqueue_integration.cpp \
     daemonqueue_audit.cpp \
+    daemonqueue_followup.cpp \
     daemonchecks.cpp \
     daemongate.cpp \
     daemonbaseline.cpp \
@@ -98,6 +99,7 @@ SOURCES += \
     ../../src/queueaudit.cpp \
     ../../src/queuenext.cpp \
     ../../src/queueoverlap.cpp \
+    ../../src/queuefollowup.cpp \
     ../../src/queuecandidate.cpp \
     ../../src/queueexplain.cpp \
     ../../src/textdiff.cpp \
