@@ -69,7 +69,7 @@ Column {
         objectName: "queueNextNote:" + box.unit
         width: parent.width
         visible: text.length > 0
-        text: box.qv.confirmPush && box.qv.confirmPush.stack === box.unit ? box.qv.confirmPush.note : (box.n.note || "")
+        text: box.n.label && box.qv.confirmPush && box.qv.confirmPush.stack === box.unit ? box.qv.confirmPush.note : (box.n.note || "")
         color: box.qv.cBlocked
         wrapMode: Text.WordWrap
         font.pixelSize: box.qv.px(12)

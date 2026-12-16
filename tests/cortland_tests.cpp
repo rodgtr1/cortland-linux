@@ -12154,7 +12154,7 @@ private slots:
     // A long stack title in a narrow panel, beside its dots, count and Mark
     // ready: the title moves to a line of its own instead of drawing over them.
     void queueCompactTrackLongTitleWraps() {
-        for (const int width : {280, 400}) {
+        for (const int width : {220, 280, 400}) {
             QueueHarness h(width);
             QVERIFY(h.view);
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
@@ -12180,14 +12180,18 @@ private slots:
             }
             // Everything stays inside the line.
             QVERIFY(ready->mapToScene(QPointF(ready->width(), 0)).x() <= width + 0.5);
-            // On its own line, the title leaves the dots and count under it,
-            // from the left, clear of Mark ready.
+            // A tight row can put the count beside the dots, beside the
+            // title, or below the dots when the controls need a footer.
             if (title->y() + title->height() <= dot->mapToItem(title->parentItem(), QPointF(0, 0)).y()) {
                 const QRectF d = dot->mapRectToScene(QRectF(0, 0, dot->width(), dot->height()));
                 const QRectF c = count->mapRectToScene(QRectF(0, 0, count->width(), count->height()));
                 const QRectF r = ready->mapRectToScene(QRectF(0, 0, ready->width(), ready->height()));
                 QVERIFY2(d.left() < t.left() + 30, qPrintable(QString("dots start at %1, title at %2").arg(d.left()).arg(t.left())));
-                QVERIFY(c.left() > d.right());
+                QVERIFY2(c.left() > d.right() || c.top() > d.bottom(),
+                         qPrintable(QString("count must follow the dots or sit below them at width %1").arg(width)));
+                QVERIFY(!d.intersects(r));
+                QVERIFY(c.left() >= 0 && c.right() <= width + 0.5);
+                QVERIFY(c.height() > 0 && c.width() > 0);
                 QVERIFY2(!c.intersects(r), qPrintable(QString("count overlaps Mark ready at width %1").arg(width)));
             }
         }

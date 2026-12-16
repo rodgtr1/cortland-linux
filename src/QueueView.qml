@@ -260,13 +260,14 @@ Rectangle {
         const id = selected
         if (!id) return
         qm.request({ action: "queue_show", id: id }, (ok, res) => {
-            if (id === view.selected && ok) view.detail = res.item || ({})
+            if (id === view.selected && ok) { view.detail = res.item || ({}); view.settlePreview() }
         })
     }
     Connections {
         target: qm
         function onChanged() {
             view.settlePrProblems()
+            view.settlePreview()
             if (view.selected && view.sel === null && qm.loaded) view.closeDrawer()
             else view.loadDetail()
         }
@@ -358,6 +359,14 @@ Rectangle {
         for (const n of needs)
             if (prProblems[n.id] && !prWork[n.id] && n.next && (n.next.action === "view_pr" || n.next.action === "publishing"))
                 setPrProblem(n.id, "")
+    }
+    // A preview is over once its unit is held by a fix or another commit is
+    // accepted: what it showed isn't what a push would do.
+    function settlePreview() {
+        if (!confirmPush) return
+        const held = needs.some(n => n.id === confirmPush.stack && n.role === "stack_held")
+        const n = nextOf(confirmPush.stack)
+        if (held || (n && n.expect_commit && n.expect_commit !== confirmPush.expect.expect_commit)) confirmPush = null
     }
     // The unit's next step as shown now: its card's, else the drawer's.
     function nextOf(unit) {
@@ -1774,17 +1783,22 @@ Rectangle {
                                         font.pixelSize: view.px(12)
                                     }
                                     // Open PR used already: its PR, a tap opens it.
-                                    Text {
-                                        objectName: "queueStackPrOpened:" + card.n.id
+                                    Item {  // a Tap right on a Text in a Flickable never fires
                                         width: parent.width
-                                        visible: text.length > 0 && !card.n.next
-                                        text: view.prOpenedText(parent.r)
-                                        color: parent.r.pr_current ? view.cDone : view.cBlocked
-                                        wrapMode: Text.WordWrap
-                                        font.pixelSize: view.px(12)
-                                        font.weight: Font.Medium
+                                        height: prOpened.implicitHeight
+                                        visible: prOpened.text.length > 0 && !card.n.next
+                                        Text {
+                                            id: prOpened
+                                            objectName: "queueStackPrOpened:" + card.n.id
+                                            width: parent.width
+                                            text: view.prOpenedText(card.n.ready)
+                                            color: (card.n.ready || {}).pr_current ? view.cDone : view.cBlocked
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: view.px(12)
+                                            font.weight: Font.Medium
+                                        }
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                        Tap { onTapped: Qt.openUrlExternally(parent.parent.r.pr_url) }
+                                        Tap { onTapped: Qt.openUrlExternally(card.n.ready.pr_url) }
                                     }
                                     // Where its accepted work stands, from the integration
                                     // view: the PR (a tap opens it), the headline, why,
@@ -1863,10 +1877,11 @@ Rectangle {
                                         }
                                     }
                                 }
-                                // Stack not ready: every phase accepted, held by draft
-                                // fixes nobody marked ready. Its phases, PR and evidence
-                                // show; each draft has its id, why it holds the stack,
-                                // and Mark ready or Drop (a second click drops it).
+                                // Stack not ready (or a loose item, Not ready for PR):
+                                // all accepted, but held by draft fixes nobody marked
+                                // ready. Its phases, PR and evidence show; each draft
+                                // has its id, why it holds it, and Mark ready or Drop
+                                // (a second click drops it).
                                 // Nothing here publishes.
                                 Column {
                                     id: heldCol
@@ -1885,16 +1900,23 @@ Rectangle {
                                         wrapMode: Text.WordWrap
                                         font.pixelSize: view.px(12)
                                     }
-                                    Text {
-                                        objectName: "queueStackHeldPr:" + card.n.id
+                                    Item {  // a Tap right on a Text in a Flickable never fires
                                         width: parent.width
+                                        height: heldPr.implicitHeight
                                         visible: !!heldCol.h.pr_url
-                                        text: qsTr("%1 is open, unchanged until then")
-                                              .arg(heldCol.h.pr_number ? qsTr("PR #%1").arg(heldCol.h.pr_number) : qsTr("Its PR"))
-                                        color: view.cSub
-                                        wrapMode: Text.WordWrap
-                                        font.pixelSize: view.px(12)
-                                        font.weight: Font.Medium
+                                        Text {
+                                            id: heldPr
+                                            objectName: "queueStackHeldPr:" + card.n.id
+                                            width: parent.width
+                                            text: (card.n.pr_state === "MERGED" ? qsTr("%1 was merged")
+                                                   : card.n.pr_state === "CLOSED" ? qsTr("%1 was closed")
+                                                   : qsTr("%1 is open, unchanged until then"))
+                                                  .arg(heldCol.h.pr_number ? qsTr("PR #%1").arg(heldCol.h.pr_number) : qsTr("Its PR"))
+                                            color: view.cSub
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: view.px(12)
+                                            font.weight: Font.Medium
+                                        }
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                                         Tap { onTapped: Qt.openUrlExternally(heldCol.h.pr_url) }
                                     }
@@ -1919,16 +1941,21 @@ Rectangle {
                                             width: parent.width
                                             spacing: view.px(4)
                                             topPadding: view.px(4)
-                                            Text {
-                                                objectName: "queueStackHeldTitle:" + draftRow.modelData.id
+                                            Item {  // a Tap right on a Text in a Flickable never fires
                                                 width: parent.width
-                                                // Its id, then what it fixes ("Fix: …" once).
-                                                text: draftRow.modelData.id + " · " + view.fixHeading(draftRow.modelData)
-                                                textFormat: Text.PlainText
-                                                color: view.cNeeds
-                                                wrapMode: Text.WordWrap
-                                                font.pixelSize: view.px(12)
-                                                font.weight: Font.Medium
+                                                height: heldTitle.implicitHeight
+                                                Text {
+                                                    id: heldTitle
+                                                    objectName: "queueStackHeldTitle:" + draftRow.modelData.id
+                                                    width: parent.width
+                                                    // Its id, then what it fixes ("Fix: …" once).
+                                                    text: draftRow.modelData.id + " · " + view.fixHeading(draftRow.modelData)
+                                                    textFormat: Text.PlainText
+                                                    color: view.cNeeds
+                                                    wrapMode: Text.WordWrap
+                                                    font.pixelSize: view.px(12)
+                                                    font.weight: Font.Medium
+                                                }
                                                 HoverHandler { cursorShape: Qt.PointingHandCursor }
                                                 Tap { onTapped: view.select(draftRow.modelData.id) }
                                             }
@@ -2031,7 +2058,7 @@ Rectangle {
                                     QueueButton {
                                         objectName: "queueStackPushAnyway:" + card.n.id
                                         qv: view
-                                        visible: !!view.confirmPush && view.confirmPush.stack === card.n.id
+                                        visible: card.n.role === "stack_ready" && !!view.confirmPush && view.confirmPush.stack === card.n.id
                                         enabled: !view.prBusy(card.n.id)
                                         text: view.prLabel(card.n.id, qsTr("Push to PR")); primary: true; size: 32
                                         onClicked: view.openStackPr(card.n.id, view.confirmPush.expect, true)
@@ -2039,7 +2066,7 @@ Rectangle {
                                     QueueButton {
                                         objectName: "queueStackPushCancel:" + card.n.id
                                         qv: view
-                                        visible: !!view.confirmPush && view.confirmPush.stack === card.n.id
+                                        visible: card.n.role === "stack_ready" && !!view.confirmPush && view.confirmPush.stack === card.n.id
                                         enabled: !view.prBusy(card.n.id)
                                         text: qsTr("Cancel"); size: 32
                                         onClicked: view.confirmPush = null

@@ -340,6 +340,15 @@ QJsonObject queueRequest(QStringList args) {
                 r["done_when"] = value();
             } else if (a == "--fix-of") {
                 r["fix_of"] = value();
+            } else if (a == "--test") {
+                // One, or several with commas, as --paths; given again, more.
+                QJsonArray tests = r.value("tests").toArray();
+                for (const QString& t : value().split(',', Qt::SkipEmptyParts)) tests << t.trimmed();
+                r["tests"] = tests;
+            } else if (a == "--distinct" || a == "--uncertain") {
+                r[a.mid(2)] = value();
+            } else if (a == "--check") {
+                r["check"] = true;
             } else if (a == "--ready") {
                 r["ready"] = true;
             } else if (a.startsWith("--")) {
@@ -911,13 +920,19 @@ QJsonObject makeRequest(const QStringList& args) {
   task status [task] | task note <task> <text> | task accept <worker> [message]
   task close <worker> [--force] | task done <task> [--summary text] [--force]
   queue add <spec | -> | --file spec.md [--title t] [--after q…[,q…]] [--after-mode accept|checks|merged]
-            [--paths file[,folder…]] [--worker command] [--done-when text] [--ready] [--fix-of q…]
+            [--paths file[,folder…]] [--worker command] [--done-when text] [--ready]
+            [--fix-of q… [--test name[,name…]] [--distinct why | --uncertain why] [--check]]
                       add an item (experimental, [queue] enabled) to this repository's queue as a
                       draft (--ready: ready to start; never from an agent's pane); a --file with
                       stack: true and one "## " section per phase adds a stack;
                       --after-mode: start once what it's after is accepted (the default), has passed
                       its checks, or is merged: the default branch has its accepted commit;
-                      --paths: what it plans to change, from the repository's top folder (queue overlap)
+                      --paths: what it plans to change, from the repository's top folder (queue overlap);
+                      --fix-of: a fix for that item, first compared with the queue's items and the default
+                      branch by its failing tests (--test; else those its spec names). One an agent adds that
+                      may be known already isn't added: it prints what has it, and what to do. --distinct:
+                      why it's another problem; --uncertain: why you can't tell; each names the items found,
+                      and is kept in the draft. --check: compare only, as JSON; adds nothing
   queue propose <plan | -> | --file plan.md
                       propose a plan (one item, or stack: true) for the person to preview in the queue
                       panel: they choose workers, reviewers and how hands-off, then Add it; prints its id

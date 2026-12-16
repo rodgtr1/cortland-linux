@@ -616,6 +616,11 @@ private:
     };
     QJsonObject queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped = false,
                          const QString& adder = {}, bool restricted = false, const QueueAddAs& as = {});
+    // A fix item (docs/queue.md, "Before a fix item is added"): compared with
+    // what the queue and the default branch have, then queueAdd. An agent's
+    // that may be known already is refused until it says why it isn't.
+    void queueAddFix(IpcConnection* conn, const QJsonObject& r, const QString& root, bool agent, const QString& adder,
+                     bool restricted);
     // Proposed plans (docs/queue.md, "Proposed plans"): queue_propose from an
     // agent's pane, and the person's Add, Change and Discard from the panel.
     void queueProposal(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root,
@@ -662,7 +667,7 @@ private:
     // A loose item's Ready for PR card, likewise: the items as they stood
     // before an accept or drop of it or any fix in its chain (a fix of a fix
     // included), then the needs event {kind: "loose_ready", …} once the card
-    // is ready at a branch and commit it wasn't before and isn't dismissed:
+    // is ready (no fix of it open, a draft included) at a branch and commit it wasn't before and isn't dismissed:
     // Open PR, or Push to PR when its PR lacks that commit. `item` is any
     // item of the chain; nothing for one in a stack.
     void queueLooseReadyCheck(const QString& root, const QString& item, const QList<queue::Item>& before);
