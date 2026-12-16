@@ -359,7 +359,8 @@ Left out: pairs where one is after the other, directly or through others
 (that order is yours, so a stack's phases aren't compared with each other);
 dropped items; and accepted work that's merged (as the integration view has
 it, squash merges included), or whose branch is deleted and on no open PR.
-Two fixes of one loose item have no order between them, so they are compared.
+Fixes of one loose item run one after the other too. Two of them are compared
+only while nothing orders them, as a draft and the fix marked ready ahead of it.
 
 **Not known is said.** An item with no planned paths that hasn't started, one
 at work without them (more may come), and one whose changes git couldn't read
@@ -918,8 +919,10 @@ is, fix on top.**
      becomes `blocked`, and you answer "fix it in your branch" or "wait".
    - The bug doesn't block it: it runs `cortland-ctl queue add --fix-of <id>`
      and carries on. That creates a draft fix item at the end of the item's
-     stack, after its last item. With no stack the fix stands alone, after
-     the item it fixes, so it builds on that item's branch.
+     stack, after its last item that isn't dropped. With no stack it goes
+     after the newest fix of that item that isn't dropped (a fix of a fix
+     counts), or after the item itself when it's the first, so it builds on
+     the newest branch.
      It's compared with what's known first (Before a fix item is added,
      below).
 3. **You find it after phase 1 was accepted and phase 2 is built on it.**
@@ -937,7 +940,14 @@ top of it. With phases 1 to 4 and a fix for phase 1: if nothing after
 phase 1 has started, it goes before phase 2. If phase 3 found it and 1 to 3
 have started, it goes before phase 4, built on phase 3's branch. If
 everything has started, it stays at the end. Fixes already moved up keep
-their place, so a second fix for phase 1 runs after the first. On the
+their place, so a second fix for phase 1 runs after the first. A fix never
+moves ahead of one that's done or started, even with an unstarted item before
+that one: it starts from the newest accepted fix, not from the phase as it
+was before it. A loose item's fix marked ready goes after the newest of the
+item's other fixes that's ready, started or done; a draft it passes over goes
+after it when marked ready in turn. Dropped fixes are skipped. If the fix a
+ready one waits on is dropped later, move it to draft and mark it ready again.
+On the
 track a fix still hangs off what it fixes; its tooltip says what it runs
 before, and the panel says where it went when it moves. A draft fix says
 when it runs on a line of its own, as its place under its parent doesn't:

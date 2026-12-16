@@ -1358,7 +1358,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             done << it.id;
         }
         // Fixes just marked ready move up their stack, in front of the first
-        // item that hasn't started (queue::placeFix), so they run next. All of
+        // item that hasn't started (queue::placeFix), so they run next; a loose
+        // one goes after the newest fix in line (queue::chainLooseFix). All of
         // it is worked out before anything is saved, over the queue as it is,
         // with the items the runner is starting counted as started.
         QList<queue::Item> all = queue::loadItems(qdir);
@@ -1376,7 +1377,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         QStringList rewired, fixes;
         QJsonArray moved;
         for (const queue::Item& m : marked) {
-            if (m.fixOf.isEmpty() || m.stack.isEmpty()) continue;
+            if (m.fixOf.isEmpty()) continue;
+            if (m.stack.isEmpty()) {
+                for (queue::Item& x : all)
+                    if (x.id == m.id) queue::chainLooseFix(x, all);
+                continue;
+            }
             if (!stacks.contains(m.stack)) {
                 const auto st = queue::loadStack(qdir, m.stack);
                 if (!st) continue;
@@ -2213,17 +2219,9 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
             stack = queue::loadStack(qdir, owner->stack, &why);
             if (!stack) return qFail(why);
         }
-        queue::addFix(*owner, it, stack ? &*stack : nullptr);
-        // After the stack's last item that isn't dropped: one after a dropped
-        // item would never start.
-        if (stack)
-            for (qsizetype i = stack->items.size() - 1; i >= 0; --i) {
-                const QString& prev = stack->items.at(i);
-                if (prev == it.id) continue;
-                if (const auto p = queue::loadItem(qdir, prev); !p || p->state == queue::State::Dropped) continue;
-                it.after = {prev};
-                break;
-            }
+        const QList<queue::Item> all = queue::loadItems(qdir);
+        queue::addFix(*owner, it, stack ? &*stack : nullptr, all);
+        if (wantReady) queue::chainLooseFix(it, all);
         if (!r.contains(QStringLiteral("title"))) it.title = QStringLiteral("Fix: %1").arg(owner->title);
     }
     // A fix item is its owner's lead's, whoever adds it (its worker, its reviewer).

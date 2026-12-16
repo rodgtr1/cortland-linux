@@ -12391,6 +12391,98 @@ private slots:
         qInfo("queueUnreadyAgainstALaunch: held %d, refused %d", held, refused);
     }
 
+    // mandolin-trainer: qwkdj (on qyrtt) has an accepted fix, qag8e. Its second
+    // fix, added and marked ready as the person does, starts from qag8e's
+    // commit, in a stack and loose; a dropped fix between them is skipped.
+    void queueSecondFixStartsFromTheAcceptedOne_data() {
+        QTest::addColumn<bool>("stacked");
+        QTest::addColumn<bool>("legacy");
+        QTest::newRow("stack") << true << false;
+        QTest::newRow("loose") << false << false;
+        QTest::newRow("stack, draft after the parent") << true << true;
+        QTest::newRow("loose, draft after the parent") << false << true;
+    }
+    void queueSecondFixStartsFromTheAcceptedOne() {
+        QFETCH(bool, stacked);
+        QFETCH(bool, legacy);
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto ipc = [&](const char* action, QJsonObject o) {
+            o[QStringLiteral("action")] = QLatin1String(action);
+            o[QStringLiteral("cwd")] = q.root;
+            return q.rig.ipc(o);
+        };
+        auto addFix = [&](const QString& of) {
+            return ipc("queue_add", {{QStringLiteral("text"), QStringLiteral("Fix it.")}, {QStringLiteral("fix_of"), of},
+                                     {QStringLiteral("done_when"), QStringLiteral("It is fixed.")}})
+                .value(QStringLiteral("result")).toObject();
+        };
+        // Each accepted at a commit of its own, on the one before.
+        auto accept = [&](const QString& id, const QString& on) {
+            queue::Item it = queue::loadItem(q.qdir, id).value_or(queue::Item{});
+            it.id = id;
+            if (it.title.isEmpty()) it.title = id;
+            it.state = queue::State::Done;
+            it.branch = QStringLiteral("queue/") + id;
+            const QString tree = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), on + QStringLiteral("^{tree}")})).trimmed();
+            it.acceptedCommit =
+                QString::fromUtf8(q.rig.git({QStringLiteral("-c"), QStringLiteral("user.name=T"), QStringLiteral("-c"),
+                                             QStringLiteral("user.email=t@example.com"), QStringLiteral("commit-tree"), tree,
+                                             QStringLiteral("-p"), on, QStringLiteral("-m"), id})).trimmed();
+            q.rig.git({QStringLiteral("branch"), it.branch, it.acceptedCommit});
+            return queue::saveItem(q.qdir, it) ? it.acceptedCommit : QString();
+        };
+        const QString parent = QStringLiteral("qwkdj"), first = QStringLiteral("qag8e");
+        QVERIFY(!accept(QStringLiteral("qyrtt"), QStringLiteral("HEAD")).isEmpty());
+        QVERIFY(!accept(parent, QStringLiteral("queue/qyrtt")).isEmpty());
+        {
+            queue::Stack st;
+            st.id = QStringLiteral("s9qd2");
+            st.title = QStringLiteral("Stack");
+            st.items = QStringList{QStringLiteral("qyrtt"), parent, first};
+            queue::Item it = *queue::loadItem(q.qdir, parent);
+            it.after = QStringList{QStringLiteral("qyrtt")};
+            it.fixes = QStringList{first};
+            if (stacked) it.stack = st.id;
+            QVERIFY(queue::saveItem(q.qdir, it));
+            queue::Item fix;
+            fix.id = first;
+            fix.fixOf = parent;
+            fix.after = QStringList{parent};
+            if (stacked) {
+                fix.stack = st.id;
+                queue::Item top = *queue::loadItem(q.qdir, QStringLiteral("qyrtt"));
+                top.stack = st.id;
+                QVERIFY(queue::saveItem(q.qdir, top));
+                QVERIFY(queue::createStack(q.qdir, st));
+            }
+            QVERIFY(queue::saveItem(q.qdir, fix));
+        }
+        const QString accepted = accept(first, QStringLiteral("queue/qwkdj"));
+        QVERIFY(!accepted.isEmpty());
+
+        const QString dropped = addFix(parent).value(QStringLiteral("id")).toString();
+        QVERIFY(ipc("queue_drop", {{QStringLiteral("id"), dropped}}).value(QStringLiteral("ok")).toBool());
+        const QJsonObject added = addFix(parent);
+        const QString second = added.value(QStringLiteral("id")).toString();
+        QVERIFY(!second.isEmpty());
+        QCOMPARE(added.value(QStringLiteral("after")).toArray(), QJsonArray{first});
+        if (legacy) {  // as the queue wrote it before
+            queue::Item it = *queue::loadItem(q.qdir, second);
+            it.after = QStringList{parent};
+            QVERIFY(queue::saveItem(q.qdir, it));
+        }
+        QVERIFY(ipc("queue_ready", {{QStringLiteral("id"), second}}).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadItem(q.qdir, second)->after, QStringList{first});
+        QCOMPARE(queue::loadItem(q.qdir, second)->fixOf, parent);
+
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(second).isEmpty(), 15000);
+        QCOMPARE(queue::loadItem(q.qdir, second)->base, QStringLiteral("queue/qag8e"));
+        QCOMPARE(queue::loadItem(q.qdir, second)->baseCommit, accepted);
+    }
+
     // Marking a fix ready moves it up its stack, in front of the first item
     // after its phase that hasn't started; the reply says where it went.
     void queueReadyFixMovesUp() {
