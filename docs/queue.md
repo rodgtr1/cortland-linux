@@ -870,8 +870,9 @@ did.) So `queue add --fix-of` compares the finding first
   finder's own don't count.
 - **With the default branch:** what it has that the finder's branch doesn't.
   That's the item's branch for a worker or reviewer, else the newest of the
-  stack. An accepted item's commit may be on this branch, on main only
-  (squash merges count, as in Waiting for the merge), or on neither. Commits
+  stack. An accepted item's commit may be on this branch, on main only, or
+  on neither (on either, a squash merge counts, as in Waiting for the
+  merge). Commits
   that name a test, or change lines that do, or change a source file the spec
   names (not a test file: those change all the time) count too.
 

@@ -15628,6 +15628,84 @@ private slots:
         }
     }
 
+    // A fix squash-merged into main leaves no ancestry: it's on the finder's
+    // branch once that has the commit that merged it, main's newest or not.
+    void queueAddFixFindsASquashedFixOnTheBranch() {
+        QueueTabRig q;
+        wire(q.rig);
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"), "#!/bin/sh\n[ \"$1 $2\" = 'pr view' ] && cat \"$(dirname \"$0\")/pr7.json\"\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        QVERIFY(q.ready(""));
+
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        auto commitOn = [&](const QStringList& parents, const QString& msg) {
+            QStringList args{QStringLiteral("commit-tree"), sha(QStringLiteral("main^{tree}"))};
+            for (const QString& p : parents) args << QStringLiteral("-p") << p;
+            return QString::fromUtf8(q.rig.git(args << QStringLiteral("-m") << msg)).trimmed();
+        };
+        auto done = [&](const QString& id, const QString& commit, const QString& spec, const QString& prUrl = {}) {
+            q.rig.git({QStringLiteral("branch"), QStringLiteral("queue/") + id, commit});
+            queue::Item it;
+            it.id = id;
+            it.title = id;
+            it.body = spec + QLatin1Char('\n');
+            it.state = queue::State::Done;
+            it.branch = QStringLiteral("queue/") + id;
+            it.base = QStringLiteral("main");
+            it.acceptedCommit = commit;
+            it.prUrl = prUrl;
+            return queue::saveItem(q.qdir, it);
+        };
+
+        // The fix, accepted on its branch; its PR squashed; main moved on.
+        const QString m0 = sha(QStringLiteral("main"));
+        const QString fix = commitOn({m0}, QStringLiteral("the fix"));
+        const QString squash = commitOn({m0}, QStringLiteral("the fix (#7)"));
+        const QString newest = commitOn({squash}, QStringLiteral("more"));
+        q.rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/main"), newest});
+        const QString url = QStringLiteral("https://github.com/o/r/pull/7");
+        q.rig.write(QStringLiteral("bin/pr7.json"),
+                    QJsonDocument(QJsonObject{{QStringLiteral("url"), url}, {QStringLiteral("number"), 7},
+                                              {QStringLiteral("state"), QStringLiteral("MERGED")}, {QStringLiteral("headRefOid"), fix},
+                                              {QStringLiteral("baseRefName"), QStringLiteral("main")},
+                                              {QStringLiteral("mergeCommit"), QJsonObject{{QStringLiteral("oid"), squash}}}})
+                        .toJson());
+        QVERIFY(done(QStringLiteral("qsqsh"), fix, QStringLiteral("DaemonTests::squashedRace fails."), url));
+        // Who finds it again: on a branch from before the merge, one with the
+        // merge but not main's newest, and one with all of main.
+        QVERIFY(done(QStringLiteral("qolda"), commitOn({m0}, QStringLiteral("old")), QStringLiteral("Old work.")));
+        QVERIFY(done(QStringLiteral("qmida"), commitOn({m0, squash}, QStringLiteral("has the merge")), QStringLiteral("Middle work.")));
+        QVERIFY(done(QStringLiteral("qnewa"), commitOn({m0, newest}, QStringLiteral("has main")), QStringLiteral("New work.")));
+
+        // GitHub's answer about the PR, as the panel gets it.
+        const QJsonObject looked = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root},
+                                              {QStringLiteral("refresh"), true}});
+        QVERIFY2(looked.value(QStringLiteral("ok")).toBool(), QJsonDocument(looked).toJson().constData());
+        auto where = [&](const QString& fixOf) {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")}, {QStringLiteral("cwd"), q.root},
+                                               {QStringLiteral("fix_of"), fixOf}, {QStringLiteral("check"), true},
+                                               {QStringLiteral("text"), QStringLiteral("DaemonTests::squashedRace fails again.")}});
+            return res.value(QStringLiteral("result")).toObject();
+        };
+        auto expect = [&](const QString& fixOf, const QString& in) {
+            const QJsonObject res = where(fixOf);
+            const QJsonArray related = res.value(QStringLiteral("related")).toArray();
+            return related.size() == 1 && related[0][QStringLiteral("id")].toString() == QLatin1String("qsqsh") &&
+                           related[0][QStringLiteral("where")].toString() == in
+                       ? QByteArray()
+                       : QJsonDocument(res).toJson();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(expect(QStringLiteral("qolda"), QStringLiteral("target")), QByteArray(), 15000);
+        QCOMPARE(expect(QStringLiteral("qmida"), QStringLiteral("branch")), QByteArray());
+        QCOMPARE(expect(QStringLiteral("qnewa"), QStringLiteral("branch")), QByteArray());
+        const QString told = where(QStringLiteral("qnewa")).value(QStringLiteral("message")).toString();
+        QVERIFY2(told.contains(QStringLiteral("- qsqsh (accepted, and on this branch)")), qPrintable(told));
+    }
+
     // Overlapping work (docs/queue.md) through the runner and git: two
     // independent items planning one file run together, so does a fix added
     // late to one of them, and each is told of the other, by plan and then by

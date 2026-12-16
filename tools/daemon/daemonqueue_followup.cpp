@@ -90,8 +90,11 @@ queue::FollowUpFacts followUpFacts(const QString& root, const queue::FollowUp& f
     const QString head = f.branch.isEmpty() ? QString() : branchCommit(root, QStringLiteral("refs/heads/") + f.branch);
     if (head.isEmpty()) f.unchecked << QStringLiteral("which fixes the branch it was found on has (no such branch here yet)");
 
-    // Where each accepted item's work that may be about this is.
+    // Where each accepted item's work that may be about this is. A squash or
+    // rebase merge leaves no ancestry, so the finder's branch is asked the
+    // same as the default one: whether it has the commit that merged the PR.
     const queue::Landed landed = landedCheck(root, items, def, f.targetCommit, cache, false, nullptr);
+    const queue::Landed landedHere = landedCheck(root, items, def, head, cache, false, nullptr);
     int looked = 0;
     for (const queue::Item& it : items) {
         if (it.state != queue::State::Done) continue;
@@ -103,7 +106,7 @@ queue::FollowUpFacts followUpFacts(const QString& root, const queue::FollowUp& f
         const QString commit = it.acceptedCommit.isEmpty() ? branchCommit(root, QStringLiteral("refs/heads/") + it.branch) : it.acceptedCommit;
         if (commit.isEmpty()) continue;
         const int here = head.isEmpty() ? -1 : contains(commit, head);
-        if (here == 0) f.fixedIn.insert(it.id, queue::FixedIn::Branch);
+        if (here == 0 || (!head.isEmpty() && landedHere(it).landed)) f.fixedIn.insert(it.id, queue::FixedIn::Branch);
         else if (!f.targetCommit.isEmpty() && landed(it).landed) f.fixedIn.insert(it.id, queue::FixedIn::Target);
         else if (here == 1 && !f.targetCommit.isEmpty()) f.fixedIn.insert(it.id, queue::FixedIn::Elsewhere);
     }
