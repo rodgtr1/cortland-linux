@@ -1689,6 +1689,16 @@ QString taskRequest(const Item& it, const QList<Handoff>& deps) {
     return out;
 }
 
+// A fix item's brief says what it's a fix of, so its agent can hold a new
+// finding against the original task and not only against the last fix.
+static QString fixOrigin(const Item& it) {
+    if (it.fixOf.isEmpty()) return {};
+    return QStringLiteral(
+               "This item is itself a fix of %1. Read the original task with cortland-ctl queue show %1 (its "
+               "\"spec\"; if it has a \"fix_of\" too, follow that back to the first item).\n")
+        .arg(it.fixOf);
+}
+
 QString workerPart(const Item& it, const QString& evidence) {
     QString part = QStringLiteral("Do queue item %1, as the request above describes, in this worktree").arg(it.id);
     if (!it.branch.isEmpty()) part += QStringLiteral(" (branch %1").arg(it.branch);
@@ -1705,18 +1715,24 @@ QString workerPart(const Item& it, const QString& evidence) {
                            "Commits are the person's: Cortland gives git their name and email. If a commit fails "
                            "because git doesn't know who you are, ask (cortland-ctl ask); never set an identity "
                            "yourself (no git config user.*, no --author, no -c user.*).\n"
-                           "A bug outside your item that blocks you: ask. One that doesn't: add a fix item for the "
+                           "A bug outside your item that blocks you: ask. One that doesn't: first compare it with "
+                           "the original task's goal. If this branch or stack broke something that worked, or "
+                           "misses what its spec asks for, add a fix item for the "
                            "person, cortland-ctl queue add --fix-of <id of the item whose work has the bug, such as one "
                            "in the handoff> --test <each failing test> \"<what's wrong, where, how to tell it's "
                            "fixed>\" (it waits as a draft), say so in your report, and carry on with your own item. "
                            "It's compared with the queue and the default branch first: if it isn't added because it "
                            "may be known, compare the failing tests and causes, not titles, then do as it says. "
+                           "Write the fix in plain English, with no labels or code phrases. If the bug is an edge "
+                           "case that was there before, or a cleanup beside the goal, don't add a fix item: note it briefly in "
+                           "your report, so the person can decide whether to queue it separately. "
                            "Never leave a finding out of your report.\n"
                            "Long or background commands: run them under timeout (timeout 10m <command>). Give any "
                            "polling or wait loop a deadline, and make it print why it stopped. Before you report, "
                            "stop every background process you started. Don't end your turn to wait on something you "
                            "can't see making progress: a turn that ends without a report is noticed, you're "
                            "reminded once, and then the item goes to the person.");
+    if (const QString origin = fixOrigin(it); !origin.isEmpty()) part += QLatin1Char('\n') + origin.trimmed();
     if (!evidence.isEmpty())
         part += QStringLiteral("\nEvidence: save screenshots, recordings and other evidence of your work in %1 (not a "
                                "scratch folder, which is gone by review) and cite each in your report by that path. "
@@ -2398,18 +2414,27 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
                                "read it, not change it). For a change to the interface, look at them: they're how you "
                                "see it.\n")
                     .arg(evidence);
+    part += fixOrigin(it);
     part += QStringLiteral(
         "Don't change anything: no edits, commits, checkouts, merges or pushes. You may run read-only "
         "commands and the tests, leaving no new files. Cortland records the branch and the worktree as your "
         "review starts: if either has changed when you give your verdict, it isn't acted on and goes to the "
         "person.\n"
+        "Keep the bar high for real bugs: always flag a regression this change introduced, or a requirement of the "
+        "spec it misses, however many fixes came before.\n"
+        "Before you add a fix item, check for drift, above all when this item is itself a fix or the stack already "
+        "has follow-ups: pause and compare what you found with the original task's intent. If it's an edge case "
+        "that was there before this work, or a cleanup beside the original goal, don't chain another fix onto the "
+        "stack, where it holds up the PR. It's no reason to send the work back either: if nothing else is left, "
+        "give accept. Note it briefly in the sign-off, so the person can decide whether to queue it separately.\n"
         "Give exactly one verdict, with cortland-ctl queue verdict %1 <verdict> \"<text>\":\n"
         "- accept: it does what the spec asks. The text is a short sign-off: what you checked and why it passes.\n"
-        "- follow_ups: it passes, but something is left. First add each as a fix item, cortland-ctl queue add "
-        "--fix-of %1 --test <each failing test> \"<what's left, where, how to tell it's fixed>\", then give "
+        "- follow_ups: it passes, but something the original task needs is left. First add each as a fix item, "
+        "cortland-ctl queue add --fix-of %1 --test <each failing test> \"<what's left, where, how to tell it's fixed>\", then give "
         "follow_ups with a sign-off that names them. It's compared with the queue and the default branch first: "
         "if it isn't added because it may be known, compare the failing tests and causes, not titles, then do as "
-        "it says. When all that's left is known already, give accept, naming what has it.\n"
+        "it says. Write each in plain English: what goes wrong, and when. No labels or code phrases. "
+        "When all that's left is known already, give accept, naming what has it.\n"
         "- send_back: it doesn't do what the spec asks yet. The text is your feedback to the worker: what's "
         "wrong, where, and what done looks like.\n"
         "- needs_you: only for what isn't yours to decide or judge: a change of scope, a product choice, "
