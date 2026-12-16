@@ -364,6 +364,7 @@ struct RunnerState {
 QString runnerPath(const QString& dir);
 // Off when there's no file, or it can't be read; never on while `paused`.
 RunnerState loadRunner(const QString& dir);
+// Writes only a change: the folder is watched, and each write refreshes the panels.
 bool saveRunner(const QString& dir, const RunnerState& state, QString* error = nullptr);
 
 // The repositories whose runner the person started, each with the cortlandd

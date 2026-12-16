@@ -12304,7 +12304,7 @@ private slots:
                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
         QCOMPARE(shown.value(QStringLiteral("state")).toString(), QStringLiteral("draft"));
         QCOMPARE(queue::renderItem(*queue::loadItem(q.qdir, fix.id)), fixFile);
-        QVERIFY(!q.status().value(QStringLiteral("running")).toBool());  // as any restart leaves it
+        QVERIFY(q.status().value(QStringLiteral("running")).toBool());  // as it was before the restart
     }
 
     // Move to draft against a launch: cortlandd decides on its event loop,

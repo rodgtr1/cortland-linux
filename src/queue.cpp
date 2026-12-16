@@ -711,6 +711,7 @@ RunnerState loadRunner(const QString& dir) {
 }
 
 bool saveRunner(const QString& dir, const RunnerState& state, QString* error) {
+    if (const RunnerState was = loadRunner(dir); was.on == state.on && was.paused == state.paused) return true;
     QJsonObject o{{QStringLiteral("on"), state.on}};
     if (!state.paused.isEmpty()) o[QStringLiteral("paused")] = state.paused;
     return taskboard::save(runnerPath(dir), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Indented)), error);

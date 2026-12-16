@@ -2475,6 +2475,8 @@ private slots:
             f.write(text);
         };
         QVERIFY(!loadRunner(dir).on);  // none yet
+        QVERIFY(saveRunner(dir, {}));  // off already: nothing to write
+        QVERIFY(!QFileInfo::exists(runnerPath(dir)));
         QVERIFY(saveRunner(dir, {true, {}}));
         QVERIFY(loadRunner(dir).on && loadRunner(dir).paused.isEmpty());
         QVERIFY(saveRunner(dir, {false, QStringLiteral("a \"limit\"")}));
