@@ -111,6 +111,7 @@ SOURCES += \
     ../src/queue.cpp \
     ../src/queuenext.cpp \
     ../src/queueoverlap.cpp \
+    ../src/queuefollowup.cpp \
     ../src/queuecandidate.cpp \
     ../src/queueexplain.cpp \
     ../src/textdiff.cpp \
@@ -129,6 +130,7 @@ SOURCES += \
     ../tools/daemon/daemonqueue_runner.cpp \
     ../tools/daemon/daemonqueue_review.cpp \
     ../tools/daemon/daemonqueue_integration.cpp \
+    ../tools/daemon/daemonqueue_followup.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemongate.cpp \
     ../tools/daemon/daemonbaseline.cpp \
