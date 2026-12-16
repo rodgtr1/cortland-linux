@@ -13,8 +13,9 @@ import Cortland
 // items' row, and the detail drawer sliding in on the right. Narrow (the
 // sidebar, whose title bar names the repository and opens this full width):
 // the runner and + Add in one row, then the same, with each stack on one line
-// (title, dots, n/m) and the drawer over the panel. Drag a track (or a loose
-// item) to reorder what starts first.
+// (title, a dot per phase, n/m), an item's fixes as one line ("2 fixes open")
+// that opens it in the drawer, which lists them, and the drawer over the
+// panel. Drag a track (or a loose item) to reorder what starts first.
 //
 // Empty and first-item states (docs/design/queue-empty-states-mock.html): an
 // empty queue is one calm message with + Add item, and no runner or counts;
@@ -502,8 +503,7 @@ Rectangle {
     function prOpenedText(r) {
         if (!r || !r.pr_url) return ""
         const pr = r.pr_number ? qsTr("PR #%1").arg(r.pr_number) : qsTr("PR")
-        return r.pr_current ? qsTr("%1 opened").arg(pr)
-                            : qsTr("%1 opened · the branch changed since: Push to PR updates it").arg(pr)
+        return r.pr_current ? qsTr("%1 opened").arg(pr) : qsTr("%1 opened · branch changed since").arg(pr)
     }
     // "1 · Parser · review (opus): approved · accepted by agent · 2 evidence files"
     function phaseLine(p) {
@@ -554,8 +554,7 @@ Rectangle {
         })
     }
     // A track's phases and fixes (a fix of a fix too), done and in all, as the
-    // Stack not ready card counts them: the compact count counts every dot it
-    // draws (fix ticks too), and its tooltip says which are which.
+    // Stack not ready card counts them.
     function trackCounts(t) {
         const c = { phases: 0, phasesDone: 0, fixes: 0, fixesDone: 0 }
         for (const s of (t && t.stations) || []) {
@@ -568,13 +567,13 @@ Rectangle {
                 if (f.state === "done") ++c.fixesDone
             }
         }
-        c.done = c.phasesDone + c.fixesDone
-        c.total = c.phases + c.fixes
         return c
     }
+    // The compact line's count: of the dots it draws, one per station. Its
+    // fixes are counted apart (FixBadge), and the tooltip says both.
     function trackCountText(t) {
-        const c = trackCounts(t)
-        return c.done + "/" + c.total
+        const st = (t && t.stations) || []
+        return st.filter(s => s.state === "done").length + "/" + st.length
     }
     function trackCountTip(t) {
         const c = trackCounts(t)
@@ -586,6 +585,59 @@ Rectangle {
     function fixesText(c) {
         if (c.fixes === 1) return c.fixesDone ? qsTr("1 fix, done") : qsTr("1 fix, open")
         return qsTr("%1 of %2 fixes done").arg(c.fixesDone).arg(c.fixes)
+    }
+    // Fixes in one line (the sidebar's FixBadge): "2 fixes open", what of them
+    // needs you, or "2 fixes done", and the one its dot shows: the first that
+    // needs you, else that runs, else any open.
+    function fixSummary(fixes) {
+        const list = fixes || []
+        const open = list.filter(f => f.state !== "done" && f.state !== "dropped")
+        // As the Needs you cards: not while its agent review or its lead has it.
+        const yours = open.filter(f => f.role === "stale" || (f.role === "review" && !agentReviewing(f))
+                                       || (f.role === "blocked" && !f.lead_asked))
+        const n = open.length, y = yours.length
+        const text = n === 0 ? (list.length === 1 ? qsTr("1 fix done") : qsTr("%1 fixes done").arg(list.length))
+                   : y === n ? (n === 1 ? qsTr("1 fix needs you") : qsTr("%1 fixes need you").arg(n))
+                   : (n === 1 ? qsTr("1 fix open") : qsTr("%1 fixes open").arg(n))
+                     + (y === 0 ? "" : " · " + (y === 1 ? qsTr("1 needs you") : qsTr("%1 need you").arg(y)))
+        return { text: text, open: n, yours: y,
+                 first: yours[0] || open.find(f => f.role === "running") || open[0] || list[0] || null }
+    }
+    // Each open fix with its status, a line each, then how many are done.
+    function fixSummaryTip(fixes) {
+        const list = fixes || []
+        const open = list.filter(f => f.state !== "done" && f.state !== "dropped")
+        const lines = open.slice(0, 6).map(f => fixName(f) + " · " + fixStatus(f))
+        if (open.length > 6) lines.push(qsTr("and %1 more").arg(open.length - 6))
+        const done = list.filter(f => f.state === "done").length
+        if (done) lines.push(done === 1 ? qsTr("1 fix done") : qsTr("%1 fixes done").arg(done))
+        return lines.join("\n")
+    }
+    // Every fix on a track, and the station whose drawer lists `fix`.
+    function trackFixes(t) { return [].concat(...((t && t.stations) || []).map(s => s.fixes || [])) }
+    function stationOfFix(t, fix) {
+        return fix ? ((t && t.stations) || []).find(s => (s.fixes || []).some(f => f.id === fix.id)) || null : null
+    }
+    // What hangs under an item, for its drawer: its fixes and theirs, each
+    // with its depth under it. A fix's own `fixes` are only ids: its row's
+    // followers, deeper than it, are those.
+    function fixesOf(item) {
+        const own = (item && item.fixes) || []
+        if (own.length === 0 || own.some(f => !!f.id)) return own
+        const under = (owners) => {
+            for (const o of owners) {
+                const list = o.fixes || []
+                const at = list.findIndex(f => f.id === item.id)
+                if (at < 0) continue
+                const base = list[at].depth || 1, out = []
+                for (let i = at + 1; i < list.length && (list[i].depth || 1) > base; ++i)
+                    out.push(Object.assign({}, list[i], { depth: list[i].depth - base }))
+                return out
+            }
+            return null
+        }
+        return under([].concat(...tracks.map(t => t.stations || []))) || under(loose)
+               || under([].concat(...past.map(r => r.stations || []))) || own.map(id => ({ id: id, title: id }))
     }
     // A fix's tooltip on a track: what it fixes, its state, and when it runs
     // (where it sits in the stack, which its place under that doesn't say).
@@ -1054,12 +1106,17 @@ Rectangle {
     }
 
     // A quiet note on a card: a dot (or the info icon) and a line, the mock's
-    // "Runner paused." and "No checks set up." notes.
+    // "Runner paused" and "No checks set up" notes.
     component Note: Rectangle {
         id: note
         property color dot: view.cMuted
         property bool info: false
         property string text
+        property string tip: ""  // the longer explanation, on hover
+        HoverHandler { id: noteHover; enabled: note.tip.length > 0 }
+        ToolTip.visible: noteHover.hovered
+        ToolTip.delay: 600
+        ToolTip.text: tip
         default property alias extra: noteCol.data
         width: parent ? parent.width : 0
         height: noteCol.implicitHeight + 2 * view.px(11)
@@ -1110,8 +1167,8 @@ Rectangle {
     component ChecksNote: Note {
         objectName: "queueChecksNote"
         info: true
-        text: "<font color='" + view.cText + "'>" + qsTr("No checks set up.") + "</font> "
-              + qsTr("Results come back with the worker's report only.")
+        text: "<font color='" + view.cText + "'>" + qsTr("No checks set up") + "</font>"
+        tip: qsTr("Results come back with the worker's report only.")
         // Its handlers on an Item around the Text (as every tappable text here).
         Item {
             objectName: "queueSetUpChecks"
@@ -1277,6 +1334,47 @@ Rectangle {
             }
         }
     }
+    // An item's (or a compact track's) fixes in the sidebar, as one line: a
+    // dot and "2 fixes open", in colour when one needs you. A tap opens
+    // `opens`, the item they're under: its drawer lists each.
+    component FixBadge: Item {
+        id: badge
+        property var fixes: []
+        property string opens: ""
+        property string of: ""  // what the tap opens, for the tooltip
+        property real maxWidth: Infinity
+        readonly property var sum: view.fixSummary(fixes)
+        visible: fixes.length > 0
+        width: Math.max(0, Math.min(maxWidth, badgeText.x + badgeText.implicitWidth + view.px(4)))
+        height: view.px(22)
+        Dot {
+            id: badgeDot
+            anchors.verticalCenter: parent.verticalCenter
+            role: badge.sum.first ? badge.sum.first.role || "waiting" : "waiting"
+            kind: badge.sum.first ? badge.sum.first.dot || "ring" : "ring"
+            scaleBy: 0.5
+        }
+        Text {
+            id: badgeText
+            objectName: badge.objectName ? badge.objectName + ":text" : ""
+            x: badgeDot.width + view.px(6)
+            width: badge.width - x
+            anchors.verticalCenter: parent.verticalCenter
+            text: badge.sum.text
+            elide: Text.ElideRight
+            color: badge.sum.yours > 0 ? view.tone(badge.sum.first.role) : badgeHover.hovered ? view.cText : view.cSub
+            font.pixelSize: view.px(11)
+            font.underline: badgeHover.hovered
+        }
+        Accessible.role: Accessible.Button
+        Accessible.name: badge.sum.text
+        Accessible.onPressAction: view.select(badge.opens)
+        HoverHandler { id: badgeHover; cursorShape: Qt.PointingHandCursor }
+        Tap { onTapped: view.select(badge.opens) }
+        ToolTip.visible: badgeHover.hovered
+        ToolTip.delay: 300
+        ToolTip.text: view.fixSummaryTip(badge.fixes) + (badge.of ? "\n" + qsTr("Opens %1").arg(badge.of) : "")
+    }
     component DashLine: Shape {
         id: dash
         width: 1.5
@@ -1440,21 +1538,19 @@ Rectangle {
                         const n = view.counts.startable || 0
                         let t = "<font color='" + view.cText + "'>"
                         t += view.status.paused_why ? qsTr("Runner paused:") + "</font> " + view.esc(view.status.paused_why)
-                                                    : qsTr("Runner paused.") + "</font>"
-                        if (n > 0) t += (view.status.paused_why ? ". " : " ")
-                                        + (n === 1 ? qsTr("1 ready item won't start until you start it.")
-                                                   : qsTr("%1 ready items won't start until you start it.").arg(n))
+                                                    : qsTr("Runner paused") + "</font>"
+                        if (n > 0) t += " · " + (n === 1 ? qsTr("1 ready item waits") : qsTr("%1 ready items wait").arg(n))
                         return t
                     }
+                    tip: qsTr("Ready items won't start until you start the runner.")
                 }
                 // Running (the sidebar, whose header has no count): what runs.
                 Note {
                     objectName: "queueMovingLine"
                     visible: parent.showMoving
                     dot: view.cRunning
-                    text: "<font color='" + view.cText + "'>" + qsTr("The queue is moving.") + "</font> "
-                          + qsTr("%1 running, up to %2 at once.").arg(view.counts.running || 0)
-                                                               .arg(view.status.max_running || config.queueMaxRunning)
+                    text: "<font color='" + view.cText + "'>" + qsTr("%1 running").arg(view.counts.running || 0) + "</font> · "
+                          + qsTr("up to %1 at once").arg(view.status.max_running || config.queueMaxRunning)
                 }
                 Note {
                     visible: parent.showWhy
@@ -1736,7 +1832,13 @@ Rectangle {
                                         text: parent.r.pr_waits || parent.r.pr_note || ""
                                         color: parent.r.pr_waits || parent.r.pr_rebase ? view.cBlocked : view.cSub
                                         wrapMode: Text.WordWrap
+                                        maximumLineCount: view.narrow ? 2 : 100
+                                        elide: Text.ElideRight
                                         font.pixelSize: view.px(12)
+                                        HoverHandler { id: prBaseHover }
+                                        ToolTip.visible: prBaseHover.hovered && truncated
+                                        ToolTip.delay: 600
+                                        ToolTip.text: text
                                     }
                                     // Open PR used already: its PR, a tap opens it.
                                     Item {  // a Tap right on a Text in a Flickable never fires
@@ -1766,9 +1868,13 @@ Rectangle {
                                         qv: view
                                         unit: card.n.id
                                         next: card.n.next || null
+                                        brief: view.narrow
                                     }
+                                    // Each phase's sign-off, and the fixes. In the
+                                    // sidebar the line above counts them; the drawer
+                                    // and Past runs have each.
                                     Repeater {
-                                        model: card.n.role === "stack_ready" ? (card.n.ready.phases || []) : []
+                                        model: card.n.role === "stack_ready" && !view.narrow ? (card.n.ready.phases || []) : []
                                         delegate: Column {
                                             required property var modelData
                                             width: parent.width
@@ -1796,7 +1902,7 @@ Rectangle {
                                         }
                                     }
                                     Repeater {
-                                        model: card.n.role === "stack_ready" ? (card.n.ready.fixes || []) : []
+                                        model: card.n.role === "stack_ready" ? (card.n.ready.fixes || []).filter(f => !view.narrow || f.open) : []
                                         delegate: Text {
                                             required property var modelData
                                             objectName: "queueStackFix:" + modelData.id
@@ -1822,14 +1928,16 @@ Rectangle {
                                                 id: leftText
                                                 objectName: "queueStackUncommitted:" + leftLine.modelData.id
                                                 width: parent.width
-                                                text: qsTr("%1: uncommitted changes left in its worktree, not on this branch")
-                                                      .arg(leftLine.modelData.label)
+                                                text: qsTr("%1: uncommitted changes").arg(leftLine.modelData.label)
                                                 color: view.cBlocked
                                                 wrapMode: Text.WordWrap
                                                 font.pixelSize: view.px(12)
                                             }
-                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                            HoverHandler { id: leftHover; cursorShape: Qt.PointingHandCursor }
                                             Tap { onTapped: view.select(leftLine.modelData.id) }
+                                            ToolTip.visible: leftHover.hovered
+                                            ToolTip.delay: 600
+                                            ToolTip.text: qsTr("Left in its worktree when it was accepted, so not on this branch")
                                         }
                                     }
                                 }
@@ -1851,10 +1959,14 @@ Rectangle {
                                     Text {
                                         objectName: "queueStackHeldWhy:" + card.n.id
                                         width: parent.width
-                                        text: qsTr("Not ready for a PR: every fix is accepted or dropped first. Open PR and Push to PR wait until then.")
+                                        text: qsTr("Accept or drop each fix first")
                                         color: view.cText
                                         wrapMode: Text.WordWrap
                                         font.pixelSize: view.px(12)
+                                        HoverHandler { id: heldWhyHover }
+                                        ToolTip.visible: heldWhyHover.hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: qsTr("Open PR and Push to PR wait until every fix is accepted or dropped. An open PR stays as it is until then.")
                                     }
                                     Item {  // a Tap right on a Text in a Flickable never fires
                                         width: parent.width
@@ -1866,7 +1978,7 @@ Rectangle {
                                             width: parent.width
                                             text: (card.n.pr_state === "MERGED" ? qsTr("%1 was merged")
                                                    : card.n.pr_state === "CLOSED" ? qsTr("%1 was closed")
-                                                   : qsTr("%1 is open, unchanged until then"))
+                                                   : qsTr("%1 is open"))
                                                   .arg(heldCol.h.pr_number ? qsTr("PR #%1").arg(heldCol.h.pr_number) : qsTr("Its PR"))
                                             color: view.cSub
                                             wrapMode: Text.WordWrap
@@ -1877,7 +1989,7 @@ Rectangle {
                                         Tap { onTapped: Qt.openUrlExternally(heldCol.h.pr_url) }
                                     }
                                     Repeater {
-                                        model: card.n.role === "stack_held" ? (heldCol.h.phases || []) : []
+                                        model: card.n.role === "stack_held" && !view.narrow ? (heldCol.h.phases || []) : []
                                         delegate: Text {
                                             required property var modelData
                                             objectName: "queueStackHeldPhase:" + modelData.id
@@ -1912,12 +2024,16 @@ Rectangle {
                                                     font.pixelSize: view.px(12)
                                                     font.weight: Font.Medium
                                                 }
-                                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                HoverHandler { id: heldHover; cursorShape: Qt.PointingHandCursor }
                                                 Tap { onTapped: view.select(draftRow.modelData.id) }
+                                                ToolTip.visible: heldHover.hovered && view.narrow
+                                                ToolTip.delay: 600
+                                                ToolTip.text: draftRow.modelData.reason || ""
                                             }
                                             Text {
                                                 objectName: "queueStackHeldReason:" + draftRow.modelData.id
                                                 width: parent.width
+                                                visible: !view.narrow && text.length > 0  // there, on hover
                                                 text: draftRow.modelData.reason || ""
                                                 color: view.cSub
                                                 wrapMode: Text.WordWrap
@@ -1939,6 +2055,7 @@ Rectangle {
                                                 QueueButton {
                                                     objectName: "queueStackHeldReady:" + draftRow.modelData.id
                                                     qv: view
+                                                    maxWidth: parent.width
                                                     pending: view.readyBusy({ id: draftRow.modelData.id, stack: card.n.id, state: "draft" })
                                                     reserveText: qsTr("Mark ready")
                                                     text: pending ? qsTr("Marking\u2026") : reserveText; primary: true; size: 32
@@ -1947,6 +2064,7 @@ Rectangle {
                                                 QueueButton {
                                                     objectName: "queueStackHeldDrop:" + draftRow.modelData.id
                                                     qv: view
+                                                    maxWidth: parent.width
                                                     readonly property bool confirming: heldCol.confirmDrop === draftRow.modelData.id
                                                     text: confirming ? qsTr("Click again to drop") : qsTr("Drop")
                                                     primary: confirming; fill: view.cDanger; size: 32
@@ -1971,6 +2089,7 @@ Rectangle {
                                     QueueButton {
                                         objectName: "queueStackCopy:" + card.n.id
                                         qv: view
+                                        maxWidth: parent.width
                                         visible: card.n.role === "stack_ready"
                                         text: qsTr("Copy branch"); size: 32
                                         onClicked: view.copyBranch(card.n.ready.branch)
@@ -1985,6 +2104,7 @@ Rectangle {
                                     QueueButton {
                                         objectName: "queueStackPr:" + card.n.id
                                         qv: view
+                                        maxWidth: parent.width
                                         // Pushes the branch, creates its PR (or finds the
                                         // open one), and opens it.
                                         // Once it has, View PR just opens it; after a
@@ -2339,15 +2459,14 @@ Rectangle {
                 }
 
                 // Narrow: one line per stack (title, dots, n/m), then a line
-                // per loose item, its fixes under it. Drag a line to reorder.
+                // per loose item; the fixes of each as one line under it
+                // (FixBadge). Drag a line to reorder.
                 Column {
                     id: narrowTracks
                     visible: view.narrow
                     width: parent.width
                     property int dragIndex: -1
                     property int dropIndex: -1
-                    // How far a fix's row sits in from what it fixes.
-                    readonly property real fixStep: Math.max(16, Math.min(view.px(18), width / 12))
                     // Stacks then loose items, each a row: {kind, key, data}.
                     readonly property var rows: {
                         const out = []
@@ -2366,30 +2485,16 @@ Rectangle {
                             readonly property var r: modelData
                             readonly property bool isStack: r.kind === "stack"
                             readonly property bool open: isStack && !!view.expanded[r.t.stack]
-                            readonly property bool hasFixes: isStack && view.trackCounts(r.t).fixes > 0
-                            // Where the line's dots, title and count sit: fix
-                            // ticks hang below on spurs, so a track with fixes
-                            // is a little taller.
+                            readonly property var fixes: isStack ? view.trackFixes(r.t) : (r.t.fixes || [])
+                            // Where the line's dots, title and count sit.
                             readonly property real mid: view.px(20)
-                            // A station's width in the dots: its dot and the line on to
-                            // the next, or its fixes, which wrap in `room` when given.
+                            // A station's width in the dots: its dot and the line
+                            // on to the next.
                             readonly property real dotSize: 22 * 0.7
-                            readonly property real tickSize: 22 * 0.5
-                            readonly property real ticksX: dotSize / 2 - 0.75 + 14 * 0.8
-                            function ticksWidth(n, room) {
-                                const gap = view.px(2)
-                                const fit = room > 0 ? Math.max(1, Math.floor((room - ticksX - view.px(3) + gap) / (tickSize + gap))) : n
-                                const across = Math.min(n, fit)
-                                return across * (tickSize + gap) - gap
-                            }
-                            function stationWidth(i, room) {
-                                const st = r.t.stations, n = (st[i].fixes || []).length
-                                return Math.max(dotSize + (i < st.length - 1 ? view.px(8) : 0),
-                                                n > 0 ? ticksX + ticksWidth(n, room) + view.px(3) : 0)
-                            }
+                            function stationWidth(i) { return dotSize + (i < r.t.stations.length - 1 ? view.px(8) : 0) }
                             readonly property real dotsWidth: {
                                 let w = 0
-                                if (isStack) for (let i = 0; i < r.t.stations.length; ++i) w += stationWidth(i, 0)
+                                if (isStack) for (let i = 0; i < r.t.stations.length; ++i) w += stationWidth(i)
                                 return w
                             }
                             // Too narrow for the title beside the dots, count
@@ -2403,7 +2508,7 @@ Rectangle {
                                 && width - view.px(18) - besideWidth - view.px(8) < view.px(110)
                             readonly property real lowMid: tight ? mid + view.px(28) : mid
                             // Tight, and the dots leave no room on the second line (a
-                            // track with many fixes): the count and Mark ready sit
+                            // track with many phases): the count and Mark ready sit
                             // beside the title where that leaves it readable.
                             readonly property bool crowded: tight
                                 && view.px(18) + dotsWidth + view.px(8) + count.implicitWidth + view.px(8) + rightReserve > width
@@ -2424,7 +2529,6 @@ Rectangle {
                             width: narrowTracks.width
                             objectName: isStack ? "" : "queueLooseLine:" + r.t.id
                             height: head.height + (phases.visible ? phases.height : 0)
-                                    + (looseFixes.visible ? looseFixes.height : 0)
                             z: lineDrag.active ? 10 : 0
                             transform: Translate { y: lineDrag.active ? lineDrag.translation.y : 0 }
                             Rectangle { width: parent.width; height: 1; color: view.cLine }
@@ -2436,12 +2540,13 @@ Rectangle {
                                 id: head
                                 width: parent.width
                                 // Grows with what wraps: a loose item's title, a track's dots.
-                                height: !line.isStack ? Math.max(view.px(38), looseRow.height + (looseRow.tight ? view.px(16) : 0))
-                                    : Math.max(view.px(line.hasFixes ? 48 : 40) + (line.tight ? view.px(28) : 0),
+                                readonly property real bodyHeight: !line.isStack ? Math.max(view.px(38), looseRow.height + (looseRow.tight ? view.px(16) : 0))
+                                    : Math.max(view.px(40) + (line.tight ? view.px(28) : 0),
                                                line.dotsBottom + view.px(6),
                                                !line.footed ? 0
                                                : (trackReady.visible ? line.readyMid + trackReady.height / 2
                                                                      : line.countMid + count.height / 2) + view.px(8))
+                                height: bodyHeight + (headFixes.visible ? headFixes.height : 0)
                                 Rectangle {
                                     anchors.fill: parent
                                     anchors.topMargin: 1
@@ -2472,7 +2577,7 @@ Rectangle {
                                         Tap { onTapped: view.toggleExpanded(line.r.t.stack) }
                                         ToolTip.visible: chevronHover.hovered
                                         ToolTip.delay: 300
-                                        ToolTip.text: line.open ? qsTr("Collapse") : qsTr("Expand: each phase and fix")
+                                        ToolTip.text: line.open ? qsTr("Collapse") : qsTr("Expand: each phase")
                                     }
                                     Text {
                                         id: stackTitle
@@ -2508,18 +2613,15 @@ Rectangle {
                                         spacing: 0
                                         Repeater {
                                             model: line.isStack ? line.r.t.stations : []
-                                            // A station: its dot on the line, the line on
-                                            // to the next, and its fixes below on a spur
-                                            // (they run where they sit in the stack, not next).
+                                            // A station: its dot on the line, and the line
+                                            // on to the next.
                                             delegate: Item {
                                                 id: stn
                                                 required property var modelData
                                                 required property int index
-                                                readonly property var fixes: modelData.fixes || []
                                                 readonly property bool notLast: index < line.r.t.stations.length - 1
-                                                readonly property real room: line.tight ? dots.room : 0
-                                                width: line.stationWidth(index, room)
-                                                height: fixes.length > 0 ? fixTicks.y + fixTicks.height : stDot.height
+                                                width: line.stationWidth(index)
+                                                height: stDot.height
                                                 Rectangle {
                                                     visible: stn.notLast
                                                     x: stDot.width
@@ -2543,7 +2645,7 @@ Rectangle {
                                                         visible: view.selected === stn.modelData.id
                                                     }
                                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                                    // Its own tap (as each dot and fix tick here): the
+                                                    // Its own tap (as each dot here): the
                                                     // line's handler below would open the current phase.
                                                     Tap { onTapped: view.select(stn.modelData.id) }
                                                     ToolTip.visible: dotHover.hovered
@@ -2551,52 +2653,10 @@ Rectangle {
                                                     ToolTip.text: stn.modelData.label + " · " + stn.modelData.status
                                                     HoverHandler { id: dotHover }
                                                 }
-                                                // A fix: a small tick on a dashed spur below its phase.
-                                                Spur {
-                                                    id: fixSpur
-                                                    visible: stn.fixes.length > 0
-                                                    x: stDot.width / 2 - 0.75
-                                                    y: stDot.height / 2 + view.px(5)
-                                                    height: 14 * 0.8
-                                                    width: 14 * 0.8
-                                                    scale: 0.8
-                                                    transformOrigin: Item.TopLeft
-                                                }
-                                                Flow {
-                                                    id: fixTicks
-                                                    width: line.ticksWidth(stn.fixes.length, stn.room) + 0.5
-                                                    visible: stn.fixes.length > 0
-                                                    x: fixSpur.x + fixSpur.width
-                                                    y: fixSpur.y + 13.25 * 0.8 - line.tickSize / 2
-                                                    spacing: view.px(2)
-                                                    Repeater {
-                                                        model: stn.fixes
-                                                        delegate: Dot {
-                                                            required property var modelData
-                                                            objectName: "queueTrackFix:" + modelData.id
-                                                            role: modelData.role
-                                                            kind: modelData.dot
-                                                            scaleBy: 0.5
-                                                            Rectangle {
-                                                                anchors.centerIn: parent
-                                                                width: parent.width + 2; height: width; radius: width / 2
-                                                                color: "transparent"
-                                                                border.width: 1.5
-                                                                border.color: appTheme.accent
-                                                                visible: view.selected === modelData.id
-                                                            }
-                                                            HoverHandler { id: fixHover; cursorShape: Qt.PointingHandCursor }
-                                                            Tap { onTapped: view.select(modelData.id) }
-                                                            ToolTip.visible: fixHover.hovered
-                                                            ToolTip.delay: 300
-                                                            ToolTip.text: view.fixTip(stn.modelData, stn.index, modelData)
-                                                        }
-                                                    }
-                                                }
                                             }
                                         }
                                     }
-                                    // Done of all the dots drawn, fixes too; the tooltip says which.
+                                    // Done of the dots drawn; the tooltip counts the fixes too.
                                     Text {
                                         id: count
                                         objectName: line.isStack ? "queueTrackCount:" + line.r.t.stack : ""
@@ -2631,11 +2691,19 @@ Rectangle {
                                         ToolTip.text: qsTr("Mark every draft on this track ready (Start runner starts them)")
                                     }
                                 }
-                                DashLine {  // from its dot down to its first fix
-                                    visible: looseFixes.visible
-                                    x: looseDot.width / 2 - 0.75
-                                    y: looseRow.y + looseDot.y + looseDot.height
-                                    height: head.height - y
+                                // Its fixes, or all of a folded track's: opened,
+                                // each phase's are under its own row.
+                                FixBadge {
+                                    id: headFixes
+                                    objectName: "queueFixBadge:" + (line.isStack ? line.r.t.stack : line.r.t.id)
+                                    readonly property var station: line.isStack ? view.stationOfFix(line.r.t, sum.first) : line.r.t
+                                    visible: line.fixes.length > 0 && !line.open
+                                    x: line.isStack ? chevron.width : looseRow.textX
+                                    y: head.bodyHeight - view.px(4)
+                                    maxWidth: line.width - x - view.px(4)
+                                    fixes: line.fixes
+                                    opens: station ? station.id : ""
+                                    of: line.isStack && station ? view.stationName(station.id) : ""
                                 }
                                 // A loose item: its dot, title and status, and Mark ready on a
                                 // draft, in one line; tight, the title has its own (two, if it
@@ -2643,7 +2711,7 @@ Rectangle {
                                 Item {
                                     id: looseRow
                                     visible: !line.isStack
-                                    anchors.verticalCenter: parent.verticalCenter
+                                    y: (head.bodyHeight - height) / 2
                                     width: parent.width
                                     height: tight ? lowY + (split ? looseStatus.height + view.px(4) + looseReady.height
                                                                   : Math.max(looseStatus.height, looseReady.visible ? looseReady.height : 0))
@@ -2755,35 +2823,8 @@ Rectangle {
                                     }
                                 }
                             }
-                            // A loose item's fixes, always shown: there's one
-                            // place to find each.
-                            Column {
-                                id: looseFixes
-                                visible: !line.isStack && (line.r.t.fixes || []).length > 0
-                                y: head.height
-                                width: parent.width
-                                bottomPadding: view.px(4)
-                                Repeater {
-                                    model: line.isStack ? [] : view.fixRows(line.r.t.fixes)
-                                    delegate: PhaseRow {
-                                        id: looseFix
-                                        required property var modelData
-                                        item: modelData.fix
-                                        row: modelData
-                                        indent: looseDot.width / 2 + modelData.depth * looseLines.step - dotWidth / 2
-                                        FixLines {
-                                            id: looseLines
-                                            row: looseFix.modelData
-                                            height: parent.height
-                                            x0: looseDot.width / 2
-                                            step: narrowTracks.fixStep
-                                            dotY: height / 2
-                                        }
-                                    }
-                                }
-                            }
-                            // Expanded: a row per phase, each fix on a spur under
-                            // its phase, and Mark ready on each draft.
+                            // Expanded: a row per phase, with Mark ready on a draft,
+                            // and its fixes as one line under it.
                             Column {
                                 id: phases
                                 objectName: line.isStack ? "queueTrackPhases:" + line.r.t.stack : ""
@@ -2799,24 +2840,12 @@ Rectangle {
                                         required property int index
                                         width: phases.width
                                         PhaseRow { id: phaseRow; item: phaseCol.modelData; indent: view.px(22) }
-                                        Repeater {
-                                            model: view.fixRows(phaseCol.modelData.fixes)
-                                            delegate: PhaseRow {
-                                                id: phaseFix
-                                                required property var modelData
-                                                item: modelData.fix
-                                                row: modelData
-                                                tip: view.fixTip(phaseCol.modelData, phaseCol.index, modelData.fix)
-                                                indent: phaseFixLines.x0 + modelData.depth * phaseFixLines.step - dotWidth / 2
-                                                FixLines {
-                                                    id: phaseFixLines
-                                                    row: phaseFix.modelData
-                                                    height: parent.height
-                                                    x0: phaseRow.indent + phaseRow.dotWidth / 2
-                                                    step: narrowTracks.fixStep
-                                                    dotY: height / 2
-                                                }
-                                            }
+                                        FixBadge {
+                                            objectName: "queueFixBadge:" + phaseCol.modelData.id
+                                            x: phaseRow.textsX
+                                            maxWidth: phaseCol.width - x - view.px(4)
+                                            fixes: phaseCol.modelData.fixes || []
+                                            opens: phaseCol.modelData.id
                                         }
                                     }
                                 }
@@ -3493,17 +3522,12 @@ Rectangle {
         }
     }
 
-    // An expanded compact track's row (QueueView's narrow tracks): a phase,
-    // or a phase's or loose item's fix (`row`, one of fixRows; its lines are
-    // drawn around it), whose title may take a second line; its dot, title and
-    // status, a draft fix's timing, and Mark ready on a draft. A tap opens it.
+    // An expanded compact track's row (QueueView's narrow tracks): a phase (or
+    // a fix standing on its own), its dot, title and status, a draft fix's
+    // timing, and Mark ready on a draft. A tap opens it.
     component PhaseRow: Item {
         id: pr
         property var item: ({})
-        property var row: null
-        property string tip: view.looseFixTip(item)
-        readonly property bool isFix: row !== null
-        readonly property alias dotWidth: prDot.width
         property real indent: 0
         objectName: "queueTrackRow:" + (item.id || "")
         width: parent ? parent.width : 0
@@ -3513,7 +3537,7 @@ Rectangle {
         // they don't fit side by side).
         readonly property real textsX: prDot.x + prDot.width + view.px(6)
         readonly property real lowWidth: width - textsX - view.px(4)
-        readonly property real titleNeeds: isFix ? view.px(120) : Math.min(prTitle.implicitWidth, view.px(120))
+        readonly property real titleNeeds: Math.min(prTitle.implicitWidth, view.px(120))
         readonly property bool low: prReady.visible
             && width - textsX - prStatus.implicitWidth - prReady.width - view.px(20) < titleNeeds
         readonly property bool statusLow: (low || !prReady.visible)
@@ -3536,7 +3560,7 @@ Rectangle {
             role: pr.item.role || "waiting"
             kind: pr.item.dot || "ring"
             strong: pr.item.state === "ready" && !pr.item.waiting
-            scaleBy: pr.isFix ? 0.55 : 0.7
+            scaleBy: 0.7
         }
         Column {
             id: prTexts
@@ -3547,14 +3571,12 @@ Rectangle {
                 id: prTitle
                 objectName: "queueTrackRowTitle:" + (pr.item.id || "")
                 width: parent.width
-                text: pr.isFix ? view.fixName(pr.item) : pr.item.is_fix ? view.fixHeading(pr.item) : (pr.item.label || pr.item.title || "")
+                text: pr.item.is_fix ? view.fixHeading(pr.item) : (pr.item.label || pr.item.title || "")
                 textFormat: Text.PlainText
-                // Let the row grow with the fix label across font metrics.
-                wrapMode: pr.isFix ? Text.Wrap : Text.NoWrap
-                elide: pr.isFix ? Text.ElideNone : Text.ElideRight
+                elide: Text.ElideRight
                 color: view.cText
                 font.pixelSize: view.px(12)
-                font.weight: pr.isFix ? Font.Normal : Font.Medium
+                font.weight: Font.Medium
             }
             Text {
                 objectName: "queueTrackTiming:" + (pr.item.id || "")
@@ -3591,9 +3613,6 @@ Rectangle {
         }
         HoverHandler { id: prHover; cursorShape: Qt.PointingHandCursor }
         Tap { onTapped: view.select(pr.item.id) }
-        ToolTip.visible: prHover.hovered && pr.isFix
-        ToolTip.delay: 300
-        ToolTip.text: pr.isFix ? pr.tip : ""
     }
 
     // What an action said, when its line at the top is scrolled out of sight:

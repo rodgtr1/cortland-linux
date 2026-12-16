@@ -427,8 +427,7 @@ Needs you:
   worktree still had uncommitted or untracked changes keeps its worktree
   (its drawer's Worktree line says why), and that work isn't on the branch.
   The card lists each in the warning colour, "Phase 2 · parser: uncommitted
-  changes left in its worktree, not on this branch" (a fix: "Fix ·
-  <title>: …"); click it to open that item's drawer. The card's summary in
+  changes" (a fix: "Fix · <title>: …"), with where they are on hover; click it to open that item's drawer. The card's summary in
   Needs you adds "1 with uncommitted changes". A worktree left for another
   reason (git couldn't remove it) doesn't warn: its work is committed.
 
@@ -492,7 +491,7 @@ it pushed (`pr_url:`, `pr_branch:`; on a loose item, the item does), and
 the card shows "PR #12 opened" (a tap opens it), its line says it too, Open
 PR becomes **View PR** (opens it, no push) and Dismiss becomes **Close**,
 the filled button: nothing's left to do here. If a fix accepted later moves
-the branch, it says "the branch changed since" and the button is **Push to
+the branch, it says "branch changed since" and the button is **Push to
 PR**, which updates the same PR and opens it. The PR keeps its own head
 branch: Cortland looks the PR up by that branch (`gh pr view`) and checks
 it's the recorded PR, open, from origin itself (not a fork) and still onto
@@ -505,7 +504,7 @@ on that branch, a changed base, or commits on origin the fix doesn't have
 say why and leave origin as it was. Clicking it again once the PR has the
 fix pushes nothing. The card's PR line and its button come from the
 stack's integration view: what remains, why, and the one next step (see
-"The next step" below); "PR opened" and "the branch changed since" are
+"The next step" below); "PR opened" and "branch changed since" are
 what a card says without one (an older cortlandd).
 
 **What a PR publishes.** An accept records the commit the branch had then
@@ -1884,7 +1883,7 @@ sketched below where they differ.
   title. Loose items get their own row. A loose item's
   fixes hang right under it on dashed spurs, at any depth (a fix of a fix
   under that fix), each with its title, status, drawer and Mark ready or
-  Move to draft, and nowhere else. An accepted item stays there, not yet in
+  Move to draft, and nowhere else (the sidebar: Fixes in the sidebar, below). An accepted item stays there, not yet in
   Past runs, while a fix under it is open; the row's count leaves it out.
   A fix whose owner is gone, dropped or in a stack shows as an item itself.
   Dragging a loose item takes its fixes along.
@@ -1909,7 +1908,29 @@ sketched below where they differ.
 - No boxes or gridlines on the tracks. The accent colour appears only on
   what needs you. Small motion: running pulses, the drawer slides.
 - The same component in the sidebar at narrow width (tracks shrink to one
-  line per stack) and full width as a pane. Where the sidebar is too narrow
+  line per stack) and full width as a pane.
+- **Fixes in the sidebar** are one line, not a row each: under a loose item,
+  a folded track or, once it's opened, each phase, a dot and "1 fix open",
+  "3 fixes open · 1 needs you", "1 fix needs you" or "2 fixes done" (in the
+  colour of its state when one needs you; a fix its agent reviewer or its lead
+  has isn't yours yet). Hovering lists the open ones with their status. A tap
+  opens the item they're under in the drawer; on a folded track, the phase of
+  the fix that needs you, else of the one running, else of the first open. A
+  track's dots and its n/m are its phases there, and the count's tooltip has
+  the fixes too.
+- **Fixes in the drawer:** an item's drawer, at both widths, lists its fixes
+  right under its title, each fix of a fix set in under that one, with its id,
+  status, when a draft would run, and the actions for its state: Mark ready,
+  Move to draft, Review, Answer…, Retry, Open diff. A fix's title opens its
+  own drawer, with the rest (Drop, its spec, report and checks). From Past
+  runs the list has no actions.
+- **The sidebar's cards are short:** title, a status line, the buttons. Why a
+  PR stands where it does and what remains are the headline's tooltip (shown,
+  in two lines, where there's no button to say what's next), as is why a draft
+  holds its stack; each phase's sign-off and the done fixes are counted, not
+  listed. A preview's result, conflicting files and failing checks always
+  show. The drawer and the pane have all of it.
+- Where the sidebar is too narrow
   for a line (its default 240 px, less with larger text), the line grows
   instead of drawing over itself: + Add goes under the runner's button, a
   title gets its own line with the status and Mark ready below it, and a
@@ -1923,7 +1944,7 @@ sketched below where they differ.
   there's something in them. The sidebar's title bar is one row (QUEUE ·
   repo, and the icon that opens it full width); with items, one row holds
   Start/Pause runner and + Add. A repo without checks gets one muted note,
-  "No checks set up", with "Set up checks →" (opens `.cortland/verify.toml`,
+  "No checks set up" (what that means is its tooltip), with "Set up checks →" (opens `.cortland/verify.toml`,
   writing a starter when there's none); the `done_when` rule is explained
   only when marking an item ready is refused for it.
 
@@ -1948,7 +1969,7 @@ A sidebar panel (QML, next to Agents) for the focused pane's repo:
   - Stale: Retry, Drop.
 - Header: "Start runner" / "Pause runner", `n running / max`, "+ Add" (opens
   a spec from a template). While paused with ready items: "Runner paused · N
-  ready items won't start · Start"; ready items say "Waiting for the runner",
+  ready items wait"; ready items say "Waiting for the runner",
   and the drawer has its own Start (the sidebar's drawer covers the header).
 
 ## Past runs and retention

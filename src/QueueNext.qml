@@ -12,14 +12,20 @@ import QtQuick.Controls
 // its target as both are now (docs/queue.md, "Merge readiness"): each file
 // in conflict, or each check the combination fails, and its own button,
 // which never publishes.
+// `brief` (the sidebar's cards): the headline and a short why only where no
+// button says what's next; the rest is the headline's tooltip, and the
+// drawer, which isn't brief, has it all.
 Column {
     id: box
     property var qv
     property string unit
     property var next: null
     property bool readOnly: false
+    property bool brief: false
     readonly property var n: next || ({})
     readonly property var pr: n.pr || null
+    // What a preview found, before Push to PR: always whole.
+    readonly property bool previewed: !!n.label && !!qv.confirmPush && qv.confirmPush.stack === unit
     spacing: qv.px(4)
 
     Text {
@@ -43,18 +49,29 @@ Column {
         wrapMode: Text.WordWrap
         font.pixelSize: box.qv.px(12)
         font.weight: Font.Medium
+        HoverHandler { id: headlineHover; enabled: box.brief }
+        ToolTip.visible: headlineHover.hovered && ToolTip.text.length > 0
+        ToolTip.delay: 600
+        ToolTip.text: !box.brief ? ""
+            : [box.n.reason || ""].concat((box.n.remains || []).map(r => "• " + r.line)).filter(x => x).join("\n")
     }
     Text {
         objectName: "queueNextWhy:" + box.unit
         width: parent.width
-        visible: text.length > 0
+        visible: text.length > 0 && !(box.brief && (box.n.label || note.text))
         text: box.n.reason || ""
         color: box.qv.cSub
         wrapMode: Text.WordWrap
+        maximumLineCount: box.brief ? 2 : 100
+        elide: Text.ElideRight
         font.pixelSize: box.qv.px(12)
+        HoverHandler { id: whyHover }
+        ToolTip.visible: whyHover.hovered && truncated
+        ToolTip.delay: 600
+        ToolTip.text: text
     }
     Repeater {
-        model: box.n.remains || []
+        model: box.brief ? [] : box.n.remains || []
         delegate: Text {
             required property var modelData
             objectName: "queueNextRemains:" + modelData.id
@@ -66,13 +83,20 @@ Column {
         }
     }
     Text {
+        id: note
         objectName: "queueNextNote:" + box.unit
         width: parent.width
         visible: text.length > 0
-        text: box.n.label && box.qv.confirmPush && box.qv.confirmPush.stack === box.unit ? box.qv.confirmPush.note : (box.n.note || "")
+        text: box.previewed ? box.qv.confirmPush.note : (box.n.note || "")
         color: box.qv.cBlocked
         wrapMode: Text.WordWrap
+        maximumLineCount: box.brief && !box.previewed ? 2 : 100
+        elide: Text.ElideRight
         font.pixelSize: box.qv.px(12)
+        HoverHandler { id: noteHover }
+        ToolTip.visible: noteHover.hovered && truncated
+        ToolTip.delay: 600
+        ToolTip.text: text
     }
 
     Column {
@@ -81,6 +105,7 @@ Column {
         readonly property var m: box.n.merge || ({})
         // "name: what happened" for each check that didn't pass.
         readonly property var failing: (m.checks || []).map(c => c.name + ": " + (c.reason || c.state))
+        readonly property string why: [m.reason, m.note].filter(x => x).join("\n")
         visible: !!box.n.merge
         width: parent.width
         topPadding: box.qv.px(6)
@@ -94,6 +119,10 @@ Column {
             wrapMode: Text.WordWrap
             font.pixelSize: box.qv.px(12)
             font.weight: Font.Medium
+            HoverHandler { id: mergeHover; enabled: box.brief }
+            ToolTip.visible: mergeHover.hovered && merge.why.length > 0
+            ToolTip.delay: 600
+            ToolTip.text: box.brief ? merge.why : ""
         }
         Repeater {
             model: (merge.m.files || []).map(f => f.line).concat(merge.failing)
@@ -112,7 +141,8 @@ Column {
         Text {
             objectName: "queueMergeWhy:" + box.unit
             width: parent.width
-            text: [merge.m.reason, merge.m.note].filter(x => x).join("\n")
+            visible: !box.brief && text.length > 0
+            text: merge.why
             color: box.qv.cSub
             wrapMode: Text.WordWrap
             font.pixelSize: box.qv.px(12)

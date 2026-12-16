@@ -619,7 +619,19 @@ private slots:
 
         QVERIFY(p.shown("queueStackHeld:qfzna"));
         QCOMPARE(noPr(), QString());
-        QVERIFY(p.text("queueStackHeldReason:qjdra").contains("from its review, not marked ready"));
+        // Why it holds it: on the card, or in the sidebar on hover only.
+        QCOMPARE(p.text("queueStackHeldReason:qjdra").contains("from its review, not marked ready"), width > 620);
+        if (width < 620) {
+            // Under the item, one line; its drawer lists the fix with its action.
+            QCOMPARE(p.text("queueFixBadge:qfzna:text"), QString("1 fix open"));
+            p.tap("queueFixBadge:qfzna");
+            QTRY_COMPARE(p.view->property("selected").toString(), QString("qfzna"));
+            QTest::qWait(350);
+            QVERIFY(p.enabled("queueDrawerFixReady:qjdra"));
+            QVERIFY(p.text("queueDrawerFixStatus:qjdra").startsWith("qjdra · Draft"));
+            shot("fixes-drawer");
+            drawer(false);
+        }
         shot("held-card");
         p.tap("queueStackHeldTitle:qjdra");  // its drawer
         QTRY_COMPARE(p.view->property("selected").toString(), QString("qjdra"));
@@ -664,7 +676,7 @@ private slots:
         p.daemon.loose << fixture("qfixb", "Fix: Fix: Explain lead changes on the card", S::Draft, "qfixa", 'd');
         refresh();
         QCOMPARE(noPr(), QString());
-        QCOMPARE(p.text("queueStackHeldPr:qfzna"), QString("PR #83 is open, unchanged until then"));
+        QCOMPARE(p.text("queueStackHeldPr:qfzna"), QString("PR #83 is open"));
         shot("late-draft-card");
         p.tap("queueStackHeldPr:qfzna");
         QTRY_COMPARE(p.urls.urls, QStringList{"https://example.invalid/pull/83"});
@@ -686,6 +698,41 @@ private slots:
         p.tap("queueStackPr:qfzna");
         QTRY_COMPARE(p.daemon.count("queue_stack_pr"), 2);
         QCOMPARE(p.daemon.asked.last()["expect_commit"].toString(), QString(40, 'd'));
+    }
+
+    // The sidebar's card says where its PR stands in a headline: why, and
+    // what's left, are on hover and in the drawer. With no button to say
+    // what's next, the why stays, in two lines at most. The pane has it all.
+    void sidebarCardIsBrief_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1000;
+        QTest::newRow("sidebar") << 360;
+    }
+    void sidebarCardIsBrief() {
+        QFETCH(int, width);
+        const bool brief = width < 620;
+        const QString why = "Phase 2 was accepted after the PR was opened. Push to PR adds it to the same branch, and nothing else changes. "
+                            "GitHub runs its checks again once it's there.";
+        const QJsonObject pr{{"url", "https://example.invalid/pull/9"}, {"number", 9}, {"state", "OPEN"}};
+        const QJsonArray left{QJsonObject{{"id", "qone1"}, {"kind", "phase"}, {"title", "Item qone1"}, {"in", "nowhere"}}};
+        Panel p;
+        p.daemon.integ["sone1"] = {{"status", "outstanding"}, {"next_action", "push_to_pr"}, {"pr", pr},
+                                   {"reason", why}, {"outstanding", left}};
+        p.open(width);
+        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("PR #9 is missing 1 accepted item"));
+        QCOMPARE(p.text("queueStackPr:sone1"), QString("Push to PR"));
+        QCOMPARE(p.text("queueNextWhy:sone1"), brief ? QString() : why);
+        QCOMPARE(p.shown("queueNextRemains:qone1"), !brief);
+        p.shot(QString("next-push-%1").arg(width));
+
+        // Nothing to press: the why shows.
+        p.daemon.integ["sone1"] = {{"status", "in_progress"}, {"next_action", "wait"}, {"reason", why}};
+        p.daemon.changed();
+        QTRY_VERIFY(!p.shown("queueStackPr:sone1"));
+        p.settle();
+        QCOMPARE(p.text("queueNextWhy:sone1"), why);
+        QVERIFY(p.find("queueNextWhy:sone1")->property("lineCount").toInt() <= (brief ? 2 : 100));
+        p.shot(QString("next-wait-%1").arg(width));
     }
 
     // Open PR that can't: disabled, and why, where it is.

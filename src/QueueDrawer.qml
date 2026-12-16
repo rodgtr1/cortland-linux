@@ -2,7 +2,8 @@ import QtQuick
 import QtQuick.Controls
 
 // The queue's detail drawer (QueueView.qml), sliding in from the right: id
-// and where, title and status, worker, branch, base and after, the worker's
+// and where, title and status, its fixes (and theirs) each with its actions,
+// worker, branch, base and after, the worker's
 // question with an answer box when blocked, the spec, in review what it's
 // done when, the report, the worker's evidence (its pictures as thumbnails,
 // other files as links), the agent review's verdicts, and each check with its
@@ -311,6 +312,12 @@ Rectangle {
         if (state_ === "draft" || state_ === "ready") return qsTr("decided at start")
         return "—"
     }
+    // What hangs under it: its fixes and theirs.
+    readonly property var fixes: v.fixesOf(it)
+    // Its worktree is there with work in it.
+    function hasDiff(item) {
+        return !!item.worktree && ["running", "checking", "review", "blocked", "stale"].indexOf(item.state || "") >= 0
+    }
     readonly property var checks: d.checks_results || []
     // Why its checks came to what they did (queueexplain.h): the drawer's
     // own fetch (queue_show) when it's this item's, else the list's.
@@ -487,6 +494,147 @@ Rectangle {
                 }
             }
 
+            // Its fixes, a fix of a fix set in under that one, each with the
+            // actions for its state; its title opens its own drawer, which has
+            // the rest. The sidebar shows them only as a count (FixBadge).
+            Column {
+                objectName: "queueDrawerFixes"
+                visible: drawer.fixes.length > 0
+                width: parent.width
+                spacing: drawer.v.px(12)
+                Heading {
+                    objectName: "queueDrawerFixesHeading"
+                    readonly property int open: drawer.v.fixSummary(drawer.fixes).open
+                    text: qsTr("Fixes") + " · " + (open > 0 ? qsTr("%1 open").arg(open) : qsTr("%1 done").arg(drawer.fixes.length))
+                }
+                Repeater {
+                    model: drawer.fixes
+                    delegate: Item {
+                        id: fixRow
+                        required property var modelData
+                        readonly property var f: modelData
+                        readonly property string st: f.state || ""
+                        // Yours to act on: not a past run's, nor Cortland's unsent message's.
+                        readonly property bool mine: !drawer.readOnly && !f.unsent
+                        objectName: "queueDrawerFix:" + f.id
+                        x: drawer.v.px(14) * (Math.min(3, f.depth || 1) - 1)
+                        width: parent.width - x
+                        height: fixCol.implicitHeight
+                        Rectangle {
+                            y: (fixTitle.implicitHeight / Math.max(1, fixTitle.lineCount) - height) / 2
+                            width: drawer.v.px(7); height: width; radius: width / 2
+                            color: drawer.v.tone(fixRow.f.role)
+                        }
+                        Column {
+                            id: fixCol
+                            x: drawer.v.px(15)
+                            width: parent.width - x
+                            spacing: drawer.v.px(3)
+                            Item {  // a Tap right on a Text in a Flickable never fires
+                                width: parent.width
+                                height: fixTitle.implicitHeight
+                                Text {
+                                    id: fixTitle
+                                    objectName: "queueDrawerFixTitle:" + fixRow.f.id
+                                    width: parent.width
+                                    text: drawer.v.fixName(fixRow.f)
+                                    textFormat: Text.PlainText
+                                    color: drawer.v.cText
+                                    wrapMode: Text.Wrap
+                                    font.pixelSize: drawer.v.px(13)
+                                    font.weight: Font.Medium
+                                    font.underline: fixHover.hovered
+                                }
+                                HoverHandler { id: fixHover; cursorShape: Qt.PointingHandCursor }
+                                TapHandler {  // as QueueView's Tap
+                                    gesturePolicy: TapHandler.ReleaseWithinBounds
+                                    onPressedChanged: drawer.v.press(pressed)
+                                    onTapped: drawer.readOnly ? drawer.v.selectPast(fixRow.f.id) : drawer.v.select(fixRow.f.id)
+                                }
+                                ToolTip.visible: fixHover.hovered
+                                ToolTip.delay: 600
+                                ToolTip.text: qsTr("Open this fix: its spec, report, checks and every action")
+                            }
+                            Text {
+                                objectName: "queueDrawerFixStatus:" + fixRow.f.id
+                                width: parent.width
+                                text: [fixRow.f.id, drawer.v.fixStatus(fixRow.f)].filter(x => x).join(" · ")
+                                textFormat: Text.PlainText
+                                color: drawer.v.tone(fixRow.f.role)
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: drawer.v.px(12)
+                            }
+                            Text {  // when a draft would run
+                                objectName: "queueDrawerFixTiming:" + fixRow.f.id
+                                width: parent.width
+                                visible: text.length > 0
+                                text: fixRow.f.timing || ""
+                                textFormat: Text.PlainText
+                                color: drawer.v.cSub
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: drawer.v.px(12)
+                            }
+                            Flow {
+                                width: parent.width
+                                topPadding: drawer.v.px(3)
+                                spacing: drawer.v.px(8)
+                                visible: fixReady.shown || fixHold.shown || fixReview.shown || fixAnswer.shown || fixRetry.shown || fixDiff.shown
+                                QueueButton {
+                                    id: fixReady
+                                    objectName: "queueDrawerFixReady:" + fixRow.f.id
+                                    qv: drawer.v; maxWidth: fixCol.width; size: 28; primary: true
+                                    shown: fixRow.mine && fixRow.st === "draft"
+                                    pending: drawer.v.readyBusy(fixRow.f)
+                                    reserveText: qsTr("Mark ready"); text: pending ? qsTr("Marking\u2026") : reserveText
+                                    onClicked: drawer.v.markReady(fixRow.f.id)
+                                }
+                                QueueButton {
+                                    id: fixHold
+                                    objectName: "queueDrawerFixUnready:" + fixRow.f.id
+                                    qv: drawer.v; maxWidth: fixCol.width; size: 28
+                                    shown: fixRow.mine && fixRow.st === "ready" && !!fixRow.f.unready
+                                    pending: drawer.v.readyBusy(fixRow.f)
+                                    reserveText: qsTr("Move to draft"); text: pending ? qsTr("Moving\u2026") : reserveText
+                                    onClicked: drawer.v.moveToDraft(fixRow.f.id)
+                                }
+                                QueueButton {
+                                    id: fixReview
+                                    objectName: "queueDrawerFixReview:" + fixRow.f.id
+                                    qv: drawer.v; maxWidth: fixCol.width; size: 28; primary: true
+                                    shown: fixRow.mine && fixRow.st === "review" && !drawer.v.agentReviewing(fixRow.f)
+                                    text: qsTr("Review")
+                                    onClicked: drawer.v.openReview(fixRow.f.id)
+                                }
+                                QueueButton {
+                                    id: fixAnswer
+                                    objectName: "queueDrawerFixAnswer:" + fixRow.f.id
+                                    qv: drawer.v; maxWidth: fixCol.width; size: 28; primary: true; fill: drawer.v.cBlocked
+                                    shown: fixRow.mine && fixRow.st === "blocked" && !fixRow.f.lead_asked
+                                    text: qsTr("Answer\u2026")
+                                    onClicked: { drawer.v.select(fixRow.f.id); drawer.focusAnswer() }
+                                }
+                                QueueButton {
+                                    id: fixRetry
+                                    objectName: "queueDrawerFixRetry:" + fixRow.f.id
+                                    qv: drawer.v; maxWidth: fixCol.width; size: 28; primary: true; fill: drawer.v.cBlocked
+                                    shown: fixRow.mine && fixRow.st === "stale"
+                                    text: qsTr("Retry")
+                                    onClicked: drawer.v.act("queue_retry", fixRow.f.id)
+                                }
+                                QueueButton {
+                                    id: fixDiff
+                                    objectName: "queueDrawerFixDiff:" + fixRow.f.id
+                                    qv: drawer.v; maxWidth: fixCol.width; size: 28
+                                    shown: !drawer.readOnly && drawer.hasDiff(fixRow.f)
+                                    text: qsTr("Open diff")
+                                    onClicked: drawer.v.openItemDiff(fixRow.f)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Column {
                 width: parent.width
                 spacing: drawer.v.px(8)
@@ -534,12 +682,6 @@ Rectangle {
                 Field {
                     visible: !!drawer.it.behind_text && drawer.it.behind > 0
                     label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false
-                }
-                Field {
-                    // Its own: an item's `fixes` here also hold the fixes of those.
-                    readonly property var own: (drawer.it.fixes || []).filter(f => !(f.depth > 1) && !f.moved_up)
-                    visible: own.length > 0
-                    label: qsTr("Fixes"); value: own.map(f => f.id || f).join(", ")
                 }
                 Field {
                     objectName: "queueDrawerUncommitted"
@@ -1574,7 +1716,7 @@ Rectangle {
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }
                     // the worker and its work
                     QueueButton { qv: drawer.v; text: qsTr("Open diff")
-                        shown: !!drawer.it.worktree && ["running", "checking", "review", "blocked", "stale"].indexOf(drawer.state_) >= 0
+                        shown: drawer.hasDiff(drawer.it)
                         onClicked: drawer.v.openItemDiff(drawer.it) }
                     QueueButton { qv: drawer.v; text: drawer.showOutput ? qsTr("Hide check output") : qsTr("Check output")
                         shown: drawer.checks.some(c => (c.output_tail || "").length > 0)
