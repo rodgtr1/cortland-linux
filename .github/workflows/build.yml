@@ -94,6 +94,10 @@ jobs:
           echo "CCACHE_COMPRESS=1" >> "$GITHUB_ENV"
           ccache --zero-stats
 
+      # Stub tools, so it takes a second: no need to wait for the build.
+      - name: Test the test runner
+        run: sh tests/bin_test.sh
+
       - name: Build
         run: bin/build
 
