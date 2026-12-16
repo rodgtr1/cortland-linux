@@ -10978,7 +10978,7 @@ private slots:
         auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
         QCOMPARE(m.state(), QString("unchecked"));  // origin just asked: its answer is fresh, and soon old
         const QString m0 = m.sha("main"), clone = m.rig.dir.filePath("clone"), git0 = "--git-dir=" + m.origin;
-        m.rig.git({"clone", "-q", m.origin, clone});
+        m.rig.git({"clone", "-q", "-b", "main", m.origin, clone});
         // Someone else's push to main: this repository doesn't have it.
         auto elsewhere = [&](const QByteArray& content) {
             m.rig.write("clone/daemoncontrol.cpp", content);
@@ -11024,9 +11024,9 @@ private slots:
         QVERIFY(!queue::agentMay("queue_fix_conflicts"));
         QJsonObject r = ipc("queue_fix_conflicts");
         QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
-        QVERIFY(r["result"]["created"].toBool());
-        QCOMPARE(r["result"]["conflict_files"].toArray(), files);
-        const QString first = r["result"]["id"].toString();
+        QVERIFY(r.value("result")["created"].toBool());
+        QCOMPARE(r.value("result")["conflict_files"].toArray(), files);
+        const QString first = r.value("result")["id"].toString();
         auto fix = queue::loadItem(m.qdir, first);
         QVERIFY(fix);
         QCOMPARE(fix->state, queue::State::Ready);
@@ -11036,8 +11036,8 @@ private slots:
         QCOMPARE(fix->mergeTarget, m1);
         QVERIFY2(fix->body.contains("git merge " + m1) && fix->body.contains("- `daemoncontrol.cpp`"), qPrintable(fix->body));
         r = ipc("queue_fix_conflicts");
-        QVERIFY(r["ok"].toBool() && r["result"]["existing"].toBool() && !r["result"]["created"].toBool());
-        QCOMPARE(r["result"]["id"].toString(), first);
+        QVERIFY(r["ok"].toBool() && r.value("result")["existing"].toBool() && !r.value("result")["created"].toBool());
+        QCOMPARE(r.value("result")["id"].toString(), first);
         QCOMPARE(fixes(), QStringList{first});
         QCOMPARE(queue::loadItem(m.qdir, "qsixt")->fixes, QStringList{first});
         QVERIFY(!m.view().contains("candidate"));  // it's the fix's turn
@@ -11047,8 +11047,8 @@ private slots:
         fix->state = queue::State::Dropped;
         QVERIFY(queue::saveItem(m.qdir, *fix));
         r = ipc("queue_fix_conflicts");
-        QVERIFY(r["result"]["created"].toBool());
-        const QString second = r["result"]["id"].toString();
+        QVERIFY(r.value("result")["created"].toBool());
+        const QString second = r.value("result")["id"].toString();
         QVERIFY(second != first);
         QCOMPARE(queue::loadItem(m.qdir, second)->after, QStringList{"qsixt"});
 
@@ -11057,7 +11057,7 @@ private slots:
         m.saveItem(second, queue::State::Done, "queue/" + second, b, "qsixt", false);
         r = ipc("queue_fix_conflicts");
         QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
-        QVERIFY(!r["result"]["conflict"].toBool() && !r["result"]["created"].toBool());
+        QVERIFY(!r.value("result")["conflict"].toBool() && !r.value("result")["created"].toBool());
         m.rig.write("bin/gh", "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\ncase \"$1 $2\" in\n"
                               "  'pr view') cat \"$d/pr.json\" 2>/dev/null || exit 1;;\n"
                               "  'pr create') echo https://github.com/o/r/pull/9;;\n  *) exit 1;;\nesac\n");
@@ -11084,7 +11084,7 @@ private slots:
         }
         // The fix goes on the newest accepted item, the unit's tip.
         r = ipc("queue_fix_conflicts");
-        QCOMPARE(r["result"]["fix_of"].toString(), QString("qlate"));
+        QCOMPARE(r.value("result")["fix_of"].toString(), QString("qlate"));
         QCOMPARE(m.rig.read("bin/gh.log").count("pr create"), 1);
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
