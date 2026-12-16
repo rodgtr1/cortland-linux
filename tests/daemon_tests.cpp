@@ -12172,6 +12172,8 @@ private slots:
         m.item(id);
         // Deleted after a cursor move: the box is empty, and Cortland can't tell.
         m.type(pane, "draft");
+        // Observe the draft before waiting for empty, which is also the initial state.
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("draft"), 5000);
         m.type(pane, "\x1b[D");
         m.type(pane, "\x7f\x7f\x7f\x7f\x7f");
         QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QString(), 5000);
