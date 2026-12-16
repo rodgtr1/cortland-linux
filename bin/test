@@ -16,6 +16,7 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+. "$ROOT/bin/ccache-env"
 
 changed_only=0
 if [ "${1:-}" = "--changed-only" ]; then
