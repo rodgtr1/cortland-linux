@@ -1,0 +1,105 @@
+#!/bin/sh
+# The full local check to run before opening a pull request: bin/build, then
+# bin/test with every suite, as the `arch` job in .github/workflows/build.yml
+# does. It only builds and tests: it never commits, pushes or opens anything.
+#
+#   bin/pre-publish                 build, then run every suite
+#   bin/pre-publish --changed-only  the same, but reuse the last pass of a suite
+#                                   whose test binary and fixtures haven't
+#                                   changed (bin/test --changed-only)
+#
+# Ends with each suite's result, the tests that were skipped and why, and the
+# time taken. Exits with the code of whichever of the two failed. The suites
+# are bin/test's own list; the summary is read from what they print.
+#
+# It compiles on top of what is already in build/, as bin/build does. For
+# checks after each agent turn, use .cortland/verify.toml (README, Checks).
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT"
+
+case "$#:${1:-}" in
+    0:) mode="every suite runs" ;;
+    1:--changed-only) mode="--changed-only: unchanged suites reuse their last pass" ;;
+    *) echo "usage: bin/pre-publish [--changed-only]  (for some suites only: bin/test)" >&2; exit 2 ;;
+esac
+
+revision="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+    revision="$revision, with uncommitted changes"
+fi
+echo "bin/pre-publish: $revision"
+echo "bin/pre-publish: $mode"
+
+log="$(mktemp)"
+marker='' viewer=''
+cleanup() {
+    [ -z "$marker" ] || kill "$marker" 2>/dev/null || true
+    [ -z "$viewer" ] || kill "$viewer" 2>/dev/null || true
+    rm -f "$log"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+started="$(date +%s)"
+finish() {  # exit-code what
+    elapsed=$(($(date +%s) - started))
+    echo
+    echo "== bin/pre-publish =="
+    echo "Revision: $revision"
+    summary
+    echo "Elapsed: $((elapsed / 60))m $((elapsed % 60))s"
+    if [ "$1" = 0 ]; then
+        echo "PASSED. Nothing was published."
+    else
+        echo "FAILED: $2 (exit $1). Nothing was published."
+    fi
+    exit "$1"
+}
+
+# Reads bin/test's output: QtTest's lines, and bin/test's own for a reused pass.
+summary() {
+    awk '
+        /^\*+ Start testing of [^ ]+ \*+$/ { suite = $5; next }
+        /^SKIP   : / { sub(/^SKIP   : /, ""); skips = skips "  " $0 "\n"; next }
+        /^FAIL!  : / { sub(/^FAIL!  : /, ""); fails = fails "  " $0 "\n"; next }
+        /^Totals: / && suite != "" {
+            sub(/^Totals: /, "")
+            print "  ran     " suite ": " $0
+            ran++; suite = ""; next
+        }
+        /^[a-z]+ tests: unchanged since they last passed, skipped$/ {
+            print "  reused  " $1 ": not run, unchanged since it last passed"
+            reused++
+        }
+        END {
+            if (suite != "") print "  died    " suite ": stopped before its totals"
+            printf "Suites: %d ran to the end, %d reused\n", ran, reused
+            if (fails != "") printf "Failed tests:\n%s", fails
+            if (skips != "") printf "Skipped tests:\n%s", skips
+            else if (ran) print "Skipped tests: none"
+        }' "$log"
+}
+
+code=0
+bin/build || code=$?
+[ "$code" = 0 ] || finish "$code" "bin/build; no tests were run"
+
+# To a file with tail showing it, not a pipe into tee: the exit code stays
+# bin/test's, and a process that a dead suite left behind can't keep this
+# waiting for the pipe to close. tail stops, after a last read, once marker is
+# gone.
+sleep 2147483647 &
+marker=$!
+tail -n +1 -s 0.2 -f --pid="$marker" "$log" &
+viewer=$!
+bin/test "$@" > "$log" 2>&1 || code=$?
+kill "$marker"
+wait "$marker" 2>/dev/null || true
+marker=''
+wait "$viewer" || true
+viewer=''
+finish "$code" "bin/test"

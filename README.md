@@ -843,7 +843,18 @@ bin/build          # fetches libghostty-vt and the tree-sitter grammars on first
 build/cortland
 bin/test           # the test suites, offscreen (bin/test git app for some;
                    # --changed-only skips a suite unchanged since it passed)
+bin/pre-publish    # both, in full: run it before opening a pull request
 ```
+
+`bin/pre-publish` runs `bin/build` and then every suite in `bin/test`, as the
+build and test job on GitHub does, and ends with each suite's result, the
+skipped tests with their reasons, and the time taken. It stops at the first
+failure with that command's exit code, and never commits, pushes or opens
+anything. Every suite runs each time; `bin/pre-publish --changed-only` reuses
+the last pass of suites that haven't changed, and lists those as `reused`, not
+`ran`. It compiles on top of what's in `build/`; delete that folder first to
+build from nothing, as GitHub does. It takes far longer than a check after a
+turn should, so keep it out of `.cortland/verify.toml`.
 
 A build started while the installed Cortland is running hands its tab to that
 one. To run it on its own, give it its own socket:
