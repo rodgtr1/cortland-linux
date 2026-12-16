@@ -2054,6 +2054,16 @@ private slots:
         Item it = make(QStringLiteral("q7k2m"), State::Ready);
         it.branch = QStringLiteral("queue/q7k2m-x");
         it.base = QStringLiteral("main");
+        // Told never to merge, but for the one commit a Fix conflicts item names.
+        {
+            Item fix = it;
+            QVERIFY(workerPart(fix).contains("; never merge, rebase or push."));
+            fix.mergeTarget = "abc123";
+            QVERIFY(workerPart(fix).contains("; merge abc123 into it as the request says, and never merge anything else, rebase or push."));
+            QCOMPARE(parseItem(renderItem(fix), fix.id, nullptr)->mergeTarget, QString("abc123"));
+            limitAgentItem(fix);
+            QVERIFY(fix.mergeTarget.isEmpty());  // Cortland's to say, not an agent's
+        }
         const QString part = workerPart(it);
         QVERIFY(part.startsWith(QStringLiteral("Do queue item q7k2m")));  // the fake worker reads the id from here
         QVERIFY(part.contains(QStringLiteral("branch queue/q7k2m-x, started from main")));
@@ -6581,17 +6591,39 @@ private slots:
         f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "passed"}};
         f.trial.clean = false;
         f.trial.files = {QJsonObject{{"path", "a.cpp"}, {"why", "both changed the same lines"}}};
-        QCOMPARE(state(), QString("conflict/"));
+        QCOMPARE(state(), QString("conflict/fix_conflicts"));
         v = candidateView(f);
-        QCOMPARE(v["headline"].toString(), QString("Conflicts with main in 1 file"));
+        QCOMPARE(v["headline"].toString(), QString("Conflict with main · 1 file"));
         QVERIFY(v["reason"].toString().contains("It stays accepted"));
 
         // cortland-ctl says it under what's accepted, with how to act on it.
         const QJsonObject view{{"unit", "sabcd"}, {"kind", "stack"}, {"title", "Parser"}, {"status", "published"},
                                {"next_action", "none"}, {"reason", "PR #7 has it"}, {"candidate", v}};
         QString text = integrationText(view);
-        QVERIFY2(text.contains("  Merge:     Conflicts with main in 1 file\n             - a.cpp: both changed the same lines\n"), qPrintable(text));
+        QVERIFY2(text.contains("  Merge:     Conflict with main · 1 file\n             - a.cpp: both changed the same lines\n"), qPrintable(text));
         QCOMPARE(nextStep(view)["merge"].toObject(), v);
+        // On its PR already, that's still the one to view; not published, or
+        // missing from it, a push would only make a PR nobody can merge.
+        QCOMPARE(nextStep(view)["action"].toString(), QString("none"));
+        for (const char* push : {"open_pr", "push_to_pr"}) {
+            QJsonObject pending = view;
+            pending["status"] = "not_published";
+            pending["next_action"] = push;
+            pending["external_push"] = true;
+            const QJsonObject n = nextStep(pending, false);  // gh isn't needed for it
+            QCOMPARE(n["action"].toString(), QString("fix_conflicts"));
+            QCOMPARE(n["label"].toString(), QString("Fix conflicts"));
+            QVERIFY(n["enabled"].toBool() && !n.contains("note") && !n.contains("expect_commit"));
+            QVERIFY(integrationText(pending).contains("Fix conflicts, from its card in the Queue panel"));
+            pending["publishing"] = true;
+            QCOMPARE(nextStep(pending)["action"].toString(), QString("publishing"));
+        }
+        // With no origin there's nothing to publish to, so nothing to click.
+        f.hasOrigin = false;
+        QCOMPARE(state(), QString("conflict/"));
+        f.hasOrigin = true;
+        QVERIFY(mergeTrialFrom({}, 129, "usage: git merge-tree").tooOld);
+        QVERIFY(!mergeTrialFrom({}, 128, "fatal: bad object").tooOld);
         f.trial.clean = true;
         f.last = {};
         QJsonObject open = view;

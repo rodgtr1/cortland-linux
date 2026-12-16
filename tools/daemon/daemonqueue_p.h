@@ -182,6 +182,17 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
 void addCandidate(const QString& root, const Refs& refs, const queue::RemoteHeads& heads, qint64 now, const QJsonObject& results,
                   IntegrationCache& cache, QJsonObject& view);
 QJsonObject candidateResults(const QString& root);
+// Off the event loop: whether `head` conflicts with origin's `branch` as
+// origin has it now (docs/queue.md, "Before a PR is pushed"). Asks origin,
+// fetches that one branch if its commit isn't here, and tries the merge on
+// paper: no branch, index or worktree is touched. What it found is what the
+// integration view goes by from then on.
+struct TargetConflicts {
+    QString error;      // why it can't be told
+    QString target;     // origin's commit of it (empty: origin has no such branch)
+    QStringList files;  // in conflict (none: it merges)
+};
+TargetConflicts targetConflicts(const QString& root, const QString& head, const QString& branch, IntegrationCache& cache);
 // Off the event loop: a disposable worktree, its folder and git's record of
 // it gone; what went wrong, if anything. The caller checks that it's one.
 QString removeDisposable(const QString& root, const QString& dir);
@@ -202,6 +213,10 @@ queue::Landed landedCheck(const QString& root, const QList<queue::Item>& items, 
 // decides what starts calls it.
 QHash<QString, QJsonObject> overlapViews(const QString& root, const QList<queue::Item>& items, const QString& def, const Refs& refs,
                                          const QJsonArray& views, const queue::IsMerged& isMerged, IntegrationCache& cache);
+// origin's `branch` as origin has it now: its commit, empty when origin has
+// none. False, with `why`, when origin couldn't be asked or answers more
+// than one.
+bool originHead(const QString& root, const QString& branch, QString* sha, QString* why);
 // The commit of a full ref name ("refs/heads/main"); empty when there's none.
 QString branchCommit(const QString& root, const QString& ref);
 // A local branch's commit (queue::Tip), each asked of git once.

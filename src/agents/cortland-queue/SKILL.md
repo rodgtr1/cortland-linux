@@ -383,7 +383,8 @@ stack) already has. So before you add a fix item:
      your report or sign-off.
    - **Fixed upstream, not on your stack**: don't fix it again. Report that the branch
      needs the default branch brought in and the test run again after. That step is the
-     person's: you never merge or rebase.
+     person's: you never merge or rebase (but an item whose brief names the one commit to
+     merge, from the person's Fix conflicts, does merge that).
    - **Its fix is on your branch**: run the test again on your latest commit. If it still
      fails, the fix didn't hold: add it, with `--distinct`.
    - **Part of it is known**: add the rest alone, with a spec and `--test` for that part.

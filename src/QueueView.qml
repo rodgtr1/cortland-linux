@@ -355,10 +355,12 @@ Rectangle {
         if (prProblems[unit]) return prProblems[unit]
         return !prWork[unit] && next && next.problem ? next.problem : ""
     }
-    // A failure is over once its PR is there, or someone is at it again.
+    // A failure is over once its PR is there, or someone is at it again; and a
+    // refused push's once the card itself says it conflicts.
     function settlePrProblems() {
         for (const n of needs)
-            if (prProblems[n.id] && !prWork[n.id] && n.next && (n.next.action === "view_pr" || n.next.action === "publishing"))
+            if (prProblems[n.id] && !prWork[n.id] && n.next
+                    && (n.next.action === "view_pr" || n.next.action === "publishing" || n.next.action === "fix_conflicts"))
                 setPrProblem(n.id, "")
     }
     // A preview is over once its unit is held by a fix or another commit is
@@ -445,6 +447,7 @@ Rectangle {
         if (next.action === "open_pr" || next.action === "push_to_pr")
             openStackPr(stack, expectOf(next), next.action === "push_to_pr")
         else if (next.action === "preview_push") previewPush(stack, next)
+        else if (next.action === "fix_conflicts") fixConflicts(stack)
         else if (next.action === "refresh") refreshRemote(stack)
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
     }
@@ -459,6 +462,25 @@ Rectangle {
             })
         else if (merge.action === "cancel") act("queue_merge_check", unit, { cancel: true })
         else if (merge.action === "refresh") refreshRemote(unit)
+        else if (merge.action === "fix_conflicts") fixConflicts(unit)
+    }
+    // It conflicts with its target: one fix item that merges that in, ready
+    // to run. Nothing is pushed; Open PR or Push to PR is back once you've
+    // accepted it.
+    function fixConflicts(unit) {
+        if (prBusy(unit)) return
+        setPrWork(unit, "checking")
+        setPrProblem(unit, "")
+        act("queue_fix_conflicts", unit, {}, (res) => {
+            setPrWork(unit, "")
+            const r = res || {}
+            say(r.created ? qsTr("Added %1 to resolve the conflicts with %2.").arg(r.id).arg(r.target_branch)
+                : r.existing ? qsTr("%1 is resolving the conflicts already.").arg(r.id)
+                : qsTr("It doesn't conflict with %1 any more.").arg(r.target_branch), false)
+        }, (err) => {
+            setPrWork(unit, "")
+            say(err || qsTr("That didn't work."), true)
+        })
     }
     function refreshRemote(unit) {
         if (prBusy(unit)) return

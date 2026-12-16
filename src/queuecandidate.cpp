@@ -35,6 +35,7 @@ MergeTrial mergeTrialFrom(const QString& out, int exitCode, const QString& err) 
     if ((exitCode != 0 && exitCode != 1) || parts.value(0).trimmed().isEmpty()) {
         const QString why = err.trimmed().section(QLatin1Char('\n'), 0, 0);
         t.error = why.isEmpty() ? QStringLiteral("git merge-tree failed") : why;
+        t.tooOld = exitCode == 129;  // git's own code for a command line it doesn't know
         return t;
     }
     t.ok = true;
@@ -88,6 +89,29 @@ QString conflictLine(const QJsonObject& f, const QString& targetBranch) {
     side("target", targetBranch);
     side("accepted", QStringLiteral("accepted"));
     return line;
+}
+
+QString conflictFixSpec(const QString& title, const QString& targetBranch, const QString& target, const QString& head,
+                        const QStringList& files) {
+    QString list;
+    for (const QString& f : files) list += QStringLiteral("- `%1`\n").arg(f);
+    return QStringLiteral(
+               "Resolve the conflicts between \"%1\" and `origin/%2`, so its pull request can be merged.\n\n"
+               "The accepted work (`%3`, which this branch starts from) doesn't merge into `origin/%2` as it was at "
+               "`%4`. These files conflict:\n\n%5\n"
+               "1. Merge that exact commit into this branch: `git merge %4`. It's in this repository already. Merge "
+               "nothing else, and don't rebase.\n"
+               "2. Resolve every conflict so both sides keep what they meant: what %2 changed and what the accepted "
+               "work changed. Read each side's commits first (`git log --merge -p`). Don't drop one side to make it "
+               "merge; if the two can't both hold, ask.\n"
+               "3. Look for what merged cleanly but no longer fits together, such as a name one side changed and the "
+               "other still uses.\n"
+               "4. Commit the merge, and make the repository's checks pass.\n\n"
+               "Don't push: the person opens or updates the pull request once this is accepted. In the report, say how "
+               "each file was resolved.\n\n"
+               "To review it: the diff against the base also has everything %2 gained. `git show --remerge-diff <the "
+               "merge commit>` shows the resolution alone.\n")
+        .arg(title, targetBranch, head, target, list);
 }
 
 QString candidateOutcome(const QString& commit, const QJsonObject& resp, QString* why) {
@@ -188,13 +212,20 @@ QJsonObject candidateView(const CandidateFacts& f) {
         }
         out[QStringLiteral("files")] = files;
         set("conflict", "blocked",
-            files.size() == 1 ? QStringLiteral("Conflicts with %1 in 1 file").arg(onto)
-                              : QStringLiteral("Conflicts with %1 in %2 files").arg(onto).arg(files.size()),
+            files.size() == 1 ? QStringLiteral("Conflict with %1 · 1 file").arg(onto)
+                              : QStringLiteral("Conflict with %1 · %2 files").arg(onto).arg(files.size()),
             QStringLiteral("The accepted %1 can't be merged into %2 as it is. It stays accepted, and nothing was changed.")
                     .arg(sha7(f.head), at) + moved);
-        out[QStringLiteral("note")] =
-            QStringLiteral("To resolve it, add a fix item that merges %1 into %2 and settles these files, accept it, "
-                           "then check again.").arg(onto, f.branch);
+        if (f.hasOrigin) {
+            out[QStringLiteral("note")] = QStringLiteral("Fix conflicts adds a fix item that merges %1 in and settles these "
+                                                         "files. Nothing is pushed until you accept it and publish.")
+                                              .arg(onto);
+            action("fix_conflicts", QStringLiteral("Fix conflicts"));
+        } else {
+            out[QStringLiteral("note")] =
+                QStringLiteral("To resolve it, add a fix item that merges %1 into %2 and settles these files, accept it, "
+                               "then check again.").arg(onto, f.branch);
+        }
         return out;
     }
 

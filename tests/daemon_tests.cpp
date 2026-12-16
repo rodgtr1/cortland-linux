@@ -10925,7 +10925,7 @@ private slots:
         // cortland-ctl says the same.
         int code = 0;
         QString text = m.ctl({QStringLiteral("queue"), QStringLiteral("integration"), QStringLiteral("ssixt")}, &code);
-        QVERIFY2(code == 0 && text.contains(QStringLiteral("  Merge:     Conflicts with main in 1 file\n")) && text.contains(line), qPrintable(text));
+        QVERIFY2(code == 0 && text.contains(QStringLiteral("  Merge:     Conflict with main · 1 file\n")) && text.contains(line), qPrintable(text));
         text = m.ctl({QStringLiteral("queue"), QStringLiteral("check-merge"), QStringLiteral("ssixt"), QStringLiteral("--wait")}, &code);
         QVERIFY2(code == 1 && text.contains(line), qPrintable(text));
 
@@ -10965,6 +10965,128 @@ private slots:
         QCOMPARE(QString::fromUtf8(m.rig.git({QStringLiteral("--git-dir"), m.origin, QStringLiteral("for-each-ref"),
                                               QStringLiteral("--format=%(refname) %(objectname)")})).trimmed(),
                  QStringLiteral("refs/heads/main ") + m3);
+    }
+
+    // main gains a conflicting change nobody fetched: Open PR and Push to PR,
+    // previews too, refuse before anything is pushed or created, and the card
+    // says so. Fix conflicts adds one ready fix item, once; accepted, the PR
+    // goes out as usual.
+    void queueConflictStopsThePrAndGetsOneFix() {
+        MergeRig m;
+        wire(m.rig);
+        QVERIFY(m.setUp(false, "true"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        QCOMPARE(m.state(), QString("unchecked"));  // origin just asked: its answer is fresh, and soon old
+        const QString m0 = m.sha("main"), clone = m.rig.dir.filePath("clone"), git0 = "--git-dir=" + m.origin;
+        m.rig.git({"clone", "-q", m.origin, clone});
+        // Someone else's push to main: this repository doesn't have it.
+        auto elsewhere = [&](const QByteArray& content) {
+            m.rig.write("clone/daemoncontrol.cpp", content);
+            m.rig.git({"-C", clone, "commit", "-qam", "Elsewhere"});
+            m.rig.git({"-C", clone, "push", "-q", "origin", "HEAD:main"});
+            return QString::fromUtf8(m.rig.git({"-C", clone, "rev-parse", "HEAD"})).trimmed();
+        };
+        auto origin = [&] { return QString::fromUtf8(m.rig.git({git0, "for-each-ref", "--format=%(refname) %(objectname)"})).trimmed(); };
+        auto ipc = [&](const char* action, const QJsonObject& more = {}) {
+            QJsonObject o{{"action", action}, {"id", "ssixt"}, {"cwd", m.root}};
+            for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
+            return m.rig.ipc(o);
+        };
+        auto fixes = [&] {
+            QStringList ids;
+            for (const queue::Item& it : queue::loadItems(m.qdir))
+                if (!it.mergeTarget.isEmpty()) ids << it.id;
+            return ids;
+        };
+        const QString m1 = elsewhere(MergeRig::dispatch(MergeRig::unready()));
+        const QJsonArray files{"daemoncontrol.cpp"};
+
+        for (const bool preview : {true, false}) {
+            const QJsonObject r = ipc("queue_stack_pr", {{"preview", preview}, {"expect_commit", m.a}, {"expect_base", "main"}});
+            QVERIFY(!r["ok"].toBool());
+            QCOMPARE(r["code"].toString(), QString("conflict"));
+            QCOMPARE(r["conflict_files"].toArray(), files);
+            QCOMPARE(r["target_branch"].toString(), QString("main"));
+            QCOMPARE(r["target_commit"].toString(), m1);
+            QCOMPARE(origin(), "refs/heads/main " + m1);  // no push,
+            QVERIFY(m.rig.read("bin/gh.log").isEmpty());  // no PR, and nobody asked for one
+            // The card, without asking anyone again.
+            const QJsonObject v = m.view(false), c = v["candidate"].toObject();
+            QCOMPARE(c["headline"].toString(), QString("Conflict with main · 1 file"));
+            QCOMPARE(c["target"].toString(), m1);
+            QCOMPARE(queue::nextStep(v)["action"].toString(), QString("fix_conflicts"));
+            QVERIFY(!v.contains("publish_error"));
+        }
+        QCOMPARE(m.sha("main"), m0);  // the local one is yours
+        QCOMPARE(m.sha("queue/qsixt-unsent"), m.a);
+
+        // Two clicks: one fix.
+        QVERIFY(!queue::agentMay("queue_fix_conflicts"));
+        QJsonObject r = ipc("queue_fix_conflicts");
+        QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
+        QVERIFY(r["result"]["created"].toBool());
+        QCOMPARE(r["result"]["conflict_files"].toArray(), files);
+        const QString first = r["result"]["id"].toString();
+        auto fix = queue::loadItem(m.qdir, first);
+        QVERIFY(fix);
+        QCOMPARE(fix->state, queue::State::Ready);
+        QCOMPARE(fix->fixOf, QString("qsixt"));
+        QCOMPARE(fix->stack, QString("ssixt"));
+        QCOMPARE(fix->after, QStringList{"qsixt"});
+        QCOMPARE(fix->mergeTarget, m1);
+        QVERIFY2(fix->body.contains("git merge " + m1) && fix->body.contains("- `daemoncontrol.cpp`"), qPrintable(fix->body));
+        r = ipc("queue_fix_conflicts");
+        QVERIFY(r["ok"].toBool() && r["result"]["existing"].toBool() && !r["result"]["created"].toBool());
+        QCOMPARE(r["result"]["id"].toString(), first);
+        QCOMPARE(fixes(), QStringList{first});
+        QCOMPARE(queue::loadItem(m.qdir, "qsixt")->fixes, QStringList{first});
+        QVERIFY(!m.view().contains("candidate"));  // it's the fix's turn
+        QVERIFY(!ipc("queue_stack_pr")["ok"].toBool());  // held by it
+
+        // Dropped, another can be made, and isn't left waiting on that one.
+        fix->state = queue::State::Dropped;
+        QVERIFY(queue::saveItem(m.qdir, *fix));
+        r = ipc("queue_fix_conflicts");
+        QVERIFY(r["result"]["created"].toBool());
+        const QString second = r["result"]["id"].toString();
+        QVERIFY(second != first);
+        QCOMPARE(queue::loadItem(m.qdir, second)->after, QStringList{"qsixt"});
+
+        // Accepted: nothing to fix, and Open PR publishes the merge.
+        const QString b = m.commit({m.a, m1}, {{"daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unready() + MergeRig::unsent())}}, "Merge main");
+        m.saveItem(second, queue::State::Done, "queue/" + second, b, "qsixt", false);
+        r = ipc("queue_fix_conflicts");
+        QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
+        QVERIFY(!r["result"]["conflict"].toBool() && !r["result"]["created"].toBool());
+        m.rig.write("bin/gh", "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\ncase \"$1 $2\" in\n"
+                              "  'pr view') cat \"$d/pr.json\" 2>/dev/null || exit 1;;\n"
+                              "  'pr create') echo https://github.com/o/r/pull/9;;\n  *) exit 1;;\nesac\n");
+        r = ipc("queue_stack_pr");
+        QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
+        const QString head = "queue/" + second;
+        QVERIFY(origin().contains("refs/heads/" + head + " " + b));
+
+        // Push to PR the same: main moves again under a later fix.
+        m.rig.write("bin/pr.json", "{\"url\":\"https://github.com/o/r/pull/9\",\"number\":9,\"state\":\"OPEN\",\"headRefName\":\"" + head.toUtf8() +
+                                       "\",\"headRefOid\":\"" + b.toUtf8() + "\",\"baseRefName\":\"main\",\"isCrossRepository\":false}");
+        const QString d = m.commit({b}, {{"code.txt", "later\n"}}, "Later");
+        auto st = queue::loadStack(m.qdir, "ssixt");
+        st->items << "qlate";
+        QVERIFY(queue::saveStack(m.qdir, *st));
+        m.saveItem("qlate", queue::State::Done, "queue/qlate", d, "qsixt", false);
+        const QString m2 = elsewhere(MergeRig::dispatch(" QStringLiteral(\"queue_other\"),"));
+        const QString before = origin();
+        for (const bool preview : {true, false}) {
+            r = ipc("queue_stack_pr", {{"preview", preview}});
+            QCOMPARE(r["code"].toString(), QString("conflict"));
+            QCOMPARE(r["target_commit"].toString(), m2);
+            QCOMPARE(origin(), before);
+        }
+        // The fix goes on the newest accepted item, the unit's tip.
+        r = ipc("queue_fix_conflicts");
+        QCOMPARE(r["result"]["fix_of"].toString(), QString("qlate"));
+        QCOMPARE(m.rig.read("bin/gh.log").count("pr create"), 1);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
     // A check under way is for the commits it started with: stopped by you,

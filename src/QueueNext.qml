@@ -10,7 +10,8 @@ import QtQuick.Controls
 // it found. The action's button is the caller's.
 // Under it, apart from what's accepted or on the PR, whether it merges into
 // its target as both are now (docs/queue.md, "Merge readiness"): each file
-// in conflict, or each check the combination fails, and its own button,
+// in conflict (in the sidebar only how many: which is the tooltip's and the
+// drawer's), or each check the combination fails, and its own button,
 // which never publishes.
 // `brief` (the sidebar's cards): the headline and a short why only where no
 // button says what's next; the rest is the headline's tooltip, and the
@@ -105,6 +106,7 @@ Column {
         readonly property var m: box.n.merge || ({})
         // "name: what happened" for each check that didn't pass.
         readonly property var failing: (m.checks || []).map(c => c.name + ": " + (c.reason || c.state))
+        readonly property var fileLines: (m.files || []).map(f => f.line)
         readonly property string why: [m.reason, m.note].filter(x => x).join("\n")
         visible: !!box.n.merge
         width: parent.width
@@ -122,10 +124,10 @@ Column {
             HoverHandler { id: mergeHover; enabled: box.brief }
             ToolTip.visible: mergeHover.hovered && merge.why.length > 0
             ToolTip.delay: 600
-            ToolTip.text: box.brief ? merge.why : ""
+            ToolTip.text: box.brief ? merge.fileLines.map(l => "• " + l).concat(merge.why).join("\n") : ""
         }
         Repeater {
-            model: (merge.m.files || []).map(f => f.line).concat(merge.failing)
+            model: (box.brief ? [] : merge.fileLines).concat(merge.failing)
             delegate: Text {
                 required property var modelData
                 required property int index
@@ -151,8 +153,9 @@ Column {
             objectName: "queueMergeAction:" + box.unit
             qv: box.qv
             size: 32
-            // The caller's button is Refresh already: one is enough.
-            visible: !box.readOnly && !!merge.m.action && !(merge.m.action === "refresh" && box.n.action === "refresh")
+            // The caller's button is this one already: one is enough.
+            visible: !box.readOnly && !!merge.m.action && merge.m.action !== box.n.action
+            enabled: merge.m.action !== "fix_conflicts" || !box.qv.prBusy(box.unit)
             text: merge.m.label || ""
             onClicked: box.qv.runMerge(box.unit, merge.m)
             ToolTip.visible: hovered && merge.m.action === "check"

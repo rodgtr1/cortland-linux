@@ -530,6 +530,27 @@ answers what it would do (`plan`, `commit`, `remote_head`, `foreign_push`);
 the push that follows passes back what the preview showed (`expect_remote`,
 `expect_commit`), and is refused, with nothing pushed, if origin's head or
 the commit to publish changed in between.
+
+**Before a PR is pushed**, Open PR and Push to PR, their previews too, check
+that the accepted commit still merges into the branch the PR goes onto.
+They ask origin where that branch is, fetch it if its commit isn't here, and
+try the merge with `git merge-tree` (no branch or worktree is touched). In
+conflict, nothing is pushed and no PR is made: the request fails with `code:
+"conflict"` and the files, the card says `Conflict with main · 2 files`, and
+its button is **Fix conflicts** until the two merge again. A check that
+can't be made (origin doesn't answer) refuses the push too; a git before
+2.38 can't try the merge, so it isn't checked there.
+
+**Fix conflicts** (`queue_fix_conflicts`) checks again, then adds one fix item
+of the card's newest accepted item, ready to run. Its worker merges that
+exact commit of the target in (`merge_target:`, the only merge a worker's
+brief ever allows), resolves the files keeping what both sides meant, and
+passes the checks. While it's open, another click adds nothing, and the card
+is held as by any fix. If the two merge after all, it says so and adds
+nothing. Nothing is pushed: accept the fix, and Open PR or Push to PR
+publishes it. It's yours, not an agent's, to click, and Cortland never
+starts one by itself.
+
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main
@@ -683,7 +704,7 @@ target branch is the PR's base, else where Open PR aims.
 | `unchecked` | no conflict, and no finished check of these two | Check with main |
 | `waiting`, `checking` | the check waits for its heavy-check permit, or runs | Stop checking |
 | `failed` | no conflict, and a check didn't pass (each is named) | Check again |
-| `conflict` | they don't merge: each file, why, and the latest commits on each side that changed it | |
+| `conflict` | they don't merge: each file, why, and the latest commits on each side that changed it. The card says `Conflict with main · 2 files`; the files are in the drawer and the tooltip | Fix conflicts |
 | `unknown` | the target's commit isn't in this repository yet (`git fetch origin`), the accepted branch has moved past what was accepted, or git couldn't try the merge | Refresh |
 
 It's there for work that's accepted and still to be merged: not while a
@@ -708,8 +729,8 @@ heavy-check permit (below). It follows the same rules as a worker's checks:
 - They count as passed only if they ran on exactly the combined commit and
   left its checkout as it was.
 
-No branch, worktree or PR of yours is changed, and nothing is fetched,
-pushed or merged. The checkout goes when the checks end, when you stop
+No branch, worktree or PR of yours is changed, and these checks fetch,
+push and merge nothing. The checkout goes when the checks end, when you stop
 them (`--cancel`), and at the next start after cortlandd stopped
 mid-check. The commit is left for git's own garbage collection.
 

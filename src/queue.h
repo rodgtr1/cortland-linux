@@ -229,6 +229,11 @@ struct Item {
     // so Resume carries it on in the same conversation (cleared by a new run).
     QString timedOut;  // timed_out
 
+    // Set by Fix conflicts on the fix item it makes (docs/queue.md, "Fix
+    // conflicts"): the target branch's commit its worker merges in, the one
+    // merge a worker is told to make. Marks the fix, so a unit gets one.
+    QString mergeTarget;  // merge_target
+
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
 };

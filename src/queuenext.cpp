@@ -152,6 +152,16 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     } else {
         action = QStringLiteral("none");
     }
+    // It conflicts with its target, so a push would open or leave a PR nobody
+    // can merge: resolving that comes first (gh isn't needed for it).
+    const QJsonObject merge = v.value(QStringLiteral("candidate")).toObject();
+    if (str(merge, "action") == QLatin1String("fix_conflicts") &&
+        (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") || action == QLatin1String("preview_push"))) {
+        action = QStringLiteral("fix_conflicts");
+        label = str(merge, "label");
+        enabled = true;
+        note.clear();
+    }
     if ((action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
          action == QLatin1String("preview_push")) && !gh)
         note = QStringLiteral("%1 needs the GitHub CLI (gh) on cortlandd's PATH").arg(label);
@@ -178,7 +188,7 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
 
     // Whether it merges into its target as both are now: apart from what's
     // accepted or on the PR (queuecandidate.h's candidateView).
-    if (const QJsonObject m = v.value(QStringLiteral("candidate")).toObject(); !m.isEmpty()) out[QStringLiteral("merge")] = m;
+    if (!merge.isEmpty()) out[QStringLiteral("merge")] = merge;
     out[QStringLiteral("headline")] = headline;
     out[QStringLiteral("tone")] = tone;
     out[QStringLiteral("action")] = action;
@@ -241,11 +251,14 @@ QString integrationText(const QJsonObject& v, bool gh) {
         if (act == QLatin1String("check")) line(QString(), QStringLiteral("%1: cortland-ctl queue check-merge %2").arg(str(m, "label"), unit));
         else if (act == QLatin1String("cancel")) line(QString(), QStringLiteral("%1: cortland-ctl queue check-merge %2 --cancel").arg(str(m, "label"), unit));
         else if (act == QLatin1String("refresh")) line(QString(), QStringLiteral("Refresh: cortland-ctl queue integration %1 --refresh").arg(unit));
+        else if (act == QLatin1String("fix_conflicts")) line(QString(), QStringLiteral("%1: from its card in the Queue panel").arg(str(m, "label")));
     }
     const QString action = str(n, "action");
     QString nextText;
     if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") || action == QLatin1String("preview_push"))
         nextText = QStringLiteral("%1, from its card in the Queue panel (cortland-ctl doesn't publish)").arg(str(n, "label"));
+    else if (action == QLatin1String("fix_conflicts"))
+        nextText = QStringLiteral("Fix conflicts, from its card in the Queue panel (nothing is pushed)");
     else if (action == QLatin1String("refresh"))
         nextText = QStringLiteral("Refresh: cortland-ctl queue integration %1 --refresh").arg(str(v, "unit"));
     else if (action == QLatin1String("view_pr"))

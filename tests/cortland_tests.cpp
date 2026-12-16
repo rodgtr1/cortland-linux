@@ -14993,9 +14993,14 @@ private slots:
                 QQuickItem* act = h.find("queueMergeAction:sstak");
                 QCOMPARE(act->isVisible(), *label != 0);
                 if (*label) QCOMPARE(act->property("text").toString(), QString(label));
-                // Open PR is still its own button, whatever this says.
+                // Open PR is still its own button, whatever this says; but in
+                // conflict with main, Fix conflicts is in its place.
                 QVERIFY(h.find("queueStackPr:sstak")->isVisible());
-                if (QString(name) == "conflict") {
+                QCOMPARE(h.find("queueStackPr:sstak")->property("text").toString(),
+                         QString(QString(name) == "conflict" ? "Fix conflicts" : "Open PR"));
+                if (QString(name) == "conflict" && width == 360) {
+                    QVERIFY(!h.find("queueMergeLine:0"));  // the sidebar only counts them
+                } else if (QString(name) == "conflict") {
                     QQuickItem* line = h.find("queueMergeLine:0");
                     QVERIFY(line && line->isVisible());
                     QCOMPARE(line->property("text").toString(), "• " + m["files"][0]["line"].toString());
@@ -15025,7 +15030,8 @@ private slots:
         QTRY_VERIFY(h.view->property("drawerOpen").toBool());
         QTRY_VERIFY(h.find("queueDrawerIntegration")->isVisible());
         QQuickItem* drawer = h.find("queueDrawer");
-        QCOMPARE(h.find("queueMergeHeadline:sstak", drawer)->property("text").toString(), QString("Conflicts with main in 1 file"));
+        QCOMPARE(h.find("queueMergeHeadline:sstak", drawer)->property("text").toString(), QString("Conflict with main · 1 file"));
+        QVERIFY(h.find("queueMergeLine:0", drawer)->isVisible());  // which, and why
         if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(shots + "/merge-conflict-drawer.png"); }
     }
 

@@ -4,7 +4,8 @@
 // worktree is touched). When you ask, the combination's checks run in a
 // disposable detached worktree of a commit no ref names, under the
 // heavy-check permit. What they find is kept for exactly that pair of
-// commits. Nothing here moves a branch, fetches, pushes or merges.
+// commits. Nothing here moves a branch, pushes or merges; only
+// targetConflicts, asked before a push, fetches the target branch.
 
 #include "daemonserver.h"
 #include "daemonqueue_p.h"
@@ -195,6 +196,7 @@ void addCandidate(const QString& root, const Refs& refs, const queue::RemoteHead
     if (f.target.isEmpty()) f.target = refs.commits.value(QStringLiteral("refs/heads/") + f.targetBranch);
     const bool hasOrigin = !tracked.isEmpty() || heads.ok ||
                            git(root, {QStringLiteral("config"), QStringLiteral("--get"), QStringLiteral("remote.origin.url")}).ok;
+    f.hasOrigin = hasOrigin;
     // With no origin at all, this repository's branch is the only one.
     f.fresh = view.value(QStringLiteral("evidence")).toObject().value(QStringLiteral("complete")).toBool() ||
               (!hasOrigin && pr.isEmpty());
@@ -212,6 +214,38 @@ void addCandidate(const QString& root, const Refs& refs, const queue::RemoteHead
 }
 
 QJsonObject candidateResults(const QString& root) { return loadResults(root); }
+
+TargetConflicts targetConflicts(const QString& root, const QString& head, const QString& branch, IntegrationCache& cache) {
+    TargetConflicts out;
+    QString why;
+    if (!originHead(root, branch, &out.target, &why)) {
+        out.error = QStringLiteral("couldn't ask origin for %1: %2").arg(branch, why);
+        return out;
+    }
+    if (out.target.isEmpty()) return out;  // nothing there to conflict with
+    const QString tracking = QStringLiteral("refs/remotes/origin/") + branch;
+    if (branchCommit(root, tracking) != out.target) {
+        const Git f = git(root, {QStringLiteral("fetch"), QStringLiteral("--quiet"), QStringLiteral("--no-tags"),
+                                 QStringLiteral("--no-recurse-submodules"), QStringLiteral("origin"),
+                                 QStringLiteral("+refs/heads/%1:%2").arg(branch, tracking)});
+        // Another fetch may have had the ref just then: the commit is what counts.
+        if (branchCommit(root, out.target).isEmpty()) {
+            const QString e = f.err.trimmed().section(QLatin1Char('\n'), -1);
+            out.error = QStringLiteral("couldn't fetch origin's %1: %2").arg(branch, e.isEmpty() ? QStringLiteral("git fetch failed") : e);
+            return out;
+        }
+    }
+    {
+        const QMutexLocker lock(&cache.mutex);
+        if (const auto h = cache.heads.find(root); h != cache.heads.end() && h->ok) h->heads.insert(branch, out.target);
+    }
+    const queue::MergeTrial t = tryMerge(root, head, out.target, cache);
+    // A git that can't try it says nothing either way, as before this check.
+    if (!t.ok && !t.tooOld) out.error = QStringLiteral("git couldn't try merging it into %1: %2").arg(branch, t.error);
+    for (const QJsonValue& f : t.files) out.files << f.toObject().value(QStringLiteral("path")).toString();
+    if (t.ok && !t.clean && out.files.isEmpty()) out.error = QStringLiteral("git says it conflicts with %1, but not where").arg(branch);
+    return out;
+}
 
 }  // namespace daemonqueue
 

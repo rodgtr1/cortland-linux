@@ -19,6 +19,8 @@ namespace queue {
 //   push_to_pr    Push to PR (the recorded PR lacks later accepts): "Push to PR"
 //   preview_push  as push_to_pr, but someone else pushed to the PR's branch:
 //                 "Preview update" first, then the push with what it showed
+//   fix_conflicts as one of those three, but the accepted work conflicts
+//                 with its target (`merge`): "Fix conflicts" instead of a push
 //   refresh       what origin or GitHub has isn't known now: "Refresh"
 //   view_pr       nothing to do; the PR has it all (or merged): "View PR"
 //   wait          nothing to do yet: `reason` says what it waits for
@@ -39,7 +41,7 @@ namespace queue {
 // `tone`: done, needs, blocked or sub, for the panel's colours.
 // `merge`: the view's `candidate` as it is (queuecandidate.h), when it has one:
 // whether the accepted commit merges into its target as both are now. Its
-// own action (check, cancel, refresh) never publishes.
+// own action (check, cancel, refresh, fix_conflicts) never publishes.
 QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
 
 // The view as text for a terminal: a heading line ("<title> (stack s…):
