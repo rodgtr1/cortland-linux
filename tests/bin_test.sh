@@ -73,8 +73,8 @@ STUB
 chmod +x "$WORK/stubs/qmake6" "$WORK/stubs/make"
 export PATH="$WORK/stubs:$PATH"
 unset CORTLAND_LOCK_FD
-# CI sets these for its own build.
-unset CCACHE_DISABLE CCACHE_DIR CCACHE_BASEDIR CCACHE_NOHASHDIR CCACHE_COMPRESS
+# CI sets some of these for its own build, as may whoever runs this.
+for v in $(env | sed -n 's/^\(CCACHE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 export CORTLAND_SOCKET_PATH=/nonexistent
 
 bad=0
