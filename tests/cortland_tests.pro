@@ -13,6 +13,7 @@ INCLUDEPATH += ../src ../tools $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    nestedfixstack.h \
     ../src/singleinstance.h \
     ../src/agenthooks.h \
     ../src/agentinstaller.h \

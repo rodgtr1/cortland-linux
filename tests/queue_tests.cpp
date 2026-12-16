@@ -7,6 +7,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "nestedfixstack.h"
 #include "queue.h"
 #include "queuecandidate.h"
 #include "queuenext.h"
@@ -3234,6 +3235,207 @@ private slots:
         QCOMPARE(ids(v["loose"].toArray()), QStringList({"qcir1", "qself"}));
         QCOMPARE(under(v["loose"].toArray()[0]), QStringList({"qcir2:1", "qkid3:2"}));
         QVERIFY(under(v["loose"].toArray()[1]).isEmpty());
+    }
+
+    // "id:depth" of each fix on a track, by station: "qphs3 > qfxa1:1 …".
+    static QStringList drawnFixes(const QJsonObject& view) {
+        QStringList out;
+        for (const QJsonValue& t : view["tracks"].toArray())
+            for (const QJsonValue& st : t.toObject()["stations"].toArray()) {
+                QString line = st.toObject()["id"].toString();
+                for (const QJsonValue& f : st.toObject()["fixes"].toArray())
+                    line += QString(" %1:%2").arg(f.toObject()["id"].toString()).arg(f.toObject()["depth"].toInt());
+                out << line;
+            }
+        return out;
+    }
+    static QJsonObject drawn(const QJsonObject& view, const QString& id) {
+        for (const QJsonValue& t : view["tracks"].toArray())
+            for (const QJsonValue& st : t.toObject()["stations"].toArray()) {
+                if (st.toObject()["id"].toString() == id) return st.toObject();
+                for (const QJsonValue& f : st.toObject()["fixes"].toArray())
+                    if (f.toObject()["id"].toString() == id) return f.toObject();
+            }
+        return {};
+    }
+    // The track's counts are the readiness ones, however the fixes nest.
+    static void countsMatch(const NestedFixStack& s) {
+        const QJsonObject v = s.view();
+        const StackReady r = s.ready();
+        const QJsonObject t = v["tracks"].toArray()[0].toObject();
+        QCOMPARE(t["total"].toInt(), int(r.phases.size()));
+        QCOMPARE(t["fixes_total"].toInt(), int(r.fixes.size()));
+        QCOMPARE(t["fixes_done"].toInt(), int(r.fixes.size() - r.openFixes.size()));
+        QStringList ids;
+        for (const QJsonValue& id : v["units"].toArray()[0].toObject()["items"].toArray()) ids << id.toString();
+        QStringList all = r.phases + r.fixes;
+        ids.sort();
+        all.sort();
+        QCOMPARE(ids, all);  // each once, none missing
+    }
+
+    // sdbqm: a fix of a fix hangs under that fix, is counted as Needs you
+    // counts it, and says when it runs; the track stays until it's over.
+    void panelView_nestedStackFixes() {
+        NestedFixStack s;
+        const QList<Item> before = s.items;
+        QJsonObject v = s.view();
+        QCOMPARE(drawnFixes(v), QStringList({"qphs1", "qphs2", "qphs3 qfxa1:1 qfxb2:1 qfxc3:1 q6psn:1 qr5m5:2", "qphs4 q3ubf:1"}));
+        countsMatch(s);
+        QJsonObject t = v["tracks"].toArray()[0].toObject();
+        QCOMPARE(t["fixes_done"].toInt(), 4);
+        QCOMPARE(t["fixes_total"].toInt(), 6);
+        QCOMPARE(t["progress"].toDouble(), 0.8);  // 8 of 10
+        const QJsonObject card = v["needs"].toArray()[0].toObject();
+        QCOMPARE(card["role"].toString(), QStringLiteral("stack_held"));
+        QCOMPARE(card["meta"].toString(), QStringLiteral("4 phases accepted · 4 of 6 fixes accepted"));
+        const QJsonObject held = card["drafts"].toArray()[0].toObject();
+        QCOMPARE(held["id"].toString(), QStringLiteral("qr5m5"));
+        // Under its parent, and after the phase 4 fix: two separate things.
+        const QJsonObject draft = drawn(v, "qr5m5");
+        QCOMPARE(draft["fix_for"].toString(), QStringLiteral("the phase 3 fix q6psn"));
+        QCOMPARE(draft["status"].toString(), QStringLiteral("Draft · fix for the phase 3 fix q6psn"));
+        QCOMPARE(draft["timing"].toString(), QStringLiteral("Waits for the phase 4 fix q3ubf (running)"));
+        QCOMPARE(held["timing"].toString(), draft["timing"].toString());
+        QCOMPARE(draft["fix_label"].toString(), QStringLiteral("A failed step's output is cut off after one line"));
+        QCOMPARE(held["fix_label"].toString(), draft["fix_label"].toString());
+        QVERIFY(!held["reason"].toString().contains("Fix: Fix:"));
+        QCOMPARE(draft["title"].toString(), QStringLiteral("Fix: Fix: Phase 3: Show the proof card"));  // the record as it is
+        QVERIFY(!drawn(v, "q3ubf").contains("timing"));
+
+        // Only the nested draft is left: the track stays, and it can run.
+        s.accept("q3ubf");
+        v = s.view();
+        countsMatch(s);
+        QCOMPARE(v["tracks"].toArray()[0].toObject()["fixes_done"].toInt(), 5);
+        QCOMPARE(drawn(v, "qr5m5")["timing"].toString(), QStringLiteral("Can run once marked ready"));
+        QVERIFY(v["past"].toArray().isEmpty());
+        // Accepted: everything's over, and Past runs has it under its parent.
+        NestedFixStack accepted = s;
+        accepted.accept("qr5m5");
+        QVERIFY(accepted.ready().ready);
+        v = accepted.view();
+        QVERIFY(v["tracks"].toArray().isEmpty());
+        QCOMPARE(v["needs"].toArray()[0].toObject()["role"].toString(), QStringLiteral("stack_ready"));
+        QJsonArray past = v["past"].toArray()[0].toObject()["stations"].toArray();
+        QCOMPARE(past.size(), 4);
+        QCOMPARE(past[2].toObject()["fixes"].toArray()[4].toObject()["id"].toString(), QStringLiteral("qr5m5"));
+        QCOMPARE(past[2].toObject()["fixes"].toArray()[4].toObject()["depth"].toInt(), 2);
+        // Dropped instead: over too, counted by neither.
+        s.drop("qr5m5");
+        QVERIFY(s.ready().ready);
+        QCOMPARE(s.ready().fixes.size(), 5);
+        v = s.view();
+        QVERIFY(v["tracks"].toArray().isEmpty());
+        past = v["past"].toArray()[0].toObject()["stations"].toArray();
+        QCOMPARE(past[2].toObject()["fixes"].toArray()[4].toObject()["role"].toString(), QStringLiteral("dropped"));
+        // Reading it changed no record.
+        const NestedFixStack fresh;
+        for (int i = 0; i < before.size(); ++i) QCOMPARE(renderItem(fresh.items[i]), renderItem(before[i]));
+    }
+
+    // Dropped parents, missing ones and circles: every fix the readiness
+    // counts still shows, once.
+    void panelView_stackFixesWithoutAParent() {
+        {   // The fix it fixes was dropped: under what that one fixed.
+            NestedFixStack s;
+            s.drop("q6psn");
+            const QJsonObject v = s.view();
+            QCOMPARE(drawnFixes(v)[2], QStringLiteral("qphs3 qfxa1:1 qfxb2:1 qfxc3:1 qr5m5:1"));
+            QVERIFY(drawn(v, "qr5m5")["moved_up"].toBool());
+            QCOMPARE(drawn(v, "qr5m5")["status"].toString(), QStringLiteral("Draft · fix for the dropped fix q6psn"));
+            countsMatch(s);
+        }
+        {   // Its phase was dropped: on its own, a fix, and not numbered.
+            NestedFixStack s;
+            s.drop("qphs4");
+            const QJsonObject v = s.view();
+            QCOMPARE(drawnFixes(v).last(), QStringLiteral("q3ubf"));
+            QVERIFY(drawn(v, "q3ubf")["is_fix"].toBool());
+            QVERIFY(!drawn(v, "q3ubf").contains("number"));
+            QCOMPARE(drawn(v, "qphs3")["number"].toInt(), 3);
+            QCOMPARE(drawn(v, "qr5m5")["timing"].toString(), QStringLiteral("Waits for the fix q3ubf (running)"));
+            countsMatch(s);
+        }
+        {   // Its owner isn't in the queue: a phase, as readiness has it.
+            NestedFixStack s;
+            s.at("qr5m5").fixOf = "qgone";
+            const QJsonObject v = s.view();
+            QCOMPARE(drawnFixes(v).last(), QStringLiteral("qr5m5"));
+            QVERIFY(!drawn(v, "qr5m5")["is_fix"].toBool());
+            countsMatch(s);
+        }
+        {   // Hand edited: fixes of each other, of itself, and twice in the stack's list.
+            NestedFixStack s;
+            s.at("q3ubf").fixOf = "qr5m5";
+            s.at("qr5m5").fixOf = "q3ubf";
+            s.at("qfxa1").fixOf = "qfxa1";
+            s.stack.items << "qfxb2";
+            const QJsonObject v = s.view();
+            QCOMPARE(drawnFixes(v), QStringList({"qphs1", "qphs2", "qphs3 qfxb2:1 qfxc3:1 q6psn:1", "qphs4", "qfxa1", "q3ubf qr5m5:1"}));
+            countsMatch(s);
+            s.drop("q3ubf");  // a dropped one in the circle
+            s.at("q3ubf").fixOf = "q3ubf";
+            QCOMPARE(drawnFixes(s.view()).last(), QStringLiteral("qr5m5"));
+            countsMatch(s);
+        }
+    }
+
+    // When a draft fix runs comes from `after`, or from where Mark ready
+    // (placeFix) would put it.
+    void panelView_draftFixTiming() {
+        NestedFixStack s;
+        auto timing = [&] { return drawn(s.view(), "qr5m5")["timing"].toString(); };
+        s.drop("q3ubf");
+        QCOMPARE(timing(), QStringLiteral("Can't start: q3ubf was dropped"));
+        s.at("qr5m5").after = {"qgone"};
+        QCOMPARE(timing(), QStringLiteral("Can't start: qgone isn't in the queue"));
+        s.at("qr5m5").after = {"q3ubf", "qphs4"};
+        s.at("q3ubf").state = State::Review;
+        s.at("q3ubf").checks = "pass";
+        QCOMPARE(timing(), QStringLiteral("Waits for the phase 4 fix q3ubf (in review)"));
+        s.at("qr5m5").afterMode = AfterMode::Checks;
+        QCOMPARE(timing(), QStringLiteral("Can run once marked ready"));
+        // An item that hasn't started between them: marked ready, it goes first.
+        s.at("qr5m5").afterMode = AfterMode::Accept;
+        s.at("q3ubf").state = State::Draft;
+        QCOMPARE(timing(), QStringLiteral("Once marked ready, runs before the phase 4 fix q3ubf"));
+        Stack placed = s.stack;
+        QList<Item> items = s.items;
+        for (Item& it : items)
+            if (it.id == "qr5m5") it.state = State::Ready;
+        QCOMPARE(placeFix(placed, items, "qr5m5").before, QStringLiteral("q3ubf"));
+    }
+
+    void fixLabels() {
+        int n = 0;
+        QCOMPARE(withoutFix("Fix: fix:  Parser", &n), QStringLiteral("Parser"));
+        QCOMPARE(n, 2);
+        QCOMPARE(withoutFix("Fixtures: tidy"), QStringLiteral("Fixtures: tidy"));
+        QCOMPARE(fixSummary("<!-- a\nnote -->\n\n## What's wrong\n\n- **Fix:** the `title` wraps onto the dots. Then more."),
+                 QStringLiteral("the title wraps onto the dots"));
+        QCOMPARE(fixSummary("What to build: e.g. a b. More text here. And more."), QStringLiteral("e.g. a b. More text here"));
+        // Hard wrapped: joined, up to the paragraph's (or the list item's) end.
+        QCOMPARE(fixSummary("The card keeps its old\nsize when the window\nnarrows. Then more."),
+                 QStringLiteral("The card keeps its old size when the window narrows"));
+        QCOMPARE(fixSummary("- One thing\n  that wraps\n- Another\n"), QStringLiteral("One thing that wraps"));
+        QCOMPARE(fixSummary("What to build: A thing\nFiles it may touch: src\n"), QStringLiteral("A thing"));
+        QCOMPARE(fixSummary("```\ncode\n```\n# Only a heading\n"), QString());
+        const QString cut = fixSummary(QString("word ").repeated(60));
+        QVERIFY(cut.size() <= 101 && cut.endsWith("word" + QString(QChar(0x2026))));
+
+        NestedFixStack s;
+        auto label = [&](const QString& id) { return drawn(s.view(), id)["fix_label"].toString(); };
+        // A title of its own stays.
+        s.at("qr5m5").title = "Show ten lines of output";
+        QCOMPARE(label("qr5m5"), QStringLiteral("Show ten lines of output"));
+        // Legacy items, with no spec to go by: which fix it's for, and "Fix:" once.
+        s.at("qr5m5").title = "Fix: Fix: Phase 3: Show the proof card";
+        s.at("qr5m5").body.clear();
+        QCOMPARE(label("qr5m5"), QStringLiteral("Fix for q6psn: A failed step shows as unknown on the card"));
+        s.at("q6psn").body.clear();
+        QCOMPARE(label("qr5m5"), QStringLiteral("Fix for q6psn: Phase 3: Show the proof card"));
+        QCOMPARE(label("q6psn"), QStringLiteral("Fix: Phase 3: Show the proof card"));
     }
 
     void shortWorkerAndElapsed() {

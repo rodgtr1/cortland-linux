@@ -8,5 +8,5 @@ TARGET = queue_tests
 TEMPLATE = app
 
 INCLUDEPATH += ../src
-HEADERS += ../src/queue.h ../src/queuenext.h ../src/queueoverlap.h ../src/queuecandidate.h ../src/queueexplain.h ../src/taskboard.h
+HEADERS += nestedfixstack.h ../src/queue.h ../src/queuenext.h ../src/queueoverlap.h ../src/queuecandidate.h ../src/queueexplain.h ../src/taskboard.h
 SOURCES += queue_tests.cpp ../src/queue.cpp ../src/queuenext.cpp ../src/queueoverlap.cpp ../src/queuecandidate.cpp ../src/queueexplain.cpp ../src/taskboard.cpp

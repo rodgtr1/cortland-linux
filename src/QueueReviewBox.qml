@@ -161,7 +161,8 @@ Item {
                         Text {
                             objectName: "queueReviewTitle"
                             width: parent.width
-                            text: box.it.title || ""
+                            text: box.v.titleOf(box.it)
+                            textFormat: Text.PlainText
                             color: box.v.cText
                             wrapMode: Text.Wrap
                             font.pixelSize: box.v.px(box.v.narrow ? 16 : 18)
