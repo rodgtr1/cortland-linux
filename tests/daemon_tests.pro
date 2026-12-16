@@ -110,6 +110,8 @@ SOURCES += \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
     ../src/queuenext.cpp \
+    ../src/queueoverlap.cpp \
+    ../src/queuecandidate.cpp \
     ../src/queueexplain.cpp \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \
@@ -130,6 +132,7 @@ SOURCES += \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemongate.cpp \
     ../tools/daemon/daemonbaseline.cpp \
+    ../tools/daemon/daemoncandidate.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \
     ../tools/daemon/headlessvt.cpp

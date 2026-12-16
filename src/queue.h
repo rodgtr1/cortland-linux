@@ -19,10 +19,15 @@
 namespace queue {
 
 enum class State { Draft, Ready, Running, Checking, Review, Blocked, Stale, Done, Dropped };
-enum class AfterMode { Accept, Checks };
+// Merged: opt in to wait until the default branch has each dependency's
+// accepted commit, and start from there (never stacked on its branch).
+enum class AfterMode { Accept, Checks, Merged };
 
 QString stateName(State s);
 std::optional<State> stateFromName(const QString& name);
+// "accept", "checks" or "merged"; nullopt for any other.
+QString afterModeName(AfterMode m);
+std::optional<AfterMode> afterModeFromName(const QString& name);
 
 // What happens to an item; each is an arrow in queue.md's States diagram.
 enum class Event {
@@ -79,6 +84,10 @@ struct Item {
     QString worker;
     QStringList after;
     AfterMode afterMode = AfterMode::Accept;
+    // paths: the files and folders it plans to change, repository-relative
+    // (queueoverlap.h). Empty: not known, which never means "none". Advice
+    // only: they don't order items or limit what its worker may touch.
+    QStringList paths;
     QString stack;
     QString doneWhen = QStringLiteral("verify");
     QString timeout;
@@ -268,8 +277,8 @@ QString renderStack(const Stack& stack);
 // titled by its heading, each after the one before. The first phase is after
 // whatever the plan's own `after` names. The plan's other fields (worker,
 // after_mode, done_when, state, …) are every phase's defaults; a phase
-// overrides worker, done_when, after_mode, timeout, budget_usd or sandbox with
-// "key: value" lines right under its heading.
+// overrides worker, done_when, after_mode, paths, timeout, budget_usd or
+// sandbox with "key: value" lines right under its heading.
 struct ParsedStack {
     Stack stack;
     QList<Item> items;
@@ -352,18 +361,55 @@ QString unreadyBlocker(const Item& item);
 using Lookup = std::function<const Item*(const QString& id)>;
 using IsMerged = std::function<bool(const QString& branch)>;
 
+// Whether a done dependency's accepted commit is in the default branch, and
+// if not (or it can't be told), why: a clause naming the dependency. What an
+// after_mode: merged item waits on; landing() decides it.
+struct Landing {
+    bool landed = false;
+    QString why;
+};
+using Landed = std::function<Landing(const Item& dependency)>;
+// The commit a branch is at now; empty when there's no such branch.
+using Tip = std::function<QString(const QString& branch)>;
+
 // Dependency rule: accept mode needs every item it's after done; checks mode
-// needs each done or in review with passing checks.
-bool depsMet(const Item& item, const Lookup& lookup, QString* why = nullptr);
+// needs each done or in review with passing checks; merged mode needs each
+// done and `landed` (without `landed`, nothing has: it fails closed). `why`
+// names first what never clears by itself: every dependency that's missing
+// or dropped, then a cycle. Then what it waits for: the first one, or in
+// merged mode each one.
+bool depsMet(const Item& item, const Lookup& lookup, QString* why = nullptr, const Landed& landed = {});
+// The cycle `item` waits on, as "qa → qb → qa", through the `after` of items
+// not started yet (draft, ready, stale); it may be one further up that `item` isn't in. Empty: none.
+QStringList dependencyCycle(const Item& item, const Lookup& lookup);
 
 // Base rule: every dependency merged → the default branch; one unmerged → its
-// branch; two or more → wait, with "merge qA or qB first".
+// branch; two or more → wait, with "merge qA or qB first". In merged mode it
+// is always the default branch: depsMet has proved what's in it.
 struct Base {
     enum Kind { Default, Dependency, Wait } kind = Default;
     QString branch;  // what to start from (empty when waiting)
+    QString commit;  // the commit of `branch` it was decided on, which the worker starts from (cortlandd pins it)
     QString waitReason;
 };
 Base decideBase(const Item& item, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch);
+
+// A ready item could start now (slots aside): its dependencies are met and
+// its base is decided. Else `why` says what it waits for. With `tip` the base
+// is pinned to its branch's commit, and a done dependency it would build on
+// must still be at its accepted commit: commits added or rewritten since were
+// never accepted, and Open PR refuses them for the same reason.
+bool canStart(const Item& item, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch,
+              const Landed& landed, const Tip& tip, Base* base = nullptr, QString* why = nullptr);
+
+// Whether a dependency is still the one an item was picked on: the same run
+// and report, on the same base, accepted at the same commit (or accepted
+// since, when the item didn't wait for that).
+bool sameRevision(const Item& picked, const Item& now);
+
+// A ready item in merged mode with something to wait on: what it waits for
+// (a merge, a pull) happens outside Cortland.
+bool waitsForMerge(const Item& item);
 
 // States that hold one of the runner's slots: the worker is at work.
 bool holdsSlot(State s);
@@ -375,7 +421,8 @@ QList<const Item*> panelOrder(const QList<Item>& items);
 
 // Pick-next: the first ready item in panel order whose dependencies are met
 // and whose base can be decided, if fewer than `maxRunning` hold a slot.
-// `waiting` says why each ready item that was passed over waits.
+// `waiting` says why each ready item that was passed over waits. `landed` is
+// depsMet's, for the items in merged mode.
 struct Pick {
     QString id;  // empty: nothing to start
     Base base;
@@ -387,7 +434,7 @@ struct Pick {
 // nothing to do until they run, and the next item's worker can get on
 // meanwhile. Once its checks start it holds one again.
 Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch,
-              const QSet<QString>& waitingChecks = {});
+              const QSet<QString>& waitingChecks = {}, const Landed& landed = {}, const Tip& tip = {});
 // The items holding a slot, as pickNext counts them.
 int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks = {});
 // Pick-next's rule for every ready item, slots aside: why each one that
@@ -395,7 +442,7 @@ int slotsHeld(const QList<Item>& items, const QSet<QString>& waitingChecks = {})
 // item not in it would start if the runner were on with a free slot: what a
 // paused runner holds back.
 QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged& isMerged,
-                                        const QString& defaultBranch);
+                                        const QString& defaultBranch, const Landed& landed = {}, const Tip& tip = {});
 
 // Stale rule: the ids of items after `depId` that have started, which a
 // retry or drop of `depId` leaves stale.
@@ -858,6 +905,7 @@ struct RemotePr : RemoteLook {
     QString headRefName;
     QString headRefOid;   // the head's commit (at merge, for a merged PR)
     QString baseRefName;
+    QString mergeCommit;  // the commit on its base that merged it (squash, rebase or merge)
     bool crossRepository = false;
 };
 // gh pr view's --json answer; not ok when it isn't a pull request.
@@ -887,6 +935,22 @@ struct IntegrationFacts {
 // unknown; next_action: none, wait, refresh, open_pr, push_to_pr,
 // open_new_pr, retry or resolve.
 QJsonObject integration(const IntegrationUnit& unit, const QList<Item>& items, const IntegrationFacts& facts);
+
+// What landing() goes by, for one dependency.
+struct LandingFacts {
+    QString defaultBranch;
+    QString target;        // the default branch's commit here: what a worker would start from
+    QString originTarget;  // git's record of origin's, if any: only to say "pull"
+    QString prUrl;         // the PR recorded for its stack (or loose item), if any
+    RemotePr pr;           // GitHub's last answer about that PR
+    std::function<std::optional<bool>(const QString& a, const QString& b)> contains;  // IntegrationFacts'
+};
+// Whether `target` has `dependency`'s accepted commit (docs/queue.md,
+// "Waiting for the merge"). Two proofs count: the commit is in `target`; or,
+// as a squash or rebase merge leaves no ancestry, its recorded PR was merged
+// into the default branch with that commit in its head, and `target` has the
+// commit GitHub says merged it. Anything missing, failed or unknown: not landed.
+Landing landing(const Item& dependency, const LandingFacts& facts);
 
 // ---- The panel and the folder (phase 3) ----
 
@@ -948,6 +1012,9 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           {kind: "stack", stack, title, finished, done, dropped, total, branch, pr, stations}
 //           (each phase a station, dropped ones too, with its fixes) or
 //           {kind: "item", id, title, finished, branch, pr, stations: [its station]}
+//   overlaps: pairs of items that touch the same files with no order between
+//           them (each item's `overlap`, queueoverlap.h), once each, in panel
+//           order: [{id, other, files, tip}]; not those accepted already both
 //   counts: {review, reviewing, blocked, stale, running, open, stack_ready, stack_held, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);

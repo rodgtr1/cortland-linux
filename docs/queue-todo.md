@@ -158,7 +158,8 @@ From the first real run (proof cards, 2026-12-10): the queue saved the work but 
 
 From the Shopify Rust rewrite post; see queue.md phase 6. Decide scope and order before starting.
 
-- [ ] Declared files: `touch:` / `dont_touch:` checked against the diff; no two items with overlapping patterns run at once.
+- [x] Planned paths (`paths:`) compared with what other open items plan and change: advice in the panel, the drawer and `queue overlap`; both still run (queue.md, "Overlapping work").
+- [ ] Declared files: `touch:` / `dont_touch:` checked against the diff.
 - [ ] Failing test as done-when (fails on base, passes after, test unchanged); "test first" stack template.
 - [ ] Tests-not-weakened check (deleted/changed tests, new skips).
 - [ ] "Find work" items that produce drafts.

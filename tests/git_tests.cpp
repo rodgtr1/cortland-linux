@@ -21,7 +21,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QScopeGuard>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QSignalSpy>
@@ -1825,6 +1827,53 @@ private slots:
         worktrees.remove(other.at("work"), "work", true, other.repo.path);
         QTRY_VERIFY_WITH_TIMEOUT(worktrees.message().contains("no longer checked out"), 10000);
         QVERIFY(QFileInfo::exists(other.at("work") + "/late.txt"));
+    }
+
+    // Two windows (or a window and anything else of Cortland's) merging into
+    // one checkout: one at a time; another repository doesn't wait, and a
+    // holder that died holds nothing.
+    void mergesIntoOneCheckoutTakeTurns() {
+        WorktreeRig rig({"one", "two"});
+        WorktreeRig other({"one"});
+        auto commit = [](const WorktreeRig& r, const QString& b) {
+            WorktreeRig::write(r.at(b) + "/" + b + ".txt", "x\n");
+            Repo::gitIn(r.at(b), {"add", "-A"});
+            Repo::gitIn(r.at(b), {"commit", "-q", "-m", b});
+        };
+        commit(rig, "one");
+        commit(rig, "two");
+        commit(other, "one");
+        const QString path = worktree::mergeLockPath(rig.at("two"));  // one for all its worktrees
+        QCOMPARE(path, worktree::mergeLockPath(rig.repo.path));
+        {
+            QLockFile held(path);
+            QVERIFY(held.tryLock(0));
+            const auto r = worktree::merge("one", rig.repo.path, 200);
+            QVERIFY(!r.value);
+            QVERIFY2(r.error.contains("Another merge is still going on"), qPrintable(r.error));
+            QVERIFY(!rig.repo.exists("one.txt"));
+            QVERIFY(worktree::merge("one", other.repo.path, 200).value.has_value());
+        }
+        // Both at once: each lands.
+        auto one = QtConcurrent::run([&] { return worktree::merge("one", rig.repo.path); });
+        auto two = QtConcurrent::run([&] { return worktree::merge("two", rig.repo.path); });
+        QVERIFY2(one.result().value && two.result().value, qPrintable(one.result().error + two.result().error));
+        QVERIFY(rig.repo.exists("one.txt") && rig.repo.exists("two.txt"));
+        QCOMPARE(rig.status(rig.repo.path), QString());
+
+        // Left by a process that's gone.
+        QProcess gone;
+        gone.start("true", QStringList());
+        QVERIFY(gone.waitForStarted());
+        const qint64 pid = gone.processId();
+        QVERIFY(gone.waitForFinished());
+        WorktreeRig::write(path, QByteArray::number(pid) + "\ncortland\n" + QSysInfo::machineHostName().toUtf8() + "\n");
+        commit(rig, "two");
+        WorktreeRig::write(rig.at("two") + "/more.txt", "x\n");
+        Repo::gitIn(rig.at("two"), {"add", "-A"});
+        Repo::gitIn(rig.at("two"), {"commit", "-q", "-m", "more"});
+        const auto after = worktree::merge("two", rig.repo.path, 2000);
+        QVERIFY2(after.value.has_value(), qPrintable(after.error));
     }
 
     // Removing the selected worktree, where the focused pane also is.
