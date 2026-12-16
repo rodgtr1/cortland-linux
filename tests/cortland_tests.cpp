@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <functional>
 #include <QDir>
 #include <QDirIterator>
@@ -1911,7 +1912,7 @@ private slots:
                                     {"asked": "looks right", "kind": "screenshot", "proof": "I looked"}]})",
                               &p, &error),
                  qPrintable(error));
-        const QList<proof::Step>& steps = p.parts[0].steps;
+        const QList<proof::Step> steps = p.parts[0].steps;  // p is replaced by the site check below.
         QCOMPARE(steps.size(), 7);
         QCOMPARE(steps[0], (proof::Step{"open", "/settings", {}, -1}));
         QCOMPARE(steps[1], (proof::Step{"type", "Ada", "#name", -1}));
@@ -12491,8 +12492,25 @@ private slots:
             QueueHarness h(width);
             QVERIFY(h.view);
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-            h.window.resize(width, width == 1200 ? 1300 : 1150);
+            h.window.resize(width, width == 1200 ? 1300 : width == 280 ? 700 : 1150);
             const bool wide = width == 1200;
+            // A wrapped fix can push the next action below the viewport.
+            // Scroll as a user would, then exercise the actual pointer target.
+            auto tapVisible = [&](QQuickItem* item) {
+                QVERIFY(item);
+                QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+                for (auto* f = item->parentItem(); f; f = f->parentItem()) {
+                    if (!f->inherits("QQuickFlickable")) continue;
+                    const QRectF at = item->mapRectToItem(f, item->boundingRect());
+                    if (at.top() >= 0 && at.bottom() <= f->height()) continue;
+                    const qreal limit = std::max(0.0, f->property("contentHeight").toReal() - f->height());
+                    const qreal y = f->property("contentY").toReal() + at.center().y() - f->height() / 2;
+                    f->setProperty("contentY", std::clamp(y, 0.0, limit));
+                    QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+                }
+                QVERIFY2(QRectF(QPointF(), h.window.size()).contains(rect(item).center()), qPrintable(item->objectName()));
+                h.tap(item);
+            };
             auto save = [&](const char* what) {
                 if (shot.isEmpty()) return;
                 QTest::qWait(350);
@@ -12517,7 +12535,7 @@ private slots:
                 QCOMPARE(h.tooltipOf(h.find("queueTrackFix:qr5m5")),
                          "Fix for the phase 3 fix q6psn · draft\nWaits for the phase 4 fix q3ubf (running)\n" + name);
                 save("folded");
-                h.tap(h.find("queueTrackExpand:sdbqm"));
+                tapVisible(h.find("queueTrackExpand:sdbqm"));
                 QTRY_VERIFY(h.find(rowName + "qr5m5"));
             }
             QTRY_VERIFY(h.find(rowName + "qr5m5")->isVisible() && h.find(rowName + "qr5m5")->height() > 0);
@@ -12546,18 +12564,18 @@ private slots:
             const QVariantMap ready{{"action", "queue_ready"}, {"id", "qr5m5"}}, drop{{"action", "queue_drop"}, {"id", "qr5m5"}};
             QQuickItem* button = h.find("queueReady:qr5m5", row);
             QVERIFY(button && button->isVisible() && rect(button).right() <= width + 0.5);
-            h.tap(button);
+            tapVisible(button);
             QTRY_COMPARE(lastRequest(), ready);
             QCOMPARE(h.view->property("selected").toString(), QString());
             FakeQueueModel::s_requests.clear();
             QTRY_VERIFY(h.find("queueStackHeldReady:qr5m5")->isEnabled());
-            h.tap(h.find("queueStackHeldReady:qr5m5"));
+            tapVisible(h.find("queueStackHeldReady:qr5m5"));
             QTRY_COMPARE(lastRequest(), ready);
-            h.tap(h.find("queueStackHeldDrop:qr5m5"));
+            tapVisible(h.find("queueStackHeldDrop:qr5m5"));
             QTRY_COMPARE(h.find("queueStackHeldDrop:qr5m5")->property("text").toString(), QString("Click again to drop"));
-            h.tap(h.find("queueStackHeldDrop:qr5m5"));
+            tapVisible(h.find("queueStackHeldDrop:qr5m5"));
             QTRY_COMPARE(lastRequest(), drop);
-            h.tap(title);
+            tapVisible(title);
             QTRY_COMPARE(h.view->property("selected").toString(), QString("qr5m5"));
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
@@ -12567,9 +12585,9 @@ private slots:
             FakeQueueModel::s_requests.clear();
             QQuickItem* drawerDrop = h.find("queueDrawerDrop");
             QVERIFY(drawerDrop && drawerDrop->isVisible());
-            h.tap(drawerDrop);
+            tapVisible(drawerDrop);
             QTest::qWait(50);
-            if (lastRequest().isEmpty()) h.tap(h.find("queueDrawerDrop"));  // a second click, if it asks
+            if (lastRequest().isEmpty()) tapVisible(h.find("queueDrawerDrop"));  // a second click, if it asks
             QTRY_COMPARE(lastRequest(), drop);
             QMetaObject::invokeMethod(h.view, "closeDrawer");
             QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
@@ -12584,7 +12602,7 @@ private slots:
             QVERIFY(h.findText("Can run once marked ready", h.find(rowName + "qr5m5")));
             save("alone");
             if (!wide) {
-                h.tap(h.find("queueTrackTitle:sdbqm"));
+                tapVisible(h.find("queueTrackTitle:sdbqm"));
                 QTRY_COMPARE(h.view->property("selected").toString(), QString("qr5m5"));
                 QMetaObject::invokeMethod(h.view, "closeDrawer");
                 QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
