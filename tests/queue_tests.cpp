@@ -4148,8 +4148,8 @@ private slots:
 
     // The integration view: a stack's draft fix holds it like one in line
     // (in_progress / wait, never open_pr or push_to_pr), with a PR or
-    // without; a loose item's draft fix doesn't.
-    void integrationWaitsForAStacksDraftFix() {
+    // without; a loose item's draft fix does the same.
+    void integrationWaitsForADraftFix() {
         const QString a(40, 'a'), b(40, 'b'), m(40, 'm');
         Stack st;
         st.id = QStringLiteral("sdrft");
@@ -4195,18 +4195,137 @@ private slots:
         QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("in_progress/wait"));
         QVERIFY2(v["reason"].toString().contains("PR #9 will need it"), qPrintable(v["reason"].toString()));
         QVERIFY(nextStep(v, true).contains("pr"));  // the PR still shows
-        // The same draft of a loose item: Open PR as before.
+        // The same draft of a loose item, with no PR, with that PR, and with
+        // everything accepted merged: never Open PR, Push to PR or done.
         Item lone = p1;
         lone.stack.clear();
         Item lf = fx;
         lf.stack.clear();
         lf.fixOf = lone.id;
-        const QList<Item> loose{lone, lf};
+        QList<Item> loose{lone, lf};
+        auto looseView = [&] { return integration(*looseUnit(loose[0], loose, QStringLiteral("main")), loose, fa); };
+        const RemotePr open = fa.pr;
         fa.pr = {};
-        v = integration(*looseUnit(lone, loose, QStringLiteral("main")), loose, fa);
-        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("not_published/open_pr"));
-        // A loose item's draft fix doesn't hold its Ready for PR card either.
-        QVERIFY(looseReady(lone, loose, "main").ready);
+        v = looseView();
+        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("in_progress/wait"));
+        QVERIFY2(v["reason"].toString().contains("qdfxx (Cover it) is a draft, not marked ready (Mark ready or drop it)"),
+                 qPrintable(v["reason"].toString()));
+        QVERIFY(nextStep(v, true)["label"].toString().isEmpty());
+        // cortland-ctl queue integration: the blocker, and no PR to open.
+        const QString said = integrationText(v, true);
+        QVERIFY2(said.contains("wait: Fix qdfxx (Cover it) is a draft") && !said.contains("Open PR,"), qPrintable(said));
+        fa.pr = open;
+        loose[0].prUrl = st.prUrl;
+        loose[0].prBranch = p1.branch;
+        loose[0].publishedCommit = a;
+        v = looseView();
+        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("in_progress/wait"));
+        QCOMPARE(nextStep(v, true)["pr"].toObject()["url"].toString(), st.prUrl);  // its link stays
+        fa.targetLocal = a;
+        v = looseView();
+        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QStringLiteral("in_progress/wait"));
+        QVERIFY2(v["reason"].toString().contains("needs a new PR"), qPrintable(v["reason"].toString()));
+        fa.targetLocal = m;
+        // Dropped: the PR has everything. Accepted: Push to PR, to its commit.
+        loose[1].state = State::Dropped;
+        QCOMPARE(looseView()["status"].toString(), QStringLiteral("published"));
+        loose[1].state = State::Done;
+        loose[1].branch = QStringLiteral("queue/qdfxx");
+        loose[1].acceptedCommit = b;
+        fa.contains = [&](const QString& c, const QString& t) -> std::optional<bool> { return c == t || (c == a && t == b); };
+        v = looseView();
+        QCOMPARE(v["next_action"].toString(), QStringLiteral("push_to_pr"));
+        QCOMPARE(nextStep(v, true)["expect_commit"].toString(), b);
+    }
+
+    // #83 (qfznh, qj79v): a reviewer's draft fix made before its loose item
+    // was accepted holds its PR as a stack's does: held, never ready, one
+    // card naming it, with the PR kept. So does a late draft of a fix.
+    void looseHeldByDraftFixUntilAcceptedOrDropped() {
+        Item root = make(QStringLiteral("qfzna"), State::Done, {}, QStringLiteral("queue/qfzna"));
+        root.title = QStringLiteral("Explain lead changes");
+        root.acceptedCommit = QString(40, 'a');
+        root.followups = QStringList{QStringLiteral("qjdrf")};
+        Item fix = make(QStringLiteral("qjdrf"), State::Draft);
+        fix.title = QStringLiteral("Fix: Explain lead changes");
+        fix.fixOf = root.id;
+        QList<Item> items{root, fix};
+        auto panel = [&] {
+            QJsonArray rows;
+            for (const Item& it : items) rows << toJson(it);
+            const StackReady r = looseReady(items[0], items, "main");
+            QJsonObject so{{"id", root.id}, {"title", root.title}, {"items", QJsonArray{root.id}}, {"loose", true}};
+            if (r.ready) so["ready"] = stackReadyJson(r, items);
+            else if (r.held) so["held"] = stackReadyJson(r, items);
+            return panelView(rows, QJsonArray{so}, 0);
+        };
+        StackReady r = looseReady(items[0], items, "main");
+        QVERIFY(!r.ready);
+        QVERIFY(r.held);
+        QCOMPARE(r.pendingDrafts, QStringList{fix.id});
+        QCOMPARE(r.branch, root.branch);
+        QJsonObject v = panel();
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 0);
+        QCOMPARE(v["counts"].toObject()["stack_held"].toInt(), 1);
+        QJsonObject card = v["needs"].toArray()[0].toObject();
+        QCOMPARE(card["role"].toString(), QStringLiteral("stack_held"));
+        QCOMPARE(card["kind"].toString(), QStringLiteral("Not ready for PR"));
+        QCOMPARE(card["title"].toString(), root.title);
+        QCOMPARE(card["meta"].toString(), QStringLiteral("Accepted · 0 of 1 fix accepted"));
+        QVERIFY(card["loose"].toBool());
+        QVERIFY(!card.contains("next"));
+        const QJsonObject d = card["drafts"].toArray()[0].toObject();
+        QCOMPARE(d["id"].toString(), fix.id);
+        QVERIFY2(d["reason"].toString().startsWith("A draft fix of qfzna (Explain lead changes) from its review, not marked ready"),
+                 qPrintable(d["reason"].toString()));
+
+        // Marked ready, running, in review, blocked, stale: held, with no
+        // card here (its own station or card is the next step).
+        for (State in : {State::Ready, State::Running, State::Review, State::Blocked, State::Stale}) {
+            items[1].state = in;
+            r = looseReady(items[0], items, "main");
+            QVERIFY2(r.held && !r.ready, qPrintable(stateName(in)));
+            QVERIFY(r.pendingDrafts.isEmpty());
+            QCOMPARE(panel()["counts"].toObject()["stack_held"].toInt(), 0);
+        }
+        // Accepted: ready at its commit. Published and dismissed there, then
+        // a late draft of that fix: held, whatever was dismissed.
+        items[1].state = State::Done;
+        items[1].branch = QStringLiteral("queue/qjdrf");
+        items[1].acceptedCommit = QString(40, 'b');
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.ready && !r.held);
+        QCOMPARE(r.commit, QString(40, 'b'));
+        items[0].prUrl = QStringLiteral("https://github.com/o/r/pull/83");
+        items[0].prBranch = root.branch;
+        items[0].publishedCommit = QString(40, 'b');
+        items[0].prDismissed = items[1].branch;
+        items[0].prDismissedCommit = QString(40, 'b');
+        Item late = make(QStringLiteral("qlatf"), State::Draft);
+        late.title = QStringLiteral("Fix: Fix: Explain lead changes");
+        late.fixOf = fix.id;
+        items << late;
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.held && !r.ready);
+        QCOMPARE(r.pendingDrafts, QStringList{late.id});
+        card = panel()["needs"].toArray()[0].toObject();
+        QCOMPARE(card["held"].toObject()["pr_url"].toString(), items[0].prUrl);
+        QCOMPARE(card["meta"].toString(), QStringLiteral("Accepted · 1 of 2 fixes accepted · PR #83 stays as it is until then"));
+        // Dropped: as it was before it, dismissed and on its PR. Accepted: past it.
+        items[2].state = State::Dropped;
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.ready && r.dismissed && r.prCurrent);
+        items[2].state = State::Done;
+        items[2].branch = QStringLiteral("queue/qlatf");
+        items[2].acceptedCommit = QString(40, 'c');
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.ready && !r.dismissed && !r.prCurrent);
+        QCOMPARE(r.commit, QString(40, 'c'));
+        // A draft under a dropped fix left the chain with it: it holds nothing.
+        items[1].state = State::Dropped;
+        items[2].state = State::Draft;
+        r = looseReady(items[0], items, "main");
+        QVERIFY(r.ready && r.fixes.isEmpty());
     }
 
     // The stack file keeps `dismissed`, the item file `accepted_by`; a retry
@@ -4926,7 +5045,7 @@ private slots:
         QCOMPARE(stackPrTitle(st), QStringLiteral("sabcd"));
     }
 
-    // A loose item accepted is a stack of one for its PR; its fixes in line
+    // A loose item accepted is a stack of one for its PR; its open fixes
     // hold it back, a done fix moves its branch; not for stacked items.
     void looseItemReadyForPr() {
         Item a = make(QStringLiteral("qa"), State::Review, {}, QStringLiteral("queue/qa"));
@@ -4942,7 +5061,7 @@ private slots:
         QVERIFY(!looseReady(a, {a, f}, "main").ready);  // a fix in line
         f.state = State::Draft;
         r = looseReady(a, {a, f}, "main");
-        QVERIFY(r.ready);
+        QVERIFY(!r.ready && r.held);  // a draft too
         QCOMPARE(r.openFixes, QStringList{QStringLiteral("qf")});
         QCOMPARE(r.branch, QStringLiteral("queue/qa"));
         f.state = State::Done;
@@ -5051,14 +5170,14 @@ private slots:
         items[0].prDismissed.clear();
         items[0].prDismissedCommit.clear();
 
-        // A nested fix in line holds the card back; a nested draft doesn't.
+        // A nested fix in line holds the card back; so does a nested draft.
         Item f3 = make(QStringLiteral("qfixc"), State::Review, {QStringLiteral("qfixb")}, QStringLiteral("queue/qfixc-x"));
         f3.fixOf = f2.id;
         items << f3;
         QVERIFY(!looseReady(items[0], items, "main").ready);
         items[3].state = State::Draft;
         r = looseReady(items[0], items, "main");
-        QVERIFY(r.ready);
+        QVERIFY(!r.ready && r.held);
         QCOMPARE(r.commit, c2);
         QCOMPARE(r.openFixes, QStringList{f3.id});
         // Done without an accepted commit (incomplete): it's the newest, and

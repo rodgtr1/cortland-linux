@@ -467,7 +467,15 @@ dismissed it for an earlier branch; once it's dropped instead, the card
 comes with the newest accepted branch. Either way that's when the one
 `stack_ready` event goes out. A fix added after the card appeared (a late
 draft) takes the card away again until it's accepted or dropped. A loose
-item's card (below) keeps its own rule: a draft fix of it doesn't hold it.
+item's card (below) goes by the same rule.
+
+**Checked again at the last moment.** A click may have waited for its turn
+on the branch, and asking origin and GitHub takes time. So cortlandd reads
+the queue's files again when its turn comes, again right before it pushes,
+and again before it creates a PR. A fix added meanwhile, or another accepted
+commit, stops it: nothing is pushed, and the reply names the fix. (Only a fix
+added during the push itself leaves the branch pushed with no PR, and the
+reply says so. Open PR carries on from there once the fix is settled.)
 
 Actions: **Copy branch**; **Open diff**, the whole stack against its base in
 a changes pane (on the last item's worktree if it's still there, else a
@@ -572,17 +580,27 @@ aborts only itself, never one somebody else has going there.
 
 **A loose item gets one too.** An item in no stack, once accepted with a
 branch, gets the same card as a stack of one, **Ready for PR**: its title,
-branch and base, its verdict and sign-off, its fix items (a fix of it in
-line holds the card back; a done fix moves the branch), and the same Copy
+branch and base, its verdict and sign-off, its fix items (an open fix of it,
+a draft included, holds the card back; a done fix moves the branch), and the same Copy
 branch, Open diff, Open PR and Dismiss. A loose item added `after:` an
 item that's still in an unfinished stack builds on that item's branch, so
 its card waits for that stack's PR (see "Where Open PR aims" above).
 Its fix items are the whole chain: a fix of a fix (at any depth) counts
-like a fix of the item, in line holding the card back, done moving the
+like a fix of the item, open (a draft too) holding the card back, done moving the
 branch to the newest accept (the one built on the others, by `fix_of:` and
 `after:`), and the card, its actions, its notification and the
 integration view all go by the same chain. A fix under a dropped fix is
-left out with it: it's built on work that was dropped. A fix has no card
+left out with it: it's built on work that was dropped, so it holds nothing.
+While a fix is open the item is **held**, as a stack is (`held` in place of
+`ready` on its `stacks[]` entry): no Ready for PR card or `loose_ready` event,
+and Open PR, Push to PR, Open diff and Dismiss are refused, naming the fix.
+Held by a draft it has a **Not ready for PR** card, with Mark ready and Drop
+on each draft and the link to its PR if it has one. That card shows even if
+you'd dismissed the one before the draft. Accepted, the fix brings back the
+Ready for PR card at its commit, with Open PR or Push to PR; dropped, the
+card is as it was before the fix. Once everything accepted is merged no PR is
+held back, so a draft fix added then has only its own place under the item.
+A fix has no card
 of its own; `queue_stack_pr` with a fix's id says whose card it is. Once
 the item's PR is open, a fix accepted at any depth shows **Push to PR** on
 that one card, which fast-forwards the PR's own head branch to the newest
@@ -620,7 +638,7 @@ into another branch than the default one, `on_pr`, `published` by record, `no`, 
 
 | status | when | next action |
 |---|---|---|
-| `in_progress` | a phase isn't accepted, or a fix in line isn't (in a stack, a draft fix too) | `wait` |
+| `in_progress` | a phase isn't accepted, or a fix isn't (a draft fix too) | `wait` |
 | `waiting` | no PR yet, and its base has no PR (an unpublished parent); or its PR was merged into another branch (a parent's), which the default branch doesn't have yet | `wait` |
 | `not_published` | accepted, no PR recorded | `open_pr` |
 | `published` | origin's PR head is exactly the accepted commit | `none` |
@@ -725,7 +743,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
 | any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
-| `wait` | nothing: the reason says what it waits for | a phase or fix in line (in a stack, a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
+| `wait` | nothing: the reason says what it waits for | a phase or fix (a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
 
 Nothing else pushes: an update is offered only for `open_pr` and

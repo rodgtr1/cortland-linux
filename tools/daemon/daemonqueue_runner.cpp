@@ -1707,8 +1707,6 @@ void DaemonServer::queueLooseReadyCheck(const QString& root, const QString& item
         } else {
             reason = QStringLiteral("Accepted: %1 onto %2 for a PR.").arg(rd.branch, rd.base);
         }
-        if (!rd.openFixes.isEmpty())
-            reason += QStringLiteral(" Open fix items, not on it yet: %1.").arg(rd.openFixes.join(QStringLiteral(", ")));
         queueChanged(root, {},
                      {{QStringLiteral("kind"), QStringLiteral("loose_ready")},
                       {QStringLiteral("id"), now->id},

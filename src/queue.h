@@ -787,8 +787,8 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
 // the loose integration view all go by this chain.
 QList<const Item*> looseFixes(const Item& item, const QList<Item>& items);
 // A loose item's own Ready for PR card (no stack): ready once it's accepted
-// with a branch and every fix in its chain (looseFixes) marked ready is
-// accepted too, as a stack of one. Its branch is the newest done one of it
+// with a branch and every fix in its chain (looseFixes) is accepted too, as a
+// stack of one; held while one is open, a draft included. Its branch is the newest done one of it
 // and its fixes; dismissed by its pr_dismissed (and pr_dismissed_commit).
 // Not ready for an item in a stack or a fix.
 StackReady looseReady(const Item& item, const QList<Item>& items, const QString& defaultBranch);
@@ -987,8 +987,9 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           blocked and stale items, as cards {id, title, kind, role, where, meta,
 //           signoff? (the reviewer's sign-off or feedback, once it gave a verdict)}; a
 //           stack's card has role stack_ready, id and stack its id, and its `ready`.
-//           A stack held by draft fixes (stacks[].held with a pending fix) gets,
-//           after them, a card of role stack_held: id and stack its id, `held`, and
+//           A stack or loose item held by draft fixes (stacks[].held with a pending fix) gets,
+//           after them, a card of role stack_held: id and stack its id, `loose`, `pr_state`
+//           (GitHub's last answer, "" when not known), `held`, and
 //           `drafts` [{id, title, fix_label, timing, fix_of, reason, from_review, station}], each to
 //           Mark ready or drop; counts.stack_held is how many drafts that is
 //   tracks: one per stack with an open item, a fix of a fix included {stack, title,
