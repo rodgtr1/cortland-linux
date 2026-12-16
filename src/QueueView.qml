@@ -1421,8 +1421,7 @@ Rectangle {
                     && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
                 readonly property bool showChecks: view.noChecks && view.hasItems
                 readonly property bool showNotice: view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen && !view.empty
-                readonly property var overlaps: view.hasItems ? view.vd.overlaps || [] : []
-                visible: qm.error.length > 0 || showPaused || showMoving || showWhy || showChecks || overlaps.length > 0
+                visible: qm.error.length > 0 || showPaused || showMoving || showWhy || showChecks
                          || qm.errors.length > 0 || showNotice
                 Text {
                     width: parent.width
@@ -1461,49 +1460,6 @@ Rectangle {
                     visible: parent.showWhy
                     dot: view.cMuted
                     text: "<font color='" + view.cText + "'>" + qsTr("Nothing starts:") + "</font> " + view.esc(view.status.why || "")
-                }
-                // Items touching the same files with no order between them
-                // (docs/queue.md, "Overlapping work"). Advice: none of them
-                // waits for it. A tap opens the first, whose drawer says more.
-                Note {
-                    id: overlapNote
-                    objectName: "queueOverlapNote"
-                    readonly property var pairs: parent.overlaps
-                    visible: pairs.length > 0
-                    dot: view.cNeeds
-                    text: "<font color='" + view.cText + "'>" + qsTr("Same files, no order set.") + "</font> "
-                          + qsTr("These can still run together; merge one, then update the other.")
-                    Repeater {
-                        model: overlapNote.pairs.slice(0, 3)
-                        delegate: Item {
-                            id: pairLine
-                            required property var modelData
-                            objectName: "queueOverlap:" + modelData.id + ":" + modelData.other
-                            width: parent.width
-                            height: pairText.implicitHeight
-                            Text {
-                                id: pairText
-                                width: parent.width
-                                text: pairLine.modelData.id + " + " + pairLine.modelData.other + ": " + pairLine.modelData.files
-                                textFormat: Text.PlainText
-                                wrapMode: Text.Wrap
-                                color: pairHover.hovered ? appTheme.foreground : view.cText
-                                font.family: view.mono
-                                font.pixelSize: view.px(11)
-                            }
-                            HoverHandler { id: pairHover; cursorShape: Qt.PointingHandCursor }
-                            Tap { onTapped: view.select(pairLine.modelData.id) }
-                            ToolTip.visible: pairHover.hovered
-                            ToolTip.delay: 600
-                            ToolTip.text: pairLine.modelData.tip
-                        }
-                    }
-                    Text {
-                        visible: overlapNote.pairs.length > 3
-                        text: qsTr("and %1 more: cortland-ctl queue overlap").arg(overlapNote.pairs.length - 3)
-                        color: view.cSub
-                        font.pixelSize: view.px(11)
-                    }
                 }
                 ChecksNote { visible: parent.showChecks }
                 Repeater {
@@ -2932,7 +2888,6 @@ Rectangle {
                 height: Math.max(0, emptyCol.anchors.topMargin + emptyCol.height + view.px(24)
                                     - (view.narrow ? mainCol.y : mainCol.spacing))
             }
-            QueueAudit { qv: view; model: qm }
             PastRuns {}
         }
     }

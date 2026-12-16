@@ -14792,9 +14792,9 @@ private slots:
         if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(shots + "/merge-conflict-drawer.png"); }
     }
 
-    // Overlapping work (docs/queue.md): the panel names each pair and its
-    // files, a tap opens the item, and its drawer says what to do, as
-    // queue::overlaps and panelView shape it. Nothing about starting changes.
+    // Overlapping work (docs/queue.md): the panel itself has no note about it;
+    // an item's drawer names what it overlaps and says what to do, as
+    // queue::overlaps shapes it. Nothing about starting changes.
     // CORTLAND_QUEUE_OVERLAP_SHOT=<dir> saves screenshots.
     void queueOverlapShowsPairsAndAdvice() {
         auto reset = qScopeGuard([] { FakeQueueModel::s_overlaps.clear(); FakeQueueModel::s_loose.clear(); });
@@ -14828,13 +14828,13 @@ private slots:
             QueueHarness h(width);
             QVERIFY(h.view);
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-            QVERIFY(h.find("queueOverlapNote")->isVisible());
-            QQuickItem* pair = h.find("queueOverlap:" + v["overlaps"][0]["id"].toString() + ":" + v["overlaps"][0]["other"].toString());
-            QVERIFY(pair && pair->isVisible());
+            const QString id = v["overlaps"][0]["id"].toString();
+            QVERIFY(!h.find("queueOverlapNote"));
+            QVERIFY(!h.find("queueOverlap:" + id + ":" + v["overlaps"][0]["other"].toString()));
             if (!shots.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QStringLiteral("%1/panel-%2.png").arg(shots).arg(width)); }
-            h.tap(pair);
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, id));
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
-            QCOMPARE(h.view->property("selected").toString(), v["overlaps"][0]["id"].toString());
+            QCOMPARE(h.view->property("selected").toString(), id);
             QTRY_VERIFY(h.find("queueDrawerOverlap")->isVisible());
             QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qflt2"));
             QTRY_VERIFY(h.find("queueDrawerOverlap")->property("value").toString().contains("qsrt1 (Sort results by date, running) touches src/search/query.cpp"));
@@ -14842,7 +14842,7 @@ private slots:
             QVERIFY2(said.contains("Both can run.") && said.contains("Can't tell for qdoc3"), qPrintable(said));
             if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(QStringLiteral("%1/drawer-%2.png").arg(shots).arg(width)); }
         }
-        // None: no note. A proposed plan's phases name their planned paths.
+        // A proposed plan's phases name their planned paths.
         FakeQueueModel::s_overlaps.clear();
         auto unpropose = qScopeGuard([] { FakeQueueModel::s_proposals.clear(); });
         queue::Proposal p;
@@ -14854,7 +14854,6 @@ private slots:
         FakeQueueModel::s_proposals = {preview.toVariantMap()};
         QueueHarness h(360);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-        QVERIFY(!h.find("queueOverlapNote")->isVisible());
         QTRY_VERIFY(h.find("queueProposalPaths:0"));
         QVERIFY(h.find("queueProposalPaths:0")->property("text").toString().endsWith("src/search, tests/query_test.cpp"));
         QVERIFY(h.find("queueProposalPaths:0")->property("visible").toBool());

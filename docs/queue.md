@@ -366,13 +366,12 @@ at work without them (more may come), and one whose changes git couldn't read
 are named as ones it can't tell about. No line ever says there's no overlap:
 only "none found in what's planned and changed so far".
 
-**Where it shows.** The panel has one note, "Same files, no order set", with
-each pair's ids and paths (the first three; a tap opens the item; pairs both
-accepted are left out). The drawer has the item's planned paths and, under
-Overlap, each other item with the paths and what to do: add `after` to run
-them in order, or merge one and update the other. `cortland-ctl queue overlap
-[id]` prints the same for every open item, and `queue list` and `queue show`
-have it as `overlap`. A path without "(planned)" has been changed by both.
+**Where it shows.** When you ask for it; the panel itself has no note about
+it. An item's drawer has its planned paths and, under Overlap, each other item
+with the paths and what to do: add `after` to run them in order, or merge one
+and update the other. `cortland-ctl queue overlap [id]` prints the same for
+every open item, or one, and `queue list` and `queue show` have it as
+`overlap`. A path without "(planned)" has been changed by both.
 A proposed plan's preview shows its planned paths; they're compared once the
 plan is added.
 
@@ -831,16 +830,17 @@ about all of it: did everything you accepted reach origin's default branch?
 A PR that GitHub calls merged may have gone into a parent's branch after the
 parent had landed, and a fix may have been accepted after its PR merged.
 
-**Verify landed work**, above Past runs in the panel, or
+To find out, run
 
 ```sh
 cortland-ctl queue audit [stack|id] [--json]
 ```
 
-checks the whole queue, or one stack or loose item. It reads only: origin is
-asked (`git ls-remote`) at the start and again at the end, GitHub about the
-recorded PRs, and the rest is this repository's history. It fetches, pushes
-and merges nothing, and offers no button that does. Agents' panes may run it.
+It checks the whole queue, or one stack or loose item, and is only in the CLI:
+the panel doesn't show it. It reads only: origin is asked (`git ls-remote`) at
+the start and again at the end, GitHub about the recorded PRs, and the rest is
+this repository's history. It fetches, pushes and merges nothing. Agents'
+panes may run it.
 
 **What it goes through** is the item and stack files, not the cards and
 tracks: every accepted phase, loose item and fix at any depth, those whose
@@ -869,8 +869,8 @@ recorded is listed too, landed or not.
 every accepted commit landed, nothing unresolved (a draft, or work not
 accepted yet: "landed, with items unresolved"), every record there (a stack
 file or item that's gone or unreadable is named), and origin and the queue the
-same at the end as at the start. `cortland-ctl` exits 0 only then. In the
-panel an answer stops counting after 2 minutes, or once the queue changes.
+same at the end as at the start. `cortland-ctl` exits 0 only then. An
+answer is about that moment: run it again once the queue or origin changes.
 Dropped items are listed as left out.
 
 **What's next** is for you to do: merge this PR, open one from that branch,
