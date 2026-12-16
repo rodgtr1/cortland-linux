@@ -2189,6 +2189,15 @@ private slots:
         QVERIFY(part.contains(QStringLiteral("never set an identity yourself")));
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of")));
         QVERIFY(part.contains(QStringLiteral("compare the failing tests and causes, not titles")));
+        // Only for what the original task needs; the rest is a note in the report.
+        QVERIFY(part.contains(QStringLiteral("first compare it with the original task's goal")));
+        QVERIFY(part.contains(QStringLiteral("don't add a fix item: note it briefly in your report")));
+        QVERIFY(!part.contains(QStringLiteral("itself a fix of")));
+        {
+            Item fix = it;
+            fix.fixOf = QStringLiteral("q1111");
+            QVERIFY(workerPart(fix).contains(QStringLiteral("cortland-ctl queue show q1111")));
+        }
         // Rules for waiting on commands.
         QVERIFY(part.contains(QStringLiteral("run them under timeout")));
         QVERIFY(part.contains(QStringLiteral("make it print why it stopped")));
@@ -2653,7 +2662,23 @@ private slots:
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of q7k2m")));
         QVERIFY(part.contains(QStringLiteral("When all that's left is known already, give accept")));
         QVERIFY(part.contains(QStringLiteral("no screenshots")));
+        // Real bugs are always flagged; a drift check comes before any fix item.
+        QVERIFY(part.contains(QStringLiteral("always flag a regression this change introduced, or a requirement of the spec")));
+        const qsizetype drift = part.indexOf(QStringLiteral("Before you add a fix item, check for drift"));
+        QVERIFY(drift >= 0);
+        QVERIFY(drift < part.indexOf(QStringLiteral("queue add --fix-of")));
+        QVERIFY(part.contains(QStringLiteral("compare what you found with the original task's intent")));
+        QVERIFY(part.contains(QStringLiteral("don't chain another fix onto the stack")));
+        QVERIFY(part.contains(QStringLiteral("Note it briefly in the sign-off")));
+        QVERIFY(part.contains(QStringLiteral("Write each in plain English")));
+        // A fix's reviewer is told where the original task is.
+        QVERIFY(!part.contains(QStringLiteral("itself a fix of")));
+        it.fixOf = QStringLiteral("q1111");
+        const QString ofFix = reviewerPart(it, QStringLiteral("all pass"));
+        QVERIFY(ofFix.contains(QStringLiteral("itself a fix of q1111")));
+        QVERIFY(ofFix.contains(QStringLiteral("cortland-ctl queue show q1111")));
         QVERIFY(part.size() < 8000);  // task_spawn's limit
+        QVERIFY(ofFix.size() < 8000);
         QVERIFY(reviewerDoneWhen(it).contains(QStringLiteral("queue verdict")));
     }
 
