@@ -12081,35 +12081,136 @@ private slots:
         QCOMPARE(h.view->property("selected").toString(), QString());
     }
 
-    // A fix tick on a compact track hangs below the phase it fixes (it runs
-    // where it sits in the stack, not next), opens the fix, and says whose
-    // fix it is and its state.
-    void queueCompactTrackFixTick() {
+    // A compact track draws a dot per phase and its fixes as one line below
+    // them, clear of the dots and the count: how many are open, each with its
+    // status on hover. A tap opens the phase they fix, whose drawer lists
+    // them. Opened, the phase's own row has it instead.
+    void queueCompactTrackFixBadge() {
         QueueHarness h(400);
         QVERIFY(h.view);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
         h.setView(stackedQueueView());
-        QQuickItem *fix = nullptr, *q1 = nullptr, *q2 = nullptr;
-        QTRY_VERIFY((fix = h.find("queueTrackFix:f1")) && fix->isVisible() && fix->width() > 0);
-        q1 = h.find("queueTrackDot:q1");
-        q2 = h.find("queueTrackDot:q2");
-        QVERIFY(q1 && q2);
-        const QRectF f = fix->mapRectToScene(QRectF(0, 0, fix->width(), fix->height()));
-        const QRectF d1 = q1->mapRectToScene(QRectF(0, 0, q1->width(), q1->height()));
-        const QRectF d2 = q2->mapRectToScene(QRectF(0, 0, q2->width(), q2->height()));
-        // Below the line, under phase 1, not a stop between phases 1 and 2.
-        QVERIFY2(f.center().y() > d1.bottom() - 2, qPrintable(QString("%1 %2").arg(f.center().y()).arg(d1.bottom())));
-        QVERIFY(f.left() >= d1.left() && f.right() <= d2.right());
-        QCOMPARE(h.tooltipOf(fix), QString("Fix for phase 1 · draft\nRuns last\nTitle f1"));
-        h.tap(fix);
-        QTRY_COMPARE(h.view->property("selected").toString(), QString("f1"));
-        QTest::qWait(50);
-        QCOMPARE(h.view->property("selected").toString(), QString("f1"));
+        QQuickItem* badge = nullptr;
+        QTRY_VERIFY((badge = h.find("queueFixBadge:s")) && badge->isVisible() && badge->width() > 0);
+        QVERIFY(h.findText("1 fix open", badge));
+        QVERIFY(!h.find("queueFixBadge:t")->isVisible());  // none there
+        auto rect = [](QQuickItem* i) { return i->mapRectToScene(QRectF(0, 0, i->width(), i->height())); };
+        for (const char* other : {"queueTrackDot:q1", "queueTrackDot:q4", "queueTrackCount:s", "queueTrackTitle:s", "queueTrackReady:s"})
+            QVERIFY2(rect(h.find(other)).bottom() <= rect(badge).top() + 0.5, other);
+        QCOMPARE(h.tooltipOf(badge), QString("Title f1 · Draft · fix for phase 1\nOpens phase 1"));
+        h.tap(badge);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("q1"));
+        QTRY_VERIFY(h.find("queueDrawerFix:f1") && h.find("queueDrawerFix:f1")->isVisible());
+        QMetaObject::invokeMethod(h.view, "closeDrawer");
+        QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+        h.tap(h.find("queueTrackExpand:s"));
+        QTRY_VERIFY(h.find("queueFixBadge:q1") && h.find("queueFixBadge:q1")->isVisible());
+        QVERIFY(!badge->isVisible());
+        QVERIFY(!h.find("queueFixBadge:q2")->isVisible());
+        h.tap(h.find("queueFixBadge:q1"));
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("q1"));
     }
 
-    // A track's count counts its fix ticks too, as they show as dots; its
-    // tooltip (and the wide track's line) says which are phases and fixes.
-    void queueTrackCountIncludesFixes() {
+    // What the line says and the dot it shows, by its fixes' states; and the
+    // drawer's list: each fix's status and the actions for its state, which
+    // act on that fix. A fix with its agent or lead isn't yours yet.
+    void queueFixBadgeAndDrawerActions() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_requestOk = false; });
+        auto fix = [](const char* id, const char* state, int depth, const QVariantMap& more = {}) {
+            const QString s = state;
+            QVariantMap m{{"id", id}, {"title", QString("Title ") + id}, {"fix_label", QString("Title ") + id}, {"state", s},
+                          {"role", s == "ready" ? "waiting" : s}, {"dot", "ring"}, {"status", s}, {"depth", depth},
+                          {"file", "/tmp/fake-queue-repo/x.md"}};
+            m.insert(more);
+            return m;
+        };
+        const QVariantMap tree{{"worktree", "/tmp/fake-queue-repo/wt"}};
+        auto with = [&](const QVariantList& fixes) {
+            QVariantMap v = stackedQueueView();
+            QVariantMap q9 = v["loose"].toList().first().toMap();
+            q9["state"] = q9["role"] = "done";
+            q9["fixes"] = fixes;
+            v["loose"] = QVariantList{q9};
+            return v;
+        };
+        QueueHarness h(360);
+        QVERIFY(h.view);
+        h.window.resize(360, 1100);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        auto says = [&](const QVariantList& fixes) {
+            h.setView(with(fixes));
+            QQuickItem* t = h.find("queueFixBadge:q9:text");
+            return t && t->isVisible() ? t->property("text").toString() : QString("(none)");
+        };
+        QCOMPARE(says({}), QString("(none)"));
+        QCOMPARE(says({fix("x1", "draft", 1)}), QString("1 fix open"));
+        QCOMPARE(says({fix("x1", "done", 1), fix("x2", "done", 2)}), QString("2 fixes done"));
+        QCOMPARE(says({fix("x1", "done", 1), fix("x2", "running", 2), fix("x3", "ready", 1)}), QString("2 fixes open"));
+        QCOMPARE(says({fix("x1", "review", 1)}), QString("1 fix needs you"));
+        QCOMPARE(says({fix("x1", "review", 1), fix("x2", "draft", 1)}), QString("2 fixes open · 1 needs you"));
+        QCOMPARE(says({fix("x1", "review", 1, {{"agent_review", "reviewing"}}), fix("x2", "blocked", 1, {{"lead_asked", "now"}})}),
+                 QString("2 fixes open"));
+
+        const QVariantList all{fix("x1", "review", 1, tree), fix("x2", "draft", 2), fix("x3", "ready", 1, {{"unready", true}}),
+                               fix("x4", "blocked", 1, tree), fix("x5", "stale", 1), fix("x6", "done", 1, tree),
+                               fix("x7", "review", 1, {{"agent_review", "reviewing"}})};
+        QCOMPARE(says(all), QString("6 fixes open · 3 need you"));
+        auto open = [&] {
+            QMetaObject::invokeMethod(h.view, "closeDrawer");
+            QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+            h.tapVisible(h.find("queueFixBadge:q9"));
+            QTRY_COMPARE(h.view->property("selected").toString(), QString("q9"));
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+        };
+        open();
+        if (QTest::currentTestFailed()) return;
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-drawer-fix-actions.png"));
+        QCOMPARE(h.find("queueDrawerFixesHeading")->property("text").toString(), QString("Fixes · 6 open"));
+        // Each has its own actions, and no other.
+        const QHash<QString, QStringList> want{{"x1", {"Review", "Diff"}}, {"x2", {"Ready"}}, {"x3", {"Unready"}},
+                                               {"x4", {"Answer", "Diff"}}, {"x5", {"Retry"}}, {"x6", {}}, {"x7", {}}};
+        for (auto it = want.cbegin(); it != want.cend(); ++it)
+            for (const char* action : {"Ready", "Unready", "Review", "Answer", "Retry", "Diff"}) {
+                QQuickItem* b = h.find(QString("queueDrawerFix%1:%2").arg(action, it.key()));
+                QVERIFY2(b && b->isVisible() == it->contains(action), qPrintable(it.key() + " " + action));
+                if (b->isVisible()) QVERIFY(b->mapToScene(QPointF(b->width(), 0)).x() <= 360);
+            }
+        // A fix of a fix sits in under it.
+        QVERIFY(h.find("queueDrawerFix:x2")->x() > h.find("queueDrawerFix:x1")->x());
+
+        FakeQueueModel::s_requestOk = true;
+        auto sends = [&](const char* button, const char* action, const char* id) {
+            FakeQueueModel::s_requests.clear();
+            h.tapVisible(h.find(button));
+            QTRY_VERIFY(FakeQueueModel::s_requests.contains(QVariantMap{{"action", action}, {"id", id}}));
+            QCOMPARE(h.view->property("selected").toString(), QString("q9"));  // the drawer stays
+        };
+        sends("queueDrawerFixReady:x2", "queue_ready", "x2");
+        sends("queueDrawerFixUnready:x3", "queue_unready", "x3");
+        sends("queueDrawerFixRetry:x5", "queue_retry", "x5");
+        if (QTest::currentTestFailed()) return;
+        QSignalSpy diff(h.view, SIGNAL(openDiff(QString,QString)));
+        h.tapVisible(h.find("queueDrawerFixDiff:x1"));
+        QTRY_COMPARE(diff.count(), 1);
+        h.tapVisible(h.find("queueDrawerFixReview:x1"));
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        QCOMPARE(h.view->property("selected").toString(), QString("x1"));
+        open();
+        h.tapVisible(h.find("queueDrawerFixAnswer:x4"));
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("x4"));
+        QVERIFY(h.view->property("drawerOpen").toBool());
+        // Its title opens the fix itself.
+        open();
+        h.tapVisible(h.find("queueDrawerFixTitle:x6"));
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("x6"));
+    }
+
+    // A compact track's count is of the phases it draws as dots, its fixes
+    // being counted on their own line; its tooltip (and the wide track's
+    // line) says both.
+    void queueTrackCountAndItsFixes() {
         {
             QueueHarness h(400);
             QVERIFY(h.view);
@@ -12117,7 +12218,7 @@ private slots:
             h.setView(stackedQueueView());
             QQuickItem* count = nullptr;
             QTRY_VERIFY((count = h.find("queueTrackCount:s")) && count->isVisible());
-            QCOMPARE(count->property("text").toString(), QString("1/5"));
+            QCOMPARE(count->property("text").toString(), QString("1/4"));
             // Then what a phase is, a line (the queue's words on hover).
             QCOMPARE(h.tooltipOf(count).section('\n', 0, 0), QString("1 of 4 phases done · 1 fix, open"));
             QVERIFY(h.tooltipOf(count).section('\n', 1).startsWith(QString("A phase is one item in a stack.")));
@@ -12160,7 +12261,7 @@ private slots:
         QVERIFY(last->mapToScene(QPointF(0, 0)).y() > first->mapToScene(QPointF(0, 0)).y());
     }
 
-    // A compact track's chevron shows each phase, its fixes under it, and
+    // A compact track's chevron shows each phase, its fixes' line under it, and
     // hides them again; it doesn't open a phase, and a row does.
     void queueCompactTrackExpands() {
         QueueHarness h(400);
@@ -12171,7 +12272,7 @@ private slots:
         QTRY_VERIFY((chevron = h.find("queueTrackExpand:s")) && chevron->isVisible() && chevron->width() > 0);
         phases = h.find("queueTrackPhases:s");
         QVERIFY(phases && !phases->isVisible());
-        QCOMPARE(h.tooltipOf(chevron), QString("Expand: each phase and fix"));
+        QCOMPARE(h.tooltipOf(chevron), QString("Expand: each phase"));
         h.tap(chevron);
         QTRY_VERIFY(phases->isVisible() && phases->height() > 0);
         QTest::qWait(50);
@@ -12180,7 +12281,7 @@ private slots:
             QQuickItem* r = h.find(name);
             return r && r->isVisible() ? r->mapToScene(QPointF(0, 0)).y() : -1.0;
         };
-        const qreal r1 = top("queueTrackRow:q1"), rf = top("queueTrackRow:f1"), r2 = top("queueTrackRow:q2"),
+        const qreal r1 = top("queueTrackRow:q1"), rf = top("queueFixBadge:q1"), r2 = top("queueTrackRow:q2"),
                     r3 = top("queueTrackRow:q3"), r4 = top("queueTrackRow:q4");
         QVERIFY(r1 >= 0 && r1 < rf && rf < r2 && r2 < r3 && r3 < r4);
         // The other track below moved down to make room.
@@ -12439,10 +12540,11 @@ private slots:
             QCOMPARE(h.view->property("selected").toString(), QString());
         }
 
-        // The track: title, every dot and fix, count and Mark ready.
+        // The track: title, every dot, its fixes' line, count and Mark ready.
         QList<QQuickItem*> track{h.find("queueTrackTitle:sdbqm"), h.find("queueTrackCount:sdbqm"), h.find("queueTrackReady:sdbqm")};
         for (const queue::Item& it : stack.items)
-            if (it.stack == "sdbqm") track << h.find((it.fixOf.isEmpty() ? "queueTrackDot:" : "queueTrackFix:") + it.id);
+            if (it.stack == "sdbqm" && it.fixOf.isEmpty()) track << h.find("queueTrackDot:" + it.id);
+        track << h.find("queueFixBadge:sdbqm");
         QVERIFY(!track.contains(nullptr));
         apart(track);
         if (QTest::currentTestFailed()) return;
@@ -12455,29 +12557,50 @@ private slots:
         h.tap(track[2]);
         QTRY_COMPARE(lastRequest(), request("queue_ready", "sdbqm"));
         QCOMPARE(h.view->property("selected").toString(), QString());
-        for (const char* dot : {"queueTrackDot:qphs1", "queueTrackDot:qphs4", "queueTrackFix:qfxa1", "queueTrackFix:qfxg7", "queueTrackFix:q3ubf"})
+        for (const char* dot : {"queueTrackDot:qphs1", "queueTrackDot:qphs4"})
             opens(h.find(dot), QString(dot).section(':', 1));
+        opens(h.find("queueFixBadge:sdbqm"), "qphs4");  // its running fix's phase
         if (QTest::currentTestFailed()) return;
 
-        // Opened: each phase's and fix's title, status and button.
+        // Opened: each phase's title, status and button, and its fixes' line.
         h.tap(h.find("queueTrackExpand:sdbqm"));
-        QTRY_VERIFY(h.find("queueTrackRow:qr5m5") && h.find("queueTrackRow:qr5m5")->height() > 0);
+        QTRY_VERIFY(h.find("queueTrackRow:qphs4") && h.find("queueTrackRow:qphs4")->height() > 0);
         QVERIFY(QQuickTest::qWaitForPolish(&h.window));
         save("open");
         for (const queue::Item& it : stack.items) {
             if (it.stack != "sdbqm") continue;
+            if (!it.fixOf.isEmpty()) {
+                QVERIFY2(!h.find("queueTrackRow:" + it.id), qPrintable(it.id));
+                continue;
+            }
             QList<QQuickItem*> parts{h.find("queueTrackRowTitle:" + it.id), h.find("queueTrackRowStatus:" + it.id)};
-            if (it.state == queue::State::Draft) parts << h.find("queueReady:" + it.id, h.find("queueTrackRow:" + it.id));
             QVERIFY2(!parts.contains(nullptr), qPrintable(it.id));
             apart(parts);
             if (QTest::currentTestFailed()) return;
             const QRectF row = rect(h.find("queueTrackRow:" + it.id));
             for (QQuickItem* p : parts) QVERIFY2(row.contains(rect(p)), qPrintable(say(p->objectName(), rect(p)) + " outside " + say("row", row)));
         }
+        apart({h.find("queueTrackRowTitle:qphs3"), h.find("queueFixBadge:qphs3"), h.find("queueTrackRowTitle:qphs4"), h.find("queueFixBadge:qphs4")});
+        if (QTest::currentTestFailed()) return;
+        opens(h.find("queueTrackRowTitle:qphs3"), "qphs3");
+
+        // Its fixes, from there: in the drawer each title, status and button
+        // has its own room too.
+        h.tap(h.find("queueFixBadge:qphs3"));
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+        save("drawer");
+        QList<QQuickItem*> fixes;
+        for (const queue::Item& it : stack.items)
+            if (!it.fixOf.isEmpty() && it.id != "q3ubf")
+                fixes << h.find("queueDrawerFixTitle:" + it.id) << h.find("queueDrawerFixStatus:" + it.id);
+        fixes << h.find("queueDrawerFixReady:qr5m5");
+        QVERIFY(!fixes.contains(nullptr));
+        apart(fixes);
+        if (QTest::currentTestFailed()) return;
         FakeQueueModel::s_requests.clear();
-        h.tap(h.find("queueReady:qr5m5", h.find("queueTrackRow:qr5m5")));
+        h.tapVisible(h.find("queueDrawerFixReady:qr5m5"));
         QTRY_COMPARE(lastRequest(), request("queue_ready", "qr5m5"));
-        opens(h.find("queueTrackRowTitle:qr5m5"), "qr5m5");
     }
 
     // Mark ready from the tracks list: a track's button marks its stack
@@ -12510,8 +12633,17 @@ private slots:
             h.tap(q3);
             QTRY_COMPARE(FakeQueueModel::s_requests.size(), 2);
             QCOMPARE(lastRequest(), ready("q3"));
-            // A fix's own, and a loose draft's.
+            // A fix's own (in the sidebar, from its phase's drawer), and a loose draft's.
+            if (width < 620) {
+                h.tap(h.find("queueFixBadge:q1"));
+                QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+                h.tapVisible(h.find("queueDrawerFixReady:f1"));
+                QTRY_COMPARE(lastRequest(), ready("f1"));
+                QMetaObject::invokeMethod(h.view, "closeDrawer");
+                QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+            }
             for (const char* id : {"f1", "q9"}) {
+                if (width < 620 && QString(id) == "f1") continue;
                 QQuickItem* b = nullptr;
                 QTRY_VERIFY2((b = h.find(QString("queueReady:") + id)) && b->isVisible() && b->width() > 0, id);
                 const int before = FakeQueueModel::s_requests.size();
@@ -12585,7 +12717,10 @@ private slots:
                 h.tap(expand);
                 QTest::qWait(100);
             }
+            // In the sidebar the fix's is in its phase's drawer.
+            const bool narrow = width < 620;
             for (const char* id : {"q3", "f1", "q9"}) {
+                if (narrow && QString(id) == "f1") continue;
                 QQuickItem* b = nullptr;
                 QTRY_VERIFY2((b = h.find(QString("queueUnready:") + id)) && b->isVisible() && b->width() > 0, id);
                 QCOMPARE(b->property("text").toString(), QString("Move to draft"));
@@ -12614,10 +12749,21 @@ private slots:
             FakeQueueModel::s_requestOk = true;
             for (const char* id : {"f1", "q9"}) {
                 const int before = FakeQueueModel::s_requests.size();
-                h.tap(h.find(QString("queueUnready:") + id));
-                QTRY_COMPARE(FakeQueueModel::s_requests.size(), before + 1);
-                QCOMPARE(lastRequest(), unready(id));
+                const bool inDrawer = narrow && QString(id) == "f1";
+                if (inDrawer) {
+                    h.tap(h.find("queueFixBadge:q1"));
+                    QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+                    h.tapVisible(h.find("queueDrawerFixUnready:f1"));
+                } else {
+                    h.tap(h.find(QString("queueUnready:") + id));
+                }
+                // (The open drawer also asks for its item.)
+                QTRY_VERIFY(FakeQueueModel::s_requests.mid(before).contains(unready(id)));
                 QTRY_VERIFY(h.view->property("notice").toString().startsWith(QString(id) + " is a draft again"));
+                if (inDrawer) {
+                    QMetaObject::invokeMethod(h.view, "closeDrawer");
+                    QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+                }
             }
             QVERIFY(!FakeQueueModel::s_actions.contains("queue_stop"));
             QVERIFY(!FakeQueueModel::s_actions.contains("queue_drop"));
@@ -12656,9 +12802,10 @@ private slots:
         }
     }
 
-    // A loose item's fixes are drawn right under it, once each, wide and
-    // narrow: a title to read, its status, its own drawer and Mark ready or
-    // Move to draft; and dragging works by the items' ids, fixes along.
+    // A loose item's fixes are drawn right under it, once each: a title to
+    // read, its status, its own drawer and Mark ready or Move to draft. In the
+    // sidebar it has one line for them all, which opens its drawer with the
+    // same. Dragging works by the items' ids, fixes along.
     void queueLooseFixesUnderTheirParent() {
         auto lastRequest = [] { return FakeQueueModel::s_requests.isEmpty() ? QVariantMap() : FakeQueueModel::s_requests.last().toMap(); };
         const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT");
@@ -12671,7 +12818,7 @@ private slots:
                 QCOMPARE(h.view->property("narrow").toBool(), !wide);
                 h.setView(looseFixesView(nested));
                 auto parentItem = [&](const QString& id) { return h.find((wide ? "queueStation:" : "queueLooseLine:") + id); };
-                const QString fixName = wide ? "queueFix:" : "queueTrackRow:";
+                const QString fixName = wide ? "queueFix:" : "queueDrawerFix:";
                 auto rect = [](QQuickItem* i) { return i->mapRectToScene(QRectF(0, 0, i->width(), i->height())); };
                 QTRY_VERIFY(parentItem("qvysu") && parentItem("qvysu")->isVisible() && parentItem("qvysu")->height() > 0);
                 if (!shot.isEmpty()) {
@@ -12680,41 +12827,69 @@ private slots:
                         ".png", QString("-loose-%1-%2.png").arg(nested ? "nested" : "fix").arg(width)));
                 }
                 const QStringList fixes = nested ? QStringList{"q3tfu", "qnest", "qfix2"} : QStringList{"q3tfu"};
+                for (const QString& id : fixes) QVERIFY2(!parentItem(id), qPrintable(id + " is a loose item of its own too"));
+                auto closeDrawer = [&] {
+                    qobject_cast<QQuickItem*>(h.view)->forceActiveFocus();
+                    QTest::keyClick(&h.window, Qt::Key_Escape);
+                    QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+                };
+                auto openFixes = [&] {
+                    h.tap(h.find("queueFixBadge:qvysu"));
+                    QTRY_COMPARE(h.view->property("selected").toString(), QString("qvysu"));
+                    QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+                    QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+                };
+                if (!wide) {
+                    // One line, in its parent's, under its title and status.
+                    QQuickItem* badge = h.find("queueFixBadge:qvysu");
+                    QVERIFY(badge && badge->isVisible());
+                    QCOMPARE(h.find("queueFixBadge:qvysu:text")->property("text").toString(), nested ? QString("3 fixes open") : QString("1 fix open"));
+                    QVERIFY(!h.find("queueFixBadge:qaaaa")->isVisible());
+                    QVERIFY(rect(parentItem("qvysu")).contains(rect(badge)));
+                    for (const char* part : {"queueLooseTitle:qvysu", "queueLooseStatus:qvysu"})
+                        QVERIFY2(rect(h.find(part)).bottom() <= rect(badge).top() + 0.5, part);
+                    for (const QString& id : fixes) QVERIFY2(!h.find("queueTrackRow:" + id), qPrintable(id));
+                    openFixes();
+                    if (QTest::currentTestFailed()) return;
+                    if (!shot.isEmpty())
+                        h.window.grabWindow().save(QString(shot).replace(
+                            ".png", QString("-loose-%1-drawer-%2.png").arg(nested ? "nested" : "fix").arg(width)));
+                }
                 qreal above = -1;
                 for (const QString& id : fixes) {
-                    QVERIFY2(!parentItem(id), qPrintable(id + " is a loose item of its own too"));
                     const QList<QQuickItem*> rows = h.findAll(fixName + id);
                     QCOMPARE(rows.size(), 1);
                     QVERIFY(rows[0]->isVisible());
-                    // Inside its parent's column or line, in order, below one another.
-                    const QRectF r = rect(rows[0]), p = rect(parentItem("qvysu"));
+                    // Inside its parent's column or drawer, in order, below one another.
+                    const QRectF r = rect(rows[0]), p = rect(wide ? parentItem("qvysu") : h.find("queueDrawerFixes"));
                     QVERIFY2(p.adjusted(-1, -1, 1, 1).contains(r), qPrintable(id));
                     QVERIFY(r.top() > above && r.top() >= p.top() + 20);
                     above = r.bottom() - 1;
-                    QCOMPARE(h.findAll("queueFixCorner", rows[0]).size(), 1);  // its spur
+                    if (wide) QCOMPARE(h.findAll("queueFixCorner", rows[0]).size(), 1);  // its spur
                 }
                 // Its title and status are there to read, not an empty row.
                 QQuickItem* title = h.findText("Fix: Make Mark ready and Open PR respond on the first click", h.find(fixName + "q3tfu"));
                 QVERIFY(title && title->width() > 60);
-                QVERIFY(h.findText(nested ? "Running" : "Draft", h.find(fixName + "q3tfu")));
+                QVERIFY(h.findText((wide ? "" : "q3tfu · ") + QString(nested ? "Running" : "Draft"), h.find(fixName + "q3tfu")));
                 // Open ones: the accepted parent is context, not work.
                 if (wide) QCOMPARE(h.find("queueLooseCount")->property("text").toString(), nested ? QString("6 open") : QString("5 open"));
                 QVERIFY(h.view->property("past").toList().isEmpty());
 
                 // Mark ready (and Move to draft) act on the fix, opening nothing.
                 const QString draft = nested ? "qnest" : "q3tfu";
-                QQuickItem* ready = h.find("queueReady:" + draft);
+                QQuickItem* ready = h.find((wide ? "queueReady:" : "queueDrawerFixReady:") + draft);
                 QVERIFY(ready && ready->isVisible());
                 QVERIFY2(rect(ready).right() <= width + 0.5, qPrintable(QString::number(width)));
-                h.tap(ready);
+                h.tapVisible(ready);
                 QTRY_COMPARE(lastRequest(), (QVariantMap{{"action", "queue_ready"}, {"id", draft}}));
                 if (nested) {
-                    QQuickItem* hold = h.find("queueUnready:qfix2");
+                    QQuickItem* hold = h.find(wide ? "queueUnready:qfix2" : "queueDrawerFixUnready:qfix2");
                     QVERIFY(hold && hold->isVisible());
-                    h.tap(hold);
+                    h.tapVisible(hold);
                     QTRY_COMPARE(lastRequest(), (QVariantMap{{"action", "queue_unready"}, {"id", "qfix2"}}));
                 }
-                QCOMPARE(h.view->property("selected").toString(), QString());
+                QCOMPARE(h.view->property("selected").toString(), wide ? QString() : QString("qvysu"));
+                if (!wide) closeDrawer();
 
                 // Dragged past the next loose item: the item then its fixes, by id.
                 QQuickItem* from = h.findText("Make Mark ready and Open PR respond on the first click", parentItem("qvysu"));
@@ -12730,10 +12905,14 @@ private slots:
                 QCOMPARE(h.view->property("selected").toString(), QString());
 
                 // A tap opens the fix's own drawer; Escape closes it.
-                h.tap(title);
+                if (!wide) openFixes();
+                if (QTest::currentTestFailed()) return;
+                title = h.findText("Fix: Make Mark ready and Open PR respond on the first click", h.find(fixName + "q3tfu"));
+                QVERIFY(title);
+                h.tapVisible(title);
                 QTRY_COMPARE(h.view->property("selected").toString(), QString("q3tfu"));
                 QTRY_VERIFY(h.view->property("drawerOpen").toBool());
-                QCOMPARE(h.view->property("sel").toMap()["title"].toString(), title->property("text").toString());
+                QCOMPARE(h.view->property("sel").toMap()["title"].toString(), QString("Fix: Make Mark ready and Open PR respond on the first click"));
                 if (!shot.isEmpty() && wide) {
                     QTest::qWait(400);
                     h.window.grabWindow().save(QString(shot).replace(
@@ -12746,8 +12925,8 @@ private slots:
     }
 
     // sdbqm: a draft fix of a phase 3 fix, to run after the phase 4 fix. In
-    // the sidebar and the pane it's drawn once, under the fix it fixes, with
-    // when it runs; counted as the Stack not ready card counts it; and its
+    // the pane, and in phase 3's drawer from the sidebar (whose line only
+    // counts the fixes), it's drawn once, under the fix it fixes, with when it runs; counted as the Stack not ready card counts it; and its
     // drawer, Mark ready and Drop act on it. Then alone, accepted and dropped.
     void queueNestedStackFixes() {
         auto lastRequest = [] { return FakeQueueModel::s_requests.isEmpty() ? QVariantMap() : FakeQueueModel::s_requests.last().toMap(); };
@@ -12765,27 +12944,46 @@ private slots:
                 QTest::qWait(350);
                 h.window.grabWindow().save(QString(shot).replace(".png", QString("-nested-%1-%2.png").arg(what).arg(width)));
             };
-            const QString rowName = wide ? "queueFix:" : "queueTrackRow:";
+            const QString rowName = wide ? "queueFix:" : "queueDrawerFix:";
+            auto closeDrawer = [&] {
+                QMetaObject::invokeMethod(h.view, "closeDrawer");
+                QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+            };
+            // The sidebar: the track opened, phase 3's line, its drawer.
+            auto openPhase = [&] {
+                if (!h.find("queueTrackPhases:sdbqm")->isVisible()) h.tapVisible(h.find("queueTrackExpand:sdbqm"));
+                QTRY_VERIFY(h.find("queueFixBadge:qphs3") && h.find("queueFixBadge:qphs3")->isVisible());
+                h.tapVisible(h.find("queueFixBadge:qphs3"));
+                QTRY_COMPARE(h.view->property("selected").toString(), QString("qphs3"));
+                QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            };
             NestedFixStack s;
             h.setView(s.view().toVariantMap());
             QQuickItem* count = nullptr;
             QTRY_VERIFY((count = h.find("queueTrackCount:sdbqm")) && count->isVisible());
             QTRY_COMPARE(count->property("text").toString(),
-                         wide ? QString("4 of 4 phases done · 4 of 6 fixes done · claude") : QString("8/10"));
+                         wide ? QString("4 of 4 phases done · 4 of 6 fixes done · claude") : QString("4/4"));
             QVERIFY(h.find("queueNeedsMeta:sdbqm")->property("text").toString().contains("4 of 6 fixes accepted"));
             if (!wide) {
                 // Its line's dots, count, Mark ready and title keep clear of each other.
                 const QRectF ready = rect(h.find("queueTrackReady:sdbqm")), n = rect(count),
-                             tick = rect(h.find("queueTrackFix:q3ubf")), title = rect(h.find("queueTrackTitle:sdbqm"));
-                QVERIFY(!n.intersects(ready) && !n.intersects(tick) && !n.intersects(title));
-                QVERIFY(!tick.intersects(ready) && !title.intersects(ready) && title.width() > 60);
-                // Folded, its tick says what it fixes and when it runs.
-                QCOMPARE(h.findAll("queueTrackFix:qr5m5").size(), 1);
-                QCOMPARE(h.tooltipOf(h.find("queueTrackFix:qr5m5")),
-                         "Fix for the phase 3 fix q6psn · draft\nWaits for the phase 4 fix q3ubf (running)\n" + name);
+                             fixes = rect(h.find("queueFixBadge:sdbqm")), title = rect(h.find("queueTrackTitle:sdbqm"));
+                QVERIFY(!n.intersects(ready) && !n.intersects(fixes) && !n.intersects(title));
+                QVERIFY(!fixes.intersects(ready) && !title.intersects(ready) && title.width() > 60);
+                // Folded, its line says how many are open, and which on hover;
+                // it opens the phase of the one that's running.
+                QCOMPARE(h.find("queueFixBadge:sdbqm:text")->property("text").toString(), QString("2 fixes open"));
+                QCOMPARE(h.tooltipOf(h.find("queueFixBadge:sdbqm")),
+                         name + " · Draft\nThe docs name a setting that was renamed · Running\n4 fixes done\nOpens phase 4");
                 save("folded");
                 h.tapVisible(h.find("queueTrackExpand:sdbqm"));
-                QTRY_VERIFY(h.find(rowName + "qr5m5"));
+                QTRY_VERIFY(h.find("queueFixBadge:qphs3") && h.find("queueFixBadge:qphs3")->isVisible());
+                QCOMPARE(h.find("queueFixBadge:qphs3:text")->property("text").toString(), QString("1 fix open"));
+                QVERIFY(!h.find("queueFixBadge:sdbqm")->isVisible() && !h.find("queueFixBadge:qphs1")->isVisible());
+                QVERIFY(!h.find("queueTrackRow:qr5m5"));
+                save("open");
+                openPhase();
+                if (QTest::currentTestFailed()) return;
             }
             QTRY_VERIFY(h.find(rowName + "qr5m5")->isVisible() && h.find(rowName + "qr5m5")->height() > 0);
             QTest::qWait(50);
@@ -12793,15 +12991,15 @@ private slots:
             QCOMPARE(h.findAll(rowName + "qr5m5").size(), 1);
             QQuickItem *row = h.find(rowName + "qr5m5"), *parent = h.find(rowName + "q6psn");
             QVERIFY(parent);
-            QVERIFY(qAbs(rect(row).top() - rect(parent).bottom()) < 2);
+            QVERIFY(rect(row).top() >= rect(parent).bottom() - 0.5 && rect(row).top() - rect(parent).bottom() < (wide ? 2 : 20));
             QQuickItem *title = h.findText(name, row), *parentTitle = h.findText("A failed step shows as unknown on the card", parent);
             QVERIFY(title && parentTitle);
             QVERIFY(rect(title).left() > rect(parentTitle).left() + 10);
             QVERIFY(rect(title).width() >= 110);  // room to read it
             QVERIFY(!title->property("truncated").toBool());
-            QCOMPARE(h.findAll("queueFixCorner", row).size(), 1);
-            QVERIFY(h.findText("Draft", row));
-            QQuickItem* timing = h.find((wide ? "queueFixTiming:" : "queueTrackTiming:") + QString("qr5m5"));
+            if (wide) QCOMPARE(h.findAll("queueFixCorner", row).size(), 1);
+            QVERIFY(h.findText(wide ? "Draft" : "qr5m5 · Draft", row));
+            QQuickItem* timing = h.find((wide ? "queueFixTiming:" : "queueDrawerFixTiming:") + QString("qr5m5"));
             QVERIFY(timing && timing->isVisible());
             QCOMPARE(timing->property("text").toString(), QString("Waits for the phase 4 fix q3ubf (running)"));
             QVERIFY(row->contains(row->mapFromItem(timing, QPointF(1, timing->height() - 1))));
@@ -12811,11 +13009,12 @@ private slots:
 
             // Mark ready and Drop: that fix, from its row, its card and its drawer.
             const QVariantMap ready{{"action", "queue_ready"}, {"id", "qr5m5"}}, drop{{"action", "queue_drop"}, {"id", "qr5m5"}};
-            QQuickItem* button = h.find("queueReady:qr5m5", row);
+            QQuickItem* button = h.find(wide ? "queueReady:qr5m5" : "queueDrawerFixReady:qr5m5", row);
             QVERIFY(button && button->isVisible() && rect(button).right() <= width + 0.5);
             h.tapVisible(button);
             QTRY_COMPARE(lastRequest(), ready);
-            QCOMPARE(h.view->property("selected").toString(), QString());
+            QCOMPARE(h.view->property("selected").toString(), wide ? QString() : QString("qphs3"));
+            if (!wide) closeDrawer();
             FakeQueueModel::s_requests.clear();
             QTRY_VERIFY(h.find("queueStackHeldReady:qr5m5")->isEnabled());
             h.tapVisible(h.find("queueStackHeldReady:qr5m5"));
@@ -12824,7 +13023,9 @@ private slots:
             QTRY_COMPARE(h.find("queueStackHeldDrop:qr5m5")->property("text").toString(), QString("Click again to drop"));
             h.tapVisible(h.find("queueStackHeldDrop:qr5m5"));
             QTRY_COMPARE(lastRequest(), drop);
-            h.tapVisible(title);
+            if (!wide) openPhase();
+            if (QTest::currentTestFailed()) return;
+            h.tapVisible(h.findText(name, h.find(rowName + "qr5m5")));
             QTRY_COMPARE(h.view->property("selected").toString(), QString("qr5m5"));
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
@@ -12845,12 +13046,21 @@ private slots:
             s.accept("q3ubf");
             h.setView(s.view().toVariantMap());
             QTRY_COMPARE(h.find("queueTrackCount:sdbqm")->property("text").toString(),
-                         wide ? QString("4 of 4 phases done · 5 of 6 fixes done · claude") : QString("9/10"));
+                         wide ? QString("4 of 4 phases done · 5 of 6 fixes done · claude") : QString("4/4"));
+            if (!wide) {
+                // Its first fix's drawer lists it too, as what's under that one.
+                openPhase();
+                if (QTest::currentTestFailed()) return;
+                h.tapVisible(h.find("queueDrawerFixTitle:q6psn"));
+                QTRY_COMPARE(h.view->property("selected").toString(), QString("q6psn"));
+                QTRY_VERIFY(h.find("queueDrawerFixTitle:qr5m5") && !h.find("queueDrawerFixTitle:qfxa1"));
+            }
             QTRY_VERIFY(h.find(rowName + "qr5m5") && h.find(rowName + "qr5m5")->isVisible());
             QVERIFY(h.find("queueNeedsMeta:sdbqm")->property("text").toString().contains("5 of 6 fixes accepted"));
             QVERIFY(h.findText("Can run once marked ready", h.find(rowName + "qr5m5")));
             save("alone");
             if (!wide) {
+                closeDrawer();
                 h.tapVisible(h.find("queueTrackTitle:sdbqm"));
                 QTRY_COMPARE(h.view->property("selected").toString(), QString("qr5m5"));
                 QMetaObject::invokeMethod(h.view, "closeDrawer");
@@ -12868,7 +13078,8 @@ private slots:
                 QTRY_VERIFY(!h.find("queueTracksSection")->isVisible());
                 QVERIFY(h.find("queueStackReady:sdbqm")->isVisible());
                 QVERIFY(h.find("queueNeedsMeta:sdbqm")->property("text").toString().contains(accept ? "6 fixes" : "5 fixes"));
-                QCOMPARE(h.find("queueStackFix:qr5m5") != nullptr, accept);
+                // Each named in the pane; the sidebar's card only counts them.
+                QCOMPARE(h.find("queueStackFix:qr5m5") != nullptr, accept && wide);
                 QVERIFY(h.findText(accept ? "4 phases done · 6 fixes · Dec 14, 2026"
                                           : "4 phases done · 5 fixes · 1 fix dropped · Dec 14, 2026"));
                 QCOMPARE(h.findAll("queuePastRow:qr5m5").size(), 1);
@@ -14481,8 +14692,9 @@ private slots:
         QVERIFY(h.findText("Explain results"));
         QCOMPARE(h.find("queueNeedsMeta:sruqy")->property("text").toString(),
                  QString("5 phases accepted · 0 of 1 fix accepted · 3 evidence files · PR #7 stays as it is until then"));
-        QVERIFY(h.find("queueStackHeldWhy:sruqy")->property("text").toString().contains("every fix is accepted or dropped first"));
-        QCOMPARE(h.find("queueStackHeldPr:sruqy")->property("text").toString(), QString("PR #7 is open, unchanged until then"));
+        QVERIFY(h.find("queueStackHeldWhy:sruqy")->property("text").toString().contains("Accept or drop each fix first"));
+        QVERIFY(h.tooltipOf(h.find("queueStackHeldWhy:sruqy")).startsWith("Open PR and Push to PR wait until every fix"));
+        QCOMPARE(h.find("queueStackHeldPr:sruqy")->property("text").toString(), QString("PR #7 is open"));
         QCOMPARE(h.find("queueStackHeldPhase:qksku")->property("text").toString(),
                  QString("5 · part 5 · review (gemini-4-neon-medium): approved · accepted by agent"));
         QCOMPARE(h.find("queueStackHeldTitle:qqs2w")->property("text").toString(),
@@ -15107,10 +15319,10 @@ private slots:
         QQuickItem* phase = h.find("queueStackUncommitted:qv");
         QVERIFY(phase && phase->isVisible());
         QCOMPARE(phase->property("text").toString(),
-                 QString("Phase 2 · grammar: uncommitted changes left in its worktree, not on this branch"));
+                 QString("Phase 2 · grammar: uncommitted changes"));
         QCOMPARE(phase->property("color").value<QColor>(), h.view->property("cBlocked").value<QColor>());
         QCOMPARE(h.find("queueStackUncommitted:qw")->property("text").toString(),
-                 QString("Fix · Cover the empty case: uncommitted changes left in its worktree, not on this branch"));
+                 QString("Fix · Cover the empty case: uncommitted changes"));
         QVERIFY(!h.find("queueStackUncommitted:qu"));
         QVERIFY(h.findText("2 phases accepted · 1 fix · 2 with uncommitted changes"));
         // Evidence for review: the card as drawn.
