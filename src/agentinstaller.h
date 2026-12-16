@@ -18,7 +18,7 @@
 // that the person never installed.
 class AgentInstaller : public QObject {
     Q_OBJECT
-    // [{id, name, command, detected, installed, onPath, executable,
+    // [{id, name, command, detected, installed, skills, onPath, executable,
     // configDir, status, guidance}] for Preferences and first run.
     // Three separate facts: `onPath` (the CLI is on Cortland's PATH),
     // `detected` (its settings folder exists) and `installed` (Cortland's
@@ -27,6 +27,9 @@ class AgentInstaller : public QObject {
     // anything about sign-in.
     Q_PROPERTY(QVariantList agents READ agents NOTIFY changed)
     Q_PROPERTY(QString lastError READ lastError NOTIFY changed)
+    // Why the last install() couldn't write a skill, or empty. The hooks are
+    // what install() promises, so it still returns true.
+    Q_PROPERTY(QString skillError READ skillError NOTIFY changed)
     Q_PROPERTY(bool delegateSkillEnabled READ delegateSkillEnabled NOTIFY changed)
     // Display names of agents where a user-owned (unmarked or symlinked)
     // delegate skill directory exists and is left alone by Cortland.
@@ -39,6 +42,7 @@ public:
 
     QVariantList agents() const;
     QString lastError() const { return m_lastError; }
+    QString skillError() const { return m_skillError; }
     bool delegateSkillEnabled() const { return m_delegateSkillEnabled; }
     void setDelegateSkillEnabled(bool enabled);
     QStringList userDelegateAgents() const;
@@ -53,6 +57,10 @@ public:
     bool detected(const QString& agent) const;
     // Cortland's hooks are in the agent's settings.
     bool installed(const QString& agent) const;
+    // The cortland-panes and cortland-queue skills are both there (a link or
+    // an edited copy counts). A launch never puts back a missing
+    // cortland-panes, so Preferences says when one is gone.
+    bool skillsInstalled(const QString& agent) const;
     // The command the agent is started with ("claude", "codex", "pi", "agy").
     static QString command(const QString& agent);
     // Where that command is on PATH, or empty. Looked up, never run.
@@ -143,5 +151,6 @@ private:
     QString m_home;
     QString m_helperSource;
     QString m_lastError;
+    QString m_skillError;
     bool m_delegateSkillEnabled = true;
 };

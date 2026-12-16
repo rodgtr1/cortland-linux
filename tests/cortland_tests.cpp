@@ -5856,8 +5856,33 @@ private slots:
             // Connecting Claude hides its guidance; the facts follow.
             QVERIFY(installer.install("claude"));
             QTRY_COMPARE(item(prefs, "agentFacts-claude")->property("text").toString(),
-                         QString("claude on PATH  ·  ~/.claude found  ·  Hooks installed"));
+                         QString("claude on PATH  ·  ~/.claude found  ·  Hooks installed  ·  Skills installed"));
             QTRY_VERIFY(!item(prefs, "agentGuidance-claude")->isVisible());
+            QVERIFY(!item(prefs, "agentInstallResult-claude")->isVisible());
+            // A skill deleted by hand shows, and Reinstall puts it back and
+            // says so in the row.
+            const QString panes = home + "/.claude/skills/cortland-panes";
+            QVERIFY(QDir(panes).removeRecursively());
+            installer.refresh();
+            QTRY_COMPARE(item(prefs, "agentFacts-claude")->property("text").toString(),
+                         QString("claude on PATH  ·  ~/.claude found  ·  Hooks installed  ·  Skills missing"));
+            QMetaObject::invokeMethod(item(prefs, "agentReinstall-claude"), "clicked");
+            QTRY_VERIFY(item(prefs, "agentInstallResult-claude")->isVisible());
+            QVERIFY(item(prefs, "agentInstallResult-claude")->property("text").toString().startsWith("Reinstalled at "));
+            QTRY_COMPARE(item(prefs, "agentFacts-claude")->property("text").toString(),
+                         QString("claude on PATH  ·  ~/.claude found  ·  Hooks installed  ·  Skills installed"));
+            QVERIFY(QFileInfo::exists(panes + "/SKILL.md"));
+            QTest::qWait(200);
+            if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-agents-claude-reinstalled.png"));
+            // A skill that can't be written is reported, not called up to date.
+            QVERIFY(QDir(panes).removeRecursively());
+            write(panes, "a file in the way");
+            QMetaObject::invokeMethod(item(prefs, "agentReinstall-claude"), "clicked");
+            QTRY_VERIFY(item(prefs, "agentInstallResult-claude")->property("text").toString()
+                            .startsWith("The hooks are installed, but not every skill: "));
+            QVERIFY(QFile::remove(panes));
+            QMetaObject::invokeMethod(item(prefs, "agentReinstall-claude"), "clicked");
+            QTRY_VERIFY(item(prefs, "agentInstallResult-claude")->property("text").toString().startsWith("Reinstalled at "));
             QTest::qWait(200);
             if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/preferences-agents-claude-connected.png"));
         }

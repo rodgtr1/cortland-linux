@@ -86,6 +86,12 @@ bool AgentInstaller::installed(const QString& agent) const {
     return false;
 }
 
+bool AgentInstaller::skillsInstalled(const QString& agent) const {
+    for (const char* name : {"cortland-panes", "cortland-queue"})
+        if (!QFileInfo::exists(skillRoot(agent) + "/" + name + "/SKILL.md")) return false;
+    return true;
+}
+
 QString AgentInstaller::command(const QString& agent) {
     return agentIds().contains(agent) ? agent : QString();
 }
@@ -151,6 +157,7 @@ QVariantList AgentInstaller::agents() const {
                            {"command", command(a.id)},
                            {"detected", detected(a.id)},
                            {"installed", installed(a.id)},
+                           {"skills", skillsInstalled(a.id)},
                            {"onPath", !exe.isEmpty()},
                            {"executable", exe},
                            {"configDir", configDirectory(a.id)},
@@ -398,8 +405,10 @@ bool AgentInstaller::copySkillFiles(const QString& skillName, const QString& dir
         // that failed to copy must not undo wiring that landed.
         if (writeIfChanged(dir + "/" + file, res.readAll()))
             wroteAny = true;
-        else
+        else {
+            m_skillError = m_lastError;
             qWarning().noquote() << "Could not install the" << skillName << "skill:" << m_lastError;
+        }
     }
     return wroteAny;
 }
@@ -472,6 +481,7 @@ void AgentInstaller::syncDelegateSkill(const QString& agent) {
     // unmarked (and mistaken for a user copy) if a later file copy fails.
     if (!writeIfChanged(dir + "/" + kManagedMarker, kManagedMarkerContent)) {
         if (!managed) QDir().rmdir(dir);
+        m_skillError = m_lastError;
         qWarning().noquote() << "Could not mark the delegate skill:" << m_lastError;
         return;
     }
@@ -480,6 +490,7 @@ void AgentInstaller::syncDelegateSkill(const QString& agent) {
 
 bool AgentInstaller::install(const QString& agent) {
     m_lastError.clear();
+    m_skillError.clear();
     bool ok = installHelpers();
     if (ok) {
         if (agent == "claude") ok = installClaude();
@@ -495,7 +506,7 @@ bool AgentInstaller::install(const QString& agent) {
             syncDelegateSkill(agent);
         }
     }
-    if (ok) m_lastError.clear();  // a skill copy failure is only logged
+    if (ok) m_lastError.clear();  // a skill copy failure is skillError
     emit changed();
     return ok;
 }
