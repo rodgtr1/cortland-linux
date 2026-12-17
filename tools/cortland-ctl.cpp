@@ -1146,10 +1146,17 @@ int runStatus(const QStringList& args) {
             ::sleep(3);
             continue;
         }
-        ipc::waitForLine({{"action", "events"}, {"backlog", false}}, 3000, [](const QByteArray& line) {
-            const QJsonObject e = QJsonDocument::fromJson(line).object();
-            return !e.isEmpty() && e.value("type").toString() != "hello";
-        });
+        // An event wakes us to refresh at once. A refusal ({"ok":false}, say
+        // too many subscribers) or a dropped connection would come back at
+        // once too, so wait before trying again rather than spin.
+        bool refused = false;
+        const auto outcome =
+            ipc::waitForLine({{"action", "events"}, {"backlog", false}}, 3000, [&refused](const QByteArray& line) {
+                const QJsonObject e = QJsonDocument::fromJson(line).object();
+                if (e.contains("ok") && !e.value("ok").toBool()) refused = true;
+                return !e.isEmpty() && e.value("type").toString() != "hello";
+            });
+        if (refused || outcome == ipc::WaitOutcome::Disconnected) ::sleep(3);
     }
 }
 

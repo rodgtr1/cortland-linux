@@ -248,6 +248,8 @@ public:
     QJsonObject riskForTest(const QString& sessionId) const;
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
+    // Event subscribers whose connection is still open.
+    int liveEventSubscribersForTest() const;
     // The queue's worktree snapshots (a review's start, a verdict's check)
     // take this long more; and how many a review's start has taken.
     void setQueueSnapDelayForTest(int ms) { m_queueSnapDelayMs = ms; }

@@ -3,6 +3,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QLocalServer>
 #include <QLocalSocket>
 #include <QMetaObject>
 #include <QProcess>
@@ -3339,6 +3340,113 @@ private slots:
         // Despite the open control-socket subscriber, idleTimeout MUST fire with
         // 0 sessions, 0 parked approvals, and no WindowAttach client.
         QVERIFY2(idle.wait(2000), "control-socket subscriber kept cortlandd alive past idle timeout");
+    }
+
+    // A follower that hangs up frees its slot at once, not only when the next
+    // event goes out: in a quiet spell `status --follow` re-subscribes every
+    // few seconds and would otherwise fill all 64.
+    void closedSubscribersFreeTheirSlots() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-subslots-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        const auto subscribe = [&ctrlSock]() -> int {
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0) return -1;
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            const QByteArray enc = QFile::encodeName(ctrlSock);
+            std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+            const QByteArray sub = QByteArrayLiteral("{\"action\":\"events\",\"backlog\":false}\n");
+            if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                !cortlandd::writeAllFd(fd, sub.constData(), sub.size(), 1000)) {
+                ::close(fd);
+                return -1;
+            }
+            return fd;
+        };
+
+        // 65 subscribe and hang up, with no event emitted in between.
+        for (int i = 0; i < 65; ++i) {
+            const int fd = subscribe();
+            QVERIFY(fd >= 0);
+            QTRY_COMPARE_WITH_TIMEOUT(server.server->liveEventSubscribersForTest(), 1, 2000);
+            ::close(fd);
+            QTRY_COMPARE_WITH_TIMEOUT(server.server->liveEventSubscribersForTest(), 0, 2000);
+        }
+
+        // The 66th is accepted: its stream opens and no refusal comes back.
+        const int fd = subscribe();
+        QVERIFY(fd >= 0);
+        auto closeFd = qScopeGuard([&] { ::close(fd); });
+        QTRY_COMPARE_WITH_TIMEOUT(server.server->liveEventSubscribersForTest(), 1, 2000);
+        QTest::qWait(200);
+        pollfd p{fd, POLLIN, 0};
+        QCOMPARE(::poll(&p, 1, 0), 0);
+        QCOMPARE(server.server->liveEventSubscribersForTest(), 1);
+    }
+
+    // When the event stream refuses it (too many subscribers), `status
+    // --follow` waits before trying again instead of spinning on the socket.
+    void statusFollowWaitsAfterARefusal() {
+        const QString ctlBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-follow-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        // A fake Cortland: status_summary is fine, events is always refused.
+        QLocalServer fake;
+        QVERIFY(fake.listen(sock));
+        int summaries = 0;
+        int subscribes = 0;
+        QObject::connect(&fake, &QLocalServer::newConnection, &fake, [&] {
+            while (QLocalSocket* c = fake.nextPendingConnection()) {
+                const auto answer = [&, c] {
+                    if (!c->canReadLine()) return;
+                    const QJsonObject req = QJsonDocument::fromJson(c->readLine()).object();
+                    const QString action = req.value(QStringLiteral("action")).toString();
+                    if (action == QLatin1String("status_summary")) {
+                        ++summaries;
+                        c->write("{\"ok\":true,\"result\":{}}\n");
+                    } else if (action == QLatin1String("events")) {
+                        ++subscribes;
+                        c->write("{\"ok\":false,\"error\":\"Too many event subscribers\"}\n");
+                    } else {
+                        c->write("{\"ok\":false,\"error\":\"Unknown command\"}\n");
+                    }
+                    c->disconnectFromServer();
+                };
+                QObject::connect(c, &QLocalSocket::readyRead, c, answer);
+                QObject::connect(c, &QLocalSocket::disconnected, c, &QObject::deleteLater);
+                answer();
+            }
+        });
+
+        QProcess ctl;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), sock);
+        ctl.setProcessEnvironment(env);
+        ctl.start(ctlBin, {QStringLiteral("status"), QStringLiteral("--follow")});
+        QVERIFY(ctl.waitForStarted());
+        auto stop = qScopeGuard([&] {
+            ctl.kill();
+            ctl.waitForFinished(2000);
+        });
+        QTest::qWait(2000);
+
+        const QByteArray counts = QByteArray("status_summary=") + QByteArray::number(summaries) +
+                                  " events=" + QByteArray::number(subscribes);
+        QVERIFY2(summaries >= 1 && subscribes >= 1, counts.constData());
+        // Before the fix this was hundreds a second; now one round, then a wait.
+        QVERIFY2(summaries <= 3 && subscribes <= 3, counts.constData());
+        QVERIFY2(ctl.readAllStandardOutput().contains("\n"), "status --follow printed no status line");
     }
 
     void fallbackWhenStep1DaemonRejectsWindowAttach() {

@@ -1238,7 +1238,18 @@ void DaemonServer::broadcastIpcEvent(const QJsonObject& event) {
     }
 }
 
+int DaemonServer::liveEventSubscribersForTest() const {
+    return int(std::count_if(m_subscribers.cbegin(), m_subscribers.cend(), [](const EventSubscriber& sub) {
+        return sub.connection && !sub.connection->closed();
+    }));
+}
+
 void DaemonServer::handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane) {
+    // Followers that hung up are otherwise only swept when an event goes out,
+    // so in a quiet spell re-subscribing clients (status --follow) would fill
+    // every slot. Sweep them first, as Automation::subscribe does.
+    m_subscribers.removeIf(
+        [](const EventSubscriber& sub) { return !sub.connection || sub.connection->closed(); });
     if (m_subscribers.size() >= 64) {
         conn->reply(ipcFail(QStringLiteral("Too many event subscribers")));
         return;
