@@ -1,15 +1,10 @@
-# Queue (experimental)
+# Queue
 
-Status: plan. Branch `queue-experiment`, a long-lived worktree for testing.
-Everything sits behind `[queue] enabled = true` and ships in no release until
-it has proved itself. Work list: [queue-todo.md](queue-todo.md).
-
-To turn it on, check **Preferences > Agents > Work queue** (it writes
-`[queue] enabled` in config.toml). It takes effect at once, with no restart:
-the queue panel appears in the sidebar, and cortlandd, which reloads
-config.toml when it changes, takes queue requests. Off, every queue request
-(`cortland-ctl queue …`, the panel) fails with "The queue is off: turn it on
-in Preferences > Agents > Work queue".
+The work queue is on by default (`[queue] enabled = true`). To turn it off,
+uncheck **Preferences > Agents > Work queue** (it writes `[queue] enabled = false`
+in `config.toml`). Changes take effect at once, with no restart: when off, the
+queue panel hides from the sidebar and queue requests (`cortland-ctl queue …`)
+fail with `"The queue is off: turn it on in Preferences > Agents > Work queue"`.
 
 ## What it is
 

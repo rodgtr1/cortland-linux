@@ -25,7 +25,7 @@ don't see the setup dialog, follow the Preferences path in [§1.3](#13-connect-a
 its own subscription or API key, and Cortland shows the cost the agent reports
 once hooks are installed. Some features start extra agent sessions, and each
 of those uses tokens: the delegate skill (on by default, but it only runs when
-you ask for it), tasks, and the work queue (off by default; its reviewer is
+you ask for it), tasks, and the work queue (its reviewer is
 another model). Session titles are the agent's own or, when it has none,
 made by a local Ollama, never by a cloud model. The remote API is off by default.
 

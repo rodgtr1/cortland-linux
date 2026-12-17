@@ -130,7 +130,7 @@ public:
     // [queue] (experimental, docs/queue.md): a per-repository backlog of specs
     // that Cortland runs as tasks. enabled: off by default; nothing of the
     // queue is reachable without it. max_running: workers at once per repo.
-    bool queueEnabled() const { return flag("queue", "enabled", false); }
+    bool queueEnabled() const { return flag("queue", "enabled", true); }
     int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
     // [queue] heavy_checks: the checks (cortland-ctl verify, and the queue's
     // on a report) that run at once per repository, its worktrees together;

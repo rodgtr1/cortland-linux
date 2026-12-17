@@ -11993,7 +11993,7 @@ private slots:
         QTemporaryDir dir;
         const QString path = dir.path() + "/config.toml";
         Config config(path);
-        QVERIFY(!config.queueEnabled());
+        QVERIFY(config.queueEnabled());
         QCOMPARE(config.queueRetainDays(), 14);  // unset
         QTemporaryDir themeDir;
         Theme theme(themeDir.path());
@@ -12027,25 +12027,25 @@ private slots:
         QTRY_VERIFY((check = prefs->findChild<QObject*>("queueEnabledCheck")) != nullptr);
         QCOMPARE(check->property("text").toString(),
                  QString("Run queued specs as agent tasks, checked and reviewed by another model"));
-        QVERIFY(!check->property("checked").toBool());
+        QVERIFY(check->property("checked").toBool());
 
-        // Checking it writes [queue] enabled = true, and the config reloads.
-        check->setProperty("checked", true);
-        QMetaObject::invokeMethod(check, "toggled");
-        QTRY_VERIFY(config.queueEnabled());
-        QFile f(path);
-        QVERIFY(f.open(QIODevice::ReadOnly));
-        const QString text = QString::fromUtf8(f.readAll());
-        QVERIFY2(QRegularExpression("\\[queue\\][^\\[]*\\benabled = true").match(text).hasMatch(), qPrintable(text));
-
-        // Unchecking writes false.
+        // Unchecking it writes [queue] enabled = false, and the config reloads.
         check->setProperty("checked", false);
         QMetaObject::invokeMethod(check, "toggled");
         QTRY_VERIFY(!config.queueEnabled());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(f.readAll());
+        QVERIFY2(QRegularExpression("\\[queue\\][^\\[]*\\benabled = false").match(text).hasMatch(), qPrintable(text));
+
+        // Checking writes true.
+        check->setProperty("checked", true);
+        QMetaObject::invokeMethod(check, "toggled");
+        QTRY_VERIFY(config.queueEnabled());
 
         // An edit made elsewhere shows in the box.
-        QVERIFY(config.setBool("queue", "enabled", true));
-        QTRY_VERIFY(check->property("checked").toBool());
+        QVERIFY(config.setBool("queue", "enabled", false));
+        QTRY_VERIFY(!check->property("checked").toBool());
     }
 
     void queueCompactTrackDotOpensItsPhase() {

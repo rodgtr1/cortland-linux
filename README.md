@@ -57,7 +57,7 @@ and building from source.
   [Configuration](#configuration) to turn it on. Agents can start and drive other panes through `cortland-ctl`
   (`run`, `wait`, `pane read`), and the `cortland-panes` skill teaches them
   how. `run` and `task` are primitives for agents and scripts, not workflows
-  you pick between; the `delegate` skill and the experimental work queue build
+  you pick between; the `delegate` skill and the work queue build
   on them. A worker started with `run` reports back to the pane that started it,
   and agents can message each other with `send`; Cortland writes the sender on
   each message, so it can be trusted. `task …` goes further: a lead pane
@@ -803,7 +803,7 @@ paths, names, keys or logs, and nothing is sent anywhere.
   agent session. Cortland marks the copies it installs and never overwrites or
   removes a `delegate` skill directory you already have.
 - **`cortland-queue`** (always installed beside `cortland-panes`; it has no
-  switch of its own): drives the experimental [work queue](docs/queue.md).
+  switch of its own): drives the [work queue](docs/queue.md).
   It teaches a planning agent to turn a discussion into specs and stacked
   phases and `cortland-ctl queue propose` them for your preview in the queue
   panel ("add it to my queue", or **Plan work with an agent** from the panel),
@@ -822,11 +822,10 @@ paths, names, keys or logs, and nothing is sent anywhere.
   and **Overnight** plans. Acceptance can unblock the next phase. Pushing
   and merging still require your explicit action.
 
-  The skill is always there, but the queue is off by default. Turn it on with
-  Preferences → Agents → Work queue, or `[queue] enabled = true` in
-  `config.toml`; it takes effect at once, and the queue panel appears in the
-  sidebar. While it is off, every queue request fails with "The queue is
-  off", so the skill can plan but not propose.
+  The work queue is on by default. To hide it, uncheck Preferences → Agents →
+  Work queue, or set `[queue] enabled = false` in `config.toml`; it takes
+  effect at once. While it is off, every queue request fails with "The queue
+  is off", so the skill can plan but not propose.
 
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
 `bubblewrap` (sandboxed panes), `ollama` (local titles in the Agents panel
