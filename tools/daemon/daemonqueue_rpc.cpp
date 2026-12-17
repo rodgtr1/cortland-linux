@@ -819,6 +819,14 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     QJsonObject so = stacks[i].toObject();
                     if (const auto v = viewOf.constFind(so.value(QStringLiteral("id")).toString()); v != viewOf.cend()) {
                         so[QStringLiteral("integration")] = *v;
+                        // Keep ready.merged true even after the local queue/* branch
+                        // is deleted, as long as integration sees all accepted commits on main.
+                        if (v->value(QStringLiteral("status")).toString() == QLatin1String("merged") &&
+                            so.contains(QStringLiteral("ready"))) {
+                            QJsonObject ro = so.value(QStringLiteral("ready")).toObject();
+                            ro[QStringLiteral("merged")] = true;
+                            so[QStringLiteral("ready")] = ro;
+                        }
                         stacks[i] = so;
                     }
                 }
