@@ -37,6 +37,17 @@ QString conflictLine(const QJsonObject& file, const QString& targetBranch);
 QString conflictFixSpec(const QString& title, const QString& targetBranch, const QString& target, const QString& head,
                         const QStringList& files);
 
+// A failed GitHub job's log, as gh run view --log-failed prints it, cut to
+// what's worth a worker's time: its last lines up to the last error, without
+// gh's columns, times or colours, at most `maxLines` lines and `maxBytes`.
+QString failedLogExcerpt(const QString& log, int maxLines = 60, int maxBytes = 4000);
+
+// What Repair PR (docs/queue.md) asks of the worker: make the checks that
+// failed on the PR's head `commit` (`branch` on origin) pass. `failed`:
+// [{name, summary, url?, log?}], log an excerpt.
+QString repairPrSpec(const QString& title, const QString& prUrl, const QString& branch, const QString& commit,
+                     const QJsonArray& failed);
+
 // What checks on the combined commit came to, from verify's answer ({ok,
 // error, result}): "passed" only when every check passed on exactly `commit`,
 // in a checkout that was clean and stayed as it was; "failed" when one

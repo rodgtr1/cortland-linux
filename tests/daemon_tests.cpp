@@ -210,6 +210,15 @@ struct TestDaemon {
         server->moveToThread(&thread);
         thread.start();
     }
+    // Open PRs (docs/queue.md, "While a PR is open"), on the daemon's thread.
+    void setPrPaceForTest(double pace) {
+        QMetaObject::invokeMethod(server, [this, pace] { server->setPrPaceForTest(pace); }, Qt::BlockingQueuedConnection);
+    }
+    qint64 prWatchDueForTest(const QString& root) {
+        qint64 due = 0;
+        QMetaObject::invokeMethod(server, [&] { due = server->prWatchDueForTest(root); }, Qt::BlockingQueuedConnection);
+        return due;
+    }
     ~TestDaemon() {
         if (server) {
             QMetaObject::invokeMethod(server, [this] {
@@ -1407,6 +1416,39 @@ struct MergeRig {
         if (code) *code = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
         return QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
     }
+};
+
+// GitHub, faked: bin/pr<n>.json is what it says of pull/<n>, with its
+// checks. Every call is logged.
+struct FakeGitHub {
+    MergeRig& m;
+    explicit FakeGitHub(MergeRig& rig) : m(rig) {
+        m.rig.write("bin/gh", "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                              "case \"$1 $2\" in\n"
+                              "  'pr view') [ -e \"$d/down\" ] && { echo 'HTTP 502' >&2; exit 1; }\n"
+                              "    f=\"$d/pr$(basename \"$3\").json\"\n"
+                              "    [ -e \"$f\" ] || f=$(grep -l \"\\\"$3\\\"\" \"$d\"/pr*.json | head -n1)\n"
+                              "    [ -n \"$f\" ] && cat \"$f\" || { echo 'no pull requests found' >&2; exit 1; };;\n"
+                              "  'run view') cat \"$d/job.log\" 2>/dev/null || exit 1;;\n"
+                              "  *) exit 1;;\nesac\n");
+    }
+    static QJsonObject check(const QString& name, const QString& conclusion) {
+        return {{"__typename", "CheckRun"}, {"name", name}, {"workflowName", "ci"}, {"conclusion", conclusion},
+                {"status", conclusion.isEmpty() ? "IN_PROGRESS" : "COMPLETED"},
+                {"detailsUrl", "https://github.com/o/r/actions/runs/5/job/77"}};
+    }
+    void say(int n, const QString& state, const QString& branch, const QString& head, const QJsonArray& checks,
+             const QString& mergeCommit = {}) {
+        QJsonObject o{{"url", QString("https://github.com/o/r/pull/%1").arg(n)}, {"number", n}, {"state", state},
+                      {"headRefName", branch}, {"headRefOid", head}, {"baseRefName", "main"}, {"isCrossRepository", false},
+                      {"mergeable", "UNKNOWN"}, {"mergeStateStatus", "UNKNOWN"}, {"statusCheckRollup", checks}};
+        if (!mergeCommit.isEmpty()) o["mergeCommit"] = QJsonObject{{"oid", mergeCommit}};
+        // Whole at once: it may be read meanwhile.
+        m.rig.write("bin/next.json", QJsonDocument(o).toJson());
+        ::rename(m.rig.dir.filePath("bin/next.json").toUtf8().constData(),
+                 m.rig.dir.filePath(QString("bin/pr%1.json").arg(n)).toUtf8().constData());
+    }
+    int asked(int n) { return int(m.rig.read("bin/gh.log").count(QString("pr view https://github.com/o/r/pull/%1 ").arg(n).toUtf8())); }
 };
 static QString str(const QJsonObject& o, const char* k) { return o.value(QLatin1String(k)).toString(); }
 
@@ -6793,6 +6835,9 @@ private slots:
         wire(rig);
         rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
         QVERIFY(rig.listen());
+        // What's read here writes nothing: without cortlandd following the open
+        // PRs meanwhile, which fetches and closes what merged.
+        rig.daemon->setPrPaceForTest(0);
         auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
         const QString root = QFileInfo(rig.repo).canonicalFilePath();
         const QString qdir = queue::queueDir(root);
@@ -6966,6 +7011,7 @@ private slots:
         // the background lookup it starts brings it back, unasked.
         rig.daemon.reset();
         QVERIFY(rig.listen());
+        rig.daemon->setPrPaceForTest(0);
         v = listView(QStringLiteral("qlone"));
         AGREES(v);
         QCOMPARE(status(v), QStringLiteral("unknown/refresh"));
@@ -7045,6 +7091,7 @@ private slots:
             // A merged PR's answer is kept for good: a new daemon asks again.
             rig.daemon.reset();
             QVERIFY(rig.listen());
+            rig.daemon->setPrPaceForTest(0);
         }
         pr(QStringLiteral("MERGED"), x);
         v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlone"), QStringLiteral("qlfix")});
@@ -7054,6 +7101,7 @@ private slots:
         // No proof (GitHub doesn't say which commit): unknown, not merged.
         rig.daemon.reset();
         QVERIFY(rig.listen());
+        rig.daemon->setPrPaceForTest(0);
         pr(QStringLiteral("MERGED"), QString());
         v = agreed(QStringLiteral("qlone"), {QStringLiteral("qlfix")});
         AGREES(v);
@@ -10168,6 +10216,96 @@ private slots:
         QCOMPARE(r.item(id)->state, queue::State::Review);
     }
 
+    // ---- Checks with no window to run them (docs/queue.md, "Heavy checks") ----
+
+    // You closed the window and kept its sessions; the worker reports. Its
+    // checks wait, in no slot and not failed, and start by themselves once a
+    // window is back and has the worker's pane again, not before.
+    void queueChecksWaitForAWindow() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        const QString id = QStringLiteral("qnwin");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && r.q.window->ptys.size() == 1, 30000);
+        const QString session = r.q.window->ptys.front()->sessionId();
+        r.q.win.detach();
+        r.q.window->byPane.clear();
+        r.q.window->ptys.clear();
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("no Cortland window is open to run them")), 30000);
+        QCOMPARE(r.item(id)->state, queue::State::Checking);
+        QVERIFY(queue::loadAttempts(r.q.qdir, id).isEmpty());
+        const QJsonObject shown = r.show(id);
+        QVERIFY(shown.value(QStringLiteral("waits_for_window")).toBool());
+        const QJsonObject why = shown.value(QStringLiteral("checks_explain")).toObject();
+        QCOMPARE(why.value(QStringLiteral("headline")).toString(), QStringLiteral("Checks wait for a window"));
+        QCOMPARE(why.value(QStringLiteral("next")).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("wait"));
+        QCOMPARE(r.q.status().value(QStringLiteral("busy")).toInt(), 0);
+        QCOMPARE(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0);
+
+        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        QTest::qWait(2000);  // still putting its panes back: it would refuse
+        QCOMPARE(r.checksRun(), 0);
+        QCOMPARE(r.item(id)->state, queue::State::Checking);
+        DaemonPty back;
+        back.setWindowToken(r.q.win.windowToken());
+        QVERIFY(back.attach(session, 80, 24, 0, 0));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 15000);
+        QCOMPARE(r.checksRun(), 1);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QCOMPARE(r.item(id)->autoRounds, 0);
+        QVERIFY(!r.show(id).contains(QStringLiteral("waits_for_window")));
+    }
+
+    // The window closes while the checks run: they couldn't run, yours to
+    // recheck and never the worker's, and a window coming back doesn't run
+    // them by itself. A Recheck with no window waits for one, as a Recheck.
+    void queueWindowClosedMidCheckIsYours() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.q.window->holdVerify = true;
+        const QString id = QStringLiteral("qmidc");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+        r.q.win.detach();
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 10000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("fail"));
+        QCOMPARE(r.item(id)->checksDetail, QStringLiteral("No window attached"));
+        QCOMPARE(queue::loadAttempts(r.q.qdir, id).last().value(QStringLiteral("outcome")).toString(), QStringLiteral("couldnt_run"));
+        QCOMPARE(r.show(id).value(QStringLiteral("checks_explain")).toObject().value(QStringLiteral("next")).toObject()
+                     .value(QStringLiteral("action")).toString(),
+                 QStringLiteral("recheck"));
+        QVERIFY(checksFeedback(r.taskFile(id)).isEmpty());
+
+        r.q.window->holdVerify = false;
+        r.q.window->heldVerify.clear();
+        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        QTest::qWait(2000);
+        QCOMPARE(r.checksRun(), 1);
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+
+        r.q.win.detach();
+        const QJsonObject res = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_recheck")}, {QStringLiteral("id"), id},
+                                             {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.show(id).value(QStringLiteral("waits_for_window")).toBool(), 10000);
+        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 15000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QCOMPARE(r.checksRun(), 2);
+        QCOMPARE(queue::loadAttempts(r.q.qdir, id).last().value(QStringLiteral("trigger")).toString(), QStringLiteral("recheck"));
+        QVERIFY(checksFeedback(r.taskFile(id)).isEmpty());
+    }
+
     // ---- Why checks failed, Recheck, Update and recheck (docs/queue.md) ----
 
     // q2c98 replayed on a disposable repository: a UI test that already
@@ -10627,6 +10765,9 @@ private slots:
         MergeRig m;
         wire(m.rig);
         QVERIFY(m.setUp(false, "true"));
+        // What's read here writes nothing: without cortlandd following the open
+        // PRs meanwhile, which fetches and closes what merged.
+        m.rig.daemon->setPrPaceForTest(0);
         auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
         QFile::remove(m.qdir + QStringLiteral("/qsixt.md"));
         QFile::remove(m.qdir + QStringLiteral("/stacks/ssixt.md"));
@@ -11086,6 +11227,222 @@ private slots:
         r = ipc("queue_fix_conflicts");
         QCOMPARE(r.value("result")["fix_of"].toString(), QString("qlate"));
         QCOMPARE(m.rig.read("bin/gh.log").count("pr create"), 1);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // ---- Open PRs (docs/queue.md, "While a PR is open") ----
+
+    // As Open PR leaves a unit: on origin, with its PR recorded.
+    static void recordPr(MergeRig& m, const QString& unit, int n, const QString& branch, const QString& commit) {
+        m.rig.git({"push", "-q", "origin", commit + ":refs/heads/" + branch});
+        auto record = [&](auto& x) {
+            x.prUrl = QString("https://github.com/o/r/pull/%1").arg(n);
+            x.prBranch = branch;
+            x.publishedCommit = commit;
+        };
+        if (queue::isStackId(unit)) {
+            auto st = queue::loadStack(m.qdir, unit);
+            record(*st);
+            QVERIFY(queue::saveStack(m.qdir, *st));
+        } else {
+            auto it = queue::loadItem(m.qdir, unit);
+            record(*it);
+            QVERIFY(queue::saveItem(m.qdir, *it));
+        }
+    }
+    static void looseItem(MergeRig& m, const QString& id, const QString& commit) {
+        queue::Item it;
+        it.id = id;
+        it.title = "Item " + id;
+        it.state = queue::State::Done;
+        it.base = "main";
+        it.branch = "queue/" + id;
+        it.acceptedCommit = commit;
+        it.acceptedBy = "you";
+        m.rig.git({"branch", "-f", it.branch, commit});
+        QVERIFY(queue::saveItem(m.qdir, it));
+    }
+    // A unit's next step, from what cortlandd knows: nothing is asked for it.
+    static QJsonObject prNext(MergeRig& m, const QString& unit) {
+        const QJsonObject r = m.rig.ipc({{"action", "queue_list"}, {"cwd", m.root}});
+        for (const QJsonValue& v : r["result"]["integration"].toArray())
+            if (v["unit"].toString() == unit) return queue::nextStep(v.toObject());
+        return {};
+    }
+
+    // No PR open: nobody is asked. Open, cortlandd follows it by itself, from
+    // pending to passed to merged, and the card goes for good. Another PR's
+    // merge moves main: the one that conflicts with it now says so, with no
+    // fetch or refresh of yours. Nothing is pushed, and nothing made.
+    void queueFollowsOpenPrsUntilTheyMerge() {
+        MergeRig m;
+        wire(m.rig);
+        QVERIFY(m.setUp(false, "true"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        FakeGitHub gh(m);
+        m.rig.daemon->setPrPaceForTest(0.005);  // 45 s: about 250 ms
+        auto headline = [&](const char* unit) { return prNext(m, unit)["headline"].toString(); };
+        prNext(m, "ssixt");
+        QTest::qWait(800);
+        QCOMPARE(m.rig.daemon->prWatchDueForTest(m.root), 0);
+        QVERIFY(m.rig.read("bin/gh.log").isEmpty());
+
+        const QString branch = "queue/qsixt-unsent";
+        recordPr(m, "ssixt", 7, branch, m.a);
+        const QString b = m.commit({"main"}, {{"daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unready())}}, "Move to draft");
+        looseItem(m, "qotha", b);
+        recordPr(m, "qotha", 8, "queue/qotha", b);
+        const QJsonArray running{FakeGitHub::check("build", "SUCCESS"), FakeGitHub::check("tests", "")},
+            passed{FakeGitHub::check("build", "SUCCESS"), FakeGitHub::check("tests", "SUCCESS")};
+        gh.say(7, "OPEN", branch, m.a, running);
+        gh.say(8, "OPEN", "queue/qotha", b, passed);
+        QTRY_COMPARE_WITH_TIMEOUT(headline("ssixt"), QString("CI running"), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(headline("qotha"), QString("All checks passed · Ready to merge"), 10000);
+        QVERIFY(m.rig.daemon->prWatchDueForTest(m.root) > 0);
+        // From here only the clock asks: no list, no window.
+        int was = gh.asked(7);
+        QTRY_VERIFY_WITH_TIMEOUT(gh.asked(7) >= was + 4, 10000);
+        gh.say(7, "OPEN", branch, m.a, passed);
+        QTRY_COMPARE_WITH_TIMEOUT(headline("ssixt"), QString("All checks passed · Ready to merge"), 10000);
+        QCOMPARE(prNext(m, "ssixt")["action"].toString(), QString("view_pr"));
+
+        // GitHub can't be reached: asked less and less often, and it recovers.
+        m.rig.write("bin/down", "");
+        QTRY_COMPARE_WITH_TIMEOUT(headline("ssixt"), QString("Unknown until checked"), 10000);
+        m.rig.remove("bin/down");
+        QTRY_COMPARE_WITH_TIMEOUT(headline("ssixt"), QString("All checks passed · Ready to merge"), 10000);
+
+        // Squashed in on GitHub: main has the change and not the commit.
+        const QString main0 = m.sha("main"), tracked0 = m.sha("refs/remotes/origin/main");
+        const QString clone = m.rig.dir.filePath("clone");
+        m.rig.git({"clone", "-q", "-b", "main", m.origin, clone});
+        m.rig.write("clone/daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unsent()));
+        m.rig.git({"-C", clone, "commit", "-qam", "Clear unsent mail (#7)"});
+        m.rig.git({"-C", clone, "push", "-q", "origin", "HEAD:main"});
+        const QString squash = QString::fromUtf8(m.rig.git({"-C", clone, "rev-parse", "HEAD"})).trimmed();
+        gh.say(7, "MERGED", branch, m.a, passed, squash);
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadStack(m.qdir, "ssixt")->dismissed, branch, 10000);
+        const QJsonObject list = m.rig.ipc({{"action", "queue_list"}, {"cwd", m.root}})["result"].toObject();
+        for (const QJsonValue& n : queue::panelView(list["items"].toArray(), list["stacks"].toArray(), 0)["needs"].toArray())
+            QVERIFY(n["id"].toString() != "ssixt");
+        // The other one, against main as it is now.
+        QTRY_COMPARE_WITH_TIMEOUT(headline("qotha"), QString("Conflict with main · 1 file"), 10000);
+        QCOMPARE(prNext(m, "qotha")["action"].toString(), QString("fix_conflicts"));
+        QCOMPARE(m.sha("refs/remotes/origin/main"), squash);
+        QVERIFY(tracked0 != squash);
+        QCOMPARE(m.sha("main"), main0);  // yours stays where it was
+
+        // The merged one is never asked about again; with the last one closed
+        // nobody is.
+        was = gh.asked(7);
+        gh.say(8, "CLOSED", "queue/qotha", b, passed);
+        QTRY_COMPARE_WITH_TIMEOUT(m.rig.daemon->prWatchDueForTest(m.root), 0, 10000);
+        const int closed = gh.asked(8);
+        QTest::qWait(2500);
+        QCOMPARE(gh.asked(7), was);
+        QCOMPARE(gh.asked(8), closed);
+        QVERIFY(!m.rig.read("bin/gh.log").contains("create"));
+        QCOMPARE(queue::loadItems(m.qdir).size(), 2);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // A check fails on the PR: the card says which, and Repair PR adds one
+    // ready fix item with the end of its log, however often it's clicked.
+    // Nothing is pushed until it's accepted and you push; and never over
+    // somebody else's commits.
+    void queueRepairPrAddsOneFix() {
+        MergeRig m;
+        wire(m.rig);
+        QVERIFY(m.setUp(false, "true"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        FakeGitHub gh(m);
+        m.rig.daemon->setPrPaceForTest(0.005);
+        const QString branch = "queue/qsixt-unsent", git0 = "--git-dir=" + m.origin;
+        auto origin = [&](const QString& b) { return QString::fromUtf8(m.rig.git({git0, "rev-parse", "refs/heads/" + b})).trimmed(); };
+        auto ipc = [&](const char* action) { return m.rig.ipc({{"action", action}, {"id", "ssixt"}, {"cwd", m.root}}); };
+        QVERIFY(!queue::agentMay("queue_repair_pr"));
+        QVERIFY(ipc("queue_repair_pr")["error"].toString().contains("no pull request"));
+
+        recordPr(m, "ssixt", 7, branch, m.a);
+        gh.say(7, "OPEN", branch, m.a, {FakeGitHub::check("build", "SUCCESS"), FakeGitHub::check("app tests", "")});
+        QTRY_COMPARE_WITH_TIMEOUT(prNext(m, "ssixt")["headline"].toString(), QString("CI running"), 10000);
+        QJsonObject r = ipc("queue_repair_pr");
+        QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
+        QVERIFY(!r["result"].toObject()["created"].toBool() && !r["result"].toObject()["failing"].toBool());
+
+        QByteArray log;
+        for (int i = 0; i < 20000; ++i) log += "app tests\tRun\t2026-12-16T10:00:00.0000000Z noise " + QByteArray::number(i) + "\n";
+        log += "app tests\tRun\t2026-12-16T10:00:01.0000000Z FAIL!  : AppTests::saves()\n"
+               "app tests\tRun\t2026-12-16T10:00:01.0000000Z ##[error]Process completed with exit code 1.\n";
+        m.rig.write("bin/job.log", log);
+        gh.say(7, "OPEN", branch, m.a, {FakeGitHub::check("build", "SUCCESS"), FakeGitHub::check("app tests", "FAILURE")});
+        QTRY_COMPARE_WITH_TIMEOUT(prNext(m, "ssixt")["headline"].toString(), QString("CI failed · app tests"), 10000);
+        QCOMPARE(prNext(m, "ssixt")["action"].toString(), QString("repair_pr"));
+        QCOMPARE(queue::loadItems(m.qdir).size(), 1);  // never by itself
+
+        // Somebody else's commit on the PR: nothing is built over it.
+        const QString theirs = m.commit({m.a}, {{"code.txt", "theirs\n"}}, "Theirs");
+        m.rig.git({"push", "-q", "origin", theirs + ":refs/heads/" + branch});
+        r = ipc("queue_repair_pr");
+        QVERIFY2(r["error"].toString().contains("someone else pushed to it"), qPrintable(r["error"].toString()));
+        QCOMPARE(queue::loadItems(m.qdir).size(), 1);
+        m.rig.git({"push", "-q", "-f", "origin", m.a + ":refs/heads/" + branch});
+
+        // Two clicks at once, and one more: one repair.
+        QList<QJsonObject> both;
+        {
+            QLocalSocket one, two;
+            const QByteArray ask = QJsonDocument(QJsonObject{{"action", "queue_repair_pr"}, {"id", "ssixt"}, {"cwd", m.root}})
+                                       .toJson(QJsonDocument::Compact) + "\n";
+            for (QLocalSocket* s : {&one, &two}) {
+                s->connectToServer(m.rig.ctrl);
+                QVERIFY(s->waitForConnected(5000));
+                s->write(ask);
+            }
+            for (QLocalSocket* s : {&one, &two}) {
+                QTRY_VERIFY_WITH_TIMEOUT(s->canReadLine(), 20000);
+                both << QJsonDocument::fromJson(s->readLine()).object()["result"].toObject();
+            }
+        }
+        both << ipc("queue_repair_pr")["result"].toObject();
+        int created = 0;
+        for (const QJsonObject& o : std::as_const(both)) {
+            created += o["created"].toBool();
+            QCOMPARE(o["id"].toString(), both[0]["id"].toString());
+        }
+        QCOMPARE(created, 1);
+        QCOMPARE(queue::loadItems(m.qdir).size(), 2);
+        const QString id = both[0]["id"].toString();
+        auto fix = queue::loadItem(m.qdir, id);
+        QVERIFY(fix);
+        QCOMPARE(fix->state, queue::State::Ready);
+        QCOMPARE(fix->title, QString("Repair CI: app tests"));
+        QCOMPARE(fix->fixOf, QString("qsixt"));
+        QCOMPARE(fix->stack, QString("ssixt"));
+        QCOMPARE(fix->after, QStringList{"qsixt"});
+        QCOMPARE(fix->prRepair, m.a);
+        for (const QString& has : {m.a, branch, QString("https://github.com/o/r/pull/7"), QString("- app tests: failed"), QString("FAIL!  : AppTests::saves()")})
+            QVERIFY2(fix->body.contains(has), qPrintable(has + " in " + fix->body));
+        QVERIFY(!fix->body.contains("noise 100\n") && fix->body.size() < 8000);
+        QVERIFY(m.rig.read("bin/gh.log").contains("run view --job 77 --log-failed -R github.com/o/r"));
+        // Held by it, and the PR as it was.
+        QVERIFY(!ipc("queue_stack_pr")["ok"].toBool());
+        QCOMPARE(origin(branch), m.a);
+
+        // Accepted: still not pushed, until you do.
+        const QString b = m.commit({m.a}, {{"code.txt", "fixed\n"}}, "Repair");
+        m.saveItem(id, queue::State::Done, "queue/" + id, b, "qsixt", false);
+        QTRY_COMPARE_WITH_TIMEOUT(prNext(m, "ssixt")["action"].toString(), QString("push_to_pr"), 10000);
+        QVERIFY(ipc("queue_repair_pr")["error"].toString().contains("Push to PR first"));
+        QCOMPARE(origin(branch), m.a);
+        r = ipc("queue_stack_pr");
+        QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
+        QCOMPARE(origin(branch), b);
+        // GitHub still answers for the commit before: its failure isn't this one's.
+        QTRY_COMPARE_WITH_TIMEOUT(prNext(m, "ssixt")["status"].toString(), QString("published"), 10000);
+        QCOMPARE(prNext(m, "ssixt")["action"].toString(), QString("view_pr"));
+        gh.say(7, "OPEN", branch, b, {FakeGitHub::check("app tests", "SUCCESS")});
+        QTRY_COMPARE_WITH_TIMEOUT(prNext(m, "ssixt")["headline"].toString(), QString("All checks passed · Ready to merge"), 10000);
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 

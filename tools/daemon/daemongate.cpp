@@ -139,6 +139,7 @@ void DaemonServer::narrowOr(GateCall call, const QString& base, const QString& w
             // than run the full checks with no permit.
             DaemonClient* win = windowForSession(s, false);
             if (!win) win = activeWindowClient(false);
+            if (!win) return full({});  // no window runs either: they're held (gateLaunch)
             forwardToWindow(nullptr,
                             {{QStringLiteral("action"), QStringLiteral("verify_narrow")},
                              {QStringLiteral("pane_id"), call.pane},
@@ -222,6 +223,13 @@ void DaemonServer::gateLaunch(quint64 id, const GateCall& call, qint64 waitedMs)
     }
     DaemonClient* win = windowForSession(s, false);
     if (!win) win = activeWindowClient(false);
+    // A queue item's, with no window to start them in: not_started tells it
+    // from a window that closed while they ran (queueRunChecks).
+    if (!win && !call.item.isEmpty())
+        return done({{QStringLiteral("ok"), false},
+                     {QStringLiteral("error"), QStringLiteral("No window attached")},
+                     {QStringLiteral("no_window"), true},
+                     {QStringLiteral("not_started"), true}});
     forwardToWindow(nullptr,
                     {{QStringLiteral("action"), QStringLiteral("verify_run")},
                      {QStringLiteral("pane_id"), call.pane},
@@ -302,6 +310,8 @@ QSet<QString> DaemonServer::gateWaitingItems(const QString& queueRoot) const {
         for (const GateCall& c : it->calls)
             if (!c.item.isEmpty() && c.queueRoot == queueRoot) out.insert(c.item);
     }
+    if (const auto q = m_queues.constFind(queueRoot); q != m_queues.cend())
+        for (auto it = q->windowWaiting.cbegin(); it != q->windowWaiting.cend(); ++it) out.insert(it.key());
     return out;
 }
 
@@ -314,6 +324,9 @@ QHash<QString, QString> DaemonServer::gateWaitReasons(const QString& queueRoot) 
         for (const GateCall& c : it->calls)
             if (!c.item.isEmpty() && c.queueRoot == queueRoot) out.insert(c.item, why);
     }
+    if (const auto q = m_queues.constFind(queueRoot); q != m_queues.cend())
+        for (auto it = q->windowWaiting.cbegin(); it != q->windowWaiting.cend(); ++it)
+            out.insert(it.key(), QStringLiteral("no Cortland window is open to run its checks"));
     return out;
 }
 

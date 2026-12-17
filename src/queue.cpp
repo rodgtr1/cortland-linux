@@ -56,6 +56,7 @@ const QStringList kItemKeys = {
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
     QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"), QStringLiteral("checks_wait_ms"),
     QStringLiteral("base_commit"), QStringLiteral("paths"), QStringLiteral("tests"), QStringLiteral("merge_target"),
+    QStringLiteral("pr_repair"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
@@ -282,6 +283,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("fixes")) it.fixes = listOf(value);
     else if (key == QLatin1String("fix_of")) it.fixOf = v;
     else if (key == QLatin1String("merge_target")) it.mergeTarget = v;
+    else if (key == QLatin1String("pr_repair")) it.prRepair = v;
     else if (key == QLatin1String("checked")) it.checked = v;
     else if (key == QLatin1String("checks_detail")) it.checksDetail = v;
     else if (key == QLatin1String("finished")) it.finished = v;
@@ -368,6 +370,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("fixes")) return formatList(it.fixes);
     if (key == QLatin1String("fix_of")) return formatString(it.fixOf);
     if (key == QLatin1String("merge_target")) return formatString(it.mergeTarget);
+    if (key == QLatin1String("pr_repair")) return formatString(it.prRepair);
     if (key == QLatin1String("checked")) return formatString(it.checked);
     if (key == QLatin1String("checks_detail")) return formatString(it.checksDetail);
     if (key == QLatin1String("finished")) return formatString(it.finished);
@@ -583,7 +586,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
                          !it.acceptedBy.isEmpty() || !it.acceptedCommit.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
                          !it.leadDelivered.isEmpty() || !it.unsent.isEmpty() ||
-                         !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.mergeTarget.isEmpty() || !it.workerConversation.isEmpty() ||
+                         !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.mergeTarget.isEmpty() || !it.prRepair.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
                          !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted ||
                          !it.runningSince.isEmpty() || it.ranSecs != 0 || !it.timedOut.isEmpty() || it.checksWaitMs != 0;
@@ -595,6 +598,7 @@ QStringList limitAgentItem(Item& it) {
     it.fixes.clear();
     it.fixOf.clear();
     it.mergeTarget.clear();
+    it.prRepair.clear();
     // Cortland's, once Open PR made one: not an agent's link to put on a card.
     drop("pr_url", !it.prUrl.isEmpty());
     it.prUrl.clear();
@@ -2293,6 +2297,7 @@ QJsonObject toJson(const Item& it, bool body) {
     if (!it.fixes.isEmpty()) o[QStringLiteral("fixes")] = QJsonArray::fromStringList(it.fixes);
     put("fix_of", it.fixOf);
     put("merge_target", it.mergeTarget);
+    put("pr_repair", it.prRepair);
     if (!it.fixOf.isEmpty()) put("fix_summary", fixSummary(it.body));
     if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;
     put("review_by", it.reviewBy);
@@ -3196,7 +3201,85 @@ RemotePr remotePrFromJson(const QByteArray& json, qint64 at) {
     p.baseRefName = o.value(QStringLiteral("baseRefName")).toString();
     p.mergeCommit = o.value(QStringLiteral("mergeCommit")).toObject().value(QStringLiteral("oid")).toString();
     p.crossRepository = o.value(QStringLiteral("isCrossRepository")).toBool();
+    p.mergeable = o.value(QStringLiteral("mergeable")).toString().toUpper();
+    p.mergeState = o.value(QStringLiteral("mergeStateStatus")).toString().toUpper();
+    if (const QJsonValue rollup = o.value(QStringLiteral("statusCheckRollup")); rollup.isArray())
+        p.checkList = prChecksFrom(rollup.toArray(), &p.checks);
     return p;
+}
+
+QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
+    struct Check {
+        QString name, state, summary, url, started;
+    };
+    QList<Check> checks;
+    QHash<QString, qsizetype> at;  // workflow + name → its place in `checks`
+    for (const QJsonValue& v : rollup) {
+        const QJsonObject o = v.toObject();
+        auto str = [&o](const char* k) { return o.value(QLatin1String(k)).toString().trimmed(); };
+        Check c;
+        // A check run says status and conclusion; a commit status, state.
+        const bool status = !str("context").isEmpty();
+        c.name = (status ? str("context") : str("name")).simplified().left(120);
+        if (c.name.isEmpty()) c.name = QStringLiteral("a check");
+        c.url = status ? str("targetUrl") : str("detailsUrl");
+        if (!c.url.startsWith(QLatin1String("https://"))) c.url.clear();
+        c.started = str("startedAt");
+        const QString end = (status ? str("state") : str("conclusion")).toUpper();
+        const bool ended = status ? end != QLatin1String("PENDING") && end != QLatin1String("EXPECTED") && !end.isEmpty()
+                                  : str("status").toUpper() == QLatin1String("COMPLETED");
+        if (!ended || end == QLatin1String("STALE")) {
+            c.state = QStringLiteral("pending");
+            const QString s = str("status").toUpper();
+            c.summary = s == QLatin1String("IN_PROGRESS") ? QStringLiteral("running") : QStringLiteral("waiting");
+        } else if (end == QLatin1String("SUCCESS") || end == QLatin1String("NEUTRAL")) {
+            c.state = QStringLiteral("pass");
+            c.summary = QStringLiteral("passed");
+        } else if (end == QLatin1String("SKIPPED")) {
+            c.state = c.summary = QStringLiteral("skipped");
+        } else {
+            c.state = QStringLiteral("fail");
+            c.summary = end == QLatin1String("TIMED_OUT")         ? QStringLiteral("timed out")
+                        : end == QLatin1String("CANCELLED")       ? QStringLiteral("cancelled")
+                        : end == QLatin1String("ACTION_REQUIRED") ? QStringLiteral("needs an action on GitHub")
+                        : end == QLatin1String("STARTUP_FAILURE") ? QStringLiteral("couldn't start")
+                                                                  : QStringLiteral("failed");
+        }
+        const QString key = str("workflowName") + QLatin1Char('\n') + c.name;
+        if (const auto i = at.constFind(key); i != at.cend()) {
+            if (c.started >= checks[*i].started) checks[*i] = c;  // ISO times, in order as text
+            continue;
+        }
+        at.insert(key, checks.size());
+        checks << c;
+    }
+    QJsonArray out;
+    QSet<QString> seen;
+    for (const char* want : {"fail", "pending", "pass", "skipped"})
+        for (const Check& c : std::as_const(checks)) {
+            if (c.state != QLatin1String(want)) continue;
+            seen.insert(c.state);
+            QJsonObject o{{QStringLiteral("name"), c.name}, {QStringLiteral("state"), c.state}, {QStringLiteral("summary"), c.summary}};
+            if (!c.url.isEmpty()) o[QStringLiteral("url")] = c.url;
+            out << o;
+        }
+    *state = out.isEmpty()                              ? QStringLiteral("none")
+             : seen.contains(QStringLiteral("fail"))    ? QStringLiteral("fail")
+             : seen.contains(QStringLiteral("pending")) ? QStringLiteral("pending")
+                                                        : QStringLiteral("pass");
+    return out;
+}
+
+qint64 prRefreshMs(const RemotePr& p, bool young, double jitter) {
+    if (!p.ok) {
+        const qint64 wait = qMin<qint64>(30 * 60 * 1000, qint64(60 * 1000) << qBound(0, p.failures - 1, 5));
+        return qint64(double(wait) * (0.75 + 0.25 * jitter));
+    }
+    const bool pending = std::any_of(p.checkList.cbegin(), p.checkList.cend(), [](const QJsonValue& c) {
+        return c.toObject().value(QStringLiteral("state")).toString() == QLatin1String("pending");
+    });
+    if (p.open() && (pending || young)) return 45 * 1000 + qint64(15 * 1000 * jitter);
+    return 285 * 1000 + qint64(30 * 1000 * jitter);
 }
 
 RemoteHeads remoteHeadsFrom(const QString& lsRemote, qint64 at) {
@@ -3310,6 +3393,10 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             if (!f.pr.baseRefName.isEmpty()) p[QStringLiteral("base")] = f.pr.baseRefName;
             if (!f.pr.headRefName.isEmpty()) p[QStringLiteral("head_branch")] = f.pr.headRefName;
             if (!f.pr.headRefOid.isEmpty()) p[QStringLiteral("head")] = f.pr.headRefOid;
+            if (!f.pr.mergeable.isEmpty()) p[QStringLiteral("mergeable")] = f.pr.mergeable;
+            if (!f.pr.mergeState.isEmpty()) p[QStringLiteral("merge_state")] = f.pr.mergeState;
+            if (!f.pr.checks.isEmpty())
+                p[QStringLiteral("ci")] = QJsonObject{{QStringLiteral("state"), f.pr.checks}, {QStringLiteral("checks"), f.pr.checkList}};
         }
         out[QStringLiteral("pr")] = p;
     }
@@ -3872,6 +3959,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             // Its checks wait for the repository's heavy-check permit (cortlandd's "waiting").
             const QString waiting = str(o, "waiting");
             if (waiting.isEmpty()) return QStringLiteral("Checking");
+            if (o.value(QStringLiteral("waits_for_window")).toBool()) return QStringLiteral("Checking · waiting for a window");
             static const QRegularExpression line(QStringLiteral("(\\d+) of (\\d+) in line"));
             if (const auto m = line.match(waiting); m.hasMatch())
                 return QStringLiteral("Checking · waiting its turn, %1 of %2 in line").arg(m.captured(1), m.captured(2));
@@ -3964,7 +4052,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
                        {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0},
-                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0}, {QStringLiteral("stack_held"), 0},
+                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0}, {QStringLiteral("pr_open"), 0}, {QStringLiteral("stack_held"), 0},
                        {QStringLiteral("with_lead"), 0}, {QStringLiteral("reviewing"), 0},
                        {QStringLiteral("unsent"), 0}};
     QJsonArray needs;
@@ -4097,7 +4185,12 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         // Where its accepted work stands (the integration view) and the one
         // next step, as the drawer and cortland-ctl say it too.
         const QJsonObject integ = st.value(QStringLiteral("integration")).toObject();
+        // All of it merged, by GitHub's word (a squash git can't tell):
+        // nothing is left to do, as cortlandd is about to record.
+        if (str(integ, "status") == QLatin1String("merged")) continue;
         const QJsonObject next = integ.isEmpty() ? QJsonObject() : nextStep(integ, gh);
+        // On its PR, which is open with everything accepted.
+        const bool onPr = str(next, "status") == QLatin1String("published");
         if (!next.isEmpty()) {
             parts << str(next, "headline");
         } else if (!str(ready, "pr_url").isEmpty()) {
@@ -4113,10 +4206,13 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                    {QStringLiteral("stack"), sid},
                                    {QStringLiteral("title"), stackTitle(sid)},
                                    {QStringLiteral("role"), QStringLiteral("stack_ready")},
-                                   {QStringLiteral("kind"), loose ? QStringLiteral("Ready for PR") : QStringLiteral("Stack ready")},
+                                   {QStringLiteral("kind"), onPr    ? QStringLiteral("PR open")
+                                                            : loose ? QStringLiteral("Ready for PR")
+                                                                    : QStringLiteral("Stack ready")},
                                    {QStringLiteral("loose"), loose},
                                    {QStringLiteral("where"),
-                                    QStringLiteral("one PR onto %1").arg(str(ready, "base"))},
+                                    onPr ? QStringLiteral("onto %1").arg(str(next, "onto").isEmpty() ? str(ready, "base") : str(next, "onto"))
+                                         : QStringLiteral("one PR onto %1").arg(str(ready, "base"))},
                                    {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
                                    {QStringLiteral("ready"), ready},
                                    {QStringLiteral("items"), left}};
@@ -4125,7 +4221,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             readyCard[QStringLiteral("next")] = next;
         }
         sortedNeeds << readyCard;
-        counts[QStringLiteral("stack_ready")] = counts.value(QStringLiteral("stack_ready")).toInt() + 1;
+        const QString count = onPr ? QStringLiteral("pr_open") : QStringLiteral("stack_ready");
+        counts[count] = counts.value(count).toInt() + 1;
     }
     // A stack whose phases are all accepted, or an accepted loose item, held
     // by a draft fix nobody marked ready: one card naming each draft, with Mark ready and Drop.

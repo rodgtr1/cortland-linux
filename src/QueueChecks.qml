@@ -200,8 +200,7 @@ Column {
                 shown: !!r.safe && (parent.e.status !== "pass" || parent.e.current === false)
                 primary: (parent.e.next || {}).action === "recheck"
                 text: qsTr("Recheck")
-                onClicked: checksList.qv.act("queue_recheck", checksList.item.id, {},
-                                             () => checksList.qv.say(qsTr("%1's checks run again.").arg(checksList.item.id), false))
+                onClicked: checksList.qv.recheck(checksList.item.id)
                 ToolTip.visible: hovered
                 ToolTip.delay: 600
                 ToolTip.text: qsTr("Run every check again on the worktree as it is. Only a full pass clears a failure.")

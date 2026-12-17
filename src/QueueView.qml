@@ -360,9 +360,11 @@ Rectangle {
     function settlePrProblems() {
         for (const n of needs)
             if (prProblems[n.id] && !prWork[n.id] && n.next
-                    && (n.next.action === "view_pr" || n.next.action === "publishing" || n.next.action === "fix_conflicts"))
+                    && (prOpen(n.next) || n.next.action === "publishing" || n.next.action === "fix_conflicts"))
                 setPrProblem(n.id, "")
     }
+    // Its PR is there with everything accepted, however that does on GitHub.
+    function prOpen(next) { return !!next && (next.status === "published" || next.action === "view_pr") }
     // A preview is over once its unit is held by a fix or another commit is
     // accepted: what it showed isn't what a push would do.
     function settlePreview() {
@@ -424,7 +426,7 @@ Rectangle {
             }
             setPrWork(unit, "")
             const n = nextOf(unit)
-            if (n && n.action === "view_pr") told(qsTr("No answer came, but its pull request is there with everything accepted."), false)
+            if (prOpen(n)) told(qsTr("No answer came, but its pull request is there with everything accepted."), false)
             else if (n && n.action === "publishing") told(qsTr("Cortland is still at it: the card shows the pull request when it's done."), false)
             else if (n && n.problem) { setPrProblem(unit, ""); say(n.problem, true) }
             else if (n && n.enabled) told(qsTr("No answer came, and nothing shows it went through. You can try %1 again.").arg(n.label), true)
@@ -448,6 +450,7 @@ Rectangle {
             openStackPr(stack, expectOf(next), next.action === "push_to_pr")
         else if (next.action === "preview_push") previewPush(stack, next)
         else if (next.action === "fix_conflicts") fixConflicts(stack)
+        else if (next.action === "repair_pr") repairPr(stack)
         else if (next.action === "refresh") refreshRemote(stack)
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
     }
@@ -479,6 +482,24 @@ Rectangle {
                 : qsTr("It doesn't conflict with %1 any more.").arg(r.target_branch), false)
         }, (err) => {
             setPrWork(unit, "")
+            say(err || qsTr("That didn't work."), true)
+        })
+    }
+    // A check failed on its PR: one fix item with what failed, ready to run.
+    // Nothing is pushed; Push to PR is back once you've accepted it.
+    function repairPr(unit) {
+        if (prBusy(unit)) return
+        setPrWork(unit, "checking")
+        setPrProblem(unit, "")
+        act("queue_repair_pr", unit, {}, (res) => {
+            setPrWork(unit, "")
+            const r = res || {}
+            say(r.created ? qsTr("Added %1 to repair %2.").arg(r.id).arg((r.failed_checks || [])[0] || qsTr("the PR"))
+                : r.existing ? qsTr("%1 is repairing it already.").arg(r.id)
+                : qsTr("No check is failing on its PR any more."), false)
+        }, (err) => {
+            setPrWork(unit, "")
+            setPrProblem(unit, err || qsTr("That didn't work."))
             say(err || qsTr("That didn't work."), true)
         })
     }
@@ -853,6 +874,21 @@ Rectangle {
         const e = item && item.checks_explain
         return (c === "pass" || c === "fail") && !!e && !e.cleared && !!e.headline
     }
+    // The one next step is to run the checks again: they didn't come to a
+    // result about the work as it is.
+    function needsRecheck(item) {
+        const e = item && item.checks_explain
+        return !!e && !!e.next && e.next.action === "recheck"
+    }
+    // Nothing says whether the work passes, Recheck possible now or not.
+    function uncheckedWork(item) {
+        if (needsRecheck(item)) return true
+        const e = item && item.checks_explain
+        return !!e && (["couldnt_run", "waited", "stale"].includes(e.status) || (e.status === "pass" && e.current === false))
+    }
+    function recheck(id) {
+        act("queue_recheck", id, {}, () => say(qsTr("%1's checks run again.").arg(id), false))
+    }
     function checksLine(item) {
         const c = (item && item.checks) || ""
         if (checksUnclear(item)) return item.checks_explain.headline
@@ -903,8 +939,12 @@ Rectangle {
     }
     // Its verdict, once the agent's review is done ("" while it runs).
     function verdict(item) { return item && item.agent_review !== "reviewing" ? (item.verdict || "") : "" }
-    // Accept is the filled button unless the reviewer said otherwise.
-    function acceptRecommended(item) { const v = verdict(item); return v !== "send_back" && v !== "needs_you" }
+    // Accept is the filled button unless the reviewer said otherwise, or the
+    // work isn't checked.
+    function acceptRecommended(item) {
+        const v = verdict(item)
+        return v !== "send_back" && v !== "needs_you" && !uncheckedWork(item)
+    }
     // Under the headline: "opus · round 2 · checks passed".
     function verdictDetail(item) {
         if (!item) return ""
@@ -1671,6 +1711,7 @@ Rectangle {
                         text: {
                             const c = view.counts, parts = []
                             if (c.stack_ready) parts.push(qsTr("%1 ready for a PR").arg(c.stack_ready))
+                            if (c.pr_open) parts.push(c.pr_open === 1 ? qsTr("1 PR open") : qsTr("%1 PRs open").arg(c.pr_open))
                             if (c.stack_held) parts.push(c.stack_held === 1 ? qsTr("1 draft fix to decide")
                                                                             : qsTr("%1 draft fixes to decide").arg(c.stack_held))
                             if (c.review) parts.push(qsTr("%1 to review").arg(c.review))
@@ -1721,6 +1762,9 @@ Rectangle {
                                 else view.select(n.id)
                             }
                             objectName: "queueNeedsCard:" + n.id
+                            // Its PR is open with everything accepted: the PR, one line
+                            // on how it does, and what to do. The rest is the drawer's.
+                            readonly property bool prOpen: !!n.next && n.next.status === "published"
                             // Anywhere on a review card (its buttons keep their own taps).
                             HoverHandler { enabled: card.n.role === "review" && !card.unsent; cursorShape: Qt.PointingHandCursor }
                             Tap { enabled: card.n.role === "review" && !card.unsent; onTapped: card.open() }
@@ -1833,6 +1877,7 @@ Rectangle {
                                     Text {
                                         objectName: "queueStackBranch:" + card.n.id
                                         width: parent.width
+                                        visible: !card.prOpen  // its PR's line has it
                                         text: parent.r.branch || ""
                                         color: view.cText
                                         font.family: view.mono
@@ -1847,7 +1892,7 @@ Rectangle {
                                         // "Not on a PR yet · onto …" below says it.
                                         readonly property bool told: !!card.n.next && card.n.next.status === "not_published"
                                                                      && card.n.next.onto === onto
-                                        visible: text.length > 0
+                                        visible: text.length > 0 && !card.prOpen
                                         text: [told ? "" : qsTr("onto %1").arg(onto), parent.r.behind_text || "",
                                                parent.r.diff || ""].filter(x => x).join(" · ")
                                         color: view.cSub
@@ -1859,7 +1904,7 @@ Rectangle {
                                     Text {
                                         objectName: "queueStackPrBase:" + card.n.id
                                         width: parent.width
-                                        visible: text.length > 0
+                                        visible: text.length > 0 && !card.prOpen
                                         text: parent.r.pr_waits || parent.r.pr_note || ""
                                         color: parent.r.pr_waits || parent.r.pr_rebase ? view.cBlocked : view.cSub
                                         wrapMode: Text.WordWrap
@@ -1907,7 +1952,7 @@ Rectangle {
                                     // sidebar the line above counts them; the drawer
                                     // and Past runs have each.
                                     Repeater {
-                                        model: card.n.role === "stack_ready" && !view.narrow ? (card.n.ready.phases || []) : []
+                                        model: card.n.role === "stack_ready" && !view.narrow && !card.prOpen ? (card.n.ready.phases || []) : []
                                         delegate: Column {
                                             required property var modelData
                                             width: parent.width
@@ -1935,7 +1980,7 @@ Rectangle {
                                         }
                                     }
                                     Repeater {
-                                        model: card.n.role === "stack_ready" ? (card.n.ready.fixes || []).filter(f => !view.narrow || f.open) : []
+                                        model: card.n.role === "stack_ready" ? (card.n.ready.fixes || []).filter(f => !(view.narrow || card.prOpen) || f.open) : []
                                         delegate: Text {
                                             required property var modelData
                                             objectName: "queueStackFix:" + modelData.id
@@ -2152,13 +2197,13 @@ Rectangle {
                                                  (nx ? !!nx.label && !(view.confirmPush && view.confirmPush.stack === card.n.id)
                                                      : (opened || (!!view.status.gh && !r.pr_waits)))
                                         readonly property var r: card.n.ready || ({})
-                                        readonly property bool opened: nx ? nx.action === "view_pr" : (!!r.pr_url && !!r.pr_current)
+                                        readonly property bool opened: nx ? view.prOpen(nx) : (!!r.pr_url && !!r.pr_current)
                                         readonly property bool unsure: view.prPhase(card.n.id) === "unsure"
                                         enabled: !view.prBusy(card.n.id) && (unsure || !nx || !!nx.enabled)
                                         text: view.prLabel(card.n.id, nx ? nx.label
                                               : opened ? qsTr("View PR")
                                               : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR"))
-                                        primary: !opened; size: 32
+                                        primary: true; size: 32
                                         onClicked: nx || unsure ? view.runNext(card.n.id, nx)
                                                       : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
                                     }
@@ -2184,20 +2229,34 @@ Rectangle {
                                         objectName: "queueStackDismiss:" + card.n.id
                                         qv: view
                                         visible: card.n.role === "stack_ready"
-                                        // With its PR open, the card is done: Close.
-                                        readonly property bool opened: card.n.next ? card.n.next.action === "view_pr"
+                                        // With its PR open the card stays until that's merged,
+                                        // unless you close it.
+                                        readonly property bool opened: card.n.next ? view.prOpen(card.n.next)
                                             : !!(card.n.ready || {}).pr_url && !!(card.n.ready || {}).pr_current
-                                        text: opened ? qsTr("Close") : qsTr("Dismiss"); primary: opened; size: 32
+                                        text: opened ? qsTr("Close") : qsTr("Dismiss"); size: 32
                                         onClicked: view.dismissStack(card.n.id)
+                                        ToolTip.visible: hovered && opened
+                                        ToolTip.delay: 600
+                                        ToolTip.text: qsTr("Hide this card and stop following its PR. Once the PR is merged the card goes by itself.")
+                                    }
+                                    QueueButton {
+                                        qv: view
+                                        visible: card.n.role === "review" && !card.unsent && view.needsRecheck(card.n)
+                                        objectName: "queueNeedsRecheck:" + card.n.id
+                                        text: qsTr("Recheck"); primary: true; size: 32
+                                        onClicked: view.recheck(card.n.id)
+                                        ToolTip.visible: hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: qsTr("Run every check again on the worktree as it is. Only a full pass clears a failure.")
                                     }
                                     QueueButton {
                                         qv: view
                                         visible: card.n.role === "review" && !card.unsent
                                         objectName: "queueNeedsAccept:" + card.n.id
-                                        // Filled unless the reviewer said otherwise.
+                                        // Filled unless the reviewer said otherwise, or the work isn't checked.
                                         readonly property string v: card.n.verdict || ""
                                         text: qsTr("Accept"); size: 32
-                                        primary: v !== "send_back" && v !== "needs_you"; fill: v ? view.cDone : view.cNeeds
+                                        primary: v !== "send_back" && v !== "needs_you" && !view.uncheckedWork(card.n); fill: v ? view.cDone : view.cNeeds
                                         onClicked: view.accept(card.n.id)
                                     }
                                     QueueButton {
@@ -2205,7 +2264,7 @@ Rectangle {
                                         visible: card.n.role === "review" && !card.unsent
                                         objectName: "queueNeedsSendBack:" + card.n.id
                                         text: qsTr("Send back"); size: 32
-                                        primary: card.n.verdict === "send_back"; fill: view.cDanger
+                                        primary: card.n.verdict === "send_back" && !view.needsRecheck(card.n); fill: view.cDanger
                                         onClicked: view.openReview(card.n.id, true)
                                     }
                                     QueueButton {

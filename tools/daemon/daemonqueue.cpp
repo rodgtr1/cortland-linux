@@ -30,6 +30,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -179,7 +180,7 @@ Refs loadRefs(const QString& root) {
 
 // The GitHub CLI, with no prompts, colour or update notices; not ok when
 // there's no gh.
-Git gh(const QString& dir, const QStringList& args, int timeoutMs) {
+Git gh(const QString& dir, const QStringList& args, int timeoutMs, qsizetype keepBytes) {
     const QString program = QStandardPaths::findExecutable(QStringLiteral("gh"));
     if (const int ms = ghTimeoutForTest.load()) timeoutMs = ms;
     offTheEventLoop("gh", args);
@@ -191,13 +192,28 @@ Git gh(const QString& dir, const QStringList& args, int timeoutMs) {
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     p.setProcessEnvironment(env);
     p.start(program, args);
-    if (!p.waitForFinished(timeoutMs)) {
+    QByteArray kept;
+    bool ended = false;
+    if (keepBytes > 0) {
+        QElapsedTimer t;
+        t.start();
+        const bool began = p.waitForStarted(timeoutMs);
+        while (began && !ended && t.elapsed() < timeoutMs) {
+            const int left = qBound(1, int(timeoutMs - t.elapsed()), 200);
+            if (!p.waitForReadyRead(left)) ended = p.state() == QProcess::NotRunning || p.waitForFinished(1);
+            kept += p.readAllStandardOutput();
+            if (kept.size() > 2 * keepBytes) kept = kept.right(keepBytes);
+        }
+    } else {
+        ended = p.waitForFinished(timeoutMs);
+    }
+    if (!ended) {
         p.kill();
         p.waitForFinished(1000);
         return {false, {}, QStringLiteral("gh timed out")};
     }
     const bool normal = p.exitStatus() == QProcess::NormalExit;
-    return {normal && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
+    return {normal && p.exitCode() == 0, QString::fromUtf8(kept + p.readAllStandardOutput()),
             QString::fromUtf8(p.readAllStandardError()), normal ? p.exitCode() : -1};
 }
 
