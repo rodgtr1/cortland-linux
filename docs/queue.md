@@ -758,6 +758,22 @@ it may take: "The last check took about 6 min." from the times of this
 unit's last saved result (`last_ms`, for any commits), else that it builds
 and tests from scratch and can take several minutes.
 
+**What the running step prints.** The drawer shows the running command's
+last line of output under that ("[84/145] compiling…"), as `line`. cortlandd
+sends a new one at most once a second, however fast the command prints: as a
+`queue_merge_line` event of its own, which the drawer shows without
+refreshing the queue. **Show output** opens what the step has printed so far,
+read only and selectable, and follows it as new lines come; cortlandd keeps
+the last 200 KB of each step (`queue_merge_output`), from the start of a line
+where it can, and says when the start was cut. It's all shown as plain text,
+escapes and \r-redrawn progress tidied as a check's output is: markup in it
+is never read. Secrets in the checks' environment are redacted, as in a
+check's saved output. The card says neither.
+
+`cortland-ctl queue check-merge <id> --wait` prints `Step 1 of 3: build` as
+each step starts (it asks a few times a second, so a step shorter than that
+may go unsaid), then the result. It doesn't stream the output: the drawer has it.
+
 **On the card** it shows only when there's something to act on: a check
 waiting or running, a conflict,
 a check that failed or couldn't finish, an answer that isn't known, or a

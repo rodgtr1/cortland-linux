@@ -40,6 +40,7 @@ class RiskAlarm;
 class QSocketNotifier;
 class TurnCoordinator;
 class VerifyModel;
+namespace verify { class LineThrottle; }
 namespace gitwatch { class RepositoryWatcher; }
 
 namespace cortlandd {
@@ -570,6 +571,10 @@ private:
             QString step;
             int stepIndex = 0;
             int steps = 0;
+            // That command's last line of output, as last sent (at most
+            // once a second: `throttle`).
+            QString line;
+            std::shared_ptr<verify::LineThrottle> throttle;
         };
         QHash<QString, Candidate> candidates;
         QSet<QString> committing;  // items whose report is being checked for uncommitted changes
@@ -816,6 +821,13 @@ private:
                              const QString& targetBranch, bool sandboxed);
     // What the views say of a check under way ("checking", "waiting"; empty: none).
     void queueCandidateState(const QString& root, const QString& unit, const QString& state, const QString& reason = {});
+    // The running command printed more: its last line goes to the views at
+    // most once a second (a queue_merge_line event, not a whole refresh).
+    void queueCandidatePrinted(const QString& root, const QString& unit, const QString& dir);
+    void queueCandidateLineDue(const QString& root, const QString& unit, const QString& dir);
+    void queueCandidateLine(const QString& root, const QString& unit);
+    // queue_merge_output: what the running command has printed so far.
+    QJsonObject queueCandidateOutput(const QString& root, const QString& unit) const;
     // Stops it: nothing is kept, and its worktree goes. False when none ran.
     bool queueCandidateCancel(const QString& root, const QString& unit, const QString& why);
     // An item was accepted, dropped or retried: its unit's check is for what was.

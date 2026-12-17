@@ -71,7 +71,7 @@ struct CandidateFacts {
     bool headOnPr = true;
     MergeTrial trial;      // of `head` and `target`
     // A check under way: {head, target, state, reason?, started?, step?,
-    // step_index?, steps?}
+    // step_index?, steps?, line?}
     QJsonObject running;
     QJsonObject last;      // the last one kept: {head, target, outcome, why, commit, checks, at}
 };
@@ -79,7 +79,8 @@ struct CandidateFacts {
 //  (each with its `line`), checks? (those that didn't pass), checked_at?,
 //  commit?, outdated? {head, target, outcome, moved}, action?, label?, note?,
 //  started?, step?, step_index?, steps? (checking: when its checks began,
-//  and the command running, 1-based, of how many), expected? (waiting and
+//  and the command running, 1-based, of how many), line? (checking: that
+//  command's last line of output, plain text), expected? (waiting and
 //  checking: how long the last check took, or that it builds from scratch),
 //  last_ms? (that last check's time)}
 //

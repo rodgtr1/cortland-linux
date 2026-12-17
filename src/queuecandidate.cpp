@@ -301,6 +301,8 @@ QJsonObject candidateView(const CandidateFacts& f) {
                 out[QStringLiteral("step")] = str(f.running, "step");
                 out[QStringLiteral("step_index")] = index;
                 out[QStringLiteral("steps")] = steps;
+                // That command's last line of output, as cortlandd last sent it.
+                if (!str(f.running, "line").isEmpty()) out[QStringLiteral("line")] = str(f.running, "line");
                 const QString name = str(f.running, "step");
                 step = QStringLiteral(" · %1 (%2 of %3)")
                            .arg(name.isEmpty() ? QStringLiteral("check %1").arg(index) : name)

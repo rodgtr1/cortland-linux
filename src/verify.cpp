@@ -555,6 +555,67 @@ QString tidyOutput(const QByteArray& raw, int maxLines) {
     return out.join('\n');
 }
 
+void StepOutput::append(const QByteArray& more) {
+    m_bytes += more;
+    if (m_bytes.size() > m_cap) {
+        m_dropped += m_bytes.size() - m_cap;
+        m_bytes = m_bytes.right(m_cap);
+    }
+}
+
+void StepOutput::clear() {
+    m_bytes.clear();
+    m_dropped = 0;
+}
+
+namespace {
+// `bytes` whose front may be cut: from the next line when one starts near
+// (a cut line's tail, or half an escape, says nothing), else from the next
+// whole character of the very long line it's in.
+QByteArray wholeLines(const QByteArray& bytes) {
+    const qsizetype nl = bytes.indexOf('\n');
+    if (nl >= 0 && nl < 4096) return bytes.mid(nl + 1);
+    qsizetype at = 0;
+    while (at < bytes.size() && at < 4 && (uchar(bytes[at]) & 0xC0) == 0x80) ++at;
+    return bytes.mid(at);
+}
+}  // namespace
+
+QString StepOutput::text() const { return tidyOutput(m_dropped > 0 ? wholeLines(m_bytes) : m_bytes, 0); }
+
+QString StepOutput::lastLine() const {
+    // The end is enough for a line; whole lines of it, so a cut never splits
+    // a character or an escape.
+    constexpr qsizetype kLook = 8192;
+    const QByteArray end = m_bytes.size() > kLook || m_dropped > 0 ? wholeLines(m_bytes.right(kLook)) : m_bytes;
+    const QString line = tidyOutput(end, 1).trimmed();
+    return line.size() > kStepLineChars ? line.left(kStepLineChars - 1) + QChar(0x2026) : line;
+}
+
+LineThrottle::Act LineThrottle::arrived(qint64 nowMs) {
+    if (m_pending) return Nothing;
+    if (m_sentMs < 0 || nowMs - m_sentMs >= m_interval) {
+        m_sentMs = nowMs;
+        return Now;
+    }
+    m_pending = true;
+    return Later;
+}
+
+bool LineThrottle::due(qint64 nowMs) {
+    if (!m_pending || nowMs - m_sentMs < m_interval) return false;
+    m_pending = false;
+    m_sentMs = nowMs;
+    return true;
+}
+
+qint64 LineThrottle::waitMs(qint64 nowMs) const { return std::max<qint64>(0, m_interval - (nowMs - m_sentMs)); }
+
+void LineThrottle::reset() {
+    m_sentMs = -1;
+    m_pending = false;
+}
+
 QString stateName(State s) {
     switch (s) {
     case State::Queued: return QStringLiteral("queued");
@@ -998,6 +1059,8 @@ public:
     std::function<void(State state, int exitCode)> done;
     // It started or stopped waiting for a lock (waiting(), lockName()).
     std::function<void()> waitChanged;
+    // Each piece of output as it comes, when set.
+    std::function<void(const QByteArray&)> printed;
     int headCap = 0;  // bytes kept from the start of the output
     QByteArray head;  // the first headCap bytes
     QByteArray tail;  // the rest, its last kMaxOutputBytes
@@ -1125,6 +1188,8 @@ private:
         p->kill();
     }
     void take(QByteArray more) {
+        if (more.isEmpty()) return;
+        if (printed) printed(more);
         if (head.size() < headCap) {
             const qsizetype n = std::min<qsizetype>(headCap - head.size(), more.size());
             head += more.left(n);
@@ -2091,6 +2156,8 @@ struct VerifyModel::BaselineRun {
     std::unique_ptr<Job> job;
     BaselineDone done;
     BaselineStep step;  // runCandidate's alone
+    BaselineOutput output;  // likewise
+    StepOutput printed;     // the running command's, when `output` hears it
 };
 
 bool VerifyModel::runningBaseline(const QString& dir) const { return m_baselines.contains(QDir::cleanPath(dir)); }
@@ -2145,10 +2212,11 @@ void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int t
     beginBaseline(paneId, r, commands, dir, launch, through, std::move(done));
 }
 
-void VerifyModel::runCandidate(const QString& dirIn, const QStringList& sandboxArgs, BaselineDone done, BaselineStep step) {
+void VerifyModel::runCandidate(const QString& dirIn, const QStringList& sandboxArgs, BaselineDone done, BaselineStep step,
+                               BaselineOutput output) {
     const QString dir = QDir::cleanPath(dirIn);
     stopBaseline(dir, tr("a newer run of the same checks replaced it"));
-    m_candidates.insert(dir, {++m_nextRunId, sandboxArgs, std::move(done), std::move(step)});
+    m_candidates.insert(dir, {++m_nextRunId, sandboxArgs, std::move(done), std::move(step), std::move(output)});
     pollCandidate(dir, m_nextRunId, m_checkWaitMs);
 }
 
@@ -2189,7 +2257,20 @@ void VerifyModel::pollCandidate(const QString& dir, quint64 id, int msLeft) {
     beginBaseline({}, r, r.settings.commands, dir, launch, int(r.settings.commands.size()), [this, dir, done = c.done](const QVariantMap& result) {
         forgetRoot(dir);
         done(result);
-    }, c.step);
+    }, c.step, c.output);
+}
+
+QString VerifyModel::candidateLine(const QString& dir) const {
+    const auto it = m_baselines.constFind(QDir::cleanPath(dir));
+    if (it == m_baselines.cend() || !(*it)->output) return {};
+    return redact((*it)->printed.lastLine(), (*it)->env);
+}
+
+QString VerifyModel::candidateOutput(const QString& dir, bool* cut) const {
+    const auto it = m_baselines.constFind(QDir::cleanPath(dir));
+    if (cut) *cut = it != m_baselines.cend() && (*it)->printed.dropped() > 0;
+    if (it == m_baselines.cend() || !(*it)->output) return {};
+    return redact((*it)->printed.text(), (*it)->env);
 }
 
 void VerifyModel::forgetRoot(const QString& dir) {
@@ -2199,7 +2280,7 @@ void VerifyModel::forgetRoot(const QString& dir) {
 
 void VerifyModel::beginBaseline(const QString& paneId, const Root& r, const QList<Command>& commands,
                                 const QString& dir, const Launch& launch, int through,
-                                BaselineDone done, BaselineStep step) {
+                                BaselineDone done, BaselineStep step, BaselineOutput output) {
     auto run = std::make_shared<BaselineRun>();
     run->id = ++m_nextRunId;
     run->dir = dir;
@@ -2218,6 +2299,7 @@ void VerifyModel::beginBaseline(const QString& paneId, const Root& r, const QLis
     for (const Command& c : std::as_const(run->commands)) run->checks << CheckResult{c.name, c.command, State::Queued, -1, 0, {}};
     run->done = std::move(done);
     run->step = std::move(step);
+    run->output = std::move(output);
     m_baselines.insert(dir, run);
     const quint64 id = run->id;
     auto* watcher = new QFutureWatcher<BaseIdentity>(this);
@@ -2298,6 +2380,14 @@ void VerifyModel::startBaselineCommand(const QString& dir) {
         c.reason = endReason(c, b.timeoutSeconds, b.lockWaitSeconds);
         QTimer::singleShot(0, this, [this, dir] { startBaselineCommand(dir); });
     };
+    run->printed.clear();
+    if (run->output)
+        run->job->printed = [this, dir, id](const QByteArray& more) {
+            const auto it = m_baselines.constFind(dir);
+            if (it == m_baselines.cend() || (*it)->id != id) return;
+            (*it)->printed.append(more);
+            if ((*it)->output) (*it)->output();
+        };
     run->job->start(run->launch, dir, run->commands[index].command, run->env, run->timeoutSeconds, run->lockWaitSeconds);
     if (run->step) run->step(run->commands[index].name, index + 1, int(run->commands.size()));
 }

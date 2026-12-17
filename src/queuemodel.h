@@ -34,10 +34,14 @@ public:
     // An item came to need you (blocked, stale, or stopped by a limit):
     // {id, title, state, kind?, reason, repo, pane?}, for the notification.
     void notifyNeeds(const QVariantMap& needs) { emit needsYou(needs); }
+    // A merge check's running command printed a new last line (cortlandd
+    // sends it at most once a second): {unit, head, step_index, line}.
+    void notifyMergeLine(const QString& root, const QVariantMap& line) { emit mergeLine(root, line); }
 signals:
     // `renamed`: dropped files the watcher adopted, [{from, to, id, stack?}].
     void changed(const QString& root, const QVariantList& renamed);
     void needsYou(const QVariantMap& needs);
+    void mergeLine(const QString& root, const QVariantMap& line);
 };
 
 class QueueModel : public QObject {
@@ -169,6 +173,9 @@ signals:
     void changed();
     void loadingChanged();
     void heldChanged();
+    // This queue's merge check printed a new last line, as QueueEvents says;
+    // the drawer shows it without a refresh.
+    void mergeLine(const QVariantMap& line);
 
 private:
     // One refresh at work: which, and for whom it was asked.

@@ -18,8 +18,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QStringList>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -968,7 +970,7 @@ QJsonObject makeRequest(const QStringList& args) {
                       yours: run the checks on its accepted commit combined with its target (main) as
                       both are now, in a checkout of their own; only a pass makes it ready to merge, and
                       only until either moves. Moves no branch, pushes and merges nothing. --wait: until
-                      they end, exit 1 unless it's ready. Conflicts: queue integration names the files
+                      they end, saying each step as it starts; exit 1 unless it's ready. Conflicts: queue integration names the files
   queue overlap [id] [--json]
                       which open items plan or make changes to the same files with no order
                       between them, and what to do about it. Advice: it never holds an item back
@@ -1201,6 +1203,41 @@ int runWaitEvent(const QStringList& args) {
     return 0;
 }
 
+// queue check-merge --wait: answered once the checks end. Meanwhile each
+// step is said as it starts, as cortlandd's queue_merge_output says it
+// (asked a few times a second; a step shorter than that may go unsaid).
+// What the steps print isn't streamed here: the drawer's Show output has it.
+std::optional<QJsonObject> sendSayingSteps(const QJsonObject& request) {
+    std::optional<QJsonObject> response;
+    std::atomic<bool> done{false};
+    std::thread waiting([&] {
+        response = ipc::send(request);
+        done = true;
+    });
+    QJsonObject ask{{"action", "queue_merge_output"}, {"id", request.value("id")}, {"cwd", request.value("cwd")}};
+    if (request.contains("repo")) ask["repo"] = request.value("repo");
+    QString said;
+    while (!done) {
+        for (int i = 0; i < 3 && !done; ++i) ::usleep(100000);
+        if (done) break;
+        const auto r = ipc::send(ask);
+        if (!r || !r->value("ok").toBool()) continue;
+        const QJsonObject o = r->value("result").toObject();
+        if (!o.value("running").toBool() || done) continue;
+        const QString key = o.value("head").toString() + QLatin1Char(':') + QString::number(o.value("step_index").toInt());
+        if (key == said) continue;
+        said = key;
+        const QString name = o.value("step").toString();
+        printLine(QStringLiteral("Step %1 of %2: %3")
+                      .arg(o.value("step_index").toInt())
+                      .arg(o.value("steps").toInt())
+                      .arg(name.isEmpty() ? QStringLiteral("check %1").arg(o.value("step_index").toInt()) : name));
+        fflush(stdout);
+    }
+    waiting.join();
+    return response;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1217,8 +1254,9 @@ int main(int argc, char** argv) {
     } catch (const CliError& e) {
         fail(e.message);
     }
-    auto response = ipc::send(request);
     const QString action = request.value("action").toString();
+    auto response = action == "queue_merge_check" && request.value("wait").toBool() ? sendSayingSteps(request)
+                                                                                     : ipc::send(request);
     const bool isWait = (action == "wait_children" || action == "wait_output" || action == "wait_agent_status");
     if (isWait && response && !response->value("ok").toBool() &&
         response->value("error").toString() == QLatin1String("cortlandd upgrading")) {

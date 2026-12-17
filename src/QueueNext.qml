@@ -208,6 +208,96 @@ Column {
             wrapMode: Text.WordWrap
             font.pixelSize: box.qv.px(12)
         }
+        // The drawer's, while a command runs: its last line of output
+        // (cortlandd sends a new one at most once a second, as an event of
+        // its own, not a refresh), and Show output for all it has printed so
+        // far (its last 200 KB). Plain text: what a check prints is data.
+        readonly property bool printing: !box.card && !box.brief && m.state === "checking" && (m.step_index || 0) > 0
+        readonly property int stepIndex: m.step_index || 0
+        property string liveLine: ""
+        readonly property string lastLine: liveLine || m.line || ""
+        property bool showOutput: false
+        property var output: null  // queue_merge_output's answer, as last asked
+        onStepIndexChanged: liveLine = ""
+        onPrintingChanged: if (!printing) { showOutput = false; output = null; liveLine = "" }
+        function fetchOutput() {
+            const unit = box.unit
+            box.qv.ask("queue_merge_output", unit, {}, res => { if (box.unit === unit && merge.showOutput) merge.output = res })
+        }
+        Connections {
+            target: box.qv.model
+            function onMergeLine(l) {
+                if (!merge.printing || l.unit !== box.unit || l.head !== merge.m.head || l.step_index !== merge.stepIndex) return
+                merge.liveLine = l.line || ""
+                if (merge.showOutput) merge.fetchOutput()
+            }
+        }
+        Text {
+            objectName: "queueMergeOutputLine:" + box.unit
+            width: parent.width
+            visible: merge.printing && text.length > 0
+            text: merge.lastLine
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            maximumLineCount: 1
+            color: box.qv.cSub
+            font.family: box.qv.mono
+            font.pixelSize: box.qv.px(11)
+        }
+        QueueButton {
+            objectName: "queueMergeShowOutput:" + box.unit
+            qv: box.qv
+            size: 28
+            shown: merge.printing
+            text: merge.showOutput ? qsTr("Hide output") : qsTr("Show output")
+            onClicked: {
+                merge.showOutput = !merge.showOutput
+                if (merge.showOutput) merge.fetchOutput()
+                else merge.output = null
+            }
+            ToolTip.visible: hovered
+            ToolTip.delay: 600
+            ToolTip.text: qsTr("What the running step has printed so far (its last 200 KB)")
+        }
+        // As a failed check's output is shown: read only, selectable, plain.
+        Rectangle {
+            objectName: "queueMergeOutput:" + box.unit
+            visible: merge.showOutput && merge.printing
+            width: parent.width
+            height: visible ? Math.min(outputText.implicitHeight + 16, box.qv.px(320)) : 0
+            radius: 8
+            color: appTheme.background
+            Flickable {
+                id: outputFlick
+                anchors.fill: parent
+                anchors.margins: 8
+                clip: true
+                contentWidth: width
+                contentHeight: outputText.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                // Kept at the end as more comes, unless scrolled up to read.
+                property bool atEnd: true
+                onMovementEnded: atEnd = contentY >= contentHeight - height - 4
+                onContentHeightChanged: if (atEnd) contentY = Math.max(0, contentHeight - height)
+                ScrollBar.vertical: ScrollBar {}
+                TextEdit {
+                    id: outputText
+                    objectName: "queueMergeOutputText:" + box.unit
+                    width: outputFlick.width
+                    readOnly: true
+                    selectByMouse: true
+                    textFormat: TextEdit.PlainText
+                    wrapMode: TextEdit.WrapAnywhere
+                    readonly property var o: merge.output || ({})
+                    text: !merge.output ? qsTr("Reading the output\u2026")
+                        : !(o.output || "").length ? qsTr("(no output yet)")
+                        : (o.cut ? qsTr("(earlier output cut: the last 200 KB)") + "\n" : "") + o.output
+                    color: box.qv.cSub
+                    font.family: box.qv.mono
+                    font.pixelSize: box.qv.px(11)
+                }
+            }
+        }
         Repeater {
             model: (merge.folded ? [] : merge.fileLines).concat(merge.failing)
             delegate: Text {

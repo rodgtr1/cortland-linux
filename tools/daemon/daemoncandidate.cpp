@@ -19,6 +19,7 @@
 #include "verify.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -29,6 +30,7 @@
 #include <QTimer>
 #include <QUuid>
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 
@@ -43,6 +45,8 @@ constexpr int kMaxTrials = 512;
 // Files in conflict whose commits on each side are looked up, and how many.
 constexpr int kMaxExplained = 20;
 constexpr int kCommitsPerSide = 3;
+// A running command's last line goes to the views at most this often.
+constexpr qint64 kLineIntervalMs = 1000;
 
 QString runKey(const QString& root, const QString& unit) { return root + QLatin1Char('\n') + unit; }
 
@@ -416,6 +420,8 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
                     run->started = now();
                     run->step.clear();
                     run->stepIndex = run->steps = 0;
+                    run->line.clear();
+                    run->throttle = std::make_shared<verify::LineThrottle>(kLineIntervalMs);
                 }
                 queueCandidateState(root, unit, QStringLiteral("checking"));
                 QStringList args;
@@ -453,12 +459,15 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
                     run->step = name;
                     run->stepIndex = index;
                     run->steps = count;
+                    // A new command: no line of its own yet, and its first is sent at once.
+                    run->line.clear();
+                    if (run->throttle) run->throttle->reset();
                     queueCandidateState(root, unit, QStringLiteral("checking"));
                 };
                 m_verify->runCandidate(dir, args, [answer](const QVariantMap& r) {
                     if (!r.value(QStringLiteral("ok")).toBool()) return answer(qFail(r.value(QStringLiteral("error")).toString()));
                     answer(qOk(verify::baselineJson(r)));
-                }, step);
+                }, step, [this, root, unit, dir] { queueCandidatePrinted(root, unit, dir); });
             };
             call.done = [finish, commit = made.commit](const QJsonObject& resp, qint64) { finish(commit, resp); };
             gateEnter(call, dir, unit + QStringLiteral(" (merge check)"), false,
@@ -484,12 +493,77 @@ void DaemonServer::queueCandidateState(const QString& root, const QString& unit,
                     o[QStringLiteral("step")] = run->step;
                     o[QStringLiteral("step_index")] = run->stepIndex;
                     o[QStringLiteral("steps")] = run->steps;
+                    if (!run->line.isEmpty()) o[QStringLiteral("line")] = run->line;
                 }
             }
             cache->candidateRuns.insert(runKey(root, unit), o);
         }
     }
     queueChanged(root);
+}
+
+void DaemonServer::queueCandidatePrinted(const QString& root, const QString& unit, const QString& dir) {
+    const auto run = m_queues[root].candidates.find(unit);
+    if (run == m_queues[root].candidates.end() || run->dir != dir || !run->throttle) return;
+    const qint64 at = QDateTime::currentMSecsSinceEpoch();
+    switch (run->throttle->arrived(at)) {
+    case verify::LineThrottle::Now: return queueCandidateLine(root, unit);
+    case verify::LineThrottle::Later:
+        QTimer::singleShot(run->throttle->waitMs(at), Qt::PreciseTimer, this,
+                           [this, root, unit, dir] { queueCandidateLineDue(root, unit, dir); });
+        return;
+    case verify::LineThrottle::Nothing: return;
+    }
+}
+
+void DaemonServer::queueCandidateLineDue(const QString& root, const QString& unit, const QString& dir) {
+    const auto run = m_queues[root].candidates.find(unit);
+    if (run == m_queues[root].candidates.end() || run->dir != dir || !run->throttle) return;
+    const qint64 at = QDateTime::currentMSecsSinceEpoch();
+    if (run->throttle->due(at)) return queueCandidateLine(root, unit);
+    // Woken early, the look still owed: again when it's due.
+    if (run->throttle->pending())
+        QTimer::singleShot(std::max<qint64>(1, run->throttle->waitMs(at)), Qt::PreciseTimer, this,
+                           [this, root, unit, dir] { queueCandidateLineDue(root, unit, dir); });
+}
+
+void DaemonServer::queueCandidateLine(const QString& root, const QString& unit) {
+    const auto run = m_queues[root].candidates.find(unit);
+    if (run == m_queues[root].candidates.end() || !m_verify || run->steps <= 0) return;
+    const QString line = m_verify->candidateLine(run->dir);
+    if (line.isEmpty() || line == run->line) return;
+    run->line = line;
+    {
+        // In the record, for whoever asks next; the views now hear only this.
+        const std::shared_ptr<IntegrationCache> cache = queueIntegrationCache();
+        const QMutexLocker lock(&cache->mutex);
+        auto rec = cache->candidateRuns.find(runKey(root, unit));
+        if (rec != cache->candidateRuns.end()) rec.value()[QStringLiteral("line")] = line;
+    }
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue_merge_line")},
+                    {QStringLiteral("root"), root},
+                    {QStringLiteral("unit"), unit},
+                    {QStringLiteral("head"), run->head},
+                    {QStringLiteral("step_index"), run->stepIndex},
+                    {QStringLiteral("line"), line}});
+}
+
+QJsonObject DaemonServer::queueCandidateOutput(const QString& root, const QString& unit) const {
+    QJsonObject out{{QStringLiteral("unit"), unit}, {QStringLiteral("running"), false}};
+    const auto q = m_queues.constFind(root);
+    if (q == m_queues.cend()) return out;
+    const auto run = q->candidates.constFind(unit);
+    if (run == q->candidates.cend() || run->steps <= 0 || !m_verify) return out;
+    bool cut = false;
+    out[QStringLiteral("running")] = true;
+    out[QStringLiteral("head")] = run->head;
+    out[QStringLiteral("step")] = run->step;
+    out[QStringLiteral("step_index")] = run->stepIndex;
+    out[QStringLiteral("steps")] = run->steps;
+    out[QStringLiteral("line")] = run->line;
+    out[QStringLiteral("output")] = m_verify->candidateOutput(run->dir, &cut);
+    out[QStringLiteral("cut")] = cut;
+    return out;
 }
 
 bool DaemonServer::queueCandidateCancel(const QString& root, const QString& unit, const QString& why) {

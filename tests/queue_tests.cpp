@@ -6860,6 +6860,11 @@ private slots:
         QCOMPARE(v["step_index"].toInt(), 1);
         QCOMPARE(v["steps"].toInt(), 3);
         QCOMPARE(v["expected"].toString(), QString("It builds and tests from scratch, which can take several minutes."));
+        QVERIFY(!v.contains("line"));
+        // The command's last line of output, once cortlandd has one.
+        f.running["line"] = "[84/145] compiling src/verify.cpp";
+        QCOMPARE(candidateView(f)["line"].toString(), QString("[84/145] compiling src/verify.cpp"));
+        f.running.remove("line");
         // An earlier result with its checks' times, even for other commits:
         // about how long this one takes.
         {
