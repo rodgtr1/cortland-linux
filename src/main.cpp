@@ -696,6 +696,10 @@ int main(int argc, char* argv[]) {
                                    ev.value(QStringLiteral("decision")).toString());
                 return;
             }
+            if (kind == QLatin1String("queue_merge_line")) {
+                QueueEvents::instance()->notifyMergeLine(ev.value(QStringLiteral("root")).toString(), ev.toVariantMap());
+                return;
+            }
             if (kind == QLatin1String("queue")) {
                 QueueEvents::instance()->notify(ev.value(QStringLiteral("root")).toString(),
                                                 ev.value(QStringLiteral("renamed")).toArray().toVariantList());

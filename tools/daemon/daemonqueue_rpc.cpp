@@ -1018,6 +1018,21 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return reply(qOk({{QStringLiteral("unit"), unit}, {QStringLiteral("cancelled"), true}}));
     }
 
+    // What a merge check's running command has printed so far (the
+    // drawer's Show output, check-merge --wait's steps). Reads only.
+    if (action == QLatin1String("queue_merge_output")) {
+        const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
+        if (!queue::isStackId(id) && !queue::isItemId(id))
+            return fail(QStringLiteral("A merge check's output needs a stack id (s…) or an item id (q…)"));
+        QString unit = id;
+        if (queue::isItemId(id)) {
+            const auto it = queue::loadItem(qdir, id);
+            if (!it) return fail(QStringLiteral("No queue item %1 in %2").arg(id, root));
+            unit = queue::unitIdOf(*it, queue::loadItems(qdir));
+        }
+        return reply(qOk(queueCandidateOutput(root, unit)));
+    }
+
     // Fix conflicts on a card whose work conflicts with its target.
     if (action == QLatin1String("queue_fix_conflicts"))
         return queueFixConflicts(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());

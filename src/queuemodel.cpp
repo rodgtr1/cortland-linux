@@ -80,6 +80,9 @@ QueueModel::QueueModel(QObject* parent) : QObject(parent) {
         if (root.isEmpty() || (m_root.isEmpty() && m_countRoot.isEmpty()) || root == m_root || root == m_countRoot)
             scheduleRefresh();
     });
+    connect(QueueEvents::instance(), &QueueEvents::mergeLine, this, [this](const QString& root, const QVariantMap& line) {
+        if (!root.isEmpty() && root == m_root) emit mergeLine(line);
+    });
 }
 
 QueueModel::~QueueModel() {
@@ -406,7 +409,7 @@ void QueueModel::call(const QJsonObject& request, const QJSValue& callback) {
     // on every refresh, so refreshing for that would never end.
     const QString action = request.value(QStringLiteral("action")).toString();
     const bool reads = action == QLatin1String("queue_show") || action == QLatin1String("queue_lead_panes") ||
-                       action == QLatin1String("queue_audit");
+                       action == QLatin1String("queue_audit") || action == QLatin1String("queue_merge_output");
     send(request, this, [self, callback, reads](const QJsonObject& r) {
         if (!self) return;
         const bool ok = r.value(QStringLiteral("ok")).toBool();

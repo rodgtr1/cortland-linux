@@ -232,6 +232,58 @@ private:
 QString stripAnsi(const QString& text);
 QString tidyOutput(const QByteArray& raw, int maxLines = kTailLines);
 
+// What one command of a merge check has printed so far, for the drawer's
+// last line and Show output: its last `cap` bytes, the rest dropped from the
+// front. Bytes as they came; what's shown is tidied (tidyOutput), so it's
+// always plain text.
+constexpr qsizetype kStepOutputBytes = 200 * 1024;
+class StepOutput {
+public:
+    explicit StepOutput(qsizetype cap = kStepOutputBytes) : m_cap(cap) {}
+    void append(const QByteArray& more);
+    void clear();
+    QByteArray bytes() const { return m_bytes; }
+    // Bytes dropped from the front to keep within the cap.
+    qint64 dropped() const { return m_dropped; }
+    // All that's kept, tidied; once some was dropped, from the first whole
+    // line kept (or, in a line longer than 4 KB, the first whole character).
+    QString text() const;
+    // The last line with anything on it (a line redrawn with \r: as last
+    // drawn), at most kStepLineChars; empty before any.
+    QString lastLine() const;
+
+private:
+    qsizetype m_cap;
+    QByteArray m_bytes;
+    qint64 m_dropped = 0;
+};
+constexpr int kStepLineChars = 300;
+
+// When a line that changes as output comes may be sent again: at most once
+// per `intervalMs`, so a command printing thousands of lines a second sends
+// one a second. Told each time output arrives (at `nowMs`), it says to send
+// it now, to look again after waitMs() (once, however much more arrives
+// meanwhile), or nothing.
+class LineThrottle {
+public:
+    explicit LineThrottle(qint64 intervalMs = 1000) : m_interval(intervalMs) {}
+    enum Act { Nothing, Now, Later };
+    Act arrived(qint64 nowMs);
+    // The look Later asked for: call at or after `nowMs + waitMs()`. True:
+    // send it now.
+    bool due(qint64 nowMs);
+    // How long until a Later is due, from `nowMs`.
+    qint64 waitMs(qint64 nowMs) const;
+    bool pending() const { return m_pending; }
+    // A new command: the next output sends at once.
+    void reset();
+
+private:
+    qint64 m_interval;
+    qint64 m_sentMs = -1;
+    bool m_pending = false;
+};
+
 // TimedOut: it ran past timeoutSeconds (time it spent waiting for a lock
 // not counted). WaitTimedOut: it waited for a lock past lockWaitSeconds and
 // was stopped: a busy checkout, not something in the change to fix.
@@ -600,7 +652,21 @@ public:
     // verify.toml, or the main checkout's, only once that's allowed), in
     // `sandboxArgs` (bwrap's, with `dir` as the workspace; empty: plain sh).
     // As runBaseline otherwise: its evidence, answers and stopBaseline.
-    void runCandidate(const QString& dir, const QStringList& sandboxArgs, BaselineDone done);
+    // `step`, when given, hears each command as it starts: its name, its
+    // 1-based place and how many there are (runBaseline's never do).
+    using BaselineStep = std::function<void(const QString& name, int index, int count)>;
+    // `output`, when given, hears that the running command printed more
+    // (as often as it comes: the caller throttles); candidateLine and
+    // candidateOutput say what.
+    using BaselineOutput = std::function<void()>;
+    void runCandidate(const QString& dir, const QStringList& sandboxArgs, BaselineDone done, BaselineStep step = {},
+                      BaselineOutput output = {});
+    // What the command runCandidate's run in `dir` is running has printed
+    // so far (its last kStepOutputBytes), secrets redacted, as plain text:
+    // its last line, or all of it (`cut`: the start was dropped). Empty
+    // when none runs there.
+    QString candidateLine(const QString& dir) const;
+    QString candidateOutput(const QString& dir, bool* cut = nullptr) const;
     // Stops the base run in `dir`: its `done` gets `why`. False when none ran.
     bool stopBaseline(const QString& dir, const QString& why);
     bool runningBaseline(const QString& dir) const;
@@ -693,12 +759,14 @@ private:
     // stopped when `paneId`, if any, closes.
     void beginBaseline(const QString& paneId, const Root& r, const QList<verify::Command>& commands,
                        const QString& dir, const Launch& launch, int through,
-                       BaselineDone done);
+                       BaselineDone done, BaselineStep step = {}, BaselineOutput output = {});
     // runCandidate's, until its verify.toml's lookup is done.
     struct Candidate {
         quint64 id = 0;
         QStringList sandboxArgs;
         BaselineDone done;
+        BaselineStep step;
+        BaselineOutput output;
     };
     QHash<QString, Candidate> m_candidates;  // by dir
     void pollCandidate(const QString& dir, quint64 id, int msLeft);

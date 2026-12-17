@@ -6403,6 +6403,123 @@ max_auto_rounds = 3
         QVERIFY(tail.endsWith("line 300"));
     }
 
+    // A merge check's running command: at most kStepOutputBytes kept, the
+    // oldest dropped, shown from a whole line; and its last line as drawn.
+    void stepOutputIsBoundedAndPlain() {
+        verify::StepOutput out;
+        QCOMPARE(out.lastLine(), QString());
+        QCOMPARE(out.text(), QString());
+        out.append("Building libghostty-vt\xe2\x80\xa6\n");
+        QCOMPARE(out.lastLine(), QString::fromUtf8("Building libghostty-vt\xe2\x80\xa6"));
+        // A progress line redrawn in place, colours and a title escape in it,
+        // and no newline yet: the last drawn, as plain text.
+        out.append("\x1b[32m[1/145]\x1b[0m compiling a.cpp\r\x1b[32m[84/145]\x1b[0m compiling \x1b]0;title\x07" "b.cpp");
+        QCOMPARE(out.lastLine(), QString("[84/145] compiling b.cpp"));
+        out.append("\n\n   \n");  // blank lines after: still the last with something on it
+        QCOMPARE(out.lastLine(), QString("[84/145] compiling b.cpp"));
+        // Markup is text like any other: nothing here reads it.
+        out.append("<b>bold</b> & <a href=\"x\">link</a>\n");
+        QCOMPARE(out.lastLine(), QString("<b>bold</b> & <a href=\"x\">link</a>"));
+        QVERIFY(out.text().endsWith("<b>bold</b> & <a href=\"x\">link</a>"));
+        QCOMPARE(out.dropped(), 0);
+
+        // Far more than the cap, in pieces as a pipe gives them.
+        QByteArray line(99, 'x');
+        line += '\n';
+        int lines = 0;
+        qint64 appended = out.bytes().size();
+        for (int piece = 0; piece < 50; ++piece) {
+            QByteArray more;
+            for (int i = 0; i < 100; ++i) more += "n" + QByteArray::number(lines++) + " " + line;
+            out.append(more);
+            appended += more.size();
+            QVERIFY(out.bytes().size() <= verify::kStepOutputBytes);
+        }
+        QCOMPARE(out.bytes().size(), verify::kStepOutputBytes);
+        QVERIFY(out.dropped() > 0);
+        QCOMPARE(out.dropped() + out.bytes().size(), appended);
+        QVERIFY(out.bytes().endsWith("n" + QByteArray::number(lines - 1) + " " + line));
+        const QString text = out.text();
+        // From a whole line: the cut one is gone, the newest is last.
+        QVERIFY2(QRegularExpression("^n\\d+ x{99}$").match(text.section('\n', 0, 0)).hasMatch(), qPrintable(text.left(120)));
+        QCOMPARE(text.section('\n', -1), QString("n%1 %2").arg(lines - 1).arg(QString(99, 'x')));
+        QVERIFY(!text.contains("Building"));
+        QCOMPARE(out.lastLine(), QString("n%1 %2").arg(lines - 1).arg(QString(99, 'x')));
+
+        // A line too long to show is cut, and a new command starts empty.
+        out.append(QByteArray(5000, 'y') + "\n");
+        QCOMPARE(out.lastLine().size(), verify::kStepLineChars);
+        QVERIFY(out.lastLine().endsWith(QChar(0x2026)));
+        out.clear();
+        QCOMPARE(out.bytes().size(), 0);
+        QCOMPARE(out.dropped(), 0);
+        QCOMPARE(out.lastLine(), QString());
+
+        // A smaller cap holds as well.
+        verify::StepOutput small(10);
+        small.append("0123456789abc");
+        QCOMPARE(small.bytes(), QByteArray("3456789abc"));
+        QCOMPARE(small.dropped(), 3);
+        // One line longer than the cap, cut mid-character: what's kept of
+        // it shows, from its next whole character.
+        verify::StepOutput wide(7999);
+        QByteArray e;
+        for (int i = 0; i < 6000; ++i) e += "\xc3\xa9";  // é
+        wide.append(e);
+        QCOMPARE(wide.bytes().size(), 7999);
+        QCOMPARE(wide.text(), QString(3999, QChar(0xe9)));
+        QCOMPARE(wide.lastLine().size(), verify::kStepLineChars);
+        QVERIFY(!wide.text().contains(QChar(0xfffd)));
+    }
+
+    // The last line goes out at most once a second however fast output
+    // comes: the first at once, then one look owed at the second's end.
+    void stepLineIsThrottled() {
+        verify::LineThrottle t(1000);
+        QCOMPARE(t.arrived(5000), verify::LineThrottle::Now);
+        int now = 0, later = 0;
+        for (qint64 at = 5001; at < 5600; ++at) {
+            const auto a = t.arrived(at);  // a line every millisecond
+            if (a == verify::LineThrottle::Now) ++now;
+            if (a == verify::LineThrottle::Later) {
+                ++later;
+                QCOMPARE(t.waitMs(at), 1000 - (at - 5000));
+            }
+        }
+        QCOMPARE(now, 0);
+        QCOMPARE(later, 1);  // one look owed, however many lines came
+        QVERIFY(t.pending());
+        QVERIFY(!t.due(5900));  // too early (a timer can be)
+        QVERIFY(t.pending());
+        QCOMPARE(t.waitMs(5900), 100);
+        QVERIFY(t.due(6000));
+        QVERIFY(!t.pending());
+        QVERIFY(!t.due(6001));  // nothing more owed
+        // Output again within the second after that send: owed, not sent.
+        QCOMPARE(t.arrived(6500), verify::LineThrottle::Later);
+        QVERIFY(t.due(7000));
+        // Quiet for longer than a second: the next goes at once.
+        QCOMPARE(t.arrived(9000), verify::LineThrottle::Now);
+        // Over a long run, never more than one a second.
+        verify::LineThrottle u(1000);
+        QList<qint64> sent;
+        qint64 dueAt = -1;
+        for (qint64 at = 0; at <= 10000; at += 7) {
+            if (dueAt >= 0 && at >= dueAt && u.due(at)) {
+                sent << at;
+                dueAt = -1;
+            }
+            const auto a = u.arrived(at);
+            if (a == verify::LineThrottle::Now) sent << at;
+            if (a == verify::LineThrottle::Later) dueAt = at + u.waitMs(at);
+        }
+        QVERIFY2(sent.size() >= 9 && sent.size() <= 11, qPrintable(QString::number(sent.size())));
+        for (int i = 1; i < sent.size(); ++i) QVERIFY(sent[i] - sent[i - 1] >= 1000);
+        // A new command: its first line at once.
+        u.reset();
+        QCOMPARE(u.arrived(10001), verify::LineThrottle::Now);
+    }
+
     void verifyFailurePromptCapsOutput() {
         QList<verify::CheckResult> checks;
         QString longTail;

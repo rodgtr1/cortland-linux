@@ -6839,8 +6839,61 @@ private slots:
         QCOMPARE(state(), QString("unchecked/check"));
         f.running = {{"head", f.head}, {"target", f.target}, {"state", "waiting"}, {"reason", "1st in line"}};
         QCOMPARE(state(), QString("waiting/cancel"));
+        // Waiting says what for, and how long it may take: from scratch with
+        // no earlier result's times.
+        v = candidateView(f);
+        QCOMPARE(v["headline"].toString(), QString("Waiting to be checked with main"));
+        QVERIFY2(v["reason"].toString().contains("(1st in line)"), qPrintable(v["reason"].toString()));
+        QCOMPARE(v["expected"].toString(), QString("It builds and tests from scratch, which can take several minutes."));
+        QVERIFY(!v.contains("started") && !v.contains("step") && !v.contains("last_ms"));
         f.running["state"] = "checking";
         QCOMPARE(state(), QString("checking/cancel"));
+        // Before its first command starts (the permit is just granted).
+        QCOMPARE(candidateView(f)["headline"].toString(), QString("Checking with main"));
+        // Each command as it starts: which of how many, and since when.
+        f.running = {{"head", f.head}, {"target", f.target}, {"state", "checking"}, {"started", "2026-12-17T10:00:00Z"},
+                     {"step", "build"}, {"step_index", 1}, {"steps", 3}};
+        v = candidateView(f);
+        QCOMPARE(v["headline"].toString(), QString("Checking with main · build (1 of 3)"));
+        QCOMPARE(v["started"].toString(), QString("2026-12-17T10:00:00Z"));
+        QCOMPARE(v["step"].toString(), QString("build"));
+        QCOMPARE(v["step_index"].toInt(), 1);
+        QCOMPARE(v["steps"].toInt(), 3);
+        QCOMPARE(v["expected"].toString(), QString("It builds and tests from scratch, which can take several minutes."));
+        QVERIFY(!v.contains("line"));
+        // The command's last line of output, once cortlandd has one.
+        f.running["line"] = "[84/145] compiling src/verify.cpp";
+        QCOMPARE(candidateView(f)["line"].toString(), QString("[84/145] compiling src/verify.cpp"));
+        f.running.remove("line");
+        // An earlier result with its checks' times, even for other commits:
+        // about how long this one takes.
+        {
+            const QJsonObject running = f.running;
+            f.last = {{"head", "aaaaaaa0"}, {"target", f.target}, {"outcome", "passed"},
+                      {"checks", QJsonArray{QJsonObject{{"name", "build"}, {"state", "passed"}, {"duration_ms", 250000}},
+                                            QJsonObject{{"name", "tests"}, {"state", "passed"}, {"duration_ms", 110000}}}}};
+            v = candidateView(f);
+            QCOMPARE(v["state"].toString(), QString("checking"));
+            QCOMPARE(v["expected"].toString(), QString("The last check took about 6 min."));
+            QCOMPARE(v["last_ms"].toDouble(), 360000.0);
+            f.running["step"] = "tests";
+            f.running["step_index"] = 2;
+            QCOMPARE(candidateView(f)["headline"].toString(), QString("Checking with main · tests (2 of 3)"));
+            f.running["state"] = "waiting";
+            v = candidateView(f);
+            QCOMPARE(v["headline"].toString(), QString("Waiting to be checked with main"));
+            QCOMPARE(v["expected"].toString(), QString("The last check took about 6 min."));
+            QVERIFY(!v.contains("started") && !v.contains("step"));
+            // cortland-ctl says it under the merge line.
+            const QJsonObject said{{"unit", "sabcd"}, {"kind", "stack"}, {"title", "Parser"}, {"status", "not_published"},
+                                   {"next_action", "open_pr"}, {"candidate", v}};
+            QVERIFY2(integrationText(said).contains("             The last check took about 6 min.\n"),
+                     qPrintable(integrationText(said)));
+            f.last["checks"] = QJsonArray{QJsonObject{{"name", "build"}, {"state", "passed"}, {"duration_ms", 20000}}};
+            QCOMPARE(candidateView(f)["expected"].toString(), QString("The last check took under a minute."));
+            f.last = {};
+            f.running = running;
+        }
         f.running = {};
         f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "failed"}, {"why", "app didn't pass"},
                   {"checks", QJsonArray{QJsonObject{{"name", "build"}, {"state", "passed"}}, QJsonObject{{"name", "app"}, {"state", "failed"}}}}};

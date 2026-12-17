@@ -12077,6 +12077,27 @@ private slots:
         QVERIFY(started());
         QCOMPARE(m.state(), QStringLiteral("checking"));
         QCOMPARE(m.checkouts().size(), 1);
+        // While it runs, its record says since when, and which command of
+        // how many: verify.toml's one, by its name.
+        {
+            const QJsonObject c = m.merge(false);
+            const QDateTime since = QDateTime::fromString(str(c, "started"), Qt::ISODate);
+            QVERIFY2(since.isValid() && qAbs(since.secsTo(QDateTime::currentDateTimeUtc())) < 60, qPrintable(str(c, "started")));
+            QCOMPARE(str(c, "step"), QStringLiteral("dispatch"));
+            QCOMPARE(c.value(QStringLiteral("step_index")).toInt(), 1);
+            QCOMPARE(c.value(QStringLiteral("steps")).toInt(), 1);
+            QCOMPARE(str(c, "headline"), QStringLiteral("Checking with main · dispatch (1 of 1)"));
+            QCOMPARE(str(c, "expected"), QStringLiteral("It builds and tests from scratch, which can take several minutes."));
+            // cortland-ctl's JSON has them too.
+            int code = 0;
+            const QByteArray said = m.ctl({QStringLiteral("queue"), QStringLiteral("integration"), QStringLiteral("ssixt"),
+                                           QStringLiteral("--json")}, &code).toUtf8();
+            QCOMPARE(code, 0);
+            const QJsonDocument shown = QJsonDocument::fromJson(said);
+            const QByteArray all = shown.toJson(QJsonDocument::Compact);
+            QVERIFY2(all.contains("\"step\":\"dispatch\"") && all.contains("\"started\":\"" + str(c, "started").toUtf8() + "\""),
+                     all.constData());
+        }
         // Asked again for the same two commits: the one running is it.
         QVERIFY(!m.check().value(QStringLiteral("result")).toObject().value(QStringLiteral("started")).toBool());
         QVERIFY(m.check({{QStringLiteral("cancel"), true}}).value(QStringLiteral("ok")).toBool());
@@ -12145,6 +12166,75 @@ private slots:
         m.rig.daemon.reset();
         QVERIFY(m.rig.listen());
         QCOMPARE(m.state(), QStringLiteral("ready"));
+    }
+
+    // What a merge check's running command prints: its last line in the
+    // record (sent on, at most once a second), all of it so far (its last
+    // 200 KB) from queue_merge_output, and cortland-ctl check-merge --wait
+    // saying the step as it starts.
+    void queueMergeCheckSaysItsOutput() {
+        MergeRig m;
+        wire(m.rig);
+        const QByteArray d = m.rig.dir.path().toUtf8();
+        // Thousands of lines at once, then more than 200 KB on one, then
+        // markup, then it waits.
+        QVERIFY(m.setUp(false, "i=0; while [ $i -lt 3000 ]; do echo \"[$i/3000] compiling f$i.c\"; i=$((i+1)); done; "
+                               "head -c 300000 /dev/zero | tr '\\0' x; echo; echo \"<b>last</b>\"; echo $$ > " + d +
+                               "/pid; while [ -e " + d + "/slow ]; do sleep 0.05; done"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        m.rig.write(QStringLiteral("slow"), "");
+        auto output = [&] {
+            return m.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_merge_output")}, {QStringLiteral("id"), QStringLiteral("ssixt")},
+                              {QStringLiteral("cwd"), m.root}});
+        };
+        // Nothing running: nothing to say.
+        QJsonObject o = output().value(QStringLiteral("result")).toObject();
+        QVERIFY(!o.value(QStringLiteral("running")).toBool());
+        QVERIFY(!o.contains(QStringLiteral("output")));
+
+        QProcess waits;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        for (const QString& k : env.keys())
+            if (k.startsWith(QLatin1String("CORTLAND_"))) env.remove(k);
+        env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), m.rig.ctrl);
+        waits.setProcessEnvironment(env);
+        waits.setWorkingDirectory(m.rig.repo);
+        waits.start(QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl")),
+                    {QStringLiteral("queue"), QStringLiteral("check-merge"), QStringLiteral("ssixt"), QStringLiteral("--wait")});
+        QVERIFY(waits.waitForStarted());
+        QVERIFY(QTest::qWaitFor([&] { return m.rig.read(QStringLiteral("pid")).trimmed().toInt() > 0; }, 20000));
+
+        // Its last line, once the second since the one before is up.
+        QTRY_COMPARE_WITH_TIMEOUT(str(m.merge(false), "line"), QStringLiteral("<b>last</b>"), 5000);
+        o = output().value(QStringLiteral("result")).toObject();
+        QVERIFY(o.value(QStringLiteral("running")).toBool());
+        QCOMPARE(str(o, "step"), QStringLiteral("dispatch"));
+        QCOMPARE(o.value(QStringLiteral("step_index")).toInt(), 1);
+        QCOMPARE(o.value(QStringLiteral("steps")).toInt(), 1);
+        QCOMPARE(str(o, "line"), QStringLiteral("<b>last</b>"));
+        // Bounded: the start cut, the end whole, as plain text.
+        const QString all = str(o, "output");
+        QVERIFY(o.value(QStringLiteral("cut")).toBool());
+        QVERIFY2(all.toUtf8().size() <= verify::kStepOutputBytes, qPrintable(QString::number(all.size())));
+        QVERIFY(all.toUtf8().size() > 150 * 1024);
+        QVERIFY(all.startsWith(QStringLiteral("xxxx")));  // the long line's end
+        QVERIFY(all.endsWith(QString(1000, QLatin1Char('x')) + QStringLiteral("\n<b>last</b>")));
+        QVERIFY(!all.contains(QStringLiteral("[0/3000] compiling")));
+        // An item of the stack asks for the same.
+        QCOMPARE(str(m.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_merge_output")}, {QStringLiteral("id"), QStringLiteral("qsixt")},
+                                {QStringLiteral("cwd"), m.root}}).value(QStringLiteral("result")).toObject(), "line"),
+                 QStringLiteral("<b>last</b>"));
+
+        // Let through: --wait said the step as it started, and the result.
+        m.rig.remove(QStringLiteral("slow"));
+        QVERIFY(waits.waitForFinished(20000));
+        const QString said = QString::fromUtf8(waits.readAllStandardOutput());
+        QVERIFY2(said.startsWith(QStringLiteral("Step 1 of 1: dispatch\n")), qPrintable(said));
+        QCOMPARE(said.count(QStringLiteral("Step 1 of 1")), 1);
+        QCOMPARE(waits.exitCode(), 0);
+        o = output().value(QStringLiteral("result")).toObject();
+        QVERIFY(!o.value(QStringLiteral("running")).toBool());
+        QVERIFY(!m.merge(false).contains(QStringLiteral("line")));
     }
 
     // The existing controls hold with no worker's pane: an agent's work runs
