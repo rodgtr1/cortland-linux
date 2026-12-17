@@ -734,6 +734,18 @@ struct QueueTabRig {
 };
 
 
+// The queue/ branches in a QueueTabRig's repository.
+static QStringList queueBranches(QueueTabRig& q) {
+    return QString::fromUtf8(q.rig.git({QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)"),
+                                        QStringLiteral("refs/heads/queue/")}))
+        .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+}
+
+// The task files the queue has made in a QueueTabRig's repository.
+static int queueTaskFiles(const QueueTabRig& q) {
+    return int(QDir(taskboard::tasksDir(q.root, q.root)).entryList({QStringLiteral("*.md")}, QDir::Files).size());
+}
+
 // The agent review (docs/queue.md, "The reviewer"): a queue whose window
 // runs each pane's command, a fake worker that reports (and again each time
 // the test touches again-<id>), and a fake reviewer that gives the verdict in
@@ -12486,6 +12498,111 @@ private slots:
                      qPrintable(ready.value(QStringLiteral("error")).toString()));
             q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
         }
+    }
+
+    // A worker whose pane can't open (the window refuses it) goes back to a
+    // draft saying why, after one try: one task, and the branch and worktree
+    // its launch made are gone. Not ready, its save doesn't start it again.
+    void queueItemThatCantSpawnGoesBackToDraft() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        q.window->refuseSplit = [](const QJsonObject&) { return QStringLiteral("Tab limit (20) reached; close a tab first"); };
+        const QString id = QStringLiteral("qnosp");
+        q.add(id);
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state == queue::State::Draft, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(queueBranches(q).isEmpty(), 10000);
+        QTest::qWait(2000);  // a loop would have tried again by now
+        const queue::Item after = *queue::loadItem(q.qdir, id);
+        QCOMPARE(after.state, queue::State::Draft);
+        QVERIFY2(after.reason.startsWith(QStringLiteral("couldn't start: Tab limit (20) reached")), qPrintable(after.reason));
+        QCOMPARE(q.splits().size(), 1);
+        QCOMPARE(queueTaskFiles(q), 1);
+        QVERIFY2(queueBranches(q).isEmpty(), qPrintable(queueBranches(q).join(QLatin1Char(' '))));
+        QVERIFY(!QFileInfo::exists(worktree::pathForBranch(queue::branchFor(after), q.root)));
+        q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+    }
+
+    // Its branch can't be made (git refuses it), or its worktree fails: back
+    // to a draft saying why, tried once, and the branch and worktree its
+    // launch made are gone.
+    void queueItemWhoseWorktreeFailsGoesBackToDraft() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto settled = [&](const QString& id) {
+            if (!QTest::qWaitFor([&] { return queue::loadItem(q.qdir, id)->state == queue::State::Draft; }, 10000)) return false;
+            if (!QTest::qWaitFor([&] { return queueBranches(q).isEmpty(); }, 10000)) return false;
+            QTest::qWait(2000);  // a loop would have tried again by now
+            return true;
+        };
+
+        // A branch named "queue": git can't make queue/<anything> beside it.
+        q.rig.git({QStringLiteral("branch"), QStringLiteral("queue"), QStringLiteral("main")});
+        q.add(QStringLiteral("qgitf"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QVERIFY(settled(QStringLiteral("qgitf")));
+        queue::Item git = *queue::loadItem(q.qdir, QStringLiteral("qgitf"));
+        QCOMPARE(git.state, queue::State::Draft);
+        QVERIFY2(git.reason.startsWith(QStringLiteral("couldn't start: git branch failed")), qPrintable(git.reason));
+        QCOMPARE(queueTaskFiles(q), 0);
+        QVERIFY(q.splits().isEmpty());
+        q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+        q.rig.git({QStringLiteral("branch"), QStringLiteral("-D"), QStringLiteral("queue")});
+
+        // Its worktree fails in the window (made, then its pane can't open
+        // in it, as a window reports a failed git worktree): the branch and
+        // worktree the launch made go again.
+        q.window->refuseSplit = [&](const QJsonObject& req) {
+            const QString branch = req.value(QStringLiteral("worktree")).toString();
+            q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), worktree::pathForBranch(branch, q.root), branch});
+            return QStringLiteral("git worktree failed: could not copy the included files");
+        };
+        q.add(QStringLiteral("qwtfa"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QVERIFY(settled(QStringLiteral("qwtfa")));
+        const queue::Item wt = *queue::loadItem(q.qdir, QStringLiteral("qwtfa"));
+        QCOMPARE(wt.state, queue::State::Draft);
+        QVERIFY2(wt.reason == QStringLiteral("couldn't start: git worktree failed: could not copy the included files"),
+                 qPrintable(wt.reason));
+        QCOMPARE(queueTaskFiles(q), 1);
+        QCOMPARE(q.splits().size(), 1);
+        const QString path = worktree::pathForBranch(queue::branchFor(wt), q.root);
+        QVERIFY2(!QFileInfo::exists(path), qPrintable(path));
+        QVERIFY(!q.rig.git({QStringLiteral("worktree"), QStringLiteral("list")}).contains("qwtfa"));
+        q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+    }
+
+    // One slot, two ready items, the first of which can't start: it goes back
+    // to a draft, and the second starts in the slot it held.
+    void queueFailedStartDoesNotStarveTheNext() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 1\n"));
+        q.window->refuseSplit = [](const QJsonObject& req) {
+            return QJsonDocument(req).toJson().contains("qfsta") ? QStringLiteral("Tab limit (20) reached; close a tab first")
+                                                                 : QString();
+        };
+        for (int i = 1; i <= 2; ++i) {
+            queue::Item it;
+            it.id = QStringLiteral("qfst%1").arg(QChar(u'a' + i - 1));
+            it.title = QStringLiteral("item ") + it.id;
+            it.state = queue::State::Ready;
+            it.order = i;
+            QVERIFY(queue::saveItem(q.qdir, it));
+        }
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qfstb"))->state == queue::State::Running, 15000);
+        const queue::Item first = *queue::loadItem(q.qdir, QStringLiteral("qfsta"));
+        QCOMPARE(first.state, queue::State::Draft);
+        QVERIFY2(first.reason.startsWith(QStringLiteral("couldn't start: Tab limit")), qPrintable(first.reason));
+        const queue::Item second = *queue::loadItem(q.qdir, QStringLiteral("qfstb"));
+        QVERIFY(!second.task.isEmpty());
+        QVERIFY(second.reason.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(queueBranches(q), QStringList{second.branch}, 10000);
+        QCOMPARE(q.splits().size(), 2);
+        q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
     }
 
     // queue allow refuses a link to / or to the home up front, as it refuses

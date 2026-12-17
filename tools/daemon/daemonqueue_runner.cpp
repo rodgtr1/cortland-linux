@@ -665,13 +665,47 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 queueChanged(root);
             });
     };
+    // Couldn't start (no git branch, no worker command, no task, or its pane
+    // refused): back to a draft with why, so the tick its save sets off
+    // doesn't pick it again (and make another branch and task each time).
+    // The draft is saved before its slot is freed, so no tick sees it ready
+    // and not starting. What this launch made goes, as standDown's does, and
+    // the runner goes on with the next ready item.
+    auto couldntStart = [this, root, id = item.id, branch](bool made, const QString& at, const QString& why) {
+        qInfo("queue %s: %s couldn't start: %s", qPrintable(root), qPrintable(id), qPrintable(why));
+        const QString qdir = queue::queueDir(root);
+        m_queues[root].why = QStringLiteral("%1 couldn't start: %2").arg(id, why);
+        if (auto fresh = queue::loadItem(qdir, id); fresh && fresh->state == queue::State::Ready) {
+            fresh->state = queue::State::Draft;
+            fresh->reason = QStringLiteral("couldn't start: %1").arg(why);
+            queue::saveItem(qdir, *fresh);
+        }
+        inBackground(
+            this,
+            [root, branch, made, at]() {
+                if (!made || at.isEmpty()) return false;
+                // Its worktree, if one was made for it (an agy worker's ahead,
+                // or the spawn's): the branch stays if that can't go.
+                const auto trees = worktree::list(root);
+                if (!trees.value) return false;
+                const bool checkedOut = std::any_of(trees.value->cbegin(), trees.value->cend(),
+                                                    [&](const worktree::Info& w) { return w.branch == branch; });
+                if (checkedOut && !worktree::remove(branch, root, false).value) return false;
+                return git(root, {QStringLiteral("update-ref"), QStringLiteral("-d"), QStringLiteral("refs/heads/") + branch, at}).ok;
+            },
+            [this, root, id](bool) {
+                m_queues[root].starting.remove(id);
+                queueTick(root);
+                queueChanged(root);
+            });
+    };
     // The rest, once the branch is made: deferred while another worker is
     // opening the queue's tab, so it splits beside that one rather than
     // opening a second tab.
     auto launch = std::make_shared<std::function<void(const Prepared&)>>();
     std::weak_ptr<std::function<void(const Prepared&)>> self = launch;
     const QString tab = queueTabKey(root, item);
-    *launch = [this, root, item, base, branch, packedDeps, deps, tab, standDown, self](const Prepared& prepared) {
+    *launch = [this, root, item, base, branch, packedDeps, deps, tab, standDown, couldntStart, self](const Prepared& prepared) {
             if (QueueRunner& r = m_queues[root]; r.openingTabs.contains(tab)) {
                 if (auto again = self.lock()) r.tabWaiters[tab] << [again, prepared] { (*again)(prepared); };
                 return;
@@ -685,14 +719,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             if (moved.isEmpty() && !stillPicked(qdir, item)) moved = QStringLiteral("%1 changed while it was starting").arg(item.id);
             if (moved.isEmpty()) moved = depsMoved(qdir, item, deps);
             if (!moved.isEmpty()) return standDown(prepared, moved);
-            auto giveUp = [&](const QString& why) {
-                run.starting.remove(item.id);
-                run.why = QStringLiteral("%1 couldn't start: %2").arg(item.id, why);
-                if (auto fresh = queue::loadItem(qdir, item.id); fresh && fresh->state == queue::State::Ready) {
-                    fresh->reason = QStringLiteral("couldn't start: %1").arg(why);
-                    queue::saveItem(qdir, *fresh);
-                }
-            };
+            auto giveUp = [&](const QString& why) { couldntStart(prepared.made, prepared.baseCommit, why); };
             if (!gitError.isEmpty()) return giveUp(gitError);
             // Beside a worker in its queue's tab (its stack's, or its own if
             // it's in none), else in a new one (none is open yet, or you
@@ -750,7 +777,8 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 spawn[QStringLiteral("split_from")] = splitFrom;
             }
             auto* conn = new IpcConnection(
-                [this, root, item, base, branch, deps, taskId, opensTab, tab, baseCommit = prepared.baseCommit](const QJsonObject& resp) {
+                [this, root, item, base, branch, deps, taskId, opensTab, tab, couldntStart, made = prepared.made,
+                 baseCommit = prepared.baseCommit](const QJsonObject& resp) {
                     QueueRunner& q = m_queues[root];
                     // The tab is open (or failed to): the workers waiting for
                     // it go on, beside this one once its session is here (the
@@ -762,22 +790,19 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                         queueTabOpened(root, tab, opened);
                     }
                     const QString qdir = queue::queueDir(root);
-                    q.starting.remove(item.id);
                     taskboard::Task* task = m_tasks.contains(taskId) ? &m_tasks[taskId] : nullptr;
                     if (!resp.value(QStringLiteral("ok")).toBool()) {
                         const QString why = resp.value(QStringLiteral("error")).toString();
-                        q.why = QStringLiteral("%1 couldn't start: %2").arg(item.id, why);
                         if (task) {
                             task->done = true;
                             logToTask(*task, QStringLiteral("Cortland"), QString(), QStringLiteral("done"),
                                       QStringLiteral("The worker couldn't start: %1").arg(why));
                         }
-                        if (auto fresh = queue::loadItem(qdir, item.id); fresh && fresh->state == queue::State::Ready) {
-                            fresh->reason = QStringLiteral("couldn't start: %1").arg(why);
-                            queue::saveItem(qdir, *fresh);
-                        }
+                        // Its slot is freed once it's a draft (couldntStart).
+                        couldntStart(made, baseCommit, why);
                         return;
                     }
+                    q.starting.remove(item.id);
                     const QJsonObject pane = resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject();
                     auto fresh = queue::loadItem(qdir, item.id);
                     queue::Item run = fresh ? *fresh : item;
