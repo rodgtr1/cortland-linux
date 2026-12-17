@@ -541,6 +541,13 @@ Rectangle {
                                       .arg(String(res.commit || "").slice(0, 7)) }
         })
     }
+    // A running time as "40s", "2m 40s" or "1h 5m".
+    function elapsedText(ms) {
+        const t = Math.max(0, Math.floor(ms / 1000))
+        if (t < 60) return qsTr("%1s").arg(t)
+        if (t < 3600) return qsTr("%1m %2s").arg(Math.floor(t / 60)).arg(t % 60)
+        return qsTr("%1h %2m").arg(Math.floor(t / 3600)).arg(Math.floor(t % 3600 / 60))
+    }
     function toneOf(t) { return t === "done" ? cDone : t === "needs" ? cNeeds : t === "blocked" ? cBlocked : cSub }
     // The card's PR once Open PR made it: "PR #12 opened", or "PR opened".
     function prOpenedText(r) {

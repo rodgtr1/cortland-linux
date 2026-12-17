@@ -12074,6 +12074,26 @@ private slots:
         QVERIFY(started());
         QCOMPARE(m.state(), QStringLiteral("checking"));
         QCOMPARE(m.checkouts().size(), 1);
+        // While it runs, its record says since when, and which command of
+        // how many: verify.toml's one, by its name.
+        {
+            const QJsonObject c = m.merge(false);
+            const QDateTime since = QDateTime::fromString(str(c, "started"), Qt::ISODate);
+            QVERIFY2(since.isValid() && qAbs(since.secsTo(QDateTime::currentDateTimeUtc())) < 60, qPrintable(str(c, "started")));
+            QCOMPARE(str(c, "step"), QStringLiteral("dispatch"));
+            QCOMPARE(c.value(QStringLiteral("step_index")).toInt(), 1);
+            QCOMPARE(c.value(QStringLiteral("steps")).toInt(), 1);
+            QCOMPARE(str(c, "headline"), QStringLiteral("Checking with main · dispatch (1 of 1)"));
+            QCOMPARE(str(c, "expected"), QStringLiteral("It builds and tests from scratch, which can take several minutes."));
+            // cortland-ctl's JSON has them too.
+            int code = 0;
+            const QJsonObject shown = QJsonDocument::fromJson(m.ctl({QStringLiteral("queue"), QStringLiteral("integration"),
+                                                                     QStringLiteral("ssixt"), QStringLiteral("--json")}, &code).toUtf8()).object();
+            QCOMPARE(code, 0);
+            QByteArray all = QJsonDocument(shown).toJson(QJsonDocument::Compact);
+            QVERIFY2(all.contains("\"step\":\"dispatch\"") && all.contains("\"started\":\"" + str(c, "started").toUtf8() + "\""),
+                     all.constData());
+        }
         // Asked again for the same two commits: the one running is it.
         QVERIFY(!m.check().value(QStringLiteral("result")).toObject().value(QStringLiteral("started")).toBool());
         QVERIFY(m.check({{QStringLiteral("cancel"), true}}).value(QStringLiteral("ok")).toBool());

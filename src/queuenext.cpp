@@ -291,6 +291,7 @@ QString integrationText(const QJsonObject& v, bool gh) {
             line(QString(), QStringLiteral("- %1: %2").arg(str(c.toObject(), "name"), reason.isEmpty() ? str(c.toObject(), "state") : reason));
         }
         line(QString(), str(m, "reason"));
+        line(QString(), str(m, "expected"));
         line(QString(), str(m, "note"));
         const QString unit = str(v, "unit"), act = str(m, "action");
         if (act == QLatin1String("check")) line(QString(), QStringLiteral("%1: cortland-ctl queue check-merge %2").arg(str(m, "label"), unit));

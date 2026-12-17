@@ -9,12 +9,14 @@
 #include "queuemodel.h"
 #include "theme.h"
 
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QElapsedTimer>
 #include <QQmlContext>
 #include <QQmlPropertyMap>
 #include <QQuickItem>
 #include <QQuickView>
+#include <QRegularExpression>
 #include <QtQuickTest/quicktest.h>
 #include <QtTest>
 
@@ -1011,7 +1013,7 @@ private slots:
         QMetaObject::invokeMethod(p.view, "closeDrawer");
         QTest::qWait(350);
 
-        // Passed, or being checked: as little to do.
+        // Passed: as little to do.
         set("main", at, 0, last("passed"));
         refresh();
         QVERIFY(!p.shown("queueMerge:sone1"));
@@ -1055,6 +1057,88 @@ private slots:
         QVERIFY2(button->mapToItem(card, QPointF(button->width(), 0)).x() <= card->width() + 0.5,
                  qPrintable(QString("%1 wide in %2").arg(button->width()).arg(card->width())));
         p.shot(QString("merge-long-name-%1").arg(width));
+    }
+
+    // A merge check under way: the card and the drawer say which command
+    // runs, of how many, for how long (counted here each second, with no
+    // more asking cortlandd), and how long it may take; a new step comes
+    // with cortlandd's next queue event. Waiting, they say what for.
+    void mergeCheckShowsStepAndElapsed_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1300;
+        QTest::newRow("sidebar") << 360;
+    }
+    void mergeCheckShowsStepAndElapsed() {
+        QFETCH(int, width);
+        Panel p;
+        const QString since = QDateTime::currentDateTimeUtc().addSecs(-160).toString(Qt::ISODate);
+        auto set = [&](const QJsonObject& running, const QJsonObject& last = {}) {
+            queue::CandidateFacts f;
+            f.branch = "queue/qone1";
+            f.head = f.branchTip = "f00dfeed";
+            f.targetBranch = "main";
+            f.target = "9d497a9000";
+            f.targetHere = f.fresh = f.trial.ok = f.trial.clean = true;
+            f.running = running;
+            f.running["head"] = f.head;
+            f.running["target"] = f.target;
+            f.last = last;
+            p.daemon.integ["sone1"] = {{"candidate", queue::candidateView(f)}, {"base", QJsonObject{{"onto", "main"}}},
+                                       {"reason", "queue/qone1 (accepted f00dfee) isn't on a PR yet: Open PR publishes it onto main"}};
+        };
+        auto refresh = [&] {
+            const int lists = p.daemon.listsShown;
+            p.daemon.changed();
+            QTRY_VERIFY(p.daemon.listsShown > lists);
+            p.settle();
+        };
+        set({{"state", "checking"}, {"started", since}, {"step", "build"}, {"step_index", 1}, {"steps", 3}});
+        p.open(width);
+
+        QCOMPARE(p.text("queueMergeHeadline:sone1"), QString("Checking with main · build (1 of 3)"));
+        const QRegularExpression fresh("^2m 4\\ds so far · it builds and tests from scratch, which can take several minutes\\.$");
+        QVERIFY2(fresh.match(p.text("queueMergeProgress:sone1")).hasMatch(), qPrintable(p.text("queueMergeProgress:sone1")));
+        QCOMPARE(p.text("queueMergeAction:sone1"), QString("Stop checking"));
+        p.shot(QString("merge-checking-card-%1").arg(width));
+        // It counts up by itself.
+        const int lists = p.daemon.listsShown;
+        const QString before = p.text("queueMergeProgress:sone1");
+        QTRY_VERIFY_WITH_TIMEOUT(p.text("queueMergeProgress:sone1") != before, 3000);
+        QVERIFY(fresh.match(p.text("queueMergeProgress:sone1")).hasMatch());
+        QCOMPARE(p.daemon.listsShown, lists);
+
+        // The next command, with an earlier result's times to go by.
+        const QJsonObject earlier{{"head", "0ldc0mm1t"}, {"target", "9d497a9000"}, {"outcome", "passed"}, {"at", "2026-12-16T10:00:00Z"},
+                                  {"checks", QJsonArray{QJsonObject{{"name", "build"}, {"state", "passed"}, {"duration_ms", 250000}},
+                                                        QJsonObject{{"name", "tests"}, {"state", "passed"}, {"duration_ms", 110000}}}}};
+        set({{"state", "checking"}, {"started", since}, {"step", "tests"}, {"step_index", 2}, {"steps", 3}}, earlier);
+        refresh();
+        QCOMPARE(p.text("queueMergeHeadline:sone1"), QString("Checking with main · tests (2 of 3)"));
+        const QRegularExpression timed("^2m [45]\\ds so far · the last check took about 6 min\\.$");
+        QVERIFY2(timed.match(p.text("queueMergeProgress:sone1")).hasMatch(), qPrintable(p.text("queueMergeProgress:sone1")));
+        p.shot(QString("merge-checking-step2-card-%1").arg(width));
+
+        // The drawer says the same.
+        QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
+        QTRY_VERIFY(p.shown("queueDrawerIntegration"));
+        QTest::qWait(350);
+        QQuickItem* drawer = p.find("queueDrawer");
+        QQuickItem* headline = p.find("queueMergeHeadline:sone1", drawer);
+        QQuickItem* progress = p.find("queueMergeProgress:sone1", drawer);
+        QVERIFY(headline && headline->isVisible() && progress && progress->isVisible());
+        QCOMPARE(headline->property("text").toString(), QString("Checking with main · tests (2 of 3)"));
+        QVERIFY2(timed.match(progress->property("text").toString()).hasMatch(), qPrintable(progress->property("text").toString()));
+        p.shot(QString("merge-checking-drawer-%1").arg(width));
+        QMetaObject::invokeMethod(p.view, "closeDrawer");
+        QTest::qWait(350);
+
+        // Waiting its turn: what for, how long it may take, and no clock.
+        set({{"state", "waiting"}, {"reason", "1st in line"}});
+        refresh();
+        QCOMPARE(p.text("queueMergeHeadline:sone1"), QString("Waiting to be checked with main"));
+        QCOMPARE(p.text("queueMergeProgress:sone1"), QString("It builds and tests from scratch, which can take several minutes."));
+        if (width > 1000) QVERIFY2(p.text("queueMergeWhy:sone1").contains("(1st in line)"), qPrintable(p.text("queueMergeWhy:sone1")));
+        p.shot(QString("merge-waiting-card-%1").arg(width));
     }
 
     // Open PR that can't: disabled, and why, where it is.

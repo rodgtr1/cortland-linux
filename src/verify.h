@@ -600,7 +600,10 @@ public:
     // verify.toml, or the main checkout's, only once that's allowed), in
     // `sandboxArgs` (bwrap's, with `dir` as the workspace; empty: plain sh).
     // As runBaseline otherwise: its evidence, answers and stopBaseline.
-    void runCandidate(const QString& dir, const QStringList& sandboxArgs, BaselineDone done);
+    // `step`, when given, hears each command as it starts: its name, its
+    // 1-based place and how many there are (runBaseline's never do).
+    using BaselineStep = std::function<void(const QString& name, int index, int count)>;
+    void runCandidate(const QString& dir, const QStringList& sandboxArgs, BaselineDone done, BaselineStep step = {});
     // Stops the base run in `dir`: its `done` gets `why`. False when none ran.
     bool stopBaseline(const QString& dir, const QString& why);
     bool runningBaseline(const QString& dir) const;
@@ -693,12 +696,13 @@ private:
     // stopped when `paneId`, if any, closes.
     void beginBaseline(const QString& paneId, const Root& r, const QList<verify::Command>& commands,
                        const QString& dir, const Launch& launch, int through,
-                       BaselineDone done);
+                       BaselineDone done, BaselineStep step = {});
     // runCandidate's, until its verify.toml's lookup is done.
     struct Candidate {
         quint64 id = 0;
         QStringList sandboxArgs;
         BaselineDone done;
+        BaselineStep step;
     };
     QHash<QString, Candidate> m_candidates;  // by dir
     void pollCandidate(const QString& dir, quint64 id, int msLeft);

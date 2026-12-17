@@ -7,6 +7,7 @@
 #include <QRegularExpression>
 #include <QStringList>
 
+#include <algorithm>
 #include <utility>
 
 namespace queue {
@@ -290,9 +291,44 @@ QJsonObject candidateView(const CandidateFacts& f) {
     if (str(f.running, "head") == f.head && str(f.running, "target") == f.target && !f.running.isEmpty()) {
         const bool waits = str(f.running, "state") == QLatin1String("waiting");
         const QString why = str(f.running, "reason");
+        // Once they run: since when, and which command of how many.
+        const int steps = f.running.value(QStringLiteral("steps")).toInt();
+        const int index = f.running.value(QStringLiteral("step_index")).toInt();
+        QString step;
+        if (!waits) {
+            if (!str(f.running, "started").isEmpty()) out[QStringLiteral("started")] = str(f.running, "started");
+            if (steps > 0 && index > 0) {
+                out[QStringLiteral("step")] = str(f.running, "step");
+                out[QStringLiteral("step_index")] = index;
+                out[QStringLiteral("steps")] = steps;
+                const QString name = str(f.running, "step");
+                step = QStringLiteral(" · %1 (%2 of %3)")
+                           .arg(name.isEmpty() ? QStringLiteral("check %1").arg(index) : name)
+                           .arg(index)
+                           .arg(steps);
+            }
+        }
+        // How long it may take, said from the start.
+        qint64 lastMs = 0;
+        bool timed = false;
+        for (const QJsonValue& v : f.last.value(QStringLiteral("checks")).toArray()) {
+            const QJsonObject c = v.toObject();
+            if (!c.contains(QStringLiteral("duration_ms"))) continue;
+            timed = true;
+            lastMs += std::max<qint64>(0, qint64(c.value(QStringLiteral("duration_ms")).toDouble()));
+        }
+        if (timed) {
+            out[QStringLiteral("last_ms")] = double(lastMs);
+            out[QStringLiteral("expected")] =
+                lastMs < 60000 ? QStringLiteral("The last check took under a minute.")
+                               : QStringLiteral("The last check took about %1 min.").arg((lastMs + 30000) / 60000);
+        } else {
+            out[QStringLiteral("expected")] =
+                QStringLiteral("It builds and tests from scratch, which can take several minutes.");
+        }
         set(waits ? "waiting" : "checking", "sub",
             waits ? QStringLiteral("Waiting to be checked with %1").arg(onto)
-                  : QStringLiteral("Being checked with %1").arg(onto),
+                  : QStringLiteral("Checking with %1").arg(onto) + step,
             QStringLiteral("The accepted %1 and %2 combined, in a checkout of their own%3.")
                 .arg(sha7(f.head), at, waits && !why.isEmpty() ? QStringLiteral(" (%1)").arg(why) : QString()));
         action("cancel", QStringLiteral("Stop checking"));

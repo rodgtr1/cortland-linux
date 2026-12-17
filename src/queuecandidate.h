@@ -70,12 +70,18 @@ struct CandidateFacts {
     // no PR yet.
     bool headOnPr = true;
     MergeTrial trial;      // of `head` and `target`
-    QJsonObject running;   // a check under way: {head, target, state, reason?}
+    // A check under way: {head, target, state, reason?, started?, step?,
+    // step_index?, steps?}
+    QJsonObject running;
     QJsonObject last;      // the last one kept: {head, target, outcome, why, commit, checks, at}
 };
 // {state, headline, reason, tone, ready, head, target, target_branch, files?
 //  (each with its `line`), checks? (those that didn't pass), checked_at?,
-//  commit?, outdated? {head, target, outcome, moved}, action?, label?, note?}
+//  commit?, outdated? {head, target, outcome, moved}, action?, label?, note?,
+//  started?, step?, step_index?, steps? (checking: when its checks began,
+//  and the command running, 1-based, of how many), expected? (waiting and
+//  checking: how long the last check took, or that it builds from scratch),
+//  last_ms? (that last check's time)}
 //
 // state: ready      checked together at exactly these commits, and current
 //        passed     checked together, but it can't be confirmed as current, or

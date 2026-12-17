@@ -324,7 +324,7 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
                                        const QString& targetBranch, bool sandboxed) {
     const QString dir = QDir(runsDir(root)).filePath(unit + QLatin1Char('-') + QUuid::createUuid().toString(QUuid::Id128).left(12));
     QueueRunner::Candidate& run = m_queues[root].candidates[unit];
-    run = {dir, head, target, {}};
+    run = {dir, head, target, {}, {}, {}, 0, 0};
     queueCandidateState(root, unit, QStringLiteral("checking"));
     qInfo("queue %s: %s's accepted %s is checked with %s at %s in %s", qPrintable(root), qPrintable(unit),
           qPrintable(head.left(12)), qPrintable(targetBranch), qPrintable(target.left(12)), qPrintable(dir));
@@ -412,6 +412,11 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
             call.queueRoot = root;
             call.alive = [this, root, unit, dir] { return m_queues[root].candidates.value(unit).dir == dir; };
             call.launch = [this, root, unit, dir, sandboxed](std::function<void(const QJsonObject&)> answer) {
+                if (auto run = m_queues[root].candidates.find(unit); run != m_queues[root].candidates.end() && run->dir == dir) {
+                    run->started = now();
+                    run->step.clear();
+                    run->stepIndex = run->steps = 0;
+                }
                 queueCandidateState(root, unit, QStringLiteral("checking"));
                 QStringList args;
                 if (sandboxed) {
@@ -440,10 +445,20 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
                         for (qsizetype i = 0; i < binds.size(); ++i) args.insert(end + i, binds[i]);
                 }
                 initChecks();
+                // Each command as it starts: the record says which, for the
+                // card and drawer.
+                auto step = [this, root, unit, dir](const QString& name, int index, int count) {
+                    const auto run = m_queues[root].candidates.find(unit);
+                    if (run == m_queues[root].candidates.end() || run->dir != dir) return;
+                    run->step = name;
+                    run->stepIndex = index;
+                    run->steps = count;
+                    queueCandidateState(root, unit, QStringLiteral("checking"));
+                };
                 m_verify->runCandidate(dir, args, [answer](const QVariantMap& r) {
                     if (!r.value(QStringLiteral("ok")).toBool()) return answer(qFail(r.value(QStringLiteral("error")).toString()));
                     answer(qOk(verify::baselineJson(r)));
-                });
+                }, step);
             };
             call.done = [finish, commit = made.commit](const QJsonObject& resp, qint64) { finish(commit, resp); };
             gateEnter(call, dir, unit + QStringLiteral(" (merge check)"), false,
@@ -463,6 +478,14 @@ void DaemonServer::queueCandidateState(const QString& root, const QString& unit,
         } else {
             QJsonObject o{{QStringLiteral("head"), run->head}, {QStringLiteral("target"), run->target}, {QStringLiteral("state"), state}};
             if (!reason.isEmpty()) o[QStringLiteral("reason")] = reason;
+            if (state == QLatin1String("checking") && !run->started.isEmpty()) {
+                o[QStringLiteral("started")] = run->started;
+                if (run->steps > 0) {
+                    o[QStringLiteral("step")] = run->step;
+                    o[QStringLiteral("step_index")] = run->stepIndex;
+                    o[QStringLiteral("steps")] = run->steps;
+                }
+            }
             cache->candidateRuns.insert(runKey(root, unit), o);
         }
     }

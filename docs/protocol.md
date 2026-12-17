@@ -2806,7 +2806,10 @@ for "ready"), headline, reason, tone, head (the accepted commit), target, target
 (those that failed), commit? (the combined one), checked_at?, outdated? {head, target, outcome, moved ("target" |
 "accepted" | "both")} (the last check was of other commits), action? ("check" | "cancel" | "refresh" |
 "fix_conflicts"), label?,
-note?}`. `status` and `next_action` don't depend on it.
+note?, started? (checking: when its checks began, after the heavy-check wait), step?, step_index?, steps? (checking:
+the verify.toml command running, its 1-based place and how many there are), expected? (waiting and checking: "The
+last check took about 6 min.", from the last saved result's check times, or that it builds and tests from scratch),
+last_ms? (those times added up)}`. `status` and `next_action` don't depend on it.
 
 `overlap` (docs/queue.md, "Overlapping work"), on each open item of `queue_list` and on `queue_show`'s, when there's
 another open item with no `after` order to compare it with: `{with: [{id, title, state, paths: [{path, this, other

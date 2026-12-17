@@ -2090,6 +2090,7 @@ struct VerifyModel::BaselineRun {
     bool closing = false;
     std::unique_ptr<Job> job;
     BaselineDone done;
+    BaselineStep step;  // runCandidate's alone
 };
 
 bool VerifyModel::runningBaseline(const QString& dir) const { return m_baselines.contains(QDir::cleanPath(dir)); }
@@ -2144,10 +2145,10 @@ void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int t
     beginBaseline(paneId, r, commands, dir, launch, through, std::move(done));
 }
 
-void VerifyModel::runCandidate(const QString& dirIn, const QStringList& sandboxArgs, BaselineDone done) {
+void VerifyModel::runCandidate(const QString& dirIn, const QStringList& sandboxArgs, BaselineDone done, BaselineStep step) {
     const QString dir = QDir::cleanPath(dirIn);
     stopBaseline(dir, tr("a newer run of the same checks replaced it"));
-    m_candidates.insert(dir, {++m_nextRunId, sandboxArgs, std::move(done)});
+    m_candidates.insert(dir, {++m_nextRunId, sandboxArgs, std::move(done), std::move(step)});
     pollCandidate(dir, m_nextRunId, m_checkWaitMs);
 }
 
@@ -2184,11 +2185,11 @@ void VerifyModel::pollCandidate(const QString& dir, quint64 id, int msLeft) {
             return fail(tr("they can't run in a sandbox here: %1").arg(why));
         launch = Launch{bwrap, it->sandboxArgs, dir};
     }
-    const BaselineDone done = m_candidates.take(dir).done;
-    beginBaseline({}, r, r.settings.commands, dir, launch, int(r.settings.commands.size()), [this, dir, done](const QVariantMap& result) {
+    const Candidate c = m_candidates.take(dir);
+    beginBaseline({}, r, r.settings.commands, dir, launch, int(r.settings.commands.size()), [this, dir, done = c.done](const QVariantMap& result) {
         forgetRoot(dir);
         done(result);
-    });
+    }, c.step);
 }
 
 void VerifyModel::forgetRoot(const QString& dir) {
@@ -2198,7 +2199,7 @@ void VerifyModel::forgetRoot(const QString& dir) {
 
 void VerifyModel::beginBaseline(const QString& paneId, const Root& r, const QList<Command>& commands,
                                 const QString& dir, const Launch& launch, int through,
-                                BaselineDone done) {
+                                BaselineDone done, BaselineStep step) {
     auto run = std::make_shared<BaselineRun>();
     run->id = ++m_nextRunId;
     run->dir = dir;
@@ -2216,6 +2217,7 @@ void VerifyModel::beginBaseline(const QString& paneId, const Root& r, const QLis
     run->evidence.startedMs = QDateTime::currentMSecsSinceEpoch();
     for (const Command& c : std::as_const(run->commands)) run->checks << CheckResult{c.name, c.command, State::Queued, -1, 0, {}};
     run->done = std::move(done);
+    run->step = std::move(step);
     m_baselines.insert(dir, run);
     const quint64 id = run->id;
     auto* watcher = new QFutureWatcher<BaseIdentity>(this);
@@ -2297,6 +2299,7 @@ void VerifyModel::startBaselineCommand(const QString& dir) {
         QTimer::singleShot(0, this, [this, dir] { startBaselineCommand(dir); });
     };
     run->job->start(run->launch, dir, run->commands[index].command, run->env, run->timeoutSeconds, run->lockWaitSeconds);
+    if (run->step) run->step(run->commands[index].name, index + 1, int(run->commands.size()));
 }
 
 void VerifyModel::endBaseline(const QString& dir, const QVariantMap& result) {

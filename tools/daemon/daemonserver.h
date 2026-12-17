@@ -564,6 +564,12 @@ private:
             QString head;
             QString target;
             QList<std::function<void(const QJsonObject& resp)>> waiters;
+            // Once its checks start (after the heavy-check wait): when, and
+            // the command running, its 1-based place and how many there are.
+            QString started;
+            QString step;
+            int stepIndex = 0;
+            int steps = 0;
         };
         QHash<QString, Candidate> candidates;
         QSet<QString> committing;  // items whose report is being checked for uncommitted changes
