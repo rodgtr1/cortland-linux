@@ -2330,9 +2330,11 @@ private slots:
         const proof::Config none;
         for (const char* f : {"web/index.html", "a.css", "b.scss", "App.tsx", "c.jsx", "d.vue", "e.svelte",
                               "src/Main.qml", "app/views/templates/list.txt", "views/show.html.erb", "x.hbs",
-                              "site/_layouts/post.liquid", "t.jinja2"})
+                              "site/_layouts/post.liquid", "t.jinja2", "src/pages/index.astro", "docs/intro.mdx",
+                              "styles/main.sass", "theme/vars.less"})
             QVERIFY2(proof::cardFiles({f}, none) == QStringList{f}, f);
-        for (const char* f : {"README.md", "src/main.cpp", "tools/x.py", "docs/guide.md", "styles.cssx"})
+        for (const char* f : {"README.md", "src/main.cpp", "tools/x.py", "docs/guide.md", "styles.cssx", "notes.mdx.bak",
+                              "a.lessons", "CHANGELOG.md"})
             QVERIFY2(proof::cardFiles({f}, none).isEmpty(), f);
         QCOMPARE(proof::cardFiles({"README.md", "src/Main.qml", "a.cpp"}, none), QStringList{"src/Main.qml"});
 
@@ -2391,6 +2393,16 @@ private slots:
         ui.changed << "src/Main.qml";
         QCOMPARE(level(ui), Level::Card);
         QVERIFY(proof::decide(ui).why.join(" ").contains("src/Main.qml"));
+        // The newer page and style kinds count as interface; plain markdown doesn't.
+        for (const char* f : {"src/pages/index.astro", "docs/intro.mdx", "styles/main.sass", "theme/vars.less"}) {
+            proof::Signals s = docs;
+            s.changed << f;
+            QVERIFY2(level(s) == Level::Card, f);
+            QVERIFY2(proof::decide(s).why.join(" ").contains(f), f);
+        }
+        proof::Signals md;
+        md.changed = {"CHANGELOG.md", "docs/more/notes.md"};
+        QCOMPARE(level(md), Level::Line);
         proof::Signals always = docs;
         always.config.always = {"docs/**"};
         QCOMPARE(level(always), Level::Card);

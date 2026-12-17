@@ -2208,6 +2208,12 @@ QJsonObject DaemonServer::serializeHandoffState() const {
     if (!m_focusedPaneId.isEmpty()) obj[QStringLiteral("focusedPaneId")] = m_focusedPaneId;
     if (!m_lastActiveWindowToken.isEmpty()) obj[QStringLiteral("lastActiveWindowToken")] = m_lastActiveWindowToken;
     if (!m_tabLayouts.isEmpty()) obj[QStringLiteral("tabLayouts")] = tabLayoutsJson();
+    // Proof from panes that aren't task workers (a worker's travels in `tasks`).
+    if (!m_paneProofs.isEmpty()) {
+        QJsonObject proofs;
+        for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
+        obj[QStringLiteral("paneProofs")] = proofs;
+    }
     return obj;
 }
 
@@ -2250,6 +2256,17 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
             QList<QJsonObject> list;
             for (const QJsonValue& ev : it.value().toArray()) list << ev.toObject();
             if (!list.isEmpty()) m_childEvents.insert(it.key(), list);
+        }
+    }
+    if (!onlyIfEmpty && state.value(QStringLiteral("paneProofs")).isObject()) {
+        const QJsonObject proofs = state.value(QStringLiteral("paneProofs")).toObject();
+        for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it) {
+            if (it.key().isEmpty() || !it.value().isObject() || it.value().toObject().isEmpty()) continue;
+            // The old cortlandd's checks died with it: what was still running
+            // never finishes here.
+            proof::Proof p = proof::stored(it.value().toObject());
+            proof::abandonRuns(&p);
+            m_paneProofs.insert(it.key(), proof::toJson(p));
         }
     }
     if (!onlyIfEmpty && state.value(QStringLiteral("outbox")).isObject()) {

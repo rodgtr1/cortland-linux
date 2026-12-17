@@ -18770,6 +18770,64 @@ private slots:
                                  5000);
     }
 
+    // A standalone pane's proof (not a task worker's: that travels with its
+    // task) is handed over on --takeover: a window that attaches to the new
+    // cortlandd still gets it, and a check the old one had running shows as
+    // not run, never as running forever.
+    void paneProofSurvivesTakeover() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"), "[proof]\ncommand_timeout = 60\n");
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        {
+            DaemonPty lead;
+            lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+            QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("../lead.sh")}, rig.repo,
+                               {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl}, 80, 24, 0, 0));
+        }
+        auto proofs = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonObject{{QStringLiteral("attach"), false}};
+            return window.snapshot().value(QStringLiteral("proofs")).toObject();
+        };
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Kept across an upgrade", "parts": [{"asked": "button left", "proof": "tst passes", "kind": "test"},)"
+                  R"( {"asked": "still going", "kind": "command", "run": "sleep 30"}]})");
+        rig.pane = rig.leadPane;
+        rig.report("busy");
+        const QByteArray sent = tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json"));
+        QVERIFY2(sent.startsWith("Proof saved."), sent.constData());
+        QJsonObject seen = proofs();
+        QCOMPARE(seen.value(rig.leadPane).toObject().value(QStringLiteral("summary")).toString(),
+                 QStringLiteral("Kept across an upgrade"));
+        QVERIFY(proof::pending(proof::stored(seen.value(rig.leadPane).toObject()).parts.value(1)));
+
+        QVERIFY(takeOver(rig));
+        seen = proofs();
+        QVERIFY2(!seen.contains(QStringLiteral("attach")), "no window could attach after the takeover");
+        const proof::Proof kept = proof::stored(seen.value(rig.leadPane).toObject());
+        QCOMPARE(kept.summary, QStringLiteral("Kept across an upgrade"));
+        QCOMPARE(kept.parts.size(), 2);
+        QCOMPARE(kept.parts[0].asked, QStringLiteral("button left"));
+        // The old cortlandd's sleep died with it: not run, not still running.
+        QVERIFY(!proof::pending(kept.parts[1]));
+        QCOMPARE(kept.parts[1].ran.state, QStringLiteral("error"));
+
+        // The next turn still clears it, as before the takeover.
+        rig.report("done");
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT((seen = proofs(), !seen.contains(QStringLiteral("attach")) && !seen.contains(rig.leadPane)),
+                                 5000);
+    }
+
     // What a lead reads before it accepts (protocol, "Proof for the lead"):
     // `task status` gives the worker's current proof, judged as the card
     // judges it, against the person's checklist. A failed attempt shows as
