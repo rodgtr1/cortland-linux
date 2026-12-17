@@ -80,6 +80,7 @@
 #include "terminalcore.h"
 #include "theme.h"
 #include "translator.h"
+#include "gitpanelmodel.h"
 #include "worktrees.h"
 #include "integrations.h"
 #include "singleinstance.h"
@@ -3986,6 +3987,85 @@ private slots:
         QQmlExpression okEnabled(qmlContext(dialog), dialog, "standardButton(0x00000400).enabled");
         QCOMPARE(okEnabled.evaluate().toBool(), true);
         QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+    }
+
+    // A repository nested in a sandboxed pane's workspace: the Changes panel
+    // says why it isn't shown, in place of "isn't in a git repository".
+    void changesPanelSaysWhyANestedRepoIsntShown() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (t == QtDebugMsg || t == QtInfoMsg || !msg.contains(QLatin1String(".qml:"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString repo = base + "/proj", nested = repo + "/vendor/lib";
+        auto git = [&](const QString& in, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(in);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        QVERIFY(QDir().mkpath(nested));
+        QVERIFY(git(repo, {"init", "-q", "-b", "main"}));
+        QVERIFY(git(nested, {"init", "-q", "-b", "main"}));
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQmlPropertyMap config, remote, stub;
+        config.insert("fontFamily", QString());
+        config.insert("sidebarTextScale", 1.0);
+        config.insert("padding", 8);
+        remote.insert("isRemote", false);
+        remote.insert("fsSupported", true);
+        WorktreeModel worktrees;
+        GitPanelModel gitModel;
+        const QStringList sandboxRoots{repo};
+        gitModel.setSandboxRoots([&] { return sandboxRoots; });
+        worktrees.setSandboxRoots([&] { return sandboxRoots; });
+        QQuickView window;
+        for (const char* name : {"automation", "approvals", "fileTree", "searchModel", "changesSelection", "prModel",
+                                 "verifyModel", "paletteHelper", "queueEvents"})
+            window.rootContext()->setContextProperty(name, &stub);
+        window.rootContext()->setContextProperty("gitModel", &gitModel);
+        window.rootContext()->setContextProperty("worktreeModel", &worktrees);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("remoteHelper", &remote);
+        const QUrl url("qrc:/ChangesPanelRefusalHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\n"
+                   "Item { id: win; width: 420; height: 240\n"
+                   "  function paneStatesInside(path) { return [] }\n"
+                   "  function showPanel(id) {}\n"
+                   "  ChangesPanel { id: panel; objectName: \"panel\"; anchors.fill: parent; shown: true }\n"
+                   "}",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(420, 240);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        gitModel.setDirectory(nested);
+        worktrees.refresh(nested);
+        QTRY_VERIFY_WITH_TIMEOUT(!gitModel.refusal().isEmpty(), 10000);
+        QCOMPARE(gitModel.repositoryRoot(), QString());
+        auto shownText = [&](const QString& text) {
+            for (QQuickItem* item : root->findChildren<QQuickItem*>())
+                if (item->isVisible() && item->property("text").toString() == text) return true;
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(shownText(gitModel.refusal()), 5000);
+        QVERIFY(gitModel.refusal().contains(nested));
+        QVERIFY(!shownText(QStringLiteral("The focused pane isn't in a git repository.")));
+        if (const QString shots = qEnvironmentVariable("CORTLAND_CHANGES_SHOT_DIR"); !shots.isEmpty()) {
+            QDir().mkpath(shots);
+            QVERIFY(window.grabWindow().save(shots + "/changes-panel-nested-repo-refused.png"));
+        }
     }
 
     void taskStatusCarriesEachWorkersProof() {

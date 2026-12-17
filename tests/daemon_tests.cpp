@@ -9913,6 +9913,53 @@ private slots:
         QVERIFY(it.commitNote.isEmpty());
     }
 
+    // A worker's worktree holds a nested repository, committed as a gitlink,
+    // whose own config names an fsmonitor and a clean filter, and a file in it
+    // git has to look at again. The look at a report for uncommitted changes
+    // (git status, out here) runs neither: it never goes into the nested
+    // repository, whose config a sandboxed worker could have written.
+    void queueStatusRunsNothingFromANestedRepo() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("repo/.git/info/exclude"), ".cortland/\n");
+        r.q.rig.write(QStringLiteral("fsmonitor.sh"), "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran-fsmonitor\"\n");
+        r.q.rig.write(QStringLiteral("clean.sh"), "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran-clean\"\ncat\n");
+        for (const char* name : {"fsmonitor.sh", "clean.sh"})
+            QFile::setPermissions(r.q.rig.dir.filePath(QString::fromLatin1(name)),
+                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      r.inWorktree() +
+                          "id='-c user.name=t -c user.email=t@t'\n"
+                          "mkdir nested && cd nested && git init -q && echo one > f.txt && echo '* filter=evil' > .gitattributes\n"
+                          "git add -A && git $id commit -qm nested && cd ..\n"
+                          "git add nested 2>/dev/null && git $id commit -qm 'a nested repository'\n"
+                          // Armed only now, so the worker's own git above ran neither.
+                          "git -C nested config core.fsmonitor \"$d/fsmonitor.sh\"\n"
+                          "git -C nested config filter.evil.clean \"$d/clean.sh\"\n"
+                          // Same size, a new time: git has to read it again, through the filter.
+                          "touch -d \"@$(( $(date +%s) + 3600 ))\" nested/f.txt\n"
+                          "\"$CTL\" report 'done' >/dev/null 2>&1\nsleep 60\n");
+        r.add(QStringLiteral("qnest"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qnest"))->state == queue::State::Review, 30000);
+        const queue::Item it = *r.item(QStringLiteral("qnest"));
+        QCOMPARE(it.commitRounds, 0);
+        QVERIFY(it.uncommitted.isEmpty());
+        QCOMPARE(r.checksRun(), 1);
+        QVERIFY(!QFile::exists(r.q.rig.dir.filePath(QStringLiteral("ran-fsmonitor"))));
+        QVERIFY(!QFile::exists(r.q.rig.dir.filePath(QStringLiteral("ran-clean"))));
+
+        // The worktree was armed: a plain git status there runs both.
+        QProcess p;
+        p.setWorkingDirectory(it.worktree);
+        p.start(QStringLiteral("git"), {QStringLiteral("status"), QStringLiteral("--porcelain")});
+        QVERIFY(p.waitForFinished(30000));
+        QVERIFY(QFile::exists(r.q.rig.dir.filePath(QStringLiteral("ran-fsmonitor"))));
+        QVERIFY(QFile::exists(r.q.rig.dir.filePath(QStringLiteral("ran-clean"))));
+    }
+
     // After two rounds sent back for uncommitted changes, the checks run
     // anyway: the leftover is recorded on the item, for the drawer, and named
     // in the reviewer's brief. Retry clears both.

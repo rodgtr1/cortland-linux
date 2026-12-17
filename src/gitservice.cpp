@@ -16,7 +16,10 @@ namespace {
 // Pins the patch format splitDiffByFile and gitdiff::parse read, whatever the
 // user's config says (diff.noprefix, diff.mnemonicPrefix, color.ui=always),
 // and keeps a repository's external diff or textconv driver from running.
-const QStringList kPatchFlags{"--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"};
+// --ignore-submodules=dirty: a nested repository's work tree is never
+// looked at, so its config (a clean filter) never runs from here.
+const QStringList kPatchFlags{"--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--src-prefix=a/",
+                              "--dst-prefix=b/"};
 // --name-status prints no a/ b/ headers, so only color and drivers matter.
 const QStringList kNameStatusFlags{"--no-color", "--no-ext-diff"};
 
@@ -509,8 +512,11 @@ bool Service::hasHead(const QString& root) const {
 Result<QList<StatusEntry>> Service::status(const QString& root) const {
     // --untracked-files=all lists each untracked file instead of collapsing a
     // new directory into one "?? dir/" entry (nested repositories still come
-    // back as one entry; git will not recurse into them).
-    const QStringList args{"status", "--porcelain", "--untracked-files=all"};
+    // back as one entry; git will not recurse into them). A nested
+    // repository committed as a gitlink is not recursed into either: only a
+    // changed commit shows, so its config (a clean filter, an fsmonitor a
+    // sandboxed pane wrote) never runs out here.
+    const QStringList args{"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"};
     const ProcessResult r = exec(root, args, kDefaultTimeoutMs, false);
     // A non-zero exit (not a repository, a deleted root) must not read as a
     // clean tree.

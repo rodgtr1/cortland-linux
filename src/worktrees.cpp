@@ -46,7 +46,9 @@ Git git(const QString& directory, const QStringList& args, int timeoutMs = 30 * 
     env.insert("GIT_TERMINAL_PROMPT", "0");
     p.setProcessEnvironment(env);
     // core.fsmonitor names a program git runs: never one a repository's
-    // config (written from inside a sandboxed pane, say) chose.
+    // config (written from inside a sandboxed pane, say) chose. For the same
+    // reason each status here passes --ignore-submodules=dirty: a nested
+    // repository's clean filter or fsmonitor never runs from it.
     p.start("git", QStringList{"-c", "color.ui=never", "-c", "core.fsmonitor=false"} + args);
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
@@ -91,6 +93,21 @@ QString trimmedOr(const QString& s, const QString& fallback) {
 }
 
 } // namespace
+
+QString sandboxWorkspaceHolding(const QString& root, const QStringList& sandboxRoots) {
+    if (root.isEmpty()) return {};
+    auto canonical = [](const QString& path) {
+        const QString c = QFileInfo(path).canonicalFilePath();
+        return QDir::cleanPath(c.isEmpty() ? path : c);
+    };
+    const QString r = canonical(root);
+    for (const QString& s : sandboxRoots) {
+        if (s.isEmpty()) continue;
+        const QString w = canonical(s);
+        if (w != r && r.startsWith(w.endsWith('/') ? w : w + '/')) return w;
+    }
+    return {};
+}
 
 QString repositoryRoot(const QString& directory) {
     if (directory.isEmpty()) return {};
@@ -269,7 +286,7 @@ QString primaryBranch(const QString& directory) {
 }
 
 QStringList uncommittedFiles(const QString& path, int limit) {
-    const Git g = git(path, {"status", "--porcelain", "--untracked-files=all"}, 15000);
+    const Git g = git(path, {"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"}, 15000);
     QStringList out;
     if (!g.ok) return out;
     for (const QString& line : g.out.split('\n', Qt::SkipEmptyParts)) {
@@ -341,12 +358,12 @@ Result<QString> merge(const QString& branch, const QString& directory, int waitM
 }
 
 bool isDirty(const QString& path) {
-    const Git g = git(path, {"status", "--porcelain"}, 60000);
+    const Git g = git(path, {"status", "--porcelain", "--ignore-submodules=dirty"}, 60000);
     return !g.ok || !g.out.trimmed().isEmpty();
 }
 
 std::optional<StatusSummary> statusSummary(const QString& path) {
-    const Git g = git(path, {"status", "--porcelain"}, 60000);
+    const Git g = git(path, {"status", "--porcelain", "--ignore-submodules=dirty"}, 60000);
     if (!g.ok) return std::nullopt;
     StatusSummary s;
     static const QStringList conflictCodes{"DD", "AU", "UD", "UA", "DU", "AA", "UU"};
@@ -471,16 +488,18 @@ void WorktreeModel::refresh(const QString& directory) {
     }
 #endif
     const QString dir = m_directory;
+    const QStringList sandboxRoots = m_sandboxRoots ? m_sandboxRoots() : QStringList();
     const int generation = ++m_refreshGeneration;
     struct Listing {
         QString root;
         QVariantList items;
     };
     runInBackground(
-        [dir] {
+        [dir, sandboxRoots] {
             Listing l;
             l.root = worktree::repositoryRoot(dir);
             if (l.root.isEmpty()) return l;
+            if (!worktree::sandboxWorkspaceHolding(l.root, sandboxRoots).isEmpty()) return Listing{};
             const auto r = worktree::list(dir);
             const QList<worktree::Info> infos = r.value.value_or(QList<worktree::Info>{});
             QString primaryBranch;

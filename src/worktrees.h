@@ -5,6 +5,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
+#include <functional>
 #include <optional>
 
 // Git worktrees for parallel agents (docs/protocol.md §3.12, §3.21–3.23).
@@ -34,6 +35,13 @@ inline const QString kNotARepository =
     QStringLiteral("Not a git repository — worktree commands need a directory inside one");
 
 QString repositoryRoot(const QString& directory);
+// The workspace among `sandboxRoots` (those sandboxed panes can write) that
+// holds the repository at `root` without being it, or empty. Such a nested
+// repository's .git (config, hooks) is the sandbox's to write, so no git runs
+// in it from out here: a clean filter or hook it chose would run unsandboxed.
+// The workspace itself is the sandbox's to protect (its git config is mounted
+// read-only), and a gitlink to the nested one is never recursed into.
+QString sandboxWorkspaceHolding(const QString& root, const QStringList& sandboxRoots);
 // The main checkout of the repository holding `directory`, a worktree's too
 // (canonical), or empty.
 QString mainCheckout(const QString& directory);
@@ -114,6 +122,9 @@ public:
 
     QString repositoryRoot() const { return m_root; }
     QVariantList worktrees() const { return m_items; }
+    // The workspaces sandboxed panes can write, asked at each refresh: a
+    // repository nested in one is never listed (worktree::sandboxWorkspaceHolding).
+    void setSandboxRoots(std::function<QStringList()> roots) { m_sandboxRoots = std::move(roots); }
     bool busy() const { return m_busy > 0; }
     QString message() const { return m_message; }
     QString messageDetail() const { return m_messageDetail; }
@@ -171,6 +182,7 @@ private:
 
     QString m_directory;
     QString m_root;
+    std::function<QStringList()> m_sandboxRoots;
     QVariantList m_items;
     int m_busy = 0;
     int m_refreshGeneration = 0;
