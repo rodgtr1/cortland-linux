@@ -170,7 +170,7 @@ public:
     // items are all done or dropped, or a loose item done or dropped) once
     // every item of it finished more than this many days ago, with its
     // reports and evidence; never a branch. 0 keeps them forever.
-    int queueRetainDays() const { return qBound(0, int(num("queue", "retain_days", 90)), 36500); }
+    int queueRetainDays() const { return qBound(0, int(num("queue", "retain_days", 14)), 36500); }
     // [queue] auto_resume: times a running item's gone worker (its pane
     // closed, Cortland restarted) is resumed in its conversation by itself
     // each run before the item goes to review instead; 0 turns it off.

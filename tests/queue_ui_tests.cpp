@@ -47,6 +47,8 @@ public:
     QString root;
     QHash<QString, QString> state;    // item → its state, where it isn't "draft"
     QHash<QString, QJsonObject> integ;  // unit → what its integration view says over "not_published"
+    QHash<QString, QJsonObject> ready;  // unit → what its card says over the plain one
+    QHash<QString, QString> baseCommit;  // item → the commit it was branched from
     QStringList units{"sone1"};       // the stacks with a card
     // A loose item and its fixes, its card and view as cortlandd makes them
     // (looseReady, integration), and origin's head of its PR #83.
@@ -83,6 +85,7 @@ private:
     QJsonObject item(const QString& id, const QString& stack) const {
         QJsonObject o{{"id", id}, {"title", "Item " + id}, {"state", state.value(id, "draft")}};
         if (!stack.isEmpty()) o["stack"] = stack;
+        if (baseCommit.contains(id)) o["base_commit"] = baseCommit[id];
         return o;
     }
     QJsonObject looseView() const {
@@ -121,8 +124,10 @@ private:
                           {"base", QJsonObject{{"onto", "main"}}}, {"evidence", QJsonObject{{"age_secs", ++m_age}}}};
             const QJsonObject more = integ.value(u);
             for (auto i = more.begin(); i != more.end(); ++i) v[i.key()] = i.value();
-            stacks << QJsonObject{{"id", u}, {"title", "Stack " + u}, {"items", QJsonArray{q}}, {"integration", v},
-                                  {"ready", QJsonObject{{"branch", "queue/" + q}, {"base", "main"}, {"exists", true}}}};
+            QJsonObject card{{"branch", "queue/" + q}, {"base", "main"}, {"exists", true}};
+            const QJsonObject says = ready.value(u);
+            for (auto i = says.begin(); i != says.end(); ++i) card[i.key()] = i.value();
+            stacks << QJsonObject{{"id", u}, {"title", "Stack " + u}, {"items", QJsonArray{q}}, {"integration", v}, {"ready", card}};
         }
         for (const queue::Item& it : std::as_const(loose)) items << queue::toJson(it);
         if (!loose.isEmpty()) {
@@ -200,7 +205,7 @@ struct Panel {
         config.insert("sidebarTextScale", 1.0);
         config.insert("queueEnabled", true);
         config.insert("queueMaxRunning", 2);
-        config.insert("queueRetainDays", 90);
+        config.insert("queueRetainDays", 14);
         window.rootContext()->setContextProperty("appTheme", &theme);
         window.rootContext()->setContextProperty("config", &config);
         window.rootContext()->setContextProperty("desktop", &desktop);
@@ -787,6 +792,7 @@ private slots:
             QVERIFY(line && line->isVisible());
             QVERIFY(line->property("text").toString().contains(f.trial.files[i].toObject()["path"].toString()));
         }
+        QVERIFY(!p.find("queueMergeAction:sone1", drawer)->isVisible());  // read only: no new fix item
         p.shot(QString("conflict-drawer-%1").arg(width));
         QMetaObject::invokeMethod(p.view, "closeDrawer");
         QTest::qWait(350);
@@ -814,6 +820,126 @@ private slots:
         QCOMPARE(p.text("queueMergeAction:sone1"), QString("Fix conflicts"));
         p.tap("queueMergeAction:sone1");
         QTRY_COMPARE(p.daemon.count("queue_fix_conflicts"), 3);
+    }
+
+    // Ready for a PR and merging cleanly, with all of its target in it: the
+    // card says so once and leaves the check to the drawer. It's on the card
+    // once there's something to act on, or Cortland can't tell; and however
+    // long the target's name, its button stays inside the card.
+    void mergeShowsOnTheCardOnlyWhenItMatters_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1300;
+        QTest::newRow("sidebar") << 360;
+    }
+    void mergeShowsOnTheCardOnlyWhenItMatters() {
+        QFETCH(int, width);
+        const QString longName = "queue/qzcb3-chain-new-fix-items-onto-the-latest-accepted-fix";
+        QCOMPARE(longName.size(), 60);
+        const QString at(40, 'a'), later(40, 'b');
+        Panel p;
+        // The card for work branched from `at`, aimed at `onto`, which is at
+        // `target` now; `behind` as cortlandd counts it from the default branch.
+        auto set = [&](const QString& onto, const QString& target, int behind, auto change) {
+            queue::CandidateFacts f;
+            f.branch = "queue/qone1";
+            f.head = f.branchTip = "f00dfeed";
+            f.targetBranch = onto;
+            f.target = target;
+            f.targetHere = f.fresh = f.trial.ok = f.trial.clean = true;
+            change(f);
+            p.daemon.integ["sone1"] = {{"candidate", queue::candidateView(f)}, {"base", QJsonObject{{"onto", onto}}},
+                                       {"reason", "queue/qone1 (accepted f00dfee) isn't on a PR yet: Open PR publishes it onto " + onto}};
+            p.daemon.ready["sone1"] = {{"base", onto}, {"pr_base", onto}, {"behind", behind}, {"diff", "+120 −14"},
+                                       {"behind_text", QString("behind main by %1").arg(behind)},
+                                       {"phases", QJsonArray{QJsonObject{{"id", "qone1"}, {"label", "1 · tokens"}, {"accepted_by", "you"}}}}};
+        };
+        auto refresh = [&] {
+            const int lists = p.daemon.listsShown;
+            p.daemon.changed();
+            QTRY_VERIFY(p.daemon.listsShown > lists);
+            p.settle();
+        };
+        auto same = [](queue::CandidateFacts&) {};
+        auto last = [&](const char* outcome) {
+            return [outcome](queue::CandidateFacts& f) {
+                f.last = {{"head", f.head}, {"target", f.target}, {"outcome", outcome}, {"why", "tests didn't pass"}, {"at", "2026-12-16T10:00:00Z"},
+                          {"checks", QJsonArray{QJsonObject{{"name", "tests"}, {"state", "failed"}, {"reason", "2 failed"}}}}};
+            };
+        };
+        p.daemon.baseCommit["qone1"] = at;
+        set("main", at, 0, same);
+        p.open(width);
+
+        // Nothing moved: no check on the card, and where it stands said once.
+        QVERIFY(p.shown("queueStackNext:sone1") && p.enabled("queueStackPr:sone1"));
+        QVERIFY(!p.shown("queueMerge:sone1") && !p.shown("queueMergeAction:sone1"));
+        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("Not on a PR yet · onto main"));
+        QCOMPARE(p.text("queueNeedsMeta:sone1"), QString("1 phase accepted"));
+        QCOMPARE(p.text("queueStackBase:sone1"), QString("behind main by 0 · +120 −14"));
+        QVERIFY(!p.shown("queueNextWhy:sone1"));
+        p.shot(QString("merge-current-card-%1").arg(width));
+        // The drawer (under Past runs, as it's all accepted) has it all, with
+        // its button.
+        QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
+        QTRY_VERIFY(p.shown("queueDrawerIntegration"));
+        QTest::qWait(350);
+        QQuickItem* drawer = p.find("queueDrawer");
+        for (const char* name : {"queueMergeHeadline:sone1", "queueMergeAction:sone1", "queueNextWhy:sone1"}) {
+            QQuickItem* i = p.find(name, drawer);
+            QVERIFY2(i && i->isVisible(), name);
+        }
+        QCOMPARE(p.find("queueMergeAction:sone1", drawer)->property("text").toString(), QString("Check with main"));
+        p.shot(QString("merge-current-drawer-%1").arg(width));
+        QVERIFY(QMetaObject::invokeMethod(p.find("queueMergeAction:sone1", drawer), "clicked"));
+        QTRY_COMPARE(p.daemon.count("queue_merge_check", "sone1"), 1);
+        p.daemon.ok(0);
+        QMetaObject::invokeMethod(p.view, "closeDrawer");
+        QTest::qWait(350);
+
+        // Passed, or being checked: as little to do.
+        set("main", at, 0, last("passed"));
+        refresh();
+        QVERIFY(!p.shown("queueMerge:sone1"));
+
+        // Conflicts, failed checks and checks that couldn't finish show.
+        set("main", at, 0, [](queue::CandidateFacts& f) {
+            f.trial.clean = false;
+            f.trial.files = {QJsonObject{{"path", "src/QueueView.qml"}, {"kind", "contents"}, {"why", "both changed the same lines"}}};
+        });
+        refresh();
+        QCOMPARE(p.text("queueMergeHeadline:sone1"), QString("Conflict with main · 1 file"));
+        QCOMPARE(p.text("queueStackPr:sone1"), QString("Fix conflicts"));
+        for (const char* outcome : {"failed", "error"}) {
+            set("main", at, 0, last(outcome));
+            refresh();
+            QVERIFY(p.shown("queueMergeHeadline:sone1"));
+            QCOMPARE(p.text("queueMergeAction:sone1"), QString("Check again"));
+        }
+
+        // The target moved: by cortlandd's count, or on origin alone while
+        // this repository's own main still says 0.
+        set("main", later, 3, same);
+        refresh();
+        QCOMPARE(p.text("queueMergeAction:sone1"), QString("Check with main"));
+        QCOMPARE(p.text("queueStackBase:sone1"), QString("behind main by 3 · +120 −14"));
+        p.shot(QString("merge-moved-card-%1").arg(width));
+        set("main", later, 0, same);
+        refresh();
+        QCOMPARE(p.text("queueMergeAction:sone1"), QString("Check with main"));
+
+        // Onto another branch, behind main says nothing about it.
+        set(longName, at, 3, same);
+        refresh();
+        QVERIFY(p.shown("queueStackNext:sone1") && !p.shown("queueMerge:sone1"));
+        set(longName, later, 0, same);
+        refresh();
+        QCOMPARE(p.text("queueMergeAction:sone1"), "Check with " + longName);
+        QQuickItem* button = p.find("queueMergeAction:sone1");
+        QQuickItem* card = p.find("queueStackNext:sone1");
+        QVERIFY(button->width() > 0);
+        QVERIFY2(button->mapToItem(card, QPointF(button->width(), 0)).x() <= card->width() + 0.5,
+                 qPrintable(QString("%1 wide in %2").arg(button->width()).arg(card->width())));
+        p.shot(QString("merge-long-name-%1").arg(width));
     }
 
     // Open PR that can't: disabled, and why, where it is.

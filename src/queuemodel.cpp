@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJSEngine>
 #include <QJsonDocument>
 #include <QLocalSocket>
@@ -29,6 +30,23 @@ constexpr int kMaxHoldMs = 5000;
 
 QJsonObject failed(const QString& error) {
     return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}};
+}
+
+// Whether a ready card's accepted work has everything its target has: the
+// target's commit is one an item of it was branched from. `ready.behind`
+// alone can't say so: it counts from this repository's own default branch,
+// which may lag origin's and isn't every card's target. False when not known.
+bool atTarget(const QJsonObject& card, const QHash<QString, QString>& baseCommits, const QString& defaultBranch) {
+    const QJsonObject merge = card[QStringLiteral("next")][QStringLiteral("merge")].toObject();
+    const QJsonObject ready = card[QStringLiteral("ready")].toObject();
+    const QString target = merge[QStringLiteral("target")].toString();
+    if (target.isEmpty()) return false;
+    if (merge[QStringLiteral("target_branch")].toString() == defaultBranch && ready[QStringLiteral("behind")].toInt() > 0)
+        return false;
+    for (const char* kind : {"phases", "fixes"})
+        for (const QJsonValue& v : ready[QLatin1String(kind)].toArray())
+            if (baseCommits.value(v[QStringLiteral("id")].toString()) == target) return true;
+    return false;
 }
 }  // namespace
 
@@ -361,9 +379,20 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status) {
 
 void QueueModel::reshape() {
     const QString worker = m_status.value(QStringLiteral("default_worker")).toString();
-    const QJsonObject v = queue::panelView(m_items, m_stacks, QDateTime::currentMSecsSinceEpoch(), worker,
-                                           m_status.value(QStringLiteral("running"), true).toBool(),
-                                           m_status.value(QStringLiteral("gh"), true).toBool());
+    QJsonObject v = queue::panelView(m_items, m_stacks, QDateTime::currentMSecsSinceEpoch(), worker,
+                                     m_status.value(QStringLiteral("running"), true).toBool(),
+                                     m_status.value(QStringLiteral("gh"), true).toBool());
+    QHash<QString, QString> baseCommits;
+    for (const QJsonValue& i : std::as_const(m_items))
+        baseCommits.insert(i[QStringLiteral("id")].toString(), i[QStringLiteral("base_commit")].toString());
+    QJsonArray needs = v.value(QStringLiteral("needs")).toArray();
+    for (QJsonValueRef n : needs) {
+        QJsonObject card = n.toObject();
+        if (!atTarget(card, baseCommits, m_defaultBranch)) continue;
+        card[QStringLiteral("at_target")] = true;
+        n = card;
+    }
+    v[QStringLiteral("needs")] = needs;
     m_view = v.toVariantMap();
     setAttention(m_error.isEmpty() ? attentionOf(v.value(QStringLiteral("counts")).toObject(), m_proposals.size()) : 0);
     const bool running = v.value(QStringLiteral("counts")).toObject().value(QStringLiteral("running")).toInt() > 0;

@@ -1770,7 +1770,11 @@ Rectangle {
                                     objectName: "queueNeedsMeta:" + card.n.id
                                     width: parent.width
                                     visible: text.length > 0
-                                    text: card.n.meta || ""
+                                    // Less the headline it ends with: QueueNext has that
+                                    // below, in its colour.
+                                    readonly property string told: card.n.next ? " · " + card.n.next.headline : ""
+                                    readonly property string meta: card.n.meta || ""
+                                    text: told && meta.endsWith(told) ? meta.slice(0, -told.length) : meta
                                     color: view.cSub
                                     wrapMode: Text.WordWrap
                                     maximumLineCount: 3
@@ -1839,7 +1843,12 @@ Rectangle {
                                         objectName: "queueStackBase:" + card.n.id
                                         width: parent.width
                                         wrapMode: Text.WordWrap
-                                        text: [qsTr("onto %1").arg(parent.r.pr_base || parent.r.base || qm.defaultBranch), parent.r.behind_text || "",
+                                        readonly property string onto: parent.r.pr_base || parent.r.base || qm.defaultBranch
+                                        // "Not on a PR yet · onto …" below says it.
+                                        readonly property bool told: !!card.n.next && card.n.next.status === "not_published"
+                                                                     && card.n.next.onto === onto
+                                        visible: text.length > 0
+                                        text: [told ? "" : qsTr("onto %1").arg(onto), parent.r.behind_text || "",
                                                parent.r.diff || ""].filter(x => x).join(" · ")
                                         color: view.cSub
                                         font.pixelSize: view.px(12)
@@ -1891,6 +1900,7 @@ Rectangle {
                                         unit: card.n.id
                                         next: card.n.next || null
                                         card: true
+                                        atTarget: !!card.n.at_target
                                         brief: view.narrow
                                     }
                                     // Each phase's sign-off, and the fixes. In the

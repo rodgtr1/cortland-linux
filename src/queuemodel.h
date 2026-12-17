@@ -59,7 +59,8 @@ class QueueModel : public QObject {
     Q_PROPERTY(QString root READ root NOTIFY changed)
     Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
     Q_PROPERTY(QString defaultBranch READ defaultBranch NOTIFY changed)
-    // queue::panelView: needs, tracks, loose, units, counts.
+    // queue::panelView: needs, tracks, loose, units, counts. A ready card also
+    // has `at_target` once its work is known to have all of its PR's target.
     Q_PROPERTY(QVariantMap view READ view NOTIFY changed)
     // queue_status: running, busy, max_running, has_checks, why, default_worker.
     Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
