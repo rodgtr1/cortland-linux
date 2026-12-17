@@ -1,6 +1,7 @@
 #include "daemonserver.h"
 #include "daemonqueue_p.h"
 #include "proof.h"
+#include "keptproof.h"
 
 #include "riskalarm.h"
 
@@ -748,6 +749,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     }
     caps.append(QStringLiteral("headless_checks"));
     caps.append(QStringLiteral("risk_alarm"));
+    caps.append(QStringLiteral("kept_proofs"));
     if (!caps.isEmpty()) {
         ack[QStringLiteral("capabilities")] = caps;
     }
@@ -1115,6 +1117,8 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
     QJsonObject proofs;
     for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
     snap[QStringLiteral("proofs")] = proofs;
+    // Finished proof of panes that have closed, until dismissed (keptproof.h).
+    snap[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
     return snap;
 }
 

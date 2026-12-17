@@ -116,6 +116,11 @@ class ProofCard : public QObject {
     // The row is gone or its proof was dropped (a new turn began): what's
     // shown is the last proof, and the actions are off.
     Q_PROPERTY(bool stale READ stale NOTIFY changed)
+    // Kept proof (keptproof.h): the agent's pane has closed and this is the
+    // proof it left, until dismissed (`keptId`). Send it back and Try it
+    // are off; Merge it merges a worktree's branch, accepting nothing.
+    Q_PROPERTY(bool closed READ closed NOTIFY changed)
+    Q_PROPERTY(QString keptId READ keptId NOTIFY changed)
     Q_PROPERTY(QString title READ title NOTIFY changed)
     Q_PROPERTY(QString agent READ agent NOTIFY changed)
     Q_PROPERTY(QString summary READ summary NOTIFY changed)
@@ -172,6 +177,8 @@ public:
     QString paneId() const { return m_paneId; }
     bool shown() const { return !m_paneId.isEmpty(); }
     bool stale() const { return m_stale; }
+    bool closed() const { return !m_keptId.isEmpty(); }
+    QString keptId() const { return m_keptId; }
     QString title() const { return m_title; }
     QString agent() const { return m_agent; }
     QString summary() const { return m_proof.summary; }
@@ -189,7 +196,7 @@ public:
     proofcard::MergeWay mergeWayValue() const { return m_way; }
     QString mergeLabel() const;
     QString mergeHint() const;
-    bool canSendBack() const { return !m_stale && !m_busy; }
+    bool canSendBack() const { return !m_stale && !m_busy && !closed(); }
     bool busy() const { return m_busy; }
     QString message() const { return m_message; }
     QString messageKind() const { return m_messageKind; }
@@ -244,6 +251,7 @@ private:
     QString m_root;
     QString m_branch;
     QString m_worker;      // the task's worker id, empty for a plain pane
+    QString m_keptId;      // a kept proof's id, empty for an open pane's
     proofcard::MergeWay m_way = proofcard::MergeWay::None;
     bool m_busy = false;
     bool m_awaitingMerge = false;

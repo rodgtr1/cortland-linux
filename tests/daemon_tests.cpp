@@ -41,6 +41,7 @@
 #include "daemoncontrolclient.h"
 #include "daemonprotocol.h"
 #include "proof.h"
+#include "keptproof.h"
 #include "proofsite.h"
 #include <QScopeGuard>
 #include <QStandardPaths>
@@ -18826,6 +18827,107 @@ private slots:
         rig.report("busy");
         QTRY_VERIFY_WITH_TIMEOUT((seen = proofs(), !seen.contains(QStringLiteral("attach")) && !seen.contains(rig.leadPane)),
                                  5000);
+    }
+
+    // Kept proof (keptproof.h), start to finish in cortlandd: a worker sends
+    // proof and reports, its lead accepts it and closes its pane, and the
+    // proof is still there for a window (its snapshot's keptProofs), through
+    // the task being done and a takeover, until you dismiss it. A worker that
+    // sent none and changed no interface file leaves nothing.
+    void keptProofOutlivesItsWorkersPane() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        auto kept = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonArray{QStringLiteral("no attach")};
+            return window.snapshot().value(QStringLiteral("keptProofs")).toArray();
+        };
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Moved the button", "parts": [{"asked": "button left", "proof": "tst passes", "kind": "test"}]})");
+
+        // w1 changes an interface file, sends proof and reports.
+        rig.pane = w[0];
+        int before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/Main.qml"), "Item {}\n");
+        QVERIFY(tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved with task"));
+        tell(rig, "w1", ctl + QStringLiteral(" report 'Moved it'"));
+        rig.report("done");
+        // w2 changes docs only and reports with no proof.
+        rig.pane = w[1];
+        before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/README.md"), "docs\n");
+        tell(rig, "w2", ctl + QStringLiteral(" report 'Wrote the docs'"));
+        rig.report("done");
+        // Once Cortland has looked at what each changed (the task file says).
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        const auto changedKnown = [&](int i) {
+            const QByteArray md = rig.read(file);
+            const int at = md.indexOf("<!-- cortland-task:");
+            if (at < 0) return false;
+            const int end = md.indexOf(" -->", at);
+            const QByteArray raw = md.mid(at + 19, end - at - 19).replace("--\\u003e", "-->");
+            return QJsonDocument::fromJson(raw).object().value(QStringLiteral("workers")).toArray().at(i).toObject()
+                .contains(QStringLiteral("changed"));
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(changedKnown(0) && changedKnown(1), 10000);
+        QCOMPARE(kept(), QJsonArray());
+
+        // The lead accepts w1 and closes both panes, seconds after.
+        for (const QString& pane : {w[0], w[1]}) {
+            const QJsonObject accepted =
+                rig.ipc({{QStringLiteral("action"), QStringLiteral("task_accept")}, {QStringLiteral("pane_id"), pane}});
+            QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(), QJsonDocument(accepted).toJson().constData());
+            const QJsonObject closed = rig.ipc({{QStringLiteral("action"), QStringLiteral("task_close")},
+                                                {QStringLiteral("pane_id"), pane}, {QStringLiteral("force"), true}});
+            QVERIFY2(closed.value(QStringLiteral("ok")).toBool(), QJsonDocument(closed).toJson().constData());
+        }
+        QJsonArray seen;
+        QTRY_COMPARE_WITH_TIMEOUT((seen = kept()).size(), 1, 10000);
+        QJsonObject e = seen.first().toObject();
+        QCOMPARE(e.value(QStringLiteral("paneId")).toString(), w[0]);
+        QCOMPARE(e.value(QStringLiteral("worker")).toString(), task + QStringLiteral(".1"));
+        QCOMPARE(e.value(QStringLiteral("task")).toString(), task);
+        QCOMPARE(e.value(QStringLiteral("role")).toString(), QStringLiteral("w1"));
+        QCOMPARE(e.value(QStringLiteral("report")).toString(), QStringLiteral("Moved it"));
+        QVERIFY(e.value(QStringLiteral("changed")).toArray().contains(QStringLiteral("Main.qml")));
+        QCOMPARE(QDir(e.value(QStringLiteral("root")).toString()).canonicalPath(), QDir(rig.repo).canonicalPath());
+        proof::Proof p = proof::stored(e.value(QStringLiteral("proof")).toObject());
+        QCOMPARE(p.summary, QStringLiteral("Moved the button"));
+        QCOMPARE(p.parts.size(), 1);
+        // What its row and card are decided from: a card, as while it was open.
+        keptproof::Facts f = keptproof::facts(e);
+        QCOMPARE(proof::decide(f.sig).level, proof::Level::Card);
+
+        // The task is done: still there.
+        rig.ipc({{QStringLiteral("action"), QStringLiteral("task_done")}, {QStringLiteral("task"), task},
+                 {QStringLiteral("force"), true}});
+        QCOMPARE(kept().size(), 1);
+        // A takeover hands it on.
+        QVERIFY(takeOver(rig));
+        QTRY_COMPARE_WITH_TIMEOUT(kept().size(), 1, 5000);
+        const QString id = kept().first().toObject().value(QStringLiteral("id")).toString();
+        QCOMPARE(id, e.value(QStringLiteral("id")).toString());
+
+        // You dismiss it.
+        const QJsonObject dismissed =
+            rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_dismiss")}, {QStringLiteral("id"), id}});
+        QVERIFY2(dismissed.value(QStringLiteral("result")).toObject().value(QStringLiteral("dismissed")).toBool(),
+                 QJsonDocument(dismissed).toJson().constData());
+        QCOMPARE(kept(), QJsonArray());
+        // Again: nothing left to dismiss.
+        QVERIFY(!rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_dismiss")}, {QStringLiteral("id"), id}})
+                     .value(QStringLiteral("result")).toObject().value(QStringLiteral("dismissed")).toBool());
     }
 
     // What a lead reads before it accepts (protocol, "Proof for the lead"):

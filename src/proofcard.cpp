@@ -329,6 +329,7 @@ void ProofCard::load(const QVariantMap& row) {
     m_why = row.value(QStringLiteral("proofWhy")).toString();
     m_root = row.value(QStringLiteral("proofRoot")).toString();
     m_worker = row.value(QStringLiteral("worker")).toString();
+    m_keptId = row.value(QStringLiteral("kept")).toBool() ? row.value(QStringLiteral("keptId")).toString() : QString();
 
     Checks checks = m_env.checks ? m_env.checks(m_paneId, row) : Checks{};
     if (checks.state.isEmpty()) checks.state = row.value(QStringLiteral("checks")).toString();
@@ -346,6 +347,8 @@ void ProofCard::load(const QVariantMap& row) {
     m_branch.clear();
     if (m_env.head && !m_root.isEmpty()) m_env.head(m_root, &linked, &m_branch);
     m_way = proofcard::mergeWay(!m_worker.isEmpty(), linked, m_branch);
+    // Its pane is gone: nothing left to accept, only a branch to merge.
+    if (closed() && m_way == MergeWay::Accept) m_way = MergeWay::None;
 }
 
 QString ProofCard::mergeLabel() const { return tr("Merge it"); }
@@ -353,17 +356,18 @@ QString ProofCard::mergeLabel() const { return tr("Merge it"); }
 QString ProofCard::mergeHint() const {
     switch (m_way) {
     case MergeWay::Worktree:
-        return m_worker.isEmpty() ? tr("Merges '%1' into the main checkout's branch.").arg(m_branch)
+        return m_worker.isEmpty() || closed() ? tr("Merges '%1' into the main checkout's branch.").arg(m_branch)
                                   : tr("Merges '%1' into the main checkout's branch, then accepts %2.")
                                         .arg(m_branch, m_worker);
     case MergeWay::Accept: return tr("Accepts %1's work; it's in the main checkout, so there's nothing to merge.").arg(m_worker);
     case MergeWay::None: break;
     }
+    if (closed()) return tr("Nothing to merge: its pane has closed, and its work isn't on a branch of its own.");
     return tr("Nothing to merge: this agent works in the main checkout.");
 }
 
 bool ProofCard::canTry() const {
-    return !m_stale && !m_paneId.isEmpty() && trySet() && m_tryState != QLatin1String("starting");
+    return !m_stale && !closed() && !m_paneId.isEmpty() && trySet() && m_tryState != QLatin1String("starting");
 }
 
 QString ProofCard::tryHint() const {
@@ -445,7 +449,7 @@ void ProofCard::merge() {
 void ProofCard::worktreeMerged(const QString& path) {
     if (!m_awaitingMerge || path != m_root) return;
     m_awaitingMerge = false;
-    if (m_worker.isEmpty()) say(tr("Merged '%1'.").arg(m_branch), QStringLiteral("ok"));
+    if (m_worker.isEmpty() || closed()) say(tr("Merged '%1'.").arg(m_branch), QStringLiteral("ok"));
     else accept(tr("Merged '%1' from the proof card.").arg(m_branch));
 }
 
@@ -467,7 +471,7 @@ void ProofCard::accept(const QString& note) {
 }
 
 bool ProofCard::sendBack(const QString& note) {
-    if (m_paneId.isEmpty() || m_stale || m_busy || note.trimmed().isEmpty()) return false;
+    if (m_paneId.isEmpty() || m_stale || closed() || m_busy || note.trimmed().isEmpty()) return false;
     const QString text = sendBackText(note, m_proof);
     // As review comments and check failures go: pasted to the agent's pane.
     if (m_env.sendToAgent && m_env.sendToAgent(m_paneId, text)) {

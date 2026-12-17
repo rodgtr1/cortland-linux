@@ -1,6 +1,7 @@
 #include "daemonserver.h"
 
 #include "proof.h"
+#include "keptproof.h"
 #include "turnsnapshots.h"
 
 #include "agentmail.h"
@@ -332,6 +333,30 @@ void DaemonServer::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
             }
             markTaskDirty(*t);
         });
+}
+
+void DaemonServer::keepProofOf(const DaemonSession* s) {
+    const QString paneId = s ? s->paneId() : QString();
+    // Another session can still carry the pane id (a respawn after takeover).
+    if (paneId.isEmpty() || findSessionByPaneId(paneId)) return;
+    keptproof::Pane pane;
+    pane.paneId = paneId;
+    pane.name = s->name();
+    pane.root = !s->repoRoot().isEmpty() ? s->repoRoot() : s->meta.value(QStringLiteral("cwd")).toString();
+    pane.branch = s->meta.value(QStringLiteral("worktreeBranch")).toString();
+    pane.closedAtMs = QDateTime::currentMSecsSinceEpoch();
+    QJsonObject entry;
+    taskboard::Worker* w = nullptr;
+    if (const taskboard::Task* t = taskOfWorker(paneId, &w))
+        entry = keptproof::fromWorker(*t, *w, pane, pane.root.isEmpty() ? proof::Config{} : verify::proofConfig(pane.root));
+    else if (m_paneProofs.contains(paneId))
+        entry = keptproof::fromPane(m_paneProofs.value(paneId), pane);
+    if (keptproof::add(&m_keptProofs, entry)) pushKeptProofs();
+}
+
+void DaemonServer::pushKeptProofs() {
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("kept_proofs")},
+                    {QStringLiteral("kept"), keptproof::toJson(m_keptProofs)}});
 }
 
 QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
@@ -1173,6 +1198,21 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
                                      if (!c || c->closed()) return;
                                      c->reply(ok ? ipcOk({{QStringLiteral("url"), url}}) : ipcFail(error));
                                  });
+        return;
+    }
+
+    // Dismiss, from the Agents panel: a closed pane's kept proof goes
+    // (keptproof.h). The person's alone: not from an agent's pane.
+    if (action == QLatin1String("task_proof_dismiss")) {
+        if (conn->restricted() || !caller.isEmpty()) {
+            conn->reply(ipcFail(QStringLiteral("Only you can dismiss kept proof, from the Agents panel")));
+            return;
+        }
+        const QString id = r.value(QStringLiteral("id")).toString();
+        if (id.isEmpty()) return invalid();
+        const bool dismissed = keptproof::dismiss(&m_keptProofs, id);
+        if (dismissed) pushKeptProofs();
+        conn->reply(ipcOk({{QStringLiteral("dismissed"), dismissed}}));
         return;
     }
 
@@ -2214,6 +2254,7 @@ QJsonObject DaemonServer::serializeHandoffState() const {
         for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
         obj[QStringLiteral("paneProofs")] = proofs;
     }
+    if (!m_keptProofs.isEmpty()) obj[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
     return obj;
 }
 
@@ -2267,6 +2308,16 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
             proof::Proof p = proof::stored(it.value().toObject());
             proof::abandonRuns(&p);
             m_paneProofs.insert(it.key(), proof::toJson(p));
+        }
+    }
+    if (!onlyIfEmpty && state.value(QStringLiteral("keptProofs")).isArray()) {
+        m_keptProofs = keptproof::fromJson(state.value(QStringLiteral("keptProofs")).toArray());
+        // Its commands died with the old cortlandd, as a pane's do above.
+        for (QJsonObject& e : m_keptProofs) {
+            proof::Proof p = proof::stored(e.value(QStringLiteral("proof")).toObject());
+            if (p.summary.isEmpty()) continue;
+            proof::abandonRuns(&p);
+            e[QStringLiteral("proof")] = proof::toJson(p);
         }
     }
     if (!onlyIfEmpty && state.value(QStringLiteral("outbox")).isObject()) {

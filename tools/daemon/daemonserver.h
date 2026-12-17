@@ -388,6 +388,10 @@ private:
     void evictTaskIfFinished(const QString& taskId);
     // A pane is gone for good: forget it in parentOf and its child events.
     void forgetPaneTaskState(const QString& paneId);
+    // Keeps the finished proof of `s`, closing (keptproof.h), and tells the
+    // windows.
+    void keepProofOf(const DaemonSession* s);
+    void pushKeptProofs();
     // Done tasks evicted from m_tasks (newest last, at most
     // kMaxEvictedTasks), so asking about one says it is done, not missing.
     struct EvictedTask {
@@ -1265,6 +1269,9 @@ private:
     // The last proof each pane that isn't a task's worker sent (proof::toJson);
     // windows get it as a `proof` state event.
     QHash<QString, QJsonObject> m_paneProofs;
+    // Finished proof whose pane has closed, newest first, until the person
+    // dismisses it (keptproof.h); windows get it as `kept_proofs`.
+    QList<QJsonObject> m_keptProofs;
     // One message on its way into a pane: typed only while its agent sits at
     // its prompt with an empty input box, then Enter, then confirmed by the
     // agent starting its turn (docs/protocol.md, "Agent mail").

@@ -2278,6 +2278,26 @@ cortlandd drops it and pushes `proof` with an empty `proof`; the window drops
 it too when the pane closes. The WindowAttachAck snapshot has `proofs`
 (`{paneId: proof}`) for a window that attaches later.
 
+**Kept proof.** A lead often accepts a worker and closes its pane seconds
+after it reports, and the pane's inbox row goes with it. So when a pane
+closes, cortlandd keeps its finished proof: a task's worker that has
+reported (not a queue task's worker or reviewer), with the proof it sent, or
+with none when Cortland called for a card anyway; or the proof a pane that
+isn't a worker sent for its last turn. An entry has `id`
+(`<paneId>@<closedAtMs>`), `paneId`, `closedAtMs`, `root`, `branch?`,
+`name?`, and for a worker `task`, `taskTitle`, `worker`, `role`, `report?`,
+`changed`, `requestAsks`, `asked`, `askedFrom?`; and `proof`. The newest 20
+are kept, newest first, through a takeover (a proof command still running
+then shows as not run), until the person dismisses one: `task_proof_dismiss`
+(`id`; only from outside an agent's pane) replies `{dismissed}`. Windows get
+the whole list as the `kept_proofs` state event (`kept`) and in the snapshot
+(`keptProofs`). The Agents panel lists each below the agents, "Closed · proof
+kept": a click opens its proof card, where Send it back and Try it are off
+and Merge it only merges a worktree's branch; Dismiss (or Delete) removes it.
+A plain pane's changed files aren't known once it has closed, so its entry
+is a line unless the agent asked for a card. Without cortlandd, the window
+keeps its own panes' the same way, for as long as it runs.
+
 **The brief.** When the command's program is an agent CLI (`claude`, `codex`,
 `pi`, `agy`, `antigravity`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or
 `brief:true`, Cortland appends one argument: a prompt naming the worker and

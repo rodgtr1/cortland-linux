@@ -12,6 +12,7 @@
 #include <functional>
 
 #include "agentinbox.h"
+#include "keptproof.h"
 #include "panenames.h"
 #include "proof.h"
 #include "taskboard.h"
@@ -177,6 +178,17 @@ public:
     // The files a pane's last turn changed, repository-relative (the
     // TurnCoordinator's), for proof on a pane that isn't a task's worker.
     void setTurnFiles(std::function<QStringList(const QString& paneId)> files) { m_turnFiles = std::move(files); }
+    // Kept proof (keptproof.h): finished proof whose pane closed, listed at
+    // the inbox's end (row "kept", paneId "kept:<id>") until dismissed. With
+    // a cortlandd that keeps it (`daemonKeeps` true), its list is shown and
+    // Dismiss goes to it through `dismiss` (task_proof_dismiss); else this
+    // window keeps its own panes'.
+    void setKeptProofs(std::function<bool()> daemonKeeps, std::function<void(const QString& id)> dismiss) {
+        m_daemonKeepsProofs = std::move(daemonKeeps);
+        m_dismissKept = std::move(dismiss);
+    }
+    Q_INVOKABLE void dismissKeptProof(const QString& id);
+    QList<QJsonObject> keptProofs() const { return m_keptProofs; }
     // A headless session's id in cortlandd, or empty.
     QString headlessSession(const QString& paneId) const { return m_headless.value(paneId).sessionId; }
     // cortlandd, not this window, snapshots and checks this pane's turns: a
@@ -346,6 +358,13 @@ private:
     // proofWhy), from what Cortland knows (proof::decide).
     void addProof(QVariantMap& row, const taskboard::Task* task, const taskboard::Worker* worker,
                   const QString& root, const QVariantMap& risk, const QString& checksText) const;
+    // The proof fields from what was sent and decided on: addProof's, and a
+    // kept proof's row's.
+    void fillProof(QVariantMap& row, const proof::Proof& sent, proof::Signals sig, const QString& report,
+                   const QString& root, const QString& checksText) const;
+    QVariantMap keptRow(const QJsonObject& entry, const QDateTime& now) const;
+    // A closing pane's finished proof, kept here when cortlandd doesn't keep it.
+    void keepLocally(const QString& paneId);
     proof::Config proofConfig(const QString& root) const;
     QJsonObject taskJson(const taskboard::Task& task) const;
     // A worker's status as its header and the Agents panel show it:
@@ -475,6 +494,12 @@ private:
     std::function<QStringList(const QString&)> m_turnFiles;
     // The last proof each pane that isn't a task's worker sent (proof::toJson).
     QHash<QString, QJsonObject> m_paneProofs;
+    QList<QJsonObject> m_keptProofs;
+    std::function<bool()> m_daemonKeepsProofs;
+    std::function<void(const QString&)> m_dismissKept;
+    // What the inbox last knew of each pane showing proof, for keepLocally
+    // once the pane is gone.
+    mutable QHash<QString, keptproof::Pane> m_proofPanes;
     // `[proof]` by checkout, with the verify.toml's modification time it was read at.
     mutable QHash<QString, std::pair<qint64, proof::Config>> m_proofConfigs;
     QHash<QString, Headless> m_headless;

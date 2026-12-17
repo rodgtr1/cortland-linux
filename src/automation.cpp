@@ -209,6 +209,8 @@ void Automation::registerPane(TerminalView* view) {
             emit agentRowsChanged();
             return;
         }
+        // Its finished proof stays reachable (keptproof.h).
+        keepLocally(id);
         m_paneLog.remove(id);
         m_parentOf.remove(id);
         for (auto it = m_parentOf.begin(); it != m_parentOf.end();)
@@ -894,8 +896,6 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     proof::Proof sent;
     QString report;
     proof::Signals sig;
-    QStringList asked;
-    QString askedFrom;
     // The queue's workers and reviewers: no proof line or card. The queue
     // panel is where their work is checked, reviewed, accepted or sent back.
     if (task && taskboard::isQueueTask(*task)) return;
@@ -908,7 +908,7 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
         // What the person asked for, kept apart from what the agent lists:
         // a sole worker's whole request (and its part's own items), another
         // worker's part.
-        asked = proof::askedFor(task->request, w->part, task->workers.size() == 1, &askedFrom);
+        sent.asked = proof::askedFor(task->request, w->part, task->workers.size() == 1, &sent.askedFrom);
         const QString label = taskboard::label(*w);
         for (auto it = task->log.crbegin(); it != task->log.crend(); ++it)
             if (it->from == label && it->kind == "report") {
@@ -920,13 +920,27 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
         const QString paneId = row.value("paneId").toString();
         if (!m_paneProofs.contains(paneId) || row.value("state").toString() != "done") return;
         sent = proof::stored(m_paneProofs.value(paneId));
+        sent.asked.clear();
+        sent.askedFrom.clear();
         if (m_turnFiles) sig.changed = m_turnFiles(paneId);
     }
     sig.hasProof = !sent.summary.isEmpty();
     sig.agentWantsCard = sent.wantCard;
-    sent.asked = asked;
-    sent.askedFrom = askedFrom;
     sig.risky = !risk.isEmpty();
+    fillProof(row, sent, sig, report, root, checksText);
+    if (!row.contains("proofLevel")) return;
+    // What keepLocally needs once the pane is gone.
+    keptproof::Pane& p = m_proofPanes[row.value("paneId").toString()];
+    p.paneId = row.value("paneId").toString();
+    p.name = row.value("title").toString();
+    p.root = root;
+    p.branch = row.value("branch").toString();
+    p.changed = sig.changed;
+    p.checksText = checksText;
+}
+
+void Automation::fillProof(QVariantMap& row, const proof::Proof& sent, proof::Signals sig, const QString& report,
+                           const QString& root, const QString& checksText) const {
     sig.config = proofConfig(root);
     const proof::Decision d = proof::decide(sig);
     if (d.level == proof::Level::Nothing) return;
@@ -936,14 +950,81 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     // For the proof card (proofcard.h): what was sent, and the checkout.
     row["proof"] = proof::toJson(sent).toVariantMap();
     row["proofRoot"] = root;
-    row["proofAsked"] = asked;
-    row["proofAskedFrom"] = askedFrom;
+    row["proofAsked"] = sent.asked;
+    row["proofAskedFrom"] = sent.askedFrom;
     if (d.level == proof::Level::Card) {
         // Skipping proof doesn't lower the level: the card says none came,
         // over what the report and checks say.
         row["proofTitle"] = proof::cardTitle(sig.hasProof);
         row["proofText"] = sig.hasProof ? proof::cardText(sent) : row["proofLine"].toString();
     }
+}
+
+QVariantMap Automation::keptRow(const QJsonObject& e, const QDateTime& now) const {
+    const QString id = e.value("id").toString();
+    const QString root = e.value("root").toString();
+    QString title = e.value("name").toString();
+    if (title.isEmpty()) title = e.value("role").toString();
+    if (title.isEmpty()) title = e.value("worker").toString();
+    if (title.isEmpty()) title = QFileInfo(root).fileName();
+    if (title.isEmpty()) title = tr("Terminal");
+    const QDateTime closed = QDateTime::fromMSecsSinceEpoch(qint64(e.value("closedAtMs").toDouble())).toUTC();
+    const qint64 since = std::max<qint64>(0, closed.secsTo(now));
+    QVariantMap row{{"paneId", QStringLiteral("kept:") + id},
+                    {"kept", true},
+                    {"keptId", id},
+                    {"closedPane", e.value("paneId").toString()},
+                    {"headless", false},
+                    {"state", "done"},
+                    {"bucket", int(agentinbox::Done)},
+                    {"bucketName", agentinbox::bucketName(agentinbox::Done)},
+                    {"title", title},
+                    {"status", tr("Closed · proof kept · %1").arg(elapsed(since))},
+                    {"sinceSeconds", since},
+                    {"repo", QFileInfo(root).fileName()},
+                    {"branch", e.value("branch").toString()},
+                    {"depth", 0},
+                    {"children", 0},
+                    {"groupLast", false}};
+    const QString task = e.value("task").toString(), taskTitle = e.value("taskTitle").toString();
+    if (!task.isEmpty()) {
+        row["task"] = taskTitle.isEmpty() ? task : task + QStringLiteral(" · ") + taskTitle;
+        row["taskTitle"] = taskTitle;
+    }
+    if (!e.value("worker").toString().isEmpty()) row["worker"] = e.value("worker").toString();
+    const keptproof::Facts f = keptproof::facts(e);
+    fillProof(row, f.sent, f.sig, f.report, root, e.value("checksText").toString());
+    if (!row.contains("proofLevel")) {
+        // Kept for its proof: it still opens the card ([proof] may have
+        // changed since).
+        row["proofLevel"] = proof::levelName(proof::Level::Line);
+        row["proofLine"] = proof::line(f.sent, f.report, e.value("checksText").toString());
+        row["proof"] = proof::toJson(f.sent).toVariantMap();
+        row["proofRoot"] = root;
+        row["proofAsked"] = f.sent.asked;
+        row["proofAskedFrom"] = f.sent.askedFrom;
+    }
+    return row;
+}
+
+void Automation::keepLocally(const QString& paneId) {
+    const keptproof::Pane known = m_proofPanes.take(paneId);
+    if (known.paneId.isEmpty() || (m_daemonKeepsProofs && m_daemonKeepsProofs())) return;
+    keptproof::Pane closing = known;
+    closing.closedAtMs = QDateTime::currentMSecsSinceEpoch();
+    QJsonObject entry;
+    taskboard::Worker* w = nullptr;
+    if (const taskboard::Task* t = taskOfWorker(paneId, &w))
+        entry = keptproof::fromWorker(*t, *w, closing, proofConfig(closing.root));
+    else if (m_paneProofs.contains(paneId))
+        entry = keptproof::fromPane(m_paneProofs.value(paneId), closing);
+    if (keptproof::add(&m_keptProofs, entry)) emit agentRowsChanged();
+}
+
+void Automation::dismissKeptProof(const QString& id) {
+    const bool here = keptproof::dismiss(&m_keptProofs, id);
+    if (m_daemonKeepsProofs && m_daemonKeepsProofs() && m_dismissKept) m_dismissKept(id);
+    if (here) emit agentRowsChanged();
 }
 
 QVariantList Automation::agentInbox() const {
@@ -1168,6 +1249,9 @@ QVariantList Automation::agentInbox() const {
         rows << rowFor(f);
     }
     agentinbox::sort(rows);
+    // Then finished proof whose pane has closed, newest first, apart from
+    // the agents still open.
+    for (const QJsonObject& e : m_keptProofs) rows << keptRow(e, now);
     return rows;
 }
 
@@ -3066,6 +3150,9 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it)
             if (it.value().isObject() && !it.value().toObject().isEmpty()) m_paneProofs.insert(it.key(), it.value().toObject());
     }
+    // Finished proof of closed panes, as cortlandd keeps it.
+    if (snapshot.value(QStringLiteral("keptProofs")).isArray())
+        m_keptProofs = keptproof::fromJson(snapshot.value(QStringLiteral("keptProofs")).toArray());
     if (snapshot.contains(QStringLiteral("tasks"))) {
         m_tasks.clear();
         for (const QJsonValue& v : snapshot.value(QStringLiteral("tasks")).toArray()) {
@@ -3121,6 +3208,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         for (auto it = m_headless.begin(); it != m_headless.end(); ++it) {
             if (it->sessionId != sid) continue;
             if (kind == QLatin1String("session_closed")) {
+                keepLocally(it.key());
                 m_paneProofs.remove(it.key());
                 m_headlessOrder.removeAll(it.key());
                 m_headless.erase(it);
@@ -3179,7 +3267,12 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         emit agentRowsChanged();
         return;
     }
-    if (kind == QLatin1String("proof")) {
+    if (kind == QLatin1String("kept_proofs")) {
+        m_keptProofs = keptproof::fromJson(event.value(QStringLiteral("kept")).toArray());
+        emit agentRowsChanged();
+        return;
+    }
+        if (kind == QLatin1String("proof")) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
         const QJsonObject p = event.value(QStringLiteral("proof")).toObject();
         if (paneId.isEmpty()) return;

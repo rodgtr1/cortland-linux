@@ -1845,6 +1845,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     // no exit event, so a queue item it worked on is told here (before its
     // task's pane mapping is forgotten).
     const bool silent = !s->exited && !m_shuttingDown;
+    if (!m_shuttingDown) keepProofOf(s);
     delete s;
     if (silent) queueWorkerSessionGone(pid);
     forgetPaneTaskState(pid);

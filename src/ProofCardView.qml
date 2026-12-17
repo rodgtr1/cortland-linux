@@ -185,6 +185,16 @@ Rectangle {
             }
 
             Text {
+                objectName: "closedNote"
+                visible: proofCard.closed && !proofCard.stale
+                width: page.width
+                text: qsTr("Its pane has closed: this is the proof it left, kept until you dismiss it. Send it back and Try it are off.")
+                color: appTheme.subtext0
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+
+            Text {
                 visible: proofCard.stale
                 width: page.width
                 text: qsTr("This proof is out of date: the agent has started again, or its session closed. Merge it and Send it back are off.")
@@ -662,6 +672,17 @@ Rectangle {
                     onClicked: {
                         sendBackBox.visible = !sendBackBox.visible
                         if (sendBackBox.visible) note.forceActiveFocus()
+                    }
+                }
+                CardButton {
+                    objectName: "dismissKeptButton"
+                    visible: proofCard.closed
+                    label: qsTr("Dismiss")
+                    tip: qsTr("Removes this kept proof from the Agents panel")
+                    onClicked: {
+                        const id = proofCard.keptId
+                        proofCard.close()
+                        automation.dismissKeptProof(id)
                     }
                 }
             }
