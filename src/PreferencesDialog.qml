@@ -1397,6 +1397,16 @@ Dialog {
                             text: "sudo tailscale serve --bg --https=8443 unix:" + (runtimeDir.length > 0 ? runtimeDir : "$XDG_RUNTIME_DIR") + "/cortland/api.sock"
                         }
 
+                        Heading { text: qsTr("Pair a device") }
+                        Help {
+                            objectName: "remotePairHelp"
+                            text: qsTr("Every request must carry this machine's API token as \"Authorization: Bearer <token>\". Run this in a terminal outside any sandbox to print it, then paste it into the app or script. It's kept in ~/.local/state/cortland/api-token, which no sandboxed pane can read. Requests from this machine itself are refused, token or not. Run cortland-api --rotate-token to unpair every device.")
+                        }
+                        Snippet {
+                            objectName: "remotePairCommand"
+                            text: "cortland-api --print-token"
+                        }
+
                         Heading { text: qsTr("Allowed logins") }
                         GlobField {
                             section: "remote"
