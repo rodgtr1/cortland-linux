@@ -16,12 +16,17 @@ struct ServerOptions {
     QString upstreamSocketPath;  // default: $CORTLAND_SOCKET_PATH or ~/.config/cortland/cortland.sock
     QString configPath;          // default: ~/.config/cortland/config.toml
     QString logPath;             // default: ~/.local/state/cortland/api.log
+    QString tokenPath;           // default: ~/.local/state/cortland/api-token (defaultApiTokenPath)
     uid_t allowedPeerUid = 0;    // 0 (root) in production; tests pass getuid()
     int maxEventStreams = 16;
     int keepaliveIntervalMs = 20000;
     int requestTimeoutMs = HttpConnection::kDefaultRequestTimeoutMs;
     int ownerRetryIntervalMs = 10000;
     OwnerLoginResolver::LookupFn ownerLookupFn;  // empty = real `tailscale status --json`
+    // This host's own addresses, asked on every request (an interface, such
+    // as tailscale0, can come up later). Empty = every interface's
+    // (QNetworkInterface::allAddresses); tests inject their own.
+    std::function<QList<QHostAddress>()> ownAddressesFn;
 };
 
 // The cortland-api server: HTTP/1.1 on an AF_UNIX socket, security checks,
@@ -42,6 +47,7 @@ public:
     QString listenSocketPath() const;
     int activeStreams() const { return m_activeStreams; }
     Config* config() const { return m_config; }
+    QString tokenPath() const { return m_opts.tokenPath; }
     OwnerLoginResolver* ownerResolver() const { return m_ownerResolver; }
 
     static QString defaultUpstreamSocketPath();

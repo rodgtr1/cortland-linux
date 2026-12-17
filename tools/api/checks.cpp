@@ -1,9 +1,19 @@
 #include "checks.h"
 
+#include "pathutil.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRandomGenerator>
 #include <QTimer>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace api {
 
@@ -32,12 +42,136 @@ bool isJsonMediaType(const QByteArray& rawContentType) {
     return media.trimmed().toLower() == "application/json";
 }
 
+// The token after "Bearer " (scheme matched case-insensitively), or empty.
+QByteArray bearerToken(const QByteArray& authorization) {
+    const QByteArray v = authorization.trimmed();
+    const qsizetype sp = v.indexOf(' ');
+    if (sp <= 0) return {};
+    if (v.left(sp).toLower() != "bearer") return {};
+    return v.mid(sp + 1).trimmed();
+}
+
+// One X-Forwarded-For entry as an address: brackets around IPv6 dropped, an
+// IPv4-mapped IPv6 address turned into its IPv4 one, no scope id.
+std::optional<QHostAddress> forwardedAddress(QByteArray entry) {
+    entry = entry.trimmed();
+    if (entry.startsWith('[') && entry.endsWith(']')) entry = entry.mid(1, entry.size() - 2);
+    QHostAddress addr;
+    if (entry.isEmpty() || !addr.setAddress(QString::fromLatin1(entry))) return std::nullopt;
+    return addr;
+}
+
+QHostAddress comparable(QHostAddress a) {
+    bool ok = false;
+    const quint32 v4 = a.toIPv4Address(&ok);
+    if (ok) return QHostAddress(v4);
+    a.setScopeId(QString());
+    return a;
+}
+
+// Whether the address is this machine: loopback, unspecified, or one of
+// its own interface addresses.
+bool isOwnAddress(const QHostAddress& raw, const QList<QHostAddress>& ownAddresses) {
+    const QHostAddress addr = comparable(raw);
+    if (addr.isLoopback()) return true;
+    if (addr == QHostAddress(QHostAddress::AnyIPv4) || addr == QHostAddress(QHostAddress::AnyIPv6)) return true;
+    for (const QHostAddress& own : ownAddresses) {
+        if (comparable(own) == addr) return true;
+    }
+    return false;
+}
+
+QByteArray newToken() {
+    QByteArray raw(32, Qt::Uninitialized);
+    QRandomGenerator::system()->fillRange(reinterpret_cast<quint32*>(raw.data()), raw.size() / 4);
+    return raw.toHex();
+}
+
+// Writes `token` to `path` through a private temporary file and a rename,
+// so the file is never readable by others, even for a moment, and a link
+// at `path` is replaced rather than followed.
+bool writeToken(const QString& path, const QByteArray& token) {
+    const QString dir = QFileInfo(path).absolutePath();
+    if (!QFileInfo::exists(dir)) {
+        if (!QDir().mkpath(dir)) return false;
+        ::chmod(QFile::encodeName(dir).constData(), 0700);
+    }
+    QByteArray tmpl = QFile::encodeName(path) + ".XXXXXX";
+    const int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);  // mode 0600
+    if (fd < 0) return false;
+    const QByteArray data = token + '\n';
+    bool ok = ::fchmod(fd, 0600) == 0;
+    qsizetype off = 0;
+    while (ok && off < data.size()) {
+        const ssize_t n = ::write(fd, data.constData() + off, size_t(data.size() - off));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) ok = false;
+        else off += n;
+    }
+    ok = ok && ::fsync(fd) == 0;
+    ::close(fd);
+    ok = ok && ::rename(tmpl.constData(), QFile::encodeName(path).constData()) == 0;
+    if (!ok) ::unlink(tmpl.constData());
+    return ok;
+}
+
 }  // namespace
+
+bool constantTimeEquals(const QByteArray& a, const QByteArray& b) {
+    // Runs over `b` (the secret) whatever `a` is, so timing gives away
+    // neither a matching prefix nor, past its length, anything at all.
+    unsigned char diff = a.size() == b.size() ? 0 : 1;
+    const qsizetype n = b.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        const unsigned char x = i < a.size() ? static_cast<unsigned char>(a.at(i)) : 0;
+        diff |= x ^ static_cast<unsigned char>(b.at(i));
+    }
+    return diff == 0;
+}
+
+QString defaultApiTokenPath() { return pathutil::stateDir() + QStringLiteral("/api-token"); }
+
+QByteArray readApiToken(const QString& path) {
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+        (st.st_mode & 077) != 0 || st.st_size > 4096) {
+        ::close(fd);
+        return {};
+    }
+    char buf[4097];
+    qsizetype len = 0;
+    while (len < 4096) {
+        const ssize_t n = ::read(fd, buf + len, size_t(4096 - len));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        len += n;
+    }
+    ::close(fd);
+    return QByteArray(buf, len).trimmed();
+}
+
+QByteArray ensureApiToken(const QString& path) {
+    const QByteArray existing = readApiToken(path);
+    if (!existing.isEmpty()) return existing;
+    // Missing, or not private (a mode beyond 0600 may have let others read
+    // it): a fresh one replaces it.
+    return rotateApiToken(path);
+}
+
+QByteArray rotateApiToken(const QString& path) {
+    const QByteArray token = newToken();
+    if (!writeToken(path, token)) return {};
+    return readApiToken(path) == token ? token : QByteArray();
+}
 
 CheckResult checkRequest(const HttpRequest& req,
                          const QStringList& configuredLogins,
                          const std::optional<QString>& ownerLogin,
-                         const QStringList& allowedOrigins) {
+                         const QStringList& allowedOrigins,
+                         const QByteArray& apiToken,
+                         const QList<QHostAddress>& ownAddresses) {
     CheckResult res;
 
     // 1. Login check (Tailscale-User-Login).
@@ -69,7 +203,33 @@ CheckResult checkRequest(const HttpRequest& req,
     }
     res.login = login;
 
-    // 2. Origin check and CORS headers.
+    // 2. Where it came from. tailscale serve sets X-Forwarded-For to the
+    // client's tailnet address; none means it didn't come through Tailscale,
+    // and one of this machine's own (or loopback) means it came from here,
+    // perhaps a sandboxed pane reaching the tailnet name. Every entry is
+    // checked, so one added by a client can't hide the address Tailscale
+    // added after it.
+    {
+        const QList<QByteArray> entries = req.header("x-forwarded-for").split(',');
+        bool any = false;
+        for (const QByteArray& e : entries) {
+            if (e.trimmed().isEmpty()) continue;
+            const std::optional<QHostAddress> addr = forwardedAddress(e);
+            if (!addr || isOwnAddress(*addr, ownAddresses)) {
+                any = false;
+                break;
+            }
+            any = true;
+        }
+        if (!any) {
+            res.allowed = false;
+            res.status = 403;
+            res.error = "Forbidden";
+            return res;
+        }
+    }
+
+    // 3. Origin check and CORS headers.
     if (req.hasHeader("origin")) {
         QByteArray matchedOrigin;
         if (!isOriginAllowed(req.header("origin"), allowedOrigins, matchedOrigin)) {
@@ -82,7 +242,7 @@ CheckResult checkRequest(const HttpRequest& req,
         res.corsHeaders.emplaceBack("Vary", "Origin");
         if (req.method == "OPTIONS") {
             res.corsHeaders.emplaceBack("Access-Control-Allow-Methods", "GET, POST");
-            res.corsHeaders.emplaceBack("Access-Control-Allow-Headers", "Content-Type");
+            res.corsHeaders.emplaceBack("Access-Control-Allow-Headers", "Authorization, Content-Type");
             res.allowed = true;
             res.isPreflight = true;
             res.status = 204;
@@ -96,7 +256,18 @@ CheckResult checkRequest(const HttpRequest& req,
         return res;
     }
 
-    // 3. Content-Type check for POST.
+    // 4. The device token (preflights above carry none: browsers never send
+    // credentials on one).
+    const QByteArray token = bearerToken(req.header("authorization"));
+    if (apiToken.isEmpty() || token.isEmpty() || !constantTimeEquals(token, apiToken)) {
+        res.allowed = false;
+        res.status = 401;
+        res.error = "Unauthorized";
+        res.corsHeaders.emplaceBack("WWW-Authenticate", "Bearer");
+        return res;
+    }
+
+    // 5. Content-Type check for POST.
     if (req.method == "POST") {
         if (!isJsonMediaType(req.header("content-type"))) {
             res.allowed = false;

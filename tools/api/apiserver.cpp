@@ -10,6 +10,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QNetworkInterface>
 #include <QPointer>
 #include <QTimer>
 #include <QUrlQuery>
@@ -45,6 +46,8 @@ ApiServer::ApiServer(const ServerOptions& options, QObject* parent)
     if (m_opts.upstreamSocketPath.isEmpty()) m_opts.upstreamSocketPath = defaultUpstreamSocketPath();
     if (m_opts.configPath.isEmpty()) m_opts.configPath = pathutil::configPath();
     if (m_opts.logPath.isEmpty()) m_opts.logPath = pathutil::stateDir() + QStringLiteral("/api.log");
+    if (m_opts.tokenPath.isEmpty()) m_opts.tokenPath = defaultApiTokenPath();
+    if (!m_opts.ownAddressesFn) m_opts.ownAddressesFn = [] { return QNetworkInterface::allAddresses(); };
 
     m_config = new Config(m_opts.configPath, this);
     m_ownerResolver = new OwnerLoginResolver(this);
@@ -59,6 +62,8 @@ ApiServer::ApiServer(const ServerOptions& options, QObject* parent)
 ApiServer::~ApiServer() { stop(); }
 
 bool ApiServer::start() {
+    // No token, no requests: refuse to start rather than answer 401 forever.
+    if (ensureApiToken(m_opts.tokenPath).isEmpty()) return false;
     if (!m_http->listen()) return false;
     m_ownerResolver->start();
     return true;
@@ -77,7 +82,11 @@ void ApiServer::handleRequest(HttpConnection* conn, const HttpRequest& req) {
     const CheckResult check = checkRequest(req,
                                            m_config->remoteAllowedLogins(),
                                            m_ownerResolver->ownerLogin(),
-                                           m_config->remoteAllowedOrigins());
+                                           m_config->remoteAllowedOrigins(),
+                                           // Read each time, so a rotated token
+                                           // takes effect without a restart.
+                                           readApiToken(m_opts.tokenPath),
+                                           m_opts.ownAddressesFn());
     if (!check.allowed) {
         conn->sendJson(check.status, jsonError(QString::fromUtf8(check.error)), check.corsHeaders);
         return;

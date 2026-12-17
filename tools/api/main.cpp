@@ -43,6 +43,32 @@ void installSignalHandlers(QCoreApplication& app) {
 int main(int argc, char* argv[]) {
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("cortland-api"));
+
+    // Pairing: print this device's API token (creating it the first time),
+    // or replace it, which unpairs every client that has the old one.
+    const QStringList args = app.arguments().mid(1);
+    if (!args.isEmpty()) {
+        const QString path = api::defaultApiTokenPath();
+        if (args == QStringList{QStringLiteral("--print-token")} ||
+            args == QStringList{QStringLiteral("--rotate-token")}) {
+            const QByteArray token = args.first() == QLatin1String("--rotate-token")
+                                         ? api::rotateApiToken(path)
+                                         : api::ensureApiToken(path);
+            if (token.isEmpty()) {
+                std::fprintf(stderr, "cortland-api: can't read or create %s\n", qPrintable(path));
+                return 1;
+            }
+            std::printf("%s\n", token.constData());
+            return 0;
+        }
+        std::fprintf(stderr,
+                     "usage: cortland-api [--print-token | --rotate-token]\n"
+                     "  --print-token   print the token clients send as\n"
+                     "                  \"Authorization: Bearer <token>\" (made the first time)\n"
+                     "  --rotate-token  replace it; clients with the old one are refused\n");
+        return args == QStringList{QStringLiteral("--help")} ? 0 : 2;
+    }
+
     installSignalHandlers(app);
 
     // XDG_RUNTIME_DIR is required: never fall back to ~/.config/cortland/,
@@ -61,8 +87,8 @@ int main(int argc, char* argv[]) {
 
     api::ApiServer server(opts);
     if (!server.start()) {
-        std::fprintf(stderr, "cortland-api: failed to listen on %s\n",
-                     qPrintable(opts.listenSocketPath));
+        std::fprintf(stderr, "cortland-api: failed to read or create the API token %s, or to listen on %s\n",
+                     qPrintable(server.tokenPath()), qPrintable(opts.listenSocketPath));
         return 1;
     }
 

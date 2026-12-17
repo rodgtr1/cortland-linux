@@ -3,6 +3,8 @@
 #include "http.h"
 
 #include <QByteArray>
+#include <QHostAddress>
+#include <QList>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -25,10 +27,34 @@ struct CheckResult {
 };
 
 // Pure check logic evaluated before any route.
+//
+// `apiToken` is this device's API token (readApiToken); empty refuses every
+// request. `ownAddresses` are this host's own addresses (every interface,
+// Tailscale's included): a request whose X-Forwarded-For names one of them,
+// or a loopback address, came from this machine (a sandboxed pane can reach
+// the tailnet name too) and is refused, as is one with no X-Forwarded-For.
 CheckResult checkRequest(const HttpRequest& req,
                          const QStringList& configuredLogins,
                          const std::optional<QString>& ownerLogin,
-                         const QStringList& allowedOrigins);
+                         const QStringList& allowedOrigins,
+                         const QByteArray& apiToken,
+                         const QList<QHostAddress>& ownAddresses);
+
+// Compares two secrets in time that depends only on their lengths.
+bool constantTimeEquals(const QByteArray& a, const QByteArray& b);
+
+// The device token: a secret every request must carry as
+// `Authorization: Bearer <token>`. It lives in a mode-0600 file in
+// ~/.local/state/cortland/ (made 0700 if new), which no sandboxed pane mounts.
+QString defaultApiTokenPath();
+// Reads the token, or an empty array if the file is missing, empty, or not a
+// private regular file of ours (mode beyond 0600, another owner, a link).
+QByteArray readApiToken(const QString& path);
+// Reads the token, creating the file with a new random one if there is none.
+// Empty if it can't be read or created.
+QByteArray ensureApiToken(const QString& path);
+// Writes a new random token over the old one; returns it (empty on failure).
+QByteArray rotateApiToken(const QString& path);
 
 // Extracts the Self user's LoginName from `tailscale status --json` output.
 std::optional<QString> parseTailscaleOwnerLogin(const QByteArray& statusJson);

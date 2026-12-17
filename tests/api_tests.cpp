@@ -10,11 +10,13 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QNetworkInterface>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -105,6 +107,21 @@ QByteArray buildRequest(const QByteArray& method,
     out += "\r\n";
     out += body;
     return out;
+}
+
+// What every allowed request carries besides its login: the device token
+// TestEnv writes, and the tailnet address tailscale serve forwards for a
+// phone (not one of TestEnv's own addresses).
+const QByteArray kToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const QPair<QByteArray, QByteArray> kAuth{"Authorization", "Bearer " + kToken};
+const QPair<QByteArray, QByteArray> kFrom{"X-Forwarded-For", "100.101.102.103"};
+
+// TestEnv's stand-ins for this host's addresses: loopback, a LAN address and
+// its Tailscale address, as QNetworkInterface::allAddresses gives them.
+QList<QHostAddress> testOwnAddresses() {
+    return {QHostAddress(QStringLiteral("127.0.0.1")), QHostAddress(QStringLiteral("::1")),
+            QHostAddress(QStringLiteral("192.168.1.20")), QHostAddress(QStringLiteral("100.64.0.5")),
+            QHostAddress(QStringLiteral("fd7a:115c:a1e0::5"))};
 }
 
 // Fake cortland.sock server for testing command passthrough, slow waits, and
@@ -233,12 +250,24 @@ struct TestEnv {
     QString upstreamSock;
     QString configPath;
     QString logPath;
+    QString tokenPath;
 
     TestEnv() {
         apiSock = dir.path() + QStringLiteral("/rt/cortland/api.sock");
         upstreamSock = dir.path() + QStringLiteral("/c.sock");
         configPath = dir.path() + QStringLiteral("/config.toml");
         logPath = dir.path() + QStringLiteral("/state/api.log");
+        tokenPath = dir.path() + QStringLiteral("/state/api-token");
+        writeToken(kToken);
+    }
+
+    void writeToken(const QByteArray& token) {
+        QDir().mkpath(QFileInfo(tokenPath).absolutePath());
+        QFile f(tokenPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        f.write(token + '\n');
+        f.close();
     }
 
     void writeConfig(const QByteArray& toml) {
@@ -254,6 +283,8 @@ struct TestEnv {
         opts.upstreamSocketPath = upstreamSock;
         opts.configPath = configPath;
         opts.logPath = logPath;
+        opts.tokenPath = tokenPath;
+        opts.ownAddressesFn = testOwnAddresses;
         opts.allowedPeerUid = ::getuid();
         opts.keepaliveIntervalMs = 20000;
         if (!ownerLogin.isEmpty()) {
@@ -282,7 +313,7 @@ private slots:
 
         const HttpResponse resp = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         // Server closes immediately with no response bytes.
         QVERIFY(!resp.gotData);
         QCOMPARE(resp.status, 0);
@@ -306,14 +337,211 @@ private slots:
 
         const HttpResponse bad = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "bob@example.com"}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "bob@example.com"}, kAuth, kFrom}));
         QCOMPARE(bad.status, 403);
 
         // Trimmed and case-insensitive match succeeds.
         const HttpResponse ok = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "  alice@example.com  "}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "  alice@example.com  "}, kAuth, kFrom}));
         QCOMPARE(ok.status, 200);
+    }
+
+    // Each request below carries a valid login, so only what the test
+    // changes refuses it; and nothing reaches cortland.sock or the log.
+    void missingTokenRefused() {
+        TestEnv env;
+        env.writeConfig("[remote]\nallowed_logins = [\"alice@example.com\"]\n");
+        FakeCortlandServer fake(env.upstreamSock);
+        QVERIFY(fake.start());
+        api::ApiServer server(env.options());
+        QVERIFY(server.start());
+
+        const QByteArray body = R"({"action":"pane_list"})";
+        const QPair<QByteArray, QByteArray> json{"Content-Type", "application/json"};
+        for (const QByteArray& auth : {QByteArray(), QByteArray("Bearer"), QByteArray("Bearer   "),
+                                       QByteArray(kToken), QByteArray("Basic " + kToken)}) {
+            QList<QPair<QByteArray, QByteArray>> hdrs{{"Tailscale-User-Login", "alice@example.com"}, kFrom, json};
+            if (!auth.isEmpty()) hdrs.append({"Authorization", auth});
+            const HttpResponse r = sendRawHttp(env.apiSock, buildRequest("POST", "/v1/command", hdrs, body));
+            QCOMPARE(r.status, 401);
+            QCOMPARE(r.headers.value("www-authenticate"), QByteArray("Bearer"));
+        }
+        const HttpResponse health = sendRawHttp(
+            env.apiSock, buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}, kFrom}));
+        QCOMPARE(health.status, 401);
+        const HttpResponse events = sendRawHttp(
+            env.apiSock, buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}, kFrom}));
+        QCOMPARE(events.status, 401);
+
+        // No token file at all: every request is refused, even one that
+        // brings an empty token.
+        QVERIFY(QFile::remove(env.tokenPath));
+        const HttpResponse empty = sendRawHttp(
+            env.apiSock, buildRequest("POST", "/v1/command",
+                                      {{"Tailscale-User-Login", "alice@example.com"}, kFrom, json,
+                                       {"Authorization", "Bearer "}},
+                                      body));
+        QCOMPARE(empty.status, 401);
+        const HttpResponse old = sendRawHttp(
+            env.apiSock, buildRequest("POST", "/v1/command",
+                                      {{"Tailscale-User-Login", "alice@example.com"}, kFrom, json, kAuth}, body));
+        QCOMPARE(old.status, 401);
+
+        QVERIFY(fake.receivedCommands.isEmpty());
+        QVERIFY(!QFileInfo::exists(env.logPath));
+    }
+
+    void wrongTokenRefused() {
+        TestEnv env;
+        env.writeConfig("[remote]\nallowed_logins = [\"alice@example.com\"]\n");
+        FakeCortlandServer fake(env.upstreamSock);
+        QVERIFY(fake.start());
+        api::ApiServer server(env.options());
+        QVERIFY(server.start());
+
+        const QByteArray body = R"({"action":"pane_list"})";
+        auto post = [&](const QByteArray& authorization) {
+            return sendRawHttp(env.apiSock,
+                               buildRequest("POST", "/v1/command",
+                                            {{"Tailscale-User-Login", "alice@example.com"}, kFrom,
+                                             {"Content-Type", "application/json"},
+                                             {"Authorization", authorization}},
+                                            body));
+        };
+        QByteArray oneOff = kToken;
+        oneOff[oneOff.size() - 1] = 'e';
+        for (const QByteArray& wrong : {oneOff, kToken.left(kToken.size() - 1), kToken + "0",
+                                        kToken.toUpper(), QByteArray("x")}) {
+            const HttpResponse r = post("Bearer " + wrong);
+            QCOMPARE(r.status, 401);
+        }
+        QVERIFY(fake.receivedCommands.isEmpty());
+        QVERIFY(!QFileInfo::exists(env.logPath));
+
+        // The right one works, with any case of the scheme.
+        QCOMPARE(post("bearer " + kToken).status, 200);
+        QCOMPARE(fake.receivedCommands.size(), 1);
+
+        // A rotated token takes effect without a restart: the old one is refused.
+        const QByteArray fresh = api::rotateApiToken(env.tokenPath);
+        QCOMPARE(fresh.size(), 64);
+        QVERIFY(fresh != kToken);
+        QCOMPARE(post("Bearer " + kToken).status, 401);
+        QCOMPARE(post("Bearer " + fresh).status, 200);
+        QCOMPARE(fake.receivedCommands.size(), 2);
+
+        // A token file others can read isn't trusted: refused until replaced.
+        QVERIFY(QFile::setPermissions(env.tokenPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                                         QFileDevice::ReadGroup | QFileDevice::ReadOther));
+        QCOMPARE(post("Bearer " + fresh).status, 401);
+        QCOMPARE(fake.receivedCommands.size(), 2);
+        // Nor is a link in its place, even to a private file with the token.
+        const QString elsewhere = env.dir.path() + QStringLiteral("/elsewhere");
+        QVERIFY(QFile::rename(env.tokenPath, elsewhere));
+        QVERIFY(QFile::setPermissions(elsewhere, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        QVERIFY(QFile::link(elsewhere, env.tokenPath));
+        QCOMPARE(post("Bearer " + fresh).status, 401);
+        // Starting again replaces the link with a new private file.
+        const QByteArray replaced = api::ensureApiToken(env.tokenPath);
+        QCOMPARE(replaced.size(), 64);
+        QVERIFY(!QFileInfo(env.tokenPath).isSymLink());
+        QCOMPARE(api::readApiToken(elsewhere), fresh);
+        QCOMPARE(post("Bearer " + replaced).status, 200);
+        QCOMPARE(fake.receivedCommands.size(), 3);
+
+        QVERIFY(api::constantTimeEquals("abc", "abc"));
+        QVERIFY(!api::constantTimeEquals("abd", "abc"));
+        QVERIFY(!api::constantTimeEquals("ab", "abc"));
+        QVERIFY(!api::constantTimeEquals("abcd", "abc"));
+        QVERIFY(!api::constantTimeEquals("", "abc"));
+    }
+
+    void ownNodeAddressRefused() {
+        TestEnv env;
+        env.writeConfig("[remote]\nallowed_logins = [\"alice@example.com\"]\n");
+        FakeCortlandServer fake(env.upstreamSock);
+        QVERIFY(fake.start());
+        api::ApiServer server(env.options());
+        QVERIFY(server.start());
+
+        auto post = [&](const QByteArray& forwardedFor) {
+            return sendRawHttp(env.apiSock,
+                               buildRequest("POST", "/v1/command",
+                                            {{"Tailscale-User-Login", "alice@example.com"}, kAuth,
+                                             {"Content-Type", "application/json"},
+                                             {"X-Forwarded-For", forwardedFor}},
+                                            R"({"action":"pane_list"})"));
+        };
+        // Loopback (always, listed or not), this host's own LAN and Tailscale
+        // addresses in any spelling, the unspecified address, one hiding
+        // behind an address a client put first, and what isn't an address.
+        for (const QByteArray& own :
+             {QByteArray("127.0.0.1"), QByteArray("127.8.9.10"), QByteArray("::1"), QByteArray("[::1]"),
+              QByteArray("::ffff:127.0.0.1"), QByteArray("192.168.1.20"), QByteArray("100.64.0.5"),
+              QByteArray("::ffff:100.64.0.5"), QByteArray("FD7A:115C:A1E0::5"), QByteArray("0.0.0.0"),
+              QByteArray("::"), QByteArray("100.101.102.103, 100.64.0.5"),
+              QByteArray("100.64.0.5, 100.101.102.103"), QByteArray("localhost"),
+              QByteArray("100.101.102.103, nonsense")}) {
+            const HttpResponse r = post(own);
+            if (r.status != 403) qWarning() << "X-Forwarded-For:" << own;
+            QCOMPARE(r.status, 403);
+        }
+        QVERIFY(fake.receivedCommands.isEmpty());
+        QVERIFY(!QFileInfo::exists(env.logPath));
+
+        // Another tailnet device, alone or behind another proxy, is allowed.
+        QCOMPARE(post("100.101.102.103").status, 200);
+        QCOMPARE(post("203.0.113.9, 100.101.102.103").status, 200);
+        QCOMPARE(post("fd7a:115c:a1e0::77").status, 200);
+        QCOMPARE(fake.receivedCommands.size(), 3);
+
+        // The real host's own addresses are used when none are injected.
+        const QList<QHostAddress> real = QNetworkInterface::allAddresses();
+        HttpRequest req;
+        req.method = "GET";
+        req.path = "/v1/health";
+        req.headers.insert("tailscale-user-login", "alice@example.com");
+        req.headers.insert("authorization", "Bearer " + kToken);
+        for (const QHostAddress& a : real) {
+            req.headers.insert("x-forwarded-for", a.toString().toLatin1());
+            const api::CheckResult c =
+                api::checkRequest(req, {"alice@example.com"}, std::nullopt, {}, kToken, real);
+            QVERIFY2(!c.allowed && c.status == 403, qPrintable(a.toString()));
+        }
+    }
+
+    void missingForwardedForRefused() {
+        TestEnv env;
+        env.writeConfig(
+            "[remote]\nallowed_logins = [\"alice@example.com\"]\n"
+            "allowed_origins = [\"https://pwa.tailnet.ts.net\"]\n");
+        FakeCortlandServer fake(env.upstreamSock);
+        QVERIFY(fake.start());
+        api::ApiServer server(env.options());
+        QVERIFY(server.start());
+
+        const QByteArray body = R"({"action":"pane_list"})";
+        for (const QByteArray& forwardedFor : {QByteArray(), QByteArray(" "), QByteArray(", ")}) {
+            QList<QPair<QByteArray, QByteArray>> hdrs{{"Tailscale-User-Login", "alice@example.com"}, kAuth,
+                                                      {"Content-Type", "application/json"}};
+            if (!forwardedFor.isNull()) hdrs.append({"X-Forwarded-For", forwardedFor});
+            QCOMPARE(sendRawHttp(env.apiSock, buildRequest("POST", "/v1/command", hdrs, body)).status, 403);
+        }
+        QCOMPARE(sendRawHttp(env.apiSock,
+                             buildRequest("GET", "/v1/health",
+                                          {{"Tailscale-User-Login", "alice@example.com"}, kAuth}))
+                     .status,
+                 403);
+        // Nor does a preflight get through without one.
+        QCOMPARE(sendRawHttp(env.apiSock,
+                             buildRequest("OPTIONS", "/v1/command",
+                                          {{"Tailscale-User-Login", "alice@example.com"},
+                                           {"Origin", "https://pwa.tailnet.ts.net"}}))
+                     .status,
+                 403);
+        QVERIFY(fake.receivedCommands.isEmpty());
+        QVERIFY(!QFileInfo::exists(env.logPath));
     }
 
     void ownerLookupPendingRefuses() {
@@ -334,7 +562,7 @@ private slots:
         // While lookup hasn't succeeded yet, everything is refused.
         const HttpResponse refused = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "owner@example.com"}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "owner@example.com"}, kAuth, kFrom}));
         QCOMPARE(refused.status, 403);
 
         // Once retry succeeds, owner is accepted and others still refused.
@@ -344,12 +572,12 @@ private slots:
 
         const HttpResponse ok = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "OWNER@EXAMPLE.COM"}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "OWNER@EXAMPLE.COM"}, kAuth, kFrom}));
         QCOMPARE(ok.status, 200);
 
         const HttpResponse other = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "stranger@example.com"}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "stranger@example.com"}, kAuth, kFrom}));
         QCOMPARE(other.status, 403);
     }
 
@@ -362,13 +590,13 @@ private slots:
 
         const HttpResponse noOrigin = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         QCOMPARE(noOrigin.status, 200);
 
         const HttpResponse anyOrigin = sendRawHttp(
             env.apiSock,
             buildRequest("GET", "/v1/health",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Origin", "https://evil.example"}}));
         QCOMPARE(anyOrigin.status, 403);
 
@@ -378,7 +606,7 @@ private slots:
         const HttpResponse badOrigin = sendRawHttp(
             env.apiSock,
             buildRequest("GET", "/v1/health",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Origin", "https://other.tailnet.ts.net"}}));
         QCOMPARE(badOrigin.status, 403);
     }
@@ -393,13 +621,13 @@ private slots:
         const HttpResponse r1 = sendRawHttp(
             env.apiSock,
             buildRequest("GET", "/v1/health",
-                         {{"Tailscale-User-Login", "alice@example.com"}, {"Origin", "null"}}));
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom, {"Origin", "null"}}));
         QCOMPARE(r1.status, 403);
 
         const HttpResponse r2 = sendRawHttp(
             env.apiSock,
             buildRequest("GET", "/v1/health",
-                         {{"Tailscale-User-Login", "alice@example.com"}, {"Origin", "NULL"}}));
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom, {"Origin", "NULL"}}));
         QCOMPARE(r2.status, 403);
     }
 
@@ -417,7 +645,7 @@ private slots:
         const HttpResponse ok = sendRawHttp(
             env.apiSock,
             buildRequest("POST", "/v1/command",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Content-Type", "Application/JSON; charset=utf-8"}},
                          body));
         QCOMPARE(ok.status, 200);
@@ -425,7 +653,7 @@ private slots:
         // Other media types and missing Content-Type -> 415.
         for (const QByteArray& ct :
              {QByteArray("text/plain"), QByteArray("application/x-www-form-urlencoded"), QByteArray()}) {
-            QList<QPair<QByteArray, QByteArray>> hdrs{{"Tailscale-User-Login", "alice@example.com"}};
+            QList<QPair<QByteArray, QByteArray>> hdrs{{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom};
             if (!ct.isEmpty()) hdrs.append({"Content-Type", ct});
             const HttpResponse r = sendRawHttp(env.apiSock, buildRequest("POST", "/v1/command", hdrs, body));
             QCOMPARE(r.status, 415);
@@ -442,23 +670,24 @@ private slots:
         api::ApiServer server(env.options());
         QVERIFY(server.start());
 
-        // OPTIONS preflight.
+        // OPTIONS preflight: browsers send no credentials on one, so it
+        // needs no token.
         const HttpResponse preflight = sendRawHttp(
             env.apiSock,
             buildRequest("OPTIONS", "/v1/command",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kFrom,
                           {"Origin", "https://pwa.tailnet.ts.net"}}));
         QCOMPARE(preflight.status, 204);
         QCOMPARE(preflight.headers.value("access-control-allow-origin"), QByteArray("https://pwa.tailnet.ts.net"));
         QCOMPARE(preflight.headers.value("access-control-allow-methods"), QByteArray("GET, POST"));
-        QCOMPARE(preflight.headers.value("access-control-allow-headers"), QByteArray("Content-Type"));
+        QCOMPARE(preflight.headers.value("access-control-allow-headers"), QByteArray("Authorization, Content-Type"));
         QCOMPARE(preflight.headers.value("vary"), QByteArray("Origin"));
 
         // GET reply carries CORS headers.
         const HttpResponse getResp = sendRawHttp(
             env.apiSock,
             buildRequest("GET", "/v1/health",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Origin", "https://pwa.tailnet.ts.net"}}));
         QCOMPARE(getResp.status, 200);
         QCOMPARE(getResp.headers.value("access-control-allow-origin"), QByteArray("https://pwa.tailnet.ts.net"));
@@ -468,7 +697,7 @@ private slots:
         const HttpResponse postResp = sendRawHttp(
             env.apiSock,
             buildRequest("POST", "/v1/command",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Origin", "https://pwa.tailnet.ts.net"},
                           {"Content-Type", "application/json"}},
                          R"({"action":"pane_list"})"));
@@ -494,7 +723,7 @@ private slots:
         const HttpResponse resp = sendRawHttp(
             env.apiSock,
             buildRequest("POST", "/v1/command",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Content-Type", "application/json"},
                           {"Transfer-Encoding", "chunked"}},
                          chunked));
@@ -517,7 +746,7 @@ private slots:
         const HttpResponse cl = sendRawHttp(
             env.apiSock,
             buildRequest("POST", "/v1/command",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Content-Type", "application/json"},
                           {"Content-Length", QByteArray::number(HttpConnection::kMaxBodyBytes + 1)}}));
         QCOMPARE(cl.status, 413);
@@ -528,7 +757,7 @@ private slots:
         const HttpResponse te = sendRawHttp(
             env.apiSock,
             buildRequest("POST", "/v1/command",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Content-Type", "application/json"},
                           {"Transfer-Encoding", "chunked"}},
                          hugeChunk));
@@ -546,7 +775,7 @@ private slots:
         const HttpResponse resp = sendRawHttp(
             env.apiSock,
             buildRequest("POST", "/v1/command",
-                         {{"Tailscale-User-Login", "Alice@Example.com"},
+                         {{"Tailscale-User-Login", "Alice@Example.com"}, kAuth, kFrom,
                           {"Content-Type", "application/json"}},
                          R"({"action":"pane_read","pane_id":"p42","lines":50})"));
         QCOMPARE(resp.status, 200);
@@ -582,7 +811,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(slowSock.state(), QLocalSocket::ConnectedState, 2000);
         slowSock.write(buildRequest(
             "POST", "/v1/command",
-            {{"Tailscale-User-Login", "alice@example.com"}, {"Content-Type", "application/json"}},
+            {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom, {"Content-Type", "application/json"}},
             R"({"action":"wait_output","pane_id":"1","text":"done","timeout_ms":3600000})"));
         slowSock.flush();
 
@@ -594,7 +823,7 @@ private slots:
         const HttpResponse fast = sendRawHttp(
             env.apiSock,
             buildRequest("POST", "/v1/command",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Content-Type", "application/json"}},
                          R"({"action":"pane_list"})"));
         QCOMPARE(fast.status, 200);
@@ -625,7 +854,7 @@ private slots:
             const HttpResponse r = sendRawHttp(
                 env.apiSock,
                 buildRequest("POST", "/v1/command",
-                             {{"Tailscale-User-Login", "alice@example.com"},
+                             {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                               {"Content-Type", "application/json"}},
                              R"({"action":")" + action + R"("})"));
             QCOMPARE(r.status, 400);
@@ -649,7 +878,7 @@ private slots:
         QLocalSocket s1;
         s1.connectToServer(env.apiSock);
         QTRY_COMPARE_WITH_TIMEOUT(s1.state(), QLocalSocket::ConnectedState, 2000);
-        s1.write(buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}}));
+        s1.write(buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         s1.flush();
 
         // Stream 2: filtered to pane_id=p2&type=agent_state.
@@ -657,7 +886,7 @@ private slots:
         s2.connectToServer(env.apiSock);
         QTRY_COMPARE_WITH_TIMEOUT(s2.state(), QLocalSocket::ConnectedState, 2000);
         s2.write(buildRequest("GET", "/v1/events?pane_id=p2&type=agent_state",
-                              {{"Tailscale-User-Login", "alice@example.com"}}));
+                              {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         s2.flush();
 
         QByteArray b1, b2;
@@ -696,7 +925,7 @@ private slots:
         QLocalSocket s;
         s.connectToServer(env.apiSock);
         QTRY_COMPARE_WITH_TIMEOUT(s.state(), QLocalSocket::ConnectedState, 2000);
-        s.write(buildRequest("GET", "/v1/events?type=queue", {{"Tailscale-User-Login", "alice@example.com"}}));
+        s.write(buildRequest("GET", "/v1/events?type=queue", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         s.flush();
         QTRY_COMPARE_WITH_TIMEOUT(fake.m_subscribers.size(), 1, 2000);
         QCOMPARE(fake.receivedCommands.last().value("type").toString(), QStringLiteral("queue"));
@@ -732,7 +961,7 @@ private slots:
         QLocalSocket s;
         s.connectToServer(env.apiSock);
         QTRY_COMPARE_WITH_TIMEOUT(s.state(), QLocalSocket::ConnectedState, 2000);
-        s.write(buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}}));
+        s.write(buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         s.flush();
 
         QByteArray buf;
@@ -755,7 +984,7 @@ private slots:
             auto s = std::make_unique<QLocalSocket>();
             s->connectToServer(env.apiSock);
             QTRY_COMPARE_WITH_TIMEOUT(s->state(), QLocalSocket::ConnectedState, 2000);
-            s->write(buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}}));
+            s->write(buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
             s->flush();
             streams.push_back(std::move(s));
         }
@@ -764,7 +993,7 @@ private slots:
         // 17th stream is refused with 503.
         const HttpResponse extra = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}}));
+            buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         QCOMPARE(extra.status, 503);
 
         for (auto& s : streams) s->disconnectFromServer();
@@ -780,7 +1009,7 @@ private slots:
         // Health reports cortland_running: false.
         const HttpResponse healthOff = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         QCOMPARE(healthOff.status, 200);
         const QJsonObject hOff = QJsonDocument::fromJson(healthOff.body).object();
         QCOMPARE(hOff.value("ok").toBool(), true);
@@ -790,7 +1019,7 @@ private slots:
         const HttpResponse cmd = sendRawHttp(
             env.apiSock,
             buildRequest("POST", "/v1/command",
-                         {{"Tailscale-User-Login", "alice@example.com"},
+                         {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom,
                           {"Content-Type", "application/json"}},
                          R"({"action":"pane_list"})"));
         QCOMPARE(cmd.status, 503);
@@ -801,7 +1030,7 @@ private slots:
         // Events -> 503 with exact error message.
         const HttpResponse ev = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}}));
+            buildRequest("GET", "/v1/events", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         QCOMPARE(ev.status, 503);
         QCOMPARE(QJsonDocument::fromJson(ev.body).object().value("error").toString(),
                  QStringLiteral("Cortland is not running"));
@@ -812,7 +1041,7 @@ private slots:
         QVERIFY(fake.start());
         const HttpResponse healthOn = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}}));
+            buildRequest("GET", "/v1/health", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         QCOMPARE(healthOn.status, 200);
         QCOMPARE(QJsonDocument::fromJson(healthOn.body).object().value("cortland_running").toBool(), true);
     }
@@ -825,7 +1054,7 @@ private slots:
 
         const HttpResponse r = sendRawHttp(
             env.apiSock,
-            buildRequest("GET", "/v1/does-not-exist", {{"Tailscale-User-Login", "alice@example.com"}}));
+            buildRequest("GET", "/v1/does-not-exist", {{"Tailscale-User-Login", "alice@example.com"}, kAuth, kFrom}));
         QCOMPARE(r.status, 404);
     }
 
@@ -836,6 +1065,11 @@ private slots:
         const QString ws = home + QStringLiteral("/ws");
         QDir().mkpath(ws);
         QDir().mkpath(home + QStringLiteral("/.config/cortland"));
+        // The token where production keeps it (defaultApiTokenPath), in this
+        // fake home: the server creates it on start.
+        const QString stateDir = home + QStringLiteral("/.local/state/cortland");
+        const QString tokenPath = stateDir + QStringLiteral("/api-token");
+        QCOMPARE(api::defaultApiTokenPath(), QDir::homePath() + QStringLiteral("/.local/state/cortland/api-token"));
 
         // Build sandbox args BEFORE Remote / api.sock is started.
         Sandbox::Options so;
@@ -848,10 +1082,15 @@ private slots:
         QVERIFY(!args.join('\n').contains(runtimeDir));
         QVERIFY(!args.join('\n').contains(QStringLiteral("/run/user")));
         QVERIFY(!args.join('\n').contains(QStringLiteral("api.sock")));
+        // Nor the token's folder, or anything above it but home's own tmpfs.
+        for (const QString& a : args) {
+            QVERIFY2(!a.startsWith(home + QStringLiteral("/.local/state")), qPrintable(a));
+            QVERIFY2(a != home + QStringLiteral("/.local"), qPrintable(a));
+        }
 
         // If bwrap can create user namespaces here, start a sandboxed process
         // BEFORE api.sock is created, then start ApiServer, then verify the
-        // already-running sandboxed process cannot see api.sock.
+        // already-running sandboxed process cannot see api.sock or the token.
         bool canBwrap = false;
         if (Sandbox::available()) {
             QProcess probe;
@@ -859,18 +1098,23 @@ private slots:
             probe.waitForFinished(3000);
             canBwrap = (probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0);
         }
+        const QString probeScript =
+            QStringLiteral("test -e \"%1\" && echo VISIBLE || echo HIDDEN; "
+                           "cat \"%2\" 2>/dev/null || echo UNREADABLE")
+                .arg(env.apiSock, tokenPath);
 
         QProcess boxed;
         if (canBwrap) {
-            const QString script = QStringLiteral("read line; test -e \"%1\" && echo VISIBLE || echo HIDDEN")
-                                       .arg(env.apiSock);
-            boxed.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", script}, so));
+            boxed.start(Sandbox::bwrapPath(),
+                        Sandbox::buildArgs("/bin/sh", {"-c", QStringLiteral("read line; ") + probeScript}, so));
             QVERIFY(boxed.waitForStarted(3000));
         }
 
         // Now switch Remote on (start ApiServer, creating api.sock).
         {
-            api::ApiServer server(env.options());
+            api::ServerOptions opts = env.options();
+            opts.tokenPath = tokenPath;
+            api::ApiServer server(opts);
             QVERIFY(server.start());
 
             struct stat dirSt{};
@@ -881,12 +1125,46 @@ private slots:
             QCOMPARE(::stat(QFile::encodeName(env.apiSock).constData(), &sockSt), 0);
             QCOMPARE(sockSt.st_mode & 0777, mode_t(0600));
 
+            // The token: a private file, 64 hex digits, in a folder made private
+            // (new here; an existing one is left as it is).
+            struct stat tokSt{};
+            QCOMPARE(::lstat(QFile::encodeName(tokenPath).constData(), &tokSt), 0);
+            QVERIFY(S_ISREG(tokSt.st_mode));
+            QCOMPARE(tokSt.st_mode & 0777, mode_t(0600));
+            QCOMPARE(tokSt.st_uid, ::getuid());
+            struct stat stateSt{};
+            QCOMPARE(::stat(QFile::encodeName(stateDir).constData(), &stateSt), 0);
+            QCOMPARE(stateSt.st_mode & 0777, mode_t(0700));
+            const QByteArray token = api::readApiToken(tokenPath);
+            QCOMPARE(token.size(), 64);
+            QVERIFY(QByteArray::fromHex(token).toHex() == token);
+            // Starting again keeps it, so paired devices stay paired.
+            QCOMPARE(api::ensureApiToken(tokenPath), token);
+
+            // It is the token the server wants.
+            const HttpResponse ok = sendRawHttp(
+                env.apiSock, buildRequest("GET", "/v1/health",
+                                          {{"Tailscale-User-Login", "alice@example.com"}, kFrom,
+                                           {"Authorization", "Bearer " + token}}));
+            QCOMPARE(ok.status, 200);
+
             if (canBwrap) {
                 boxed.write("go\n");
                 boxed.closeWriteChannel();
                 QVERIFY(boxed.waitForFinished(3000));
-                QCOMPARE(QString::fromUtf8(boxed.readAllStandardOutput()).trimmed(),
-                         QStringLiteral("HIDDEN"));
+                const QString out = QString::fromUtf8(boxed.readAllStandardOutput());
+                QVERIFY2(!out.contains(QString::fromLatin1(token)), qPrintable(out));
+                QCOMPARE(out.trimmed(), QStringLiteral("HIDDEN\nUNREADABLE"));
+
+                // A pane sandboxed after the token exists can't read it either.
+                QProcess later;
+                later.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", probeScript}, so));
+                QVERIFY(later.waitForFinished(3000));
+                const QString laterOut = QString::fromUtf8(later.readAllStandardOutput());
+                QVERIFY2(!laterOut.contains(QString::fromLatin1(token)), qPrintable(laterOut));
+                QCOMPARE(laterOut.trimmed(), QStringLiteral("HIDDEN\nUNREADABLE"));
+            } else {
+                qWarning("bwrap can't run here: the sandboxed reads weren't tried");
             }
         }
 
