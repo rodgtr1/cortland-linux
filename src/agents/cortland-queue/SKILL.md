@@ -338,8 +338,9 @@ again, the item goes to the person.
   person. The answer arrives in your input. A "Correction from the person, overruling the
   lead" replaces the lead's answer: follow it.
 - A bug outside your item that **doesn't block** you (often in a phase you build on):
-  don't fix it in your branch, which would mix unreviewed changes into your diff. Add a
-  fix item and carry on:
+  don't fix it in your branch, which would mix unreviewed changes into your diff. Check
+  for drift first ("Does it belong on this stack?", below). If the stack needs it fixed,
+  add a fix item and carry on; if not, note it briefly in your report and carry on.
 
   ```sh
   cortland-ctl queue add --fix-of <id of the item whose work has the bug> \
@@ -347,8 +348,9 @@ again, the item goes to the person.
       "<what's wrong, where, and how to tell it's fixed>"
   ```
 
-  It's checked against what's known first ("Is it known already?", below). "How to tell it's fixed" follows the done-when rules in "Writing the spec", flaky
-  tests included. So does a reviewer's `--fix-of` item.
+  It's checked against what's known first ("Is it known already?", below). "How to tell
+  it's fixed" follows the done-when rules in "Writing the spec", flaky tests included. So
+  does a reviewer's `--fix-of` item.
 
   It's a draft at the end of that item's stack, for the person to mark ready. Mention
   it in your report. The same rule as planning step 2 decides which item it's a fix
@@ -364,11 +366,30 @@ again, the item goes to the person.
 - Told to stop because your base changed (a dependency was retried or dropped): stop;
   don't commit more.
 
+## Does it belong on this stack?
+
+For workers and reviewers, before any `--fix-of` item. Each one is more work the stack's
+PR waits for, and a fix of a fix of a fix is often a sign that the work has drifted from
+what was asked. Take most care when your item is itself a fix, or the stack already has
+follow-ups. Pause and compare the finding with the **original task's** intent, not with
+the last fix: `cortland-ctl queue show <id>` prints an item's `spec`, and its `fix_of`
+when it's a fix, so follow that back to the first item.
+
+- **The change broke something that worked, or misses something the original spec asks
+  for:** always flag it, however many fixes came before. Drift is never a reason to let a
+  real bug through.
+- **An edge case that was there before this work, or a cleanup beside the original goal:**
+  don't chain another fix onto the stack. Note it briefly (a reviewer in the sign-off, a
+  worker in the report), so the person can decide whether to queue it separately later.
+
+Write a fix that does belong in plain English: what goes wrong, when, and how to tell it's
+fixed. No boilerplate labels or code phrases.
+
 ## Is it known already?
 
 A worker or reviewer on a long-lived stack keeps finding what others have: a failure
 fixed on main since the stack started, or one a fix item (maybe a fix of a fix, in another
-stack) already has. So before you add a fix item:
+stack) already has. So before you add a fix item that belongs on the stack:
 
 1. Get the evidence: which test fails, with what message, on which commit, and the cause
    if you know it. Every fix of a phase inherits its title ("Fix: Phase 3 …"), so a title
@@ -394,8 +415,8 @@ stack) already has. So before you add a fix item:
    - **You can't tell**: the same command with `--uncertain "<what you saw and why you
      can't tell, naming each item>"`. It's added as a draft with your reason for the person.
 
-Never leave a finding out: each is either added or in your report with what has it. A
-finding with no test is compared by its text and the files and code it names, so name them.
+Never leave a finding out: each is either added, or in your report or sign-off (with what
+has it, or as a note when it doesn't belong on this stack). A finding with no test is compared by its text and the files and code it names, so name them.
 If it says origin couldn't be asked, or has commits not fetched here, say in your report
 that the default branch wasn't fully checked. One look is enough: don't poll for changes.
 
@@ -421,10 +442,17 @@ judge it with fresh eyes. You are in its worktree, on its branch.
   cortland-ctl queue verdict <id> needs_you "<what the person must decide>"
   ```
 
+- Keep the bar high for real bugs: a regression the change introduced or a missed
+  requirement of the spec is always flagged.
+- Before you add a follow-up, check for drift ("Does it belong on this stack?", above),
+  above all when you're reviewing a fix or the stack already has follow-ups. An edge case
+  that was there before, or a cleanup beside the original goal, is no reason for another
+  `--fix-of` or a `send_back`: if nothing else is left, give `accept` and note it briefly
+  in the sign-off.
 - A follow-up is checked against what's known first ("Is it known already?", above). When
   all that's left is known, give `accept` and name what has it: `follow_ups` needs an item
   you added.
-- `follow_ups` when it passes but something is left; `send_back` when it doesn't do
+- `follow_ups` when it passes but something the original task needs is left; `send_back` when it doesn't do
   what the spec asks yet. `needs_you` only for what isn't yours: a change of scope, a
   product choice, something you can't judge, or a change to the interface you can't
   see (no screenshots of it in the item's evidence folder, which your brief names; you

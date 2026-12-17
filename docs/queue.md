@@ -917,8 +917,10 @@ is, fix on top.**
    phase-1 changes):
    - The bug blocks its work: it asks with `cortland-ctl ask`. The item
      becomes `blocked`, and you answer "fix it in your branch" or "wait".
-   - The bug doesn't block it: it runs `cortland-ctl queue add --fix-of <id>`
-     and carries on. That creates a draft fix item at the end of the item's
+   - The bug doesn't block it: it compares it with the original task's goal.
+     An edge case that was there before, or a cleanup beside the goal, only
+     gets a note in its report, for you to queue separately if you want it.
+     Otherwise it runs `cortland-ctl queue add --fix-of <id>` and carries on. That creates a draft fix item at the end of the item's
      stack, after its last item that isn't dropped. With no stack it goes
      after the newest fix of that item that isn't dropped (a fix of a fix
      counts), or after the item itself when it's the first, so it builds on
@@ -1459,8 +1461,13 @@ reviewer can't start, the item is yours as soon as its checks pass.
   to change it for every item.
 - **One verdict,** with `cortland-ctl queue verdict <id> <verdict> "<text>"`,
   accepted only from that item's current reviewer's pane:
-  - `accept`, with a short sign-off: what it checked, why it passes.
-  - `follow_ups`: it passes, and what's left becomes fix items the reviewer
+  - `accept`, with a short sign-off: what it checked, why it passes. Before
+    adding a fix item the reviewer checks for drift from the original task
+    (a fix's brief names the item it fixes): an edge case that was there
+    before, or a cleanup beside the goal, is a note in the sign-off, not
+    another fix the PR waits for. Regressions and missed requirements are
+    always flagged.
+  - `follow_ups`: it passes, and what's left of the task becomes fix items the reviewer
     adds itself first (`queue add --fix-of <id>`), named in the sign-off.
     They start as drafts, or ready with `[queue] followups = "ready"`
     (only on a `follow_ups` verdict that's acted on: with any other verdict,
