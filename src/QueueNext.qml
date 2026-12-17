@@ -226,6 +226,8 @@ Column {
         }
         Connections {
             target: box.qv.model
+            // A view with no QueueModel of its own (the app's tests) has none to hear.
+            ignoreUnknownSignals: true
             function onMergeLine(l) {
                 if (!merge.printing || l.unit !== box.unit || l.head !== merge.m.head || l.step_index !== merge.stepIndex) return
                 merge.liveLine = l.line || ""
