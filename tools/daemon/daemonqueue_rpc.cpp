@@ -482,6 +482,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         run.on = true;
         run.why.clear();
         run.paused.clear();
+        queueSaveRunner(root);
         queueTick(root);
         queueChanged(root);
         return reply(qOk(status()));
@@ -491,6 +492,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         run.on = false;
         run.why.clear();
         run.paused.clear();
+        queueSaveRunner(root);
         queueChanged(root);
         return reply(qOk(status()));
     }

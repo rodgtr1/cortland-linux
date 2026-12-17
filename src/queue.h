@@ -355,6 +355,36 @@ private:
 // naming the fields that need approving.
 bool privilegedTrusted(const TrustStore& store, const QString& root, const Item& item, QString* why = nullptr);
 
+// Whether a repository's runner is on, and why it paused itself (a usage
+// limit; empty: it didn't), kept across restarts in <queue folder>/runner.json.
+struct RunnerState {
+    bool on = false;
+    QString paused;
+};
+QString runnerPath(const QString& dir);
+// Off when there's no file, or it can't be read; never on while `paused`.
+RunnerState loadRunner(const QString& dir);
+// Writes only a change: the folder is watched, and each write refreshes the panels.
+bool saveRunner(const QString& dir, const RunnerState& state, QString* error = nullptr);
+
+// The repositories whose runner the person started, each with the cortlandd
+// (its socket) that runs it: $XDG_STATE_HOME/cortland/queue-runners.json
+// (written atomically, 0600). It's how a restarted cortlandd finds them, and
+// what makes a runner.json count: one that came with a clone starts nothing,
+// and neither does a second cortlandd on another socket.
+class RunnerStore {
+public:
+    // Empty: defaultPath().
+    explicit RunnerStore(const QString& path = {});
+    static QString defaultPath();
+    QStringList roots(const QString& daemon) const;
+    bool isStarted(const QString& root, const QString& daemon) const;
+    bool setStarted(const QString& root, const QString& daemon, bool on, QString* error = nullptr);
+
+private:
+    QString m_path;
+};
+
 // Ready rule: an item can be marked ready only from draft, and in a repo with
 // no checks only if its done_when is a sentence (not "verify").
 bool canMarkReady(const Item& item, bool repoHasChecks, QString* why = nullptr);
