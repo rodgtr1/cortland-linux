@@ -328,7 +328,10 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
                                        const QString& targetBranch, bool sandboxed) {
     const QString dir = QDir(runsDir(root)).filePath(unit + QLatin1Char('-') + QUuid::createUuid().toString(QUuid::Id128).left(12));
     QueueRunner::Candidate& run = m_queues[root].candidates[unit];
-    run = {dir, head, target, {}, {}, {}, 0, 0};
+    run = QueueRunner::Candidate{};
+    run.dir = dir;
+    run.head = head;
+    run.target = target;
     queueCandidateState(root, unit, QStringLiteral("checking"));
     qInfo("queue %s: %s's accepted %s is checked with %s at %s in %s", qPrintable(root), qPrintable(unit),
           qPrintable(head.left(12)), qPrintable(targetBranch), qPrintable(target.left(12)), qPrintable(dir));

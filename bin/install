@@ -17,4 +17,8 @@ if ! grep -q "\"buildId\": *\"$build_id\"" "$ROOT/dist/manifest.json" 2>/dev/nul
         echo "Couldn't fetch the release's cortlandd; remote hosts won't be installable from this package." >&2
 fi
 cd "$ROOT/pkgbuild"
-exec makepkg -fsi "$@"
+makepkg -fsi "$@"
+# Keep an active cortland-api user service on the newly installed binary.
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user try-restart cortland-api.service 2>/dev/null || true
+fi

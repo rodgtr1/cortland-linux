@@ -12,6 +12,7 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QLoggingCategory>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -549,6 +550,13 @@ int main(int argc, char* argv[]) {
 
     const QVariantMap daemonCheck =
         remotePendingConsent ? QVariantMap{} : session.checkDaemonOnStartup(isRemote ? QString() : daemonSock);
+    if (!isRemote && daemonCheck.value(QStringLiteral("upgraded")).toBool()) {
+        // Keep cortland-api on the same build when cortlandd upgrades; try-restart
+        // is a no-op when the user service is not running.
+        QProcess::startDetached(QStringLiteral("systemctl"),
+                                {QStringLiteral("--user"), QStringLiteral("try-restart"),
+                                 QStringLiteral("cortland-api.service")});
+    }
     bool daemonOwnsControl = false;
     const bool cliTakeover = parser.isSet(takeoverOpt);
     // Step 4b: side-by-side attach without a prompt (the Attach alongside /
