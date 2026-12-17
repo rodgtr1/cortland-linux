@@ -395,15 +395,18 @@ inline QString defaultControlSocketPath(const QString& socketEnv = qEnvironmentV
     return QDir::cleanPath(QDir::homePath() + QStringLiteral("/.config/cortland/cortland.sock"));
 }
 
-// Next to the control socket, named after it: cortland.sock →
-// cortland-sandbox.sock, cortland-dev.sock → cortland-dev-sandbox.sock. The
-// window (Automation::sandboxSocketPath) and cortlandd must agree, or a
+// In a folder of its own beside the control socket, named after it:
+// cortland.sock → cortland-sandbox/cortland.sock, cortland-dev.sock →
+// cortland-dev-sandbox/cortland-dev.sock. Sandboxes mount that folder (never
+// the control socket's), so a socket bound again there in a takeover is
+// still reached, and the real one beside it never is (Sandbox::buildArgs).
+// The window (Automation::sandboxSocketPath) and cortlandd must agree, or a
 // sandboxed pane finds nothing at its socket path.
 inline QString sandboxControlSocketPath(const QString& controlSocketPath) {
     if (controlSocketPath.isEmpty()) return {};
     const QFileInfo main(controlSocketPath);
     return QDir::cleanPath(main.absolutePath() + QLatin1Char('/') + main.completeBaseName() +
-                           QStringLiteral("-sandbox.sock"));
+                           QStringLiteral("-sandbox/") + main.fileName());
 }
 
 inline QString defaultSocketPath(const QString& daemonSocketEnv = qEnvironmentVariable("CORTLAND_DAEMON_SOCKET"),

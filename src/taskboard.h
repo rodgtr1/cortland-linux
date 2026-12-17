@@ -119,6 +119,13 @@ QString queueRoot(const Task& task);
 // the queue has its own checks, review, Accept and Send back.
 bool isQueueTask(const Task& task);
 
+// A queue item's reviewer: no agent's pane may type into it or send it mail
+// (pane_run, pane_send_text, pane_send_key, pane_message), not even its
+// worker's, which shares its worktree and sandbox. Its verdict is its own.
+bool isQueueReviewer(const Task& task, const Worker& worker);
+inline const char* const kQueueReviewerRefusal =
+    "Not allowed: %1 into a queue reviewer's pane from an agent's pane (the reviewer judges the work on its own)";
+
 // Serialization for daemon/window sync, task file persistence, and live takeover handoff.
 QJsonObject toJson(const Task& task);
 Task fromJson(const QJsonObject& obj);

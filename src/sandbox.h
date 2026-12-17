@@ -38,7 +38,9 @@ struct Options {
     // (CORTLAND_SOCKET_PATH). The restricted socket is mounted there; with
     // none, the path is masked so the real socket can't be reached.
     QString socketPath;
-    // The restricted socket for sandboxed panes (Automation::sandboxSocketPath).
+    // The restricted socket for sandboxed panes (Automation::sandboxSocketPath),
+    // in a folder of its own: that folder is mounted, and socketPath inside
+    // is a link into it.
     QString sandboxSocketPath;
     // The cortlandd PTY daemon socket: always masked so sandboxed panes cannot
     // reach or control other sessions.

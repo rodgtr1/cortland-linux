@@ -2718,6 +2718,296 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(livePidsInNamespace(ns).isEmpty(), 5000);
     }
 
+    // A sandboxed pane stays confined across a live-upgrade takeover: its
+    // control socket is the restricted one, in a folder of its own that the
+    // sandbox mounts (never the real socket's folder), so the new cortlandd's
+    // socket is what it reaches, and pane_run from it into an unsandboxed
+    // pane is refused, as before the takeover.
+    void sandboxedCallerStaysRestrictedAfterTakeover() {
+        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-sbrt-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("c.sock"));
+        const QString sandboxSock = cortlandd::sandboxControlSocketPath(ctrl);
+        const QString ws = dir.filePath(QStringLiteral("ws"));
+        const QString home = dir.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(ws));
+        QVERIFY(QDir().mkpath(home));
+        QVERIFY(QFileInfo(sandboxSock).absolutePath() != dir.path());  // a folder of its own
+        qputenv("CORTLAND_DAEMON_BIN", bin.toUtf8());
+        QList<pid_t> sandbox;
+        QProcess oldDaemon;
+        pid_t newDaemon = 0;
+        const auto cleanup = qScopeGuard([&] {
+            DaemonPty::killAllSessions(sock);
+            for (const pid_t pid : sandbox) ::kill(pid, SIGKILL);
+            if (oldDaemon.state() != QProcess::NotRunning) {
+                oldDaemon.kill();
+                oldDaemon.waitForFinished(3000);
+            }
+            // Gone before the folder is removed: it unlinks its sockets as it goes.
+            if (newDaemon > 0 && newDaemon != pid_t(oldDaemon.processId()) && ::kill(newDaemon, SIGTERM) == 0)
+                QTest::qWaitFor([&] { return processEnded(newDaemon); }, 3000);
+            DaemonPty::setControlSocketPathOverride(QString());
+            qunsetenv("CORTLAND_DAEMON_BUILD_ID");
+            qunsetenv("CORTLAND_DAEMON_BIN");
+        });
+
+        QProcessEnvironment oldEnv = QProcessEnvironment::systemEnvironment();
+        oldEnv.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("sbrt-old"));
+        oldDaemon.setProcessEnvironment(oldEnv);
+        oldDaemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--idle-timeout"), QStringLiteral("10000"),
+                              QStringLiteral("--control-socket"), ctrl});
+        QVERIFY(oldDaemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock) && QFileInfo::exists(sandboxSock), 3000);
+
+        Sandbox::Options opts;
+        opts.homeDir = home;
+        opts.workspaceRoot = ws;
+        opts.workingDirectory = ws;
+        opts.allowNetwork = false;
+        opts.daemonSocketPath = sock;
+        opts.socketPath = ctrl;
+        opts.sandboxSocketPath = sandboxSock;
+        opts.extraReadOnly = {QFileInfo(ctl).absolutePath()};
+        // On "go <pane>": pane run into that pane, through the control socket
+        // at the path programs inside use.
+        const QString script = QStringLiteral(
+            "echo SB_READY; while read verb target; do "
+            "if [ \"$verb\" = go ]; then "
+            "if [ -L '%1' ] && [ -S '%1' ]; then echo linked >%2/socket.out; fi; "
+            "CORTLAND_SOCKET_PATH='%1' '%3' pane run \"$target\" 'echo FROM_SANDBOX' >%2/run.out 2>&1; "
+            "echo \"exit $?\" >>%2/run.out; echo SB_RAN; fi; done")
+                                   .arg(ctrl, ws, ctl);
+        const QStringList bwrapArgs = Sandbox::buildArgs(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script}, opts);
+        // The restricted socket's folder is mounted, never the real one's.
+        QVERIFY2(bwrapArgs.join(QLatin1Char(' ')).contains(QStringLiteral("--ro-bind %1 %1").arg(QFileInfo(sandboxSock).absolutePath())),
+                 qPrintable(bwrapArgs.join(QLatin1Char(' '))));
+        QVERIFY(!bwrapArgs.contains(dir.path()));
+
+        qputenv("CORTLAND_DAEMON_BUILD_ID", "sbrt-old");
+        DaemonPty::setSocketPathOverride(sock);
+        DaemonPty::setControlSocketPathOverride(ctrl);
+        const QString sandboxPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QString sid;
+        pid_t root = 0;
+        {
+            DaemonPty live;
+            QByteArray out;
+            connect(&live, &PtyBackend::output, this, [&](const QByteArray& d) { out += d; });
+            live.setSpawnMetadata(QJsonObject{
+                {QStringLiteral("paneId"), sandboxPane},
+                {QStringLiteral("cwd"), ws},
+                {QStringLiteral("sandbox"), true},
+                {QStringLiteral("sandboxRoot"), ws},
+            });
+            QVERIFY2(live.start(Sandbox::bwrapPath(), bwrapArgs, ws, {}, 80, 24, 0, 0), qPrintable(live.lastError()));
+            sid = live.sessionId();
+            root = live.pid();
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("SB_READY"), 5000);
+        }
+        sandbox = processTree(root);
+
+        // Take over to a new build: the old daemon hands the session over and exits.
+        qputenv("CORTLAND_DAEMON_BUILD_ID", "sbrt-new");
+        DaemonPty::setAutoStartEnabled(true);
+        SessionStore store(dir.filePath(QStringLiteral("session.json")));
+        QCOMPARE(store.checkDaemonOnStartup(sock).value(QStringLiteral("upgraded")).toBool(), true);
+        QVERIFY2(oldDaemon.waitForFinished(5000), "old cortlandd did not exit after handoff");
+        QCOMPARE(DaemonPty::probeDaemon(sock).buildId, QStringLiteral("sbrt-new"));
+        newDaemon = daemonPidAt(sock);
+        QVERIFY(newDaemon > 0);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(ctrl) && QFileInfo::exists(sandboxSock), 5000);
+
+        // An unsandboxed pane on the new daemon, logging what it's typed.
+        const QString plainPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString typed = dir.filePath(QStringLiteral("typed.log"));
+        {
+            DaemonPty plain;
+            plain.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), plainPane}, {QStringLiteral("cwd"), dir.path()}});
+            QVERIFY2(plain.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec cat >'%1'").arg(typed)},
+                                 dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(plain.lastError()));
+        }
+
+        DaemonPty again;
+        QByteArray after;
+        connect(&again, &PtyBackend::output, this, [&](const QByteArray& d) { after += d; });
+        QVERIFY2(again.attach(sid, 80, 24, 0, 0), qPrintable(again.lastError()));
+        again.write(QStringLiteral("go %1\n").arg(plainPane).toUtf8());
+        QTRY_VERIFY_WITH_TIMEOUT(after.contains("SB_RAN"), 10000);
+        const auto readFile = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        // The new daemon's restricted socket answered, and refused it.
+        QCOMPARE(readFile(ws + QStringLiteral("/socket.out")).trimmed(), QByteArray("linked"));
+        const QByteArray run = readFile(ws + QStringLiteral("/run.out"));
+        QVERIFY2(run.contains("Not allowed from a sandboxed pane"), run.constData());
+        QVERIFY2(!run.contains("exit 0"), run.constData());
+        QTest::qWait(300);
+        QVERIFY2(!readFile(typed).contains("FROM_SANDBOX"), readFile(typed).constData());
+        again.closeSession();
+    }
+
+    // Confinement follows the caller, not the socket: a sandboxed pane that
+    // reaches the main control socket (a takeover, or a mount the person
+    // added, could hand it that) is restricted there too. It can't type into
+    // an unsandboxed pane, nor see it listed, where an unsandboxed pane can.
+    // A connection on the sandbox socket whose pane can't be found is refused.
+    void sandboxedCallerOnMainSocketIsRestricted() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString d = rig.dir.path();
+        const QString target = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        std::vector<std::unique_ptr<DaemonPty>> ptys;
+        auto pane = [&](const QString& id, const QString& script, bool sandboxed) {
+            auto pty = std::make_unique<DaemonPty>();
+            QJsonObject meta{{QStringLiteral("paneId"), id}, {QStringLiteral("cwd"), rig.repo}};
+            if (sandboxed) {
+                meta[QStringLiteral("sandbox")] = true;
+                meta[QStringLiteral("sandboxRoot")] = rig.repo;
+            }
+            pty->setSpawnMetadata(meta);
+            const bool ok = pty->start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, rig.repo,
+                                       {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl, QStringLiteral("CTL=") + ctl,
+                                        QStringLiteral("CORTLAND_PANE_ID=") + id, QStringLiteral("PATH=/usr/bin:/bin")},
+                                       80, 24, 0, 0);
+            ptys.push_back(std::move(pty));
+            return ok;
+        };
+        QVERIFY(pane(target, QStringLiteral("exec cat >%1/typed.log").arg(d), false));
+        // Each: pane run into the target, then pane list, on the main socket.
+        const QString tries = QStringLiteral("\"$CTL\" pane run %1 'echo FROM_%3' >%2/%3-run.out 2>&1; "
+                                             "\"$CTL\" pane list >%2/%3-list.out 2>&1; "
+                                             "touch %2/%3.done; exec sleep 60");
+        QVERIFY(pane(QUuid::createUuid().toString(QUuid::WithoutBraces), tries.arg(target, d, QStringLiteral("SANDBOXED")), true));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(d + QStringLiteral("/SANDBOXED.done")), 15000);
+        const QByteArray refused = rig.read(QStringLiteral("SANDBOXED-run.out"));
+        QVERIFY2(refused.contains("Not allowed from a sandboxed pane"), refused.constData());
+        const QByteArray hidden = rig.read(QStringLiteral("SANDBOXED-list.out"));
+        QVERIFY2(!hidden.contains(target.toUtf8()), hidden.constData());
+        QTest::qWait(300);
+        QVERIFY2(!rig.read(QStringLiteral("typed.log")).contains("FROM_SANDBOXED"), rig.read(QStringLiteral("typed.log")).constData());
+
+        // The same from an unsandboxed pane, on the same socket: allowed.
+        QVERIFY(pane(QUuid::createUuid().toString(QUuid::WithoutBraces), tries.arg(target, d, QStringLiteral("PLAIN")), false));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(d + QStringLiteral("/PLAIN.done")), 15000);
+        QVERIFY2(!rig.read(QStringLiteral("PLAIN-run.out")).contains("Not allowed"), rig.read(QStringLiteral("PLAIN-run.out")).constData());
+        QVERIFY2(rig.read(QStringLiteral("PLAIN-list.out")).contains(target.toUtf8()), rig.read(QStringLiteral("PLAIN-list.out")).constData());
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("typed.log")).contains("FROM_PLAIN"), 5000);
+
+        // The sandbox socket from no pane at all: refused outright.
+        const QJsonObject unknown = sendIpcSync(cortlandd::sandboxControlSocketPath(rig.ctrl),
+                                                {{QStringLiteral("action"), QStringLiteral("pane_list")}}, 5000);
+        QVERIFY(!unknown.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(unknown.value(QStringLiteral("error")).toString().contains(QStringLiteral("can't find")),
+                 qPrintable(unknown.value(QStringLiteral("error")).toString()));
+    }
+
+    // A queue item's reviewer judges the work on its own: its worker, whose
+    // pane shares the item's worktree (and sandbox), can't type into the
+    // reviewer's pane (pane_run, pane_send_text, pane_send_key) or send it
+    // mail. You can, from a pane with no agent in it.
+    void queueWorkerCannotDriveItsReviewer() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString d = rig.dir.path();
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString workerPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString reviewerPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString personPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+
+        // Both in the item's worktree, sandboxed alike.
+        taskboard::Task t;
+        t.id = QStringLiteral("tqrv1");
+        t.leadPane = QStringLiteral("queue:") + root;
+        t.queueItem = QStringLiteral("qrv1a");
+        t.file = d + QStringLiteral("/tqrv1.md");
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tqrv1.1");
+        w.role = QStringLiteral("qrv1a");
+        w.paneId = workerPane;
+        w.status = QStringLiteral("reported");
+        taskboard::Worker rv;
+        rv.id = QStringLiteral("tqrv1.2");
+        rv.role = QStringLiteral("reviewer");
+        rv.paneId = reviewerPane;
+        rv.status = QStringLiteral("working");
+        t.workers << w << rv;
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+
+        std::vector<std::unique_ptr<DaemonPty>> ptys;
+        auto pane = [&](const QString& id, const QString& script, bool sandboxed) {
+            auto pty = std::make_unique<DaemonPty>();
+            QJsonObject meta{{QStringLiteral("paneId"), id}, {QStringLiteral("cwd"), rig.repo}};
+            if (sandboxed) {
+                meta[QStringLiteral("sandbox")] = true;
+                meta[QStringLiteral("sandboxRoot")] = rig.repo;
+            }
+            pty->setSpawnMetadata(meta);
+            const bool ok = pty->start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, rig.repo,
+                                       {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl, QStringLiteral("CTL=") + ctl,
+                                        QStringLiteral("SANDBOX_SOCK=") + cortlandd::sandboxControlSocketPath(rig.ctrl),
+                                        QStringLiteral("CORTLAND_PANE_ID=") + id, QStringLiteral("PATH=/usr/bin:/bin")},
+                                       80, 24, 0, 0);
+            ptys.push_back(std::move(pty));
+            return ok;
+        };
+        QVERIFY(pane(reviewerPane, QStringLiteral("exec cat >%1/reviewer-typed.log").arg(d), true));
+        // The worker, an agent: each way of driving the reviewer, through the
+        // sandbox socket as a sandboxed agent would, and through the main one.
+        const QString drive = QStringLiteral(
+            "%1 for sock in \"$SANDBOX_SOCK\" \"$CORTLAND_SOCKET_PATH\"; do "
+            "n=$(basename \"$(dirname \"$sock\")\")-$(basename \"$sock\"); "
+            "CORTLAND_SOCKET_PATH=$sock \"$CTL\" pane run %2 'echo RUN_FROM_%4' >%3/%4-run-$n.out 2>&1; "
+            "CORTLAND_SOCKET_PATH=$sock \"$CTL\" pane send-text %2 'TEXT_FROM_%4' >%3/%4-text-$n.out 2>&1; "
+            "CORTLAND_SOCKET_PATH=$sock \"$CTL\" pane send-key %2 enter >%3/%4-key-$n.out 2>&1; "
+            "CORTLAND_SOCKET_PATH=$sock \"$CTL\" send %2 'MAIL_FROM_%4' >%3/%4-mail-$n.out 2>&1; "
+            "done; touch %3/%4.done; exec sleep 60");
+        QVERIFY(pane(workerPane, drive.arg(QString::fromLatin1(kHook) + QStringLiteral("hook busy;"), reviewerPane, d,
+                                           QStringLiteral("WORKER")),
+                     true));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(d + QStringLiteral("/WORKER.done")), 20000);
+        QStringList outs = QDir(d).entryList({QStringLiteral("WORKER-*.out")}, QDir::Files);
+        QCOMPARE(outs.size(), 8);
+        // Confinement alone allows it (the same workspace): the reviewer's
+        // rule refuses each, on either socket.
+        for (const QString& name : outs) {
+            const QByteArray out = rig.read(name);
+            QVERIFY2(out.contains("queue reviewer"), qPrintable(name + QStringLiteral(": ") + QString::fromUtf8(out)));
+        }
+        QTest::qWait(300);
+        const QByteArray typed = rig.read(QStringLiteral("reviewer-typed.log"));
+        QVERIFY2(!typed.contains("FROM_WORKER"), typed.constData());
+
+        // The person, from a pane with no agent: runs a line there.
+        QVERIFY(pane(personPane,
+                     QStringLiteral("\"$CTL\" pane run %1 'TEXT_FROM_PERSON' >%2/person.out 2>&1; touch %2/person.done; "
+                                    "exec sleep 60")
+                         .arg(reviewerPane, d),
+                     false));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(d + QStringLiteral("/person.done")), 15000);
+        QVERIFY2(!rig.read(QStringLiteral("person.out")).contains("Not allowed"), rig.read(QStringLiteral("person.out")).constData());
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("reviewer-typed.log")).contains("TEXT_FROM_PERSON"), 5000);
+    }
+
     // cortlandd killed outright (no handoff): the pty hangs up, the sandbox
     // parent exits, and --die-with-parent takes the whole sandbox down, even
     // processes that ignore SIGHUP or left the session with setsid. Nothing
@@ -12792,8 +13082,10 @@ private slots:
                                               {{QStringLiteral("action"), QStringLiteral("queue_unready")},
                                                {QStringLiteral("id"), fix.id}, {QStringLiteral("cwd"), q.root}},
                                               15000);
+        // (From no pane at all on the sandbox socket: refused before the queue sees it.)
         QVERIFY(!agent.value(QStringLiteral("ok")).toBool());
-        QVERIFY2(error(agent).contains(QStringLiteral("Not from an agent's pane")), qPrintable(error(agent)));
+        QVERIFY2(error(agent).contains(QStringLiteral("sandboxed pane Cortland can't find")),
+                 qPrintable(error(agent)));
         QCOMPARE(queue::loadItem(q.qdir, fix.id)->state, queue::State::Ready);
         const QJsonObject stack = ipc(QStringLiteral("queue_unready"), st.id);
         QVERIFY2(!stack.value(QStringLiteral("ok")).toBool() && error(stack).contains(QStringLiteral("not a stack")),
@@ -14896,7 +15188,8 @@ private slots:
                                                  {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}},
                                                 15000);
         QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
-        QVERIFY2(refused.value(QStringLiteral("error")).toString().contains(QStringLiteral("Not from an agent's pane")),
+        // (From no pane at all on the sandbox socket: refused before the queue sees it.)
+        QVERIFY2(refused.value(QStringLiteral("error")).toString().contains(QStringLiteral("sandboxed pane Cortland can't find")),
                  qPrintable(refused.value(QStringLiteral("error")).toString()));
         QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Review);
 

@@ -152,10 +152,7 @@ QString Automation::socketPath() {
 
 void Automation::setSocketPath(const QString& path) { g_socketPath = path; }
 
-QString Automation::sandboxSocketPath() {
-    const QFileInfo main(socketPath());
-    return main.absolutePath() + '/' + main.completeBaseName() + QStringLiteral("-sandbox.sock");
-}
+QString Automation::sandboxSocketPath() { return cortlandd::sandboxControlSocketPath(socketPath()); }
 
 void Automation::registerPane(TerminalView* view) {
     const QString id = view->paneId();
@@ -2057,6 +2054,23 @@ bool Automation::maySee(IpcConnection* c, const TerminalView* target) const {
     return maySeeFrom(sandboxCaller(c), target);
 }
 
+bool Automation::agentDrivesQueueReviewer(const QString& caller, const QString& target) const {
+    const TerminalView* from = pane(caller);
+    if (!from || caller == target) return false;
+    const taskboard::Task* reviewing = nullptr;
+    const taskboard::Worker* reviewer = nullptr;
+    bool callerWorks = false;
+    for (const taskboard::Task& t : m_tasks) {
+        if (const taskboard::Worker* w = t.workerForPane(target); w && !reviewing) {
+            reviewing = &t;
+            reviewer = w;
+        }
+        if (t.workerForPane(caller)) callerWorks = true;
+    }
+    if (!reviewing || !taskboard::isQueueReviewer(*reviewing, *reviewer)) return false;
+    return callerWorks || from->agentState() != "idle";
+}
+
 bool Automation::gitConfigProtected(const TerminalView* caller) const {
     if (!caller || caller->sandboxRoot().isEmpty()) return false;
     const QVariantMap scope = caller->sandboxScope();
@@ -2323,6 +2337,18 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         out = r.contains("timeout_ms") ? r.value("timeout_ms").toInt() : 30000;
         return out >= 1 && out <= 3600000;
     };
+
+    // Confinement follows the caller, not the socket: a request from a
+    // sandboxed pane is restricted on the main socket too, and so is all
+    // this connection does after.
+    const QString callerPaneId = callerPane(c);
+    if (const TerminalView* from = pane(callerPaneId); from && from->sandboxed()) c->setRestricted(true);
+    // A queue reviewer's pane takes no typing or mail from an agent's pane,
+    // its worker's included (cortlandd's agentDrivesQueueReviewer).
+    if ((action == "pane_run" || action == "pane_send_text" || action == "pane_send_key" ||
+         action == "pane_message") &&
+        isUuid(paneId) && agentDrivesQueueReviewer(callerPaneId, paneId))
+        return c->reply(fail(QString::fromLatin1(taskboard::kQueueReviewerRefusal).arg(action)));
 
     // The sandbox socket: a request acts only on panes its own may drive or
     // see (mayDrive, maySee), and never on what's outside its sandbox.

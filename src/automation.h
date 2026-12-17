@@ -76,8 +76,8 @@ public:
     static Automation* instance();
     // The control socket's path, exported to panes as CORTLAND_SOCKET_PATH.
     static QString socketPath();
-    // The restricted socket mounted into sandboxed panes (next to the real
-    // one: cortland-sandbox.sock).
+    // The restricted socket mounted into sandboxed panes, in a folder of its
+    // own beside the real one (cortland-sandbox/cortland.sock).
     static QString sandboxSocketPath();
     static void setSocketPath(const QString& path);
 
@@ -321,6 +321,10 @@ private:
     // drive, and its lead (the pane it reports to, or its task's lead).
     bool maySee(IpcConnection* c, const TerminalView* target) const;
     bool maySeeFrom(const TerminalView* caller, const TerminalView* target) const;
+    // Whether `caller` is an agent's pane (an agent running, or a task's
+    // worker) other than `target`, and `target` a queue item's reviewer
+    // (taskboard::isQueueReviewer): then it may not type into or message it.
+    bool agentDrivesQueueReviewer(const QString& caller, const QString& target) const;
     // For a request from a sandboxed pane: the directory a new pane may open
     // in. `requested` (empty for none) must be inside the caller's workspace;
     // otherwise `fallback` if it is, else the workspace (home when the caller

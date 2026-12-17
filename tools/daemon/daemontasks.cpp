@@ -1375,6 +1375,10 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
         conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: pane_message")));
         return;
     }
+    if (agentDrivesQueueReviewer(callerSession, target)) {
+        conn->reply(ipcFail(QString::fromLatin1(taskboard::kQueueReviewerRefusal).arg(QStringLiteral("pane_message"))));
+        return;
+    }
     const QString sender = callerPane;
     if (sender == paneId) {
         conn->reply(ipcFail(QStringLiteral("A pane can't send a message to itself")));

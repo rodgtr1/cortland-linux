@@ -424,6 +424,10 @@ private:
     QString senderLabel(const QString& paneId) const;
     taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);
     const taskboard::Task* taskOfWorkerConst(const QString& paneId, const taskboard::Worker** worker = nullptr) const;
+    // Whether `caller` is an agent's pane (an agent running, or a task's
+    // worker) other than `target`, and `target` a queue item's reviewer
+    // (taskboard::isQueueReviewer): then it may not type into or message it.
+    bool agentDrivesQueueReviewer(const DaemonSession* caller, const DaemonSession* target) const;
     void logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
                    const QString& text);
     void saveTask(const taskboard::Task& task);

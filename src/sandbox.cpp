@@ -32,7 +32,11 @@ const char* const kHomeReadOnly[] = {
     // Editors and multiplexers.
     ".config/nvim", ".config/helix", ".vimrc", ".vim", ".tmux.conf", ".config/tmux",
     // Tools.
-    ".gitconfig", ".config/git", ".config/mise", ".config/cortland", ".config/direnv",
+    ".gitconfig", ".config/git", ".config/mise", ".config/direnv",
+    // Of Cortland's folder, only what shells and agents inside use: never the
+    // folder, which holds the real control socket (bound again in a takeover,
+    // which would uncover it through a mount of the folder).
+    ".config/cortland/shell-integration", ".config/cortland/shims", ".config/cortland/approval-mode-sandbox",
     // Where agents and their runtimes are installed.
     ".local/bin", ".local/share/mise", ".local/share/claude", ".local/share/pnpm", ".local/share/fnm",
     ".nvm", ".bun", ".volta", ".cargo", ".rustup", ".npm-global", ".pyenv", ".fnm", ".asdf", ".sdkman",
@@ -433,13 +437,35 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     for (const QString& p : opts.extraReadWrite) m.add(expandHome(p.trimmed(), home), true);
 
     // The control socket: the restricted one, at the path programs inside
-    // use. Without it, the real socket (in Cortland's folder, mounted
-    // read-only above) is covered up, never left reachable.
+    // use. Its own folder is mounted (read-only), not the socket: cortlandd
+    // binds it again in a takeover, and a mount of the old socket would then
+    // reach nothing. The path inside is a link to it, made in the sandbox's
+    // own home or /tmp. Where the path lies inside something mounted (the
+    // person's extra_ro, say) no link can be made there: the socket is
+    // mounted over it instead. Without a restricted socket, the real one is
+    // covered up, never left reachable.
+    QStringList links;
     if (!opts.socketPath.isEmpty()) {
-        if (!opts.sandboxSocketPath.isEmpty() && QFileInfo::exists(opts.sandboxSocketPath))
-            m.addFrom(opts.sandboxSocketPath, opts.socketPath, false);
-        else if (QFileInfo::exists(opts.socketPath))
-            m.addFrom(QStringLiteral("/dev/null"), opts.socketPath, false);
+        const QString inside = QDir::cleanPath(opts.socketPath);
+        const QString restrictedSocket = QDir::cleanPath(opts.sandboxSocketPath);
+        const QString restrictedDir = QFileInfo(restrictedSocket).absolutePath();
+        bool covered = false;
+        for (auto it = m.binds.cbegin(); it != m.binds.cend() && !covered; ++it)
+            covered = inside == it.key() || within(inside, it.key());
+        const bool onTmpfs = within(inside, home) || within(inside, QStringLiteral("/tmp"));
+        // A restricted socket beside the real one (an older layout) can't
+        // have its folder mounted: that would bring the real one in too.
+        const bool ownFolder = restrictedDir != QFileInfo(inside).absolutePath();
+        if (!opts.sandboxSocketPath.isEmpty() && QFileInfo::exists(restrictedSocket)) {
+            if (!covered && onTmpfs && ownFolder) {
+                m.add(restrictedDir, false);
+                if (inside != restrictedSocket) links << restrictedSocket << inside;
+            } else {
+                m.addFrom(restrictedSocket, inside, false);
+            }
+        } else if (QFileInfo::exists(inside)) {
+            m.addFrom(QStringLiteral("/dev/null"), inside, false);
+        }
     }
 
     // The cortlandd PTY daemon socket must never be reachable from a sandboxed
@@ -449,6 +475,7 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
 
     for (auto it = m.binds.cbegin(); it != m.binds.cend(); ++it)
         out << (it->writable ? "--bind" : "--ro-bind") << it->source << it.key();
+    for (int i = 0; i + 1 < links.size(); i += 2) out << "--symlink" << links[i] << links[i + 1];
 
     for (const QString& name : opts.unsetEnv) out << "--unsetenv" << name;
     if (!opts.allowNetwork) out << "--unshare-net";
