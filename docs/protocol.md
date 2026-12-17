@@ -2484,8 +2484,10 @@ Runs a repository's checks, the same ones Cortland runs after an agent turn
 that changed files: `[verify] commands` in config.toml, or the repository's
 `.cortland/verify.toml` (its commands replace the global list). A
 verify.toml made on that machine (untracked, edited and not committed, or
-last committed there and on no remote-tracking ref) runs without asking; one
-that came from a remote runs only once the person has answered Cortland's
+last committed there, as a reflog's `commit` entry shows, and on no
+remote-tracking ref) runs without asking; one that came from a remote, or
+whose last commit no reflog shows being made there (a fetch or pull straight
+into a branch, or an expired entry), runs only once the person has answered Cortland's
 dialog with Allow once (until the next turn) or Always allow (for that
 content: any change asks again). Each command
 runs through `sh -c` in the pane's repository or worktree root, one after

@@ -6291,6 +6291,81 @@ max_auto_rounds = 3
         a.write("b.txt", "b\n");
         a.commitAll("b");
         QVERIFY(verify::provenance(a.path).fetched);
+
+        // Fetched straight into a local branch, as for a pull request
+        // (refs/pull/<n>/head:pr-test): on no remote-tracking ref, and still
+        // fetched, since no reflog shows it committed here.
+        Repo::gitIn(clonePath, {"push", "-q", origin.path, "HEAD:refs/pull/1/head"});
+        const QString prCommit = Repo::gitIn(clonePath, {"rev-parse", "HEAD"}).trimmed();
+        a.git({"fetch", "-q", "origin", "refs/pull/1/head:pr-test"});
+        a.git({"switch", "-q", "pr-test"});
+        QCOMPARE(a.git({"rev-parse", "HEAD"}).trimmed(), prCommit);
+        QVERIFY(a.git({"for-each-ref", "--contains", prCommit, "refs/remotes"}).trimmed().isEmpty());
+        p = verify::provenance(a.path);
+        QVERIFY(p.fetched);
+        QCOMPARE(p.why, QString("fetched commit"));
+        // A commit made on that branch here is local again ...
+        a.write(rel, "commands = [\"make\"]\n");
+        a.commitAll("mine");
+        p = verify::provenance(a.path);
+        QVERIFY(!p.fetched);
+        QCOMPARE(p.why, QString("local commit"));
+        // ... as is one amended here.
+        a.write(rel, "commands = [\"make check\"]\n");
+        a.git({"add", rel});
+        a.git({"commit", "-q", "--amend", "--no-edit"});
+        QCOMPARE(verify::provenance(a.path).why, QString("local commit"));
+        // A commit made in a linked worktree is local there too.
+        QTemporaryDir wtParent;
+        const QString wt = QFileInfo(wtParent.path()).canonicalFilePath() + "/wt";
+        a.git({"worktree", "add", "-q", "-b", "wt-branch", wt, "main"});
+        QFile wf(wt + "/" + rel);
+        QVERIFY(wf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        wf.write("commands = [\"true\", \"true\"]\n");
+        wf.close();
+        Repo::gitIn(wt, {"commit", "-q", "-am", "in a worktree"});
+        QCOMPARE(verify::provenance(wt).why, QString("local commit"));
+        // Reset onto a fetched commit: the reflog says reset, not commit.
+        a.git({"reset", "-q", "--hard", prCommit});
+        QVERIFY(verify::provenance(a.path).fetched);
+
+        // Pulled straight from a URL: FETCH_HEAD only, no remote ref. Both a
+        // fast-forward ...
+        QTemporaryDir pullParent;
+        const QString pullPath = QFileInfo(pullParent.path()).canonicalFilePath() + "/pull";
+        Repo::gitIn(pullParent.path(), {"clone", "-q", origin.path, pullPath});
+        QVERIFY(!Repo::gitIn(pullPath, {"rev-parse", "HEAD"}).trimmed().isEmpty());
+        QVERIFY(verify::provenance(pullPath).fetched);  // as cloned: origin/main
+        Repo::gitIn(pullPath, {"pull", "-q", "--ff-only", clonePath, "main"});
+        QCOMPARE(Repo::gitIn(pullPath, {"rev-parse", "HEAD"}).trimmed(), prCommit);
+        QVERIFY(Repo::gitIn(pullPath, {"for-each-ref", "--contains", prCommit, "refs/remotes"}).trimmed().isEmpty());
+        p = verify::provenance(pullPath);
+        QVERIFY(p.fetched);
+        QCOMPARE(p.why, QString("fetched commit"));
+        // ... and a merge, where the merge commit is local but verify.toml's
+        // last change is the fetched one.
+        Repo::gitIn(pullPath, {"reset", "-q", "--hard", "origin/main"});
+        QFile cf(pullPath + "/c.txt");
+        QVERIFY(cf.open(QIODevice::WriteOnly));
+        cf.write("c\n");
+        cf.close();
+        Repo::gitIn(pullPath, {"add", "c.txt"});
+        Repo::gitIn(pullPath, {"commit", "-q", "-m", "c"});
+        Repo::gitIn(pullPath, {"pull", "-q", "--no-rebase", "--no-edit", clonePath, "main"});
+        QCOMPARE(Repo::gitIn(pullPath, {"rev-list", "--count", "--merges", "-1", "HEAD"}).trimmed(), QString("1"));
+        p = verify::provenance(pullPath);
+        QVERIFY(p.fetched);
+        QCOMPARE(p.why, QString("fetched commit"));
+        // Committed here, but its reflog entry has since expired: git can't
+        // tell any more, so it's asked.
+        QFile vf(pullPath + "/" + rel);
+        QVERIFY(vf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        vf.write("commands = [\"false\"]\n");
+        vf.close();
+        Repo::gitIn(pullPath, {"commit", "-q", "-am", "local"});
+        QCOMPARE(verify::provenance(pullPath).why, QString("local commit"));
+        Repo::gitIn(pullPath, {"reflog", "expire", "--expire=all", "--all"});
+        QVERIFY(verify::provenance(pullPath).fetched);
     }
 
     void verifyStripsAnsiAndKeepsTheTail() {

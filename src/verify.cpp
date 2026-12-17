@@ -285,7 +285,24 @@ Provenance provenance(const QString& root) {
     if (!refs.succeeded()) return unsure();
     const QStringList names = QString::fromUtf8(refs.stdoutBytes).split('\n', Qt::SkipEmptyParts);
     if (names.isEmpty()) {
-        p.why = QStringLiteral("local commit");
+        // On no remote ref is not enough: a fetch or pull straight into a
+        // branch (refs/pull/<n>/head:pr, git pull <url>) leaves none. Local
+        // only if a reflog shows git commit creating it here; fetched, pulled,
+        // reset to, or gone from the reflogs (expired, branch deleted): ask.
+        const git::ProcessResult reflog = run({QStringLiteral("log"), QStringLiteral("--walk-reflogs"),
+                                               QStringLiteral("--all"), QStringLiteral("--format=%H%x09%gs")});
+        if (!reflog.started || reflog.timedOut) return unsure();
+        static const QRegularExpression made(QStringLiteral("^commit( \\((initial|amend)\\))?: "));
+        if (reflog.succeeded()) {
+            for (const QString& line : QString::fromUtf8(reflog.stdoutBytes).split('\n', Qt::SkipEmptyParts)) {
+                if (line.section('\t', 0, 0) == commit && made.match(line.section('\t', 1)).hasMatch()) {
+                    p.why = QStringLiteral("local commit");
+                    return p;
+                }
+            }
+        }
+        p.fetched = true;
+        p.why = QStringLiteral("fetched commit");
         return p;
     }
     p.fetched = true;
