@@ -494,6 +494,9 @@ private:
     std::function<QStringList(const QString&)> m_turnFiles;
     // The last proof each pane that isn't a task's worker sent (proof::toJson).
     QHash<QString, QJsonObject> m_paneProofs;
+    // What a pane that isn't a worker changed in the turn cortlandd asked it
+    // for proof about (its `proof_asked`), until the turn after its answer.
+    QHash<QString, QStringList> m_paneProofAsks;
     QList<QJsonObject> m_keptProofs;
     std::function<bool()> m_daemonKeepsProofs;
     std::function<void(const QString&)> m_dismissKept;

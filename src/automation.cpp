@@ -237,6 +237,7 @@ void Automation::registerPane(TerminalView* view) {
         m_failedAt.remove(id);
         m_lastExit.remove(id);
         m_paneProofs.remove(id);
+        m_paneProofAsks.remove(id);
         emit agentRowsChanged();
     });
     connect(view, &TerminalView::tabIdChanged, this, &Automation::agentRowsChanged);
@@ -916,13 +917,24 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
                 break;
             }
     } else {
-        // Any other pane: only what it sent, once its turn is over.
+        // Any other pane, once its turn is over: what it sent, or a card
+        // saying none came when its turn changed interface files.
         const QString paneId = row.value("paneId").toString();
-        if (!m_paneProofs.contains(paneId) || row.value("state").toString() != "done") return;
-        sent = proof::stored(m_paneProofs.value(paneId));
+        if (row.value("state").toString() != "done") return;
+        if (m_turnFiles) sig.changed = m_turnFiles(paneId);
+        // The turn cortlandd asked about, through the agent's answer to it.
+        for (const QString& f : m_paneProofAsks.value(paneId))
+            if (!sig.changed.contains(f)) sig.changed << f;
+        if (m_paneProofs.contains(paneId)) {
+            sent = proof::stored(m_paneProofs.value(paneId));
+        } else {
+            proof::Signals changedOnly;
+            changedOnly.changed = sig.changed;
+            changedOnly.config = proofConfig(root);
+            if (proof::decide(changedOnly).level != proof::Level::Card) return;
+        }
         sent.asked.clear();
         sent.askedFrom.clear();
-        if (m_turnFiles) sig.changed = m_turnFiles(paneId);
     }
     sig.hasProof = !sent.summary.isEmpty();
     sig.agentWantsCard = sent.wantCard;
@@ -3150,6 +3162,17 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it)
             if (it.value().isObject() && !it.value().toObject().isEmpty()) m_paneProofs.insert(it.key(), it.value().toObject());
     }
+    // What panes that aren't workers changed in a turn they were asked about.
+    if (snapshot.value(QStringLiteral("proofAsks")).isObject()) {
+        m_paneProofAsks.clear();
+        const QJsonObject asks = snapshot.value(QStringLiteral("proofAsks")).toObject();
+        for (auto it = asks.constBegin(); it != asks.constEnd(); ++it) {
+            QStringList files;
+            for (const QJsonValue& v : it.value().toArray()) files << v.toString();
+            files.removeAll(QString());
+            if (!files.isEmpty()) m_paneProofAsks.insert(it.key(), files);
+        }
+    }
     // Finished proof of closed panes, as cortlandd keeps it.
     if (snapshot.value(QStringLiteral("keptProofs")).isArray())
         m_keptProofs = keptproof::fromJson(snapshot.value(QStringLiteral("keptProofs")).toArray());
@@ -3210,6 +3233,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
             if (kind == QLatin1String("session_closed")) {
                 keepLocally(it.key());
                 m_paneProofs.remove(it.key());
+                m_paneProofAsks.remove(it.key());
                 m_headlessOrder.removeAll(it.key());
                 m_headless.erase(it);
             } else {
@@ -3278,6 +3302,17 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         if (paneId.isEmpty()) return;
         if (p.isEmpty()) m_paneProofs.remove(paneId);
         else m_paneProofs.insert(paneId, p);
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("proof_asked")) {
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        if (paneId.isEmpty()) return;
+        QStringList files;
+        for (const QJsonValue& v : event.value(QStringLiteral("changed")).toArray()) files << v.toString();
+        files.removeAll(QString());
+        if (files.isEmpty()) m_paneProofAsks.remove(paneId);
+        else m_paneProofAsks.insert(paneId, files);
         emit agentRowsChanged();
         return;
     }

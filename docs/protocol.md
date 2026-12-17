@@ -2015,7 +2015,16 @@ file name anywhere.
 
 When a worker reports with files changed and no proof, Cortland asks it once,
 as mail `<cortland kind="proof">…</cortland>`, and sets `proofAsked` on the
-worker; it never asks again. Inbox rows carry `proofLevel` (`line`/`card`),
+worker; it never asks again. An agent working in its own pane (not a task's
+worker, nor the queue's) is asked the same way, once, when a turn ends having
+changed interface files (`proof::cardFiles`, since the turn's snapshot) with no
+proof sent in it; cortlandd checks only where it may run git for the pane (a
+sandboxed one only on its own workspace, with its git config protected). Its
+answer, the turn the mail starts, isn't asked about again; the turn after that
+starts afresh. The asked turn's files go to windows as the `proof_asked` state
+event (`paneId`, `changed`; empty when the next turn clears them) and the
+snapshot's `proofAsks` (`{paneId: [files]}`), so its row shows the "Proof
+ready — no proof sent" card through the answer, as a worker's does. Inbox rows carry `proofLevel` (`line`/`card`),
 `proofLine`, `proofWhy`, `proof` (the stored proof), `proofAsked` and
 `proofAskedFrom` (below), and for a card `proofTitle` ("Proof ready") and
 `proofText`: the summary, then a line per part, `<mark> asked: <what> —
