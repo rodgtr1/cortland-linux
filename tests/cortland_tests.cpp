@@ -11573,6 +11573,157 @@ private slots:
         QCOMPARE(rail->property("queueBadge").toInt(), 0);
     }
 
+    // A window as Main.qml closes it: QuitGuard's close check, the paused
+    // banner, and one tab whose grid has an agent working, npm running and
+    // the unsaved files `unsaved` holds.
+    struct QuitRig {
+        QTemporaryDir themeDir;
+        Theme theme{themeDir.path()};
+        QTemporaryDir stateDir;
+        SessionStore session{stateDir.path() + "/session.json"};
+        QQmlPropertyMap config, remote, daemon, multi, automation;
+        QQmlEngine engine;
+        std::unique_ptr<QObject> root;
+        QQuickWindow* window = nullptr;
+        bool quitOnLast = QGuiApplication::quitOnLastWindowClosed();
+
+        QuitRig() {
+            QGuiApplication::setQuitOnLastWindowClosed(false);
+            config.insert("confirmClose", true);
+            remote.insert("isRemote", false);
+            daemon.insert("displaced", false);
+            daemon.insert("pendingTakeover", false);
+            daemon.insert("takeoverBusy", false);
+            daemon.insert("displacedByLabel", QStringLiteral("desktop-b (local)"));
+            multi.insert("otherWindowCount", 0);
+            automation.insert("agentInbox", QVariantList{});
+            QQmlContext* ctx = engine.rootContext();
+            ctx->setContextProperty("appTheme", &theme);
+            ctx->setContextProperty("session", &session);
+            ctx->setContextProperty("config", &config);
+            ctx->setContextProperty("remoteHelper", &remote);
+            ctx->setContextProperty("daemonControl", &daemon);
+            ctx->setContextProperty("multiWindow", &multi);
+            ctx->setContextProperty("automation", &automation);
+            QQmlComponent c(&engine);
+            c.setData("import QtQuick\n"
+                      "Window { id: win; width: 760; height: 300\n"
+                      "  property bool closingConfirmed: false\n"
+                      "  property var unsaved: []\n"
+                      "  property var asked: null\n"
+                      "  property int saved: 0\n"
+                      "  QtObject { id: grid\n"
+                      "    property bool agentView: false\n"
+                      "    function unsavedFiles() { return win.unsaved }\n"
+                      "    function runningSessions() { return { agents: [{ state: \"working\", paneId: \"p1\" }],\n"
+                      "                                          programs: [\"npm\"] } }\n"
+                      "    function runningProcesses(all) { return [] } }\n"
+                      "  QuitGuard { window: win; tabGrids: ({ count: 1, itemAt: i => grid })\n"
+                      "    onAsk: (message, hasSessions) => win.asked = { message: message, hasSessions: hasSessions }\n"
+                      "    onAccepted: ++win.saved }\n"
+                      "  PausedBanner { objectName: \"banner\"; window: win; visible: daemonControl.displaced\n"
+                      "    anchors.horizontalCenter: parent.horizontalCenter; y: 44 }\n"
+                      "}",
+                      QUrl("qrc:/QuitRig.qml"));
+            root.reset(c.create());
+            if (!root) qWarning() << c.errorString();
+            window = qobject_cast<QQuickWindow*>(root.get());
+        }
+        ~QuitRig() {
+            root.reset();
+            QGuiApplication::setQuitOnLastWindowClosed(quitOnLast);
+        }
+        // Shows the window afresh with these unsaved files and nothing asked.
+        bool open(const QStringList& unsaved) {
+            root->setProperty("unsaved", unsaved);
+            root->setProperty("asked", QVariant());
+            root->setProperty("saved", 0);
+            window->show();
+            return QTest::qWaitForWindowExposed(window);
+        }
+        QVariantMap asked() const { return root->property("asked").toMap(); }
+        int saved() const { return root->property("saved").toInt(); }
+    };
+
+    // A remote, paused or not-yet-taken-over window asks about its unsaved
+    // editor files before closing, and only about them: its grid's sessions
+    // aren't its own to keep or end. With nothing unsaved it just closes.
+    void quitAsksAboutUnsavedFilesInARemoteWindow() {
+        QuitRig rig;
+        QVERIFY(rig.window);
+
+        // A local window, for comparison: its sessions are asked about.
+        QVERIFY(rig.open({"notes.md"}));
+        rig.window->close();
+        QTRY_VERIFY(!rig.asked().isEmpty());
+        QVERIFY(rig.window->isVisible());
+        QVERIFY(rig.asked().value("hasSessions").toBool());
+        QVERIFY(rig.asked().value("message").toString().contains("1 agent is working"));
+        QCOMPARE(rig.saved(), 0);
+
+        const auto check = [&](QQmlPropertyMap& map, const char* flag) {
+            map.insert(flag, true);
+            const auto reset = qScopeGuard([&] { map.insert(flag, false); });
+            // Unsaved edits: the prompt, naming only them.
+            QVERIFY(rig.open({"notes.md", "todo.txt"}));
+            rig.window->close();
+            QTRY_VERIFY2(!rig.asked().isEmpty(), flag);
+            QVERIFY2(rig.window->isVisible(), flag);
+            QVERIFY2(!rig.asked().value("hasSessions").toBool(), flag);
+            QCOMPARE(rig.asked().value("message").toString(),
+                     QStringLiteral("Unsaved changes to notes.md, todo.txt will be lost."));
+            QCOMPARE(rig.saved(), 0);
+            // The dialog's Quit: closingConfirmed, and it closes.
+            rig.root->setProperty("closingConfirmed", true);
+            rig.window->close();
+            QTRY_VERIFY2(!rig.window->isVisible(), flag);
+            QCOMPARE(rig.saved(), 1);
+            rig.root->setProperty("closingConfirmed", false);
+
+            // Nothing unsaved: closes without asking.
+            QVERIFY(rig.open({}));
+            rig.window->close();
+            QTRY_VERIFY2(!rig.window->isVisible(), flag);
+            QVERIFY2(rig.asked().isEmpty(), flag);
+            QCOMPARE(rig.saved(), 1);
+        };
+        check(rig.remote, "isRemote");
+        check(rig.daemon, "displaced");
+        check(rig.daemon, "pendingTakeover");
+    }
+
+    // The paused banner's Close window goes through the window's close
+    // check: unsaved edits are asked about (not its sessions, which another
+    // window has), and with none it closes at once.
+    void pausedWindowCloseAsksAboutUnsavedFiles() {
+        QuitRig rig;
+        QVERIFY(rig.window);
+        rig.daemon.insert("displaced", true);
+        const auto clickClose = [&] {
+            QQuickItem* banner = rig.root->findChild<QQuickItem*>("banner");
+            QQuickItem* button = rig.root->findChild<QQuickItem*>("pausedCloseButton");
+            QVERIFY(banner && button);
+            QTRY_VERIFY(banner->isVisible() && button->width() > 0);
+            const QPointF at = button->mapToScene(QPointF(button->width() / 2, button->height() / 2));
+            QTest::mouseClick(rig.window, Qt::LeftButton, Qt::NoModifier, at.toPoint());
+        };
+
+        QVERIFY(rig.open({"notes.md"}));
+        clickClose();
+        QTRY_VERIFY(!rig.asked().isEmpty());
+        QVERIFY(rig.window->isVisible());
+        QVERIFY(!rig.asked().value("hasSessions").toBool());
+        QCOMPARE(rig.asked().value("message").toString(), QStringLiteral("Unsaved changes to notes.md will be lost."));
+        QVERIFY(!rig.root->property("closingConfirmed").toBool());
+        QCOMPARE(rig.saved(), 0);
+
+        QVERIFY(rig.open({}));
+        clickClose();
+        QTRY_VERIFY(!rig.window->isVisible());
+        QVERIFY(rig.asked().isEmpty());
+        QCOMPARE(rig.saved(), 1);
+    }
+
     // After Accept the panel keeps showing the queue: the focused worker's
     // pane is left in a worktree Accept removed, so the panel asks with the
     // last root it showed (and names the pane, whose queue cortlandd knows),

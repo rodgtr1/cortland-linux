@@ -608,42 +608,8 @@ ApplicationWindow {
         maybeShowOnboarding(openInitialSessions())
     }
 
-    // What's running, for SessionStore.quitPromptText, with `sessions`: how
-    // many sessions the quit dialog can keep or end.
-    function runningForQuit() {
-        const r = { needsYou: 0, working: 0, idle: 0, headless: 0, programs: [], local: [], unsaved: [],
-                    otherWindows: multiWindow.otherWindowCount > 0, sessions: 0 }
-        if (remoteHelper.isRemote || daemonControl.displaced || daemonControl.pendingTakeover) return r
-        const inbox = automation.agentInbox
-        const waiting = {}  // an edit of its waits for review
-        for (const row of inbox) if (row.approvalWaiting) waiting[row.paneId] = true
-        // "ready" is stopped for input, as the Agents inbox has it.
-        const addAgent = a => {
-            if (a.state === "ready" || waiting[a.paneId]) ++r.needsYou
-            else if (a.state === "working") ++r.working
-            else ++r.idle
-        }
-        for (let i = 0; i < grids.count; ++i) {
-            const g = grids.itemAt(i)
-            // The agent view's worker is counted with the headless ones.
-            if (!g || g.agentView) continue
-            r.unsaved = r.unsaved.concat(g.unsavedFiles())
-            if (!config.confirmClose) continue
-            const s = g.runningSessions()
-            s.agents.forEach(addAgent)
-            r.programs = r.programs.concat(s.programs)
-            r.local = r.local.concat(g.runningProcesses(true))
-        }
-        if (config.confirmClose) {
-            for (const row of inbox) {
-                if (!row.headless || row.exited) continue
-                addAgent(row)
-                ++r.headless
-            }
-        }
-        r.sessions = r.needsYou + r.working + r.idle + r.programs.length
-        return r
-    }
+    // What's running, for SessionStore.quitPromptText (QuitGuard.qml).
+    function runningForQuit() { return quitGuard.running() }
 
     // Set by the quit dialog, over keep_running_on_quit: "keep", "end" or "".
     property string quitChoice: ""
@@ -655,21 +621,17 @@ ApplicationWindow {
         close()
     }
 
-    onClosing: (close) => {
-        if (closingConfirmed) {
-            saveSession()
-            return
-        }
-        const running = runningForQuit()
-        const prompt = session.quitPromptText(running)
-        if (prompt.length > 0) {
-            close.accepted = false
-            quitDialog.message = prompt
-            quitDialog.hasSessions = running.sessions > 0
+    // Closing asks first when it would interrupt or lose something.
+    QuitGuard {
+        id: quitGuard
+        window: win
+        tabGrids: grids
+        onAsk: (message, hasSessions) => {
+            quitDialog.message = message
+            quitDialog.hasSessions = hasSessions
             quitDialog.open()
-            return
         }
-        saveSession()
+        onAccepted: win.saveSession()
     }
 
     // --- shortcuts ---------------------------------------------------------------
@@ -2149,76 +2111,14 @@ ApplicationWindow {
         }
     }
 
-    Rectangle {
+    PausedBanner {
         id: displacedBanner
+        window: win
         visible: daemonControl.displaced
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
         anchors.topMargin: 44
         z: 65
-        width: Math.min(displacedBannerRow.implicitWidth + 28, win.width - 32)
-        height: displacedBannerRow.implicitHeight + 16
-        radius: Math.min(8, appTheme.radius)
-        color: appTheme.mantle
-        border.color: appTheme.warning
-        Row {
-            id: displacedBannerRow
-            anchors.centerIn: parent
-            spacing: 10
-            Label {
-                text: qsTr("Sessions moved to %1. This window is paused; keystrokes are ignored.")
-                          .arg(daemonControl.displacedByLabel)
-                color: appTheme.foreground
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
-                width: Math.min(implicitWidth, win.width - 280)
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Rectangle {
-                width: takeBackBtnLabel.implicitWidth + 16
-                height: 24
-                radius: 4
-                color: appTheme.accent
-                opacity: daemonControl.takeoverBusy ? 0.6 : 1.0
-                anchors.verticalCenter: parent.verticalCenter
-                Text {
-                    id: takeBackBtnLabel
-                    anchors.centerIn: parent
-                    text: daemonControl.takeoverBusy ? qsTr("Taking back...") : qsTr("Take back here")
-                    color: appTheme.accentForeground
-                    font.pixelSize: 11
-                    font.weight: Font.DemiBold
-                }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler {
-                    enabled: !daemonControl.takeoverBusy
-                    onTapped: daemonControl.requestTakeover()
-                }
-            }
-            Rectangle {
-                width: closeDisplacedBtnLabel.implicitWidth + 16
-                height: 24
-                radius: 4
-                color: appTheme.surface0
-                border.color: appTheme.surface1
-                anchors.verticalCenter: parent.verticalCenter
-                Text {
-                    id: closeDisplacedBtnLabel
-                    anchors.centerIn: parent
-                    text: qsTr("Close window")
-                    color: appTheme.foreground
-                    font.pixelSize: 11
-                    font.weight: Font.DemiBold
-                }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler {
-                    onTapped: {
-                        win.closingConfirmed = true
-                        win.close()
-                    }
-                }
-            }
-        }
     }
 
     Rectangle {
