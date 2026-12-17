@@ -38,7 +38,9 @@ struct Options {
     // (CORTLAND_SOCKET_PATH). The restricted socket is mounted there; with
     // none, the path is masked so the real socket can't be reached.
     QString socketPath;
-    // The restricted socket for sandboxed panes (Automation::sandboxSocketPath).
+    // The restricted socket for sandboxed panes (Automation::sandboxSocketPath),
+    // in a folder of its own: that folder is mounted, and socketPath inside
+    // is a link into it.
     QString sandboxSocketPath;
     // The cortlandd PTY daemon socket: always masked so sandboxed panes cannot
     // reach or control other sessions.
@@ -51,6 +53,12 @@ struct Options {
     // Environment variables to remove inside (envToUnset). Names only, so no
     // value ever appears on bwrap's command line.
     QStringList unsetEnv;
+    // A pane's own variables ("NAME=VALUE", from the request's env), set
+    // inside with --setenv after unsetEnv. They're kept out of bwrap's own
+    // environment, so they take effect only in the sandboxed program. Their
+    // values are on bwrap's command line, where the person's other processes
+    // can read them (as they can the pane's own environment).
+    QStringList setEnv;
     // A private copy of ~/.claude.json for this pane, mounted read-write in
     // its place: Claude Code keeps its state there, but also its MCP servers,
     // so the real file is never handed in. Changes are discarded.

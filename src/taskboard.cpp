@@ -231,6 +231,10 @@ QString queueRoot(const Task& task) {
 
 bool isQueueTask(const Task& task) { return !queueRoot(task).isEmpty() || !task.queueItem.isEmpty(); }
 
+bool isQueueReviewer(const Task& task, const Worker& worker) {
+    return isQueueTask(task) && worker.role == QLatin1String("reviewer");
+}
+
 QJsonObject toJson(const Task& task) {
     QJsonArray workers;
     for (const Worker& w : task.workers) {

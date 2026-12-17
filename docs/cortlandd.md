@@ -300,18 +300,26 @@ from the daemon.
 - **Ownership:** `cortlandd` accepts `--control-socket <path>` (default:
   `$CORTLAND_SOCKET_PATH` if set, else `~/.config/cortland/cortland.sock`; pass
   `--no-control-socket` to disable in isolated PTY-only tests). When enabled,
-  `cortlandd` binds both `<control-socket>` and its restricted sibling
-  `cortland-sandbox.sock` in the same directory (`0700` dir, `0600` socket,
-  `SO_PEERCRED` uid check).
+  `cortlandd` binds both `<control-socket>` and its restricted counterpart
+  in a folder of its own beside it (`cortland-sandbox/cortland.sock`; `0700`
+  dirs, `0600` sockets, `SO_PEERCRED` uid check).
 - **Auto-start from the GUI:** When the GUI auto-starts `cortlandd`, it passes
   `--socket <daemonSock> --control-socket <controlSock>` (and `--config
   <configPath>` when `CORTLAND_CONFIG_FILE` is set).
-- **Sandbox isolation (unchanged):** Sandboxed panes still get
-  `cortland-sandbox.sock` bind-mounted at `CORTLAND_SOCKET_PATH` and
-  `cortlandd.sock` masked with `--ro-bind /dev/null <daemonSocketPath>`, with
-  `CORTLAND_DAEMON_SOCKET` / `CORTLAND_DAEMON_BIN` unset. `cortlandd` enforces
-  the same `SO_PEERCRED` → `/proc/<pid>/stat` caller lookup and
-  `Sandbox::mayDrive` / `maySee` checks on restricted connections.
+- **Sandbox isolation:** Sandboxed panes get the restricted socket's folder
+  (`cortland-sandbox/`) mounted read-only, with `CORTLAND_SOCKET_PATH` a link
+  into it, never `~/.config/cortland` itself: a takeover binds both sockets
+  again, and a mount of the real socket's folder would then uncover the real
+  one. Of `~/.config/cortland` only `shell-integration/`, `shims/` and
+  `approval-mode-sandbox` are mounted, read-only. `cortlandd.sock` is masked
+  with `--ro-bind /dev/null <daemonSocketPath>`, with `CORTLAND_DAEMON_SOCKET`
+  / `CORTLAND_DAEMON_BIN` unset. `cortlandd` finds the calling pane on every
+  request (`SO_PEERCRED` → `/proc/<pid>/stat`) and treats one from a
+  sandboxed pane as restricted on either socket (`Sandbox::mayDrive` /
+  `maySee`); a request on the sandbox socket whose pane it can't find is
+  refused. An agent's pane can't type into or message a queue reviewer's pane
+  (`pane_run`, `pane_send_text`, `pane_send_key`, `pane_message`), its
+  worker's included.
 - **Single-instance relaunch (`singleinstance::forwardNewTab`):** When a user
   closes the window while `cortlandd` stays alive, `cortland.sock` is still
   listening. A subsequent `cortland` launch sends `{"action":"new_tab","raise":true}`:
@@ -523,7 +531,7 @@ itself. Older windows ignore the new `StateEvent`s.
      `WindowAttach` / PTY clients on `cortlandd.sock`, the idle timer runs and
      `cortlandd` exits cleanly when it expires (draining any parked approvals
      if shutting down via signal, closing control-socket followers, and
-     unlinking `cortland.sock` / `cortland-sandbox.sock`).
+     unlinking `cortland.sock` / `cortland-sandbox/cortland.sock`).
 
 ## Fallback When `cortlandd` Is Unavailable or Legacy
 

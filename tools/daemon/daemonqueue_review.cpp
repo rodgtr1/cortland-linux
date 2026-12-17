@@ -249,6 +249,16 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
         });
 }
 
+bool DaemonServer::agentDrivesQueueReviewer(const DaemonSession* caller, const DaemonSession* target) const {
+    if (!caller || !target || caller == target) return false;
+    const taskboard::Worker* w = nullptr;
+    const taskboard::Task* t = taskOfWorkerConst(target->paneId(), &w);
+    if (!t || !w || !taskboard::isQueueReviewer(*t, *w)) return false;
+    const bool agent = (caller->agent && caller->agent->state() != AgentStateDetector::Idle) ||
+                       taskOfWorkerConst(caller->paneId()) != nullptr;
+    return agent;
+}
+
 void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const QString& callerPane) {
     const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
     taskboard::Worker* w = nullptr;

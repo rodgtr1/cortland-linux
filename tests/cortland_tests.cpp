@@ -746,7 +746,7 @@ private slots:
             QCOMPARE(Automation::sandboxSocketPath(), cortlandd::sandboxControlSocketPath(path));
         }
         QCOMPARE(cortlandd::sandboxControlSocketPath(QStringLiteral("/x/cortland.sock")),
-                 QStringLiteral("/x/cortland-sandbox.sock"));
+                 QStringLiteral("/x/cortland-sandbox/cortland.sock"));
         Automation::setSocketPath(saved);
     }
 
@@ -6680,8 +6680,11 @@ private slots:
         const QString home = dir.path() + "/home";
         const QString ws = home + "/Repos/proj";
         for (const char* d : {"/.ssh", "/.aws", "/.gnupg", "/.config/gh", "/.claude", "/.codex", "/.config/cortland",
-                              "/.local/bin", "/Documents", "/notes", "/Repos/proj"})
+                              "/.config/cortland/shims", "/.config/cortland/shell-integration", "/.local/bin",
+                              "/Documents", "/notes", "/Repos/proj"})
             QDir().mkpath(home + d);
+        write(home + "/.config/cortland/config.toml", "");
+        write(home + "/.config/cortland/approval-mode-sandbox", "ask");
         write(home + "/.ssh/id_ed25519", "secret");
         write(home + "/.netrc", "secret");
         write(home + "/.bashrc", "# rc");
@@ -6709,10 +6712,14 @@ private slots:
         QVERIFY(has("--bind", home + "/.codex"));
         QVERIFY(has("--ro-bind", home + "/.bashrc"));
         QVERIFY(has("--ro-bind", home + "/.local/bin"));
-        // Cortland's folder is read-only, and the real socket in it is
-        // covered up when there's no sandbox socket to put there.
-        QVERIFY(has("--ro-bind", home + "/.config/cortland"));
+        // Cortland's folder is never mounted whole (the real socket is in
+        // it): only what shells and agents inside read, read-only.
+        QVERIFY(!has("--ro-bind", home + "/.config/cortland"));
         QVERIFY(!has("--bind", home + "/.config/cortland"));
+        for (const char* p : {"/.config/cortland/shims", "/.config/cortland/shell-integration",
+                              "/.config/cortland/approval-mode-sandbox"})
+            QVERIFY2(has("--ro-bind", home + p), p);
+        QVERIFY(!joined.contains(home + "/.config/cortland/config.toml"));
         // Credentials and everything else in home stay out.
         for (const QString& rel : Sandbox::sensitiveHomePaths())
             QVERIFY2(!joined.contains(home + "/" + rel), qPrintable(rel));
@@ -6899,6 +6906,82 @@ private slots:
         qunsetenv("SANDBOX_TEST_SECRET");
     }
 
+    // Live: the agents' shell snapshots inside are a private, empty, writable
+    // tmpfs. The host's can't be read, changed, removed or added to, and
+    // what the sandbox writes there is gone with it.
+    void sandboxLiveShellSnapshotsArePrivate() {
+        Sandbox::setBwrapPathOverride({});
+        if (!Sandbox::available()) QSKIP("bwrap not installed");
+        {
+            QProcess probe;
+            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
+            probe.waitForFinished(10000);
+            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
+                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
+        }
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString ws = home + "/proj";
+        QDir().mkpath(ws);
+        const QStringList snapshotDirs = {home + "/.claude/shell-snapshots", home + "/.codex/shell_snapshots"};
+        for (const QString& d : snapshotDirs) {
+            QDir().mkpath(d);
+            write(d + "/snapshot-bash-1-host.sh", "echo HOST-SNAPSHOT");
+        }
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        auto run = [&](const QString& script, QString* out = nullptr) {
+            QProcess p;
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", script}, o));
+            p.waitForFinished(20000);
+            if (out) *out = QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto hostFiles = [&](const QString& d) {
+            return QDir(d).entryList(QDir::Files | QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot | QDir::System);
+        };
+        for (const QString& d : snapshotDirs) {
+            QString text;
+            // Empty inside: the host's snapshot isn't there to read.
+            QCOMPARE(run("ls -A " + d, &text), 0);
+            QVERIFY2(text.trimmed().isEmpty(), qPrintable(text));
+            QVERIFY(run("cat " + d + "/snapshot-bash-1-host.sh", &text) != 0);
+            QVERIFY2(!text.contains("HOST-SNAPSHOT"), qPrintable(text));
+            // Writable: an agent's own snapshot is written and read back.
+            QCOMPARE(run("echo SANDBOX > " + d + "/snapshot-bash-1-host.sh && echo own > " + d +
+                             "/snapshot-zsh-2-own.sh && mkdir " + d + "/sub && cat " + d + "/snapshot-bash-1-host.sh",
+                         &text),
+                     0);
+            QCOMPARE(text.trimmed(), QString("SANDBOX"));
+            // Nothing of it reached the host, and the host's file is as it was.
+            QCOMPARE(hostFiles(d), QStringList{"snapshot-bash-1-host.sh"});
+            QFile host(d + "/snapshot-bash-1-host.sh");
+            QVERIFY(host.open(QIODevice::ReadOnly));
+            QCOMPARE(host.readAll(), QByteArray("echo HOST-SNAPSHOT"));
+            // A second sandbox starts empty again: nothing carries over.
+            QCOMPARE(run("test -z \"$(ls -A " + d + ")\""), 0);
+            // It can't be swapped for a link to somewhere else, either.
+            QVERIFY(run("rmdir " + d + " || mv " + d + " " + d + ".old") != 0);
+            QVERIFY(QFileInfo(d).isDir() && !QFileInfo(d).isSymLink());
+        }
+        // The rest of the agent's folder is still shared and writable.
+        QCOMPARE(run("echo x > " + home + "/.claude/history.jsonl"), 0);
+        QVERIFY(QFile::exists(home + "/.claude/history.jsonl"));
+
+        // Where the host has no snapshot folder yet: it's made first, empty,
+        // and the sandbox still gets its own, writable, without adding to it.
+        QDir(home + "/.codex/shell_snapshots").removeRecursively();
+        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).contains(home + "/.codex/shell_snapshots"));
+        QCOMPARE(run("echo own > " + home + "/.codex/shell_snapshots/snapshot.sh"), 0);
+        QVERIFY(hostFiles(home + "/.codex/shell_snapshots").isEmpty());
+        // And where nothing made it: bwrap makes the mount point itself.
+        QDir(home + "/.codex/shell_snapshots").removeRecursively();
+        QCOMPARE(run("echo own > " + home + "/.codex/shell_snapshots/snapshot.sh"), 0);
+        QVERIFY(hostFiles(home + "/.codex/shell_snapshots").isEmpty());
+    }
+
     // Real git under bwrap: commits work in the main checkout and in a linked
     // worktree, while hooks, the worktree list and a project's agent settings
     // can't be added to, even where they didn't exist.
@@ -7003,15 +7086,17 @@ private slots:
         QTemporaryDir dir;
         const QString home = dir.path() + "/home";
         const QString ws = dir.path() + "/proj";
-        for (const char* d : {"/.claude/skills", "/.claude/plugins", "/.codex", "/.cache", "/.config/cortland"})
+        for (const char* d : {"/.claude/skills", "/.claude/plugins", "/.claude/shell-snapshots", "/.codex", "/.cache",
+                              "/.config/cortland"})
             QDir().mkpath(home + d);
         for (const char* d : {"/.git/hooks", "/.git/worktrees/feat", "/.claude", "/src"}) QDir().mkpath(ws + d);
+        write(home + "/.claude/shell-snapshots/snapshot-bash-1-host.sh", "echo host");
         write(home + "/.claude/settings.json", "{}");
         write(home + "/.claude/statusline.sh", "echo hi");
         write(home + "/.claude/history.jsonl", "");
         write(home + "/.codex/config.toml", "");
         write(home + "/.config/cortland/cortland.sock", "");
-        write(home + "/.config/cortland/cortland-sandbox.sock", "");
+        write(home + "/.config/cortland/cortland-sandbox/cortland.sock", "");
         write(ws + "/.git/config", "[core]\n");
         write(ws + "/.git/worktrees/feat/commondir", "../..\n");
         write(ws + "/.claude/settings.json", "{}");
@@ -7021,7 +7106,7 @@ private slots:
         o.homeDir = home;
         o.workspaceRoot = ws;
         o.socketPath = home + "/.config/cortland/cortland.sock";
-        o.sandboxSocketPath = home + "/.config/cortland/cortland-sandbox.sock";
+        o.sandboxSocketPath = home + "/.config/cortland/cortland-sandbox/cortland.sock";
         o.claudeStateCopy = dir.path() + "/state.json";
         o.unsetEnv = {"GITHUB_TOKEN"};
         const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
@@ -7039,6 +7124,31 @@ private slots:
                               "/.codex/config.toml"})
             QVERIFY2(ro(home + p) > rw(home + "/.claude"), p);
         QCOMPARE(ro(home + "/.claude/history.jsonl"), -1);  // state stays writable through the folder
+        // What the agents run later from their own folders (shell snapshots,
+        // session env scripts, background jobs) is a private, empty, writable
+        // tmpfs, mounted over the read-write folder: never the host's. Also
+        // where the host has none yet (.codex/shell_snapshots here).
+        auto tmpfs = [&](const QString& p) {
+            for (int i = 0; i + 1 < args.size(); ++i)
+                if (args[i] == "--tmpfs" && args[i + 1] == p) return i;
+            return -1;
+        };
+        QVERIFY(QFileInfo(home + "/.claude/shell-snapshots").isDir());
+        QVERIFY(!QFileInfo::exists(home + "/.codex/shell_snapshots"));
+        QVERIFY(tmpfs(home + "/.claude/shell-snapshots") > rw(home + "/.claude"));
+        QVERIFY(tmpfs(home + "/.codex/shell_snapshots") > rw(home + "/.codex"));
+        for (const char* p : {"/.claude/session-env", "/.claude/jobs", "/.claude/daemon"})
+            QVERIFY2(tmpfs(home + p) > rw(home + "/.claude"), p);
+        for (const char* p : {"/.claude/shell-snapshots", "/.codex/shell_snapshots"})
+            QCOMPARE(args.count(home + p), 1);  // only as the tmpfs, never bound
+        // Without the agent's folder there's nothing to cover: home's own
+        // tmpfs already hides it.
+        QVERIFY(!args.contains(home + "/.gemini/shell-snapshots"));
+        // A link there would be followed by bwrap to wherever it leads: not
+        // mounted over, and nothing else is either.
+        QVERIFY(QFile::link(home + "/.cache", home + "/.claude/jobs"));
+        QVERIFY(!Sandbox::buildArgs("/bin/sh", {}, o).join('\n').contains(home + "/.claude/jobs"));
+        QFile::remove(home + "/.claude/jobs");
         // ~/.cache isn't brought in: a sandbox's cache is discarded with it.
         QVERIFY(!args.join('\n').contains(home + "/.cache"));
         // The state copy in place of ~/.claude.json.
@@ -7053,8 +7163,22 @@ private slots:
         QVERIFY(ro(ws + "/.mcp.json") > rw(ws));
         // The worktree list, so one can't be registered pointing elsewhere.
         QVERIFY(ro(ws + "/.git/worktrees") > rw(ws + "/.git"));
-        // The restricted socket where the real one is.
-        QVERIFY(index("--ro-bind", o.sandboxSocketPath, o.socketPath) > ro(home + "/.config/cortland"));
+        // The restricted socket where the real one is: its own folder
+        // mounted (so a socket bound again there in a takeover is still the
+        // one reached), and a link to it at the path programs use. Neither
+        // the real socket nor its folder.
+        QVERIFY(ro(home + "/.config/cortland/cortland-sandbox") > 0);
+        QVERIFY(index("--symlink", o.sandboxSocketPath, o.socketPath) > ro(home + "/.config/cortland/cortland-sandbox"));
+        QCOMPARE(ro(home + "/.config/cortland"), -1);
+        QCOMPARE(index("--ro-bind", o.sandboxSocketPath, o.socketPath), -1);
+        // A restricted socket beside the real one (an older layout): its
+        // folder would bring the real one in, so it's mounted over it instead.
+        write(home + "/.config/cortland/cortland-old-sandbox.sock", "");
+        Sandbox::Options beside = o;
+        beside.sandboxSocketPath = home + "/.config/cortland/cortland-old-sandbox.sock";
+        const QStringList besideArgs = Sandbox::buildArgs("/bin/sh", {}, beside);
+        QVERIFY(besideArgs.join(' ').contains("--ro-bind " + beside.sandboxSocketPath + " " + o.socketPath));
+        QVERIFY(!besideArgs.join(' ').contains("--ro-bind " + home + "/.config/cortland " + home + "/.config/cortland"));
         // Environment names, never values.
         QVERIFY(args.join(' ').contains("--unsetenv GITHUB_TOKEN"));
         // Without a sandbox socket, the real one is covered with /dev/null.
@@ -7062,8 +7186,11 @@ private slots:
         const QStringList masked = Sandbox::buildArgs("/bin/sh", {}, o);
         QVERIFY(masked.join(' ').contains("--ro-bind /dev/null " + o.socketPath));
         // The person's extra_rw can still open something up on purpose.
-        o.extraReadWrite = {ws + "/.git/config"};
-        QVERIFY(Sandbox::buildArgs("/bin/sh", {}, o).join(' ').contains("--bind " + ws + "/.git/config " + ws + "/.git/config"));
+        o.extraReadWrite = {ws + "/.git/config", home + "/.claude/shell-snapshots"};
+        const QString opened = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        QVERIFY(opened.contains("--bind " + ws + "/.git/config " + ws + "/.git/config"));
+        QVERIFY(opened.contains("--bind " + home + "/.claude/shell-snapshots " + home + "/.claude/shell-snapshots"));
+        QVERIFY(!opened.contains("--tmpfs " + home + "/.claude/shell-snapshots"));
     }
 
     void sandboxLinkedWorktreeProtectsCommonDir() {
@@ -7229,8 +7356,19 @@ private slots:
         const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
         const QString joined = args.join(' ');
         // Whatever was created is mounted read-only, but for the handoffs
-        // folder an agent is asked to write, inside the read-only .cortland.
+        // folder an agent is asked to write, inside the read-only .cortland,
+        // and the agents' own private state (shell snapshots and the like),
+        // a private tmpfs.
+        const QStringList privateState = {home + "/.claude/shell-snapshots", home + "/.claude/session-env",
+                                          home + "/.claude/jobs", home + "/.claude/daemon",
+                                          home + "/.codex/shell_snapshots"};
+        for (const QString& p : privateState) QVERIFY2(created.contains(p), qPrintable(p));
         for (const QString& p : created) {
+            if (privateState.contains(p)) {
+                QVERIFY2(joined.contains("--tmpfs " + p), qPrintable(p));
+                QVERIFY2(!joined.contains("bind " + p + " "), qPrintable(p));
+                continue;
+            }
             const QString flag = p == ws + "/.cortland/handoffs" ? "--bind " : "--ro-bind ";
             QVERIFY2(joined.contains(flag + p + " " + p), qPrintable(p));
         }

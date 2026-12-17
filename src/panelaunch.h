@@ -87,7 +87,9 @@ struct Result {
     QString program;
     QStringList args;
     QString workingDirectory;
-    QStringList env;        // Cortland + extra env entries (before base merge)
+    // Cortland + extra env entries (before base merge). For a sandboxed pane,
+    // Cortland's only: the extra entries are in sandboxArgs as --setenv.
+    QStringList env;
     QStringList mergedEnv;  // Full merged env ready for Pty::setReplaceEnvironment(true)
     bool scopedToSelf = false;
     bool sandboxAllowNetwork = true;

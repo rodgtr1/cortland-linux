@@ -1342,15 +1342,24 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     auto invalid = [&] { conn->reply(ipcFail(QStringLiteral("Invalid arguments for command: %1").arg(action))); };
     auto refuse = [&] { conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: %1").arg(action))); };
+    auto refuseReviewer = [&] {
+        conn->reply(ipcFail(QString::fromLatin1(taskboard::kQueueReviewerRefusal).arg(action)));
+    };
 
-    const bool restricted = conn->restricted();
-    const bool needsCaller = restricted || action.startsWith(QLatin1String("task_")) ||
-                             action.startsWith(QLatin1String("queue_")) ||
-                             action == QLatin1String("pane_message") || action == QLatin1String("wait_children") ||
-                             action == QLatin1String("pane_split") || action == QLatin1String("approval_resolve") ||
-                             action == QLatin1String("verify_run");
-    const QString callerPaneId = needsCaller ? callerPaneForConnection(conn) : QString();
+    // Confinement follows the caller, not the socket: a request from a
+    // sandboxed pane is restricted on either socket (a takeover, or a mount
+    // the person added, could hand it the real one), and so is everything
+    // this connection does after (conn->restricted(), as forwarded to the
+    // window too). One on the sandbox socket whose pane can't be found is
+    // refused outright.
+    const QString callerPaneId = callerPaneForConnection(conn);
     const DaemonSession* callerSession = !callerPaneId.isEmpty() ? findSessionByPaneId(callerPaneId) : nullptr;
+    if (callerSession && callerSession->isSandboxed()) conn->setRestricted(true);
+    const bool restricted = conn->restricted();
+    if (restricted && !callerSession) {
+        conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane Cortland can't find: %1").arg(action)));
+        return;
+    }
 
     if (restricted) {
         if (action == QLatin1String("focus_attention") || action == QLatin1String("approval_list") ||
@@ -1563,6 +1572,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        if (agentDrivesQueueReviewer(callerSession, s)) return refuseReviewer();
         // pane_run types the text as a paste, as the window's does: Codex
         // takes fast unbracketed keystrokes for a paste and turns the Enter
         // after them into a newline instead of sending.
@@ -1600,6 +1610,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        if (agentDrivesQueueReviewer(callerSession, s)) return refuseReviewer();
         const QByteArray bytes = keyBytes(key);
         if (bytes.isEmpty()) {
             conn->reply(ipcFail(QStringLiteral("Unsupported key: %1").arg(key)));

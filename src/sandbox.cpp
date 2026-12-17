@@ -32,7 +32,11 @@ const char* const kHomeReadOnly[] = {
     // Editors and multiplexers.
     ".config/nvim", ".config/helix", ".vimrc", ".vim", ".tmux.conf", ".config/tmux",
     // Tools.
-    ".gitconfig", ".config/git", ".config/mise", ".config/cortland", ".config/direnv",
+    ".gitconfig", ".config/git", ".config/mise", ".config/direnv",
+    // Of Cortland's folder, only what shells and agents inside use: never the
+    // folder, which holds the real control socket (bound again in a takeover,
+    // which would uncover it through a mount of the folder).
+    ".config/cortland/shell-integration", ".config/cortland/shims", ".config/cortland/approval-mode-sandbox",
     // Where agents and their runtimes are installed.
     ".local/bin", ".local/share/mise", ".local/share/claude", ".local/share/pnpm", ".local/share/fnm",
     ".nvm", ".bun", ".volta", ".cargo", ".rustup", ".npm-global", ".pyenv", ".fnm", ".asdf", ".sdkman",
@@ -117,6 +121,18 @@ const AgentConfig kAgentConfig[] = {
     {".pi/agent/AGENTS.md", Kind::File},
     {".pi/agent/SYSTEM.md", Kind::NoStandIn},
 };
+// Inside those agent folders: what the agent itself runs or acts on later
+// without asking anyone, and that's only ever its own. Claude Code sources a
+// file from shell-snapshots before each Bash command, and the scripts hooks
+// leave in session-env; it starts what jobs and daemon describe as
+// background sessions; Codex sources its shell_snapshots the same way.
+// Shared with the person's own sessions outside, a sandbox could have one of
+// those run its commands, so each sandbox gets a private, empty, writable
+// tmpfs there instead: its agents still work, and it never sees or touches
+// the host's. (Transcripts, history and auth stay shared.)
+const char* const kAgentPrivateState[] = {
+    ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".codex/shell_snapshots",
+};
 // Agent folders whose top-level scripts (a status line command, say) are
 // read-only too.
 const char* const kAgentDirs[] = {".claude", ".codex", ".gemini", ".gemini/antigravity-cli", ".pi/agent", ".antigravity"};
@@ -158,6 +174,7 @@ bool within(const QString& path, const QString& root) { return pathutil::isWithi
 struct Bind {
     QString source;
     bool writable = false;
+    bool tmpfs = false;  // a private empty tmpfs (--tmpfs), no source
 };
 
 struct Mounts {
@@ -176,7 +193,20 @@ struct Mounts {
         if (p.isEmpty()) return;
         auto it = binds.find(p);
         if (it == binds.end()) binds.insert(p, {p, writable});
+        else if (it->tmpfs) *it = {p, writable};  // the person's extras can open it up again
         else it->writable = it->writable || writable;
+    }
+    // A private, empty, writable tmpfs at `path`, over whatever a folder
+    // around it brings in. Only inside a folder that exists (anywhere else
+    // home's own tmpfs already hides it), and only at a real folder or
+    // nothing (bwrap makes the mount point): a file can't take the mount,
+    // and bwrap would follow a link to wherever it leads.
+    void privateTmpfs(const QString& path) {
+        const QString p = QDir::cleanPath(path);
+        const QFileInfo info(p);
+        if (!QFileInfo(info.path()).isDir()) return;
+        if (info.isSymLink() || (info.exists() && !info.isDir())) return;
+        binds.insert(p, {QString(), true, true});
     }
     // Read-only, whatever was asked for it before (only a later add, the
     // person's extra_rw, can raise it again).
@@ -383,6 +413,7 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         for (const QFileInfo& f : dir.entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot))
             if (isScript(f)) m.protect(f.absoluteFilePath());
     }
+    for (const char* rel : kAgentPrivateState) m.privateTmpfs(home + '/' + QLatin1String(rel));
 
     // The workspace, unless it is home itself or holds it: that would hand
     // the whole home back.
@@ -433,13 +464,35 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     for (const QString& p : opts.extraReadWrite) m.add(expandHome(p.trimmed(), home), true);
 
     // The control socket: the restricted one, at the path programs inside
-    // use. Without it, the real socket (in Cortland's folder, mounted
-    // read-only above) is covered up, never left reachable.
+    // use. Its own folder is mounted (read-only), not the socket: cortlandd
+    // binds it again in a takeover, and a mount of the old socket would then
+    // reach nothing. The path inside is a link to it, made in the sandbox's
+    // own home or /tmp. Where the path lies inside something mounted (the
+    // person's extra_ro, say) no link can be made there: the socket is
+    // mounted over it instead. Without a restricted socket, the real one is
+    // covered up, never left reachable.
+    QStringList links;
     if (!opts.socketPath.isEmpty()) {
-        if (!opts.sandboxSocketPath.isEmpty() && QFileInfo::exists(opts.sandboxSocketPath))
-            m.addFrom(opts.sandboxSocketPath, opts.socketPath, false);
-        else if (QFileInfo::exists(opts.socketPath))
-            m.addFrom(QStringLiteral("/dev/null"), opts.socketPath, false);
+        const QString inside = QDir::cleanPath(opts.socketPath);
+        const QString restrictedSocket = QDir::cleanPath(opts.sandboxSocketPath);
+        const QString restrictedDir = QFileInfo(restrictedSocket).absolutePath();
+        bool covered = false;
+        for (auto it = m.binds.cbegin(); it != m.binds.cend() && !covered; ++it)
+            covered = inside == it.key() || within(inside, it.key());
+        const bool onTmpfs = within(inside, home) || within(inside, QStringLiteral("/tmp"));
+        // A restricted socket beside the real one (an older layout) can't
+        // have its folder mounted: that would bring the real one in too.
+        const bool ownFolder = restrictedDir != QFileInfo(inside).absolutePath();
+        if (!opts.sandboxSocketPath.isEmpty() && QFileInfo::exists(restrictedSocket)) {
+            if (!covered && onTmpfs && ownFolder) {
+                m.add(restrictedDir, false);
+                if (inside != restrictedSocket) links << restrictedSocket << inside;
+            } else {
+                m.addFrom(restrictedSocket, inside, false);
+            }
+        } else if (QFileInfo::exists(inside)) {
+            m.addFrom(QStringLiteral("/dev/null"), inside, false);
+        }
     }
 
     // The cortlandd PTY daemon socket must never be reachable from a sandboxed
@@ -447,10 +500,17 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     if (!opts.daemonSocketPath.isEmpty() && QFileInfo::exists(opts.daemonSocketPath))
         m.addFrom(QStringLiteral("/dev/null"), opts.daemonSocketPath, false);
 
-    for (auto it = m.binds.cbegin(); it != m.binds.cend(); ++it)
-        out << (it->writable ? "--bind" : "--ro-bind") << it->source << it.key();
+    for (auto it = m.binds.cbegin(); it != m.binds.cend(); ++it) {
+        if (it->tmpfs) out << "--tmpfs" << it.key();
+        else out << (it->writable ? "--bind" : "--ro-bind") << it->source << it.key();
+    }
+    for (int i = 0; i + 1 < links.size(); i += 2) out << "--symlink" << links[i] << links[i + 1];
 
     for (const QString& name : opts.unsetEnv) out << "--unsetenv" << name;
+    for (const QString& e : opts.setEnv) {
+        const qsizetype eq = e.indexOf('=');
+        if (eq > 0) out << "--setenv" << e.left(eq) << e.mid(eq + 1);
+    }
     if (!opts.allowNetwork) out << "--unshare-net";
     out << "--unshare-pid" << "--unshare-ipc" << "--die-with-parent";
     const QString chdir = !opts.workingDirectory.isEmpty() ? opts.workingDirectory
@@ -482,6 +542,10 @@ QStringList ensureProtectedPlaceholders(const Options& opts) {
         if (c.kind == Kind::NoStandIn) continue;
         make(home + '/' + QLatin1String(c.path), c.kind == Kind::File ? c.content : nullptr);
     }
+    // The mount points of the private tmpfs, so bwrap needn't make them
+    // (inside a read-write folder, that would be on the host) and a sandbox
+    // can't replace a missing one with a link.
+    for (const char* rel : kAgentPrivateState) make(home + '/' + QLatin1String(rel), nullptr);
     const QString workspace = QDir::cleanPath(opts.workspaceRoot);
     if (mountsWorkspace(workspace, home)) {
         for (const char* rel : kWorkspaceConfigDirs) make(workspace + '/' + QLatin1String(rel), nullptr);
@@ -587,7 +651,7 @@ QVariantList describeMounts(const QStringList& a) {
         } else if (flag == "--tmpfs" && i + 1 < a.size()) {
             out << QVariantMap{{"path", a[i + 1]}, {"mode", "tmpfs"}};
             i += 1;
-        } else if ((flag == "--symlink") && i + 2 < a.size()) {
+        } else if ((flag == "--symlink" || flag == "--setenv") && i + 2 < a.size()) {
             i += 2;
         } else if ((flag == "--dev" || flag == "--proc" || flag == "--chdir" || flag == "--unsetenv") && i + 1 < a.size()) {
             i += 1;

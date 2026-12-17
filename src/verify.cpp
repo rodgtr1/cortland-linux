@@ -835,6 +835,30 @@ QStringList withoutVanishedProtects(const QStringList& args) {
     return out;
 }
 
+// The pane's own variables (--setenv NAME VALUE, from its request's env)
+// taken out: the checks don't get them, as they don't in a sandbox built
+// again after a takeover, and no value is left to be read as a flag.
+QStringList withoutPaneEnv(const QStringList& args) {
+    QStringList out;
+    for (qsizetype i = 0; i < args.size(); ++i) {
+        const QString& flag = args[i];
+        int operands = 0;
+        if (flag == QLatin1String("--bind") || flag == QLatin1String("--ro-bind") || flag == QLatin1String("--symlink") ||
+            flag == QLatin1String("--setenv"))
+            operands = 2;
+        else if (flag == QLatin1String("--tmpfs") || flag == QLatin1String("--dev") || flag == QLatin1String("--proc") ||
+                 flag == QLatin1String("--chdir") || flag == QLatin1String("--unsetenv"))
+            operands = 1;
+        if (flag == QLatin1String("--setenv")) {
+            i += operands;
+            continue;
+        }
+        for (int k = 0; k <= operands && i < args.size(); ++k, ++i) out << args[i];
+        --i;
+    }
+    return out;
+}
+
 }  // namespace
 
 QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoot, const QString& root,
@@ -851,7 +875,7 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
         return fail(QStringLiteral("this repository isn't its sandbox's workspace"));
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
-    QStringList out = withoutVanishedProtects(paneArgs.mid(0, end));
+    QStringList out = withoutVanishedProtects(withoutPaneEnv(paneArgs.mid(0, end)));
     bool chdir = false;
     for (qsizetype i = 0; i + 1 < out.size(); ++i) {
         if (out[i] == QLatin1String("--chdir")) {

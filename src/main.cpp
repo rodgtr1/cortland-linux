@@ -26,6 +26,7 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <memory>
 #include <unistd.h>
 
@@ -93,6 +94,20 @@ static void writeApprovalModeFile(const QString& mode, const QString& name = QSt
     existing.close();
     if (QFileInfo(path).isSymLink()) QFile::remove(path);
     QDir().mkpath(QFileInfo(path).absolutePath());
+    // The sandbox's is mounted into sandboxed panes on its own (never its
+    // folder, which holds the control socket: Sandbox::buildArgs), so it's
+    // rewritten in place: a new file would leave a pane started before the
+    // change reading the old one. A read in between finds it empty and falls
+    // back to ask.
+    if (name == QLatin1String("approval-mode-sandbox") && QFileInfo(path).isFile()) {
+        const int fd = ::open(QFile::encodeName(path).constData(), O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            const QByteArray line = mode.toUtf8() + "\n";
+            const bool ok = ::fchmod(fd, 0600) == 0 && ::write(fd, line.constData(), size_t(line.size())) == line.size();
+            ::close(fd);
+            if (ok) return;
+        }
+    }
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) return;
     f.write(mode.toUtf8() + "\n");
