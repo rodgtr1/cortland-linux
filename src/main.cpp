@@ -1259,7 +1259,8 @@ int main(int argc, char* argv[]) {
             const QString paneId = automation.property("currentPaneId").toString();
             if (paneId.isEmpty()) return;
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")},
-                                            {QStringLiteral("paneId"), paneId}});
+                                            {QStringLiteral("paneId"), paneId},
+                                            {QStringLiteral("activated"), true}});
         });
     }
 

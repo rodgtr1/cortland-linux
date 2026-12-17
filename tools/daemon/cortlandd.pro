@@ -65,6 +65,7 @@ SOURCES += \
     daemonqueue_runner.cpp \
     daemonqueue_review.cpp \
     daemonqueue_integration.cpp \
+    daemonqueue_pr.cpp \
     daemonqueue_audit.cpp \
     daemonqueue_followup.cpp \
     daemonchecks.cpp \

@@ -25,6 +25,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -32,6 +33,7 @@
 #include <QJsonObject>
 #include <QHash>
 #include <QMutex>
+#include <QMutexLocker>
 #include <QPointer>
 #include <QCryptographicHash>
 #include <QProcess>
@@ -143,6 +145,75 @@ QString heldText(const QString& sid, const queue::StackReady& rd) {
              rd.pendingDrafts.isEmpty() ? QString()
                                         : QStringLiteral(" (%1: a draft, Mark ready or drop it)")
                                               .arg(rd.pendingDrafts.join(QStringLiteral(", "))));
+}
+
+// A unit as the queue's files have it, for Fix conflicts and Repair PR: what
+// it publishes, or why nothing can be fixed for it, or the fix of that kind
+// (`mark`, the field that marks one, is set) it has open already.
+struct FixableUnit {
+    QString error, title;
+    QString prUrl, prBranch;
+    queue::StackReady rd;
+    std::optional<queue::Item> open;
+};
+FixableUnit fixableUnit(const QString& root, const QString& sid, const QString& def, QString queue::Item::*mark) {
+    FixableUnit u;
+    const QString qdir = queue::queueDir(root);
+    const QList<queue::Item> all = queue::loadItems(qdir);
+    if (queue::isStackId(sid)) {
+        const auto st = queue::loadStack(qdir, sid, &u.error);
+        if (!st) return u;
+        u.title = st->title;
+        u.prUrl = st->prUrl;
+        u.prBranch = st->prBranch;
+        u.rd = queue::stackReady(*st, all, def);
+    } else {
+        const auto it = queue::loadItem(qdir, sid, &u.error);
+        if (!it) return u;
+        u.title = it->title;
+        u.prUrl = it->prUrl;
+        u.prBranch = it->prBranch;
+        u.rd = queue::looseReady(*it, all, def);
+    }
+    for (const queue::Item& it : all)
+        if (!u.open && u.rd.openFixes.contains(it.id) && !(it.*mark).isEmpty()) u.open = it;
+    if (u.open) return u;
+    if (u.rd.held) u.error = heldText(sid, u.rd);
+    else if (!u.rd.ready) u.error = QStringLiteral("Nothing was done: %1 has no accepted work ready for a PR").arg(sid);
+    return u;
+}
+
+// The failing checks of `pr`, the first few with the end of their log, for a
+// repair's spec. Only GitHub Actions jobs of the PR's own repository have
+// one; a log that can't be had is left out.
+QJsonArray failedChecks(const QString& root, const queue::RemotePr& pr) {
+    constexpr int kMaxFailed = 10, kMaxLogs = 3;
+    constexpr qsizetype kLogBytes = 256 * 1024;  // read of each; the excerpt is far less
+    static const QRegularExpression prUrl(QStringLiteral("\\Ahttps://([A-Za-z0-9.-]+)/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/\\d+/?\\z"));
+    static const QRegularExpression job(QStringLiteral("\\Ahttps://([A-Za-z0-9.-]+)/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/actions/runs/\\d+/job/(\\d+)"));
+    const QRegularExpressionMatch of = prUrl.match(pr.url);
+    QJsonArray out;
+    int logs = 0;
+    QElapsedTimer spent;  // the panel waits for this: no more logs after a while
+    spent.start();
+    for (const QJsonValue& v : pr.checkList) {
+        QJsonObject c = v.toObject();
+        if (c.value(QStringLiteral("state")).toString() != QLatin1String("fail") || out.size() >= kMaxFailed) continue;
+        const QRegularExpressionMatch m = job.match(c.value(QStringLiteral("url")).toString());
+        if (of.hasMatch() && m.hasMatch() && m.captured(1) == of.captured(1) && m.captured(2) == of.captured(2) && logs < kMaxLogs && spent.elapsed() < 20000) {
+            ++logs;
+            const QString host = m.captured(1), repo = m.captured(2), id = m.captured(3);
+            Git log = gh(root, {QStringLiteral("run"), QStringLiteral("view"), QStringLiteral("--job"), id, QStringLiteral("--log-failed"),
+                                QStringLiteral("-R"), host + QLatin1Char('/') + repo}, 10000, kLogBytes);
+            // Refused while the run's other jobs go on: this one's own log.
+            if (!log.ok || log.out.trimmed().isEmpty())
+                log = gh(root, {QStringLiteral("api"), QStringLiteral("--hostname"), host,
+                                QStringLiteral("repos/%1/actions/jobs/%2/logs").arg(repo, id)}, 10000, kLogBytes);
+            if (const QString end = log.ok ? queue::failedLogExcerpt(log.out) : QString(); !end.isEmpty()) c[QStringLiteral("log")] = end;
+        }
+        out << c;
+    }
+    return out;
 }
 
 // Asked right before origin or GitHub is changed, off the event loop: the
@@ -776,7 +847,18 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (!errors.isEmpty()) res[QStringLiteral("errors")] = QJsonArray::fromStringList(errors);
                 return withLookups(res);
             },
-            [this, c, root, merging = queueCandidateRuns(root)](QJsonObject res) {
+            [this, c, root, refresh, merging = queueCandidateRuns(root)](QJsonObject res) {
+                // Asked to look: what else that calls for (a target to fetch, a
+                // merge to record). Or a PR nobody watches yet.
+                const QueueRunner::PrWatch& watch = m_queues[root].prWatch;
+                const QJsonArray units = res.value(QStringLiteral("integration")).toArray();
+                if (refresh || (!watch.working && !watch.nextMs &&
+                                std::any_of(units.cbegin(), units.cend(), [](const QJsonValue& v) {
+                                    const QJsonObject pr = v.toObject().value(QStringLiteral("pr")).toObject();
+                                    const QString state = pr.value(QStringLiteral("state")).toString();
+                                    return !pr.isEmpty() && (state.isEmpty() || state == QLatin1String("OPEN"));
+                                })))
+                    queuePrWatch(root);
                 // A merge check of commits that have moved is stopped.
                 for (const QJsonValue& v : res.value(QStringLiteral("integration")).toArray())
                     queueCandidateViewed(root, merging, v.toObject());
@@ -939,6 +1021,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     // Fix conflicts on a card whose work conflicts with its target.
     if (action == QLatin1String("queue_fix_conflicts"))
         return queueFixConflicts(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());
+    // Repair PR on a card whose PR has a failed check on GitHub.
+    if (action == QLatin1String("queue_repair_pr"))
+        return queueRepairPr(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());
 
     // The landed-work audit (docs/queue.md, "Landed work"): reads only.
     if (action == QLatin1String("queue_audit")) {
@@ -1935,37 +2020,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
 void DaemonServer::queueFixConflicts(IpcConnection* conn, const QString& root, const QString& sid) {
     if (!queue::isStackId(sid) && !queue::isItemId(sid))
         return conn->reply(qFail(QStringLiteral("queue_fix_conflicts needs a stack id (s…) or an item id (q…)")));
-    // The unit as the queue's files have it: what it would publish, or why
-    // nothing can be fixed for it, or the conflict fix it has open already.
-    struct Unit {
-        QString error, title;
-        queue::StackReady rd;
-        std::optional<queue::Item> open;
-    };
-    auto read = [root, sid](const QString& def) -> Unit {
-        Unit u;
-        const QString qdir = queue::queueDir(root);
-        const QList<queue::Item> all = queue::loadItems(qdir);
-        if (queue::isStackId(sid)) {
-            const auto st = queue::loadStack(qdir, sid, &u.error);
-            if (!st) return u;
-            u.title = st->title;
-            u.rd = queue::stackReady(*st, all, def);
-        } else {
-            const auto it = queue::loadItem(qdir, sid, &u.error);
-            if (!it) return u;
-            u.title = it->title;
-            u.rd = queue::looseReady(*it, all, def);
-        }
-        for (const queue::Item& it : all)
-            if (!u.open && u.rd.openFixes.contains(it.id) && !it.mergeTarget.isEmpty()) u.open = it;
-        if (u.open) return u;
-        if (u.rd.held) u.error = heldText(sid, u.rd);
-        else if (!u.rd.ready) u.error = QStringLiteral("Nothing was done: %1 has no accepted work ready for a PR").arg(sid);
-        return u;
-    };
+    auto read = [root, sid](const QString& def) { return fixableUnit(root, sid, def, &queue::Item::mergeTarget); };
     struct Found {
-        Unit unit;
+        FixableUnit unit;
         QString def, onto;
         TargetConflicts conflicts;
     };
@@ -2003,7 +2060,7 @@ void DaemonServer::queueFixConflicts(IpcConnection* conn, const QString& root, c
             if (!f.unit.error.isEmpty()) return reply(qFail(f.unit.error));
             // Against the queue as it is now, and added in the same step: the
             // second of two clicks finds the first one's fix.
-            const Unit now = read(f.def);
+            const FixableUnit now = read(f.def);
             if (now.open)
                 return reply(qOk({{QStringLiteral("unit"), sid}, {QStringLiteral("id"), now.open->id},
                                   {QStringLiteral("state"), queue::stateName(now.open->state)},
@@ -2042,6 +2099,117 @@ void DaemonServer::queueFixConflicts(IpcConnection* conn, const QString& root, c
             out[QStringLiteral("created")] = true;
             out[QStringLiteral("fix_of")] = now.rd.commitOf;
             out[QStringLiteral("conflict_files")] = QJsonArray::fromStringList(f.conflicts.files);
+            reply(qOk(out));
+        });
+}
+
+void DaemonServer::queueRepairPr(IpcConnection* conn, const QString& root, const QString& sid) {
+    if (!queue::isStackId(sid) && !queue::isItemId(sid))
+        return conn->reply(qFail(QStringLiteral("queue_repair_pr needs a stack id (s…) or an item id (q…)")));
+    auto read = [root, sid](const QString& def) { return fixableUnit(root, sid, def, &queue::Item::prRepair); };
+    struct Found {
+        FixableUnit unit;
+        QString def, checks;
+        QJsonArray failed;
+    };
+    QPointer<IpcConnection> c(conn);
+    inBackground(
+        this,
+        [root, sid, read, cache = queueIntegrationCache()]() -> Found {
+            Found f;
+            f.def = defaultBranch(root);
+            f.unit = read(f.def);
+            if (!f.unit.error.isEmpty() || f.unit.open) return f;
+            const queue::StackReady& rd = f.unit.rd;
+            auto no = [&f](const QString& why) {
+                f.unit.error = QStringLiteral("Nothing was added: ") + why;
+                return f;
+            };
+            if (f.unit.prUrl.isEmpty()) return no(QStringLiteral("%1 has no pull request").arg(sid));
+            f.unit.error = pinnedHolds(root, rd.branch, rd.commit, rd.commitOf, rd.accepted);
+            if (!f.unit.error.isEmpty()) return f;
+            // As origin and GitHub have it now.
+            integrationLookUp(root, {true, {f.unit.prUrl}}, *cache);
+            queue::RemotePr pr;
+            queue::RemoteHeads heads;
+            {
+                const QMutexLocker lock(&cache->mutex);
+                pr = cache->prs.value(prKey(root, f.unit.prUrl));
+                heads = cache->heads.value(root);
+            }
+            const QString name = QStringLiteral("PR #%1").arg(queue::prNumber(f.unit.prUrl));
+            if (!pr.ok) return no(QStringLiteral("couldn't ask GitHub about %1: %2").arg(name, pr.error));
+            if (!heads.ok) return no(QStringLiteral("couldn't ask origin for %1: %2").arg(f.unit.prBranch, heads.error));
+            if (!pr.open()) return no(QStringLiteral("%1 is %2, not open").arg(name, pr.state.toLower()));
+            if (pr.crossRepository || pr.headRefName != f.unit.prBranch)
+                return no(QStringLiteral("%1's head is no longer %2 on origin").arg(name, f.unit.prBranch));
+            // A repair starts from the accepted work, so that must be all
+            // there is on the PR: somebody else's commits are never built
+            // over, and Push to PR refuses to replace them too.
+            const QString head = heads.heads.value(f.unit.prBranch);
+            if (head != rd.commit) {
+                if (!head.isEmpty() && git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), head, rd.commit}).ok)
+                    return no(QStringLiteral("%1 doesn't have everything accepted yet. Push to PR first, and GitHub checks that").arg(name));
+                return no(QStringLiteral("origin's %1 is at %2, not at the accepted %3: someone else pushed to it. Look at %4 yourself")
+                              .arg(f.unit.prBranch, shortSha(head), shortSha(rd.commit), name));
+            }
+            if (pr.headRefOid != rd.commit)
+                return no(QStringLiteral("GitHub hasn't caught up with the last push to %1. Try again in a moment").arg(name));
+            f.checks = pr.checks;
+            if (f.checks == QLatin1String("fail")) f.failed = failedChecks(root, pr);
+            return f;
+        },
+        [this, c, root, sid, read](const Found& f) {
+            auto reply = [c](const QJsonObject& o) {
+                if (c && !c->closed()) c->reply(o);
+            };
+            if (!f.unit.error.isEmpty()) {
+                if (!f.unit.prUrl.isEmpty()) queueChanged(root);  // the card says what was found
+                return reply(qFail(f.unit.error));
+            }
+            // Against the queue as it is now, and added in the same step: the
+            // second of two clicks finds the first one's repair.
+            const FixableUnit now = read(f.def);
+            if (now.open)
+                return reply(qOk({{QStringLiteral("unit"), sid}, {QStringLiteral("id"), now.open->id},
+                                  {QStringLiteral("state"), queue::stateName(now.open->state)},
+                                  {QStringLiteral("created"), false}, {QStringLiteral("existing"), true}}));
+            if (!now.error.isEmpty()) return reply(qFail(now.error));
+            if (f.unit.open || now.rd.commit != f.unit.rd.commit || now.prUrl != f.unit.prUrl)
+                return reply(qFail(QStringLiteral("Nothing was added: %1 changed meanwhile. Try again.").arg(sid)));
+            if (m_queues[root].publishes.value(sid).working) {
+                QJsonObject busy = qFail(QStringLiteral("Nothing was added: %1's pull request is being opened or updated now").arg(sid));
+                busy[QStringLiteral("code")] = QStringLiteral("publishing");
+                return reply(busy);
+            }
+            QJsonObject out{{QStringLiteral("unit"), sid},
+                            {QStringLiteral("failing"), !f.failed.isEmpty()},
+                            {QStringLiteral("ci"), f.checks},
+                            {QStringLiteral("created"), false}};
+            if (f.failed.isEmpty()) {
+                queueChanged(root);  // the card says so too
+                return reply(qOk(out));
+            }
+            const QString commit = now.rd.commit, first = f.failed.first().toObject().value(QStringLiteral("name")).toString();
+            QJsonObject add{{QStringLiteral("text"), queue::repairPrSpec(now.title, now.prUrl, now.prBranch, commit, f.failed)},
+                            {QStringLiteral("title"), QStringLiteral("Repair CI: %1").arg(first)},
+                            {QStringLiteral("fix_of"), now.rd.commitOf},
+                            {QStringLiteral("ready"), true}};
+            // Without checks, ready needs a sentence to report against.
+            if (!repoHasChecks(root, m_config))
+                add[QStringLiteral("done_when")] =
+                    QStringLiteral("What made %1 fail on GitHub is fixed, or shown not to be from this work, and the work is committed.").arg(first);
+            const QJsonObject added = queueAdd(root, add, false, false, {}, false,
+                                               {false, [&commit](queue::Item& it, int) { it.prRepair = commit; }});
+            if (!added.value(QStringLiteral("ok")).toBool()) return reply(added);
+            const QJsonObject item = added.value(QStringLiteral("result")).toObject();
+            for (const char* k : {"id", "state"}) out[QLatin1String(k)] = item.value(QLatin1String(k));
+            out[QStringLiteral("created")] = true;
+            out[QStringLiteral("fix_of")] = now.rd.commitOf;
+            out[QStringLiteral("commit")] = commit;
+            QJsonArray names;
+            for (const QJsonValue& v : f.failed) names << v.toObject().value(QStringLiteral("name"));
+            out[QStringLiteral("failed_checks")] = names;
             reply(qOk(out));
         });
 }

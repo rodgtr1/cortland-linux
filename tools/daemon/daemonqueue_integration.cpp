@@ -18,6 +18,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMutexLocker>
+#include <QRandomGenerator>
 #include <QThreadPool>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -32,24 +33,14 @@ namespace {
 
 // Each lookup is bounded: git and gh give up after this long.
 constexpr int kLookupTimeoutMs = 20000;
-// And so is each round of them: at most this many PRs asked about at once.
-constexpr int kMaxPrLookups = 8;
+// And so is each round of them (kMaxPrLookups).
+// How long a PR with no checks yet is asked about as if one were pending:
+// GitHub takes a moment to start them after a push.
+constexpr qint64 kPrSettlingMs = 3 * 60 * 1000;
 // Known ancestry answers kept per daemon, before they're forgotten.
 constexpr int kMaxAncestry = 4096;
 // And lists of changed files.
 constexpr int kMaxChanged = 512;
-
-// Background lookups share two threads, whatever the number of repositories.
-QThreadPool* lookupPool() {
-    static QThreadPool* pool = [] {
-        auto* p = new QThreadPool;
-        p->setMaxThreadCount(2);
-        return p;
-    }();
-    return pool;
-}
-
-QString prKey(const QString& root, const QString& url) { return root + QLatin1Char('\n') + url; }
 
 QString lastLineOf(const QString& err, const QString& fallback) {
     const QString why = err.trimmed().split(QLatin1Char('\n')).last().trimmed();
@@ -68,6 +59,17 @@ bool due(const queue::RemotePr& p, qint64 now) {
 }  // namespace
 
 namespace daemonqueue {
+
+QThreadPool* lookupPool() {
+    static QThreadPool* pool = [] {
+        auto* p = new QThreadPool;
+        p->setMaxThreadCount(2);
+        return p;
+    }();
+    return pool;
+}
+
+QString prKey(const QString& root, const QString& url) { return root + QLatin1Char('\n') + url; }
 
 bool settled(const queue::RemotePr& p) {
     return p.ok && p.state == QLatin1String("MERGED") && !p.headRefOid.isEmpty() && !p.mergeCommit.isEmpty();
@@ -96,10 +98,14 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
         cache.heads.insert(root, h);
     }
     for (const QString& url : what.prUrls.mid(0, kMaxPrLookups)) {
-        const Git v = gh(root,
-                         {QStringLiteral("pr"), QStringLiteral("view"), url, QStringLiteral("--json"),
-                          QStringLiteral("url,number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergeCommit")},
-                         kLookupTimeoutMs);
+        const QString fields = QStringLiteral("url,number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergeCommit");
+        auto ask = [&](const QString& json) {
+            return gh(root, {QStringLiteral("pr"), QStringLiteral("view"), url, QStringLiteral("--json"), json}, kLookupTimeoutMs);
+        };
+        Git v = ask(fields + QStringLiteral(",mergeable,mergeStateStatus,statusCheckRollup"));
+        // A token that may not read checks, or an older gh: the PR without them.
+        if (!v.ok && (v.err.contains(QLatin1String("not accessible")) || v.err.contains(QLatin1String("Unknown JSON field"))))
+            v = ask(fields);
         const qint64 at = QDateTime::currentMSecsSinceEpoch();
         queue::RemotePr p;
         if (v.ok) {
@@ -112,10 +118,21 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
         }
         const QMutexLocker lock(&cache.mutex);
         const queue::RemotePr old = cache.prs.value(prKey(root, url));
+        p.headSince = old.headSince && (!p.ok || old.headRefOid == p.headRefOid) ? old.headSince : at;
+        p.failures = p.ok ? 0 : old.failures + 1;
+        // GitHub may still answer for the commit before the one origin has.
+        const QString onOrigin = cache.heads.value(root).heads.value(p.headRefName);
+        const bool young = (p.checkList.isEmpty() && at - p.headSince < kPrSettlingMs) ||
+                           (!onOrigin.isEmpty() && onOrigin != p.headRefOid);
+        p.dueAt = at + qint64(double(queue::prRefreshMs(p, young, QRandomGenerator::global()->generateDouble())) * cache.prPace);
+        const QLatin1String merged("MERGED");
+        if (p.ok && p.state == merged && !(old.ok && old.state == merged)) cache.prMergedAt.insert(root, at);
         changed = changed || !old.asked || old.ok != p.ok || old.error != p.error || old.state != p.state ||
                   old.headRefOid != p.headRefOid || old.headRefName != p.headRefName ||
                   old.baseRefName != p.baseRefName || old.url != p.url || old.number != p.number ||
-                  old.mergeCommit != p.mergeCommit || old.crossRepository != p.crossRepository;
+                  old.mergeCommit != p.mergeCommit || old.crossRepository != p.crossRepository ||
+                  old.checks != p.checks || old.checkList != p.checkList || old.mergeState != p.mergeState ||
+                  old.mergeable != p.mergeable;
         cache.prs.insert(prKey(root, url), p);
     }
     return changed;
@@ -284,6 +301,7 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
         if (!u.prUrl.isEmpty()) {
             const QMutexLocker lock(&cache.mutex);
             f.pr = cache.prs.value(prKey(root, u.prUrl));
+            f.freshMs = queue::kPrFreshMs;
         }
         // Where Open PR would aim, from git's record of origin (no network).
         QString branch;
@@ -417,6 +435,7 @@ void DaemonServer::queueIntegrationLookUp(const QString& root, const Integration
     connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, root]() {
         const bool changed = watcher->result();
         watcher->deleteLater();
+        queuePrWatch(root);  // what it found may have others to ask about, or a merge to record
         if (!changed) return;
         queueChanged(root);
         queueTick(root);  // a merge it found may release an after_mode: merged item

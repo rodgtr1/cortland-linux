@@ -102,6 +102,8 @@ void DaemonServer::queueWatch(const QString& root) {
             // Its runner was on before a restart: once what was under way is
             // recovered, ready items go on.
             queueTick(root);
+            // PRs opened before this cortlandd, once it has settled.
+            QTimer::singleShot(2000, this, [this, root] { queuePrWatch(root); });
         });
     }
     queuePrune(root);
@@ -1326,6 +1328,7 @@ void DaemonServer::queueWindowAttached() {
     queueRunHeldChecks(20);
     const QStringList roots = m_queues.keys();
     for (const QString& root : roots) queueTick(root);  // the runners that are on
+    queuePrWatchAll();
 }
 
 void DaemonServer::queueCheckLimits() {

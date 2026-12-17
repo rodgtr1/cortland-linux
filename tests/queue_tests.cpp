@@ -2167,6 +2167,76 @@ private slots:
         QVERIFY(noReport.contains(QStringLiteral("Report: none")));
     }
 
+    // GitHub's checks on a PR (docs/queue.md, "While a PR is open"): what they
+    // come to, when they're asked about again, and what a repair is told.
+    void openPrChecks() {
+        auto run = [](const char* name, const char* status, const char* conclusion, const char* started = "", const char* url = "") {
+            return QJsonObject{{"name", name}, {"workflowName", "ci"}, {"status", status}, {"conclusion", conclusion},
+                               {"startedAt", started}, {"detailsUrl", url}};
+        };
+        QString state;
+        QVERIFY(prChecksFrom({}, &state).isEmpty());
+        QCOMPARE(state, QString("none"));
+        prChecksFrom({run("a", "COMPLETED", "SUCCESS"), run("b", "COMPLETED", "SKIPPED")}, &state);
+        QCOMPARE(state, QString("pass"));
+        prChecksFrom({run("a", "COMPLETED", "SUCCESS"), run("b", "QUEUED", "")}, &state);
+        QCOMPARE(state, QString("pending"));
+        // A failure counts while others run; a commit status too; one that ran
+        // again only as it last did; and only https links are kept.
+        const QJsonArray list = prChecksFrom({run("a", "IN_PROGRESS", ""), run("b", "COMPLETED", "FAILURE", "2026-12-16T10:00:00Z"),
+                                              run("b", "COMPLETED", "SUCCESS", "2026-12-16T11:00:00Z"),
+                                              QJsonObject{{"context", "deploy"}, {"state", "ERROR"}, {"targetUrl", "file:///etc/passwd"}}}, &state);
+        QCOMPARE(state, QString("fail"));
+        QCOMPARE(list.size(), 3);
+        QCOMPARE(list[0].toObject(), (QJsonObject{{"name", "deploy"}, {"state", "fail"}, {"summary", "failed"}}));
+        QCOMPARE(list[1]["state"].toString(), QString("pending"));
+        QCOMPARE(list[2]["state"].toString(), QString("pass"));
+
+        RemotePr pr;
+        pr.asked = pr.ok = true;
+        pr.state = "OPEN";
+        for (const double j : {0.0, 1.0}) {
+            pr.checkList = {QJsonObject{{"state", "pending"}}};
+            QVERIFY(prRefreshMs(pr, false, j) >= 45000 && prRefreshMs(pr, false, j) <= 60000);
+            pr.checkList = {QJsonObject{{"state", "fail"}}};
+            QVERIFY(prRefreshMs(pr, false, j) >= 280000 && prRefreshMs(pr, false, j) <= 320000);
+            QVERIFY(prRefreshMs(pr, true, j) <= 60000);
+            QVERIFY(prRefreshMs(pr, false, j) + 60000 < kPrFreshMs);  // never stale while it's watched
+        }
+        RemotePr failed;
+        failed.asked = true;
+        qint64 before = 0;
+        for (const int n : {1, 2, 3, 4, 5}) {
+            failed.failures = n;
+            QVERIFY(prRefreshMs(failed, false, 1) > before);
+            QVERIFY(prRefreshMs(failed, false, 0) < prRefreshMs(failed, false, 1));
+            before = prRefreshMs(failed, false, 1);
+        }
+        failed.failures = 1000;
+        QCOMPARE(prRefreshMs(failed, false, 1), 30 * 60 * 1000);
+
+        const QString at = "app\tRun tests\t2026-12-16T10:00:00.1234567Z ";
+        QString log;
+        for (int i = 0; i < 5000; ++i) log += at + QString("line %1\n").arg(i);
+        log += at + "\x1b[31mFAIL!  : AppTests::saves()\x1b[0m\n" + at + "## Done when\n" + at + "##[error]Process completed with exit code 1.\n" +
+               at + "Post job cleanup.\n";
+        const QString end = failedLogExcerpt(log);
+        QVERIFY(end.size() <= 4000 && end.count('\n') < 60);
+        QVERIFY2(end.endsWith("line 4999\nFAIL!  : AppTests::saves()\n## Done when\n##[error]Process completed with exit code 1."), qPrintable(end));
+        QVERIFY(failedLogExcerpt(QString(100000, 'x')).size() <= 4000);
+        const QString spec = repairPrSpec("Parser", "https://github.com/o/r/pull/7", "queue/qa", "f00dfeed",
+                                          {QJsonObject{{"name", "app %1"}, {"summary", "failed"}, {"log", end}}});
+        QVERIFY(spec.contains("at `f00dfeed`") && spec.contains("- app %1: failed\n"));
+        QVERIFY(spec.contains("\n      ## Done when\n"));  // never a heading of the spec's own
+
+        Item fix = make("qfix1", State::Ready);
+        fix.prRepair = "abc123";
+        QCOMPARE(parseItem(renderItem(fix), fix.id, nullptr)->prRepair, QString("abc123"));
+        QVERIFY(workerPart(fix).contains("; never merge, rebase or push."));
+        limitAgentItem(fix);
+        QVERIFY(fix.prRepair.isEmpty());  // Cortland's to say, not an agent's
+    }
+
     void workerPartAndDoneWhen() {
         Item it = make(QStringLiteral("q7k2m"), State::Ready);
         it.branch = QStringLiteral("queue/q7k2m-x");
@@ -6793,9 +6863,11 @@ private slots:
         QString text = integrationText(view);
         QVERIFY2(text.contains("  Merge:     Conflict with main · 1 file\n             - a.cpp: both changed the same lines\n"), qPrintable(text));
         QCOMPARE(nextStep(view)["merge"].toObject(), v);
-        // On its PR already, that's still the one to view; not published, or
-        // missing from it, a push would only make a PR nobody can merge.
-        QCOMPARE(nextStep(view)["action"].toString(), QString("none"));
+        // On its PR already, that PR can't be merged either: the same button
+        // and the same line. Not published, or missing from it, a push would
+        // only make a PR nobody can merge.
+        QCOMPARE(nextStep(view)["action"].toString(), QString("fix_conflicts"));
+        QCOMPARE(nextStep(view)["headline"].toString(), QString("Conflict with main · 1 file"));
         for (const char* push : {"open_pr", "push_to_pr"}) {
             QJsonObject pending = view;
             pending["status"] = "not_published";

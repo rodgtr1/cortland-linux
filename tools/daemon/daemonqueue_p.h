@@ -16,6 +16,7 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <type_traits>
@@ -52,7 +53,8 @@ struct Git {
     int code = -1;  // its exit code (-1: it didn't run, crashed or timed out)
 };
 Git git(const QString& dir, const QStringList& args, int timeoutMs = 60000);
-Git gh(const QString& dir, const QStringList& args, int timeoutMs = 60000);
+// `keepBytes`: only the last so many (or up to twice that) of a long output.
+Git gh(const QString& dir, const QStringList& args, int timeoutMs = 60000, qsizetype keepBytes = 0);
 
 QString mainRoot(const QString& dir);
 bool branchExists(const QString& root, const QString& branch);
@@ -160,7 +162,35 @@ struct IntegrationCache {
     // target, state, reason?}.
     QHash<QString, QJsonObject> trials;
     QHash<QString, QJsonObject> candidateRuns;
+    // Open PRs (daemonqueue_pr.cpp): when one in this repository was last
+    // seen to have merged, by root: whatever was known before that of origin
+    // and the other open PRs is asked again.
+    QHash<QString, qint64> prMergedAt;
+    double prPace = 1;  // of every wait between two lookups (tests: less, or 0: no rounds)
 };
+// A PR's key in IntegrationCache::prs and inFlight.
+QString prKey(const QString& root, const QString& url);
+// Background lookups share two threads, whatever the number of repositories.
+QThreadPool* lookupPool();
+// At most this many PRs asked about in one round of lookups.
+constexpr int kMaxPrLookups = 8;
+// Off the event loop: origin's `branch` fetched, unless git's record of it
+// (refs/remotes/origin/…) is at `commit` already. Why that commit still isn't
+// here; empty when it is. `moved`: it was fetched.
+QString fetchTarget(const QString& root, const QString& branch, const QString& commit, bool* moved = nullptr);
+// Off the event loop, one round of watching a repository's open PRs
+// (docs/queue.md, "While a PR is open"): those due are asked about, or every
+// one whose answer is older than `olderThanMs` (from 0 up), with origin's
+// heads; a target branch that moved is fetched, so what conflicts with it now
+// shows. A PR that merged has the others asked about again at once.
+struct PrRound {
+    bool changed = false;
+    qint64 nextMs = 0;  // when the next one is due (0: no open PR, so never)
+    QString def;
+    // Units whose accepted work is all merged by such a PR → its commit.
+    QHash<QString, QString> merged;
+};
+PrRound prRound(const QString& root, qint64 olderThanMs, IntegrationCache& cache);
 // What a queue_list or queue_show should look up next: origin's heads, and
 // these PRs (those stale, missing or offline, not already being looked up).
 struct IntegrationLookups {

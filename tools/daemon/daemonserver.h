@@ -302,6 +302,11 @@ public:
     // How many git processes the queue has run with this subcommand
     // (rev-list, for-each-ref, …) since the daemon process started.
     static int queueGitRunsForTest(const QString& subcommand);
+    // Open PRs are asked about sooner than usual: every wait times `pace`. 0:
+    // nobody follows them, so only what a test asks for happens.
+    void setPrPaceForTest(double pace);
+    // When `root`'s open PRs are asked about next (0: never, as none is open).
+    qint64 prWatchDueForTest(const QString& root) const { return m_queues.value(root).prWatch.nextMs; }
     // How long each gh run may take (0: as usual).
     static void setQueueGhTimeoutForTest(int ms);
 
@@ -598,6 +603,15 @@ private:
             QString error;
         };
         QHash<QString, Publish> publishes;
+        // Watching its open PRs (queuePrWatch): one round at a time, and one
+        // more after it for what was asked meanwhile.
+        struct PrWatch {
+            bool working = false;
+            bool again = false;
+            qint64 againOlderThan = -1;
+            qint64 nextMs = 0;  // when the next round is due (0: no PR is open)
+        };
+        PrWatch prWatch;
     };
     // The unit's integration view (queue_list, queue_show) with `publishing`
     // or `publish_error` from that.
@@ -656,6 +670,20 @@ private:
     // tells something new.
     std::shared_ptr<daemonqueue::IntegrationCache> queueIntegrationCache();
     void queueIntegrationLookUp(const QString& root, const daemonqueue::IntegrationLookups& what);
+    // Open PRs (daemonqueue_pr.cpp; docs/queue.md, "While a PR is open"):
+    // asks in the background about those that are due, or (from 0 up) whose
+    // answer is older than olderThanMs, records the units they merged, and
+    // sets m_prClock for the next that's due. With no PR open it's off.
+    void queuePrWatch(const QString& root, qint64 olderThanMs = -1);
+    // Every repository's, as a window comes to the front or attaches.
+    void queuePrWatchAll();
+    void queuePrSchedule();
+    // A unit's work is all merged: its card goes, as Close has it go.
+    void queuePrMerged(const QString& root, const QString& def, const QString& unit, const QString& commit);
+    // Repair PR: one ready fix item with what failed on the unit's open PR,
+    // unless nothing did or one is open already.
+    void queueRepairPr(IpcConnection* conn, const QString& root, const QString& id);
+    QTimer* m_prClock = nullptr;
     // `kind` and `reason` override the item's (a review's: "review" and the
     // verdict).
     void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId, const QString& kind = {},

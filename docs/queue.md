@@ -489,9 +489,9 @@ says why, and nothing is created. Cortland pushes and creates a PR only
 when you click Open PR, and never merges.
 Once it has, the card says so: the stack file records the PR and the branch
 it pushed (`pr_url:`, `pr_branch:`; on a loose item, the item does), and
-the card shows "PR #12 opened" (a tap opens it), its line says it too, Open
-PR becomes **View PR** (opens it, no push) and Dismiss becomes **Close**,
-the filled button: nothing's left to do here. If a fix accepted later moves
+the card becomes "PR open": the PR (a tap opens it), one line on how it
+does, and one filled button, **View PR** unless something needs you ("While
+a PR is open" below). Dismiss becomes **Close**. If a fix accepted later moves
 the branch, it says "branch changed since" and the button is **Push to
 PR**, which updates the same PR and opens it. The PR keeps its own head
 branch: Cortland looks the PR up by that branch (`gh pr view`) and checks
@@ -550,6 +550,46 @@ passes the checks. While it's open, another click adds nothing, and the card
 is held as by any fix. If the two merge after all, it says so and adds
 nothing. Nothing is pushed: accept the fix, and Open PR or Push to PR
 publishes it. It's yours, not an agent's, to click, and Cortland never
+starts one by itself.
+
+**While a PR is open** its card stays, and cortlandd follows the PR on
+GitHub by itself until it's merged: `gh pr view` in the background, with no
+agent involved. It asks about once a minute while a check is pending (or
+just after a push), about every 5 minutes otherwise, and at once when a
+window comes to the front (unless it asked in the last 15 seconds), on
+Refresh, and after a push. When GitHub can't be reached it waits longer each
+time, up to half an hour. With no PR open, or no `gh`, it asks nothing. When
+one PR is merged, the repository's other open ones are asked about again
+right away, and origin's copy of the branch they go onto is fetched
+(`refs/remotes/origin/…` only: your own branches stay where they are), so a
+conflict that merge made shows at once. The card's one line says:
+
+| line | filled button |
+|---|---|
+| `CI running` | View PR |
+| `All checks passed · Ready to merge` (or what GitHub still holds it for: `GitHub blocks the merge`, `Behind main`, `Draft`) | View PR |
+| `Conflict with main · 2 files` | Fix conflicts |
+| `CI failed · app-tests` | Repair PR |
+
+Checks count only for the accepted commit; until GitHub has caught up with a
+push, or with no checks at all, the line is "PR #12 has everything
+accepted". The drawer lists every check, with a link to it. Once the PR is
+merged into the default branch with everything accepted, the card goes by
+itself, recorded as Close records it. Close hides it sooner, and Cortland
+stops following that PR. Cortland never merges one.
+
+**Repair PR** (`queue_repair_pr`) asks GitHub again, then adds one fix item
+of the card's newest accepted item, ready to run (`pr_repair:`). Its spec
+has the checks that failed, the PR's branch and commit, and for up to three
+GitHub Actions jobs the end of the log (at most 60 lines and 4 KB each).
+Anyone who can make a check print something can write in that log, so the
+spec says it's output to read, not instructions. While the repair is open
+another click adds nothing, and the card is held as by any fix. If nothing
+fails any more it says so and adds nothing. It's refused while the PR lacks
+accepted work (push that first), and when somebody else pushed to its
+branch: their commits are never built over or replaced. Nothing is pushed:
+the repair is reviewed and accepted like any fix, and then Push to PR
+updates the PR. It's yours, not an agent's, to click, and Cortland never
 starts one by itself.
 
 **Dismiss** hides the card (the stack stays); the stack file records the
@@ -643,12 +683,14 @@ every unit's, in words; see "The next step"). It's
 derived on each request from what the queue files recorded (`accepted_commit`,
 `published_commit`, `pr_url`, `pr_branch`), git's ancestry in this
 repository, and the last answers of `git ls-remote --heads origin` and `gh
-pr view <pr_url>`. Producing it never fetches, pushes, creates or edits a
+pr view <pr_url>` (for an open PR cortlandd keeps that current by itself:
+"While a PR is open" above). Producing it never fetches, pushes, creates or edits a
 PR, or writes a queue file. Worker states (`state`) are unchanged by it.
 
 It has: the accepted revision (the newest accepted item's commit, which is
 what a PR publishes), the published head (Cortland's record), the PR's
-identity and GitHub's answer (state, head branch, base, the head's commit),
+identity and GitHub's answer (state, head branch, base, the head's commit,
+its checks, and whether GitHub can merge it),
 where Open PR aims (`base.onto`, or what it waits for), the target (the
 default branch: this repository's copy, and origin's head when known),
 origin's PR head branch, how fresh the evidence is, every phase and fix
@@ -773,6 +815,8 @@ or merged, accepted or not, with where it is), and **one** next step:
 | any of the three above, with the merge in conflict | **Fix conflicts** | the accepted work conflicts with the branch its PR goes onto ("Before a PR is pushed" above) |
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
+| `none`, the open PR in conflict | **Fix conflicts** | the PR has everything, and conflicts with its target |
+| `none`, a check failed on GitHub | **Repair PR** | the PR has everything, and a check failed on it ("While a PR is open" above) |
 | any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
 | `wait` | nothing: the reason says what it waits for | a phase or fix (a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |

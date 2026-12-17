@@ -12,7 +12,8 @@ namespace queue {
 
 // {status, headline, tone, reason, pr? {label ("PR #7"), url, branch?, onto?,
 //  state?}, onto?, remains: [{id, kind, title, in, why?, line}], action,
-//  label, enabled, note?, problem?, view_url?, expect_commit?, expect_base?}
+//  label, enabled, note?, problem?, view_url?, expect_commit?, expect_base?,
+//  ci?}
 //
 // `action` is the one thing to do, never more:
 //   open_pr       Open PR (no PR yet): button "Open PR"
@@ -20,7 +21,10 @@ namespace queue {
 //   preview_push  as push_to_pr, but someone else pushed to the PR's branch:
 //                 "Preview update" first, then the push with what it showed
 //   fix_conflicts as one of those three, but the accepted work conflicts
-//                 with its target (`merge`): "Fix conflicts" instead of a push
+//                 with its target (`merge`): "Fix conflicts" instead of a
+//                 push; or its open PR, with everything accepted, conflicts
+//   repair_pr     its open PR has everything accepted, and a check failed on
+//                 GitHub: "Repair PR"
 //   refresh       what origin or GitHub has isn't known now: "Refresh"
 //   view_pr       nothing to do; the PR has it all (or merged): "View PR"
 //   wait          nothing to do yet: `reason` says what it waits for
@@ -42,6 +46,9 @@ namespace queue {
 // `merge`: the view's `candidate` as it is (queuecandidate.h), when it has one:
 // whether the accepted commit merges into its target as both are now. Its
 // own action (check, cancel, refresh, fix_conflicts) never publishes.
+// `ci`: GitHub's checks on the open PR's head, {state (none | pending | pass |
+// fail), checks: [{name, state, summary, url?}]}, only while that head is the
+// accepted commit. The headline says what they came to.
 QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
 
 // The view as text for a terminal: a heading line ("<title> (stack s…):

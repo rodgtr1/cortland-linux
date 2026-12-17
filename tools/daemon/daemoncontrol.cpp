@@ -886,6 +886,8 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         win->lastActiveMs = nowMs;
         m_lastActiveWindowToken = win->windowToken;
         m_focusedPaneId = paneId;
+        // The window itself came to the front, not just another pane in it.
+        if (obj.value(QStringLiteral("activated")).toBool()) queuePrWatchAll();
         if (DaemonSession* s = findSessionByPaneId(paneId)) {
             if (PtyAttachment* att = s->findAttachmentByWindow(win->windowToken)) {
                 att->lastActiveMs = nowMs;
@@ -1843,6 +1845,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_update_base"), QStringLiteral("queue_unready"), QStringLiteral("queue_unsent_clear"),
         QStringLiteral("queue_merge_check"), QStringLiteral("queue_audit"),
         QStringLiteral("queue_fix_conflicts"),
+        QStringLiteral("queue_repair_pr"),
     };
     if (kQueueActions.contains(action)) {
         handleQueue(conn, action, req, callerPaneId, callerSession);

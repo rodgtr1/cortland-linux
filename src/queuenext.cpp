@@ -162,8 +162,49 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
         enabled = true;
         note.clear();
     }
+    // Its PR is open with everything accepted: one line says how that does on
+    // GitHub, and the button is what to do about it. GitHub's checks count
+    // only for the accepted commit: just after a push it may still answer for
+    // the one before.
+    if (status == QLatin1String("published")) {
+        const QString into = onto.isEmpty() ? str(v.value(QStringLiteral("target")).toObject(), "branch") : onto;
+        const QString head = str(pr, "head"), tried = str(merge, "state");
+        const bool current = !head.isEmpty() && head == str(v.value(QStringLiteral("accepted")).toObject(), "commit");
+        const QJsonObject ci = current ? pr.value(QStringLiteral("ci")).toObject() : QJsonObject();
+        if (!ci.isEmpty()) out[QStringLiteral("ci")] = ci;
+        const QString ciState = str(ci, "state"), github = str(pr, "merge_state");
+        // git's own try decides; GitHub's word where it couldn't.
+        const bool conflict = tried == QLatin1String("conflict") ||
+                              ((merge.isEmpty() || tried == QLatin1String("unknown")) && current &&
+                               str(pr, "mergeable") == QLatin1String("CONFLICTING"));
+        if (conflict) {
+            headline = tried == QLatin1String("conflict") ? str(merge, "headline") : QStringLiteral("Conflict with %1").arg(into);
+            tone = QStringLiteral("blocked");
+            action = QStringLiteral("fix_conflicts");
+            label = QStringLiteral("Fix conflicts");
+        } else if (ciState == QLatin1String("fail")) {
+            QStringList failed;
+            for (const QJsonValue& c : ci.value(QStringLiteral("checks")).toArray())
+                if (str(c.toObject(), "state") == QLatin1String("fail")) failed << str(c.toObject(), "name");
+            headline = QStringLiteral("CI failed · %1").arg(failed.value(0));
+            if (failed.size() > 1) headline += QStringLiteral(" +%1").arg(failed.size() - 1);
+            tone = QStringLiteral("blocked");
+            action = QStringLiteral("repair_pr");
+            label = QStringLiteral("Repair PR");
+            enabled = gh;
+        } else if (ciState == QLatin1String("pending")) {
+            headline = QStringLiteral("CI running");
+            tone = QStringLiteral("sub");
+        } else if (ciState == QLatin1String("pass")) {
+            headline = QStringLiteral("All checks passed · %1")
+                           .arg(github == QLatin1String("BLOCKED")  ? QStringLiteral("GitHub blocks the merge")
+                                : github == QLatin1String("BEHIND") ? QStringLiteral("Behind %1").arg(into)
+                                : github == QLatin1String("DRAFT")  ? QStringLiteral("Draft")
+                                                                    : QStringLiteral("Ready to merge"));
+        }
+    }
     if ((action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
-         action == QLatin1String("preview_push")) && !gh)
+         action == QLatin1String("preview_push") || action == QLatin1String("repair_pr")) && !gh)
         note = QStringLiteral("%1 needs the GitHub CLI (gh) on cortlandd's PATH").arg(label);
     // cortlandd is publishing it now (any window's click): nothing to click
     // until it ends. A failure nobody was told of stays until the next try.
@@ -238,6 +279,10 @@ QString integrationText(const QJsonObject& v, bool gh) {
         line(i == 0 ? QStringLiteral("Remains") : QString(), str(remains[i].toObject(), "line"));
     if (remains.isEmpty()) line(QStringLiteral("Remains"), QStringLiteral("nothing"));
     line(QStringLiteral("Why"), str(v, "reason"));
+    const QJsonArray ci = n.value(QStringLiteral("ci")).toObject().value(QStringLiteral("checks")).toArray();
+    for (qsizetype i = 0; i < ci.size(); ++i)
+        line(i == 0 ? QStringLiteral("CI") : QString(),
+             QStringLiteral("- %1: %2").arg(str(ci[i].toObject(), "name"), str(ci[i].toObject(), "summary")));
     if (const QJsonObject m = v.value(QStringLiteral("candidate")).toObject(); !m.isEmpty()) {
         line(QStringLiteral("Merge"), str(m, "headline"));
         for (const QJsonValue& f : m.value(QStringLiteral("files")).toArray()) line(QString(), QStringLiteral("- ") + str(f.toObject(), "line"));
@@ -259,6 +304,8 @@ QString integrationText(const QJsonObject& v, bool gh) {
         nextText = QStringLiteral("%1, from its card in the Queue panel (cortland-ctl doesn't publish)").arg(str(n, "label"));
     else if (action == QLatin1String("fix_conflicts"))
         nextText = QStringLiteral("Fix conflicts, from its card in the Queue panel (nothing is pushed)");
+    else if (action == QLatin1String("repair_pr"))
+        nextText = QStringLiteral("Repair PR, from its card in the Queue panel (nothing is pushed)");
     else if (action == QLatin1String("refresh"))
         nextText = QStringLiteral("Refresh: cortland-ctl queue integration %1 --refresh").arg(str(v, "unit"));
     else if (action == QLatin1String("view_pr"))

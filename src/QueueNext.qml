@@ -18,7 +18,9 @@ import QtQuick.Controls
 // drawer, which isn't brief, has it all. `card`: a Needs you card, at any
 // width. With no PR yet its headline says so, so why (the same again) is the
 // headline's tooltip; and while its work has all of its target (`atTarget`)
-// and merges cleanly, that part is the drawer's alone.
+// and merges cleanly, that part is the drawer's alone. With its PR open the
+// card has the headline alone (CI running, CI failed, …); each of GitHub's
+// checks is the drawer's.
 Column {
     id: box
     property var qv
@@ -31,7 +33,8 @@ Column {
     readonly property var n: next || ({})
     readonly property var pr: n.pr || null
     // Its reason is the headline in more words, and the button is right there.
-    readonly property bool plain: card && n.status === "not_published" && !!n.label
+    readonly property bool plain: card && (n.status === "not_published" || prOpen) && !!n.label
+    readonly property bool prOpen: n.status === "published"
     // What a preview found, before Push to PR: always whole.
     readonly property bool previewed: !!n.label && !!qv.confirmPush && qv.confirmPush.stack === unit
     spacing: qv.px(4)
@@ -40,7 +43,7 @@ Column {
         objectName: "queueNextPr:" + box.unit
         width: parent.width
         visible: !!box.pr
-        text: box.pr ? [box.pr.label, box.pr.branch || "", box.n.onto ? qsTr("onto %1").arg(box.n.onto) : ""]
+        text: box.pr ? [box.pr.label, box.pr.branch || "", box.n.onto && !(box.card && box.prOpen) ? qsTr("onto %1").arg(box.n.onto) : ""]
                        .filter(x => x).join(" · ") : ""
         color: box.qv.cText
         elide: Text.ElideMiddle
@@ -107,6 +110,42 @@ Column {
         ToolTip.text: text
     }
 
+    // GitHub's checks on the PR, those that failed first; a tap opens one.
+    Column {
+        id: ci
+        objectName: "queueCi:" + box.unit
+        readonly property var checks: (box.n.ci || {}).checks || []
+        visible: !box.card && checks.length > 0
+        width: parent.width
+        topPadding: box.qv.px(6)
+        spacing: box.qv.px(4)
+        Text {
+            width: parent.width
+            text: qsTr("GitHub checks")
+            color: box.qv.cSub
+            font.pixelSize: box.qv.px(12)
+            font.weight: Font.Medium
+        }
+        Repeater {
+            model: ci.visible ? ci.checks : []
+            delegate: Text {
+                id: check
+                required property var modelData
+                required property int index
+                objectName: "queueCiCheck:" + index
+                width: ci.width
+                text: "• " + modelData.name + ": " + modelData.summary
+                textFormat: Text.PlainText
+                color: modelData.state === "fail" ? box.qv.cBlocked : modelData.state === "pass" ? box.qv.cText : box.qv.cSub
+                wrapMode: Text.Wrap
+                font.pixelSize: box.qv.px(12)
+                font.underline: !!modelData.url && checkHover.hovered
+                HoverHandler { id: checkHover; enabled: !!check.modelData.url; cursorShape: Qt.PointingHandCursor }
+                TapHandler { enabled: !!check.modelData.url; onTapped: Qt.openUrlExternally(check.modelData.url) }
+            }
+        }
+    }
+
     Column {
         id: merge
         objectName: "queueMerge:" + box.unit
@@ -121,7 +160,9 @@ Column {
         // or couldn't finish (unchecked, with when it was tried).
         readonly property bool pressing: ["conflict", "failed", "unknown"].includes(m.state)
                                          || (m.state === "unchecked" && !!m.checked_at)
-        visible: !!box.n.merge && (!box.card || !box.atTarget || pressing)
+        // A card with its PR open has said a conflict already, and GitHub
+        // checks the two combined: only a check you ran that failed is news.
+        visible: !!box.n.merge && (!box.card || (box.prOpen ? m.state === "failed" : !box.atTarget || pressing))
         width: parent.width
         topPadding: box.qv.px(6)
         spacing: box.qv.px(4)

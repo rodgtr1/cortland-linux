@@ -233,6 +233,10 @@ struct Item {
     // conflicts"): the target branch's commit its worker merges in, the one
     // merge a worker is told to make. Marks the fix, so a unit gets one.
     QString mergeTarget;  // merge_target
+    // Set by Repair PR on the fix item it makes (docs/queue.md, "Repair PR"):
+    // the PR head's commit whose checks failed on GitHub. Marks the fix, so a
+    // unit gets one at a time.
+    QString prRepair;  // pr_repair
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -957,7 +961,28 @@ struct RemotePr : RemoteLook {
     QString baseRefName;
     QString mergeCommit;  // the commit on its base that merged it (squash, rebase or merge)
     bool crossRepository = false;
+    // GitHub's checks on that head: none | pending | pass | fail (empty: it
+    // didn't say), and each, those that failed first: [{name, state (pending |
+    // pass | skipped | fail), summary, url?}].
+    QString checks;
+    QJsonArray checkList;
+    QString mergeable;   // MERGEABLE | CONFLICTING | UNKNOWN
+    QString mergeState;  // mergeStateStatus: CLEAN, BLOCKED, BEHIND, …
+    // For watching it (docs/queue.md, "While a PR is open"): since when it has
+    // had that head, lookups failed in a row, and when the next one is due.
+    qint64 headSince = 0;
+    int failures = 0;
+    qint64 dueAt = 0;
+    bool open() const { return ok && state == QLatin1String("OPEN"); }
 };
+// gh's statusCheckRollup as RemotePr's checkList, a check that ran again only
+// as it last did, and what they come to (`state`).
+QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state);
+// How long after an answer an open PR is asked about again: under a minute
+// while a check is pending (or `young`: GitHub hasn't caught up with its head
+// yet), about 5 minutes otherwise, and after failures longer each time, up to
+// half an hour. `jitter` (0 to 1) spreads it.
+qint64 prRefreshMs(const RemotePr& pr, bool young, double jitter);
 // gh pr view's --json answer; not ok when it isn't a pull request.
 RemotePr remotePrFromJson(const QByteArray& json, qint64 at);
 // git ls-remote --heads's output.
@@ -965,6 +990,9 @@ RemoteHeads remoteHeadsFrom(const QString& lsRemote, qint64 at);
 
 // Evidence older than this is stale: shown, never trusted for a status.
 constexpr qint64 kIntegrationFreshMs = 2 * 60 * 1000;
+// Except for a unit with a PR: cortlandd asks about that itself, every 5
+// minutes or so (prRefreshMs), and what it said holds until the next answer.
+constexpr qint64 kPrFreshMs = 390 * 1000;
 
 struct IntegrationFacts {
     QString defaultBranch;
@@ -1066,7 +1094,8 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //   overlaps: pairs of items that touch the same files with no order between
 //           them (each item's `overlap`, queueoverlap.h), once each, in panel
 //           order: [{id, other, files, tip}]; not those accepted already both
-//   counts: {review, reviewing, blocked, stale, running, open, stack_ready, stack_held, past}
+//   counts: {review, reviewing, blocked, stale, running, open, stack_ready, pr_open (a card whose PR has
+//           everything accepted, not in stack_ready), stack_held, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
 // a stack's and a loose item's stations carry their fix items as `fixes`. A fix
