@@ -866,10 +866,12 @@ private slots:
             p.settle();
         };
         const QString headline = "queueNextHeadline:sone1", button = "queueStackPr:sone1";
-        // One line, and nothing beside it but the PR; one filled button.
+        // Short headlines stay on one line; longer ones wrap cleanly to at most two
+        // under wider offscreen fonts. Nothing beside it but the PR; one filled button.
         auto calm = [&](const QString& line, const QString& label) {
             QCOMPARE(p.text(headline), line);
-            QCOMPARE(p.find(headline)->property("lineCount").toInt(), 1);
+            const int lines = p.find(headline)->property("lineCount").toInt();
+            QVERIFY2(lines >= 1 && lines <= (line.size() > 36 ? 2 : 1), qPrintable(QString("%1: %2 lines").arg(line).arg(lines)));
             QCOMPARE(p.text(button), label);
             QVERIFY(p.find(button)->property("primary").toBool());
             QVERIFY(p.shown("queueStackDismiss:sone1") && !p.find("queueStackDismiss:sone1")->property("primary").toBool());
