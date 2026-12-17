@@ -181,10 +181,13 @@ proof::Config proofConfig(const QString& root);
 // Only a file that arrived from somewhere else is asked about. One made on
 // this machine is trusted without asking: not tracked by git (untracked or
 // ignored), tracked with uncommitted edits (the working-tree content is
-// local), or tracked with its latest commit on no remote-tracking ref (made
-// here, not fetched). Asked: its latest commit is on a remote ref, so it came
-// with a clone, pull or fetch. Commit authors aren't consulted (anyone can
-// write any name in one).
+// local), or tracked with its latest commit on no remote-tracking ref and
+// made here: a reflog shows git commit (or commit --amend, or the first
+// commit) creating it. Asked: its latest commit is on a remote ref, so it came
+// with a clone, pull or fetch; or it's on none but no reflog shows it
+// committed here (fetched or pulled straight into a branch, or its entry
+// expired or went with a deleted branch). Commit authors aren't consulted
+// (anyone can write any name in one).
 //
 // An agent writing the file gains nothing from this: an unsandboxed agent can
 // already run any command itself, and a sandboxed pane's checks run in its
@@ -192,7 +195,7 @@ proof::Config proofConfig(const QString& root);
 struct Provenance {
     bool fetched = false;  // came from a remote: ask
     QString remote;        // where from, for the dialog ("github.com/o/r"); may be empty
-    QString why;           // "no git", "untracked", "modified", "local commit", "remote commit"
+    QString why;           // "no git", "untracked", "modified", "local commit", "remote commit", "fetched commit", "unknown"
 };
 Provenance provenance(const QString& root);
 // A remote URL as host/owner/repo (scp-like, ssh:// and https:// forms); a

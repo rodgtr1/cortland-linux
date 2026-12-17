@@ -2386,14 +2386,32 @@ bodies are capped at 4 MiB (`413`), and incomplete requests time out after 10 s.
   empty, the desktop owner's login is resolved asynchronously via
   `tailscale status --json` (retried every 10 s until it succeeds); all
   requests are refused (`403`) until resolved.
+- `X-Forwarded-For` (set by `tailscale serve` to the client's address) must
+  be present and every comma-separated entry must be an IP address that is
+  not loopback, unspecified (`0.0.0.0`, `::`), or one of this host's own
+  interface addresses (`QNetworkInterface::allAddresses`, asked on each
+  request; IPv4-mapped IPv6 compared as IPv4), else `403`. A request from the
+  machine itself, such as a sandboxed pane reaching its tailnet name, is
+  refused.
 - `Origin`: if present, must match an entry in `[remote] allowed_origins`, else
   `403`. `Origin: null` is never allowed, even if listed. When
   `allowed_origins` is empty, any request carrying `Origin` is refused;
   requests without `Origin` are allowed.
 - CORS: for an allowed `Origin`, `OPTIONS` preflights return `204` with
   `Access-Control-Allow-Origin: <origin>`, `Access-Control-Allow-Methods: GET, POST`,
-  `Access-Control-Allow-Headers: Content-Type`, and `Vary: Origin`. All other
-  replies carry `Access-Control-Allow-Origin: <origin>` and `Vary: Origin`.
+  `Access-Control-Allow-Headers: Authorization, Content-Type`, and
+  `Vary: Origin`. All other replies carry `Access-Control-Allow-Origin: <origin>`
+  and `Vary: Origin`. Preflights (with or without `Origin`) need no token.
+- `Authorization: Bearer <token>` (scheme case-insensitive) must match the
+  device token, compared in constant time, else `401` with
+  `WWW-Authenticate: Bearer`. The token is 32 random bytes in hex, kept in
+  `~/.local/state/cortland/api-token` (mode `0600`, owned by the user, not a
+  link; the folder is made `0700` if it isn't there), which no sandboxed pane
+  mounts. `cortland-api` makes it
+  on start if there is none (or replaces one others could read) and refuses
+  to start if it can't; the file is read on each request, so
+  `cortland-api --rotate-token` takes effect at once.
+  `cortland-api --print-token` prints it, making it the first time.
 - `POST` requests must have media type `application/json` (before any `;`,
   trimmed and lowercased), else `415`.
 
@@ -2466,8 +2484,10 @@ Runs a repository's checks, the same ones Cortland runs after an agent turn
 that changed files: `[verify] commands` in config.toml, or the repository's
 `.cortland/verify.toml` (its commands replace the global list). A
 verify.toml made on that machine (untracked, edited and not committed, or
-last committed there and on no remote-tracking ref) runs without asking; one
-that came from a remote runs only once the person has answered Cortland's
+last committed there, as a reflog's `commit` entry shows, and on no
+remote-tracking ref) runs without asking; one that came from a remote, or
+whose last commit no reflog shows being made there (a fetch or pull straight
+into a branch, or an expired entry), runs only once the person has answered Cortland's
 dialog with Allow once (until the next turn) or Always allow (for that
 content: any change asks again). Each command
 runs through `sh -c` in the pane's repository or worktree root, one after

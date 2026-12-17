@@ -285,7 +285,24 @@ Provenance provenance(const QString& root) {
     if (!refs.succeeded()) return unsure();
     const QStringList names = QString::fromUtf8(refs.stdoutBytes).split('\n', Qt::SkipEmptyParts);
     if (names.isEmpty()) {
-        p.why = QStringLiteral("local commit");
+        // On no remote ref is not enough: a fetch or pull straight into a
+        // branch (refs/pull/<n>/head:pr, git pull <url>) leaves none. Local
+        // only if a reflog shows git commit creating it here; fetched, pulled,
+        // reset to, or gone from the reflogs (expired, branch deleted): ask.
+        const git::ProcessResult reflog = run({QStringLiteral("log"), QStringLiteral("--walk-reflogs"),
+                                               QStringLiteral("--all"), QStringLiteral("--format=%H%x09%gs")});
+        if (!reflog.started || reflog.timedOut) return unsure();
+        static const QRegularExpression made(QStringLiteral("^commit( \\((initial|amend)\\))?: "));
+        if (reflog.succeeded()) {
+            for (const QString& line : QString::fromUtf8(reflog.stdoutBytes).split('\n', Qt::SkipEmptyParts)) {
+                if (line.section('\t', 0, 0) == commit && made.match(line.section('\t', 1)).hasMatch()) {
+                    p.why = QStringLiteral("local commit");
+                    return p;
+                }
+            }
+        }
+        p.fetched = true;
+        p.why = QStringLiteral("fetched commit");
         return p;
     }
     p.fetched = true;
@@ -332,15 +349,28 @@ Narrowed narrowFor(const QString& root, const QString& base, const QList<NarrowR
 
     // Entries marked assume-unchanged (lower case) or skip-worktree (S) hide
     // their edits from a diff, and unmerged ones (M) have no one content.
-    const git::ProcessResult index = run({QStringLiteral("ls-files"), QStringLiteral("-v"), QStringLiteral("-z")});
+    // A nested repository in the index (a gitlink, mode 160000) is refused
+    // before any diff looks at the files: the diffs below never look inside
+    // one, so its uncommitted edits would go unseen, and looking would run
+    // its own config (a clean filter the sandboxed agent wrote) out here.
+    const git::ProcessResult index =
+        run({QStringLiteral("ls-files"), QStringLiteral("-s"), QStringLiteral("-v"), QStringLiteral("-z")});
     if (!index.succeeded()) return no(unread);
-    for (const QByteArray& entry : index.stdoutBytes.split('\0'))
-        if (!entry.isEmpty() && entry[0] != 'H') return no(QStringLiteral("its index has entries a diff doesn't show"));
+    for (const QByteArray& entry : index.stdoutBytes.split('\0')) {
+        if (entry.isEmpty()) continue;
+        // "<tag> <mode> <id> <stage>\t<path>"
+        if (entry[0] != 'H') return no(QStringLiteral("its index has entries a diff doesn't show"));
+        if (entry.mid(2, 7) == "160000 ") return no(QStringLiteral("its index has a nested repository"));
+    }
 
     // Each change as git records it, both sides of a rename on their own.
     QSet<QString> changed;
     const QStringList diff{QStringLiteral("--raw"), QStringLiteral("-z"), QStringLiteral("--no-renames"), QStringLiteral("--no-ext-diff"),
-                           QStringLiteral("--no-relative"), QStringLiteral("--ignore-submodules=none")};
+                           QStringLiteral("--no-relative"),
+                           // A gitlink's commit still shows (and is refused below as
+                           // a mode that isn't a file); its work tree is never looked
+                           // at. The index check above already refused any.
+                           QStringLiteral("--ignore-submodules=dirty")};
     const QList<QStringList> sides{
         QStringList{QStringLiteral("diff")} + diff + QStringList{base, n.head, QStringLiteral("--")},             // committed
         QStringList{QStringLiteral("diff"), QStringLiteral("--cached")} + diff + QStringList{base, QStringLiteral("--")},  // staged

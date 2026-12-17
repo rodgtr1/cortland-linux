@@ -9,6 +9,8 @@
 #include <QTimer>
 #include <QVariantList>
 
+#include <functional>
+
 // The model behind the Changes panel's files and commit box, ported from the
 // Mac app's GitStatusModel: the selected worktree (ChangesSelection), refreshed on a worker thread when the
 // repository watcher fires (and every 30 seconds as a fallback), and the
@@ -49,6 +51,9 @@ class GitPanelModel : public QObject {
     // A failed refresh, as a sentence; the last good file list stays shown.
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(QString gitMissingMessage READ gitMissingMessage NOTIFY changed)
+    // Why the repository the focused pane is in isn't shown (one nested in a
+    // sandboxed pane's workspace), as a sentence; empty otherwise.
+    Q_PROPERTY(QString refusal READ refusal NOTIFY changed)
     Q_PROPERTY(bool panelVisible READ panelVisible WRITE setPanelVisible NOTIFY panelVisibleChanged)
 
 public:
@@ -68,6 +73,12 @@ public:
     QString operation() const { return m_operations.value(m_root); }
     QString error() const { return m_error; }
     QString gitMissingMessage() const;
+    QString refusal() const { return m_refusal; }
+
+    // The workspaces sandboxed panes can write, asked each time a repository
+    // is picked. A repository nested in one is never shown, and no git runs
+    // in it (worktree::sandboxWorkspaceHolding).
+    void setSandboxRoots(std::function<QStringList()> roots) { m_sandboxRoots = std::move(roots); }
     bool panelVisible() const { return m_panelVisible; }
     void setPanelVisible(bool visible);
     bool isStale() const { return m_stale; }
@@ -128,6 +139,7 @@ signals:
 private:
     void resolveDirectory(const QString& directory, bool bypassCache);
     void rootResolved(const QString& directory, const QString& root);
+    QString sandboxWorkspaceHolding(const QString& root) const;
     void watcherFired();
     void requestRefresh();
     void applyState(const git::Result<git::RepositoryState>& result);
@@ -150,6 +162,8 @@ private:
 
     git::RepositoryState m_state;
     QString m_error;
+    QString m_refusal;
+    std::function<QStringList()> m_sandboxRoots;
     bool m_loading = false;
     QHash<QString, QString> m_operations;  // by root
 

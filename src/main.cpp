@@ -1075,6 +1075,16 @@ int main(int argc, char* argv[]) {
     GitPanelModel gitModel;
     // Which worktree the Changes panel shows, and these models follow.
     ChangesSelection changesSelection(&gitModel, &worktreeModel);
+    // A repository nested in a workspace a sandboxed pane can write is never
+    // shown there, nor is git run in it: its config is the sandbox's.
+    const auto sandboxRoots = [&automation] {
+        QStringList out;
+        for (TerminalView* v : automation.panes())
+            if (v && !v->sandboxRoot().isEmpty()) out << v->sandboxRoot();
+        return out;
+    };
+    gitModel.setSandboxRoots(sandboxRoots);
+    worktreeModel.setSandboxRoots(sandboxRoots);
     // The Changes panel's PR section follows the panel's repository and
     // branch, and refreshes after the panel's own push or commit.
     PullRequestModel prModel;

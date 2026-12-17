@@ -387,7 +387,9 @@ Item {
         x: 12
         y: 12
         width: parent.width - 24
-        text: panel.gitMissing ? gitModel.gitMissingMessage : qsTr("The focused pane isn't in a git repository.")
+        text: panel.gitMissing ? gitModel.gitMissingMessage
+              : gitModel.refusal.length > 0 ? gitModel.refusal
+              : qsTr("The focused pane isn't in a git repository.")
         color: appTheme.overlay0
         font.pixelSize: panel.normal
         wrapMode: Text.WordWrap

@@ -22,6 +22,7 @@ HEADERS += \
     ../src/approvals.h \
     ../src/automation.h \
     ../src/gitbranch.h \
+    ../src/gitpanelmodel.h \
     ../src/gitwatch.h \
     ../src/searchcore.h \
     ../src/workspacebackend.h \
@@ -98,6 +99,7 @@ SOURCES += \
     ../src/approvals.cpp \
     ../src/automation.cpp \
     ../src/gitbranch.cpp \
+    ../src/gitpanelmodel.cpp \
     ../src/gitwatch.cpp \
     ../src/searchcore.cpp \
     ../src/workspacebackend.cpp \

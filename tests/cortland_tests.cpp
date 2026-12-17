@@ -80,6 +80,7 @@
 #include "terminalcore.h"
 #include "theme.h"
 #include "translator.h"
+#include "gitpanelmodel.h"
 #include "worktrees.h"
 #include "integrations.h"
 #include "singleinstance.h"
@@ -336,6 +337,16 @@ class FakeDesktop : public QObject {
 public:
     QStringList copied;
     Q_INVOKABLE void copyText(const QString& text) { copied << text; }
+};
+
+// Preferences' `desktop` for the Remote page: a runtime folder and what it copied.
+class FakeRemoteDesktop : public QObject {
+    Q_OBJECT
+public:
+    QStringList copied;
+    Q_INVOKABLE void copyText(const QString& text) { copied << text; }
+    Q_INVOKABLE QString runtimeDir() const { return QStringLiteral("/run/user/1000"); }
+    Q_INVOKABLE void setRemoteApiEnabled(bool) {}
 };
 
 // The window's `verifyModel` for a changes pane: no checks configured.
@@ -3988,6 +3999,85 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
     }
 
+    // A repository nested in a sandboxed pane's workspace: the Changes panel
+    // says why it isn't shown, in place of "isn't in a git repository".
+    void changesPanelSaysWhyANestedRepoIsntShown() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (t == QtDebugMsg || t == QtInfoMsg || !msg.contains(QLatin1String(".qml:"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString repo = base + "/proj", nested = repo + "/vendor/lib";
+        auto git = [&](const QString& in, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(in);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        QVERIFY(QDir().mkpath(nested));
+        QVERIFY(git(repo, {"init", "-q", "-b", "main"}));
+        QVERIFY(git(nested, {"init", "-q", "-b", "main"}));
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQmlPropertyMap config, remote, stub;
+        config.insert("fontFamily", QString());
+        config.insert("sidebarTextScale", 1.0);
+        config.insert("padding", 8);
+        remote.insert("isRemote", false);
+        remote.insert("fsSupported", true);
+        WorktreeModel worktrees;
+        GitPanelModel gitModel;
+        const QStringList sandboxRoots{repo};
+        gitModel.setSandboxRoots([&] { return sandboxRoots; });
+        worktrees.setSandboxRoots([&] { return sandboxRoots; });
+        QQuickView window;
+        for (const char* name : {"automation", "approvals", "fileTree", "searchModel", "changesSelection", "prModel",
+                                 "verifyModel", "paletteHelper", "queueEvents"})
+            window.rootContext()->setContextProperty(name, &stub);
+        window.rootContext()->setContextProperty("gitModel", &gitModel);
+        window.rootContext()->setContextProperty("worktreeModel", &worktrees);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("remoteHelper", &remote);
+        const QUrl url("qrc:/ChangesPanelRefusalHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\n"
+                   "Item { id: win; width: 420; height: 240\n"
+                   "  function paneStatesInside(path) { return [] }\n"
+                   "  function showPanel(id) {}\n"
+                   "  ChangesPanel { id: panel; objectName: \"panel\"; anchors.fill: parent; shown: true }\n"
+                   "}",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(420, 240);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        gitModel.setDirectory(nested);
+        worktrees.refresh(nested);
+        QTRY_VERIFY_WITH_TIMEOUT(!gitModel.refusal().isEmpty(), 10000);
+        QCOMPARE(gitModel.repositoryRoot(), QString());
+        auto shownText = [&](const QString& text) {
+            for (QQuickItem* item : root->findChildren<QQuickItem*>())
+                if (item->isVisible() && item->property("text").toString() == text) return true;
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(shownText(gitModel.refusal()), 5000);
+        QVERIFY(gitModel.refusal().contains(nested));
+        QVERIFY(!shownText(QStringLiteral("The focused pane isn't in a git repository.")));
+        if (const QString shots = qEnvironmentVariable("CORTLAND_CHANGES_SHOT_DIR"); !shots.isEmpty()) {
+            QDir().mkpath(shots);
+            QVERIFY(window.grabWindow().save(shots + "/changes-panel-nested-repo-refused.png"));
+        }
+    }
+
     void taskStatusCarriesEachWorkersProof() {
         QTemporaryDir dir;
         IpcServer server(dir.path() + "/cortland.sock");
@@ -6318,6 +6408,95 @@ private slots:
         QVERIFY2(installer.remove("claude"), qPrintable(installer.lastError()));
         QVERIFY(!QFileInfo::exists(queue));
         QVERIFY(!installer.removable("claude"));
+    }
+
+    // Preferences → Remote says how to pair a device with cortland-api's
+    // token: the command that prints it, which Copy copies. The token itself
+    // is never shown. CORTLAND_REMOTE_SHOT_DIR saves a screenshot.
+    void remotePreferencesShowHowToPair() {
+        static const bool registered = [] {
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (!msg.contains(QLatin1String("PreferencesDialog.qml"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir, configDir, themeDir;
+        QVERIFY(dir.isValid());
+        AgentInstaller installer(dir.path() + "/home", dir.path() + "/helpers");
+        Config config(configDir.path() + "/config.toml");
+        write(themeDir.path() + "/theme/colors.toml",
+              "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+              "red = \"#f7768e\"\ngreen = \"#9ece6a\"\nyellow = \"#e0af68\"\nblue = \"#7aa2f7\"\n"
+              "muted = \"#565f89\"\nselection = \"#283457\"\n");
+        Theme theme(themeDir.path());
+        FakeIntegrations integrations;
+        FakeRemoteDesktop desktop;
+        QQmlPropertyMap stub;
+        stub.insert("ignored", QVariantList());
+        stub.insert("ignoredError", QString());
+
+        QQuickView window;
+        for (const char* n : {"riskCenter", "automation", "daemonControl", "remoteHelper", "approvals"})
+            window.rootContext()->setContextProperty(n, &stub);
+        window.rootContext()->setContextProperty("desktop", &desktop);
+        window.rootContext()->setContextProperty("agentInstaller", &installer);
+        window.rootContext()->setContextProperty("integrations", &integrations);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        const QUrl url("qrc:/PreferencesRemoteHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\nimport QtQuick.Controls.Material\n"
+                   "Rectangle { width: 900; height: 1000; color: appTheme.background\n"
+                   "  Material.theme: appTheme.dark ? Material.Dark : Material.Light\n"
+                   "  Material.accent: appTheme.accent; Material.background: appTheme.surface\n"
+                   "  Material.foreground: appTheme.foreground\n"
+                   "  PreferencesDialog { objectName: \"prefs\"; page: 7 } }",
+                   url);
+        QObject* root = c->create();
+        if (!root) qWarning().noquote() << c->errorString();
+        QVERIFY(root);
+        window.setContent(url, c, root);
+        window.resize(900, 1000);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        std::function<QQuickItem*(QQuickItem*, const QString&)> walk = [&](QQuickItem* in, const QString& name) -> QQuickItem* {
+            if (in->objectName() == name) return in;
+            for (QQuickItem* ch : in->childItems())
+                if (QQuickItem* hit = walk(ch, name)) return hit;
+            return nullptr;
+        };
+        QObject* prefs = root->findChild<QObject*>("prefs");
+        QVERIFY(prefs);
+        QMetaObject::invokeMethod(prefs, "open");
+        QQuickItem* command = nullptr;
+        QTRY_VERIFY((command = walk(window.contentItem(), "remotePairCommand")) != nullptr);
+        QTRY_VERIFY(command->isVisible());
+        QCOMPARE(command->property("text").toString(), QString("cortland-api --print-token"));
+        QQuickItem* help = walk(window.contentItem(), "remotePairHelp");
+        QVERIFY(help && help->isVisible());
+        const QString helpText = help->property("text").toString();
+        QVERIFY(helpText.contains("Authorization: Bearer <token>"));
+        QVERIFY(helpText.contains("~/.local/state/cortland/api-token"));
+        QVERIFY(helpText.contains("cortland-api --rotate-token"));
+
+        const QString shots = qEnvironmentVariable("CORTLAND_REMOTE_SHOT_DIR");
+        if (!shots.isEmpty()) {
+            QDir().mkpath(shots);
+            QTest::qWait(200);
+            QVERIFY(window.grabWindow().save(shots + "/preferences-remote-pairing.png"));
+        }
+
+        QQuickItem* copy = nullptr;
+        for (QQuickItem* ch : command->childItems())
+            if (ch->property("text").toString() == "Copy") copy = ch;
+        QVERIFY(copy);
+        QMetaObject::invokeMethod(copy, "clicked");
+        QCOMPARE(desktop.copied, QStringList{"cortland-api --print-token"});
+
     }
 
     // Preferences → Agents: Remove… opens a preview of what changes and what

@@ -929,27 +929,57 @@ the numbered choices and what it's asking to run. Answer it with
 `pane_send_key` or `pane_send_text`, and answer edit approvals with
 `approval_list` and `approval_resolve`.
 
-There are no tokens; Tailscale handles identity. The API listens only on
-`$XDG_RUNTIME_DIR/cortland/api.sock` (mode `0600`, out of reach of sandboxed
-panes), accepts connections only from root (`tailscaled`), and answers only
-the Tailscale logins in `[remote] allowed_logins`, by default the desktop's
-own. Browser requests must come from an origin in `[remote] allowed_origins`.
+A request has to pass all of these:
+
+- **Socket.** The API listens only on `$XDG_RUNTIME_DIR/cortland/api.sock`
+  (mode `0600`, never mounted into a sandboxed pane) and accepts connections
+  only from root (`tailscaled`).
+- **Login.** Tailscale's `Tailscale-User-Login` must be one of
+  `[remote] allowed_logins`, by default the desktop's own.
+- **Where it came from.** `X-Forwarded-For`, which `tailscale serve` sets to
+  the client's tailnet address, must be there and must not be loopback or any
+  of this machine's own addresses (its Tailscale and LAN ones included). A
+  sandboxed pane can still reach your machine's tailnet name over the
+  network, and Tailscale would vouch for it as you; this refuses it.
+- **Device token.** `Authorization: Bearer <token>`, compared in constant
+  time. The token is made the first time `cortland-api` starts and kept in
+  `~/.local/state/cortland/api-token` (mode `0600`), a folder no sandboxed
+  pane mounts, so an agent in one can't read it. Print it to pair a
+  phone or script, and replace it to unpair every device at once (the running
+  service picks up the new one):
+
+  ```sh
+  cortland-api --print-token
+  cortland-api --rotate-token
+  ```
+
+- **Origin.** Browser requests must come from an origin in
+  `[remote] allowed_origins`. CORS preflights (`OPTIONS`) need no token, and
+  allow the `Authorization` header.
+
 Every command is logged to `~/.local/state/cortland/api.log`.
 
 To turn it on, switch it on in Preferences → Remote (that starts the
-`cortland-api` systemd user service), then publish it on your tailnet once,
-with the command that page shows (the package installs the service; on a
+`cortland-api` systemd user service), then publish it on your tailnet once
+and print the token, with the commands that page shows (the package installs the service; on a
 source build, copy `pkgbuild/cortland-api.service` to
 `~/.config/systemd/user/` and point its `ExecStart` at `build/tools/cortland-api`):
 
 ```sh
 sudo tailscale serve --bg --https=8443 unix:/run/user/1000/cortland/api.sock
-curl https://<your-machine>.<tailnet>.ts.net:8443/v1/health
+cortland-api --print-token
 ```
 
-Any device signed in to Tailscale as you can then run commands, which
-includes starting programs, so keep those devices locked. `docs/protocol.md`
-§13.5 and §13.6 have the details.
+Then, from another device on your tailnet (from the machine itself it's
+refused), with the token it printed:
+
+```sh
+curl -H "Authorization: Bearer <token>" https://<your-machine>.<tailnet>.ts.net:8443/v1/health
+```
+
+Any device signed in to Tailscale as you that has the token can then run
+commands, which includes starting programs, so keep those devices locked.
+`docs/protocol.md` §13.5 and §13.6 have the details.
 
 ## Credits
 

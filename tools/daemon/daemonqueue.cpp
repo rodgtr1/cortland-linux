@@ -105,7 +105,9 @@ Git git(const QString& dir, const QStringList& args, int timeoutMs) {
     // at work in that worktree, and its own commit would fail on the lock.
     env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
     p.setProcessEnvironment(env);
-    p.start(QStringLiteral("git"), args);
+    // core.fsmonitor names a program git runs: never one a worktree's config
+    // (written from inside a sandboxed pane, say) chose.
+    p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false")} + args);
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
@@ -395,7 +397,12 @@ WorktreeStatus worktreeStatus(const QString& worktree, bool renamesAsBoth) {
         return s;
     }
     QStringList args{QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
-                     QStringLiteral("--untracked-files=all")};
+                     QStringLiteral("--untracked-files=all"),
+                     // Never into a nested repository the worker committed as
+                     // a gitlink: its own config (a clean filter, an fsmonitor)
+                     // would run here, outside the sandbox. A changed commit
+                     // still shows.
+                     QStringLiteral("--ignore-submodules=dirty")};
     if (renamesAsBoth) args << QStringLiteral("--no-renames");
     const Git st = git(worktree, args);
     s.ok = st.ok;

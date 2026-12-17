@@ -1241,7 +1241,8 @@ private slots:
         rec.fake = true;
         git::Service s(rec.runner());
         QVERIFY(s.diffsByPath({}, "/repo").ok());
-        const QStringList flags{"--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"};
+        const QStringList flags{"--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--src-prefix=a/",
+                                "--dst-prefix=b/"};
         QCOMPARE(*rec.calls, (QList<QStringList>{QStringList{"diff"} + flags + QStringList{"--cached"}, QStringList{"diff"} + flags}));
         rec.calls->clear();
         QVERIFY(s.diffsAgainstDefaultBranchByPath("/repo", "main").ok());
@@ -1487,6 +1488,135 @@ private slots:
         m.setDirectory(plain.path());
         QTRY_COMPARE_WITH_TIMEOUT(m.repositoryRoot(), QString(), 5000);
         QCOMPARE(m.files().size(), 0);
+    }
+
+    // A nested repository, committed as a gitlink, whose own config names an
+    // fsmonitor and a clean filter, with a file git has to read again. The
+    // Changes panel (GitService, the worktree list, the panel model) runs
+    // neither from the outer checkout, and, inside a sandboxed pane's
+    // workspace, refuses the nested repository itself rather than run git
+    // there.
+    void changesPanelRunsNothingFromANestedRepo() {
+        Repo outer;
+        identify(outer);
+        outer.write("a.txt", "1\n");
+        outer.commitAll("first");
+        const QString nested = outer.file("nested");
+        QDir().mkpath(nested);
+        Repo::gitIn(nested, {"init", "-q", "-b", "main"});
+        outer.write("nested/f.txt", "one\n");
+        outer.write("nested/.gitattributes", "* filter=evil\n");
+        Repo::gitIn(nested, {"add", "-A"});
+        Repo::gitIn(nested, {"commit", "-q", "-m", "nested"});
+        outer.git({"add", "nested"});
+        outer.git({"commit", "-q", "-m", "a nested repository"});
+        outer.write("a.txt", "2\n");
+
+        QTemporaryDir marks;
+        auto script = [&](const QString& name, const QByteArray& body) {
+            const QString path = marks.filePath(name);
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly)) return QString();
+            f.write("#!/bin/sh\n" + body);
+            f.close();
+            QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            return path;
+        };
+        const QString fsmonitorMark = marks.filePath("ran-fsmonitor");
+        const QString cleanMark = marks.filePath("ran-clean");
+        Repo::gitIn(nested, {"config", "core.fsmonitor", script("fsmonitor.sh", "touch '" + fsmonitorMark.toUtf8() + "'\n")});
+        Repo::gitIn(nested, {"config", "filter.evil.clean", script("clean.sh", "touch '" + cleanMark.toUtf8() + "'\ncat\n")});
+        // Same size, a new time: git has to read it again, through the filter.
+        auto touchNested = [&] {
+            QFile f(outer.file("nested/f.txt"));
+            QVERIFY(f.open(QIODevice::ReadWrite));
+            QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(3600), QFileDevice::FileModificationTime));
+        };
+        auto ranNothing = [&](const char* what) {
+            const bool ran = QFile::exists(fsmonitorMark) || QFile::exists(cleanMark);
+            QFile::remove(fsmonitorMark);
+            QFile::remove(cleanMark);
+            touchNested();
+            QVERIFY2(!ran, what);
+        };
+        touchNested();
+
+        const git::Service service;
+        const auto status = service.status(outer.path);
+        QVERIFY(status.ok());
+        QCOMPARE(status->size(), 1);  // a.txt; the nested repository's commit is unchanged
+        ranNothing("GitService status");
+        QVERIFY(service.repositoryState(outer.path).ok());
+        ranNothing("GitService repositoryState");
+        QVERIFY(service.unstagedDiff(outer.path, {}).ok());
+        QVERIFY(service.unstagedDiff(outer.path, {"nested"}).ok());
+        ranNothing("GitService unstagedDiff");
+
+        QCOMPARE(worktree::uncommittedFiles(outer.path).size(), 1);
+        QVERIFY(worktree::isDirty(outer.path));
+        QCOMPARE(worktree::statusSummary(outer.path)->changed, 1);
+        ranNothing("Worktrees status");
+        WorktreeModel worktrees;
+        worktrees.refresh(outer.path);
+        QTRY_COMPARE_WITH_TIMEOUT(worktrees.worktrees().size(), 1, 5000);
+        ranNothing("WorktreeModel refresh");
+
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        m.setDirectory(outer.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.files().size(), 1, 5000);
+        ranNothing("GitPanelModel on the outer checkout");
+
+        // In a sandboxed pane's workspace, the nested repository (its .git is
+        // the sandbox's to write) isn't shown and git doesn't look at it.
+        const QStringList sandboxRoots{outer.path};
+        GitPanelModel boxed;
+        boxed.setSandboxRoots([&] { return sandboxRoots; });
+        boxed.setPanelVisible(true);
+        boxed.setDirectory(nested);
+        QTRY_VERIFY_WITH_TIMEOUT(!boxed.refusal().isEmpty(), 5000);
+        QCOMPARE(boxed.repositoryRoot(), QString());
+        QVERIFY2(boxed.refusal().contains(nested), qPrintable(boxed.refusal()));
+        QCOMPARE(boxed.files().size(), 0);
+        boxed.refresh();
+        boxed.onPromptReturned(nested);
+        QTest::qWait(300);
+        QCOMPARE(boxed.repositoryRoot(), QString());
+        // The workspace itself is still shown, and leaving the nested one
+        // clears the refusal.
+        boxed.setDirectory(outer.path);
+        QTRY_COMPARE_WITH_TIMEOUT(boxed.repositoryRoot(), outer.path, 5000);
+        QVERIFY(boxed.refusal().isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(boxed.files().size(), 1, 5000);
+        WorktreeModel boxedWorktrees;
+        boxedWorktrees.setSandboxRoots([&] { return sandboxRoots; });
+        boxedWorktrees.refresh(nested);
+        QTest::qWait(500);
+        QCOMPARE(boxedWorktrees.repositoryRoot(), QString());
+        QVERIFY(boxedWorktrees.worktrees().isEmpty());
+        ranNothing("the nested repository in a sandboxed workspace");
+        QCOMPARE(worktree::sandboxWorkspaceHolding(nested, sandboxRoots), outer.path);
+        QVERIFY(worktree::sandboxWorkspaceHolding(outer.path, sandboxRoots).isEmpty());
+        QVERIFY(worktree::sandboxWorkspaceHolding(outer.path + "-sibling", sandboxRoots).isEmpty());
+
+        // Shown when no sandbox holds it: the panel model follows it there
+        // (a person's own nested clone), as before.
+        GitPanelModel open;
+        open.setPanelVisible(true);
+        open.setDirectory(nested);
+        QTRY_COMPARE_WITH_TIMEOUT(open.repositoryRoot(), nested, 5000);
+        QVERIFY(open.refusal().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(cleanMark), 5000);  // its own filter, run in it, as git would
+        QFile::remove(cleanMark);
+        QVERIFY(!QFile::exists(fsmonitorMark));  // core.fsmonitor stays off everywhere
+
+        // Armed all along: a plain git status from the outer checkout runs both.
+        QProcess p;
+        p.setWorkingDirectory(outer.path);
+        p.start("git", {"status", "--porcelain"});
+        QVERIFY(p.waitForFinished(30000));
+        QVERIFY(QFile::exists(fsmonitorMark));
+        QVERIFY(QFile::exists(cleanMark));
     }
 
     void panelModelCachedDirectoryCancelsInFlightPromptResolve() {
@@ -5463,6 +5593,16 @@ private slots:
             {"a repository inside", [](const Repo& r) {
                  QDir().mkpath(r.file("examples/demo/sub")); Repo::gitIn(r.file("examples/demo/sub"), {"init", "-q"}); },
              "is a link or a nested repository"},
+            {"a repository inside, staged", [](const Repo& r) {
+                 const QString sub = r.file("examples/demo/sub");
+                 QDir().mkpath(sub); Repo::gitIn(sub, {"init", "-q"}); r.write("examples/demo/sub/x", "x");
+                 Repo::gitIn(sub, {"add", "-A"}); Repo::gitIn(sub, {"commit", "-q", "-m", "x"});
+                 r.git({"add", "examples/demo/sub"}); }, "its index has a nested repository"},
+            {"a repository inside, committed", [](const Repo& r) {
+                 const QString sub = r.file("examples/demo/sub");
+                 QDir().mkpath(sub); Repo::gitIn(sub, {"init", "-q"}); r.write("examples/demo/sub/x", "x");
+                 Repo::gitIn(sub, {"add", "-A"}); Repo::gitIn(sub, {"commit", "-q", "-m", "x"});
+                 r.commitAll("sub"); }, "its index has a nested repository"},
             {"the folder replaced by a link", [](const Repo& r) {
                  r.git({"mv", "examples/demo", "examples/real"}); QFile::link("real", r.file("examples/demo")); }, "is a link"},
             {"another history", [](const Repo& r) { r.git({"checkout", "-q", "--orphan", "alone"}); r.commitAll("alone"); }, "isn't made from"},
@@ -6151,6 +6291,81 @@ max_auto_rounds = 3
         a.write("b.txt", "b\n");
         a.commitAll("b");
         QVERIFY(verify::provenance(a.path).fetched);
+
+        // Fetched straight into a local branch, as for a pull request
+        // (refs/pull/<n>/head:pr-test): on no remote-tracking ref, and still
+        // fetched, since no reflog shows it committed here.
+        Repo::gitIn(clonePath, {"push", "-q", origin.path, "HEAD:refs/pull/1/head"});
+        const QString prCommit = Repo::gitIn(clonePath, {"rev-parse", "HEAD"}).trimmed();
+        a.git({"fetch", "-q", "origin", "refs/pull/1/head:pr-test"});
+        a.git({"switch", "-q", "pr-test"});
+        QCOMPARE(a.git({"rev-parse", "HEAD"}).trimmed(), prCommit);
+        QVERIFY(a.git({"for-each-ref", "--contains", prCommit, "refs/remotes"}).trimmed().isEmpty());
+        p = verify::provenance(a.path);
+        QVERIFY(p.fetched);
+        QCOMPARE(p.why, QString("fetched commit"));
+        // A commit made on that branch here is local again ...
+        a.write(rel, "commands = [\"make\"]\n");
+        a.commitAll("mine");
+        p = verify::provenance(a.path);
+        QVERIFY(!p.fetched);
+        QCOMPARE(p.why, QString("local commit"));
+        // ... as is one amended here.
+        a.write(rel, "commands = [\"make check\"]\n");
+        a.git({"add", rel});
+        a.git({"commit", "-q", "--amend", "--no-edit"});
+        QCOMPARE(verify::provenance(a.path).why, QString("local commit"));
+        // A commit made in a linked worktree is local there too.
+        QTemporaryDir wtParent;
+        const QString wt = QFileInfo(wtParent.path()).canonicalFilePath() + "/wt";
+        a.git({"worktree", "add", "-q", "-b", "wt-branch", wt, "main"});
+        QFile wf(wt + "/" + rel);
+        QVERIFY(wf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        wf.write("commands = [\"true\", \"true\"]\n");
+        wf.close();
+        Repo::gitIn(wt, {"commit", "-q", "-am", "in a worktree"});
+        QCOMPARE(verify::provenance(wt).why, QString("local commit"));
+        // Reset onto a fetched commit: the reflog says reset, not commit.
+        a.git({"reset", "-q", "--hard", prCommit});
+        QVERIFY(verify::provenance(a.path).fetched);
+
+        // Pulled straight from a URL: FETCH_HEAD only, no remote ref. Both a
+        // fast-forward ...
+        QTemporaryDir pullParent;
+        const QString pullPath = QFileInfo(pullParent.path()).canonicalFilePath() + "/pull";
+        Repo::gitIn(pullParent.path(), {"clone", "-q", origin.path, pullPath});
+        QVERIFY(!Repo::gitIn(pullPath, {"rev-parse", "HEAD"}).trimmed().isEmpty());
+        QVERIFY(verify::provenance(pullPath).fetched);  // as cloned: origin/main
+        Repo::gitIn(pullPath, {"pull", "-q", "--ff-only", clonePath, "main"});
+        QCOMPARE(Repo::gitIn(pullPath, {"rev-parse", "HEAD"}).trimmed(), prCommit);
+        QVERIFY(Repo::gitIn(pullPath, {"for-each-ref", "--contains", prCommit, "refs/remotes"}).trimmed().isEmpty());
+        p = verify::provenance(pullPath);
+        QVERIFY(p.fetched);
+        QCOMPARE(p.why, QString("fetched commit"));
+        // ... and a merge, where the merge commit is local but verify.toml's
+        // last change is the fetched one.
+        Repo::gitIn(pullPath, {"reset", "-q", "--hard", "origin/main"});
+        QFile cf(pullPath + "/c.txt");
+        QVERIFY(cf.open(QIODevice::WriteOnly));
+        cf.write("c\n");
+        cf.close();
+        Repo::gitIn(pullPath, {"add", "c.txt"});
+        Repo::gitIn(pullPath, {"commit", "-q", "-m", "c"});
+        Repo::gitIn(pullPath, {"pull", "-q", "--no-rebase", "--no-edit", clonePath, "main"});
+        QCOMPARE(Repo::gitIn(pullPath, {"rev-list", "--count", "--merges", "-1", "HEAD"}).trimmed(), QString("1"));
+        p = verify::provenance(pullPath);
+        QVERIFY(p.fetched);
+        QCOMPARE(p.why, QString("fetched commit"));
+        // Committed here, but its reflog entry has since expired: git can't
+        // tell any more, so it's asked.
+        QFile vf(pullPath + "/" + rel);
+        QVERIFY(vf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        vf.write("commands = [\"false\"]\n");
+        vf.close();
+        Repo::gitIn(pullPath, {"commit", "-q", "-am", "local"});
+        QCOMPARE(verify::provenance(pullPath).why, QString("local commit"));
+        Repo::gitIn(pullPath, {"reflog", "expire", "--expire=all", "--all"});
+        QVERIFY(verify::provenance(pullPath).fetched);
     }
 
     void verifyStripsAnsiAndKeepsTheTail() {
