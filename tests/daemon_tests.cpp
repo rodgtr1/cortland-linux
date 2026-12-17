@@ -12087,10 +12087,11 @@ private slots:
             QCOMPARE(str(c, "expected"), QStringLiteral("It builds and tests from scratch, which can take several minutes."));
             // cortland-ctl's JSON has them too.
             int code = 0;
-            const QJsonObject shown = QJsonDocument::fromJson(m.ctl({QStringLiteral("queue"), QStringLiteral("integration"),
-                                                                     QStringLiteral("ssixt"), QStringLiteral("--json")}, &code).toUtf8()).object();
+            const QByteArray said = m.ctl({QStringLiteral("queue"), QStringLiteral("integration"), QStringLiteral("ssixt"),
+                                           QStringLiteral("--json")}, &code).toUtf8();
             QCOMPARE(code, 0);
-            QByteArray all = QJsonDocument(shown).toJson(QJsonDocument::Compact);
+            const QJsonDocument shown = QJsonDocument::fromJson(said);
+            const QByteArray all = shown.toJson(QJsonDocument::Compact);
             QVERIFY2(all.contains("\"step\":\"dispatch\"") && all.contains("\"started\":\"" + str(c, "started").toUtf8() + "\""),
                      all.constData());
         }
