@@ -1767,13 +1767,15 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     }
 
     const QString sourceDir = (!from.isEmpty() && from != QLatin1String("~")) ? from : QString();
+    // A queue worker's (see task_spawn); never from a sandboxed caller, as
+    // in the window (Automation::sandboxOptions): a pane's env could
+    // otherwise reach past its sandbox (LD_PRELOAD on the launcher, say).
     QStringList extraEnv;
-    for (const QJsonValue& v : r.value(QStringLiteral("env")).toArray()) {
-        if (v.isString()) extraEnv << v.toString();
-    }
-    // A queue worker's (see task_spawn); never from a sandboxed caller.
     SpawnExtras extras{};
     if (!conn->restricted() && !(callerSession && callerSession->isSandboxed())) {
+        for (const QJsonValue& v : r.value(QStringLiteral("env")).toArray()) {
+            if (const QString e = v.toString(); e.indexOf(QLatin1Char('=')) > 0 && e.size() < 4096) extraEnv << e;
+        }
         extras.trustWorkspace = r.value(QStringLiteral("sandbox_trust")).toBool();
         for (const QJsonValue& v : r.value(QStringLiteral("sandbox_ro")).toArray())
             if (v.toString().startsWith(QLatin1Char('/'))) extras.extraRo << QDir::cleanPath(v.toString());

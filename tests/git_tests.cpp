@@ -6201,8 +6201,9 @@ max_auto_rounds = 3
     }
 
     void verifySandboxedArgsKeepThePaneSandbox() {
+        // The pane's own --setenv (its request's env) isn't the checks'.
         const QStringList pane{"--ro-bind", "/usr", "/usr", "--bind", "/w/repo", "/w/repo", "--unsetenv", "SECRET",
-                               "--chdir", "/w/repo/sub", "--", "claude", "--x"};
+                               "--setenv", "GIT_AUTHOR_NAME", "--chdir", "--chdir", "/w/repo/sub", "--", "claude", "--x"};
         QString error;
         const QStringList a = verify::sandboxedArgs(pane, "/w/repo", "/w/repo", "make test", &error);
         QVERIFY(error.isEmpty());

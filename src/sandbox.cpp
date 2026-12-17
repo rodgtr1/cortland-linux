@@ -478,6 +478,10 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     for (int i = 0; i + 1 < links.size(); i += 2) out << "--symlink" << links[i] << links[i + 1];
 
     for (const QString& name : opts.unsetEnv) out << "--unsetenv" << name;
+    for (const QString& e : opts.setEnv) {
+        const qsizetype eq = e.indexOf('=');
+        if (eq > 0) out << "--setenv" << e.left(eq) << e.mid(eq + 1);
+    }
     if (!opts.allowNetwork) out << "--unshare-net";
     out << "--unshare-pid" << "--unshare-ipc" << "--die-with-parent";
     const QString chdir = !opts.workingDirectory.isEmpty() ? opts.workingDirectory
@@ -614,7 +618,7 @@ QVariantList describeMounts(const QStringList& a) {
         } else if (flag == "--tmpfs" && i + 1 < a.size()) {
             out << QVariantMap{{"path", a[i + 1]}, {"mode", "tmpfs"}};
             i += 1;
-        } else if ((flag == "--symlink") && i + 2 < a.size()) {
+        } else if ((flag == "--symlink" || flag == "--setenv") && i + 2 < a.size()) {
             i += 2;
         } else if ((flag == "--dev" || flag == "--proc" || flag == "--chdir" || flag == "--unsetenv") && i + 1 < a.size()) {
             i += 1;

@@ -2915,6 +2915,152 @@ private slots:
                  qPrintable(unknown.value(QStringLiteral("error")).toString()));
     }
 
+    // A headless pane_split's `env` is the caller's to give only when it
+    // isn't confined: from a sandboxed pane (here on the main socket) it's
+    // dropped, as the window drops it, so it never reaches the new pane or
+    // the bwrap that starts it.
+    void headlessSplitIgnoresEnvFromASandbox() {
+        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        if (python.isEmpty()) QSKIP("python3 isn't installed");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[shell]\nprogram = \"/bin/bash\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString d = rig.dir.path();
+        const QString out = rig.repo + QStringLiteral("/child.env");
+        const QString caller = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QJsonObject split{
+            {QStringLiteral("action"), QStringLiteral("pane_split")},
+            {QStringLiteral("pane_id"), caller},
+            {QStringLiteral("direction"), QStringLiteral("right")},
+            {QStringLiteral("headless"), true},
+            {QStringLiteral("cwd"), rig.repo},
+            {QStringLiteral("env"), QJsonArray{QStringLiteral("SPLIT_CANARY=from-the-sandbox"),
+                                               QStringLiteral("LD_PRELOAD=/nonexistent/canary.so")}},
+            {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("-c"),
+                                                   QStringLiteral("env > \"$1\"; exec sleep 60"), QStringLiteral("-"), out}}};
+        rig.write(QStringLiteral("split.json"), QJsonDocument(split).toJson(QJsonDocument::Compact));
+        // The request, sent from inside the sandboxed pane (cortlandd knows a
+        // caller by its process).
+        rig.write(QStringLiteral("send.py"),
+                  "import socket, sys\n"
+                  "s = socket.socket(socket.AF_UNIX)\n"
+                  "s.connect(sys.argv[1])\n"
+                  "s.sendall(open(sys.argv[2], 'rb').read() + b'\\n')\n"
+                  "reply = b''\n"
+                  "while not reply.endswith(b'\\n'):\n"
+                  "    chunk = s.recv(65536)\n"
+                  "    if not chunk: break\n"
+                  "    reply += chunk\n"
+                  "open(sys.argv[3], 'wb').write(reply)\n");
+        DaemonPty pty;
+        pty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), caller}, {QStringLiteral("cwd"), rig.repo},
+                                         {QStringLiteral("sandbox"), true}, {QStringLiteral("sandboxRoot"), rig.repo}});
+        QVERIFY(pty.start(QStringLiteral("/bin/bash"),
+                          {QStringLiteral("-c"), QStringLiteral("\"%1\" %2/send.py \"$CORTLAND_SOCKET_PATH\" %2/split.json %2/reply.json; "
+                                                                "exec sleep 60").arg(python, d)},
+                          rig.repo,
+                          {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl, QStringLiteral("CORTLAND_PANE_ID=") + caller,
+                           QStringLiteral("PATH=/usr/bin:/bin")},
+                          80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.read(QStringLiteral("reply.json")).isEmpty(), 15000);
+        const QJsonObject reply = QJsonDocument::fromJson(rig.read(QStringLiteral("reply.json"))).object();
+        QVERIFY2(reply.value(QStringLiteral("ok")).toBool(), rig.read(QStringLiteral("reply.json")).constData());
+
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(out).size() > 0, 15000);
+        QTest::qWait(200);
+        const QByteArray env = rig.read(QStringLiteral("repo/child.env"));
+        const QByteArray root = "CORTLAND_SANDBOX_ROOT=" + QFileInfo(rig.repo).canonicalFilePath().toUtf8() + "\n";
+        QVERIFY2(env.contains(root), env.constData());  // it did start sandboxed
+        QVERIFY2(!env.contains("SPLIT_CANARY"), env.constData());
+        QVERIFY2(!env.contains("canary.so"), env.constData());
+    }
+
+    // An ordinary caller's `env` still reaches a headless split, sandboxed or
+    // not. In a sandboxed one it's handed in with bwrap's --setenv, never
+    // put in bwrap's own environment; Cortland's own variables win over it.
+    void headlessSplitKeepsEnvFromAPerson() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[shell]\nprogram = \"/bin/bash\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        {
+            DaemonPty lead;
+            lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+            QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 60")}, rig.repo,
+                               {}, 80, 24, 0, 0));
+        }
+        const bool canSandbox = bwrapUnusable().isEmpty();
+        for (const bool sandboxed : {false, true}) {
+            if (sandboxed && !canSandbox) {
+                qInfo("bwrap unusable here: only the unsandboxed split is checked");
+                continue;
+            }
+            const QString name = sandboxed ? QStringLiteral("sandboxed.env") : QStringLiteral("plain.env");
+            const QString out = rig.repo + QLatin1Char('/') + name;
+            const QJsonObject made = rig.ipc(
+                {{QStringLiteral("action"), QStringLiteral("pane_split")},
+                 {QStringLiteral("pane_id"), rig.leadPane},
+                 {QStringLiteral("direction"), QStringLiteral("right")},
+                 {QStringLiteral("headless"), true},
+                 {QStringLiteral("sandbox"), sandboxed},
+                 {QStringLiteral("cwd"), rig.repo},
+                 {QStringLiteral("env"), QJsonArray{QStringLiteral("SPLIT_PERSON=hello there"),
+                                                    QStringLiteral("CORTLAND_SOCKET_PATH=/not/the/socket")}},
+                 {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("-c"),
+                                                        QStringLiteral("env > \"$1\"; exec sleep 60"), QStringLiteral("-"), out}}});
+            QVERIFY2(made.value(QStringLiteral("ok")).toBool(), QJsonDocument(made).toJson(QJsonDocument::Compact).constData());
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(out).size() > 0, 15000);
+            QTest::qWait(200);
+            const QByteArray env = rig.read(QStringLiteral("repo/") + name);
+            QVERIFY2(env.contains("\nSPLIT_PERSON=hello there\n") || env.startsWith("SPLIT_PERSON=hello there\n"),
+                     env.constData());
+            QVERIFY2(!env.contains("/not/the/socket"), env.constData());
+            // (Not CORTLAND_SANDBOX: the tests may themselves run in a sandbox.)
+            const QByteArray root = "CORTLAND_SANDBOX_ROOT=" + QFileInfo(rig.repo).canonicalFilePath().toUtf8() + "\n";
+            QCOMPARE(env.contains(root), sandboxed);
+        }
+
+        // What the launcher gets for a sandboxed pane: the pane's own
+        // variables only as --setenv (after the --unsetenvs), not in the
+        // environment bwrap itself starts with.
+        if (!canSandbox) return;
+        panelaunch::Request req;
+        req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        req.startDirectory = rig.repo;
+        req.argv = {QStringLiteral("/bin/true")};
+        req.extraEnv = {QStringLiteral("SPLIT_PERSON=hello there"), QStringLiteral("LD_PRELOAD=/nonexistent/canary.so"),
+                        QStringLiteral("CORTLAND_SOCKET_PATH=/not/the/socket")};
+        req.controlSocketPath = rig.ctrl;
+        req.sandboxSocketPath = cortlandd::sandboxControlSocketPath(rig.ctrl);
+        req.daemonSocketPath = rig.sock;
+        req.sandboxed = true;
+        const panelaunch::Result launch = panelaunch::prepare(panelaunch::buildSpec({}, req));
+        QVERIFY2(launch.ok, qPrintable(launch.error));
+        if (!launch.claudeStateCopy.isEmpty()) QFile::remove(launch.claudeStateCopy);
+        for (const QString& e : launch.env + launch.mergedEnv) {
+            QVERIFY2(!e.startsWith(QStringLiteral("SPLIT_PERSON=")) && e != QStringLiteral("LD_PRELOAD=/nonexistent/canary.so") &&
+                         e != QStringLiteral("CORTLAND_SOCKET_PATH=/not/the/socket"),
+                     qPrintable(e));
+        }
+        const QStringList& a = launch.args;
+        const qsizetype end = a.indexOf(QStringLiteral("--"));
+        auto setenvAt = [&](const QString& key) {
+            for (qsizetype i = 0; i + 2 < end; ++i)
+                if (a[i] == QLatin1String("--setenv") && a[i + 1] == key) return i;
+            return qsizetype(-1);
+        };
+        const qsizetype person = setenvAt(QStringLiteral("SPLIT_PERSON"));
+        QVERIFY2(person >= 0, qPrintable(a.join(QLatin1Char(' '))));
+        QCOMPARE(a[person + 2], QStringLiteral("hello there"));
+        QVERIFY(setenvAt(QStringLiteral("LD_PRELOAD")) >= 0);
+        QCOMPARE(setenvAt(QStringLiteral("CORTLAND_SOCKET_PATH")), qsizetype(-1));  // Cortland's own wins
+        for (qsizetype i = person; i < end; ++i) QVERIFY(a[i] != QLatin1String("--unsetenv"));
+    }
+
     // A queue item's reviewer judges the work on its own: its worker, whose
     // pane shares the item's worktree (and sandbox), can't type into the
     // reviewer's pane (pane_run, pane_send_text, pane_send_key) or send it

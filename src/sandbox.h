@@ -53,6 +53,12 @@ struct Options {
     // Environment variables to remove inside (envToUnset). Names only, so no
     // value ever appears on bwrap's command line.
     QStringList unsetEnv;
+    // A pane's own variables ("NAME=VALUE", from the request's env), set
+    // inside with --setenv after unsetEnv. They're kept out of bwrap's own
+    // environment, so they take effect only in the sandboxed program. Their
+    // values are on bwrap's command line, where the person's other processes
+    // can read them (as they can the pane's own environment).
+    QStringList setEnv;
     // A private copy of ~/.claude.json for this pane, mounted read-write in
     // its place: Claude Code keeps its state there, but also its MCP servers,
     // so the real file is never handed in. Changes are discarded.
