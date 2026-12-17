@@ -561,6 +561,10 @@ private:
         // "update"), kept on their attempt as `trigger`.
         QSet<QString> updating;
         QHash<QString, QString> checkTrigger;
+        // Checking items whose checks couldn't start because no window was
+        // open to run them, and their trigger: they start once one attaches
+        // (queueRunHeldChecks).
+        QHash<QString, QString> windowWaiting;
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
         QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict
@@ -741,6 +745,12 @@ private:
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
                     const QStringList& handoffReports, const QList<queue::Item>& deps);
     void queueRunChecks(const QString& root, const QString& id);
+    // Its checks never started, for want of a window: the item stays
+    // checking (and holds no slot) until one attaches.
+    void queueHoldChecks(const QString& root, const QString& id);
+    // A window attached: the held checks run, oldest report first, each once
+    // a window has its worker's pane back. `tries` more looks, then anyway.
+    void queueRunHeldChecks(int tries);
     // The checks' result for the report `reported`, taken: published, kept
     // as an attempt, and to review or back to the worker. `base`: how its
     // failures compared with the pinned base (null: nothing was compared).
@@ -1044,7 +1054,7 @@ private:
     void gateCancelItem(const QString& queueRoot, const QString& item);
     // [queue] heavy_checks and check_wait, read again.
     void gateConfigure();
-    // Checking items whose checks wait for a permit, by queue root.
+    // Checking items whose checks wait for a permit or a window, by queue root.
     QSet<QString> gateWaitingItems(const QString& queueRoot) const;
     // Why each of them waits, by item id.
     QHash<QString, QString> gateWaitReasons(const QString& queueRoot) const;

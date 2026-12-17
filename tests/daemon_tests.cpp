@@ -10168,6 +10168,96 @@ private slots:
         QCOMPARE(r.item(id)->state, queue::State::Review);
     }
 
+    // ---- Checks with no window to run them (docs/queue.md, "Heavy checks") ----
+
+    // You closed the window and kept its sessions; the worker reports. Its
+    // checks wait, in no slot and not failed, and start by themselves once a
+    // window is back and has the worker's pane again, not before.
+    void queueChecksWaitForAWindow() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        const QString id = QStringLiteral("qnwin");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && r.q.window->ptys.size() == 1, 30000);
+        const QString session = r.q.window->ptys.front()->sessionId();
+        r.q.win.detach();
+        r.q.window->byPane.clear();
+        r.q.window->ptys.clear();
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("no Cortland window is open to run them")), 30000);
+        QCOMPARE(r.item(id)->state, queue::State::Checking);
+        QVERIFY(queue::loadAttempts(r.q.qdir, id).isEmpty());
+        const QJsonObject shown = r.show(id);
+        QVERIFY(shown.value(QStringLiteral("waits_for_window")).toBool());
+        const QJsonObject why = shown.value(QStringLiteral("checks_explain")).toObject();
+        QCOMPARE(why.value(QStringLiteral("headline")).toString(), QStringLiteral("Checks wait for a window"));
+        QCOMPARE(why.value(QStringLiteral("next")).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("wait"));
+        QCOMPARE(r.q.status().value(QStringLiteral("busy")).toInt(), 0);
+        QCOMPARE(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0);
+
+        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        QTest::qWait(2000);  // still putting its panes back: it would refuse
+        QCOMPARE(r.checksRun(), 0);
+        QCOMPARE(r.item(id)->state, queue::State::Checking);
+        DaemonPty back;
+        back.setWindowToken(r.q.win.windowToken());
+        QVERIFY(back.attach(session, 80, 24, 0, 0));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 15000);
+        QCOMPARE(r.checksRun(), 1);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QCOMPARE(r.item(id)->autoRounds, 0);
+        QVERIFY(!r.show(id).contains(QStringLiteral("waits_for_window")));
+    }
+
+    // The window closes while the checks run: they couldn't run, yours to
+    // recheck and never the worker's, and a window coming back doesn't run
+    // them by itself. A Recheck with no window waits for one, as a Recheck.
+    void queueWindowClosedMidCheckIsYours() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.q.window->holdVerify = true;
+        const QString id = QStringLiteral("qmidc");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+        r.q.win.detach();
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 10000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("fail"));
+        QCOMPARE(r.item(id)->checksDetail, QStringLiteral("No window attached"));
+        QCOMPARE(queue::loadAttempts(r.q.qdir, id).last().value(QStringLiteral("outcome")).toString(), QStringLiteral("couldnt_run"));
+        QCOMPARE(r.show(id).value(QStringLiteral("checks_explain")).toObject().value(QStringLiteral("next")).toObject()
+                     .value(QStringLiteral("action")).toString(),
+                 QStringLiteral("recheck"));
+        QVERIFY(checksFeedback(r.taskFile(id)).isEmpty());
+
+        r.q.window->holdVerify = false;
+        r.q.window->heldVerify.clear();
+        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        QTest::qWait(2000);
+        QCOMPARE(r.checksRun(), 1);
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+
+        r.q.win.detach();
+        const QJsonObject res = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_recheck")}, {QStringLiteral("id"), id},
+                                             {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.show(id).value(QStringLiteral("waits_for_window")).toBool(), 10000);
+        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 15000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QCOMPARE(r.checksRun(), 2);
+        QCOMPARE(queue::loadAttempts(r.q.qdir, id).last().value(QStringLiteral("trigger")).toString(), QStringLiteral("recheck"));
+        QVERIFY(checksFeedback(r.taskFile(id)).isEmpty());
+    }
+
     // ---- Why checks failed, Recheck, Update and recheck (docs/queue.md) ----
 
     // q2c98 replayed on a disposable repository: a UI test that already

@@ -3872,6 +3872,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             // Its checks wait for the repository's heavy-check permit (cortlandd's "waiting").
             const QString waiting = str(o, "waiting");
             if (waiting.isEmpty()) return QStringLiteral("Checking");
+            if (o.value(QStringLiteral("waits_for_window")).toBool()) return QStringLiteral("Checking · waiting for a window");
             static const QRegularExpression line(QStringLiteral("(\\d+) of (\\d+) in line"));
             if (const auto m = line.match(waiting); m.hasMatch())
                 return QStringLiteral("Checking · waiting its turn, %1 of %2 in line").arg(m.captured(1), m.captured(2));

@@ -886,6 +886,7 @@ void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool
         q.checkRuns.remove(run.id);
         gateCancelItem(root, run.id);
     }
+    m_queues[root].windowWaiting.remove(run.id);
     queueBaselineCancel(root, run.id);
     queueCandidateItemMoved(root, run);
     if (m_tasks.contains(run.task)) {
@@ -947,6 +948,7 @@ void DaemonServer::queueMarkStale(const QString& root, const QString& id, const 
             q.checkRuns.remove(sid);
             gateCancelItem(root, sid);
         }
+        m_queues[root].windowWaiting.remove(sid);
         queueBaselineCancel(root, sid);
         // Its worker builds on work that's gone: it stops, and you retry or drop it.
         QString pane;
@@ -1321,6 +1323,7 @@ void DaemonServer::queueWindowAttached() {
     if (!m_config || !m_config->queueEnabled() || m_queues.isEmpty()) return;
     if (m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
     queueCheckLimits();
+    queueRunHeldChecks(20);
     const QStringList roots = m_queues.keys();
     for (const QString& root : roots) queueTick(root);  // the runners that are on
 }
@@ -1591,6 +1594,7 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
         gateCancelItem(root, id);
         queueBaselineCancel(root, id);
     }
+    run.windowWaiting.remove(id);
     const quint64 generation = ++run.checkGeneration;
     const QString trigger = run.checkTrigger.take(id);
     run.checkRuns.insert(id, {generation, item->reported, trigger});
@@ -1599,6 +1603,7 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
         // Older checks than the item's now (a retry, a new report): their
         // result isn't this report's.
         if (m_queues[root].checkRuns.value(id).generation != generation) return;
+        if (resp.value(QStringLiteral("not_started")).toBool()) return queueHoldChecks(root, id);
         // Failures the worker could fix are compared with the pinned base
         // first; the item stays checking meanwhile.
         if (queueCompareWithBase(root, id, generation, reported, resp, waitedMs)) return;
@@ -1640,6 +1645,53 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
     // Asked for by you (Recheck, Update and recheck): always every check.
     if (!trigger.isEmpty()) return full({});
     narrowOr(call, item->baseCommit, item->worktree, [note](const QString& what) { note(QStringLiteral(": ") + what); }, full);
+}
+
+void DaemonServer::queueHoldChecks(const QString& root, const QString& id) {
+    QueueRunner& q = m_queues[root];
+    const QString trigger = q.checkRuns.take(id).trigger;
+    q.checking.remove(id);
+    const auto it = queue::loadItem(queue::queueDir(root), id);
+    if (!it || it->state != queue::State::Checking) return;
+    q.windowWaiting.insert(id, trigger);
+    qInfo("queue %s: %s's checks wait for a window to run in", qPrintable(root), qPrintable(id));
+    if (m_tasks.contains(it->task))
+        logToTask(m_tasks[it->task], QStringLiteral("Cortland"), QString(), QStringLiteral("note"),
+                  QStringLiteral("%1's checks wait: no Cortland window is open to run them. They start once one is.").arg(id));
+    queueChanged(root);
+    queueTick(root);  // its slot is free
+}
+
+void DaemonServer::queueRunHeldChecks(int tries) {
+    if (!queueHasWindow()) return;  // the next one to attach comes here
+    bool again = false;
+    const QStringList roots = m_queues.keys();
+    for (const QString& root : roots) {
+        QList<queue::Item> held;
+        const QStringList ids = m_queues[root].windowWaiting.keys();
+        for (const QString& id : ids) {
+            const auto it = queue::loadItem(queue::queueDir(root), id);
+            if (it && it->state == queue::State::Checking) held << *it;
+            else m_queues[root].windowWaiting.remove(id);
+        }
+        std::stable_sort(held.begin(), held.end(),
+                         [](const queue::Item& a, const queue::Item& b) { return a.reported < b.reported; });
+        for (const queue::Item& it : std::as_const(held)) {
+            // A window just opened is still putting its panes back, and
+            // refuses checks for one it doesn't have yet.
+            const taskboard::Worker* w = m_tasks.contains(it.task) ? m_tasks[it.task].worker(it.workerId) : nullptr;
+            const DaemonSession* s = w ? findSessionByPaneId(w->paneId) : nullptr;
+            if (s && !s->exited && !ownsChecks(s) && !windowForSession(s, false) && tries > 0) {
+                again = true;
+                continue;
+            }
+            QueueRunner& q = m_queues[root];
+            if (const QString trigger = q.windowWaiting.take(it.id); !trigger.isEmpty()) q.checkTrigger.insert(it.id, trigger);
+            queueRunChecks(root, it.id);
+            queueChanged(root);
+        }
+    }
+    if (again) QTimer::singleShot(500, this, [this, tries] { queueRunHeldChecks(tries - 1); });
 }
 
 // --- Accept and send back ---------------------------------------------------------

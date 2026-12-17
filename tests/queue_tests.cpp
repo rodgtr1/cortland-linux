@@ -3108,6 +3108,8 @@ private slots:
         QCOMPARE(status(item), QStringLiteral("Checking · waiting its turn, 2 of 2 in line"));
         item["waiting"] = "something else";
         QCOMPARE(status(item), QStringLiteral("Checking · waiting its turn"));
+        item["waits_for_window"] = true;
+        QCOMPARE(status(item), QStringLiteral("Checking · waiting for a window"));
     }
 
     void panelView_showsTheVerdict() {
@@ -6454,6 +6456,13 @@ private slots:
         QVERIFY(e.value("reason").toString().startsWith(QStringLiteral("Waiting for heavy checks")));
         QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("wait"));
         QVERIFY(e.value("failures").toArray().isEmpty());
+
+        // No window to start them in: that, not a place in line.
+        checking[QStringLiteral("waits_for_window")] = true;
+        e = checksExplain(checking, flaky, 2, {});
+        QCOMPARE(e.value("status").toString(), QStringLiteral("waiting"));
+        QCOMPARE(e.value("headline").toString(), QStringLiteral("Checks wait for a window"));
+        QCOMPARE(e.value("next").toObject().value("action").toString(), QStringLiteral("wait"));
     }
 
     // The terminal's words are the panel's: the same headline, why, time,

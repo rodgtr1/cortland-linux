@@ -853,6 +853,21 @@ Rectangle {
         const e = item && item.checks_explain
         return (c === "pass" || c === "fail") && !!e && !e.cleared && !!e.headline
     }
+    // The one next step is to run the checks again: they didn't come to a
+    // result about the work as it is.
+    function needsRecheck(item) {
+        const e = item && item.checks_explain
+        return !!e && !!e.next && e.next.action === "recheck"
+    }
+    // Nothing says whether the work passes, Recheck possible now or not.
+    function uncheckedWork(item) {
+        if (needsRecheck(item)) return true
+        const e = item && item.checks_explain
+        return !!e && (["couldnt_run", "waited", "stale"].includes(e.status) || (e.status === "pass" && e.current === false))
+    }
+    function recheck(id) {
+        act("queue_recheck", id, {}, () => say(qsTr("%1's checks run again.").arg(id), false))
+    }
     function checksLine(item) {
         const c = (item && item.checks) || ""
         if (checksUnclear(item)) return item.checks_explain.headline
@@ -903,8 +918,12 @@ Rectangle {
     }
     // Its verdict, once the agent's review is done ("" while it runs).
     function verdict(item) { return item && item.agent_review !== "reviewing" ? (item.verdict || "") : "" }
-    // Accept is the filled button unless the reviewer said otherwise.
-    function acceptRecommended(item) { const v = verdict(item); return v !== "send_back" && v !== "needs_you" }
+    // Accept is the filled button unless the reviewer said otherwise, or the
+    // work isn't checked.
+    function acceptRecommended(item) {
+        const v = verdict(item)
+        return v !== "send_back" && v !== "needs_you" && !uncheckedWork(item)
+    }
     // Under the headline: "opus · round 2 · checks passed".
     function verdictDetail(item) {
         if (!item) return ""
@@ -2192,12 +2211,22 @@ Rectangle {
                                     }
                                     QueueButton {
                                         qv: view
+                                        visible: card.n.role === "review" && !card.unsent && view.needsRecheck(card.n)
+                                        objectName: "queueNeedsRecheck:" + card.n.id
+                                        text: qsTr("Recheck"); primary: true; size: 32
+                                        onClicked: view.recheck(card.n.id)
+                                        ToolTip.visible: hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: qsTr("Run every check again on the worktree as it is. Only a full pass clears a failure.")
+                                    }
+                                    QueueButton {
+                                        qv: view
                                         visible: card.n.role === "review" && !card.unsent
                                         objectName: "queueNeedsAccept:" + card.n.id
-                                        // Filled unless the reviewer said otherwise.
+                                        // Filled unless the reviewer said otherwise, or the work isn't checked.
                                         readonly property string v: card.n.verdict || ""
                                         text: qsTr("Accept"); size: 32
-                                        primary: v !== "send_back" && v !== "needs_you"; fill: v ? view.cDone : view.cNeeds
+                                        primary: v !== "send_back" && v !== "needs_you" && !view.uncheckedWork(card.n); fill: v ? view.cDone : view.cNeeds
                                         onClicked: view.accept(card.n.id)
                                     }
                                     QueueButton {
@@ -2205,7 +2234,7 @@ Rectangle {
                                         visible: card.n.role === "review" && !card.unsent
                                         objectName: "queueNeedsSendBack:" + card.n.id
                                         text: qsTr("Send back"); size: 32
-                                        primary: card.n.verdict === "send_back"; fill: view.cDanger
+                                        primary: card.n.verdict === "send_back" && !view.needsRecheck(card.n); fill: view.cDanger
                                         onClicked: view.openReview(card.n.id, true)
                                     }
                                     QueueButton {

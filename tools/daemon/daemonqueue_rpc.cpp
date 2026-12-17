@@ -453,7 +453,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             const QString s = queue::stateName(it.state);
             counts[s] = counts.value(s).toInt() + 1;
         }
-        // Checking items waiting for their heavy-check permit hold no slot.
+        // Checking items waiting for their heavy-check permit, or a window, hold no slot.
         const int busy = queue::slotsHeld(items, gateWaitingItems(root));
         QJsonObject o{{QStringLiteral("root"), root},
                       {QStringLiteral("running"), q.on},
@@ -512,9 +512,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         // Checking items waiting for their heavy-check permit, and why.
         const QHash<QString, QString> checkWaits = gateWaitReasons(root);
         const QSet<QString> waitingChecks(checkWaits.keyBegin(), checkWaits.keyEnd());
+        const QStringList windowWaits = m_queues.value(root).windowWaiting.keys();
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, max, refresh, cache, checkWaits, waitingChecks]() -> QJsonObject {
+            [root, qdir, wantState, wantStack, id, show, max, refresh, cache, checkWaits, waitingChecks, windowWaits]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
@@ -552,6 +553,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                             ? checkWaits.value(it.id)
                                             : held.value(it.id, pick.waiting.value(it.id));
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
+                    if (it.state == queue::State::Checking && windowWaits.contains(it.id))
+                        o[QStringLiteral("waits_for_window")] = true;
                     if (it.state == queue::State::Ready && !held.contains(it.id)) o[QStringLiteral("startable")] = true;
                     // Move to draft, as far as the item says; cortlandd adds
                     // whether the runner is starting it (queueUnreadyError).
@@ -2480,7 +2483,7 @@ QString DaemonServer::queueUnreadyLiveError(const QString& root, const QString& 
                 .arg(it.id);
         if (q->checking.contains(it.id) || q->committing.contains(it.id) || q->reviewStarting.contains(it.id) ||
             q->updating.contains(it.id) || q->workerGoing.contains(it.id) || q->resuming.contains(it.id) ||
-            q->resumeWaiting.contains(it.id))
+            q->resumeWaiting.contains(it.id) || q->windowWaiting.contains(it.id))
             return QStringLiteral("%1 has work of a run still going: it stays as it is").arg(it.id);
     }
     for (const taskboard::Task& t : m_tasks)

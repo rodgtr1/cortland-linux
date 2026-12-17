@@ -221,7 +221,11 @@ QJsonObject checksExplain(const QJsonObject& item, const QJsonObject& last, int 
 
     if (state == QLatin1String("checking")) {
         const QString waiting = str(item, "waiting");
-        if (!waiting.isEmpty()) {
+        if (item.value(QStringLiteral("waits_for_window")).toBool()) {
+            say(QStringLiteral("waiting"), QStringLiteral("sub"), QStringLiteral("Checks wait for a window"),
+                QStringLiteral("No Cortland window is open to run them."));
+            setNext(QStringLiteral("wait"), QStringLiteral("They start by themselves once a Cortland window is open."));
+        } else if (!waiting.isEmpty()) {
             say(QStringLiteral("waiting"), QStringLiteral("sub"), QStringLiteral("Checks wait their turn"),
                 waiting.left(1).toUpper() + waiting.mid(1) + QLatin1Char('.'));
             setNext(QStringLiteral("wait"), QStringLiteral("Nothing to do: they start when the checks before them end."));

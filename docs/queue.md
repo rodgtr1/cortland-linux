@@ -1132,7 +1132,10 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   worktree has one run at a time: a report's checks don't take a run that
   started before the report, they run after it. A wait past
   `[queue] check_wait = "1h"` gives up and the item is yours ("checks
-  couldn't run"), not the worker's to fix. Dropping, retrying or a stale
+  couldn't run"), not the worker's to fix. With no window open to start them
+  in, they wait too, however long ("Checking · waiting for a window", no slot
+  held), and start by themselves once one attaches; a window that closes
+  while they run ends them ("checks couldn't run"), yours to recheck. Dropping, retrying or a stale
   item leaves the line; checks already running finish and their result is
   dropped. Items left checking when `cortlandd` stopped have their checks
   run again when it starts, in the order they reported. The wait is kept on
@@ -1223,11 +1226,13 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   (n of all kept, what ran it: a report, a recheck or an update, the
   commit and the pinned base), with every earlier attempt a tap away
   (Earlier attempts) and in `queue show`; and the one next step:
-  - *wait*: the checks wait their turn or run;
+  - *wait*: the checks wait their turn or a window, or run;
   - *worker*: new failures went back to the worker (its automatic round);
   - *Recheck*: run every check again, as the worktree is: offered for a
     lock that gave up, a suspected intermittent failure, a stale result,
-    checks that couldn't run, or a pass of an earlier commit. Only when
+    checks that couldn't run, or a pass of an earlier commit. It's the
+    filled button on the Needs you card then, and Accept isn't: the work
+    isn't checked. Only when
     it's safe: the item in review, no agent reviewing it, its worker's pane
     open (the checks run there), its worktree there and clean (a result of
     uncommitted changes wouldn't stand for its commit). Its result is

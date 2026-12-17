@@ -48,6 +48,7 @@ public:
     QHash<QString, QString> state;    // item → its state, where it isn't "draft"
     QHash<QString, QJsonObject> integ;  // unit → what its integration view says over "not_published"
     QHash<QString, QJsonObject> ready;  // unit → what its card says over the plain one
+    QHash<QString, QJsonObject> extra;  // item → what it says besides
     QHash<QString, QString> baseCommit;  // item → the commit it was branched from
     QStringList units{"sone1"};       // the stacks with a card
     // A loose item and its fixes, its card and view as cortlandd makes them
@@ -86,6 +87,8 @@ private:
         QJsonObject o{{"id", id}, {"title", "Item " + id}, {"state", state.value(id, "draft")}};
         if (!stack.isEmpty()) o["stack"] = stack;
         if (baseCommit.contains(id)) o["base_commit"] = baseCommit[id];
+        const QJsonObject more = extra.value(id);
+        for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
         return o;
     }
     QJsonObject looseView() const {
@@ -993,6 +996,52 @@ private slots:
         QCOMPARE(p.window.activeFocusItem(), focus.data());
         p.type("ght");
         QCOMPARE(p.find("queueFeedback")->property("text").toString(), QString("half a thought"));
+    }
+
+    // Checks that came to no result: the card's filled button is Recheck, and
+    // Accept is there but never the one it points at. Checked, it is again.
+    void uncheckedWorkOffersRecheck_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1000;
+        QTest::newRow("sidebar") << 360;
+    }
+    void uncheckedWorkOffersRecheck() {
+        QFETCH(int, width);
+        auto couldntRun = [](const QJsonObject& next) {
+            return QJsonObject{{"checks", "fail"}, {"checks_detail", "No window attached"},
+                               {"checks_explain",
+                                QJsonObject{{"status", "couldnt_run"}, {"tone", "blocked"}, {"headline", "Checks couldn't run"},
+                                            {"reason", "No window attached. Not the worker's to fix."}, {"cleared", false}, {"next", next}}}};
+        };
+        Panel p;
+        p.daemon.extra["qrev1"] = couldntRun({{"action", "recheck"}, {"label", "Recheck"}, {"enabled", true}});
+        p.open(width);
+        const QString recheck = "queueNeedsRecheck:qrev1", accept = "queueNeedsAccept:qrev1";
+        QCOMPARE(p.text(recheck), QString("Recheck"));
+        QVERIFY(p.find(recheck)->property("primary").toBool());
+        QVERIFY(p.shown(accept));
+        QVERIFY(!p.find(accept)->property("primary").toBool());
+        p.shot(QString("recheck-card-%1").arg(width));
+        p.tap(recheck);
+        QTRY_COMPARE(p.daemon.count("queue_recheck", "qrev1"), 1);
+        QCOMPARE(p.daemon.count("queue_accept"), 0);
+        QVERIFY(!p.view->property("reviewOpen").toBool());
+        p.daemon.ok(0, {{"id", "qrev1"}, {"state", "checking"}, {"rechecking", true}});
+        QTRY_COMPARE(p.notice(), QString("qrev1's checks run again."));
+
+        // No Recheck possible now (its worker's pane is gone): still unchecked.
+        p.daemon.extra["qrev1"] = couldntRun({{"action", "review"}, {"text", "Yours."}, {"enabled", true}});
+        p.daemon.changed();
+        QTRY_VERIFY(p.find(accept) && !p.shown(recheck));
+        p.settle();
+        QVERIFY(!p.find(accept)->property("primary").toBool());
+
+        p.daemon.extra["qrev1"] = {{"checks", "pass"}, {"checks_explain", QJsonObject{{"status", "pass"}, {"current", true}, {"cleared", true},
+                                                                                      {"headline", "Checks pass"}, {"next", QJsonObject{{"action", "none"}}}}}};
+        p.daemon.changed();
+        QTRY_VERIFY(p.find(accept) && p.find(accept)->property("primary").toBool());
+        QVERIFY(!p.shown(recheck));
+        p.shot(QString("recheck-card-checked-%1").arg(width));
     }
 
     // The landed-work audit is cortland-ctl queue audit's: the panel neither
