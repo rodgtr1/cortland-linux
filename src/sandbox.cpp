@@ -121,6 +121,18 @@ const AgentConfig kAgentConfig[] = {
     {".pi/agent/AGENTS.md", Kind::File},
     {".pi/agent/SYSTEM.md", Kind::NoStandIn},
 };
+// Inside those agent folders: what the agent itself runs or acts on later
+// without asking anyone, and that's only ever its own. Claude Code sources a
+// file from shell-snapshots before each Bash command, and the scripts hooks
+// leave in session-env; it starts what jobs and daemon describe as
+// background sessions; Codex sources its shell_snapshots the same way.
+// Shared with the person's own sessions outside, a sandbox could have one of
+// those run its commands, so each sandbox gets a private, empty, writable
+// tmpfs there instead: its agents still work, and it never sees or touches
+// the host's. (Transcripts, history and auth stay shared.)
+const char* const kAgentPrivateState[] = {
+    ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".codex/shell_snapshots",
+};
 // Agent folders whose top-level scripts (a status line command, say) are
 // read-only too.
 const char* const kAgentDirs[] = {".claude", ".codex", ".gemini", ".gemini/antigravity-cli", ".pi/agent", ".antigravity"};
@@ -162,6 +174,7 @@ bool within(const QString& path, const QString& root) { return pathutil::isWithi
 struct Bind {
     QString source;
     bool writable = false;
+    bool tmpfs = false;  // a private empty tmpfs (--tmpfs), no source
 };
 
 struct Mounts {
@@ -180,7 +193,20 @@ struct Mounts {
         if (p.isEmpty()) return;
         auto it = binds.find(p);
         if (it == binds.end()) binds.insert(p, {p, writable});
+        else if (it->tmpfs) *it = {p, writable};  // the person's extras can open it up again
         else it->writable = it->writable || writable;
+    }
+    // A private, empty, writable tmpfs at `path`, over whatever a folder
+    // around it brings in. Only inside a folder that exists (anywhere else
+    // home's own tmpfs already hides it), and only at a real folder or
+    // nothing (bwrap makes the mount point): a file can't take the mount,
+    // and bwrap would follow a link to wherever it leads.
+    void privateTmpfs(const QString& path) {
+        const QString p = QDir::cleanPath(path);
+        const QFileInfo info(p);
+        if (!QFileInfo(info.path()).isDir()) return;
+        if (info.isSymLink() || (info.exists() && !info.isDir())) return;
+        binds.insert(p, {QString(), true, true});
     }
     // Read-only, whatever was asked for it before (only a later add, the
     // person's extra_rw, can raise it again).
@@ -387,6 +413,7 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         for (const QFileInfo& f : dir.entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot))
             if (isScript(f)) m.protect(f.absoluteFilePath());
     }
+    for (const char* rel : kAgentPrivateState) m.privateTmpfs(home + '/' + QLatin1String(rel));
 
     // The workspace, unless it is home itself or holds it: that would hand
     // the whole home back.
@@ -473,8 +500,10 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     if (!opts.daemonSocketPath.isEmpty() && QFileInfo::exists(opts.daemonSocketPath))
         m.addFrom(QStringLiteral("/dev/null"), opts.daemonSocketPath, false);
 
-    for (auto it = m.binds.cbegin(); it != m.binds.cend(); ++it)
-        out << (it->writable ? "--bind" : "--ro-bind") << it->source << it.key();
+    for (auto it = m.binds.cbegin(); it != m.binds.cend(); ++it) {
+        if (it->tmpfs) out << "--tmpfs" << it.key();
+        else out << (it->writable ? "--bind" : "--ro-bind") << it->source << it.key();
+    }
     for (int i = 0; i + 1 < links.size(); i += 2) out << "--symlink" << links[i] << links[i + 1];
 
     for (const QString& name : opts.unsetEnv) out << "--unsetenv" << name;
@@ -513,6 +542,10 @@ QStringList ensureProtectedPlaceholders(const Options& opts) {
         if (c.kind == Kind::NoStandIn) continue;
         make(home + '/' + QLatin1String(c.path), c.kind == Kind::File ? c.content : nullptr);
     }
+    // The mount points of the private tmpfs, so bwrap needn't make them
+    // (inside a read-write folder, that would be on the host) and a sandbox
+    // can't replace a missing one with a link.
+    for (const char* rel : kAgentPrivateState) make(home + '/' + QLatin1String(rel), nullptr);
     const QString workspace = QDir::cleanPath(opts.workspaceRoot);
     if (mountsWorkspace(workspace, home)) {
         for (const char* rel : kWorkspaceConfigDirs) make(workspace + '/' + QLatin1String(rel), nullptr);
