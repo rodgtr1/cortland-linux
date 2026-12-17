@@ -89,6 +89,13 @@ and building from source.
   `~/.ssh`, `~/.aws`, or the rest of your files. It can also run offline.
   Agent and git settings that could run code later on your machine are
   read-only inside it. Needs `bwrap` (the `bubblewrap` package).
+  One limit: those settings files sit in folders the sandbox can write to
+  (`.git`, `~/.claude`, `~/.codex`, and the like), and each is kept read-only
+  by its own mount. A program outside the sandbox that replaces such a file
+  rather than editing it in place (as `git config`, `git push -u` and many
+  editors do) removes that mount in sandboxes already running, so the new
+  file is writable in them until they restart. Cortland's own pushes leave
+  `.git/config` alone when the branch already tracks the right place.
 - **The rest of an editor's sidebar.** Files (with git status), Search
   (ripgrep), quick open (`Ctrl+Shift+O`), and a command palette
   (`Ctrl+Shift+P`) that also runs your tagged skills.

@@ -406,8 +406,10 @@ CreateResult createPullRequest(const QString& root, const QString& base, const Q
         return git.run(root, {"config", "--get", "branch." + *branch + '.' + key}, {}).out().trimmed();
     };
     const QString refs = QStringLiteral("refs/heads/");
-    QString remote = tracks ? branchConfig("remote") : QString();
-    const QString merge = tracks ? branchConfig("merge") : QString();
+    const QString configuredRemote = branchConfig("remote");
+    const QString configuredMerge = branchConfig("merge");
+    QString remote = tracks ? configuredRemote : QString();
+    const QString merge = tracks ? configuredMerge : QString();
     const QString tracked = merge.startsWith(refs) ? merge.mid(refs.size()) : QString();
     const bool own = !remote.isEmpty() && remote != "." && !tracked.isEmpty() && tracked != into;
     const QString head = own ? tracked : *branch;
@@ -415,7 +417,11 @@ CreateResult createPullRequest(const QString& root, const QString& base, const Q
     if (!own || (*upstream)->ahead > 0) {
         // Both ends named, so the user's push.default can't send it elsewhere.
         QStringList args{"push"};
-        if (!own) args << "-u";
+        // -u only when the branch doesn't already name origin's branch as its
+        // upstream (as after a prune removed the remote-tracking ref): git
+        // replaces .git/config on every -u, even with the same values, and a
+        // replaced file is no longer read-only in running sandboxes.
+        if (!own && !(configuredRemote == remote && configuredMerge == refs + head)) args << "-u";
         args << remote << "HEAD:" + refs + head;
         git::RunOptions push;
         push.timeoutMs = git::kUserOperationTimeoutMs;

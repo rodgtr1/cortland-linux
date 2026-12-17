@@ -7254,6 +7254,9 @@ private slots:
         QCOMPARE(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("published")).toString(), a);
         QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), a);
         QCOMPARE(creates(), 1);
+        // The branch follows origin's, as push -u would leave it.
+        QCOMPARE(QString::fromUtf8(rig.git({QStringLiteral("config"), QStringLiteral("--get"), QStringLiteral("branch.queue/qpina-a.merge")})).trimmed(),
+                 QStringLiteral("refs/heads/queue/qpina-a"));
         {
             const queue::Item it = *queue::loadItem(qdir, QStringLiteral("qpina"));
             QCOMPARE(it.prUrl, QStringLiteral("https://github.com/o/r/pull/21"));

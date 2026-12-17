@@ -1282,8 +1282,19 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         if (!push.ok)
                             return failWith(QStringLiteral("Couldn't push %1: %2")
                                                 .arg(branch, lastLine(push.err, QStringLiteral("git push failed"))));
-                        // As push -u would: the branch follows origin's.
-                        git(root, {QStringLiteral("branch"), QStringLiteral("--set-upstream-to=origin/") + branch, branch});
+                        // As push -u would: the branch follows origin's. Only
+                        // when it doesn't already: git replaces .git/config on
+                        // every --set-upstream-to, even with the same values,
+                        // and a replaced file is no longer read-only in running
+                        // sandboxes.
+                        const auto tracking = [&](const QString& key) {
+                            return git(root, {QStringLiteral("config"), QStringLiteral("--get"),
+                                              QStringLiteral("branch.%1.%2").arg(branch, key)})
+                                .out.trimmed();
+                        };
+                        if (tracking(QStringLiteral("remote")) != QLatin1String("origin") ||
+                            tracking(QStringLiteral("merge")) != QStringLiteral("refs/heads/") + branch)
+                            git(root, {QStringLiteral("branch"), QStringLiteral("--set-upstream-to=origin/") + branch, branch});
                     }
                     out[QStringLiteral("pushed")] = remote != commit;
                     confirmPublished(root, branch, commit, out);
