@@ -57,10 +57,13 @@ void DaemonServer::queueWatch(const QString& root) {
     if (!m_queueWatcher) {
         m_queueWatcher = new QFileSystemWatcher(this);
         auto changed = [this](const QString& path) {
-            // The item file or the folder: either way, its repository's queue.
+            // The item file, queue folder, or git refs: either way, its repository's queue.
             for (auto it = m_queues.begin(); it != m_queues.end(); ++it) {
                 const QString qdir = queue::queueDir(it.key());
-                if (path != qdir && !path.startsWith(qdir + QLatin1Char('/'))) continue;
+                const QString gdir = QDir(it.key()).filePath(QStringLiteral(".git"));
+                const bool inQueue = path == qdir || path.startsWith(qdir + QLatin1Char('/'));
+                const bool inGit = path == gdir || path.startsWith(gdir + QLatin1Char('/'));
+                if (!inQueue && !inGit) continue;
                 if (it->folderDebounce) it->folderDebounce->start();
                 return;
             }
@@ -89,6 +92,14 @@ void DaemonServer::queueWatch(const QString& root) {
     QStringList want{qdir};
     for (const QFileInfo& f : QDir(qdir).entryInfoList({QStringLiteral("*.md")}, QDir::Files))
         want << f.absoluteFilePath();
+    // Watch git refs so a manual `git merge` / `git push` / `git branch -d`
+    // in a terminal refreshes Ready-for-PR cards right away.
+    const QString gdir = QDir(root).filePath(QStringLiteral(".git"));
+    for (const QString& refPath : {gdir + QStringLiteral("/refs/heads"),
+                                   gdir + QStringLiteral("/refs/remotes/origin"),
+                                   gdir + QStringLiteral("/packed-refs")}) {
+        if (QFileInfo::exists(refPath)) want << refPath;
+    }
     const QStringList have = m_queueWatcher->files() + m_queueWatcher->directories();
     QStringList add;
     for (const QString& p : want)
