@@ -305,9 +305,15 @@ on the agent's row in the Agents panel:
   ("show me it works", "prove it"), the risky change alarm flagged it, or the agent
   asked for it. The agent can raise the level, never lower it.
 
+When an agent's pane closes (a lead accepting a worker often closes it seconds
+after), its proof stays at the bottom of the Agents panel, "Closed · proof
+kept", and still opens its card, until you dismiss it.
+
 A task's worker that changed files and reports without proof is asked once to
 send it; if it still doesn't, its row gets the line from its report and the
-checks, as a "Proof ready — no proof sent" card when Cortland called for one. Which files call for a card is set per repository in
+checks, as a "Proof ready — no proof sent" card when Cortland called for one.
+An agent working in its own pane is asked once too, when a turn changed
+interface files and sent no proof, and its row shows that card. Which files call for a card is set per repository in
 `.cortland/verify.toml`; `always` beats `never`, and `never = ["**"]` turns
 cards off for changed files and risky changes alike:
 

@@ -227,6 +227,8 @@ const QStringList& interfaceGlobs() {
         QStringLiteral("*.html"),     QStringLiteral("*.htm"),      QStringLiteral("*.css"),
         QStringLiteral("*.scss"),     QStringLiteral("*.tsx"),      QStringLiteral("*.jsx"),
         QStringLiteral("*.vue"),      QStringLiteral("*.svelte"),   QStringLiteral("*.qml"),
+        QStringLiteral("*.astro"),    QStringLiteral("*.mdx"),      QStringLiteral("*.sass"),
+        QStringLiteral("*.less"),
         // templates
         QStringLiteral("**/templates/**"), QStringLiteral("*.erb"), QStringLiteral("*.hbs"),
         QStringLiteral("*.handlebars"), QStringLiteral("*.mustache"), QStringLiteral("*.ejs"),

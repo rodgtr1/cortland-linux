@@ -1,6 +1,7 @@
 #include "daemonserver.h"
 #include "daemonqueue_p.h"
 #include "proof.h"
+#include "keptproof.h"
 
 #include "riskalarm.h"
 
@@ -343,10 +344,9 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     if (!s || !s->agent) return;
     const QString pid = s->paneId();
     const QString state = s->agent->stateName();
+    const QString previous = m_lastAgentEvent.value(pid).value(QStringLiteral("state")).toString();
     // A new turn: a plain pane's proof was for the one before.
-    if (m_paneProofs.contains(pid) &&
-        proof::startsTurn(m_lastAgentEvent.value(pid).value(QStringLiteral("state")).toString(), state,
-                          s->agent->hookAuthoritative())) {
+    if (m_paneProofs.contains(pid) && proof::startsTurn(previous, state, s->agent->hookAuthoritative())) {
         m_paneProofs.remove(pid);
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
                         {QStringLiteral("paneId"), pid},
@@ -362,6 +362,8 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     broadcastIpcEvent(ev);
     resolveStatusWaiters(sessionId, state, false);
 
+    // Before feedTurn, so the turn's snapshot is never older than its start.
+    followOwnTurn(s, previous, state);
     feedTurn(s);
     // A queue worker stopped at a prompt (or went back to work): its runner hears.
     if (!s->exited && isQueueLead(m_parentOf.value(pid)))
@@ -748,6 +750,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     }
     caps.append(QStringLiteral("headless_checks"));
     caps.append(QStringLiteral("risk_alarm"));
+    caps.append(QStringLiteral("kept_proofs"));
     if (!caps.isEmpty()) {
         ack[QStringLiteral("capabilities")] = caps;
     }
@@ -1115,6 +1118,13 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
     QJsonObject proofs;
     for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
     snap[QStringLiteral("proofs")] = proofs;
+    // What an agent's own pane changed in the turn it was asked about.
+    QJsonObject asks;
+    for (auto it = m_ownTurns.cbegin(); it != m_ownTurns.cend(); ++it)
+        if (!it->askedFor.isEmpty()) asks[it.key()] = QJsonArray::fromStringList(it->askedFor);
+    snap[QStringLiteral("proofAsks")] = asks;
+    // Finished proof of panes that have closed, until dismissed (keptproof.h).
+    snap[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
     return snap;
 }
 

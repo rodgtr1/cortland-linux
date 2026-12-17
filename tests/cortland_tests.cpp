@@ -74,6 +74,7 @@
 #include "agentmail.h"
 #include "taskboard.h"
 #include "proof.h"
+#include "keptproof.h"
 #include "proofcard.h"
 #include "sessionstore.h"
 #include "keymap.h"
@@ -2330,9 +2331,11 @@ private slots:
         const proof::Config none;
         for (const char* f : {"web/index.html", "a.css", "b.scss", "App.tsx", "c.jsx", "d.vue", "e.svelte",
                               "src/Main.qml", "app/views/templates/list.txt", "views/show.html.erb", "x.hbs",
-                              "site/_layouts/post.liquid", "t.jinja2"})
+                              "site/_layouts/post.liquid", "t.jinja2", "src/pages/index.astro", "docs/intro.mdx",
+                              "styles/main.sass", "theme/vars.less"})
             QVERIFY2(proof::cardFiles({f}, none) == QStringList{f}, f);
-        for (const char* f : {"README.md", "src/main.cpp", "tools/x.py", "docs/guide.md", "styles.cssx"})
+        for (const char* f : {"README.md", "src/main.cpp", "tools/x.py", "docs/guide.md", "styles.cssx", "notes.mdx.bak",
+                              "a.lessons", "CHANGELOG.md"})
             QVERIFY2(proof::cardFiles({f}, none).isEmpty(), f);
         QCOMPARE(proof::cardFiles({"README.md", "src/Main.qml", "a.cpp"}, none), QStringList{"src/Main.qml"});
 
@@ -2391,6 +2394,16 @@ private slots:
         ui.changed << "src/Main.qml";
         QCOMPARE(level(ui), Level::Card);
         QVERIFY(proof::decide(ui).why.join(" ").contains("src/Main.qml"));
+        // The newer page and style kinds count as interface; plain markdown doesn't.
+        for (const char* f : {"src/pages/index.astro", "docs/intro.mdx", "styles/main.sass", "theme/vars.less"}) {
+            proof::Signals s = docs;
+            s.changed << f;
+            QVERIFY2(level(s) == Level::Card, f);
+            QVERIFY2(proof::decide(s).why.join(" ").contains(f), f);
+        }
+        proof::Signals md;
+        md.changed = {"CHANGELOG.md", "docs/more/notes.md"};
+        QCOMPARE(level(md), Level::Line);
         proof::Signals always = docs;
         always.config.always = {"docs/**"};
         QCOMPARE(level(always), Level::Card);
@@ -2756,6 +2769,291 @@ private slots:
                                           {"agentState", QJsonObject{{"state", "done"}, {"changedAtMs", nowMs}}}});
         QVERIFY(rows().contains("plain"));
         QVERIFY(!rows()["plain"].contains("proofLevel"));
+    }
+
+    // A pane that isn't a worker, at the end of a turn that changed interface
+    // files: a card saying no proof came, whether the window saw the turn's
+    // files itself or cortlandd's `proof_asked` named them (as it does for a
+    // headless pane, and through the agent's answer to the ask). A turn that
+    // changed only other files and sent nothing shows nothing, and proof that
+    // comes makes it "Proof ready".
+    void ownPaneWithoutProofShowsTheCard() {
+        Automation automation;
+        QTemporaryDir repo;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QStringList turnFiles;
+        automation.setTurnFiles([&](const QString& paneId) { return paneId == "own" ? turnFiles : QStringList(); });
+        auto rows = [&] {
+            QHash<QString, QVariantMap> out;
+            for (const QVariant& v : automation.agentInbox()) out.insert(v.toMap().value("paneId").toString(), v.toMap());
+            return out;
+        };
+        auto state = [&](const char* s) {
+            automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "sido"}, {"paneId", "own"},
+                                              {"agentState", QJsonObject{{"state", s}, {"changedAtMs", nowMs}}}});
+        };
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "sido"}, {"paneId", "own"},
+                                          {"meta", QJsonObject{{"paneId", "own"}, {"headless", true}, {"cwd", repo.path()},
+                                                               {"repoRoot", repo.path()}}}});
+        state("done");
+        QVERIFY(rows().contains("own"));
+        QVERIFY(!rows()["own"].contains("proofLevel"));
+
+        // Only docs changed, nothing sent: nothing, as before.
+        turnFiles = {"README.md"};
+        QVERIFY(!rows()["own"].contains("proofLevel"));
+
+        // An interface file, from the window's own turn files.
+        turnFiles = {"README.md", "src/Main.qml"};
+        QHash<QString, QVariantMap> r = rows();
+        QCOMPARE(r["own"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(r["own"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
+        QCOMPARE(r["own"].value("proofText").toString(), QStringLiteral("Finished"));
+        QVERIFY2(r["own"].value("proofWhy").toString().contains("src/Main.qml"), qPrintable(r["own"].value("proofWhy").toString()));
+        QVERIFY(r["own"].value("proofAsked").toStringList().isEmpty());
+        // Not while it's still at work.
+        state("working");
+        QVERIFY(!rows()["own"].contains("proofLevel"));
+        state("done");
+
+        // The window knows of no files (a headless pane, or the agent's
+        // answer turn): cortlandd's proof_asked names them.
+        turnFiles.clear();
+        QVERIFY(!rows()["own"].contains("proofLevel"));
+        automation.applyDaemonStateEvent({{"kind", "proof_asked"}, {"paneId", "own"},
+                                          {"changed", QJsonArray{"src/Page.astro"}}});
+        r = rows();
+        QCOMPARE(r["own"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(r["own"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
+        QVERIFY(r["own"].value("proofWhy").toString().contains("src/Page.astro"));
+
+        // Proof comes: the card says so.
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Laid out the page", "parts": [{"asked": "page", "proof": "tst", "kind": "test"}]})",
+                             &p, nullptr));
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "own"}, {"proof", proof::toJson(p)}});
+        r = rows();
+        QCOMPARE(r["own"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(r["own"].value("proofTitle").toString(), QStringLiteral("Proof ready"));
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "own"}, {"proof", QJsonObject()}});
+
+        // The next turn clears the ask (an empty list).
+        automation.applyDaemonStateEvent({{"kind", "proof_asked"}, {"paneId", "own"}, {"changed", QJsonArray{}}});
+        QVERIFY(!rows()["own"].contains("proofLevel"));
+
+        // A window attaching later gets it in the snapshot.
+        const QJsonObject snap{
+            {"sessions", QJsonObject{{"sido", QJsonObject{{"paneId", "own"}, {"state", "done"}, {"changedAtMs", nowMs},
+                                                          {"headless", true},
+                                                          {"meta", QJsonObject{{"paneId", "own"}, {"cwd", repo.path()},
+                                                                               {"repoRoot", repo.path()}}}}}}},
+            {"tasks", QJsonArray{}},
+            {"parentOf", QJsonObject{}},
+            {"proofs", QJsonObject{}},
+            {"proofAsks", QJsonObject{{"own", QJsonArray{"src/Page.astro"}}}}};
+        automation.applyDaemonSnapshot(snap);
+        QCOMPARE(rows()["own"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
+
+        // The repository turns cards off: nothing without proof.
+        QVERIFY(QDir(repo.path()).mkpath(".cortland"));
+        QFile toml(repo.filePath(".cortland/verify.toml"));
+        QVERIFY(toml.open(QIODevice::WriteOnly));
+        toml.write("[proof]\nnever = [\"**\"]\n");
+        toml.close();
+        QVERIFY(!rows()["own"].contains("proofLevel"));
+
+        // Closed: its ask goes with it.
+        automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "sido"}, {"paneId", "own"}});
+        QVERIFY(!rows().contains("own"));
+    }
+
+    // Kept proof (keptproof.h): a delegated worker sends proof, its lead
+    // accepts it, the task is done and its pane closes, seconds after. Its
+    // inbox row goes with the pane, but a "kept" row stays at the inbox's end
+    // and opens the same proof card, until you dismiss it. With a cortlandd
+    // that keeps it, its list is what's shown and Dismiss goes to it; with
+    // none (or an older one), this window keeps its own. The queue's workers
+    // and reviewers leave nothing, and the list holds at most kMax.
+    void proofStaysReachableAfterItsWorkerCloses() {
+        QTemporaryDir repo;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
+                                   {"asked": "button on the left", "proof": "tst_main passes", "kind": "test"},
+                                   {"asked": "same colour", "proof": ""}]})",
+                             &p, nullptr));
+        taskboard::Task task;
+        task.id = "tkept";
+        task.title = "Move the button";
+        task.leadPane = "lead-pane";
+        task.request = "Move the button";
+        taskboard::Worker w{"tkept.1", "w-ui", "impl", "Move the button left", {}, "claude", "reported"};
+        w.changed = {"src/Main.qml"};
+        w.changedKnown = true;
+        w.proof = proof::toJson(p);
+        task.workers << w;
+        task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), taskboard::label(w), "lead", "report",
+                                     "Moved the button.\nMore."};
+        const QJsonObject session{{"paneId", "w-ui"}, {"state", "done"}, {"changedAtMs", nowMs - 1000}, {"headless", true},
+                                  {"meta", QJsonObject{{"paneId", "w-ui"}, {"cwd", repo.path()}, {"repoRoot", repo.path()},
+                                                       {"worktreeBranch", "feature"}, {"argv", QJsonArray{"claude"}},
+                                                       {"startedAtMs", nowMs - 60000}}}};
+        auto snapshot = [&](const QJsonArray& kept = {}) {
+            QJsonObject snap{{"sessions", QJsonObject{{"sid1", session}}},
+                             {"tasks", QJsonArray{taskboard::toJson(task)}},
+                             {"parentOf", QJsonObject{}}};
+            if (!kept.isEmpty()) snap["keptProofs"] = kept;
+            return snap;
+        };
+
+        for (const bool daemonKeeps : {true, false}) {
+            Automation automation;
+            QStringList dismissedThere;
+            automation.setKeptProofs([daemonKeeps] { return daemonKeeps; },
+                                     [&](const QString& id) { dismissedThere << id; });
+            auto rows = [&] {
+                QHash<QString, QVariantMap> out;
+                for (const QVariant& v : automation.agentInbox()) out.insert(v.toMap().value("paneId").toString(), v.toMap());
+                return out;
+            };
+            task.workers[0].status = "reported";
+            task.done = false;
+            automation.applyDaemonSnapshot(snapshot());
+            const QVariantMap open = rows().value("w-ui");
+            QCOMPARE(open.value("proofLevel").toString(), QStringLiteral("card"));
+
+            // Accepted, the task done, then its pane closes.
+            task.workers[0].status = "accepted";
+            automation.applyDaemonSnapshot(snapshot());
+            QCOMPARE(rows().value("w-ui").value("proofLevel").toString(), QStringLiteral("card"));
+            task.workers[0].status = "accepted, closed";
+            task.done = true;
+            automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "sid1"}, {"paneId", "w-ui"}});
+            QVERIFY(!rows().contains("w-ui"));
+            QString id;
+            if (daemonKeeps) {
+                // cortlandd keeps it (DaemonServer::keepProofOf) and tells
+                // every window: the window doesn't keep its own as well.
+                QCOMPARE(automation.keptProofs().size(), 0);
+                keptproof::Pane closed{"w-ui", {}, repo.path(), "feature", nowMs, {}, {}};
+                const QJsonObject entry = keptproof::fromWorker(task, task.workers[0], closed, {});
+                QVERIFY(!entry.isEmpty());
+                automation.applyDaemonStateEvent({{"kind", "kept_proofs"}, {"kept", QJsonArray{entry}}});
+                id = entry.value("id").toString();
+            } else {
+                QCOMPARE(automation.keptProofs().size(), 1);
+                id = automation.keptProofs().first().value("id").toString();
+            }
+            QVERIFY(id.startsWith("w-ui@"));
+            const QString keptPane = QStringLiteral("kept:") + id;
+            const QHash<QString, QVariantMap> r = rows();
+            QVERIFY2(r.contains(keptPane), qPrintable(QStringList(r.keys()).join(", ")));
+            const QVariantMap k = r.value(keptPane);
+            QVERIFY(k.value("kept").toBool());
+            QCOMPARE(k.value("keptId").toString(), id);
+            QCOMPARE(k.value("title").toString(), QStringLiteral("impl"));
+            QCOMPARE(k.value("worker").toString(), QStringLiteral("tkept.1"));
+            QCOMPARE(k.value("task").toString(), QStringLiteral("tkept · Move the button"));
+            QCOMPARE(k.value("branch").toString(), QStringLiteral("feature"));
+            QCOMPARE(k.value("bucketName").toString(), QStringLiteral("done"));
+            QVERIFY2(k.value("status").toString().startsWith(QStringLiteral("Closed · proof kept")),
+                     qPrintable(k.value("status").toString()));
+            // What it showed while its pane was open.
+            for (const char* key : {"proofLevel", "proofTitle", "proofText", "proofLine", "proofWhy", "proof", "proofRoot",
+                                    "proofAsked", "proofAskedFrom"})
+                QVERIFY2(k.value(key) == open.value(key), key);
+            QCOMPARE(k.value("proofTitle").toString(), QStringLiteral("Proof ready"));
+            QCOMPARE(automation.inboxNeedsYou(), 0);
+
+            // It opens the proof card, as it did while the pane was open.
+            ProofCard card;
+            card.setEnvironment({[&](const QString& pane) { return rows().value(pane); },
+                                 [](const QString&, const QVariantMap&) { return proofcard::Checks{"passed"}; },
+                                 [](const QString&, bool* linked, QString* branch) {
+                                     *linked = false;
+                                     branch->clear();
+                                 }});
+            card.show(keptPane);
+            QVERIFY(card.shown());
+            QVERIFY(!card.stale());
+            QVERIFY(card.closed());
+            QCOMPARE(card.keptId(), id);
+            QCOMPARE(card.summary(), QStringLiteral("Moved the button"));
+            QCOMPARE(card.parts().size(), 2);
+            QCOMPARE(card.agent(), QStringLiteral("impl"));
+            QCOMPARE(card.title(), QStringLiteral("Proof ready"));
+            // Nothing to send back to, or accept: its pane is gone.
+            QVERIFY(!card.canSendBack());
+            QVERIFY(!card.sendBack("fix it"));
+            QCOMPARE(card.mergeWayName(), QStringLiteral("none"));
+            // Other changes leave it be.
+            automation.applyDaemonSnapshot(snapshot(daemonKeeps ? keptproof::toJson(automation.keptProofs()) : QJsonArray{}));
+            card.refresh();
+            QVERIFY(rows().contains(keptPane));
+            QVERIFY(!card.stale());
+
+            // Until you dismiss it.
+            automation.dismissKeptProof(id);
+            QCOMPARE(dismissedThere, daemonKeeps ? QStringList{id} : QStringList{});
+            QVERIFY(!rows().contains(keptPane));
+            card.refresh();
+            QVERIFY(card.stale());
+            if (daemonKeeps) {
+                // cortlandd's word stands: its list after the dismissal.
+                automation.applyDaemonStateEvent({{"kind", "kept_proofs"}, {"kept", QJsonArray{}}});
+                QVERIFY(!rows().contains(keptPane));
+            }
+        }
+
+        // The queue's workers and reviewers: nothing kept, here or in cortlandd.
+        {
+            taskboard::Task queued = task;
+            queued.leadPane = "queue:" + repo.path();
+            queued.queueItem = "q9z8y";
+            queued.workers[0].role = "q9z8y";
+            keptproof::Pane closed{"w-ui", {}, repo.path(), {}, nowMs, {}, {}};
+            QVERIFY(keptproof::fromWorker(queued, queued.workers[0], closed, {}).isEmpty());
+            Automation automation;
+            automation.setKeptProofs([] { return false; }, {});
+            automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"sid1", session}}},
+                                            {"tasks", QJsonArray{taskboard::toJson(queued)}},
+                                            {"parentOf", QJsonObject{}}});
+            (void)automation.agentInbox();
+            automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "sid1"}, {"paneId", "w-ui"}});
+            QVERIFY(automation.keptProofs().isEmpty());
+        }
+        // A worker still at work, or one that sent nothing with no card
+        // called for: nothing to keep. A plain pane's proof is kept.
+        {
+            keptproof::Pane closed{"w-ui", {}, repo.path(), {}, nowMs, {}, {}};
+            taskboard::Task t = task;
+            t.workers[0].status = "working";
+            QVERIFY(keptproof::fromWorker(t, t.workers[0], closed, {}).isEmpty());
+            t.workers[0].status = "reported";
+            t.workers[0].proof = QJsonObject();
+            t.workers[0].changed = {"README.md"};
+            QVERIFY(keptproof::fromWorker(t, t.workers[0], closed, {}).isEmpty());
+            t.workers[0].changed = {"src/Main.qml"};  // a card all the same: "no proof sent"
+            QVERIFY(!keptproof::fromWorker(t, t.workers[0], closed, {}).isEmpty());
+            QVERIFY(keptproof::fromPane(QJsonObject(), closed).isEmpty());
+            QCOMPARE(keptproof::fromPane(proof::toJson(p), closed).value("paneId").toString(), QStringLiteral("w-ui"));
+        }
+        // At most kMax, newest first; one closed again replaces its entry.
+        {
+            QList<QJsonObject> list;
+            for (int i = 0; i < keptproof::kMax + 5; ++i)
+                QVERIFY(keptproof::add(&list, QJsonObject{{"id", QString::number(i)}}));
+            QCOMPARE(list.size(), keptproof::kMax);
+            QCOMPARE(list.first().value("id").toString(), QString::number(keptproof::kMax + 4));
+            QCOMPARE(list.last().value("id").toString(), QStringLiteral("5"));
+            QVERIFY(keptproof::add(&list, QJsonObject{{"id", "10"}, {"again", true}}));
+            QCOMPARE(list.size(), keptproof::kMax);
+            QVERIFY(list.first().value("again").toBool());
+            QVERIFY(!keptproof::add(&list, QJsonObject{}));
+            QCOMPARE(keptproof::fromJson(keptproof::toJson(list)), list);
+            QVERIFY(keptproof::dismiss(&list, "10"));
+            QVERIFY(!keptproof::dismiss(&list, "10"));
+        }
     }
 
     void proofCardVerdictAndChecklist() {

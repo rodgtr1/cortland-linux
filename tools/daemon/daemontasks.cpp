@@ -1,6 +1,7 @@
 #include "daemonserver.h"
 
 #include "proof.h"
+#include "keptproof.h"
 #include "turnsnapshots.h"
 
 #include "agentmail.h"
@@ -292,6 +293,7 @@ void DaemonServer::forgetPaneTaskState(const QString& paneId) {
     m_childEvents.remove(paneId);
     m_outbox.remove(paneId);  // mail held for a pane that is gone
     m_paneProofs.remove(paneId);
+    m_ownTurns.remove(paneId);
     for (const taskboard::Task& t : std::as_const(m_tasks)) {
         if (t.done && t.workerForPane(paneId)) scheduleTaskEviction(t.id);
     }
@@ -332,6 +334,121 @@ void DaemonServer::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
             }
             markTaskDirty(*t);
         });
+}
+
+bool DaemonServer::ownsItsProof(const QString& paneId) const {
+    // A task's worker answers through its task (lookAtWorkerFiles); the
+    // queue's workers, reviewers and leads aren't asked at all.
+    return !paneId.isEmpty() && !taskOfWorkerConst(paneId) && !isQueueLead(paneId) &&
+           !isQueueLead(m_parentOf.value(paneId));
+}
+
+void DaemonServer::followOwnTurn(const DaemonSession* s, const QString& previous, const QString& state) {
+    const QString paneId = s ? s->paneId() : QString();
+    if (!s || !s->agent || !ownsItsProof(paneId)) return;
+    if (proof::startsTurn(previous, state, s->agent->hookAuthoritative())) {
+        OwnTurn& turn = m_ownTurns[paneId];
+        if (turn.answering) {
+            // Its answer to the ask: the asked turn still stands, and isn't
+            // asked about again.
+            turn.answering = false;
+            return;
+        }
+        const bool hadAsk = !turn.askedFor.isEmpty();
+        turn = OwnTurn{};
+        turn.startedAtMs = QDateTime::currentMSecsSinceEpoch();
+        if (hadAsk) setOwnProofAsk(paneId, {});
+        return;
+    }
+    // A turn ends at its prompt, also straight from needs-input (a denied
+    // permission prompt); one that ends with its program isn't asked about.
+    if (state == QLatin1String("done") && (previous == QLatin1String("working") || previous == QLatin1String("ready")))
+        lookAtOwnTurn(paneId);
+}
+
+void DaemonServer::lookAtOwnTurn(const QString& paneId) {
+    const auto it = m_ownTurns.constFind(paneId);
+    if (it == m_ownTurns.cend() || it->asked || it->startedAtMs <= 0 || m_paneProofs.contains(paneId)) return;
+    const DaemonSession* s = findSessionByPaneId(paneId);
+    if (!s || s->exited) return;
+    QString root = s->repoRoot();
+    if (s->isSandboxed()) {
+        // As lookAtWorkerFiles: git runs out here only on a repository whose
+        // config the sandbox can't write, and only on its own workspace.
+        if (s->sandboxRoot().isEmpty() || !s->sandboxGitConfigProtected()) return;
+        root = s->sandboxRoot();
+    }
+    if (root.isEmpty()) return;
+    const qint64 started = it->startedAtMs;
+    using Files = git::Result<QStringList>;
+    inBackground(
+        this,
+        [root, paneId, started]() -> Files {
+            // What changed since the snapshot taken as this turn began.
+            const turns::SnapshotService service;
+            const auto own = service.list(root, paneId);
+            if (!own.ok()) return Files::failure(own.error);
+            const auto snapshot =
+                turns::currentTurnSnapshot(QDateTime::fromMSecsSinceEpoch(started, QTimeZone::UTC), *own);
+            if (!snapshot) return Files::success({});
+            const auto changes = service.changesSinceSnapshot(snapshot->commit, root);
+            if (!changes.ok()) return Files::failure(changes.error);
+            QStringList out;
+            for (const turns::Change& c : *changes) out << c.path;
+            out.sort();
+            out.removeDuplicates();
+            return Files::success(out);
+        },
+        [this, paneId, root, started](const Files& files) {
+            const auto it = m_ownTurns.find(paneId);
+            // Asked already, a newer turn, or proof sent meanwhile: nothing to ask.
+            if (it == m_ownTurns.end() || it->startedAtMs != started || it->asked) return;
+            if (!files.ok() || files->isEmpty() || m_paneProofs.contains(paneId) || !ownsItsProof(paneId)) return;
+            const DaemonSession* s = findSessionByPaneId(paneId);
+            if (!s || s->exited) return;
+            if (proof::cardFiles(*files, verify::proofConfig(root)).isEmpty()) return;
+            // Asked once, never twice; after that the inbox's card stands in.
+            it->asked = true;
+            it->answering = true;
+            setOwnProofAsk(paneId, *files);
+            deliverMail(paneId, agentmail::wrap(QString(), proof::askText(),
+                                                {{QStringLiteral("kind"), QStringLiteral("proof")}}));
+        });
+}
+
+void DaemonServer::setOwnProofAsk(const QString& paneId, const QStringList& changed) {
+    if (changed.isEmpty()) {
+        if (auto it = m_ownTurns.find(paneId); it != m_ownTurns.end()) it->askedFor.clear();
+    } else {
+        m_ownTurns[paneId].askedFor = changed;
+    }
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof_asked")},
+                    {QStringLiteral("paneId"), paneId},
+                    {QStringLiteral("changed"), QJsonArray::fromStringList(changed)}});
+}
+
+void DaemonServer::keepProofOf(const DaemonSession* s) {
+    const QString paneId = s ? s->paneId() : QString();
+    // Another session can still carry the pane id (a respawn after takeover).
+    if (paneId.isEmpty() || findSessionByPaneId(paneId)) return;
+    keptproof::Pane pane;
+    pane.paneId = paneId;
+    pane.name = s->name();
+    pane.root = !s->repoRoot().isEmpty() ? s->repoRoot() : s->meta.value(QStringLiteral("cwd")).toString();
+    pane.branch = s->meta.value(QStringLiteral("worktreeBranch")).toString();
+    pane.closedAtMs = QDateTime::currentMSecsSinceEpoch();
+    QJsonObject entry;
+    taskboard::Worker* w = nullptr;
+    if (const taskboard::Task* t = taskOfWorker(paneId, &w))
+        entry = keptproof::fromWorker(*t, *w, pane, pane.root.isEmpty() ? proof::Config{} : verify::proofConfig(pane.root));
+    else if (m_paneProofs.contains(paneId))
+        entry = keptproof::fromPane(m_paneProofs.value(paneId), pane);
+    if (keptproof::add(&m_keptProofs, entry)) pushKeptProofs();
+}
+
+void DaemonServer::pushKeptProofs() {
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("kept_proofs")},
+                    {QStringLiteral("kept"), keptproof::toJson(m_keptProofs)}});
 }
 
 QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
@@ -1173,6 +1290,21 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
                                      if (!c || c->closed()) return;
                                      c->reply(ok ? ipcOk({{QStringLiteral("url"), url}}) : ipcFail(error));
                                  });
+        return;
+    }
+
+    // Dismiss, from the Agents panel: a closed pane's kept proof goes
+    // (keptproof.h). The person's alone: not from an agent's pane.
+    if (action == QLatin1String("task_proof_dismiss")) {
+        if (conn->restricted() || !caller.isEmpty()) {
+            conn->reply(ipcFail(QStringLiteral("Only you can dismiss kept proof, from the Agents panel")));
+            return;
+        }
+        const QString id = r.value(QStringLiteral("id")).toString();
+        if (id.isEmpty()) return invalid();
+        const bool dismissed = keptproof::dismiss(&m_keptProofs, id);
+        if (dismissed) pushKeptProofs();
+        conn->reply(ipcOk({{QStringLiteral("dismissed"), dismissed}}));
         return;
     }
 
@@ -2208,6 +2340,17 @@ QJsonObject DaemonServer::serializeHandoffState() const {
     if (!m_focusedPaneId.isEmpty()) obj[QStringLiteral("focusedPaneId")] = m_focusedPaneId;
     if (!m_lastActiveWindowToken.isEmpty()) obj[QStringLiteral("lastActiveWindowToken")] = m_lastActiveWindowToken;
     if (!m_tabLayouts.isEmpty()) obj[QStringLiteral("tabLayouts")] = tabLayoutsJson();
+    // Proof from panes that aren't task workers (a worker's travels in `tasks`).
+    if (!m_paneProofs.isEmpty()) {
+        QJsonObject proofs;
+        for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
+        obj[QStringLiteral("paneProofs")] = proofs;
+    }
+    if (!m_keptProofs.isEmpty()) obj[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
+    QJsonObject asks;
+    for (auto it = m_ownTurns.cbegin(); it != m_ownTurns.cend(); ++it)
+        if (it->asked) asks[it.key()] = QJsonArray::fromStringList(it->askedFor);
+    if (!asks.isEmpty()) obj[QStringLiteral("proofAsks")] = asks;
     return obj;
 }
 
@@ -2250,6 +2393,38 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
             QList<QJsonObject> list;
             for (const QJsonValue& ev : it.value().toArray()) list << ev.toObject();
             if (!list.isEmpty()) m_childEvents.insert(it.key(), list);
+        }
+    }
+    if (!onlyIfEmpty && state.value(QStringLiteral("paneProofs")).isObject()) {
+        const QJsonObject proofs = state.value(QStringLiteral("paneProofs")).toObject();
+        for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it) {
+            if (it.key().isEmpty() || !it.value().isObject() || it.value().toObject().isEmpty()) continue;
+            // The old cortlandd's checks died with it: what was still running
+            // never finishes here.
+            proof::Proof p = proof::stored(it.value().toObject());
+            proof::abandonRuns(&p);
+            m_paneProofs.insert(it.key(), proof::toJson(p));
+        }
+    }
+    if (!onlyIfEmpty && state.value(QStringLiteral("proofAsks")).isObject()) {
+        // Asked before the takeover: not asked again about that turn.
+        const QJsonObject asks = state.value(QStringLiteral("proofAsks")).toObject();
+        for (auto it = asks.constBegin(); it != asks.constEnd(); ++it) {
+            if (it.key().isEmpty()) continue;
+            OwnTurn& turn = m_ownTurns[it.key()];
+            turn.asked = true;
+            for (const QJsonValue& v : it.value().toArray())
+                if (!v.toString().isEmpty()) turn.askedFor << v.toString();
+        }
+    }
+    if (!onlyIfEmpty && state.value(QStringLiteral("keptProofs")).isArray()) {
+        m_keptProofs = keptproof::fromJson(state.value(QStringLiteral("keptProofs")).toArray());
+        // Its commands died with the old cortlandd, as a pane's do above.
+        for (QJsonObject& e : m_keptProofs) {
+            proof::Proof p = proof::stored(e.value(QStringLiteral("proof")).toObject());
+            if (p.summary.isEmpty()) continue;
+            proof::abandonRuns(&p);
+            e[QStringLiteral("proof")] = proof::toJson(p);
         }
     }
     if (!onlyIfEmpty && state.value(QStringLiteral("outbox")).isObject()) {

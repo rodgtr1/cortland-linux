@@ -1235,6 +1235,14 @@ int main(int argc, char* argv[]) {
         [](const QJsonObject& request) { controlRequestNow(Automation::socketPath(), request); },
         [](const QUrl& url) { QDesktopServices::openUrl(url); },
     });
+    // Finished proof whose pane closed (keptproof.h): cortlandd keeps it for
+    // every window; Dismiss goes to it.
+    automation.setKeptProofs(
+        [&daemonControl] { return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("kept_proofs")); },
+        [&automation](const QString& id) {
+            controlRequest(Automation::socketPath(), {{"action", "task_proof_dismiss"}, {"id", id}}, &automation,
+                           [](bool, const QJsonObject&, const QString&) {});
+        });
     // Try it's site doesn't outlive the window.
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &proofCard, &ProofCard::stopTryNow);
     QObject::connect(&automation, &Automation::agentRowsChanged, &proofCard, &ProofCard::refresh);

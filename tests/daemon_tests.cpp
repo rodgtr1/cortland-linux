@@ -41,6 +41,7 @@
 #include "daemoncontrolclient.h"
 #include "daemonprotocol.h"
 #include "proof.h"
+#include "keptproof.h"
 #include "proofsite.h"
 #include <QScopeGuard>
 #include <QStandardPaths>
@@ -18861,6 +18862,253 @@ private slots:
         rig.report("busy");
         QTRY_VERIFY_WITH_TIMEOUT((seen = proofs(), !seen.contains(QStringLiteral("attach")) && !seen.contains(rig.leadPane)),
                                  5000);
+    }
+
+    // An agent working in its own pane (not a task's worker, nor the
+    // queue's): a turn that changed an interface file and sent no proof is
+    // asked once, never twice. The asked turn's files are in the snapshot's
+    // proofAsks (what the inbox's "Proof ready — no proof sent" card goes by)
+    // through the agent's answer, and the next turn clears them. A turn that
+    // changed no interface file isn't asked, nor one that sent proof.
+    void ownPaneIsAskedOnceForInterfaceChanges() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("own.sh"), "stty -echo\n" + serve + "serve ../own &\n" + playedAgent("../inbox.log").toUtf8() + "\n");
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Laid out the page", "parts": [{"asked": "page", "proof": "looked", "kind": "test"}]})");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        QVERIFY(rig.spawn({{QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("../own.sh")}}}));
+        const QString own = rig.pane;  // no task's worker: the pane's own work
+
+        auto proofMails = [&] { return int(rig.read(QStringLiteral("inbox.log")).count("kind=\"proof\"")); };
+        auto asks = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonObject{{QStringLiteral("attach"), false}};
+            return window.snapshot().value(QStringLiteral("proofAsks")).toObject();
+        };
+        auto turn = [&](const std::function<void()>& work) {
+            const int before = rig.snapshots();
+            rig.report("busy");
+            if (!QTest::qWaitFor([&] { return rig.snapshots() > before; }, 10000)) return false;
+            work();
+            rig.report("done");
+            return true;
+        };
+
+        // Docs only: not asked.
+        QVERIFY(turn([&] { rig.write(QStringLiteral("repo/README.md"), "docs\n"); }));
+        QTest::qWait(1500);
+        QCOMPARE(proofMails(), 0);
+        QVERIFY(!asks().contains(own));
+
+        // An interface file, no proof: asked once, for that turn's files.
+        QVERIFY(turn([&] { rig.write(QStringLiteral("repo/src/Page.astro"), "<main/>\n"); }));
+        QTRY_COMPARE_WITH_TIMEOUT(proofMails(), 1, 10000);
+        QVERIFY(rig.read(QStringLiteral("inbox.log")).contains("cortland-ctl proof"));
+        // The played agent leaves it in its box, which would hold the next mail.
+        QVERIFY(rig.clearUntaken(1));
+        QJsonObject seen = asks();
+        QCOMPARE(seen.value(own).toArray(), QJsonArray{QStringLiteral("src/Page.astro")});
+        // What the inbox makes of it with no proof: the card, saying none came.
+        proof::Signals sig;
+        for (const QJsonValue& v : seen.value(own).toArray()) sig.changed << v.toString();
+        sig.config = verify::proofConfig(rig.repo);
+        const proof::Decision d = proof::decide(sig);
+        QCOMPARE(d.level, proof::Level::Card);
+        QVERIFY2(d.why.join(QLatin1Char(';')).contains(QStringLiteral("src/Page.astro")), qPrintable(d.why.join(';')));
+        QCOMPARE(proof::cardTitle(false), QStringLiteral("Proof ready — no proof sent"));
+
+        // Its answer (the mail's turn) sends none and changes another
+        // interface file: never asked twice, and the asked turn still stands.
+        QVERIFY(turn([&] { rig.write(QStringLiteral("repo/src/Other.qml"), "Item {}\n"); }));
+        QTest::qWait(1500);
+        QCOMPARE(proofMails(), 1);
+        QCOMPARE(asks().value(own).toArray(), QJsonArray{QStringLiteral("src/Page.astro")});
+
+        // The next turn starts afresh: the ask is cleared. This one sends
+        // proof, so it isn't asked.
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT((seen = asks(), !seen.contains(QStringLiteral("attach")) && !seen.contains(own)), 5000);
+        rig.report("done");
+        QVERIFY(turn([&] {
+            rig.write(QStringLiteral("repo/src/Third.qml"), "Item {}\n");
+            const QByteArray sent = tell(rig, "own", ctl + QStringLiteral(" proof < ../proof.json"));
+            QVERIFY2(sent.startsWith("Proof saved."), sent.constData());
+        }));
+        QTest::qWait(1500);
+        QCOMPARE(proofMails(), 1);
+        QVERIFY(!asks().contains(own));
+
+        // And a later turn that changes an interface file again is asked, once.
+        QVERIFY(turn([&] { rig.write(QStringLiteral("repo/src/Fourth.qml"), "Item {}\n"); }));
+        QTRY_COMPARE_WITH_TIMEOUT(proofMails(), 2, 10000);
+        QTest::qWait(1000);
+        QCOMPARE(proofMails(), 2);
+    }
+
+    // A standalone pane's proof (not a task worker's: that travels with its
+    // task) is handed over on --takeover: a window that attaches to the new
+    // cortlandd still gets it, and a check the old one had running shows as
+    // not run, never as running forever.
+    void paneProofSurvivesTakeover() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"), "[proof]\ncommand_timeout = 60\n");
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        {
+            DaemonPty lead;
+            lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+            QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("../lead.sh")}, rig.repo,
+                               {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl}, 80, 24, 0, 0));
+        }
+        auto proofs = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonObject{{QStringLiteral("attach"), false}};
+            return window.snapshot().value(QStringLiteral("proofs")).toObject();
+        };
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Kept across an upgrade", "parts": [{"asked": "button left", "proof": "tst passes", "kind": "test"},)"
+                  R"( {"asked": "still going", "kind": "command", "run": "sleep 30"}]})");
+        rig.pane = rig.leadPane;
+        rig.report("busy");
+        const QByteArray sent = tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json"));
+        QVERIFY2(sent.startsWith("Proof saved."), sent.constData());
+        QJsonObject seen = proofs();
+        QCOMPARE(seen.value(rig.leadPane).toObject().value(QStringLiteral("summary")).toString(),
+                 QStringLiteral("Kept across an upgrade"));
+        QVERIFY(proof::pending(proof::stored(seen.value(rig.leadPane).toObject()).parts.value(1)));
+
+        QVERIFY(takeOver(rig));
+        seen = proofs();
+        QVERIFY2(!seen.contains(QStringLiteral("attach")), "no window could attach after the takeover");
+        const proof::Proof kept = proof::stored(seen.value(rig.leadPane).toObject());
+        QCOMPARE(kept.summary, QStringLiteral("Kept across an upgrade"));
+        QCOMPARE(kept.parts.size(), 2);
+        QCOMPARE(kept.parts[0].asked, QStringLiteral("button left"));
+        // The old cortlandd's sleep died with it: not run, not still running.
+        QVERIFY(!proof::pending(kept.parts[1]));
+        QCOMPARE(kept.parts[1].ran.state, QStringLiteral("error"));
+
+        // The next turn still clears it, as before the takeover.
+        rig.report("done");
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT((seen = proofs(), !seen.contains(QStringLiteral("attach")) && !seen.contains(rig.leadPane)),
+                                 5000);
+    }
+
+    // Kept proof (keptproof.h), start to finish in cortlandd: a worker sends
+    // proof and reports, its lead accepts it and closes its pane, and the
+    // proof is still there for a window (its snapshot's keptProofs), through
+    // the task being done and a takeover, until you dismiss it. A worker that
+    // sent none and changed no interface file leaves nothing.
+    void keptProofOutlivesItsWorkersPane() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        auto kept = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonArray{QStringLiteral("no attach")};
+            return window.snapshot().value(QStringLiteral("keptProofs")).toArray();
+        };
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Moved the button", "parts": [{"asked": "button left", "proof": "tst passes", "kind": "test"}]})");
+
+        // w1 changes an interface file, sends proof and reports.
+        rig.pane = w[0];
+        int before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/Main.qml"), "Item {}\n");
+        QVERIFY(tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved with task"));
+        tell(rig, "w1", ctl + QStringLiteral(" report 'Moved it'"));
+        rig.report("done");
+        // w2 changes docs only and reports with no proof.
+        rig.pane = w[1];
+        before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/README.md"), "docs\n");
+        tell(rig, "w2", ctl + QStringLiteral(" report 'Wrote the docs'"));
+        rig.report("done");
+        // Once Cortland has looked at what each changed (the task file says).
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        const auto changedKnown = [&](int i) {
+            const QByteArray md = rig.read(file);
+            const int at = md.indexOf("<!-- cortland-task:");
+            if (at < 0) return false;
+            const int end = md.indexOf(" -->", at);
+            const QByteArray raw = md.mid(at + 19, end - at - 19).replace("--\\u003e", "-->");
+            return QJsonDocument::fromJson(raw).object().value(QStringLiteral("workers")).toArray().at(i).toObject()
+                .contains(QStringLiteral("changed"));
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(changedKnown(0) && changedKnown(1), 10000);
+        QCOMPARE(kept(), QJsonArray());
+
+        // The lead accepts w1 and closes both panes, seconds after.
+        for (const QString& pane : {w[0], w[1]}) {
+            const QJsonObject accepted =
+                rig.ipc({{QStringLiteral("action"), QStringLiteral("task_accept")}, {QStringLiteral("pane_id"), pane}});
+            QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(), QJsonDocument(accepted).toJson().constData());
+            const QJsonObject closed = rig.ipc({{QStringLiteral("action"), QStringLiteral("task_close")},
+                                                {QStringLiteral("pane_id"), pane}, {QStringLiteral("force"), true}});
+            QVERIFY2(closed.value(QStringLiteral("ok")).toBool(), QJsonDocument(closed).toJson().constData());
+        }
+        QJsonArray seen;
+        QTRY_COMPARE_WITH_TIMEOUT((seen = kept()).size(), 1, 10000);
+        QJsonObject e = seen.first().toObject();
+        QCOMPARE(e.value(QStringLiteral("paneId")).toString(), w[0]);
+        QCOMPARE(e.value(QStringLiteral("worker")).toString(), task + QStringLiteral(".1"));
+        QCOMPARE(e.value(QStringLiteral("task")).toString(), task);
+        QCOMPARE(e.value(QStringLiteral("role")).toString(), QStringLiteral("w1"));
+        QCOMPARE(e.value(QStringLiteral("report")).toString(), QStringLiteral("Moved it"));
+        QVERIFY(e.value(QStringLiteral("changed")).toArray().contains(QStringLiteral("Main.qml")));
+        QCOMPARE(QDir(e.value(QStringLiteral("root")).toString()).canonicalPath(), QDir(rig.repo).canonicalPath());
+        proof::Proof p = proof::stored(e.value(QStringLiteral("proof")).toObject());
+        QCOMPARE(p.summary, QStringLiteral("Moved the button"));
+        QCOMPARE(p.parts.size(), 1);
+        // What its row and card are decided from: a card, as while it was open.
+        keptproof::Facts f = keptproof::facts(e);
+        QCOMPARE(proof::decide(f.sig).level, proof::Level::Card);
+
+        // The task is done: still there.
+        rig.ipc({{QStringLiteral("action"), QStringLiteral("task_done")}, {QStringLiteral("task"), task},
+                 {QStringLiteral("force"), true}});
+        QCOMPARE(kept().size(), 1);
+        // A takeover hands it on.
+        QVERIFY(takeOver(rig));
+        QTRY_COMPARE_WITH_TIMEOUT(kept().size(), 1, 5000);
+        const QString id = kept().first().toObject().value(QStringLiteral("id")).toString();
+        QCOMPARE(id, e.value(QStringLiteral("id")).toString());
+
+        // You dismiss it.
+        const QJsonObject dismissed =
+            rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_dismiss")}, {QStringLiteral("id"), id}});
+        QVERIFY2(dismissed.value(QStringLiteral("result")).toObject().value(QStringLiteral("dismissed")).toBool(),
+                 QJsonDocument(dismissed).toJson().constData());
+        QCOMPARE(kept(), QJsonArray());
+        // Again: nothing left to dismiss.
+        QVERIFY(!rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_dismiss")}, {QStringLiteral("id"), id}})
+                     .value(QStringLiteral("result")).toObject().value(QStringLiteral("dismissed")).toBool());
     }
 
     // What a lead reads before it accepts (protocol, "Proof for the lead"):

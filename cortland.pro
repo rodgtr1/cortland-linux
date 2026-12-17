@@ -51,6 +51,7 @@ HEADERS += \
     src/riskcenter.h \
     src/riskscan.h \
     src/proof.h \
+    src/keptproof.h \
     src/proofsite.h \
     src/proofcard.h \
     src/verify.h \
@@ -148,6 +149,7 @@ SOURCES += \
     src/riskcenter.cpp \
     src/riskscan.cpp \
     src/proof.cpp \
+    src/keptproof.cpp \
     src/proofsite.cpp \
     src/proofcard.cpp \
     src/verify.cpp \

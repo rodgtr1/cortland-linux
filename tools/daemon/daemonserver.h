@@ -389,6 +389,10 @@ private:
     void evictTaskIfFinished(const QString& taskId);
     // A pane is gone for good: forget it in parentOf and its child events.
     void forgetPaneTaskState(const QString& paneId);
+    // Keeps the finished proof of `s`, closing (keptproof.h), and tells the
+    // windows.
+    void keepProofOf(const DaemonSession* s);
+    void pushKeptProofs();
     // Done tasks evicted from m_tasks (newest last, at most
     // kMaxEvictedTasks), so asking about one says it is done, not missing.
     struct EvictedTask {
@@ -498,6 +502,13 @@ private:
     // them on it, and, with `mayAsk`, asks it once for proof when it changed
     // some and sent none.
     void lookAtWorkerFiles(const QString& paneId, bool mayAsk);
+    // The same for an agent's own pane (not a task's worker, nor the queue's):
+    // follows its turns from onSessionAgentStateChanged, and once a turn that
+    // changed interface files ends with no proof sent, asks it once.
+    void followOwnTurn(const DaemonSession* s, const QString& previous, const QString& state);
+    void lookAtOwnTurn(const QString& paneId);
+    void setOwnProofAsk(const QString& paneId, const QStringList& changed);
+    bool ownsItsProof(const QString& paneId) const;
     void handleWorktree(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
                         const DaemonSession* callerSession);
     void handlePaneRead(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
@@ -1283,6 +1294,20 @@ private:
     // The last proof each pane that isn't a task's worker sent (proof::toJson);
     // windows get it as a `proof` state event.
     QHash<QString, QJsonObject> m_paneProofs;
+    // An agent's own pane, turn by turn (followOwnTurn): when its turn began,
+    // and whether Cortland asked it for proof. The asked turn's files stay
+    // through the agent's answer (its next turn) and go with the turn after;
+    // windows get them as a `proof_asked` state event, for the inbox's card.
+    struct OwnTurn {
+        qint64 startedAtMs = 0;
+        bool asked = false;
+        bool answering = false;  // the next turn is its answer to the ask
+        QStringList askedFor;    // the asked turn's changed files
+    };
+    QHash<QString, OwnTurn> m_ownTurns;
+    // Finished proof whose pane has closed, newest first, until the person
+    // dismisses it (keptproof.h); windows get it as `kept_proofs`.
+    QList<QJsonObject> m_keptProofs;
     // One message on its way into a pane: typed only while its agent sits at
     // its prompt with an empty input box, then Enter, then confirmed by the
     // agent starting its turn (docs/protocol.md, "Agent mail").
