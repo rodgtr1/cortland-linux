@@ -5430,6 +5430,28 @@ private slots:
             QCOMPARE(Repo::gitIn(origin.path, {"rev-parse", fix}), Repo::gitIn(wt, {"rev-parse", "HEAD"}));
             QCOMPARE(Repo::gitIn(origin.path, {"rev-parse", "main"}), mainBefore);
         }
+        // Already set to track origin's branch of its name, but with the
+        // remote-tracking ref gone (a prune): pushed there, and .git/config is
+        // left as it is, not replaced (a replaced file is no longer read-only
+        // in a running sandbox).
+        {
+            const QString fix = QStringLiteral("fix-matching");
+            Repo::gitIn(wt, {"checkout", "-q", fix});
+            Repo::gitIn(wt, {"update-ref", "-d", "refs/remotes/origin/" + fix});
+            Repo::gitIn(wt, {"commit", "-q", "--allow-empty", "-m", "after prune"});
+            QString common = Repo::gitIn(wt, {"rev-parse", "--git-common-dir"}).trimmed();
+            if (QDir::isRelativePath(common)) common = QDir(wt).filePath(common);
+            const QString config = QDir(common).filePath("config");
+            struct stat st {};
+            QCOMPARE(::stat(QFile::encodeName(config).constData(), &st), 0);
+            const ino_t ino = st.st_ino;
+            const auto made = gh::createPullRequest(wt, "main", "T", "B", false);
+            QVERIFY2(made.error.isEmpty(), qPrintable(made.error));
+            QCOMPARE(Repo::gitIn(origin.path, {"rev-parse", fix}), Repo::gitIn(wt, {"rev-parse", "HEAD"}));
+            QCOMPARE(::stat(QFile::encodeName(config).constData(), &st), 0);
+            QCOMPARE(st.st_ino, ino);
+            QCOMPARE(Repo::gitIn(wt, {"config", "--get", "branch." + fix + ".merge"}).trimmed(), "refs/heads/" + fix);
+        }
         // From the base itself: refused, with nothing pushed.
         Repo::gitIn(repo.path, {"commit", "-q", "--allow-empty", "-m", "on main"});
         const QString originMain = Repo::gitIn(origin.path, {"rev-parse", "main"});
