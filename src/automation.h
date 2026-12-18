@@ -313,7 +313,7 @@ private:
     // a live wait_children's reply (true), or typed into the lead's pane.
     bool tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
                   const QString& taskId, QJsonObject event);
-    QJsonObject childEvent(const QString& childId, QJsonObject event);
+    QJsonObject buildChildEvent(const QString& childId, QJsonObject event);
     IpcConnection* takeChildWaiter(const QString& lead);
     void keepChildEvent(const QString& lead, const QJsonObject& event);
     QList<QJsonObject> takeChildEvents(const QString& lead);

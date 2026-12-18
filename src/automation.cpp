@@ -1440,7 +1440,7 @@ void Automation::flushOutbox(const QString& paneId) {
     });
 }
 
-QJsonObject Automation::childEvent(const QString& childId, QJsonObject event) {
+QJsonObject Automation::buildChildEvent(const QString& childId, QJsonObject event) {
     event["pane_id"] = childId;
     event["name"] = senderLabel(childId);
     taskboard::Worker* worker = nullptr;
@@ -1478,7 +1478,7 @@ void Automation::keepChildEvent(const QString& lead, const QJsonObject& event) {
 void Automation::workerEvent(const QString& childId, QJsonObject event) {
     const QString lead = m_parentOf.value(childId);
     if (lead.isEmpty()) return;
-    event = childEvent(childId, event);
+    event = buildChildEvent(childId, event);
     QList<IpcConnection*> waiting;
     while (IpcConnection* c = takeChildWaiter(lead)) waiting << c;
     if (waiting.isEmpty()) return keepChildEvent(lead, event);
@@ -1491,7 +1491,7 @@ bool Automation::tellLead(const QString& childId, const QString& lead, const QSt
                           const QString& taskId, QJsonObject event) {
     if (lead.isEmpty()) return false;
     const QString type = event.value("type").toString();
-    event = childEvent(childId, event);
+    event = buildChildEvent(childId, event);
     event["from"] = from;
     event["text"] = agentmail::clean(text);
     if (!taskId.isEmpty()) event["task"] = taskId;
