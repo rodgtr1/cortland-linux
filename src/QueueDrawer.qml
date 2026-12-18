@@ -652,6 +652,11 @@ Rectangle {
                     label: qsTr("Review"); value: drawer.it.review || ""; mono: false
                 }
                 Field {
+                    objectName: "queueDrawerWeakenedAllowed"
+                    visible: !!drawer.it.weakened_tests
+                    label: qsTr("Allows"); value: qsTr("weakened tests: an agent may accept them"); mono: false
+                }
+                Field {
                     objectName: "queueDrawerSandbox"
                     visible: drawer.it.sandbox === false || (drawer.it.sandbox_allow || []).length > 0
                     label: qsTr("Sandbox")
@@ -691,6 +696,13 @@ Rectangle {
                            ? qsTr("uncommitted, so not on the branch: %1").arg(drawer.it.uncommitted.join(", "))
                            : qsTr("Cortland %1").arg(drawer.it.commit_note)
                     mono: false
+                }
+                // Deleted, skipped or thinned out tests in its change, or why
+                // they couldn't be looked for (docs/queue.md, "Weakened tests").
+                Field {
+                    objectName: "queueDrawerWeakened"
+                    visible: !!drawer.it.weakened_text
+                    label: qsTr("Tests"); value: drawer.it.weakened_text || ""; mono: false
                 }
                 Field {
                     visible: !!drawer.it.worktree_note

@@ -832,7 +832,8 @@ paths, names, keys or logs, and nothing is sent anywhere.
   configured checks and can request an independent review. By default,
   you decide whether to accept each item. With `review: accept`, the
   reviewer can accept work automatically, including in **Agent signs off**
-  and **Overnight** plans. Acceptance can unblock the next phase. Pushing
+  and **Overnight** plans. Work that deletes, skips or thins out tests still
+  comes to you, unless you allow it (`weakened_tests: allow`). Acceptance can unblock the next phase. Pushing
   and merging still require your explicit action.
 
   The work queue is on by default. To hide it, uncheck Preferences → Agents →

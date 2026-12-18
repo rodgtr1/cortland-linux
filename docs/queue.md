@@ -44,6 +44,7 @@ timeout: 2h             # phase 4
 budget_usd: 10          # phase 4
 review_by: claude --model sonnet   # optional: who reviews it (The reviewer)
 review: suggest         # optional: suggest | send_back | accept | off
+weakened_tests: allow   # optional: an agent may accept weakened tests (Weakened tests)
 lead: none              # optional: who answers its worker's questions (The lead)
 ---
 <the spec, verbatim: what to build, files it may touch, what not to touch,
@@ -77,13 +78,13 @@ All four ways end up as the same file. Every new item is a **draft**, except
    runs once you do: from an agent's pane (sandboxed, a task's worker or
    reviewer, or running an agent), `queue add` leaves out `worker:` and
    `--worker`, `review_by:`, `review: accept` and `review: off` (`suggest`
-   and `send_back` stay), `sandbox: false` and `sandbox_allow:`, and every
+   and `send_back` stay), `weakened_tests:`, `sandbox: false` and `sandbox_allow:`, and every
    field Cortland sets as an item runs (`task`, `branch`, `worktree`,
    `verdict`, `fixes`, `fix_of`, …), for each phase of a stack plan too. The
    item runs sandboxed with `[queue]`'s worker and reviewer, and the reply's
    `note` says what was left out. Items you add (the terminal, the panel, a
    dropped file) keep them all; the drawer shows an item's own `sandbox`,
-   `sandbox_allow`, `review_by` and `review` when it sets them, so Mark ready
+   `sandbox_allow`, `review_by`, `review` and `weakened_tests` when it sets them, so Mark ready
    isn't blind to them.
 4. **By hand:** drop any `.md` into `.cortland/queue/`. Cortland watches the
    folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
@@ -93,7 +94,8 @@ All four ways end up as the same file. Every new item is a **draft**, except
    **Trust.** `.cortland/queue/` isn't gitignored, so an item file can arrive
    with a clone, a pull or a checked-out branch, or be written straight to
    disk. Front matter that widens what runs (`sandbox: false`,
-   `sandbox_allow`, `worker`, `review_by`, or `review: accept` / `off`) runs
+   `sandbox_allow`, `worker`, `review_by`, `review: accept` / `off`, or
+   `weakened_tests: allow`) runs
    only as you approved it. Marking it ready, adding it ready yourself
    (`queue add --ready`, or Add on a proposal), Allow and Retry record your
    approval of those fields as they are then, per repository and item (a hash
@@ -1580,12 +1582,37 @@ reviewer can't start, the item is yours as soon as its checks pass.
   - `send_back`: a send back goes to the worker by itself (from the
     reviewer, logged as feedback) up to `[queue] max_review_rounds` reviews
     (default 2); the next one is yours. Accepting stays yours.
-  - `accept`: also accepts on `accept` and `follow_ups`. Accept never
+  - `accept`: also accepts on `accept` and `follow_ups`, unless the change
+    weakens tests (below). Accept never
     merges: it lets the next phase start, so a stack can run overnight.
   - `off`: no reviewer.
   `needs_you` is always yours, with a desktop notification ("is yours to
   review"). A reviewer stopped at a prompt in its pane notifies too ("'s
   reviewer waits at a prompt"), but the item stays its until the verdict.
+- **Weakened tests:** as a report goes to review, Cortland scans the item's
+  whole change, from its pinned base (`base_commit`) to the branch's commit,
+  with the Agents panel's rules for weakened tests and no others
+  (src/riskscan.h: a test file deleted, a test skipped, only some tests run,
+  fewer assertions; tests moved to another file don't count). What it finds
+  goes in the reviewer's brief with file and line, and on the card, the
+  review box and the drawer, whatever `review:` is. While there's any, an
+  agent's `accept` or `follow_ups` doesn't accept the item: it's yours
+  (`needs_you`), its text starting "It weakens tests, so its verdict
+  (approved) isn't acted on.", then the sign-off and the findings (follow-ups
+  stay drafts). The same when the scan couldn't finish: the base or the
+  change can't be read, it's too big, git shows no lines of a code file
+  (binary), or the commit reviewed isn't the one scanned. `send_back` and
+  your own Accept work as ever. Each report (and each recheck) is scanned
+  afresh, so a finding that's fixed no longer holds it. A spec whose work is
+  to remove or thin out tests says `weakened_tests: allow` (per item, per
+  phase, or for a whole plan): the findings still show, and an agent may
+  accept them. It's yours to set, like `review: accept`: an agent's `queue
+  add` or proposal leaves it out and says so, and it counts only as you
+  approved it (Trust). A Fix conflicts item merges its target in, so weakened
+  tests that came with the target hold it too. `after_mode: checks` is
+  unchanged: the next phase starts once checks pass, before any accept.
+  Kept on the item: `weakened_scanned` (the commit), `weakened_found`,
+  `weakened_note` (why not all of it was scanned).
 - **Read-only, checked:** its sandbox is the item's worktree, which it could
   write to, so as the review starts Cortland records the branch's commit
   (`review_head`) and the worktree's state (`review_tree`: `clean`, or a
@@ -2158,8 +2185,11 @@ logged by `cortlandd` with the ids it removed.
      base and pass after the report, with the test file unchanged by the
      worker. Plus a "test first" stack template (write the failing test,
      you accept it, then make it pass).
-   - Tests not weakened: deleted or changed existing tests, or new skips,
-     block the item unless its spec allows it.
+   - Tests not weakened: done in part (The reviewer, "Weakened tests").
+     Deleted or skipped tests and fewer assertions keep an agent from
+     accepting the item unless its spec allows it (`weakened_tests: allow`);
+     they come to you. Not done: an existing test changed without losing
+     assertions, and protected paths.
    - "Find work" items whose output is draft items (from TO-CHECK.md, from
      running the dev build, from failing CI).
    - Show how long checks take, per item and per queue.

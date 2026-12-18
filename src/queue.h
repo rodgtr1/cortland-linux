@@ -134,6 +134,15 @@ struct Item {
     // stack plan's front matter): who reviews and how far its verdict goes.
     QString reviewBy;  // review_by: the reviewer's command
     QString review;    // review: suggest | send_back | accept | off
+    // weakened_tests: "allow", or empty: an agent's accept is held for you
+    // while the change weakens tests (docs/queue.md, "Weakened tests").
+    QString weakenedTests;
+    // Added by Cortland as a report goes to review: the commit it scanned for
+    // weakened tests, what it found ("; " between them), and why it couldn't
+    // scan all of it. Cleared when the review is over.
+    QString weakenedScanned;  // weakened_scanned
+    QString weakenedFound;    // weakened_found
+    QString weakenedNote;     // weakened_note
     // Added by Cortland: the review of this run.
     QString reviewer;       // the reviewer's worker id ("tk3f9.2")
     QString reviewModel;    // review_model: its model as the sign-off names it ("opus", "gemini-4-neon-medium")
@@ -289,8 +298,8 @@ QString renderStack(const Stack& stack);
 // titled by its heading, each after the one before. The first phase is after
 // whatever the plan's own `after` names. The plan's other fields (worker,
 // after_mode, done_when, state, …) are every phase's defaults; a phase
-// overrides worker, done_when, after_mode, paths, timeout, budget_usd or
-// sandbox with "key: value" lines right under its heading.
+// overrides worker, done_when, after_mode, paths, timeout, budget_usd,
+// weakened_tests or sandbox with "key: value" lines right under its heading.
 struct ParsedStack {
     Stack stack;
     QList<Item> items;
@@ -328,8 +337,8 @@ QStringList limitAgentItem(Item& item);
 // come from a clone, a pull, a checked-out branch or a direct write, none of
 // which is the person saying so. The fields that widen what runs beyond the
 // defaults (what limitAgentItem drops): an unsandboxed run, extra sandbox
-// mounts, a worker or reviewer command of the file's own, and review accept
-// (the agent accepts) or off (no agent review). Their names, in the front
+// mounts, a worker or reviewer command of the file's own, review accept
+// (the agent accepts) or off (no agent review), and weakened_tests: allow. Their names, in the front
 // matter's spelling, for the item's reason; empty: nothing to trust.
 QStringList privilegedFields(const Item& item);
 // A sha256 (hex) of those fields, normalized: what the person approved.
@@ -789,6 +798,20 @@ QString reviewerModel(const QStringList& argv);
 // verdicts and how to give one; follow-ups as fix items. `checks` is the
 // checks' result in a line.
 QString reviewerPart(const Item& item, const QString& checks, const QString& evidence = {});
+
+// Weakened tests (docs/queue.md). One found, for a list: "test skipped in
+// a.test.ts:3 (web/a.test.ts:3)".
+QString weakenedLabel(const QString& message, const QString& path, int line);
+// Keeps a scan of `commit` on the item.
+void recordWeakened(Item& item, const QString& commit, const QStringList& found, const QString& note);
+// What the scan found, or why it couldn't look, as the panel, the brief and
+// the person's notice say it; empty: nothing to say.
+QString weakenedText(const Item& item);
+bool allowsWeakenedTests(const Item& item);
+// Why an agent's accept of `commit` is the person's instead: weakened tests,
+// or no finished scan of that commit. Empty: nothing holds it. Doesn't look
+// at weakened_tests: allow, which counts only as the person approved it.
+QString weakenedHold(const Item& item, const QString& commit);
 QString reviewerDoneWhen(const Item& item);
 // Whether the reviewer changed what it reviews: the branch's commit or the
 // worktree's state differ from when the review started. Empty when nothing

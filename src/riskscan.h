@@ -63,6 +63,11 @@ constexpr int kMaxFindingsPerRule = 50;
 // false when a limit above cut something off.
 QList<Finding> scan(const QList<turns::Change>& changes, const Options& options = {}, bool* complete = nullptr);
 
+// Only the weakened tests among them, for the queue's review gate
+// (docs/queue.md, "Weakened tests"). `incomplete` says why when not all of the
+// change could be scanned: none found then doesn't mean there are none.
+QList<Finding> weakenedTests(const QList<turns::Change>& changes, QString* incomplete = nullptr);
+
 // MARK: - Hooks outside the diff
 
 // The git hooks a repository runs: .git/hooks (shared by its worktrees), the

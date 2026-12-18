@@ -14162,6 +14162,45 @@ private slots:
         QVERIFY(!shown("queueDrawerReviewBy"));
     }
 
+    // Weakened tests in an item's change (docs/queue.md): on its card, in the
+    // review box and in the drawer, and whether its spec allows them.
+    void queueShowsWeakenedTests() {
+        auto reset = adviceReset();
+        const QString found = "Weakened tests: test skipped in cart.test.ts:5 (tests/cart.test.ts:5); test file deleted: login.test.ts (tests/login.test.ts)";
+        QVariantMap held{{"id", "qh1"}, {"title", "Sort the cart by price"}, {"state", "review"}, {"status", "review"}, {"role", "review"},
+                         {"dot", "ring"}, {"checks", "pass"}, {"review_model", "opus"}, {"review", "accept"}, {"verdict", "needs_you"},
+                         {"verdict_label", "needs you"}, {"weakened_text", found},
+                         {"verdict_text", "It weakens tests, so its verdict (approved) isn't acted on. The sort is right and covered. " + found}};
+        QVariantMap off{{"id", "qh2"}, {"title", "Allowed, no reviewer"}, {"state", "review"}, {"status", "review"}, {"role", "review"},
+                        {"dot", "ring"}, {"checks", "pass"}, {"weakened_tests", "allow"}, {"weakened_text", found}};
+        FakeQueueModel::s_loose = {held, off};
+        QVariantMap heldCard = held, offCard = off;
+        heldCard.insert({{"kind", "Review"}, {"meta", "Checks passed · reviewed by agent (opus): needs you"}, {"signoff", held["verdict_text"]}, {"weakened", found}});
+        offCard.insert({{"kind", "Review"}, {"meta", "Checks pass"}, {"weakened", found}});
+        FakeQueueModel::s_needs = {heldCard, offCard};
+        AdviceDrawer a(1000);
+        QVERIFY(QTest::qWaitForWindowExposed(&a.h.window));
+        QTRY_VERIFY(a.shown("queueNeedsWeakened:qh2"));
+        QCOMPARE(a.text("queueNeedsWeakened:qh2"), found);
+        QVERIFY(a.shown("queueNeedsWeakened:qh1"));
+        a.shot("cards");
+        QMetaObject::invokeMethod(a.h.view, "openReview", Q_ARG(QVariant, "qh2"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(a.shown("queueReviewWeakened"));
+        QCOMPARE(a.text("queueReviewWeakened"), found);
+        a.shot("review-no-agent");
+        QMetaObject::invokeMethod(a.h.view, "openReview", Q_ARG(QVariant, "qh1"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(!a.shown("queueReviewWeakened"));
+        a.shot("review-held");
+        QMetaObject::invokeMethod(a.h.view, "fullDetails");
+        QTRY_VERIFY(a.shown("queueDrawerWeakened"));
+        QVERIFY(a.h.findText(found));
+        QVERIFY(!a.shown("queueDrawerWeakenedAllowed"));
+        a.shot("drawer");
+        QVERIFY(a.open({}, "qh2"));
+        QTRY_VERIFY(a.shown("queueDrawerWeakenedAllowed"));
+        a.shot("drawer-allowed");
+    }
+
     // Files the worker left uncommitted when its checks ran anyway (after
     // two rounds sent back), or why they couldn't be looked for, show in the
     // drawer as Leftover; none, no line.

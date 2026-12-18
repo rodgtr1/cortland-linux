@@ -1850,6 +1850,21 @@ Rectangle {
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)
                                 }
+                                // Weakened tests in its change (the review box and
+                                // the drawer have them all).
+                                Text {
+                                    objectName: "queueNeedsWeakened:" + card.n.id
+                                    width: parent.width
+                                    visible: text.length > 0
+                                    text: card.n.weakened || ""
+                                    textFormat: Text.PlainText
+                                    color: view.cNeeds
+                                    wrapMode: Text.Wrap
+                                    maximumLineCount: 4
+                                    elide: Text.ElideRight
+                                    lineHeight: 1.15
+                                    font.pixelSize: view.px(12)
+                                }
                                 // The reviewer's verdict, in its colour, with
                                 // its sign-off or feedback.
                                 QueueVerdict {

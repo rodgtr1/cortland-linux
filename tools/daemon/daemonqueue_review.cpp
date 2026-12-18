@@ -69,13 +69,21 @@ void DaemonServer::queueStartReview(const QString& root, const QString& id) {
     const QString worktree = it->worktree, branch = it->branch, task = it->task;
     const int reported = run.reports.value(id);
     ++m_queueReviewSnaps;
+    struct Start {
+        TreeSnap snap;
+        WeakenedScan weakened;
+    };
     inBackground(
         this,
-        [root, worktree, branch, delay = m_queueSnapDelayMs] {
+        [root, worktree, branch, base = it->baseCommit, delay = m_queueSnapDelayMs] {
             if (delay > 0) QThread::msleep(delay);
-            return snapTree(root, worktree, branch);
+            Start s;
+            s.snap = snapTree(root, worktree, branch);
+            s.weakened = scanWeakened(root, base, s.snap.head);
+            return s;
         },
-        [this, root, id, task, reported](const TreeSnap& snap) {
+        [this, root, id, task, reported](const Start& s) {
+            const TreeSnap& snap = s.snap;
             m_queues[root].reviewStarting.remove(id);
             const QString qdir = queue::queueDir(root);
             auto fresh = queue::loadItem(qdir, id);
@@ -88,6 +96,8 @@ void DaemonServer::queueStartReview(const QString& root, const QString& id) {
                     queueStartReview(root, id);
                 return;
             }
+            // Kept whoever decides: you see it too, with no reviewer.
+            queueRecordWeakened(root, *fresh, reported, s.weakened);
             // You decided (queue_decide), or it's no longer in review (dropped): no review.
             if (fresh->state != queue::State::Review || fresh->reviewPending.isEmpty()) return;
             // The worker reported again meanwhile (sent back, then done): this
@@ -99,6 +109,36 @@ void DaemonServer::queueStartReview(const QString& root, const QString& id) {
                                                                   {QStringLiteral("files"), snap.files}})
                                             .toJson(QJsonDocument::Indented)));
             queueSpawnReviewer(root, id, snap.head, snap.tree);
+        });
+}
+
+void DaemonServer::queueRecordWeakened(const QString& root, queue::Item& item, int reported,
+                                       const daemonqueue::WeakenedScan& scan) {
+    // Of this report and base only: another's says nothing about it.
+    if (item.state != queue::State::Review || item.baseCommit != scan.base || m_queues[root].reports.value(item.id) != reported) return;
+    queue::recordWeakened(item, scan.head, scan.found, scan.note);
+    queue::saveItem(queue::queueDir(root), item);
+    queueChanged(root);
+}
+
+void DaemonServer::queueScanWeakened(const QString& root, const QString& id) {
+    const auto it = queue::loadItem(queue::queueDir(root), id);
+    // One being reviewed is scanned as its review starts (queueStartReview).
+    if (!it || it->state != queue::State::Review || queue::reviewing(*it)) return;
+    const QString task = it->task;
+    const int reported = m_queues[root].reports.value(id);
+    inBackground(
+        this,
+        [root, base = it->baseCommit, branch = it->branch] {
+            const QString head = branch.isEmpty() ? QString()
+                                                  : git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"),
+                                                               QStringLiteral("--quiet"), QStringLiteral("refs/heads/") + branch})
+                                                        .out.trimmed();
+            return scanWeakened(root, base, head);
+        },
+        [this, root, id, task, reported](const WeakenedScan& scan) {
+            auto fresh = queue::loadItem(queue::queueDir(root), id);
+            if (fresh && fresh->task == task) queueRecordWeakened(root, *fresh, reported, scan);
         });
 }
 
@@ -353,8 +393,24 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
                 if (!c.now.files.contains(i.key())) files << i.key();
             files.removeDuplicates();
             const QString changed = queue::reviewerChange(headBefore, c.now.head, treeBefore, c.now.tree, c.newCommits, files);
+            // An agent doesn't accept weakened tests (docs/queue.md, "Weakened
+            // tests"), unless the spec allows them as the person approved it.
+            QString held;
+            if (changed.isEmpty() && (verdict == queue::Verdict::Accept || verdict == queue::Verdict::FollowUps) &&
+                queue::reviewModeOf(*fresh, m_config ? m_config->queueReview() : QString()) == queue::ReviewMode::Accept &&
+                !(queue::allowsWeakenedTests(*fresh) && queue::privilegedTrusted(queue::TrustStore(), root, *fresh)))
+                held = queue::weakenedHold(*fresh, c.now.head);
             QJsonObject out;
-            if (changed.isEmpty()) {
+            if (!held.isEmpty()) {
+                // The reviewer's words go in last, as they are ('%' and all).
+                const QString whole = (fresh->weakenedFound.isEmpty()
+                                           ? QStringLiteral("It couldn't be checked for weakened tests")
+                                           : QStringLiteral("It weakens tests")) +
+                                      QStringLiteral(", so its verdict (%1) isn't acted on.\n\n")
+                                          .arg(queue::verdictLabel(queue::verdictName(verdict))) +
+                                      text + QStringLiteral("\n\n") + held;
+                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, held);
+            } else if (changed.isEmpty()) {
                 out = queueApplyVerdict(root, *fresh, verdict, text, by, QString(), c.now.head);
             } else {
                 QString reason = changed;

@@ -244,6 +244,19 @@ Item {
                     }
                 }
 
+                // Weakened tests in its change, unless the verdict below says
+                // them (an agent's accept held for you).
+                Text {
+                    objectName: "queueReviewWeakened"
+                    visible: text.length > 0 && !box.v.verdictText(box.it, box.d).includes(text)
+                    width: parent.width
+                    text: box.it.weakened_text || ""
+                    textFormat: Text.PlainText
+                    color: box.v.cNeeds
+                    wrapMode: Text.Wrap
+                    font.pixelSize: box.v.px(13)
+                }
+
                 // The agent review: running, then its verdict and sign-off,
                 // in the verdict's colour (QueueVerdict.qml).
                 Text {

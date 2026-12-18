@@ -2635,11 +2635,18 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
     QJsonObject out = res.value(QStringLiteral("result")).toObject();
     out[QStringLiteral("proposal")] = p->id;
     if (mode) out[QStringLiteral("mode")] = mode->key;
+    QStringList notes;
+    for (int i = 0; i < phases.size(); ++i)
+        if (phases.at(i).toObject().value(QStringLiteral("suggested")).toObject().contains(QStringLiteral("weakened_tests")))
+            notes << QStringLiteral("The agent asked for weakened_tests: allow on phase %1, which is yours to set: it was left "
+                                    "out. To allow it, add it to the item's file and mark the item ready")
+                         .arg(i + 1);
     if (!notTaken.isEmpty())
-        out[QStringLiteral("note")] =
+        notes <<
             QStringLiteral("Not one of Cortland's choices, so [queue]'s was used instead of the agent's suggestion: %1. "
                            "To run it anyway, name it with --worker or --review-by")
                 .arg(notTaken.join(QStringLiteral("; ")));
+    if (!notes.isEmpty()) out[QStringLiteral("note")] = notes.join(QStringLiteral(". "));
     res[QStringLiteral("result")] = out;
     const QJsonArray ids = out.contains(QStringLiteral("items")) ? out.value(QStringLiteral("items")).toArray()
                                                                   : QJsonArray{out.value(QStringLiteral("id"))};

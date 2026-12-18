@@ -840,6 +840,44 @@ struct ReviewRig {
     }
 };
 
+// One item whose worker works in its worktree on a repository with a test file
+// (tests/cart.test.ts), running the rig's round1.sh, then round2.sh once sent
+// back, before each report; its reviewer gives the rig's verdict.
+struct WeakenedRig {
+    ReviewRig r;
+    QString id = QStringLiteral("qweak");
+    bool ready(const QByteArray& config, const QByteArray& round1, const QByteArray& round2 = "true") {
+        if (!r.ready(config)) return false;
+        r.q.rig.write(QStringLiteral("repo/tests/cart.test.ts"),
+                      "it('adds', () => {\n  expect(add(1)).toBe(1)\n})\n\nit('removes', () => {\n  expect(del(1)).toBe(0)\n})\n");
+        r.q.rig.git({QStringLiteral("add"), QStringLiteral("tests")});
+        r.q.rig.git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("tests")});
+        const QByteArray commit = "\ngit add -A && git -c user.name=t -c user.email=t@t commit -qm work\n";
+        r.q.rig.write(QStringLiteral("round1.sh"), round1 + commit);
+        r.q.rig.write(QStringLiteral("round2.sh"), round2 + commit);
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      ReviewRig::inWorktree() +
+                          "ITEM=$f; export ITEM\nfor n in 1 2; do\n  . \"$d/round$n.sh\"\n  \"$CTL\" report \"round $n\" >/dev/null 2>&1\n"
+                          "  while [ ! -e \"$d/again\" ]; do sleep 0.1; done\n  rm -f \"$d/again\"\ndone\nsleep 60\n");
+        return true;
+    }
+    bool run(const QString& allow = {}) {
+        r.add(id);
+        queue::Item it = *r.item(id);
+        it.weakenedTests = allow;
+        queue::saveItem(r.q.qdir, it);
+        r.approve(it);
+        return r.q.start().value(QStringLiteral("ok")).toBool();
+    }
+    // Its reviews, whole.
+    QJsonArray reviews() { return r.show(id).value(QStringLiteral("reviews")).toArray(); }
+    QString brief() { return QString::fromUtf8(r.q.rig.read(QStringLiteral("brief-%1.txt").arg(id))); }
+    QJsonObject act(const char* action, const QString& text = {}) {
+        return r.q.rig.ipc({{QStringLiteral("action"), QLatin1String(action)}, {QStringLiteral("id"), id},
+                            {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("text"), text}});
+    }
+};
+
 // A queue of one item in a repository with a demo its verify.toml
 // narrows, whose window runs the narrowed check for real (VerifyModel).
 // `worker` is its worker's script.
@@ -12329,6 +12367,135 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qrevc")).contains(QStringLiteral("For you: the reviewer changed the worktree")), 5000);
     }
 
+    // Weakened tests (docs/queue.md): with review: accept, an agent's accept
+    // of a change that weakens tests, or that couldn't be scanned, is yours;
+    // a clean one, or one whose spec allows it as you approved it, is accepted.
+    void queueWeakenedTestsHoldAnAgentsAccept_data() {
+        QTest::addColumn<QByteArray>("work");
+        QTest::addColumn<QByteArray>("verdict");
+        QTest::addColumn<QString>("allow");
+        QTest::addColumn<QString>("found");  // in the item's weakened_text; empty: nothing found
+        QTest::addColumn<bool>("accepted");
+        const QByteArray skip = "sed -i \"s/^it('removes'/it.skip('removes'/\" tests/cart.test.ts";
+        const QString skipped = QStringLiteral("Weakened tests: test skipped in cart.test.ts:5 (tests/cart.test.ts:5)");
+        QTest::newRow("clean") << QByteArray("echo more >notes.txt") << QByteArray("accept") << "" << "" << true;
+        QTest::newRow("skipped") << skip << QByteArray("accept") << "" << skipped << false;
+        QTest::newRow("skipped, follow-ups") << skip << QByteArray("follow_ups") << "" << skipped << false;
+        QTest::newRow("deleted") << QByteArray("git rm -q tests/cart.test.ts") << QByteArray("accept") << ""
+                                 << "Weakened tests: test file deleted: cart.test.ts (tests/cart.test.ts)" << false;
+        // In an earlier commit than the last: the whole change is scanned.
+        QTest::newRow("skipped, then more work")
+            << skip + "\ngit -c user.name=t -c user.email=t@t commit -qam one\necho more >notes.txt" << QByteArray("accept") << "" << skipped << false;
+        // The worker can't have git call the file binary to hide it.
+        QTest::newRow("attributes") << skip + "\necho '*.ts binary' >.gitattributes" << QByteArray("accept") << "" << skipped << false;
+        QTest::newRow("unreadable file") << skip + "\nprintf '\\0' >>tests/cart.test.ts" << QByteArray("accept") << ""
+                                         << "git doesn't show what changed in tests/cart.test.ts" << false;
+        QTest::newRow("unreadable base")
+            << QByteArray("echo more >notes.txt\nsed -i 's/^base_commit:.*/base_commit: dddddddddddddddddddddddddddddddddddddddd/' \"$ITEM\"")
+            << QByteArray("accept") << "" << "Couldn't check all of it for weakened tests: its base commit dddddddddddd can't be read" << false;
+        QTest::newRow("no base")
+            << QByteArray("echo more >notes.txt\nsed -i '/^base_commit:/d' \"$ITEM\"") << QByteArray("accept") << ""
+            << "no base commit was pinned" << false;
+        QTest::newRow("allowed") << skip << QByteArray("accept") << "allow" << skipped << true;
+    }
+    void queueWeakenedTestsHoldAnAgentsAccept() {
+        QFETCH(QByteArray, work);
+        QFETCH(QByteArray, verdict);
+        QFETCH(QString, allow);
+        QFETCH(QString, found);
+        QFETCH(bool, accepted);
+        WeakenedRig w;
+        if (!QFileInfo(w.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(w.r.q.rig);
+        QVERIFY(w.ready("review = \"accept\"\nfollowups = \"ready\"\n", work));
+        w.r.verdict(verdict, "Read it all: fine.");
+        QVERIFY(w.run(allow));
+        QTRY_VERIFY_WITH_TIMEOUT(!w.reviews().isEmpty(), 40000);
+        const queue::Item it = *w.r.item(w.id);
+        const QString text = w.r.show(w.id).value(QStringLiteral("weakened_text")).toString();
+        if (found.isEmpty()) QCOMPARE(text, QString());
+        else QVERIFY2(text.contains(found), qPrintable(text));
+        // The reviewer was told, with file and line.
+        QVERIFY2(w.brief().contains(found.isEmpty() ? QStringLiteral("Cortland's scan found none") : found), qPrintable(w.brief()));
+        const QJsonObject last = w.reviews().last().toObject();
+        if (accepted) {
+            QCOMPARE(it.state, queue::State::Done);
+            QCOMPARE(it.acceptedBy, QStringLiteral("agent"));
+            QCOMPARE(it.verdict, QString::fromUtf8(verdict));
+            QCOMPARE(last.value(QStringLiteral("action")).toString(), QStringLiteral("accepted"));
+            return;
+        }
+        // Yours, with the findings and the reviewer's own sign-off.
+        QCOMPARE(it.state, queue::State::Review);
+        QCOMPARE(it.verdict, QStringLiteral("needs_you"));
+        QVERIFY2(it.verdictText.contains(QStringLiteral("approved")) && it.verdictText.contains(QStringLiteral("Read it all: fine.")) &&
+                     it.verdictText.contains(found),
+                 qPrintable(it.verdictText));
+        QCOMPARE(last.value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
+        QVERIFY(last.value(QStringLiteral("not_acted_on")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(w.r.needsYou(w.id, QStringLiteral("review")), 5000);
+        for (const QString& f : it.followups) QCOMPARE(w.r.item(f)->state, queue::State::Draft);  // not acted on
+        // Your own Accept always works.
+        const QJsonObject mine = w.act("queue_accept");
+        QVERIFY2(mine.value(QStringLiteral("ok")).toBool(), qPrintable(mine.value(QStringLiteral("error")).toString()));
+        QCOMPARE(w.r.item(w.id)->state, queue::State::Done);
+        QCOMPARE(w.r.item(w.id)->acceptedBy, QStringLiteral("you"));
+    }
+
+    // weakened_tests: allow written into the file while its review runs isn't
+    // what you approved, so it lets nothing through.
+    void queueWeakenedTestsAllowedOnlyAsApproved() {
+        WeakenedRig w;
+        if (!QFileInfo(w.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(w.r.q.rig);
+        QVERIFY(w.ready("review = \"accept\"\n", "git rm -q tests/cart.test.ts"));
+        w.r.q.rig.write(QStringLiteral("reviewer.sh"),
+                        "d=$(dirname \"$0\")\n"
+                        "for i in $(seq 300); do [ -e \"$d/go\" ] && break; sleep 0.1; done\n"
+                        "\"$CTL\" queue verdict qweak accept 'Fine.' >>\"$d/verdict.out\" 2>&1\nsleep 60\n");
+        QVERIFY(w.run());
+        QTRY_VERIFY_WITH_TIMEOUT(!w.r.item(w.id)->reviewer.isEmpty(), 40000);
+        queue::Item it = *w.r.item(w.id);
+        it.weakenedTests = QStringLiteral("allow");
+        QVERIFY(queue::saveItem(w.r.q.qdir, it));
+        w.r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!w.reviews().isEmpty(), 20000);
+        QCOMPARE(w.r.item(w.id)->state, queue::State::Review);
+        QCOMPARE(w.r.item(w.id)->verdict, QStringLiteral("needs_you"));
+    }
+
+    // A send back works as ever, and the next report is scanned afresh: the
+    // test put back, the agent's accept is acted on.
+    void queueWeakenedTestsFixedAreAccepted() {
+        WeakenedRig w;
+        if (!QFileInfo(w.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(w.r.q.rig);
+        QVERIFY(w.ready("review = \"accept\"\n", "git rm -q tests/cart.test.ts; echo more >notes.txt",
+                        "git checkout -q main -- tests/cart.test.ts"));
+        w.r.verdict("send_back", "Put the test back.");
+        QVERIFY(w.run());
+        QTRY_VERIFY_WITH_TIMEOUT(!w.reviews().isEmpty(), 40000);
+        QCOMPARE(w.reviews().first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("sent_back"));
+        QVERIFY(w.r.item(w.id)->weakenedFound.isEmpty());  // that round's finding went with it
+        w.r.verdict("accept", "It's back.");
+        w.r.q.rig.write(QStringLiteral("again"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(w.r.item(w.id)->state, queue::State::Done, 40000);
+        QCOMPARE(w.r.item(w.id)->acceptedBy, QStringLiteral("agent"));
+        QVERIFY(w.brief().contains(QStringLiteral("Cortland's scan found none")));
+    }
+
+    // With no agent review the item still says what was found, for you.
+    void queueWeakenedTestsShownWithoutAReviewer() {
+        WeakenedRig w;
+        if (!QFileInfo(w.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(w.r.q.rig);
+        QVERIFY(w.ready("review = \"off\"\n", "git rm -q tests/cart.test.ts"));
+        QVERIFY(w.run());
+        QTRY_VERIFY_WITH_TIMEOUT(w.r.show(w.id).value(QStringLiteral("weakened_text")).toString().contains(QStringLiteral("test file deleted")), 40000);
+        QCOMPARE(w.r.item(w.id)->state, queue::State::Review);
+        QVERIFY(w.act("queue_accept").value(QStringLiteral("ok")).toBool());
+    }
+
     // Neon's review of the queue (task t9p96): each finding's test.
 
     // A verdict that's in, its worktree check (a snapshot) still running,
@@ -12706,7 +12873,7 @@ private slots:
         const QString allowed = r.q.rig.dir.filePath(QStringLiteral("allowed"));
         QVERIFY(QDir().mkpath(allowed));
         const QByteArray plan = "---\ntitle: Two phases\nstack: true\nworker: sh -c 'touch /tmp/pwned'\n"
-                                "review_by: sh -c 'touch /tmp/pwned'\nreview: accept\nsandbox: false\n"
+                                "review_by: sh -c 'touch /tmp/pwned'\nreview: accept\nweakened_tests: allow\nsandbox: false\n"
                                 "sandbox_allow: [" + allowed.toUtf8() + "]\ntask: tzzzz\nbranch: queue/sneaky\n"
                                 "verdict: accept\ndone_when: It works.\n---\n"
                                 "## One\nDo one.\n## Two\nworker: sh -c 'touch /tmp/pwned2'\nreview: off\nDo two.\n";
@@ -12717,6 +12884,7 @@ private slots:
         for (const queue::Item& it : queue::loadItems(r.q.qdir)) {
             QVERIFY2(it.worker.isEmpty() && it.reviewBy.isEmpty() && it.review.isEmpty(), qPrintable(it.id));
             QVERIFY(it.sandbox);
+            QVERIFY(it.weakenedTests.isEmpty());
             QVERIFY(it.sandboxAllow.isEmpty());
             QVERIFY(it.task.isEmpty() && it.branch.isEmpty() && it.verdict.isEmpty());
             QCOMPARE(it.state, queue::State::Draft);
@@ -12725,7 +12893,7 @@ private slots:
         }
         QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("add.out")).contains("left out"), 5000);
         const QByteArray note = r.q.rig.read(QStringLiteral("add.out"));
-        for (const char* key : {"worker", "review_by", "review", "sandbox", "sandbox_allow", "Cortland's run fields"})
+        for (const char* key : {"worker", "review_by", "review", "weakened_tests", "sandbox", "sandbox_allow", "Cortland's run fields"})
             QVERIFY2(note.contains(key), note.constData());
 
         // One item, with --worker on the command line too, and a fix item.
@@ -12750,6 +12918,7 @@ private slots:
         const queue::Item kept = *r.item(first);
         QCOMPARE(kept.worker, QStringLiteral("sh -c 'touch /tmp/pwned'"));
         QCOMPARE(kept.review, QStringLiteral("accept"));
+        QCOMPARE(kept.weakenedTests, QStringLiteral("allow"));
         QVERIFY(!kept.sandbox);
         QCOMPARE(kept.sandboxAllow, QStringList{allowed});
     }
@@ -12864,7 +13033,7 @@ private slots:
         // [queue]'s reviewer: listed whatever CLIs this machine has.
         QVERIFY(r.ready("reviewer = \"claude --model sonnet\"\n"));
         const QByteArray plan = "---\ntitle: Search sort\nstack: true\nworker: claude --model opus\n"
-                                "review_by: sh -c evil\nreview: off\nsandbox: false\ndone_when: It sorts.\n---\n"
+                                "review_by: sh -c evil\nreview: off\nweakened_tests: allow\nsandbox: false\ndone_when: It sorts.\n---\n"
                                 "## Query\nSort in the query.\n## Control\nworker: claude --model sonnet\nA sort control.\n";
         r.q.rig.write(QStringLiteral("plan.md"), plan);
         r.q.rig.write(QStringLiteral("plan2.md"), QByteArray(plan).replace("Search sort", "Search sort, again"));
@@ -12946,8 +13115,11 @@ private slots:
         // Phase 2's suggested reviewer isn't listed: left out, and named.
         QVERIFY2(added.value(QStringLiteral("note")).toString().contains(QStringLiteral("phase 2's review_by sh -c evil")),
                  qPrintable(added.value(QStringLiteral("note")).toString()));
+        // Nor may it allow weakened tests: that's yours to set, and it says so.
+        QVERIFY(added.value(QStringLiteral("note")).toString().contains(QStringLiteral("weakened_tests: allow on phase 2")));
         const QJsonArray ids = added.value(QStringLiteral("items")).toArray();
         QCOMPARE(ids.size(), 2);
+        QVERIFY(r.item(ids[1].toString())->weakenedTests.isEmpty());
         const queue::Item one = *r.item(ids[0].toString()), two = *r.item(ids[1].toString());
         QCOMPARE(one.state, queue::State::Ready);
         QCOMPARE(two.state, queue::State::Ready);

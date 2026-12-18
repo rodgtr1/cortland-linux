@@ -45,7 +45,8 @@ const QStringList kItemKeys = {
     QStringLiteral("worktree"), QStringLiteral("started"),   QStringLiteral("reported"),   QStringLiteral("checks"),
     QStringLiteral("reason"),   QStringLiteral("auto_rounds"), QStringLiteral("fixes"),    QStringLiteral("fix_of"),
     QStringLiteral("checked"),  QStringLiteral("checks_detail"), QStringLiteral("finished"), QStringLiteral("worktree_note"),
-    QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
+    QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("weakened_tests"), QStringLiteral("reviewer"),
+    QStringLiteral("weakened_scanned"), QStringLiteral("weakened_found"), QStringLiteral("weakened_note"),
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("accepted_commit"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_dismissed_commit"), QStringLiteral("pr_url"),
@@ -65,7 +66,7 @@ const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items")
 // What a phase of a stack plan may set under its heading.
 const QStringList kPhaseKeys = {QStringLiteral("worker"),  QStringLiteral("done_when"),  QStringLiteral("after_mode"),
                                 QStringLiteral("timeout"), QStringLiteral("budget_usd"), QStringLiteral("sandbox"),
-                                QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("paths")};
+                                QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("weakened_tests"), QStringLiteral("paths")};
 
 const QRegularExpression& keyLine() {
     static const QRegularExpression re(QStringLiteral("^([A-Za-z_][A-Za-z0-9_-]*):(?:\\s|$)"));
@@ -296,7 +297,17 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
             return false;
         }
         it.review = v.isEmpty() ? QString() : reviewModeName(*reviewModeFromName(v));
-    } else if (key == QLatin1String("reviewer")) it.reviewer = v;
+    } else if (key == QLatin1String("weakened_tests")) {
+        const QString allow = v.trimmed().toLower();
+        if (!allow.isEmpty() && allow != QLatin1String("allow")) {
+            if (error) *error = QStringLiteral("weakened_tests is allow, or left out, not '%1'").arg(v);
+            return false;
+        }
+        it.weakenedTests = allow;
+    } else if (key == QLatin1String("weakened_scanned")) it.weakenedScanned = v;
+    else if (key == QLatin1String("weakened_found")) it.weakenedFound = v;
+    else if (key == QLatin1String("weakened_note")) it.weakenedNote = v;
+    else if (key == QLatin1String("reviewer")) it.reviewer = v;
     else if (key == QLatin1String("review_model")) it.reviewModel = v;
     else if (key == QLatin1String("review_pending")) it.reviewPending = v;
     else if (key == QLatin1String("review_started")) it.reviewStarted = v;
@@ -378,6 +389,10 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("sandbox_allow")) return formatList(it.sandboxAllow);
     if (key == QLatin1String("review_by")) return formatString(it.reviewBy);
     if (key == QLatin1String("review")) return formatString(it.review);
+    if (key == QLatin1String("weakened_tests")) return formatString(it.weakenedTests);
+    if (key == QLatin1String("weakened_scanned")) return formatString(it.weakenedScanned);
+    if (key == QLatin1String("weakened_found")) return formatString(it.weakenedFound);
+    if (key == QLatin1String("weakened_note")) return formatString(it.weakenedNote);
     if (key == QLatin1String("reviewer")) return formatString(it.reviewer);
     if (key == QLatin1String("review_model")) return formatString(it.reviewModel);
     if (key == QLatin1String("review_pending")) return formatString(it.reviewPending);
@@ -570,6 +585,8 @@ QStringList limitAgentItem(Item& it) {
         dropped << QStringLiteral("review");
         it.review.clear();
     }
+    drop("weakened_tests", !it.weakenedTests.isEmpty());
+    it.weakenedTests.clear();
     drop("sandbox", !it.sandbox);
     it.sandbox = true;
     drop("sandbox_allow", !it.sandboxAllow.isEmpty());
@@ -580,6 +597,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.checks.isEmpty() || !it.checksDetail.isEmpty() || !it.checked.isEmpty() ||
                          !it.finished.isEmpty() || !it.worktreeNote.isEmpty() || !it.reason.isEmpty() ||
                          it.autoRounds != 0 || it.commitRounds != 0 || !it.uncommitted.isEmpty() || !it.commitNote.isEmpty() ||
+                         !it.weakenedScanned.isEmpty() || !it.weakenedFound.isEmpty() || !it.weakenedNote.isEmpty() ||
                          !it.reviewer.isEmpty() || !it.reviewModel.isEmpty() ||
                          !it.reviewPending.isEmpty() || !it.reviewStarted.isEmpty() ||
                          it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
@@ -619,6 +637,7 @@ QStringList privilegedFields(const Item& it) {
     if (!it.reviewBy.trimmed().isEmpty()) out << QStringLiteral("review_by");
     const QString review = it.review.trimmed().toLower();
     if (review == QLatin1String("accept") || review == QLatin1String("off")) out << QStringLiteral("review");
+    if (allowsWeakenedTests(it)) out << QStringLiteral("weakened_tests");
     if (!it.sandbox) out << QStringLiteral("sandbox");
     if (!it.sandboxAllow.isEmpty()) out << QStringLiteral("sandbox_allow");
     return out;
@@ -629,11 +648,13 @@ QString privilegedHash(const Item& it) {
     for (const QString& p : it.sandboxAllow) allow << QDir::cleanPath(p.trimmed());
     allow.sort();
     allow.removeDuplicates();
-    const QJsonObject o{{QStringLiteral("worker"), it.worker.trimmed()},
+    QJsonObject o{{QStringLiteral("worker"), it.worker.trimmed()},
                         {QStringLiteral("review_by"), it.reviewBy.trimmed()},
                         {QStringLiteral("review"), it.review.trimmed().toLower()},
                         {QStringLiteral("sandbox"), it.sandbox},
                         {QStringLiteral("sandbox_allow"), QJsonArray::fromStringList(allow)}};
+    // Only when set, so what was approved before there was such a field still is.
+    if (allowsWeakenedTests(it)) o[QStringLiteral("weakened_tests")] = QStringLiteral("allow");
     return QString::fromLatin1(
         QCryptographicHash::hash(QJsonDocument(o).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
 }
@@ -837,6 +858,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.followups.clear();
         it.reviewHead.clear();
         it.reviewTree.clear();
+        recordWeakened(it, {}, {}, {});
         it.reviewerConversation.clear();
         it.reviewerWorkspace.clear();
         it.reviewRestarted = false;
@@ -857,6 +879,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.followups.clear();
         it.reviewHead.clear();
         it.reviewTree.clear();
+        recordWeakened(it, {}, {}, {});
         it.reviewerConversation.clear();
         it.reviewerWorkspace.clear();
         it.reviewRestarted = false;
@@ -890,6 +913,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.followups.clear();
         it.reviewHead.clear();
         it.reviewTree.clear();
+        recordWeakened(it, {}, {}, {});
         it.acceptedBy.clear();
         // What was accepted belonged to the run a retry replaces: the next
         // accept records its own (published_* stay: they say what origin got).
@@ -2302,6 +2326,8 @@ QJsonObject toJson(const Item& it, bool body) {
     if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;
     put("review_by", it.reviewBy);
     put("review", it.review);
+    put("weakened_tests", it.weakenedTests);
+    put("weakened_text", weakenedText(it));
     put("reviewer", it.reviewer);
     put("review_model", it.reviewModel);
     put("review_pending", it.reviewPending);
@@ -2464,6 +2490,37 @@ QStringList reviewerArgv(const Item& it, const QString& configured, const QStrin
     return QProcess::splitCommand(cmd);
 }
 
+QString weakenedLabel(const QString& message, const QString& path, int line) {
+    const QString where = line > 0 ? QStringLiteral("%1:%2").arg(path).arg(line) : path;
+    // The message names the file alone; its folder too, when it's in one.
+    return (message.endsWith(where) ? message : QStringLiteral("%1 (%2)").arg(message, where)).simplified();
+}
+
+void recordWeakened(Item& it, const QString& commit, const QStringList& found, const QString& note) {
+    constexpr int kShown = 50;
+    QStringList shown = found.mid(0, kShown);
+    if (found.size() > kShown) shown << QStringLiteral("and %1 more").arg(found.size() - kShown);
+    it.weakenedScanned = commit;
+    it.weakenedFound = shown.join(QStringLiteral("; "));
+    it.weakenedNote = note.simplified();
+}
+
+QString weakenedText(const Item& it) {
+    QStringList parts;
+    if (!it.weakenedFound.isEmpty()) parts << QStringLiteral("Weakened tests: %1").arg(it.weakenedFound);
+    if (!it.weakenedNote.isEmpty()) parts << QStringLiteral("Couldn't check all of it for weakened tests: %1").arg(it.weakenedNote);
+    return parts.join(QStringLiteral(". "));
+}
+
+bool allowsWeakenedTests(const Item& it) { return it.weakenedTests.trimmed().toLower() == QLatin1String("allow"); }
+
+QString weakenedHold(const Item& it, const QString& commit) {
+    if (const QString text = weakenedText(it); !text.isEmpty()) return text;
+    if (commit.isEmpty() || it.weakenedScanned != commit)
+        return QStringLiteral("Couldn't check it for weakened tests: the commit reviewed wasn't scanned");
+    return {};
+}
+
 QString reviewerPart(const Item& it, const QString& checks, const QString& evidence) {
     const QString base = it.base.isEmpty() ? QStringLiteral("<base>") : it.base;
     const QString branch = it.branch.isEmpty() ? QStringLiteral("HEAD") : it.branch;
@@ -2480,6 +2537,15 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
                                "read it, not change it). For a change to the interface, look at them: they're how you "
                                "see it.\n")
                     .arg(evidence);
+    if (const QString weakened = weakenedText(it); !weakened.isEmpty())
+        part += weakened + QStringLiteral(". ") +
+                (allowsWeakenedTests(it)
+                     ? QStringLiteral("The spec allows weakened tests (weakened_tests: allow): check that these are what it asks for.\n")
+                     : QStringLiteral("Look at this yourself, and say in your text whether the spec calls for it. Cortland "
+                                      "doesn't accept the item on your accept or follow_ups while this stands: it goes to the "
+                                      "person with your sign-off. Give send_back when the worker should put it right.\n"));
+    else if (!it.weakenedScanned.isEmpty())
+        part += QStringLiteral("Weakened tests (deleted, skipped, fewer assertions): Cortland's scan found none.\n");
     part += fixOrigin(it);
     part += QStringLiteral(
         "Don't change anything: no edits, commits, checkouts, merges or pushes. You may run read-only "
@@ -4129,6 +4195,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                 card[QStringLiteral("signoff")] = str(o, "verdict_text");
                 card[QStringLiteral("verdict")] = str(o, "verdict");
             }
+            // On its own line: a held accept's text has it too, but the card
+            // shows only that text's start.
+            if (const QString weakened = str(o, "weakened_text"); !weakened.isEmpty()) card[QStringLiteral("weakened")] = weakened;
             if (!str(o, "diff").isEmpty()) parts << str(o, "diff");
             parts << workerOf(o);
             parts.removeAll(QString());
@@ -5285,6 +5354,7 @@ std::optional<QJsonObject> proposalPreview(const Proposal& p, QString* error) {
         if (!it.reviewBy.trimmed().isEmpty()) suggested[QStringLiteral("review_by")] = it.reviewBy.trimmed();
         if (reviewModeFromName(it.review)) suggested[QStringLiteral("review")] = reviewModeName(*reviewModeFromName(it.review));
         if (!it.sandbox) suggested[QStringLiteral("sandbox")] = false;
+        if (allowsWeakenedTests(it)) suggested[QStringLiteral("weakened_tests")] = QStringLiteral("allow");
         QJsonObject o{{QStringLiteral("index"), i},
                       {QStringLiteral("title"), it.title},
                       {QStringLiteral("label"), stack ? QStringLiteral("%1 · %2").arg(i + 1).arg(it.title) : it.title},

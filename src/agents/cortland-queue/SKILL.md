@@ -182,6 +182,7 @@ done_when: "…"       # when not "the checks pass" (verify)
 timeout: 2h          # the worker is stopped after this, and the item goes to review
 budget_usd: 10       # likewise once its cost crosses this
 sandbox: false       # only when it truly needs the host (sandboxed is the default)
+weakened_tests: allow  # only when the work is to remove or thin out tests; the person sets it, so say why
 ---
 ```
 
@@ -200,8 +201,8 @@ independent.
 
 A stack is one file with `stack: true` and one `##` section per phase; each phase
 builds on the one before it, and `after:` at the top applies to the first. A phase can
-override `worker`, `review_by`, `done_when`, `after_mode`, `paths`, `timeout`, `budget_usd` or
-`sandbox` with `key: value` lines right under its heading:
+override `worker`, `review_by`, `done_when`, `after_mode`, `paths`, `timeout`, `budget_usd`,
+`weakened_tests` or `sandbox` with `key: value` lines right under its heading:
 
 ```markdown
 ---
