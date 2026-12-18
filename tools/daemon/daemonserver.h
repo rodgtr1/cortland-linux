@@ -45,6 +45,10 @@ namespace gitwatch { class RepositoryWatcher; }
 
 namespace cortlandd {
 
+namespace daemonqueue {
+struct WeakenedScan;
+}
+
 class DaemonServer;
 namespace daemonqueue {
 struct IntegrationCache;
@@ -951,6 +955,10 @@ private:
     // review, its reason saying why.
     bool queueReviewTrusted(const QString& root, queue::Item& item);
     void queueSpawnReviewer(const QString& root, const QString& id, const QString& head, const QString& tree);
+    // Weakened tests (docs/queue.md): keeps a scan on the item it's of, and
+    // scans one that went to review with no agent to review it.
+    void queueRecordWeakened(const QString& root, queue::Item& item, int reported, const daemonqueue::WeakenedScan& scan);
+    void queueScanWeakened(const QString& root, const QString& id);
     // Reviews started before this cortlandd whose reviewer is gone become
     // the person's ("the reviewer stopped: Cortland restarted"). Once per
     // repository, from queueWatch.

@@ -9611,6 +9611,25 @@ max_auto_rounds = 3
         QCOMPARE(riskRules({riskChange("a.test.ts", {"-it.skip('a', fn)"}), riskChange("b.test.ts", {"+it.skip('a', fn)"})}), QStringList());
     }
 
+    // The queue's gate: only weakened tests, and why when not all was read.
+    void riskWeakenedTestsOnly() {
+        QString why;
+        const auto found = risk::weakenedTests({riskChange("a.test.ts", {"+it.skip('a', fn)", "+const k = 'AKIAIOSFODNN7EXAMPLE'"}),
+                                                riskChange(".github/workflows/ci.yml", {"+x"})}, &why);
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(found[0].rule, QString("test-skipped"));
+        QVERIFY(why.isEmpty());
+        turns::Change binary = riskChange("a.test.ts", {});
+        binary.diff = "diff --git a/a.test.ts b/a.test.ts\nindex 1..2 100644\nBinary files a/a.test.ts and b/a.test.ts differ";
+        QVERIFY(risk::weakenedTests({binary}, &why).isEmpty());
+        QVERIFY(why.contains("a.test.ts"));
+        binary.path = "shot.png";  // not code: nothing to read
+        risk::weakenedTests({binary}, &why);
+        QVERIFY(why.isEmpty());
+        risk::weakenedTests({riskChange("big.txt", {"+" + QString(risk::kMaxFilePatch, 'x')})}, &why);
+        QVERIFY(why.contains("too big"));
+    }
+
     void riskFindsDeletedTests() {
         const QStringList body{"-import { total } from '../src/cart'", "-it('adds up', () => {", "-  expect(total([1, 2])).toBe(3)", "-  expect(total([])).toBe(0)", "-})"};
         const auto deleted = riskChange("tests/cart.test.ts", body, FileStatus::Deleted);

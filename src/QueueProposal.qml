@@ -412,6 +412,15 @@ Rectangle {
                     color: qv.cSub
                     font.pixelSize: qv.px(12)
                 }
+                Text {
+                    objectName: "queueProposalWeakened:" + phase.index
+                    visible: phase.sug.weakened_tests === "allow"
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: qsTr("The agent asks for weakened_tests: allow, so an agent could accept deleted or skipped tests. Adding it leaves that out: to allow it, add it to the item's file, then mark it ready.")
+                    color: qv.cNeeds
+                    font.pixelSize: qv.px(12)
+                }
                 Grid {
                     width: parent.width
                     columns: qv.narrow ? 1 : 2

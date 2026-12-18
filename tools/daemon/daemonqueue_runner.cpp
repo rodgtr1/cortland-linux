@@ -1599,6 +1599,7 @@ void DaemonServer::queueSettleChecks(const QString& root, const QString& id, qui
     if (review && queueCanReview(*it)) it->reviewPending = now(true);
     queue::saveItem(qdir, *it);
     if (review) queueStartReview(root, id);
+    queueScanWeakened(root, id);  // no agent reviews it: for you to see
     // The automatic round: the failure goes back to the same worker.
     if (it->state == queue::State::Running && m_tasks.contains(it->task)) {
         taskboard::Task& t = m_tasks[it->task];

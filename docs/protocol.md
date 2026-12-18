@@ -2780,7 +2780,9 @@ changes: …"), fixes?, fix_of?, timeout?,
 budget_usd?, sandbox_allow? (paths), blocked_kind? ("question" | "prompt" |
 "limit" | "sandbox", while blocked), behind?, behind_text? ("behind main by
 3"), waiting? (why a ready item hasn't started), review_by?, review?
-("suggest" | "send_back" | "accept" | "off"), reviewer? (its worker id),
+("suggest" | "send_back" | "accept" | "off"), weakened_tests? ("allow"),
+weakened_text? (the weakened tests Cortland's scan found in its change, with
+file and line, or why it couldn't scan all of it), reviewer? (its worker id),
 review_model? (the reviewer's model: "opus", "gemini-4-neon-medium"),
 review_pending? (checks passed, its reviewer starting), review_started?, review_round?, verdict? ("accept" | "follow_ups" |
 "send_back" | "needs_you"), verdict_label? ("accepted", "accepted with
@@ -3033,7 +3035,9 @@ report, change nothing, and give one verdict with `queue_verdict`. The item
 stays in review (`agent_review: "reviewing"`) until it does. What the
 verdict leads to: `needs_you` is always the person's; `accept` and
 `follow_ups` accept only with `review: accept` (`queue_accept`'s path, logged
-from the reviewer; never a merge); `send_back` goes to the worker as
+from the reviewer; never a merge), and not while the change weakens tests or
+couldn't be scanned for it (`weakened_text`; then it's recorded as
+`needs_you`, unless the item has an approved `weakened_tests: allow`); `send_back` goes to the worker as
 `queue_send_back` does (`<cortland from="<task>.<n> reviewer"
 kind="feedback">`) with `review: send_back` or `accept` while `review_round`
 ≤ `[queue] max_review_rounds` (default 2); anything else is left for the

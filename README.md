@@ -824,8 +824,9 @@ paths, names, keys or logs, and nothing is sent anywhere.
   It teaches a planning agent to turn a discussion into specs and stacked
   phases and `cortland-ctl queue propose` them for your preview in the queue
   panel ("add it to my queue", or **Plan work with an agent** from the panel),
-  answers queue workers' questions as the stack's lead, and tells a queue
-  worker when to ask and when to add a fix item. Cortland keeps it up to date
+  answers queue workers' questions as the stack's lead. Queue workers and
+  reviewers don't load it: their briefs say when to ask and when to add a fix
+  item. Cortland keeps it up to date
   on every start; point the skill directory at your own copy with a symlink
   and Cortland leaves it alone.
 
@@ -836,7 +837,8 @@ paths, names, keys or logs, and nothing is sent anywhere.
   configured checks and can request an independent review. By default,
   you decide whether to accept each item. With `review: accept`, the
   reviewer can accept work automatically, including in **Agent signs off**
-  and **Overnight** plans. Acceptance can unblock the next phase. Pushing
+  and **Overnight** plans. Work that deletes, skips or thins out tests still
+  comes to you, unless you allow it (`weakened_tests: allow`). Acceptance can unblock the next phase. Pushing
   and merging still require your explicit action.
 
   The work queue is on by default. To hide it, uncheck Preferences → Agents →

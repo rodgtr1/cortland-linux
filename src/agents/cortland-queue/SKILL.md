@@ -1,6 +1,6 @@
 ---
 name: cortland-queue
-description: Plan work with the person for Cortland's work queue and propose it for their preview, answer queue workers' questions as the stack's lead, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue ("Plan work with an agent" from the queue panel), "add it to my queue", turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), when the person asks you to draft their answer to one (kind="draft", or a brief that says to draft the answer with queue draft), or when your brief says you are working on a queue item (the text "Do queue item q…") or reviewing one ("Review queue item q…").
+description: Plan work with the person for Cortland's work queue and propose it for their preview, or answer queue workers' questions as the stack's lead. Use when running inside Cortland and asked to queue work, plan work for the queue ("Plan work with an agent" from the queue panel), "add it to my queue", turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), or when the person asks you to draft their answer to one (kind="draft", or a brief that says to draft the answer with queue draft). Queue workers and reviewers don't need it: their briefs carry their instructions.
 ---
 
 # Cortland Queue
@@ -20,9 +20,9 @@ Check first: `test "$CORTLAND_ENV" = 1 && cortland-ctl queue status`. If that fa
 "The queue is off", tell the person it's turned on in Preferences > Agents > Work queue;
 don't work around it.
 
-From an agent's pane you can **propose and read** (`propose`, `list`, `show`, `status`, `audit`),
-and a queue worker or reviewer can add fix items (`add --fix-of`). Adding a plan, marking
-ready, starting the runner, accepting and sending back are the person's.
+From an agent's pane you can **propose and read** (`propose`, `list`, `show`, `status`, `audit`).
+Adding a plan, marking ready, starting the runner, accepting and sending back are the
+person's. (Queue workers and reviewers work from their briefs, not this skill.)
 
 ## Which queue
 
@@ -182,6 +182,7 @@ done_when: "…"       # when not "the checks pass" (verify)
 timeout: 2h          # the worker is stopped after this, and the item goes to review
 budget_usd: 10       # likewise once its cost crosses this
 sandbox: false       # only when it truly needs the host (sandboxed is the default)
+weakened_tests: allow  # only when the work is to remove or thin out tests; the person sets it, so say why
 ---
 ```
 
@@ -200,8 +201,8 @@ independent.
 
 A stack is one file with `stack: true` and one `##` section per phase; each phase
 builds on the one before it, and `after:` at the top applies to the first. A phase can
-override `worker`, `review_by`, `done_when`, `after_mode`, `paths`, `timeout`, `budget_usd` or
-`sandbox` with `key: value` lines right under its heading:
+override `worker`, `review_by`, `done_when`, `after_mode`, `paths`, `timeout`, `budget_usd`,
+`weakened_tests` or `sandbox` with `key: value` lines right under its heading:
 
 ```markdown
 ---
@@ -302,159 +303,3 @@ answers so far and the question.
   send it. It's refused once the worker has its answer. A pane Cortland opened closes
   once your draft is in. As the lead, this isn't `queue answer`: the question is the
   person's now.
-
-## Working on a queue item
-
-Your brief says "Do queue item q…". You are in your own worktree on your own branch;
-Cortland leads your task, and a reviewer agent and the person review it. Feedback from
-either arrives in your input.
-
-- Commit on your branch. Never merge, rebase or push.
-- Commits are the person's: Cortland gives git their name and email. If a commit fails
-  because git doesn't know who you are, ask; never set an identity yourself (no
-  `git config user.*`, no `--author`, no `-c user.*`).
-- Report with `cortland-ctl report "<what you did, against done-when>"`. Cortland runs
-  the checks; if they fail you get the failure once to fix.
-- Save evidence (screenshots, recordings, logs that show the work) in the item's
-  evidence folder, `.cortland/queue/reports/<id>/` in the main checkout (your brief gives
-  the full path; your sandbox can write it). Not a scratch or temp folder: it's gone by
-  review. Cite each file in your report by that path. The reviewer and the person look
-  there; a change to the interface needs a screenshot of it.
-
-**Waiting on commands.** A turn that ends without a report starts a clock: after
-`[queue] idle_timeout` (15 minutes by default) you're reminded once, and idle that long
-again, the item goes to the person.
-
-- Run long or background commands under `timeout` (`timeout 10m make test`).
-- Give any polling or wait loop a deadline, and make it print why it stopped.
-- Before reporting, stop every background process you started.
-- Don't end your turn to wait on something you can't see making progress.
-
-**Ask or add a fix item?**
-
-- Something unclear in your spec, or a bug outside your item that **blocks** you:
-  `cortland-ctl ask "<question>"`. The item shows as blocked until it's answered: by the
-  stack's lead (the agent that planned it, `from="lead"`) when it has one, else the
-  person. The answer arrives in your input. A "Correction from the person, overruling the
-  lead" replaces the lead's answer: follow it.
-- A bug outside your item that **doesn't block** you (often in a phase you build on):
-  don't fix it in your branch, which would mix unreviewed changes into your diff. Check
-  for drift first ("Does it belong on this stack?", below). If the stack needs it fixed,
-  add a fix item and carry on; if not, note it briefly in your report and carry on.
-
-  ```sh
-  cortland-ctl queue add --fix-of <id of the item whose work has the bug> \
-      --test <the failing test>[,<another>] \
-      "<what's wrong, where, and how to tell it's fixed>"
-  ```
-
-  It's checked against what's known first ("Is it known already?", below). "How to tell
-  it's fixed" follows the done-when rules in "Writing the spec", flaky tests included. So
-  does a reviewer's `--fix-of` item.
-
-  It's a draft at the end of that item's stack, for the person to mark ready. Mention
-  it in your report. The same rule as planning step 2 decides which item it's a fix
-  of: one that touches what an open item is changing is `--fix-of` that item, so it
-  runs after it rather than loose beside it. Related fixes small enough to review in
-  one sitting are one fix item, not several.
-- **The sandbox denies something** you need (a read-only file system, permission
-  denied, no network, a path that isn't there): don't work around it. Ask with the
-  reason first: `cortland-ctl ask "sandbox denied: <the path or command, and why you
-  need it>"`. The person can allow that path for this item or run it unsandboxed.
-- Stopped at a prompt you can't answer yourself: the item shows as blocked on it, and
-  the person answers in your pane.
-- Told to stop because your base changed (a dependency was retried or dropped): stop;
-  don't commit more.
-
-## Does it belong on this stack?
-
-For workers and reviewers, before any `--fix-of` item. Each one is more work the stack's
-PR waits for, and a fix of a fix of a fix is often a sign that the work has drifted from
-what was asked. Take most care when your item is itself a fix, or the stack already has
-follow-ups. Pause and compare the finding with the **original task's** intent, not with
-the last fix: `cortland-ctl queue show <id>` prints an item's `spec`, and its `fix_of`
-when it's a fix, so follow that back to the first item.
-
-- **The change broke something that worked, or misses something the original spec asks
-  for:** always flag it, however many fixes came before. Drift is never a reason to let a
-  real bug through.
-- **An edge case that was there before this work, or a cleanup beside the original goal:**
-  don't chain another fix onto the stack. Note it briefly (a reviewer in the sign-off, a
-  worker in the report), so the person can decide whether to queue it separately later.
-
-Write a fix that does belong in plain English: what goes wrong, when, and how to tell it's
-fixed. No boilerplate labels or code phrases.
-
-## Is it known already?
-
-A worker or reviewer on a long-lived stack keeps finding what others have: a failure
-fixed on main since the stack started, or one a fix item (maybe a fix of a fix, in another
-stack) already has. So before you add a fix item that belongs on the stack:
-
-1. Get the evidence: which test fails, with what message, on which commit, and the cause
-   if you know it. Every fix of a phase inherits its title ("Fix: Phase 3 …"), so a title
-   says nothing about whether two are the same.
-2. Add it with `--test` for each failing test and those tests only. `--check` compares
-   without adding anything. Cortland looks through every item in the queue, fixes of fixes
-   included, and the commits the default branch has that your branch doesn't. If something
-   may be the same, nothing is added and it prints what, where that is, and its spec.
-3. Read what it names (`cortland-ctl queue show <id>`, `git show <commit>`), compare the
-   failing tests and causes, then do one of these:
-   - **In the queue already**, the same failure and cause: add nothing; name the item in
-     your report or sign-off.
-   - **Fixed upstream, not on your stack**: don't fix it again. Report that the branch
-     needs the default branch brought in and the test run again after. That step is the
-     person's: you never merge or rebase (but an item whose brief names the one commit to
-     merge, from the person's Fix conflicts, does merge that).
-   - **Its fix is on your branch**: run the test again on your latest commit. If it still
-     fails, the fix didn't hold: add it, with `--distinct`.
-   - **Part of it is known**: add the rest alone, with a spec and `--test` for that part.
-     One spec never covers a test another item has.
-   - **Another problem**, though the test or file is the same: the same command with
-     `--distinct "<why, naming each item it found>"`. Two fixes of one phase are fine.
-   - **You can't tell**: the same command with `--uncertain "<what you saw and why you
-     can't tell, naming each item>"`. It's added as a draft with your reason for the person.
-
-Never leave a finding out: each is either added, or in your report or sign-off (with what
-has it, or as a note when it doesn't belong on this stack). A finding with no test is compared by its text and the files and code it names, so name them.
-If it says origin couldn't be asked, or has commits not fetched here, say in your report
-that the default branch wasn't fully checked. One look is enough: don't poll for changes.
-
-## Reviewing a queue item
-
-Your brief says "Review queue item q…": a worker did it, its checks passed, and you
-judge it with fresh eyes. You are in its worktree, on its branch.
-
-- Read the change: `git diff <base>...<branch>` (your brief names both), `git log`, and
-  the code around it. Judge it against the spec and its done-when. Don't go by the
-  worker's report or commit messages.
-- Change nothing: no edits, commits, checkouts, merges or pushes, and leave no new
-  files. Reading and running the tests are fine. Cortland records the branch and the
-  worktree as your review starts; if either changed by your verdict, the verdict isn't
-  acted on and the item goes to the person.
-- Give exactly one verdict, which ends your review (your pane closes):
-
-  ```sh
-  cortland-ctl queue verdict <id> accept "<what you checked, why it passes>"
-  cortland-ctl queue add --fix-of <id> "<what's left, where, how to tell it's fixed>"   # each, first
-  cortland-ctl queue verdict <id> follow_ups "<sign-off naming the fix items>"
-  cortland-ctl queue verdict <id> send_back "<what's wrong, where, what done looks like>"
-  cortland-ctl queue verdict <id> needs_you "<what the person must decide>"
-  ```
-
-- Keep the bar high for real bugs: a regression the change introduced or a missed
-  requirement of the spec is always flagged.
-- Before you add a follow-up, check for drift ("Does it belong on this stack?", above),
-  above all when you're reviewing a fix or the stack already has follow-ups. An edge case
-  that was there before, or a cleanup beside the original goal, is no reason for another
-  `--fix-of` or a `send_back`: if nothing else is left, give `accept` and note it briefly
-  in the sign-off.
-- A follow-up is checked against what's known first ("Is it known already?", above). When
-  all that's left is known, give `accept` and name what has it: `follow_ups` needs an item
-  you added.
-- `follow_ups` when it passes but something the original task needs is left; `send_back` when it doesn't do
-  what the spec asks yet. `needs_you` only for what isn't yours: a change of scope, a
-  product choice, something you can't judge, or a change to the interface you can't
-  see (no screenshots of it in the item's evidence folder, which your brief names; you
-  can read it, not change it).
-- Don't `cortland-ctl report` or `ask`: a question counts as `needs_you`.

@@ -139,6 +139,15 @@ struct TreeSnap {
 QString reviewStatePath(const QString& qdir, const QString& id);
 TreeSnap snapTree(const QString& root, const QString& worktree, const QString& branch);
 
+// The tests a change weakens, `base` to `head` (docs/queue.md, "Weakened
+// tests"), with risk::scan's rules. `note`: why not all of it was scanned.
+struct WeakenedScan {
+    QString base, head;
+    QStringList found;
+    QString note;
+};
+WeakenedScan scanWeakened(const QString& root, const QString& base, const QString& head);
+
 QString checksResult(const QString& qdir, const queue::Item& it);
 QString checksSummary(const QString& qdir, const queue::Item& it);
 taskboard::Worker* latestReviewer(taskboard::Task& t);

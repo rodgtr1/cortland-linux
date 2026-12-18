@@ -17,12 +17,14 @@
 #include "agytrust.h"
 #include "agentstate.h"
 #include "config.h"
+#include "gitservice.h"
 #include "headlessvt.h"
 #include "ptyprocess.h"
 #include "ipcserver.h"
 #include "panenames.h"
 #include "sandbox.h"
 #include "queue.h"
+#include "riskscan.h"
 #include "taskboard.h"
 #include "verify.h"
 #include "worktrees.h"
@@ -535,6 +537,51 @@ TreeSnap snapTree(const QString& root, const QString& worktree, const QString& b
                        QCryptographicHash::hash(QJsonDocument(s.files).toJson(QJsonDocument::Compact), QCryptographicHash::Sha1)
                            .toHex()
                            .left(16));
+    return s;
+}
+
+WeakenedScan scanWeakened(const QString& root, const QString& base, const QString& head) {
+    WeakenedScan s{base, head, {}, {}};
+    if (head.isEmpty()) {
+        s.note = QStringLiteral("its branch has no commit to read");
+        return s;
+    }
+    if (base.isEmpty()) {
+        s.note = QStringLiteral("no base commit was pinned when its branch was made");
+        return s;
+    }
+    auto why = [](const Git& g) {
+        const QString line = g.err.trimmed().section(QLatin1Char('\n'), 0, 0);
+        return line.isEmpty() ? QStringLiteral("git failed") : line;
+    };
+    const Git from = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--end-of-options"),
+                                base + QStringLiteral("^{commit}")});
+    if (!from.ok) {
+        s.note = QStringLiteral("its base commit %1 can't be read (%2)").arg(base.left(12), why(from));
+        return s;
+    }
+    // In the main checkout, whose .gitattributes the worker can't change: its
+    // own could call a test file binary and hide what changed.
+    QStringList args{QStringLiteral("diff-tree"), QStringLiteral("-r"), QStringLiteral("--no-renames"), QStringLiteral("--no-color"),
+                     QStringLiteral("--no-ext-diff"), QStringLiteral("--no-textconv")};
+    const QStringList commits{from.out.trimmed(), head};
+    const Git names = git(root, args + QStringList{QStringLiteral("--name-status")} + commits);
+    const Git patch = names.ok ? git(root, args + QStringList{QStringLiteral("-p"), QStringLiteral("-U3"), QStringLiteral("--src-prefix=a/"),
+                                                              QStringLiteral("--dst-prefix=b/")} + commits)
+                               : names;
+    if (!patch.ok) {
+        s.note = QStringLiteral("its changes since %1 can't be read (%2)").arg(base.left(12), why(patch));
+        return s;
+    }
+    const QHash<QString, QString> byPath = git::splitDiffByFile(patch.out);
+    QList<turns::Change> changes;
+    for (const git::BranchDiffEntry& e : git::parseNameStatusOutput(names.out))
+        changes << turns::Change{e.path,
+                                 e.status == QLatin1Char('D')   ? git::FileStatus::Deleted
+                                 : e.status == QLatin1Char('A') ? git::FileStatus::Added
+                                                                : git::FileStatus::Modified,
+                                 byPath.value(e.path)};
+    for (const risk::Finding& f : risk::weakenedTests(changes, &s.note)) s.found << queue::weakenedLabel(f.message, f.path, f.line);
     return s;
 }
 
