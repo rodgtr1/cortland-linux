@@ -536,7 +536,7 @@ Rectangle {
             const expect = expectOf(next)
             expect.expect_remote = res.remote_head || ""
             confirmPush = { stack: stack, expect: expect,
-                            note: res.foreign_note || qsTr("Push to PR would move %1 from %2 to %3.")
+                            note: res.foreign_note || qsTr("Update PR would move %1 from %2 to %3.")
                                       .arg(res.pr_branch || "").arg(String(res.remote_head || "").slice(0, 7))
                                       .arg(String(res.commit || "").slice(0, 7)) }
         })
@@ -548,7 +548,7 @@ Rectangle {
         if (t < 3600) return qsTr("%1m %2s").arg(Math.floor(t / 60)).arg(t % 60)
         return qsTr("%1h %2m").arg(Math.floor(t / 3600)).arg(Math.floor(t % 3600 / 60))
     }
-    function toneOf(t) { return t === "done" ? cDone : t === "needs" ? cNeeds : t === "blocked" ? cBlocked : cSub }
+    function toneOf(t) { return t === "done" ? cDone : t === "needs" ? cNeeds : t === "blocked" ? cBlocked : t === "run" ? cRunning : cSub }
     // The card's PR once Open PR made it: "PR #12 opened", or "PR opened".
     function prOpenedText(r) {
         if (!r || !r.pr_url) return ""
@@ -1762,9 +1762,16 @@ Rectangle {
                             // blocked, but it's the Unsent card, so the drawer and no
                             // review/blocked/stale actions.
                             readonly property bool unsent: n.kind === "Unsent"
-                            // A review card opens the review box; the rest, the drawer.
+                            // A review card opens the review box; ready/held cards
+                            // open the drawer on their latest phase (or loose item);
+                            // the rest open the drawer directly.
                             function open() {
-                                if (n.role === "stack_ready" || n.role === "stack_held") return
+                                if (n.role === "stack_ready" || n.role === "stack_held") {
+                                    const phases = (n.ready && n.ready.phases) || []
+                                    const targetId = phases.length > 0 ? phases[phases.length - 1].id : (n.loose ? n.id : "")
+                                    if (targetId) view.select(targetId)
+                                    return
+                                }
                                 if (n.role === "review" && !unsent) view.openReview(n.id)
                                 else view.select(n.id)
                             }
@@ -1772,9 +1779,11 @@ Rectangle {
                             // Its PR is open with everything accepted: the PR, one line
                             // on how it does, and what to do. The rest is the drawer's.
                             readonly property bool prOpen: !!n.next && n.next.status === "published"
-                            // Anywhere on a review card (its buttons keep their own taps).
-                            HoverHandler { enabled: card.n.role === "review" && !card.unsent; cursorShape: Qt.PointingHandCursor }
-                            Tap { enabled: card.n.role === "review" && !card.unsent; onTapped: card.open() }
+                            // Anywhere on a review or ready/held card (buttons keep their own taps).
+                            readonly property bool cardClickable: (card.n.role === "review" && !card.unsent)
+                                                                  || card.n.role === "stack_ready" || card.n.role === "stack_held"
+                            HoverHandler { enabled: card.cardClickable; cursorShape: Qt.PointingHandCursor }
+                            Tap { enabled: card.cardClickable; onTapped: card.open() }
                             Column {
                                 id: cardCol
                                 x: view.px(view.narrow ? 14 : 18)
@@ -2066,7 +2075,7 @@ Rectangle {
                                         HoverHandler { id: heldWhyHover }
                                         ToolTip.visible: heldWhyHover.hovered
                                         ToolTip.delay: 600
-                                        ToolTip.text: qsTr("Open PR and Push to PR wait until every fix is accepted or dropped. An open PR stays as it is until then.")
+                                        ToolTip.text: qsTr("Open PR and Update PR wait until every fix is accepted or dropped. An open PR stays as it is until then.")
                                     }
                                     Item {  // a Tap right on a Text in a Flickable never fires
                                         width: parent.width
@@ -2224,7 +2233,7 @@ Rectangle {
                                         enabled: !view.prBusy(card.n.id) && (unsure || !nx || !!nx.enabled)
                                         text: view.prLabel(card.n.id, nx ? nx.label
                                               : opened ? qsTr("View PR")
-                                              : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR"))
+                                              : r.pr_url ? qsTr("Update PR") : qsTr("Open PR"))
                                         primary: true; size: 32
                                         onClicked: nx || unsure ? view.runNext(card.n.id, nx)
                                                       : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
@@ -2236,7 +2245,7 @@ Rectangle {
                                         qv: view
                                         visible: card.n.role === "stack_ready" && !!view.confirmPush && view.confirmPush.stack === card.n.id
                                         enabled: !view.prBusy(card.n.id)
-                                        text: view.prLabel(card.n.id, qsTr("Push to PR")); primary: true; size: 32
+                                        text: view.prLabel(card.n.id, qsTr("Update PR")); primary: true; size: 32
                                         onClicked: view.openStackPr(card.n.id, view.confirmPush.expect, true)
                                     }
                                     QueueButton {

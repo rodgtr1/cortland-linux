@@ -434,7 +434,7 @@ QJsonObject audit(const QString& scope, const QList<Item>& items, const AuditFac
             set("absent", p->look.state == QLatin1String("OPEN") ? QStringLiteral("not on %1, which is open").arg(p->label)
                                                                  : QStringLiteral("%1 was closed without merging, and without it").arg(p->label));
             if (p->look.state == QLatin1String("OPEN"))
-                step(QStringLiteral("Push to PR for %1 (on its card in the Queue panel), then merge %2").arg(r.unit, p->label), {}, p->url);
+                step(QStringLiteral("Update PR for %1 (on its card in the Queue panel), then merge %2").arg(r.unit, p->label), {}, p->url);
             else step(newPr);
         } else {
             set("no_record", QStringLiteral("not in %1's history, and no PR is recorded for it: never published, or squashed or rewritten by hand, "

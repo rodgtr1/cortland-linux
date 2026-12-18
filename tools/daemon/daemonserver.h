@@ -452,7 +452,10 @@ private:
         QString kind;   // question, answer, feedback, proposal
         QString stamp;  // a question's lead_asked: a newer ask makes it stale
     };
-    void deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag = {});
+    // `event`: what it says as a wait_children event, when a worker's news for
+    // its lead (tellLead).
+    void deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag = {},
+                     const QJsonObject& event = {});
     void flushOutbox(const QString& paneId);
     // Held: never typed, it waits on the person. Released: it no longer
     // does (it waits on the agent). Delivering: it's being typed now.
@@ -462,7 +465,11 @@ private:
     void scheduleFlush(const QString& paneId, int ms);
     // A queue worker's pane: its item, for mail to it (empty: not one).
     MailTag workerMailTag(const QString& paneId, const QString& kind);
-    void workerEvent(const QString& childId, QJsonObject event);
+    bool tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
+                  const QString& taskId, QJsonObject event, const MailTag& tag = {});
+    IpcConnection* takeChildWaiter(const QString& lead);
+    void keepChildEvent(const QString& lead, const QJsonObject& event);
+    QList<QJsonObject> takeChildEvents(const QString& lead);
     void onWorkerSessionExited(DaemonSession* session, int exitCode);
     void handleTask(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& paneId,
                     const QString& callerPane, const DaemonSession* callerSession);
@@ -1330,11 +1337,13 @@ private:
         QString held;           // why it waits
         bool heldReported = false;
         bool started = false;   // the agent started its turn after Enter
+        QJsonObject event;      // a worker's news: the lead's next wait takes it instead, until it's typed
     };
     QHash<QString, QList<OutMail>> m_outbox;
     QSet<QString> m_flushing;
     int m_mailHumanMs = 20000;   // waiting on the person: the Queue hears
     int m_mailConfirmMs = 5000;  // the agent must start its turn by then
+    // Workers' news for a lead with no running session to type it into.
     QHash<QString, QList<QJsonObject>> m_childEvents;
     QList<ChildWaiter> m_childWaiters;
     QStringList m_windowEnv;

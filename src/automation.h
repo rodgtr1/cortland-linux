@@ -302,10 +302,21 @@ private:
     bool runsAgent(TerminalView* view) const;
     // Queues an envelope for a pane; it's typed in, then Enter, once nobody
     // has typed there for a moment, one message at a time.
-    void deliver(const QString& paneId, const QString& envelope);
+    // `event`: what it says as a wait_children event, when a worker's news
+    // for its lead (tellLead).
+    void deliver(const QString& paneId, const QString& envelope, const QJsonObject& event = {});
     void flushOutbox(const QString& paneId);
-    // Something happened to a worker that its lead may be waiting on.
+    // Something happened to a worker that its lead may be waiting on, and that
+    // is never typed (its agent's state): kept for the next wait.
     void workerEvent(const QString& childId, QJsonObject event);
+    // A worker's report, question, message or exit, told to its lead once: in
+    // a live wait_children's reply (true), or typed into the lead's pane.
+    bool tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
+                  const QString& taskId, QJsonObject event);
+    QJsonObject buildChildEvent(const QString& childId, QJsonObject event);
+    IpcConnection* takeChildWaiter(const QString& lead);
+    void keepChildEvent(const QString& lead, const QJsonObject& event);
+    QList<QJsonObject> takeChildEvents(const QString& lead);
     void onPaneFinished(TerminalView* view, int exitCode);
     void waitChildren(IpcConnection* c, const QString& lead, int timeoutMs);
     // pane_split's work, shared with task_spawn (`worker`: "task worker-id"
@@ -464,7 +475,11 @@ private:
     QHash<int, QString> m_pendingReplaces;  // the pane it takes that name over from
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
     QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to
-    QHash<QString, QStringList> m_outbox;   // pane -> envelopes waiting to be typed in
+    struct Mail {
+        QString envelope;
+        QJsonObject event;  // a worker's news: the lead's next wait takes it instead, until it's typed
+    };
+    QHash<QString, QList<Mail>> m_outbox;   // pane -> mail waiting to be typed in
     QSet<QString> m_flushing;               // panes with a delivery scheduled
     QHash<QString, QList<QJsonObject>> m_childEvents;  // lead -> events no wait has returned yet
     struct ChildWaiter {

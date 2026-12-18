@@ -54,19 +54,41 @@ Column {
         HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
         TapHandler { onTapped: Qt.openUrlExternally(box.pr.url) }
     }
-    Text {
-        objectName: "queueNextHeadline:" + box.unit
+    Row {
+        id: headlineRow
         width: parent.width
-        text: box.n.headline || ""
-        color: box.qv.toneOf(box.n.tone)
-        wrapMode: Text.WordWrap
-        font.pixelSize: box.qv.px(12)
-        font.weight: Font.Medium
-        HoverHandler { id: headlineHover; enabled: box.brief || box.plain }
-        ToolTip.visible: headlineHover.hovered && ToolTip.text.length > 0
-        ToolTip.delay: 600
-        ToolTip.text: !(box.brief || box.plain) ? ""
-            : [box.n.reason || ""].concat((box.n.remains || []).map(r => "• " + r.line)).filter(x => x).join("\n")
+        spacing: box.qv.px(6)
+        readonly property bool running: box.n.tone === "run"
+        Rectangle {
+            id: ciDot
+            objectName: "queueNextRunningDot:" + box.unit
+            visible: headlineRow.running
+            anchors.verticalCenter: parent.verticalCenter
+            width: box.qv.px(7)
+            height: width
+            radius: width / 2
+            color: box.qv.cRunning
+            SequentialAnimation on opacity {
+                running: ciDot.visible
+                loops: Animation.Infinite
+                NumberAnimation { from: 1.0; to: 0.3; duration: 900; easing.type: Easing.InOutSine }
+                NumberAnimation { from: 0.3; to: 1.0; duration: 900; easing.type: Easing.InOutSine }
+            }
+        }
+        Text {
+            objectName: "queueNextHeadline:" + box.unit
+            width: parent.width - (ciDot.visible ? ciDot.width + headlineRow.spacing : 0)
+            text: box.n.headline || ""
+            color: box.qv.toneOf(box.n.tone)
+            wrapMode: Text.WordWrap
+            font.pixelSize: box.qv.px(12)
+            font.weight: Font.Medium
+            HoverHandler { id: headlineHover; enabled: box.brief || box.plain }
+            ToolTip.visible: headlineHover.hovered && ToolTip.text.length > 0
+            ToolTip.delay: 600
+            ToolTip.text: !(box.brief || box.plain) ? ""
+                : [box.n.reason || ""].concat((box.n.remains || []).map(r => "• " + r.line)).filter(x => x).join("\n")
+        }
     }
     Text {
         objectName: "queueNextWhy:" + box.unit

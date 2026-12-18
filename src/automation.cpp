@@ -964,6 +964,9 @@ void Automation::fillProof(QVariantMap& row, const proof::Proof& sent, proof::Si
     row["proofRoot"] = root;
     row["proofAsked"] = sent.asked;
     row["proofAskedFrom"] = sent.askedFrom;
+    // A checkout that isn't here (a remote window's, a removed worktree) can't
+    // be read: nothing to say about its setup.
+    row["proofNoSite"] = QFileInfo(root).isDir() && proof::missingSite(sent, sig.changed, sig.config);
     if (d.level == proof::Level::Card) {
         // Skipping proof doesn't lower the level: the card says none came,
         // over what the report and checks say.
@@ -1390,24 +1393,29 @@ bool Automation::runsAgent(TerminalView* v) const {
     return acceptsMessages(v) && v->agentState() != "idle" && !v->agent()->heuristicReady();
 }
 
-void Automation::deliver(const QString& paneId, const QString& envelope) {
-    m_outbox[paneId] << envelope;
+void Automation::deliver(const QString& paneId, const QString& envelope, const QJsonObject& event) {
+    m_outbox[paneId] << Mail{envelope, event};
     flushOutbox(paneId);
 }
 
 void Automation::flushOutbox(const QString& paneId) {
     if (m_flushing.contains(paneId)) return;
     TerminalView* v = pane(paneId);
-    if (!v || !v->running()) {
-        m_outbox.remove(paneId);  // nobody left to read it
+    if (!v || !v->running()) {  // nobody left to read it
+        const QList<Mail> gone = m_outbox.take(paneId);
+        for (const Mail& m : gone)
+            if (v && !m.event.isEmpty()) keepChildEvent(paneId, m.event);  // for a wait, if it runs again
         return;
     }
     if (!runsAgent(v)) {  // held until an agent runs there (onAgentState)
         if (m_outbox.value(paneId).isEmpty()) m_outbox.remove(paneId);
         return;
     }
-    QStringList& queue = m_outbox[paneId];
+    static const QString held = tr("Messages from other agents are waiting: send or clear what you've typed "
+                                   "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them.");
+    QList<Mail>& queue = m_outbox[paneId];
     if (queue.isEmpty()) {
+        if (v->notice() == held) v->setNotice({});  // a wait took what waited
         m_outbox.remove(paneId);
         return;
     }
@@ -1415,13 +1423,11 @@ void Automation::flushOutbox(const QString& paneId) {
     // in the middle of their sentence.
     // Unsent text of theirs waits too: a message typed in after it would be
     // glued on and sent with it. The pane says why its messages are waiting.
-    static const QString held = tr("Messages from other agents are waiting: send or clear what you've typed "
-                                   "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them.");
     const qint64 sinceKey = v->msSinceKey();
     const bool typing = (sinceKey >= 0 && sinceKey < 1500) || v->hasUnsentInput();
     if (v->hasUnsentInput() && v->notice().isEmpty()) v->setNotice(held);
     if (!v->hasUnsentInput() && v->notice() == held) v->setNotice({});
-    if (!typing) sendToAgent(paneId, queue.takeFirst());
+    if (!typing) sendToAgent(paneId, queue.takeFirst().envelope);
     if (queue.isEmpty() && !typing) {
         m_outbox.remove(paneId);
         return;
@@ -1434,9 +1440,7 @@ void Automation::flushOutbox(const QString& paneId) {
     });
 }
 
-void Automation::workerEvent(const QString& childId, QJsonObject event) {
-    const QString lead = m_parentOf.value(childId);
-    if (lead.isEmpty()) return;
+QJsonObject Automation::buildChildEvent(const QString& childId, QJsonObject event) {
     event["pane_id"] = childId;
     event["name"] = senderLabel(childId);
     taskboard::Worker* worker = nullptr;
@@ -1445,19 +1449,82 @@ void Automation::workerEvent(const QString& childId, QJsonObject event) {
         event["worker"] = worker->id;
     }
     event["at"] = isoNow();
-    QList<ChildWaiter> waiting;
-    for (int i = m_childWaiters.size() - 1; i >= 0; --i)
-        if (m_childWaiters[i].lead == lead) waiting << m_childWaiters.takeAt(i);
-    if (waiting.isEmpty()) {
-        QList<QJsonObject>& pending = m_childEvents[lead];
-        pending << event;
-        while (pending.size() > 100) pending.removeFirst();
-        return;
-    }
-    for (const ChildWaiter& w : waiting) {
+    return event;
+}
+
+// The oldest wait_children on `lead` whose client is still there, no longer
+// waiting; null when there is none. Ones whose client went away are dropped.
+IpcConnection* Automation::takeChildWaiter(const QString& lead) {
+    for (qsizetype i = 0; i < m_childWaiters.size();) {
+        if (m_childWaiters[i].lead != lead) {
+            ++i;
+            continue;
+        }
+        const ChildWaiter w = m_childWaiters.takeAt(i);
         if (w.timer) w.timer->stop();
-        if (w.connection) w.connection->reply(ok({{"matched", true}, {"events", QJsonArray{event}}}));
+        if (!w.connection) continue;
+        if (!w.connection->peerGone()) return w.connection;
+        w.connection->reply(fail("The client is gone"));  // closes it
     }
+    return nullptr;
+}
+
+void Automation::keepChildEvent(const QString& lead, const QJsonObject& event) {
+    QList<QJsonObject>& pending = m_childEvents[lead];
+    pending << event;
+    while (pending.size() > 100) pending.removeFirst();
+}
+
+void Automation::workerEvent(const QString& childId, QJsonObject event) {
+    const QString lead = m_parentOf.value(childId);
+    if (lead.isEmpty()) return;
+    event = buildChildEvent(childId, event);
+    QList<IpcConnection*> waiting;
+    while (IpcConnection* c = takeChildWaiter(lead)) waiting << c;
+    if (waiting.isEmpty()) return keepChildEvent(lead, event);
+    for (IpcConnection* c : std::as_const(waiting)) c->reply(ok({{"matched", true}, {"events", QJsonArray{event}}}));
+}
+
+// As cortlandd's DaemonServer::tellLead: in a live wait's reply, or typed
+// into the lead's pane, never both.
+bool Automation::tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
+                          const QString& taskId, QJsonObject event) {
+    if (lead.isEmpty()) return false;
+    const QString type = event.value("type").toString();
+    event = buildChildEvent(childId, event);
+    event["from"] = from;
+    event["text"] = agentmail::clean(text);
+    if (!taskId.isEmpty()) event["task"] = taskId;
+    if (IpcConnection* waiter = takeChildWaiter(lead)) {
+        waiter->reply(ok({{"matched", true}, {"events", QJsonArray{event}}}));
+        return true;
+    }
+    const TerminalView* l = pane(lead);
+    if (!l || !l->running()) {
+        keepChildEvent(lead, event);  // no program to type it into
+        return false;
+    }
+    QList<QPair<QString, QString>> attributes{{"task", taskId}};
+    if (type != "message") attributes << qMakePair(QStringLiteral("kind"), type);
+    deliver(lead, agentmail::wrap(from, text, attributes), event);
+    return false;
+}
+
+// What `lead`'s workers sent that hasn't reached it, oldest first: taken out
+// of its mail, so it isn't typed as well.
+QList<QJsonObject> Automation::takeChildEvents(const QString& lead) {
+    QList<QJsonObject> events = m_childEvents.take(lead);
+    if (auto box = m_outbox.find(lead); box != m_outbox.end()) {
+        for (qsizetype i = 0; i < box->size();) {
+            if (box->at(i).event.isEmpty()) ++i;
+            else events << box->takeAt(i).event;
+        }
+        // (An emptied box goes at its next flush, with the pane's notice.)
+    }
+    std::stable_sort(events.begin(), events.end(), [](const QJsonObject& a, const QJsonObject& b) {
+        return a.value("at").toString() < b.value("at").toString();
+    });
+    return events;
 }
 
 void Automation::onPaneFinished(TerminalView* view, int exitCode) {
@@ -1469,23 +1536,24 @@ void Automation::onPaneFinished(TerminalView* view, int exitCode) {
     taskboard::Task* task = taskOfWorker(id, &worker);
     const QString target = worker ? worker->id : name.isEmpty() ? id : name;
     const QString report = agentmail::exitReport(exitCode, view->readVisible(), target);
-    if (TerminalView* l = pane(lead); l && l->running())
-        deliver(lead, agentmail::wrap(senderLabel(id), report, {{"task", task ? task->id : QString()}, {"kind", "exit"}}));
     if (task && worker) {
         if (!worker->status.startsWith("accepted"))
             worker->status = exitCode < 0 ? QStringLiteral("ended") : QStringLiteral("exited %1").arg(exitCode);
         logToTask(*task, taskboard::label(*worker), "lead", "exit", report);
     }
-    workerEvent(id, {{"type", "exit"}, {"exit_code", exitCode}});
+    tellLead(id, lead, senderLabel(id), report, task ? task->id : QString(), {{"type", "exit"}, {"exit_code", exitCode}});
 }
 
 void Automation::waitChildren(IpcConnection* c, const QString& lead, int timeoutMs) {
-    if (QList<QJsonObject> pending = m_childEvents.take(lead); !pending.isEmpty()) {
+    if (c->peerGone()) return c->reply(fail("The client is gone"));  // nobody to take what's pending
+    if (const QList<QJsonObject> pending = takeChildEvents(lead); !pending.isEmpty()) {
         QJsonArray events;
         for (const QJsonObject& e : pending) events << e;
         c->reply(ok({{"matched", true}, {"events", events}}));
         return;
     }
+    if (std::none_of(m_parentOf.cbegin(), m_parentOf.cend(), [&](const QString& p) { return p == lead; }))
+        return c->reply(fail("No workers report to that pane; start them with report (cortland-ctl run)"));
     auto* timer = new QTimer(c);
     timer->setSingleShot(true);
     QPointer<IpcConnection> conn(c);
@@ -1938,12 +2006,10 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         const QString kind = ask ? QStringLiteral("question") : QStringLiteral("report");
         w->status = ask ? QStringLiteral("waiting on lead") : QStringLiteral("reported");
         TerminalView* leadView = pane(t->leadPane);
-        const bool delivered = runsAgent(leadView);
-        const bool queued = !delivered && leadView && leadView->running();
-        if (delivered || queued)
-            deliver(t->leadPane, agentmail::wrap(taskboard::label(*w), text, {{"task", t->id}, {"kind", kind}}));
         logToTask(*t, taskboard::label(*w), "lead", kind, text);
-        workerEvent(caller, {{"type", kind}});
+        const bool waited = tellLead(caller, t->leadPane, taskboard::label(*w), text, t->id, {{"type", kind}});
+        const bool delivered = waited || runsAgent(leadView);
+        const bool queued = !delivered && leadView && leadView->running();
         if (!ask) lookAtWorkerFiles(caller, true);
         QJsonObject result{{"task", t->id}, {"delivered", delivered}};
         if (queued) {
@@ -2705,7 +2771,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (!v) return c->reply(fail("Pane not found"));
         const QString sender = callerPane(c);
         if (sender == paneId) return c->reply(fail("A pane can't send a message to itself"));
-        const bool queued = !runsAgent(v);
+        bool queued = !runsAgent(v);
         taskboard::Worker* fromWorker = nullptr;
         taskboard::Task* fromTask = taskOfWorker(sender, &fromWorker);
         taskboard::Worker* toWorker = nullptr;
@@ -2718,7 +2784,11 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         taskboard::Task* task = fromTask ? fromTask : toTask;
         QString label = pane(sender) ? senderLabel(sender) : QStringLiteral("outside Cortland");
         if (task && !sender.isEmpty() && sender == task->leadPane) label = task->id + QStringLiteral(" lead");
-        deliver(paneId, agentmail::wrap(label, text, {{"task", task ? task->id : QString()}}));
+        const QString taskId = task ? task->id : QString();
+        if (sender.isEmpty() || m_parentOf.value(sender) != paneId)
+            deliver(paneId, agentmail::wrap(label, text, {{"task", taskId}}));
+        else if (tellLead(sender, paneId, label, text, taskId, {{"type", "message"}}))
+            queued = false;  // a worker writing to its lead, whose wait took it
         if (task) {
             const QString to = toWorker && toTask == task ? taskboard::label(*toWorker)
                                : paneId == task->leadPane ? QStringLiteral("lead")
@@ -2738,8 +2808,6 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                 logToTask(*task, QStringLiteral("Cortland"), taskboard::label(*toWorker), "note",
                           taskboard::proofSetAsideText());
         }
-        // A worker writing to its lead wakes the lead's wait.
-        if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) workerEvent(sender, {{"type", "message"}});
         QJsonObject result{{"from", label}};
         if (queued) {
             result["queued"] = true;
@@ -2754,10 +2822,6 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         const QString lead = r.contains("pane_id") ? paneId : callerPane(c);
         if (!isUuid(lead) || !pane(lead))
             return c->reply(fail("wait_children needs a pane: run it inside one, or name one"));
-        const bool hasWorkers = std::any_of(m_parentOf.cbegin(), m_parentOf.cend(),
-                                            [&](const QString& p) { return p == lead; });
-        if (!hasWorkers && !m_childEvents.contains(lead))
-            return c->reply(fail("No workers report to that pane; start them with report (cortland-ctl run)"));
         return waitChildren(c, lead, t);
     }
 

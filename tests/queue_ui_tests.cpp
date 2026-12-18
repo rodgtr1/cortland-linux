@@ -682,7 +682,7 @@ private slots:
         p.tap("queueStackPr:qfzna");
         QTRY_COMPARE(p.daemon.count("queue_stack_pr"), 1);
         p.daemon.ok(2, {{"preview", true}, {"remote_head", p.daemon.remoteHead}, {"commit", QString(40, 'c')}});
-        QTRY_COMPARE(p.text("queueStackPushAnyway:qfzna"), QString("Push to PR"));
+        QTRY_COMPARE(p.text("queueStackPushAnyway:qfzna"), QString("Update PR"));
 
         // A late draft of that fix.
         p.daemon.loose << fixture("qfixb", "Fix: Fix: Explain lead changes on the card", S::Draft, "qfixa", 'd');
@@ -705,7 +705,7 @@ private slots:
         QVERIFY(!p.shown("queueStackPushAnyway:qfzna"));
         p.daemon.loose[0].publishedCommit = p.daemon.remoteHead;
         refresh();
-        QCOMPARE(p.text("queueStackPr:qfzna"), QString("Push to PR"));
+        QCOMPARE(p.text("queueStackPr:qfzna"), QString("Update PR"));
         shot("push-card");
         p.tap("queueStackPr:qfzna");
         QTRY_COMPARE(p.daemon.count("queue_stack_pr"), 2);
@@ -732,7 +732,7 @@ private slots:
                                    {"reason", why}, {"outstanding", left}};
         p.open(width);
         QCOMPARE(p.text("queueNextHeadline:sone1"), QString("PR #9 is missing 1 accepted item"));
-        QCOMPARE(p.text("queueStackPr:sone1"), QString("Push to PR"));
+        QCOMPARE(p.text("queueStackPr:sone1"), QString("Update PR"));
         QCOMPARE(p.text("queueNextWhy:sone1"), brief ? QString() : why);
         QCOMPARE(p.shown("queueNextRemains:qone1"), !brief);
         p.shot(QString("next-push-%1").arg(width));

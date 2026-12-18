@@ -280,6 +280,11 @@ struct Config {
 Config configFrom(const QVariantMap& table);
 // The changed files that call for a card under `config`.
 QStringList cardFiles(const QStringList& changed, const Config& config);
+// Why a card for `changed` has no screenshots, when that's the project's
+// setup: interface files changed (cardFiles that are interfaceGlobs, so not
+// ones only `always` lists), none were taken, and `[proof]` lacks `serve` or
+// `url`.
+bool missingSite(const Proof& p, const QStringList& changed, const Config& config);
 // Every changed file is one `never` covers (and `always` doesn't): the
 // repository turned off cards for this change. `never = ["**"]` turns them
 // off for the repository.
@@ -429,6 +434,9 @@ QJsonObject results(const Proof& p);
 // and whether it is the task's sole worker), as the card has it.
 QJsonObject workerResults(const QJsonObject& stored, const QString& request, const QString& part, bool soleWorker);
 
+// What makes good proof, in a few sentences: part of a worker's brief
+// (taskboard::brief) and of askText. cortland-panes/SKILL.md says the same.
+QString rulesText();
 // The mail that asks a worker once for proof.
 QString askText();
 // Why `cortland-ctl proof` is refused from a queue item's worker or reviewer

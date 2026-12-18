@@ -3747,7 +3747,7 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                    QStringLiteral("origin's %1 (%2) has commits the accepted %3 doesn't: pushed from elsewhere")
                        .arg(u.prBranch, sha7(remoteHead), sha7(acceptedCommit)),
                    QStringLiteral("resolve"));
-    QString reason = QStringLiteral("%1 has %2; %3 accepted since isn't on it: Push to PR moves it to %4")
+    QString reason = QStringLiteral("%1 has %2; %3 accepted since isn't on it: Update PR moves it to %4")
                          .arg(prName, sha7(remoteHead), missing.join(QStringLiteral(", ")), sha7(acceptedCommit));
     if (external)
         reason += QStringLiteral(". origin's %1 is at %2, not %3 where Cortland published it: someone else pushed (it's in "
