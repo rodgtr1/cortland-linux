@@ -17,6 +17,10 @@ Item {
     // Its pane attaches without making the session a pane (keepHeadless),
     // takes no splits, and the tab is never saved.
     property bool agentView: false
+    // The proof card is over the tabs: the panes, out of sight, take no keys,
+    // clicks or drops until it closes.
+    property bool covered: false
+    enabled: !covered
     // Room above the panes (the agent view's bar).
     property int topInset: 0
     // Pane views by id, filled as delegates are created. Always replaced,
@@ -180,7 +184,7 @@ Item {
         const v = views[paneId]
         if (!v) return
         activePane = paneId
-        v.forceActiveFocus()
+        if (!covered) v.forceActiveFocus()
     }
     function focusActivePane() { focusPane(activePane) }
 

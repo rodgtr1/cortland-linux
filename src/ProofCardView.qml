@@ -13,7 +13,9 @@ import QtQuick.Controls
 // through, captioned) and each expected result it checked. Then Merge it,
 // Send it back with a note, and Try it (the site, started in the agent's
 // checkout, in the person's browser; it stops when the card closes). Escape
-// or ✕ closes it.
+// or ✕ closes it, and so does going to a tab or pane (Main.qml's
+// leaveProof). A note not sent yet is kept with its card (ProofCard::draft)
+// and is back when the card is opened again; Cancel discards it.
 Rectangle {
     id: view
     color: appTheme.background
@@ -44,17 +46,24 @@ Rectangle {
     }
 
     function close() {
-        sendBackBox.visible = false
-        note.text = ""
         proofCard.close()
         closed()
     }
 
-    onVisibleChanged: if (visible) {
-        sendBackBox.visible = false
-        note.text = ""
+    onVisibleChanged: if (visible) forceActiveFocus()
+    // Another agent's card, or the same one opened again: its own unsent note.
+    readonly property string shownPane: proofCard.paneId
+    onShownPaneChanged: {
+        note.text = proofCard.draft
+        sendBackBox.visible = proofCard.draft.length > 0
         flick.contentY = 0
-        forceActiveFocus()
+    }
+    Connections {
+        target: proofCard
+        function onSentBack() {
+            note.text = proofCard.draft
+            sendBackBox.visible = false
+        }
     }
     Keys.onEscapePressed: view.close()
     // Taps on the card don't fall through to the pane under it.
@@ -81,7 +90,13 @@ Rectangle {
             font.weight: btn.primary ? Font.DemiBold : Font.Normal
         }
         HoverHandler { id: btnHover; cursorShape: btn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-        TapHandler { enabled: btn.enabled; onTapped: btn.clicked() }
+        // Takes the tap, so the card's own handler doesn't take the focus back
+        // from the note that Send it back opens.
+        TapHandler {
+            enabled: btn.enabled
+            gesturePolicy: TapHandler.ReleaseWithinBounds
+            onTapped: btn.clicked()
+        }
         ToolTip.visible: btnHover.hovered && tip.length > 0
         ToolTip.delay: 500
         ToolTip.text: tip
@@ -681,7 +696,7 @@ Rectangle {
                     tip: qsTr("Removes this kept proof from the Agents panel")
                     onClicked: {
                         const id = proofCard.keptId
-                        proofCard.close()
+                        view.close()
                         automation.dismissKeptProof(id)
                     }
                 }
@@ -711,6 +726,8 @@ Rectangle {
                 spacing: 8
                 ThemedTextArea {
                     id: note
+                    objectName: "sendBackNote"
+                    onTextChanged: if (proofCard.shown) proofCard.draft = text
                     width: page.width
                     implicitHeight: 110
                     placeholderText: proofCard.unproven > 0
@@ -720,17 +737,21 @@ Rectangle {
                 Row {
                     spacing: 8
                     CardButton {
+                        objectName: "sendNoteButton"
                         label: qsTr("Send")
                         primary: true
                         enabled: note.text.trim().length > 0 && proofCard.canSendBack
-                        onClicked: if (proofCard.sendBack(note.text)) {
+                        // The note goes once it's sent (sentBack); one that
+                        // couldn't be stays, to send again.
+                        onClicked: proofCard.sendBack(note.text)
+                    }
+                    CardButton {
+                        objectName: "cancelNoteButton"
+                        label: qsTr("Cancel")
+                        onClicked: {
                             note.text = ""
                             sendBackBox.visible = false
                         }
-                    }
-                    CardButton {
-                        label: qsTr("Cancel")
-                        onClicked: sendBackBox.visible = false
                     }
                 }
             }

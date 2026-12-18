@@ -7,7 +7,11 @@
 #include <QQuickWindow>
 #include <QQuickItem>
 #include <QtQuickTest/quicktest.h>
+#include <QLoggingCategory>
+#include <QQmlAbstractUrlInterceptor>
+#include <QQmlApplicationEngine>
 #include <QQmlComponent>
+#include <QQmlExpression>
 #include <QQmlContext>
 #include <QQmlExpression>
 #include <QQmlEngine>
@@ -365,6 +369,210 @@ class FakeAgentRows : public QObject {
     Q_OBJECT
 signals:
     void agentRowsChanged();
+};
+
+// `daemonControl` for a whole window with no cortlandd.
+class FakeDaemonControl : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool no READ no CONSTANT)
+    Q_PROPERTY(bool displaced READ no CONSTANT)
+    Q_PROPERTY(bool pendingTakeover READ no CONSTANT)
+    Q_PROPERTY(bool attachedAlongside READ no CONSTANT)
+    Q_PROPERTY(bool takeoverBusy READ no CONSTANT)
+    Q_PROPERTY(bool alongsideBusy READ no CONSTANT)
+    Q_PROPERTY(bool takeoverSupported READ no CONSTANT)
+    Q_PROPERTY(bool multiAttachSupported READ no CONSTANT)
+public:
+    bool no() const { return false; }
+    Q_INVOKABLE void forgetTabLayout(const QString&) {}
+    Q_INVOKABLE void setTabLayout(const QString&, const QVariantMap&) {}
+};
+
+// Loads plain stand-ins for the parts of Main.qml that need the rest of the app.
+class StubQml : public QQmlAbstractUrlInterceptor {
+public:
+    explicit StubQml(const QString& dir) : m_dir(dir) {}
+    QUrl intercept(const QUrl& url, DataType type) override {
+        const QString path = m_dir + "/" + url.fileName();
+        return type == QmlFile && url.scheme() == "qrc" && QFile::exists(path) ? QUrl::fromLocalFile(path) : url;
+    }
+
+private:
+    QString m_dir;
+};
+
+// The real Main.qml, its tabs, terminals and proof card, offscreen: shells are
+// `cat`, so what's typed shows in the pane that got it.
+struct MainWindowRig {
+    QTemporaryDir dir;
+    Theme theme{dir.path() + "/theme"};
+    std::unique_ptr<Config> config;
+    SessionStore session{dir.path() + "/session.json"};
+    PaneLayout layout;
+    Automation automation;
+    IpcServer server{dir.path() + "/cortland.sock"};
+    FakeDaemonControl daemon;
+    FakeDesktop desktop;
+    ProofCard card;
+    QVariantMap rows;             // inbox rows by pane id
+    QList<QJsonObject> requests;  // what the card asked cortlandd
+    QStringList sent;             // what it pasted to agents
+    QMap<QString, QQmlPropertyMap*> maps;
+    std::unique_ptr<StubQml> stubs;
+    QQmlApplicationEngine engine;
+    QQuickWindow* window = nullptr;
+
+    MainWindowRig() {
+        static const bool registered = [] {
+            qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
+            qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
+            qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
+            qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        auto write = [&](const QString& name, const QByteArray& text) {
+            QDir().mkpath(QFileInfo(dir.filePath(name)).path());
+            QFile f(dir.filePath(name));
+            if (!f.open(QIODevice::WriteOnly)) qFatal("can't write %s", qPrintable(f.fileName()));
+            f.write(text);
+        };
+        write("config.toml", "[shell]\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"exec cat\"]\nintegration = false\n"
+                             "default_cwd = \"/tmp\"\n[sandbox]\nenabled = false\n");
+        config = std::make_unique<Config>(dir.filePath("config.toml"));
+        write("qml/Sidebar.qml",
+              "import QtQuick\nItem { property string panel; property string paneId; property string directory\n"
+              "  property int queueAttention: 0\n"
+              "  signal activated(string paneId); signal openFile(string path, int line, string term)\n"
+              "  signal openTerminal(string directory)\n"
+              "  signal showChanges(string root, string sourceKind, string defaultBranch, string path)\n"
+              "  signal openQueue(string root); signal queueOpenDiff(string worktree, string base)\n"
+              "  signal queueOpenAgent(string directory, var argv, string title)\n"
+              "  function focusPanel() { forceActiveFocus() } }\n");
+        write("qml/EditorPane.qml",
+              "import QtQuick\nItem { property bool dimmed; property string paneId; property string filePath\n"
+              "  property var document: ({}); readonly property bool isEditorPane: true\n"
+              "  readonly property bool isTerminal: false; property string paneTitle\n"
+              "  signal closeRequested(); signal confirmLink(string url)\n"
+              "  function openPath(path, line, column) { filePath = path } }\n");
+        write("qml/PreferencesDialog.qml",
+              "import QtQuick.Controls\nPopup { property int page: 0; signal editConfigFile(); signal showOnboarding() }\n");
+        write("qml/Onboarding.qml",
+              "import QtQuick.Controls\nPopup { signal openPreferences(string page); signal openFiles()\n"
+              "  signal recallSession(); signal startAgent(string command)\n"
+              "  signal dismissed(bool finished) }\n");
+        write("qml/SessionsPanel.qml", "import QtQuick.Controls\nPopup { property string fallbackCwd }\n");
+        write("qml/VerifyDialog.qml", "import QtQuick.Controls\nPopup { signal openFile(string path) }\n");
+        write("qml/RiskDialog.qml",
+              "import QtQuick.Controls\nPopup { property string paneId; signal showChange(var w) }\n");
+        stubs = std::make_unique<StubQml>(dir.filePath("qml"));
+        engine.addUrlInterceptor(stubs.get());
+
+        server.listen();
+        QObject::connect(&server, &IpcServer::request, &automation, &Automation::handle);
+        card.setEnvironment({[this](const QString& pane) { return rows.value(pane).toMap(); },
+                             [](const QString&, const QVariantMap&) { return proofcard::Checks{"passed", 3, 0, 3}; },
+                             {},
+                             [this](const QString&, const QString& text) { sent << text; return true; },
+                             [this](const QJsonObject& r, ProofCard::Reply reply) {
+                                 requests << r;
+                                 reply(true, {{"url", "http://localhost:8000"}}, {});
+                             }});
+        for (const char* pane : {"agent-1", "agent-2"}) {
+            proof::Proof p;
+            p.summary = QStringLiteral("Moved the button");
+            proof::Part part;
+            part.asked = "the button is on the left";
+            part.proof = "tst_main passes";
+            p.parts = {part};
+            p.site = "http://localhost:8000";
+            rows[pane] = QVariantMap{{"paneId", pane}, {"title", pane}, {"proofLevel", "card"},
+                                     {"proof", proof::toJson(p).toVariantMap()}};
+        }
+
+        QQmlContext* ctx = engine.rootContext();
+        for (const char* name : {"remoteHelper", "multiWindow", "agentInstaller", "approvals", "handoffs", "recall",
+                                 "worktreeModel", "gitModel", "changesSelection", "prModel", "verifyModel", "riskCenter",
+                                 "fileTree", "searchModel", "paletteHelper", "quickOpenModel", "queueEvents",
+                                 "integrations", "diagnostics", "turnTracker", "notifier", "translator"}) {
+            maps[name] = new QQmlPropertyMap(&engine);
+            ctx->setContextProperty(name, maps[name]);
+        }
+        maps["remoteHelper"]->insert("isRemote", false);
+        maps["remoteHelper"]->insert("notice", QString());
+        maps["approvals"]->insert("count", 0);
+        maps["fileTree"]->insert("root", QString());
+        maps["multiWindow"]->insert("otherWindowCount", 0);
+        ctx->setContextProperty("appTheme", &theme);
+        ctx->setContextProperty("config", config.get());
+        ctx->setContextProperty("paneLayout", &layout);
+        ctx->setContextProperty("session", &session);
+        ctx->setContextProperty("automation", &automation);
+        ctx->setContextProperty("daemonControl", &daemon);
+        ctx->setContextProperty("desktop", &desktop);
+        ctx->setContextProperty("proofCard", &card);
+        // legacyDaemon: no looking for a cortlandd's sessions.
+        ctx->setContextProperty("launch", QVariantMap{{"scripted", true}, {"command", ""}, {"directory", "/tmp"},
+                                                      {"daemonCheck", QVariantMap{{"legacyDaemon", true}}}});
+        // What the empty stand-ins lack, said a hundred times over.
+        engine.setOutputWarningsToStandardError(false);
+        QLoggingCategory::setFilterRules("qt.qml.connections=false");
+        engine.load(QUrl("qrc:/Main.qml"));
+        QLoggingCategory::setFilterRules(QString());
+        engine.setOutputWarningsToStandardError(true);
+        if (!engine.rootObjects().isEmpty()) window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    }
+    ~MainWindowRig() {
+        // The context's objects go before the engine: the window first.
+        const bool quitOnLast = QGuiApplication::quitOnLastWindowClosed();
+        QGuiApplication::setQuitOnLastWindowClosed(false);
+        delete window;
+        QGuiApplication::setQuitOnLastWindowClosed(quitOnLast);
+    }
+    // A QML expression in Main.qml's own scope (its ids).
+    QVariant eval(const QString& js) {
+        QQmlExpression e(qmlContext(window), window, js);
+        const QVariant v = e.evaluate();
+        if (e.hasError()) qWarning() << js << e.error().toString();
+        return v;
+    }
+    int tabs() { return eval("tabs.count").toInt(); }
+    int current() { return eval("stack.currentIndex").toInt(); }
+    QString pane(int tab) { return eval(QString("grids.itemAt(%1).activePane").arg(tab)).toString(); }
+    QQuickItem* find(const QString& name, QQuickItem* in = nullptr) {
+        if (!in) in = window->contentItem();
+        if (!in->isVisible()) return nullptr;
+        if (in->objectName() == name || QString(in->metaObject()->className()).startsWith(name + "_QMLTYPE")) return in;
+        for (QQuickItem* c : in->childItems())
+            if (QQuickItem* hit = find(name, c)) return hit;
+        return nullptr;
+    }
+    void click(QQuickItem* item) {
+        QTest::mouseClick(window, Qt::LeftButton, {},
+                          item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+    }
+    void clickTab(int i) {
+        QQuickItem* strip = find("TabStrip");
+        const qreal w = strip->property("tabWidth").toReal();
+        QTest::mouseClick(window, Qt::LeftButton, {}, strip->mapToScene(QPointF(i * (w + 1) + 30, strip->height() - 14)).toPoint());
+    }
+    void type(const QString& text) {
+        for (const QChar c : text) QTest::keyClick(window, c.toLatin1());
+    }
+    void showCard(const QString& pane = "agent-1") { eval(QString("win.showProof('%1')").arg(pane)); }
+    bool cardHasKeys() { return card.shown() && eval("proofCardView.activeFocus").toBool(); }
+    // The card is gone and what's typed reaches the pane showing, and only it.
+    bool typingReachesVisiblePane() {
+        if (card.shown() || find("ProofCardView")) return false;
+        auto* view = eval("win.currentGrid.activeView").value<TerminalView*>();
+        if (!view || !QTest::qWaitFor([&] { return view->hasActiveFocus() && view->running(); })) return false;
+        QTest::qWait(0);  // a late focus change would land now
+        static int n = 0;
+        const QString word = QString("typed%1x").arg(++n);
+        type(word);
+        return view->isVisible() && QTest::qWaitFor([&] { return view->visibleText().contains(word); });
+    }
 };
 
 // The queue panel in a window, over a stack of three with phase 3 running.
@@ -4036,6 +4244,262 @@ private slots:
         QTRY_VERIFY((checks.clear(), all("proofAssertion", window.rootObject(), &checks), checks.size() == 1));
         QVERIFY2(checks[0]->property("text").toString().contains("Expected: #name has the value \"Ada\" — expected #name to have the value \"Ada\"; it has \"\""),
                  qPrintable(checks[0]->property("text").toString()));
+    }
+
+    // Going to a tab or pane closes the proof card over the tabs, and the keys
+    // go to the pane showing.
+    void proofCardClosesOnTabAndPaneNavigation() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        auto key = [&](Qt::Key k, Qt::KeyboardModifiers m) { QTest::keyClick(rig.window, k, m); };
+
+        // A new tab; its site stops with the card.
+        rig.showCard();
+        QVERIFY(rig.cardHasKeys());
+        rig.card.tryIt();
+        QCOMPARE(rig.card.tryState(), QStringLiteral("running"));
+        key(Qt::Key_T, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(rig.tabs(), 2);
+        QCOMPARE(rig.current(), 1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        QVERIFY(rig.requests.last().value("stop").toBool());
+        QCOMPARE(rig.card.tryState(), QString());
+
+        // Another tab, and the one already current, by mouse.
+        rig.showCard();
+        rig.clickTab(0);
+        QCOMPARE(rig.current(), 0);
+        QVERIFY(rig.typingReachesVisiblePane());
+        rig.showCard();
+        QVERIFY(rig.cardHasKeys());
+        rig.clickTab(0);
+        QCOMPARE(rig.current(), 0);
+        QVERIFY(rig.typingReachesVisiblePane());
+
+        // By keyboard: next, previous, by number (the current one too).
+        const struct { Qt::Key key; Qt::KeyboardModifiers mods; int tab; } keys[] = {
+            {Qt::Key_Tab, Qt::ControlModifier, 1},
+            {Qt::Key_Backtab, Qt::ControlModifier | Qt::ShiftModifier, 0},
+            {Qt::Key_2, Qt::AltModifier, 1},
+            {Qt::Key_2, Qt::AltModifier, 1},
+            {Qt::Key_9, Qt::AltModifier, 1},
+        };
+        for (const auto& k : keys) {
+            rig.showCard();
+            QVERIFY(rig.cardHasKeys());
+            key(k.key, k.mods);
+            QCOMPARE(rig.current(), k.tab);
+            QVERIFY(rig.typingReachesVisiblePane());
+        }
+
+        // A pane by id, in another tab and in this one.
+        const QString first = rig.pane(0), second = rig.pane(1);
+        for (const QString& pane : {first, first, second}) {
+            rig.showCard();
+            rig.eval(QString("win.focusPaneAnywhere('%1')").arg(pane));
+            QCOMPARE(rig.eval("win.currentGrid.activePane").toString(), pane);
+            QVERIFY(rig.typingReachesVisiblePane());
+        }
+        // One that isn't here goes nowhere: the card stays.
+        rig.showCard();
+        rig.eval("win.focusPaneAnywhere('gone')");
+        QVERIFY(rig.cardHasKeys());
+
+        // The next agent needing you, also when its pane is the one the card hides.
+        key(Qt::Key_J, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(rig.cardHasKeys());  // none does
+        bool reported = false;
+        controlRequest(rig.server.path(), {{"action", "agent_status"}, {"pane_id", second}, {"status", "done"}, {"protocol_version", 2}},
+                       &rig.card, [&](bool ok, const QJsonObject&, const QString& error) {
+                           if (!ok) qWarning() << error;
+                           reported = ok;
+                       });
+        QTRY_VERIFY(reported);
+        QTRY_COMPARE(rig.automation.nextAttentionPane(QString()), second);
+        key(Qt::Key_J, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(rig.current(), 1);
+        QVERIFY(rig.typingReachesVisiblePane());
+
+        // A split, and moving between a tab's panes.
+        rig.showCard();
+        key(Qt::Key_D, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(rig.pane(1) != second);
+        QVERIFY(rig.typingReachesVisiblePane());
+        rig.showCard();
+        key(Qt::Key_Left, Qt::ControlModifier | Qt::AltModifier);
+        QCOMPARE(rig.pane(1), second);
+        QVERIFY(rig.typingReachesVisiblePane());
+
+        // Escape, as before.
+        rig.showCard();
+        key(Qt::Key_Escape, Qt::NoModifier);
+        QVERIFY(rig.typingReachesVisiblePane());
+    }
+
+    // Tabs opened, moved or closed in the background leave the proof card up,
+    // with the keys.
+    void proofCardStaysThroughBackgroundTabChanges() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        auto stillUp = [&] {
+            QTest::qWait(50);  // past the focus calls made later
+            return rig.cardHasKeys();
+        };
+        rig.showCard();
+        QVERIFY(stillUp());
+        // The queue's worker, in a tab of its own.
+        emit rig.automation.splitRequested(1, QString(), "row", "/tmp", {"/bin/cat"}, false, {{"newTabTitle", "worker"}});
+        QCOMPARE(rig.tabs(), 2);
+        QCOMPARE(rig.current(), 0);
+        QVERIFY(stillUp());
+        const QString shell = rig.pane(0), worker = rig.pane(1);
+        // A split in the tab behind the card, even one asking for the keys.
+        emit rig.automation.splitRequested(2, shell, "row", "/tmp", {"/bin/cat"}, true, {});
+        QVERIFY(stillUp());
+        rig.eval("win.moveTab(0, 1)");
+        QCOMPARE(rig.current(), 1);
+        QVERIFY(stillUp());
+        emit rig.automation.closeRequested(worker, true);
+        QCOMPARE(rig.tabs(), 1);
+        QVERIFY(stillUp());
+        // The tab behind it, then the last one, which leaves a fresh tab.
+        emit rig.automation.splitRequested(3, QString(), "row", "/tmp", {"/bin/cat"}, false, {{"newTabTitle", "worker"}});
+        rig.eval("win.removeTab(0, false)");
+        QCOMPARE(rig.tabs(), 1);
+        QVERIFY(stillUp());
+        rig.eval("win.removeTab(0, false)");
+        QCOMPARE(rig.tabs(), 1);
+        QVERIFY(stillUp());
+        // A dialog closing over the card gives it the keys back.
+        rig.eval("shortcutsOverlay.open()");
+        QTRY_VERIFY(rig.eval("shortcutsOverlay.opened").toBool());
+        rig.eval("shortcutsOverlay.close()");
+        QTRY_VERIFY(rig.cardHasKeys());
+        // Escape reaches the card, and the pane behind it then has the keys.
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QVERIFY(rig.typingReachesVisiblePane());
+    }
+
+    // An unsent Send it back note is kept with its own card.
+    void proofCardKeepsItsUnsentNote() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(1000, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        const QString shots = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+        auto shot = [&](const QString& name) {
+            if (shots.isEmpty()) return;
+            QDir().mkpath(shots);
+            QTest::qWait(300);
+            rig.window->grabWindow().save(QDir(shots).filePath(name + ".png"));
+        };
+        auto noteText = [&] {
+            QQuickItem* note = rig.find("sendBackNote");
+            return note ? note->property("text").toString() : QStringLiteral("(hidden)");
+        };
+        // Items are laid out in the window's next polish: press once they are.
+        auto press = [&](const QString& name) {
+            QTest::qWait(50);
+            QQuickItem* b = rig.find(name);
+            if (b) rig.click(b);
+            return b != nullptr;
+        };
+        rig.showCard("agent-1");
+        QCOMPARE(noteText(), QStringLiteral("(hidden)"));
+        QVERIFY(press("sendBackButton"));
+        rig.type("Make it blue");
+        QCOMPARE(noteText(), QStringLiteral("Make it blue"));
+        shot("1-note-half-written");
+
+        // Another tab, then the card again: the note is back.
+        QTest::keyClick(rig.window, Qt::Key_T, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(rig.typingReachesVisiblePane());
+        rig.showCard("agent-1");
+        QCOMPARE(noteText(), QStringLiteral("Make it blue"));
+        shot("2-card-reopened-note-restored");
+
+        // Another agent's card has its own, straight from this one.
+        rig.showCard("agent-2");
+        QCOMPARE(noteText(), QStringLiteral("(hidden)"));
+        QVERIFY(press("sendBackButton"));
+        rig.type("Other");
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QVERIFY(!rig.card.shown());
+        rig.showCard("agent-1");
+        QCOMPARE(noteText(), QStringLiteral("Make it blue"));
+
+        // Sent: gone for good.
+        QVERIFY(press("sendNoteButton"));
+        QCOMPARE(rig.sent.size(), 1);
+        QVERIFY(rig.sent[0].contains("Make it blue"));
+        QCOMPARE(noteText(), QStringLiteral("(hidden)"));
+        rig.card.close();
+        rig.showCard("agent-1");
+        QCOMPARE(noteText(), QStringLiteral("(hidden)"));
+        QCOMPARE(rig.card.draft(), QString());
+
+        // Cancel discards.
+        rig.showCard("agent-2");
+        QCOMPARE(noteText(), QStringLiteral("Other"));
+        QVERIFY(press("cancelNoteButton"));
+        rig.card.close();
+        rig.showCard("agent-2");
+        QCOMPARE(noteText(), QStringLiteral("(hidden)"));
+        QCOMPARE(rig.sent.size(), 1);
+    }
+
+    // A headless worker's note goes through cortlandd: kept until it's delivered,
+    // whichever card shows by then.
+    void proofCardKeepsANoteThatWasNotDelivered() {
+        proof::Proof p;
+        p.summary = "s";
+        const QVariantMap row{{"proofLevel", "card"}, {"proof", proof::toJson(p).toVariantMap()}};
+        ProofCard::Reply answer;
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString&) { return row; };
+        env.request = [&](const QJsonObject&, ProofCard::Reply reply) { answer = reply; };
+        card.setEnvironment(env);
+        QSignalSpy sent(&card, &ProofCard::sentBack);
+        card.setDraft("nobody's");  // no card shown
+        card.show("w1");
+        QCOMPARE(card.draft(), QString());
+        card.setDraft("fix it");
+        QVERIFY(card.sendBack("fix it"));
+        answer(false, {}, "not running");
+        QCOMPARE(card.messageKind(), QStringLiteral("error"));
+        QCOMPARE(card.draft(), QStringLiteral("fix it"));
+        QCOMPARE(sent.size(), 0);
+        // Delivered after its card was left for another.
+        QVERIFY(card.sendBack("fix it"));
+        card.show("w2");
+        card.setDraft("mine");
+        answer(true, {}, {});
+        QCOMPARE(card.draft(), QStringLiteral("mine"));
+        QCOMPARE(sent.size(), 0);
+        card.show("w1");
+        QCOMPARE(card.draft(), QString());
+        // Changed while on its way: the new text is kept.
+        card.setDraft("a");
+        QVERIFY(card.sendBack("a"));
+        card.setDraft("a, and b");
+        answer(true, {}, {});
+        QCOMPARE(card.draft(), QStringLiteral("a, and b"));
+        // Delivered with the card up.
+        QVERIFY(card.sendBack(card.draft()));
+        answer(true, {}, {});
+        QCOMPARE(card.draft(), QString());
+        QCOMPARE(sent.size(), 1);
     }
 
     void proofCardMergesAndSendsBackThroughTheExistingPaths() {

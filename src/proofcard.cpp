@@ -281,6 +281,7 @@ void ProofCard::show(const QString& paneId) {
     const QVariantMap row = m_env.row ? m_env.row(paneId) : QVariantMap();
     load(row);
     emit changed();
+    emit draftChanged();
 }
 
 void ProofCard::close() {
@@ -292,6 +293,7 @@ void ProofCard::close() {
     m_message.clear();
     m_messageKind.clear();
     emit changed();
+    emit draftChanged();
 }
 
 void ProofCard::refresh() {
@@ -470,11 +472,27 @@ void ProofCard::accept(const QString& note) {
     });
 }
 
+void ProofCard::setDraft(const QString& note) {
+    if (m_paneId.isEmpty() || note == draft()) return;
+    if (note.isEmpty()) m_drafts.remove(m_paneId);
+    else m_drafts.insert(m_paneId, note);
+    emit draftChanged();
+}
+
+void ProofCard::noteSent(const QString& paneId, const QString& note) {
+    // One edited while it was on its way is a new note: kept.
+    if (m_drafts.value(paneId) == note) m_drafts.remove(paneId);
+    if (paneId != m_paneId) return;
+    emit draftChanged();
+    if (draft().isEmpty()) emit sentBack();
+}
+
 bool ProofCard::sendBack(const QString& note) {
     if (m_paneId.isEmpty() || m_stale || closed() || m_busy || note.trimmed().isEmpty()) return false;
     const QString text = sendBackText(note, m_proof);
     // As review comments and check failures go: pasted to the agent's pane.
     if (m_env.sendToAgent && m_env.sendToAgent(m_paneId, text)) {
+        noteSent(m_paneId, note);
         say(tr("Sent back to %1.").arg(m_agent.isEmpty() ? tr("the agent") : m_agent), QStringLiteral("ok"));
         // A task's worker: its task records it as feedback (task_send_back),
         // so it's working again and the proof shown here, now out of date,
@@ -502,8 +520,11 @@ bool ProofCard::sendBack(const QString& note) {
     const QString pane = m_paneId, agent = m_agent;
     QPointer<ProofCard> self(this);
     m_env.request({{"action", "pane_message"}, {"pane_id", m_paneId}, {"text", text}},
-                  [self, pane, agent](bool ok, const QJsonObject&, const QString& error) {
-                      if (!self || self->m_paneId != pane) return;
+                  [self, pane, agent, note](bool ok, const QJsonObject&, const QString& error) {
+                      if (!self) return;
+                      // Sent, whichever card shows by now.
+                      if (ok) self->noteSent(pane, note);
+                      if (self->m_paneId != pane) return;
                       self->m_busy = false;
                       if (ok) self->say(tr("Sent back to %1.").arg(agent.isEmpty() ? tr("the agent") : agent),
                                         QStringLiteral("ok"));

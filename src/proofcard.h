@@ -2,6 +2,7 @@
 
 #include "proof.h"
 
+#include <QHash>
 #include <QJsonObject>
 #include <QObject>
 #include <QUrl>
@@ -140,6 +141,9 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString mergeLabel READ mergeLabel NOTIFY changed)
     Q_PROPERTY(QString mergeHint READ mergeHint NOTIFY changed)
     Q_PROPERTY(bool canSendBack READ canSendBack NOTIFY changed)
+    // The shown card's Send it back note, as typed so far. Kept by pane while
+    // Cortland runs, so closing the card doesn't lose it; gone once it's sent.
+    Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY draftChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     // What the last action did: `messageKind` "ok" or "error".
     Q_PROPERTY(QString message READ message NOTIFY changed)
@@ -197,6 +201,8 @@ public:
     QString mergeLabel() const;
     QString mergeHint() const;
     bool canSendBack() const { return !m_stale && !m_busy && !closed(); }
+    QString draft() const { return m_drafts.value(m_paneId); }
+    void setDraft(const QString& note);
     bool busy() const { return m_busy; }
     QString message() const { return m_message; }
     QString messageKind() const { return m_messageKind; }
@@ -218,7 +224,8 @@ public:
     Q_INVOKABLE void merge();
     // The Changes panel's merge of `path` landed (WorktreeModel::mergeSucceeded).
     Q_INVOKABLE void worktreeMerged(const QString& path);
-    // Send it back with `note`; false when there's no note.
+    // Send it back with `note`; false when there's no note. sentBack once the
+    // agent has it, which is later for a headless worker.
     Q_INVOKABLE bool sendBack(const QString& note);
     // Try it: asks whoever runs the agent (task_proof_try) to start its site,
     // then opens it; again while it runs, opens it again. Closing the card,
@@ -230,17 +237,23 @@ public:
 
 signals:
     void changed();
+    // Apart from `changed`, which every key typed would otherwise send.
+    void draftChanged();
     // Open the Changes panel's Merge dialog for this worktree.
     void mergeWorktree(const QString& path, const QString& branch);
+    // The shown card's note reached its agent.
+    void sentBack();
 
 private:
     void load(const QVariantMap& row);
     void accept(const QString& note);
     void say(const QString& text, const QString& kind);
+    void noteSent(const QString& paneId, const QString& note);
 
     Environment m_env;
     QString m_paneId;
     bool m_stale = false;
+    QHash<QString, QString> m_drafts;  // unsent notes, by pane id
     QString m_title;
     QString m_agent;
     proof::Proof m_proof;
