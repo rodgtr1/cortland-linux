@@ -234,23 +234,41 @@ queue::BaseFacts baseFacts(const QString& root, const QString& branch, const QSt
         }
         return g.ok && !g.out.trimmed().isEmpty();
     };
-    if (refs ? refs->local(base) : branchExists(root, base)) {
-        f.inDefault = git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, def}).ok;
-        f.merged = f.inDefault;
-        if (!f.merged) {
-            // Rebased or cherry-picked in: every commit has its copy ("-").
-            const Git c = git(root, {QStringLiteral("cherry"), def, base});
-            const QStringList lines = c.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-            f.merged = c.ok && !lines.isEmpty() &&
-                       std::all_of(lines.cbegin(), lines.cend(), [](const QString& l) { return l.startsWith(QLatin1Char('-')); });
+    const bool hasLocalBase = refs ? refs->local(base) : branchExists(root, base);
+    const QString originDef = QStringLiteral("refs/remotes/origin/") + def;
+    auto checkMergedInto = [&](const QString& targetRef) {
+        if (git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, targetRef}).ok) {
+            f.inDefault = true;
+            f.merged = true;
+            return;
+        }
+        // Rebased or cherry-picked in: every commit has its copy ("-").
+        const Git c = git(root, {QStringLiteral("cherry"), targetRef, base});
+        const QStringList lines = c.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        if (c.ok && !lines.isEmpty() &&
+            std::all_of(lines.cbegin(), lines.cend(), [](const QString& l) { return l.startsWith(QLatin1Char('-')); })) {
+            f.merged = true;
             // Its commits still on the card's branch (not rebased off them yet).
-            if (f.merged)
-                f.onBranch = git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, branch}).ok;
+            f.onBranch = git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, branch}).ok;
+        }
+    };
+    if (hasLocalBase) {
+        checkMergedInto(def);
+        if (!f.merged && (refs ? refs->onOrigin(def)
+                               : git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"), originDef}).ok)) {
+            checkMergedInto(originDef);
         }
     }
     if (f.merged) return f;
     f.onOrigin = onOrigin(base);
     if (!f.onOrigin && owner.prBranch != base) f.prBranchOnOrigin = onOrigin(owner.prBranch);
+    // When publishing (`refs == nullptr`), the base branch may have just been
+    // merged and deleted on GitHub while local `def` hasn't been pulled yet.
+    // Refresh `origin/<def>` once before refusing with "waits for PR".
+    if (!refs && hasLocalBase && !f.onOrigin && !f.prBranchOnOrigin &&
+        git(root, {QStringLiteral("fetch"), QStringLiteral("--quiet"), QStringLiteral("origin"), def}).ok) {
+        checkMergedInto(originDef);
+    }
     return f;
 }
 

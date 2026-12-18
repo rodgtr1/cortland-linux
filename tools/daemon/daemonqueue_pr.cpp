@@ -117,11 +117,16 @@ PrRound prRound(const QString& root, qint64 olderThanMs, IntegrationCache& cache
         const qint64 now = clock(), soonest = now + qMax<qint64>(50, qint64(2000 * cache.prPace));
         for (const Watched& w : watched) {
             const queue::RemotePr p = cache.prs.value(prKey(root, w.url));
-            if (p.ok && p.state == QLatin1String("MERGED")) anyMerged = true;
+            const QString onto = heads.ok ? heads.heads.value(p.baseRefName) : QString();
+            if (p.ok && p.state == QLatin1String("MERGED")) {
+                anyMerged = true;
+                // Refresh origin/<base> so stacked children see the parent's
+                // merge even before the user runs `git pull` locally.
+                if (!p.baseRefName.isEmpty() && !onto.isEmpty()) targets.insert(p.baseRefName, onto);
+            }
             if (p.asked && p.ok && !p.open()) continue;
             const qint64 next = qMax(soonest, p.dueAt);
             if (!out.nextMs || next < out.nextMs) out.nextMs = next;
-            const QString onto = heads.ok ? heads.heads.value(p.baseRefName) : QString();
             if (p.open() && !onto.isEmpty()) targets.insert(p.baseRefName, onto);
         }
     }
