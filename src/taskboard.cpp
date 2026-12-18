@@ -1,5 +1,7 @@
 #include "taskboard.h"
 
+#include "proof.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -217,7 +219,8 @@ QString brief(const Task& t, const Worker& w) {
                "{\"type\": \"Ada\", \"into\": \"#name\"}, {\"click\": \"text=Save\"}, {\"reload\": true}, "
                "{\"expect\": \"#name\", \"value\": \"Ada\"}, {\"shot\": \"Saved\"}]: Cortland starts the site, "
                "runs them and checks each expect. Only a part whose expected result Cortland checked counts as "
-               "verified: a note, or a command or screenshots without expect, is shown but not trusted.\n");
+               "verified: a note, or a command or screenshots without expect, is shown but not trusted.\n") +
+               proof::rulesText() + QLatin1Char('\n');
     out += QStringLiteral(
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
                "person.\n");

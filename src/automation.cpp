@@ -964,6 +964,9 @@ void Automation::fillProof(QVariantMap& row, const proof::Proof& sent, proof::Si
     row["proofRoot"] = root;
     row["proofAsked"] = sent.asked;
     row["proofAskedFrom"] = sent.askedFrom;
+    // A checkout that isn't here (a remote window's, a removed worktree) can't
+    // be read: nothing to say about its setup.
+    row["proofNoSite"] = QFileInfo(root).isDir() && proof::missingSite(sent, sig.changed, sig.config);
     if (d.level == proof::Level::Card) {
         // Skipping proof doesn't lower the level: the card says none came,
         // over what the report and checks say.

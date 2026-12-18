@@ -2712,6 +2712,147 @@ private slots:
         QVERIFY(proof::askText().contains("cortland-ctl proof"));
     }
 
+    // A worker's brief, the mail that asks for proof and the skill all say
+    // what makes good proof; a queue worker's brief leaves it out with proof.
+    void proofGuidanceAsksForOutcomes() {
+        taskboard::Task t;
+        t.id = "tprf2";
+        t.file = "/repo/.cortland/tasks/tprf2.md";
+        t.workers << taskboard::Worker{"tprf2.1", "p1", "", "the part", "", "claude", "working"};
+        QFile file(QStringLiteral(CORTLAND_SOURCE_DIR "/src/agents/cortland-panes/SKILL.md"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QString skill = QString::fromUtf8(file.readAll()).remove(QLatin1Char('`'));
+        for (const QString& text : {taskboard::brief(t, t.workers[0]), proof::askText(), skill})
+            for (const char* rule : {"Prove the outcome, not that you did the work",
+                                     "If people use it in a browser, use screenshot steps with an expect",
+                                     "If you changed a value, config or copy, show the new value and where it came from",
+                                     "Every claim in the summary needs a part that supports it",
+                                     "Searching the source (grep), git status or git diff --stat alone doesn't prove"})
+                QVERIFY2(text.contains(rule), rule);
+        t.leadPane = "queue:/repo";
+        QVERIFY(!taskboard::brief(t, t.workers[0]).contains("Prove the outcome"));
+    }
+
+    // Interface files changed, no screenshots, and no [proof] serve and url:
+    // the card says why and how to have them, read from the checkout's own
+    // verify.toml; it goes once that's set. Otherwise there's no note.
+    void proofCardSaysWhenTheSiteIsNotSetUp() {
+        QTemporaryDir repo;
+        QVERIFY(QDir(repo.path()).mkpath(".cortland"));
+        const QString toml = repo.filePath(".cortland/verify.toml");
+        auto write = [&](const QByteArray& text) {
+            // A new stamp each time, so Automation reads it again.
+            static int stamp = 0;
+            QFile f(toml);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+            f.flush();
+            QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(-1000 + ++stamp), QFileDevice::FileModificationTime));
+        };
+        proof::Proof plain;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "want": "card", "parts": [
+                                   {"asked": "button on the left", "proof": "I looked", "kind": "note"}]})",
+                             &plain, nullptr));
+        proof::Proof shot = plain;
+        shot.parts[0].kind = "screenshot";
+        shot.parts[0].steps = {proof::Step{"shot", "Home", {}, -1}};
+        shot.parts[0].ran.state = "passed";
+        shot.parts[0].ran.shots = {{"Home", "/tmp/s/1-1.png", false}};
+
+        Automation automation;
+        auto finish = [&](const proof::Proof& p, const QStringList& changed, const QString& root) {
+            taskboard::Task task;
+            task.id = "tsite";
+            task.leadPane = "lead-pane";
+            task.request = "Move the button";
+            taskboard::Worker w{"tsite.1", "w-ui", "impl", "Move it", {}, "claude", "reported"};
+            w.changed = changed;
+            w.changedKnown = true;
+            w.proof = proof::toJson(p);
+            task.workers << w;
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            const QJsonObject session{{"paneId", "w-ui"}, {"state", "done"}, {"changedAtMs", nowMs}, {"headless", true},
+                                      {"meta", QJsonObject{{"paneId", "w-ui"}, {"cwd", root}, {"repoRoot", root},
+                                                           {"argv", QJsonArray{"claude"}}, {"startedAtMs", nowMs}}}};
+            automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"sid1", session}}},
+                                            {"tasks", QJsonArray{taskboard::toJson(task)}},
+                                            {"parentOf", QJsonObject{}}});
+        };
+        ProofCard card;
+        card.setEnvironment({[&](const QString& pane) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId").toString() == pane) return v.toMap();
+            return QVariantMap();
+        }});
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQuickView window;
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("proofCard", &card);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(900, 620);
+        window.setSource(QUrl("qrc:/ProofCardView.qml"));
+        QVERIFY(window.rootObject());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        // What the card says, and that the view shows it (or doesn't).
+        auto noted = [&] {
+            card.show("w-ui");
+            [&] { QVERIFY(card.shown() && !card.stale()); }();
+            auto* note = window.rootObject()->findChild<QQuickItem*>("proofNoSite");
+            [&] {
+                QVERIFY(note);
+                QCOMPARE(note->isVisible(), !card.noSiteText().isEmpty());
+                QCOMPARE(card.noSiteHint().isEmpty(), card.noSiteText().isEmpty());
+            }();
+            return !card.noSiteText().isEmpty();
+        };
+        auto save = [&](const char* name) {
+            const QString dir = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+            if (dir.isEmpty()) return;
+            QDir().mkpath(dir);
+            QTest::qWait(150);
+            QVERIFY(window.grabWindow().save(QDir(dir).filePath(QString::fromLatin1(name))));
+        };
+
+        // No verify.toml at all.
+        finish(plain, {"web/index.html", "a.cpp"}, repo.path());
+        QVERIFY(noted());
+        QCOMPARE(card.noSiteText(), QStringLiteral("No screenshots: Cortland doesn't know how to start this site"));
+        QVERIFY(card.noSiteHint().contains("[proof]"));
+        QVERIFY(card.noSiteHint().contains("serve"));
+        QVERIFY(card.noSiteHint().contains("url"));
+        QVERIFY(card.noSiteHint().contains(".cortland/verify.toml"));
+        save("proof-card-no-site.png");
+        // No proof sent: a card all the same, with the note.
+        finish({}, {"web/index.html"}, repo.path());
+        QVERIFY(noted());
+        // Screenshots were taken, or no interface file changed.
+        finish(shot, {"web/index.html"}, repo.path());
+        QVERIFY(!noted());
+        finish(plain, {"a.cpp", "README.md"}, repo.path());
+        QVERIFY(!noted());
+        // A checkout that can't be read.
+        finish(plain, {"web/index.html"}, repo.filePath("gone"));
+        QVERIFY(!noted());
+
+        // Half set up is not set up; with both the note goes.
+        finish(plain, {"web/index.html"}, repo.path());
+        write("[proof]\nserve = \"npm run dev\"\n");
+        QVERIFY(noted());
+        write("[proof]\nurl = \"http://localhost:5173\"\n");
+        QVERIFY(noted());
+        write("[proof]\nserve = \"npm run dev\"\nurl = \"http://localhost:5173\"\n");
+        QVERIFY(!noted());
+        save("proof-card-site-set.png");
+        // Files `never` takes off the interface list, and ones only `always` adds.
+        write("[proof]\nnever = [\"web/**\"]\nalways = [\"*.sql\"]\n");
+        finish(plain, {"web/index.html", "migrations/1.sql"}, repo.path());
+        QVERIFY(!noted());
+        finish(plain, {"app/page.html"}, repo.path());
+        QVERIFY(noted());
+    }
+
     // Proof is kept with the worker, in the task file and the windows' copy.
     void proofIsKeptWithTheWorker() {
         taskboard::Task t;

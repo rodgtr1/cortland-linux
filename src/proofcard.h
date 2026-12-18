@@ -130,6 +130,11 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString why READ why NOTIFY changed)
     Q_PROPERTY(QString checksText READ checksText NOTIFY changed)
     Q_PROPERTY(QString risk READ risk NOTIFY changed)
+    // Why there are no screenshots, when interface files changed and the
+    // project has no [proof] serve and url (proof::missingSite), and how to
+    // have them; empty otherwise.
+    Q_PROPERTY(QString noSiteText READ noSiteText NOTIFY changed)
+    Q_PROPERTY(QString noSiteHint READ noSiteHint NOTIFY changed)
     Q_PROPERTY(QVariantList parts READ parts NOTIFY changed)
     Q_PROPERTY(int unproven READ unproven NOTIFY changed)
     // The request's checklist, when it had one (proofcard::askedList), and
@@ -191,6 +196,8 @@ public:
     QString why() const { return m_why; }
     QString checksText() const { return m_checksText; }
     QString risk() const { return m_risk; }
+    QString noSiteText() const;
+    QString noSiteHint() const;
     QVariantList parts() const { return proofcard::checklist(m_proof); }
     int unproven() const { return proofcard::unproven(m_proof); }
     QVariantList asked() const { return proofcard::askedList(m_proof); }
@@ -261,6 +268,7 @@ private:
     QString m_why;
     QString m_checksText;
     QString m_risk;
+    bool m_noSite = false;
     QString m_root;
     QString m_branch;
     QString m_worker;      // the task's worker id, empty for a plain pane

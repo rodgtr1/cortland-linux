@@ -291,6 +291,30 @@ Rectangle {
                 font.pixelSize: 11
                 font.weight: Font.DemiBold
             }
+            // No screenshots because the project isn't set up for them.
+            Column {
+                objectName: "proofNoSite"
+                visible: proofCard.noSiteText.length > 0
+                width: page.width
+                spacing: 2
+                Text {
+                    objectName: "proofNoSiteText"
+                    width: parent.width
+                    text: proofCard.noSiteText
+                    textFormat: Text.PlainText
+                    color: appTheme.subtext0
+                    font.pixelSize: 13
+                    wrapMode: Text.Wrap
+                }
+                Text {
+                    width: parent.width
+                    text: proofCard.noSiteHint
+                    textFormat: Text.PlainText
+                    color: appTheme.overlay0
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                }
+            }
             Text {
                 visible: proofCard.parts.length === 0
                 width: page.width

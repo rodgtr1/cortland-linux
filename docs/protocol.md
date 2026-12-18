@@ -2026,7 +2026,9 @@ event (`paneId`, `changed`; empty when the next turn clears them) and the
 snapshot's `proofAsks` (`{paneId: [files]}`), so its row shows the "Proof
 ready — no proof sent" card through the answer, as a worker's does. Inbox rows carry `proofLevel` (`line`/`card`),
 `proofLine`, `proofWhy`, `proof` (the stored proof), `proofAsked` and
-`proofAskedFrom` (below), and for a card `proofTitle` ("Proof ready") and
+`proofAskedFrom` (below), `proofNoSite` (interface files changed, no
+screenshots were taken, and `[proof]` lacks `serve` or `url`:
+`proof::missingSite`; the card says how to set them), and for a card `proofTitle` ("Proof ready") and
 `proofText`: the summary, then a line per part, `<mark> asked: <what> —
 <judgment>` (`~ dates: test feed_dates (test) — the agent's word`, `✓ dates:
 $ ./feed show 1 → exit 0 — verified`, `✗ links: not proved`), then `✗ item:

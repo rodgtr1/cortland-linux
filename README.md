@@ -531,6 +531,8 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   word`, …), the agent's own words, what Cortland ran (a command's exit status
   and output, see Command proof; screenshots, see Screenshot proof), and each
   expected result with ✓ or ✗. A part with no proof says **No proof**, in red.
+  When interface files changed, no screenshots were taken and the project has
+  no `[proof] serve` and `url`, a note says so and how to set them.
 - **Merge it**, by the path that already finishes that agent's work: a linked
   worktree opens the Changes panel's Merge dialog for its branch (and a task's
   worker is accepted once the merge lands); a task's worker in the main

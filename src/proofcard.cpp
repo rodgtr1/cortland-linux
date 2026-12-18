@@ -333,6 +333,8 @@ void ProofCard::load(const QVariantMap& row) {
     m_worker = row.value(QStringLiteral("worker")).toString();
     m_keptId = row.value(QStringLiteral("kept")).toBool() ? row.value(QStringLiteral("keptId")).toString() : QString();
 
+    m_noSite = row.value(QStringLiteral("proofNoSite")).toBool();
+
     Checks checks = m_env.checks ? m_env.checks(m_paneId, row) : Checks{};
     if (checks.state.isEmpty()) checks.state = row.value(QStringLiteral("checks")).toString();
     m_checksText = row.value(QStringLiteral("checksText")).toString();
@@ -351,6 +353,16 @@ void ProofCard::load(const QVariantMap& row) {
     m_way = proofcard::mergeWay(!m_worker.isEmpty(), linked, m_branch);
     // Its pane is gone: nothing left to accept, only a branch to merge.
     if (closed() && m_way == MergeWay::Accept) m_way = MergeWay::None;
+}
+
+QString ProofCard::noSiteText() const {
+    return m_noSite ? tr("No screenshots: Cortland doesn't know how to start this site") : QString();
+}
+
+QString ProofCard::noSiteHint() const {
+    return m_noSite ? tr("To have them, add [proof] with serve (the command that starts it) and url (where it "
+                         "answers) to .cortland/verify.toml.")
+                    : QString();
 }
 
 QString ProofCard::mergeLabel() const { return tr("Merge it"); }
