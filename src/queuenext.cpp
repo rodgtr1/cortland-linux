@@ -192,6 +192,8 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
             action = QStringLiteral("repair_pr");
             label = QStringLiteral("Repair PR");
             enabled = gh;
+            if (github == QLatin1String("BEHIND") && !into.isEmpty())
+                note = QStringLiteral("%1 moved since this run — update the PR branch first if %1 already fixed this.").arg(into);
         } else if (ciState == QLatin1String("pending")) {
             headline = QStringLiteral("CI running");
             tone = QStringLiteral("run");
