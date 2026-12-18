@@ -14443,6 +14443,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 11, 5000);
         QTRY_VERIFY_WITH_TIMEOUT(n.states.contains(QStringLiteral("ready")), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 5000);
+        // The event too: it can come after the list says so.
+        QTRY_COMPARE_WITH_TIMEOUT(n.states.value(n.states.size() - 1), QStringLiteral("working"), 5000);
 
         n.states.clear();
         n.telemetry.clear();
@@ -14547,6 +14549,8 @@ private slots:
                                    .arg(n.m.r.q.rig.dir.path(), node);
         QVERIFY(!n.m.r.pane(script, n.pane).isEmpty());
         QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 10000);
+        // The event too: it can come after the list says so.
+        QTRY_COMPARE_WITH_TIMEOUT(n.states.value(n.states.size() - 1), QStringLiteral("working"), 5000);
         n.states.clear();
         n.m.r.q.rig.write(QStringLiteral("go1"), "");
         QTRY_COMPARE_WITH_TIMEOUT(n.m.r.q.rig.read(QStringLiteral("nested.out")), QByteArray("over\n"), 10000);
