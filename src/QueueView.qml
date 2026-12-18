@@ -536,7 +536,7 @@ Rectangle {
             const expect = expectOf(next)
             expect.expect_remote = res.remote_head || ""
             confirmPush = { stack: stack, expect: expect,
-                            note: res.foreign_note || qsTr("Push to PR would move %1 from %2 to %3.")
+                            note: res.foreign_note || qsTr("Update PR would move %1 from %2 to %3.")
                                       .arg(res.pr_branch || "").arg(String(res.remote_head || "").slice(0, 7))
                                       .arg(String(res.commit || "").slice(0, 7)) }
         })
@@ -2060,7 +2060,7 @@ Rectangle {
                                         HoverHandler { id: heldWhyHover }
                                         ToolTip.visible: heldWhyHover.hovered
                                         ToolTip.delay: 600
-                                        ToolTip.text: qsTr("Open PR and Push to PR wait until every fix is accepted or dropped. An open PR stays as it is until then.")
+                                        ToolTip.text: qsTr("Open PR and Update PR wait until every fix is accepted or dropped. An open PR stays as it is until then.")
                                     }
                                     Item {  // a Tap right on a Text in a Flickable never fires
                                         width: parent.width
@@ -2218,7 +2218,7 @@ Rectangle {
                                         enabled: !view.prBusy(card.n.id) && (unsure || !nx || !!nx.enabled)
                                         text: view.prLabel(card.n.id, nx ? nx.label
                                               : opened ? qsTr("View PR")
-                                              : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR"))
+                                              : r.pr_url ? qsTr("Update PR") : qsTr("Open PR"))
                                         primary: true; size: 32
                                         onClicked: nx || unsure ? view.runNext(card.n.id, nx)
                                                       : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
@@ -2230,7 +2230,7 @@ Rectangle {
                                         qv: view
                                         visible: card.n.role === "stack_ready" && !!view.confirmPush && view.confirmPush.stack === card.n.id
                                         enabled: !view.prBusy(card.n.id)
-                                        text: view.prLabel(card.n.id, qsTr("Push to PR")); primary: true; size: 32
+                                        text: view.prLabel(card.n.id, qsTr("Update PR")); primary: true; size: 32
                                         onClicked: view.openStackPr(card.n.id, view.confirmPush.expect, true)
                                     }
                                     QueueButton {

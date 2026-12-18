@@ -16400,7 +16400,7 @@ private slots:
         QCOMPARE(h.find("queueNeedsMeta:sruqy")->property("text").toString(),
                  QString("5 phases accepted · 0 of 1 fix accepted · 3 evidence files · PR #7 stays as it is until then"));
         QVERIFY(h.find("queueStackHeldWhy:sruqy")->property("text").toString().contains("Accept or drop each fix first"));
-        QVERIFY(h.tooltipOf(h.find("queueStackHeldWhy:sruqy")).startsWith("Open PR and Push to PR wait until every fix"));
+        QVERIFY(h.tooltipOf(h.find("queueStackHeldWhy:sruqy")).startsWith("Open PR and Update PR wait until every fix"));
         QCOMPARE(h.find("queueStackHeldPr:sruqy")->property("text").toString(), QString("PR #7 is open"));
         QCOMPARE(h.find("queueStackHeldPhase:qksku")->property("text").toString(),
                  QString("5 · part 5 · review (gemini-4-neon-medium): approved · accepted by agent"));
@@ -16482,7 +16482,7 @@ private slots:
                      QString("• qf · Cover the empty case (fix): not on the PR"));
             QQuickItem* push = h.find("queueStackPr:sstak");
             QVERIFY(push->isVisible() && push->isEnabled());
-            QCOMPARE(push->property("text").toString(), QString("Push to PR"));
+            QCOMPARE(push->property("text").toString(), QString("Update PR"));
             if (!shot.isEmpty()) { QTest::qWait(200); h.window.grabWindow().save(QString(shot).replace(".png", "-next-outstanding.png")); }
 
             // It succeeds: the PR opens, and origin and GitHub are asked again.
@@ -16626,7 +16626,7 @@ private slots:
             QCOMPARE(h.find("queueNextWhy:sstak", drawer)->property("text").toString(), why);
             QQuickItem* next = h.find("queueDrawerNext");
             QVERIFY(next->isVisible() && next->isEnabled());
-            QCOMPARE(next->property("text").toString(), QString("Push to PR"));
+            QCOMPARE(next->property("text").toString(), QString("Update PR"));
             if (!shot.isEmpty()) { QTest::qWait(400); h.window.grabWindow().save(QString(shot).replace(".png", "-next-drawer.png")); }
             FakeQueueModel::s_requestOk = true;
             FakeQueueModel::s_result = {{"url", "https://github.com/o/r/pull/7"}, {"existing", true}, {"pushed", false},
@@ -16990,7 +16990,7 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
         QQuickItem* push = h.find("queueStackPr:qroot");
         QVERIFY(push && push->isVisible());
-        QCOMPARE(push->property("text").toString(), QString("Push to PR"));
+        QCOMPARE(push->property("text").toString(), QString("Update PR"));
         QQuickItem* nested = h.find("queueStackFix:qfixb");
         QVERIFY(nested && nested->isVisible());
         QVERIFY(h.find("queueStackFix:qfixa"));

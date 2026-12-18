@@ -809,7 +809,7 @@ Rectangle {
                         qv: drawer.v
                         visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
                         enabled: !drawer.v.prBusy(integrationCol.unit)
-                        text: drawer.v.prLabel(integrationCol.unit, qsTr("Push to PR")); primary: true
+                        text: drawer.v.prLabel(integrationCol.unit, qsTr("Update PR")); primary: true
                         onClicked: drawer.v.openStackPr(integrationCol.unit, drawer.v.confirmPush.expect, true)
                     }
                     QueueButton {

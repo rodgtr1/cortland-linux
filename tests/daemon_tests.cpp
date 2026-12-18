@@ -8418,7 +8418,7 @@ private slots:
         QCOMPARE(e.value(S("id")).toString(), S("qroot"));
         QCOMPARE(e.value(S("commit")).toString(), c5);
         QCOMPARE(e.value(S("pr_url")).toString(), S("https://github.com/o/r/pull/56"));
-        QVERIFY2(e.value(S("reason")).toString().contains(S("Push to PR moves it to ") + c5.left(7)),
+        QVERIFY2(e.value(S("reason")).toString().contains(S("Update PR moves it to ") + c5.left(7)),
                  qPrintable(e.value(S("reason")).toString()));
         QVERIFY(none(3));
     }
@@ -12041,7 +12041,7 @@ private slots:
         const QString b = m.commit({m.a}, {{"code.txt", "fixed\n"}}, "Repair");
         m.saveItem(id, queue::State::Done, "queue/" + id, b, "qsixt", false);
         QTRY_COMPARE_WITH_TIMEOUT(prNext(m, "ssixt")["action"].toString(), QString("push_to_pr"), 10000);
-        QVERIFY(ipc("queue_repair_pr")["error"].toString().contains("Push to PR first"));
+        QVERIFY(ipc("queue_repair_pr")["error"].toString().contains("Update PR first"));
         QCOMPARE(origin(branch), m.a);
         r = ipc("queue_stack_pr");
         QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));

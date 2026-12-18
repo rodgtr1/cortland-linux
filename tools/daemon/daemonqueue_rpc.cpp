@@ -2183,7 +2183,7 @@ void DaemonServer::queueRepairPr(IpcConnection* conn, const QString& root, const
             const QString head = heads.heads.value(f.unit.prBranch);
             if (head != rd.commit) {
                 if (!head.isEmpty() && git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), head, rd.commit}).ok)
-                    return no(QStringLiteral("%1 doesn't have everything accepted yet. Push to PR first, and GitHub checks that").arg(name));
+                    return no(QStringLiteral("%1 doesn't have everything accepted yet. Update PR first, and GitHub checks that").arg(name));
                 return no(QStringLiteral("origin's %1 is at %2, not at the accepted %3: someone else pushed to it. Look at %4 yourself")
                               .arg(f.unit.prBranch, shortSha(head), shortSha(rd.commit), name));
             }

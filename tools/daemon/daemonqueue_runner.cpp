@@ -1826,7 +1826,7 @@ void DaemonServer::queueLooseReadyCheck(const QString& root, const QString& item
         if (!rd.prUrl.isEmpty()) {
             const int n = queue::prNumber(rd.prUrl);
             const QString pr = n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("its PR");
-            reason = QStringLiteral("%1 accepted since %2 was published: Push to PR moves it to %3.")
+            reason = QStringLiteral("%1 accepted since %2 was published: Update PR moves it to %3.")
                          .arg(rd.commitOf, pr, rd.commit.left(7));
         } else {
             reason = QStringLiteral("Accepted: %1 onto %2 for a PR.").arg(rd.branch, rd.base);

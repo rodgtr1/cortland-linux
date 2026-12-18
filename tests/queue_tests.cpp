@@ -6604,7 +6604,7 @@ private slots:
         // An open PR without the late fix: Push to PR, pinned to what it showed.
         QJsonObject n = nextStep(view("outstanding", "push_to_pr", {{"pr", pr}}));
         QCOMPARE(n["action"].toString(), QString("push_to_pr"));
-        QCOMPARE(n["label"].toString(), QString("Push to PR"));
+        QCOMPARE(n["label"].toString(), QString("Update PR"));
         QVERIFY(n["enabled"].toBool());
         QCOMPARE(n["headline"].toString(), QString("PR #7 is missing 1 accepted item"));
         QCOMPARE(n["expect_commit"].toString(), QString("fffffff1"));
@@ -6694,7 +6694,7 @@ private slots:
         QVERIFY2(text.contains("  Origin:    queue/qa-x is at aaaaaaa\n"), qPrintable(text));
         QVERIFY2(text.contains("  Remains:   qf · Cover it (fix): not on the PR\n"), qPrintable(text));
         QVERIFY2(text.contains("  Why:       the reason\n"), qPrintable(text));
-        QVERIFY2(text.contains("  Next:      Push to PR, from its card in the Queue panel"), qPrintable(text));
+        QVERIFY2(text.contains("  Next:      Update PR, from its card in the Queue panel"), qPrintable(text));
         QVERIFY2(text.contains("  Evidence:  fresh, checked 4 s ago\n"), qPrintable(text));
         QVERIFY2(integrationText(view("unknown", "refresh", {{"pr", pr}}))
                      .contains("  Next:      Refresh: cortland-ctl queue integration sabcd --refresh\n"),

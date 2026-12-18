@@ -122,7 +122,7 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     } else if (next == QLatin1String("push_to_pr")) {
         const bool foreign = v.value(QStringLiteral("external_push")).toBool();
         action = foreign ? QStringLiteral("preview_push") : QStringLiteral("push_to_pr");
-        label = foreign ? QStringLiteral("Preview update") : QStringLiteral("Push to PR");
+        label = foreign ? QStringLiteral("Preview update") : QStringLiteral("Update PR");
         enabled = gh;
         if (foreign) note = QStringLiteral("Someone else pushed to %1's branch: preview what's there before updating it").arg(prLabel);
     } else if (next == QLatin1String("refresh")) {
@@ -139,7 +139,7 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
         action = QStringLiteral("wait");
     } else if (next == QLatin1String("open_new_pr")) {
         action = QStringLiteral("open_new_pr");
-        note = QStringLiteral("%1 is merged: Push to PR can't add to it, and Cortland doesn't open a second PR for the same "
+        note = QStringLiteral("%1 is merged: Update PR can't add to it, and Cortland doesn't open a second PR for the same "
                               "work. Open a new PR for what remains yourself.")
                    .arg(prLabel);
     } else if (next == QLatin1String("retry")) {
