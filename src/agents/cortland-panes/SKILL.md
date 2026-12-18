@@ -262,6 +262,6 @@ cortland-ctl pane focus "$WORKER_PANE"
 cortland-ctl pane close "$WORKER_PANE"
 ```
 
-Cortland currently permits four panes per tab. If a split reports the pane limit, reuse an existing terminal pane or ask the user before closing one.
+A tab holds at most 16 panes. If a split reports the pane limit, reuse an existing terminal pane or ask the user before closing one.
 
 Do not close panes you did not create unless the user explicitly requests it. Do not send input to a pane until its ID and purpose have been verified with `pane list` or the split response.
