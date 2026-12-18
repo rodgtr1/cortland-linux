@@ -2259,6 +2259,14 @@ private slots:
         QVERIFY(part.contains(QStringLiteral("never set an identity yourself")));
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of")));
         QVERIFY(part.contains(QStringLiteral("compare the failing tests and causes, not titles")));
+        // A sandbox denial is asked about, never worked around.
+        QVERIFY(part.contains(QStringLiteral("don't work around it: ask with cortland-ctl ask "
+                                             "\"sandbox denied: <the path or command, and why you need it>\"")));
+        // What the skill used to carry: the outcomes of "may be known", the lead's answers, a changed base.
+        QVERIFY(part.contains(QStringLiteral("--distinct")));
+        QVERIFY(part.contains(QStringLiteral("--uncertain")));
+        QVERIFY(part.contains(QStringLiteral("overruling the lead replaces the lead's answer")));
+        QVERIFY(part.contains(QStringLiteral("your base changed, stop and commit nothing more")));
         // Only for what the original task needs; the rest is a note in the report.
         QVERIFY(part.contains(QStringLiteral("first compare it with the original task's goal")));
         QVERIFY(part.contains(QStringLiteral("don't add a fix item: note it briefly in your report")));
@@ -2839,6 +2847,8 @@ private slots:
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue verdict q7k2m <verdict>")));
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of q7k2m")));
         QVERIFY(part.contains(QStringLiteral("When all that's left is known already, give accept")));
+        QVERIFY(part.contains(QStringLiteral("--distinct")));
+        QVERIFY(part.contains(QStringLiteral("follow_ups needs an item you added")));
         QVERIFY(part.contains(QStringLiteral("no screenshots")));
         // Real bugs are always flagged; a drift check comes before any fix item.
         QVERIFY(part.contains(QStringLiteral("always flag a regression this change introduced, or a requirement of the spec")));

@@ -820,8 +820,9 @@ paths, names, keys or logs, and nothing is sent anywhere.
   It teaches a planning agent to turn a discussion into specs and stacked
   phases and `cortland-ctl queue propose` them for your preview in the queue
   panel ("add it to my queue", or **Plan work with an agent** from the panel),
-  answers queue workers' questions as the stack's lead, and tells a queue
-  worker when to ask and when to add a fix item. Cortland keeps it up to date
+  answers queue workers' questions as the stack's lead. Queue workers and
+  reviewers don't load it: their briefs say when to ask and when to add a fix
+  item. Cortland keeps it up to date
   on every start; point the skill directory at your own copy with a symlink
   and Cortland leaves it alone.
 
