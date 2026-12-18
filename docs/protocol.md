@@ -1885,7 +1885,8 @@ has no calling pane.
 *reports to* the calling pane, and the request fails with
 `"report needs the request to come from inside a Cortland pane"` when there
 is none. PaneInfo then carries `parent` (the pane it reports to). When the new
-pane's program ends, the server types into the parent, as a message (below):
+pane's program ends, the parent hears once: in its live `wait_children`, or
+else typed into it, as a message (below):
 
 ```
 <cortland from="tests">exited 0. Last lines: 95 pass · 0 fail · Ran 95 tests across 5 files. Read more: cortland-ctl pane read tests --source recent</cortland>
@@ -1922,7 +1923,8 @@ while the person has pressed a key in that pane within the last 1.5 s, or has
 unsent input there (they typed or pasted since their last Enter, Ctrl+C,
 Ctrl+U, or Esc; Shift+Enter doesn't count as sending). While it waits for
 unsent input, the pane shows a notice saying so. Messages for a pane that
-closes, or whose program ends, are dropped.
+closes, or whose program ends, are dropped. A worker's message to its lead
+goes to the lead's live `wait_children` instead, when there is one (below).
 
 **`wait_children`** blocks until a pane's workers have news:
 
@@ -1932,11 +1934,28 @@ closes, or whose program ends, are dropped.
 | `timeout_ms` | integer | no | As in §2.4. |
 
 Events: `{"type":"exit","exit_code":N}` when a worker's program ends,
-`{"type":"message"}` when a worker sends its lead a message, and
-`{"type":"agent_state","state":"done"|"ready"}` when a running worker
-finishes a turn or stops for input. Each carries the worker's `pane_id`,
-`name` (its label), and `at`. Events that arrive while nothing is waiting are
-kept (the latest 100 per lead) and returned at once by the next wait. Reply
+`{"type":"message"}` when a worker sends its lead a message,
+`{"type":"question"}` / `{"type":"report"}` when a task's worker asks or
+reports (§13.3), and `{"type":"agent_state","state":"done"|"ready"}` when a
+running worker finishes a turn or stops for input. Each carries the worker's
+`pane_id`, `name` (its label), and `at`. All but `agent_state` also carry
+`from` and `text`: the sender and the whole message, as its envelope would
+give them (the same cleaning and 16000-character limit).
+
+**Each exit, message, question and report reaches the lead once:**
+
+- *A live wait on the lead* takes it, in its reply, and nothing is typed into
+  the lead's pane. A wait that timed out, or whose client has disconnected,
+  isn't live. With several, the one waiting longest takes it.
+- *No live wait*: it's typed into the lead's pane as a message (above), and no
+  later wait returns it. Until it has been typed (the lead is in the middle of
+  a turn, the person has unsent text there, or no agent runs there), the
+  lead's next wait takes it instead, at once, and it's then never typed.
+
+With no running program in the lead's pane to type into, it's kept for the
+next wait (the latest 100 per lead). `agent_state` events are never typed:
+every live wait on the lead gets them, and with none they're kept the same
+way. Reply
 `{"ok":true,"result":{"matched":true,"events":[…]}}`, or `matched:false` with
 no events on timeout. Errors: no lead pane, `"No workers report to that pane;
 start them with report (cortland-ctl run)"`, and `"Pane closed while
@@ -1976,7 +1995,7 @@ any pane that isn't some task's worker (the person).
 |---|---|---|
 | `task_new` | `text` (the request, verbatim, required), `name` (title) | Makes the calling pane the lead; replies `{task, file}`. |
 | `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
-| `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. A report also looks at the files the worker changed (see "Proof"). |
+| `task_ask` / `task_report` | `text` | From a worker: logs it, sets the worker's status to `waiting on lead` / `reported`, and gives it to the lead once (§13.2): in the lead's live `wait_children`, as a `question` / `report` event with the whole `text`, or else typed into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`. Replies `{task, delivered}`; `delivered` is true when a wait took it. A report also looks at the files the worker changed (see "Proof"). |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
 | `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, expect?, steps?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself, and `expect` (only with `run`) what its exit code and output must show (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does and checks in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, a part's `result`, and `asked`/`askedFrom` at the top (Cortland sets those) are ignored. Bad input fails with what's wrong. From a queue task's worker or reviewer it fails (see "Proof" below). From any other task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running, proof?, proof_asked?}]}`. `proof` is the worker's current proof, judged as the proof card judges it (`proof::results`, see "Proof for the lead" below); `proof_asked` is true once Cortland asked it for proof. Neither is ever there for a queue task. |

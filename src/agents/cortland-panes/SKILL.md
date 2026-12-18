@@ -182,7 +182,7 @@ cortland-ctl run --name reviewer -- codex "<brief>. Report with: cortland-ctl se
 # {"name":"reviewer","pane_id":"…","short_id":"709","state":"running"}
 ```
 
-It splits beside you without taking focus and returns at once. What comes back arrives **typed into your own input**, in an envelope Cortland writes:
+It splits beside you without taking focus and returns at once. What comes back reaches you **once**: in the output of `cortland-ctl wait children` if you're waiting in it (below), else **typed into your own input**, in an envelope Cortland writes:
 
 - When a worker's program ends: `<cortland from="tests">exited 0. Last lines: 95 pass · 0 fail … Read more: cortland-ctl pane read tests --source recent</cortland>`
 - When any pane runs `cortland-ctl send <pane> "<text>"`: `<cortland from="reviewer">One leftover: …</cortland>`
@@ -195,10 +195,11 @@ To block until a worker has something, instead of polling:
 
 ```sh
 cortland-ctl wait children --timeout 600000
-# [{"type":"exit","name":"tests","exit_code":0,…}]   also: "message", and agent_state "done" / "ready"
+# [{"type":"exit","name":"tests","from":"tests","text":"exited 0. Last lines: …","exit_code":0,…}]
+# also: "message", "question", "report" (each with its whole "text"), and agent_state "done" / "ready"
 ```
 
-It returns at once with anything that happened since the last wait, and exits 1 on timeout.
+An exit, message, question or report that a wait returns isn't typed into your input as well: act on its `text`, a message from another agent like any envelope. One that was typed into your input isn't returned by a later wait. The wait returns at once with anything not yet typed, or an agent_state, since the last one, and exits 1 on timeout.
 
 Messages are typed in only when the person isn't typing in that pane and has nothing unsent there; until then they wait, and the pane says so. `send` refuses a pane sitting at a bare shell prompt, where the text would run as a command.
 
@@ -230,7 +231,7 @@ Only split work that is independent: separate parts, a test run, a second opinio
 
    Each worker gets an id (`tk3f9.1`, `tk3f9.2`, …) that every command accepts in place of a pane. For an agent (claude, codex, pi, opencode, …) **don't put a prompt in the command**: Cortland writes its prompt, holding the request verbatim, its part, "done when", the task file, and how to ask and report. Pick the model per worker: by default the same as your own (Opus leads get Opus workers), Sonnet for mechanical, fully specified parts when the user agrees, and a different family for a reviewer: Gemini 4 Neon (`-- agy --model gemini-4-neon-medium -i`; `-i` last, since Cortland appends the prompt) or `-- codex`. Workers that edit the same files at once need `--worktree <branch>`. For more than a few workers, add `--headless`: the worker runs with no pane (the person sees it in the Agents inbox and can open it), and `send`, `pane read`, `wait` and ask/report work the same by worker id. There is no limit on how many workers a task starts.
 
-3. **Wait, answer, review.** `cortland-ctl wait children --timeout 600000` returns as workers exit, ask (`kind="question"`), report (`kind="report"`), or message you. Their words arrive in your input as `<cortland from="tk3f9.3 reviewer" task="tk3f9" kind="…">`. Answer a question with `cortland-ctl send tk3f9.3 "<answer>"`. A report is a claim: check the actual diff and run the checks yourself, and read the worker's proof in `cortland-ctl task status tk3f9` (`workers[].proof`, below) before you accept. Send specific feedback with `send`, and wait again until it holds up. Then `cortland-ctl task accept tk3f9.3`.
+3. **Wait, answer, review.** `cortland-ctl wait children --timeout 600000` returns as workers exit, ask (`question`), report (`report`), or message you, with their words in the event's `text`. Sent while you aren't waiting, they arrive in your input instead, once, as `<cortland from="tk3f9.3 reviewer" task="tk3f9" kind="…">`. Answer a question with `cortland-ctl send tk3f9.3 "<answer>"`. A report is a claim: check the actual diff and run the checks yourself, and read the worker's proof in `cortland-ctl task status tk3f9` (`workers[].proof`, below) before you accept. Send specific feedback with `send`, and wait again until it holds up. Then `cortland-ctl task accept tk3f9.3`.
 
    **Reading a worker's proof.** `task status` gives each worker that sent proof a `proof` object, judged the way the person's proof card judges it: `outcome` (`verified`, `needs_a_look`, `failed` or `pending`), `counts`, `coverage` (`unknown` when the request has no single checklist, so nothing says the parts are everything asked), `asked` (each requirement from the person's request, never the worker's list, with `state` `verified`, `weak` or `missing`), and `parts`, each with the requirement it answers (`asked`), `source` (`agent`: only its word; `cortland`: Cortland ran it), `outcome` (`verified`, `observed`, `reported`, `unverified`, `failed`, `blocked`, `pending`), what ran (`run`, `steps`, `expect`), `state`, `exit_code`, `error`, `failed_step`, each `assertions` entry with why it held or didn't, `output`, and screenshot `shots` paths you can open. `proof_asked` says Cortland asked it once for proof. Only `verified` parts were checked by Cortland; a note or a command without `expect` is the worker's claim. Before you accept: a `failed` or `blocked` part, a `missing` requirement, or a part that's only `reported` or `observed` for something you can check is a reason to send it back with what's wrong (`send tk3f9.3 "<fix this; send proof again>"`). Your message (or the person's Send it back on the card) sets that proof aside: `task status` shows no `proof` for the worker until it sends new proof, so you never accept on results from before the fix. A new attempt replaces the old one; the task file keeps every attempt's log. Queue tasks have no proof: the queue checks and reviews them.
 
