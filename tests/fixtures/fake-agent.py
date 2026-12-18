@@ -18,6 +18,10 @@
 #   menu          it shows a permission prompt over the box and reports ready:
 #                 keys go to the prompt until a digit or Enter answers it
 #
+# <out>/run is a command it runs once, as an agent's shell tool does: in a
+# session of its own (so with no terminal), its output in <out>/ran, there only
+# when the command is done.
+#
 # Ctrl-C also comes as the kitty keyboard protocol sends it (CSI 99;5u), and
 # the terminal's own replies and reports (OSC, DCS, CSI) are never text.
 #
@@ -25,6 +29,7 @@
 import os
 import re
 import select
+import subprocess
 import sys
 import termios
 import time
@@ -48,6 +53,16 @@ def mode():
 def state(token):
     sys.stdout.write("\033]666;vte.ext.cortland.agent=%s\033\\" % token)
     sys.stdout.flush()
+
+
+def run_tool():
+    try:
+        os.rename(path("run"), path("running"))
+    except OSError:
+        return
+    command = '(. "$1") >"$2/out" 2>&1; mv "$2/out" "$2/ran"'
+    subprocess.Popen(["bash", "-c", command, "tool", path("running"), out], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def draw(box):
@@ -81,6 +96,7 @@ try:
     while True:
         timeout = 0.1 if redraw_at is None else max(0.0, redraw_at - time.time())
         ready, _, _ = select.select([fd], [], [], timeout)
+        run_tool()
         if not ready:
             if redraw_at is not None:
                 draw(box)

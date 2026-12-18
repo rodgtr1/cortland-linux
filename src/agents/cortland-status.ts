@@ -13,15 +13,35 @@
 //   session_shutdown(quit) -> idle  (removed from the agents panel)
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { closeSync, openSync, readFileSync, writeSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 const TERMPROP = "vte.ext.cortland.agent";
 const TELEMETRY_BIN = "__CORTLAND_TELEMETRY_BIN__";
 
+// A Pi that another agent runs (a subagent, say) can share the pane's
+// terminal, but only the pane's outermost agent reports its state.
+// cortland-agent-status, installed beside cortland-telemetry, can tell; it's
+// asked once, at the first report. Without an answer Pi reports.
+let nested: boolean | undefined;
+function isNested(): boolean {
+  if (nested !== undefined) return nested;
+  nested = false;
+  if (!TELEMETRY_BIN || !process.env.CORTLAND_PANE_ID) return nested;
+  try {
+    const helper = join(dirname(TELEMETRY_BIN), "cortland-agent-status");
+    const asked = spawnSync(helper, ["nested"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 });
+    nested = asked.stdout?.trim() === "yes";
+  } catch {
+    // report as if it weren't
+  }
+  return nested;
+}
+
 function report(status: "busy" | "ready" | "done" | "idle"): void {
+  if (isNested()) return;
   try {
     const fd = openSync("/dev/tty", "w");
     try {

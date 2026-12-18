@@ -33,6 +33,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "agentancestry.h"
 #include "agentmail.h"
 #include "agentstate.h"
 #include "agytrust.h"
@@ -1144,12 +1145,14 @@ struct MailRig {
     }
     QString dir(const QString& name) const { return r.q.rig.dir.filePath(name); }
     // A pane running the fake agent, its files in <name>/; `before`
-    // runs first (as the agent's own tool calls would), `id` its pane id.
+    // runs first (as the agent's own tool calls would), `id` its pane id,
+    // `python` what runs it (a link named for an agent).
     QString agent(const QString& name, const QString& before = {},
-                  const QString& id = QUuid::createUuid().toString(QUuid::WithoutBraces)) {
+                  const QString& id = QUuid::createUuid().toString(QUuid::WithoutBraces),
+                  const QString& python = QStringLiteral("python3")) {
         QDir().mkpath(dir(name));
-        const QString script = QStringLiteral("d=%1; %2 exec python3 %3 %4")
-                                   .arg(r.q.rig.dir.path(), before, fake(), dir(name));
+        const QString script = QStringLiteral("d=%1; %2 exec %5 %3 %4")
+                                   .arg(r.q.rig.dir.path(), before, fake(), dir(name), python);
         const QString pane = r.pane(script, id);
         if (pane.isEmpty()) return {};
         ptys.insert(pane, r.panes.back().get());
@@ -14335,6 +14338,319 @@ private slots:
         QCOMPARE(n.typed(QStringLiteral("busy")), 0);
         QCOMPARE(n.typed(QStringLiteral("pair")), 0);
         QCOMPARE(n.m.submitted(QStringLiteral("lead")).size(), 2);
+    }
+
+    // --- an agent run inside another agent's pane (protocol §5.3) --------
+    //
+    // The real helpers, run by fake agents: processes named as the agents are
+    // (argv[0]), since that's how the helpers know one.
+
+private:
+    struct NestRig {
+        MailRig m;
+        QString pane;
+        QStringList states;                 // the pane's, as they changed
+        QList<QJsonObject> telemetry;       // the pane's, as reported
+        static QString helper(const char* name) {
+            return QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/") +
+                                   QString::fromLatin1(name));
+        }
+        static bool built() {
+            return QFileInfo(helper("cortland-agent-status")).isExecutable() &&
+                   QFileInfo(helper("cortland-telemetry")).isExecutable();
+        }
+        QString path(const QString& name) const { return m.r.q.rig.dir.filePath(name); }
+        // $d/bin/<agent> is bash under the agent's name; $d/hook runs a helper
+        // as an agent does, `sh -c` around it, with $2 as its payload.
+        bool ready() {  // after wire(m.r.q.rig)
+            if (!m.ready()) return false;
+            QDir().mkpath(path(QStringLiteral("bin")));
+            for (const char* agent : {"claude", "codex", "agy", "pi"})
+                if (!QFile::link(QStringLiteral("/bin/bash"), path(QStringLiteral("bin/") + QString::fromLatin1(agent))))
+                    return false;
+            m.r.q.rig.write(QStringLiteral("env"),
+                            "d='" + m.r.q.rig.dir.path().toUtf8() + "'\n"
+                            "S='" + helper("cortland-agent-status").toUtf8() + "'\n"
+                            "T='" + helper("cortland-telemetry").toUtf8() + "'\n"
+                            "status() { printf '%s' \"${2:-{\\}}\" | sh -c \"'$S' $1; exit \\$?\"; echo \"[$1 $?]\"; }\n"
+                            "usage() { printf '{\"hook_event_name\":\"%s\",\"transcript_path\":\"%s\"}' \"$2\" \"$1\" | "
+                            "sh -c \"'$T'; exit \\$?\"; echo \"[usage $?]\"; }\n");
+            QObject::connect(&m.r.q.win, &DaemonControlClient::stateEvent, &m.r.q.window->context, [this](const QJsonObject& e) {
+                if (pane.isEmpty() || e.value(QStringLiteral("paneId")).toString() != pane) return;
+                const QString kind = e.value(QStringLiteral("kind")).toString();
+                if (kind == QLatin1String("agent_state")) states << e.value(QStringLiteral("agentState")).toObject().value(QStringLiteral("state")).toString();
+                if (kind == QLatin1String("telemetry")) telemetry << e;
+            });
+            return true;
+        }
+        // A transcript with one billed turn of `tokens` output tokens.
+        QString transcript(const QString& name, int tokens) {
+            m.r.q.rig.write(name, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n"
+                                  "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\","
+                                  "\"model\":\"claude-opus-4-1\",\"content\":[],\"usage\":{\"input_tokens\":1,"
+                                  "\"output_tokens\":" + QByteArray::number(tokens) + "}}}\n");
+            return path(name);
+        }
+        // The outer agent, "claude", with the input box of fake-agent.py, in
+        // a turn the person's prompt began.
+        bool outer() {
+            if (!QFile::link(QStringLiteral("/usr/bin/python3"), path(QStringLiteral("claude")))) return false;
+            pane = m.agent(QStringLiteral("a"), {}, QUuid::createUuid().toString(QUuid::WithoutBraces),
+                           path(QStringLiteral("claude")));
+            if (pane.isEmpty()) return false;
+            m.mode(QStringLiteral("a"), "busy");
+            m.type(pane, "work\r");
+            return QTest::qWaitFor([&] { return state() == QLatin1String("working"); }, 5000);
+        }
+        // The outer agent's shell tool runs `script`; its output, once done.
+        QByteArray tool(const QByteArray& script) {
+            QFile::remove(path(QStringLiteral("a/ran")));
+            m.r.q.rig.write(QStringLiteral("a/run.new"), ". '" + path(QStringLiteral("env")).toUtf8() + "'\n" + script + "\n");
+            QFile::rename(path(QStringLiteral("a/run.new")), path(QStringLiteral("a/run")));
+            QTest::qWaitFor([&] { return QFileInfo::exists(path(QStringLiteral("a/ran"))); }, 15000);
+            return m.r.q.rig.read(QStringLiteral("a/ran"));
+        }
+        QString state() {
+            const QJsonArray panes = m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
+                                         .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray();
+            for (const QJsonValue& v : panes)
+                if (v.toObject().value(QStringLiteral("pane_id")).toString() == pane)
+                    return v.toObject().value(QStringLiteral("agent_status")).toString();
+            return QStringLiteral("gone");
+        }
+        int tokens() const {  // of the pane's latest telemetry; 0 when blank
+            return telemetry.isEmpty() ? -1
+                                       : telemetry.last().value(QStringLiteral("telemetry")).toObject()
+                                             .value(QStringLiteral("outputTokens")).toInt();
+        }
+    };
+
+private slots:
+    // Claude runs `agy -p` in a shell: agy's hooks don't change what the pane
+    // shows, or its usage. Claude's own still do.
+    void nestedAgentLeavesThePaneAlone() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        const QByteArray mine = n.transcript(QStringLiteral("mine.jsonl"), 11).toUtf8();
+        const QByteArray theirs = n.transcript(QStringLiteral("theirs.jsonl"), 99).toUtf8();
+        QVERIFY(n.outer());
+
+        // Claude's own hooks, with a shell around them.
+        QByteArray said = n.tool("usage " + mine + " Stop; status ready; status busy");
+        QCOMPARE(said, QByteArray("[usage 0]\n[ready 0]\n[busy 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 11, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(n.states.contains(QStringLiteral("ready")), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 5000);
+        // The event too: it can come after the list says so.
+        QTRY_COMPARE_WITH_TIMEOUT(n.states.value(n.states.size() - 1), QStringLiteral("working"), 5000);
+
+        n.states.clear();
+        n.telemetry.clear();
+        for (const char* agent : {"agy", "claude", "codex", "pi"}) {
+            said = n.tool("\"$d/bin/" + QByteArray(agent) + "\" -c '. \"$0\"; usage " + theirs + " SessionStart; status busy; "
+                          "status ready; CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review status ready; status idle; "
+                          "status done; usage " + theirs + " Stop; usage /none SessionStart' \"$d/env\"; echo over");
+            QCOMPARE(said, QByteArray("[usage 0]\n[busy 0]\n[ready 0]\n[ready 0]\n[idle 0]\n[done 0]\n[usage 0]\n[usage 0]\nover\n"));
+            QTest::qWait(500);
+            QVERIFY2(n.states.isEmpty(), qPrintable(QLatin1String(agent) + QStringLiteral(": ") + n.states.join(u' ')));
+            QVERIFY2(n.telemetry.isEmpty(), agent);
+            QCOMPARE(n.state(), QStringLiteral("working"));
+        }
+    }
+
+    // Mail for an agent in its turn waits for that turn's end, whatever an
+    // agent it runs meanwhile reports, and then goes once.
+    void nestedAgentDoesntReleaseMail() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        QVERIFY(n.m.send(n.pane, QStringLiteral("held mail")));
+        const QByteArray said = n.tool("\"$d/bin/agy\" -c '. \"$0\"; status busy; status done' \"$d/env\"; echo over");
+        QCOMPARE(said, QByteArray("[busy 0]\n[done 0]\nover\n"));
+        QTest::qWait(2500);
+        QVERIFY2(!n.m.raw(QStringLiteral("a")).contains("held mail"), n.m.raw(QStringLiteral("a")).constData());
+        QCOMPARE(n.m.box(QStringLiteral("a")), QString());
+
+        // Its own turn ends.
+        n.m.mode(QStringLiteral("a"), "");
+        QCOMPARE(n.tool("status done"), QByteArray("[done 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.m.submitted(QStringLiteral("a")).size(), 2, 8000);
+        QVERIFY(n.m.submitted(QStringLiteral("a"))[1].contains(QStringLiteral("held mail")));
+        QTest::qWait(2000);
+        QCOMPARE(int(n.m.raw(QStringLiteral("a")).count("held mail")), 1);
+        QCOMPARE(n.m.submitted(QStringLiteral("a")).size(), 2);
+    }
+
+    // One agent that is a launcher and its child, started from a shell in the
+    // pane, reports as ever, by the terminal or the socket.
+    void launchedAgentReports() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        const QByteArray log = n.transcript(QStringLiteral("mine.jsonl"), 7).toUtf8();
+        // Scripts named for the agent that stay around it, one in the other.
+        QDir().mkpath(n.path(QStringLiteral("shim")));
+        n.m.r.q.rig.write(QStringLiteral("shim/claude"), "#!/bin/sh\n\"$(dirname \"$0\")/../npm/claude\" \"$@\"\nexit $?\n");
+        QDir().mkpath(n.path(QStringLiteral("npm")));
+        n.m.r.q.rig.write(QStringLiteral("npm/claude"), "#!/bin/bash\n\"$(dirname \"$0\")/../bin/claude\" \"$@\"\nexit $?\n");
+        for (const char* f : {"shim/claude", "npm/claude"})
+            QFile::setPermissions(n.path(QString::fromLatin1(f)), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        n.pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString script = QStringLiteral(
+            "d=%1; \"$d/shim/claude\" -c '. \"$0\"; step() { while [ ! -e \"$d/go$1\" ]; do sleep 0.05; done; }; "
+            "status busy; step 1; status done; step 2; "
+            "setsid -w bash -c \". \\\"$0\\\"; status busy; usage %2 Stop\"; step 3; status done; sleep 60' \"$d/env\"; exit")
+                                   .arg(n.m.r.q.rig.dir.path(), QString::fromUtf8(log));
+        QVERIFY(!n.m.r.pane(script, n.pane).isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 5000);
+        n.m.r.q.rig.write(QStringLiteral("go1"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("done"), 5000);
+        n.m.r.q.rig.write(QStringLiteral("go2"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 7, 5000);
+        n.m.r.q.rig.write(QStringLiteral("go3"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("done"), 5000);
+    }
+
+    // Pi writes its state to the terminal itself, which a Pi it runs as a
+    // subagent shares: only the outer one's reaches the pane.
+    void nestedPiLeavesThePaneAlone() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        const QString node = QStandardPaths::findExecutable(QStringLiteral("node"));
+        QProcess strips;  // Node runs TypeScript by itself from 22.18 on
+        strips.start(node, {QStringLiteral("-p"), QStringLiteral("!!process.features.typescript")});
+        if (node.isEmpty() || !strips.waitForFinished(5000) || strips.readAll().trimmed() != "true")
+            QSKIP("no node that runs TypeScript");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QFile source(QDir::cleanPath(QCoreApplication::applicationDirPath() +
+                                     QStringLiteral("/../../src/agents/cortland-status.ts")));
+        QVERIFY(source.open(QIODevice::ReadOnly));
+        n.m.r.q.rig.write(QStringLiteral("status.mts"),
+                          source.readAll().replace("__CORTLAND_TELEMETRY_BIN__", NestRig::helper("cortland-telemetry").toUtf8()));
+        n.m.r.q.rig.write(QStringLiteral("turn.mts"),
+                          "import extension from './status.mts';\n"
+                          "const on: Record<string, Function> = {};\n"
+                          "extension({ on: (name: string, f: Function) => { on[name] = f; } } as any);\n"
+                          "await on[process.argv[2]]({ reason: 'quit' }, { sessionManager: { getSessionFile: () => undefined } });\n");
+        n.pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString script = QStringLiteral(
+            "d=%1; export d N='%2'; \"$d/bin/pi\" -c '\"$N\" \"$d/turn.mts\" agent_start; "
+            "while [ ! -e \"$d/go1\" ]; do sleep 0.05; done; "
+            "\"$d/bin/pi\" -c \"\\\"\\$N\\\" \\\"\\$d/turn.mts\\\" agent_end; "
+            "\\\"\\$N\\\" \\\"\\$d/turn.mts\\\" session_shutdown; echo over\" >\"$d/nested.out\" 2>&1; "
+            "while [ ! -e \"$d/go2\" ]; do sleep 0.05; done; \"$N\" \"$d/turn.mts\" agent_end; sleep 60'; exit")
+                                   .arg(n.m.r.q.rig.dir.path(), node);
+        QVERIFY(!n.m.r.pane(script, n.pane).isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 10000);
+        // The event too: it can come after the list says so.
+        QTRY_COMPARE_WITH_TIMEOUT(n.states.value(n.states.size() - 1), QStringLiteral("working"), 5000);
+        n.states.clear();
+        n.m.r.q.rig.write(QStringLiteral("go1"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(n.m.r.q.rig.read(QStringLiteral("nested.out")), QByteArray("over\n"), 10000);
+        QTest::qWait(500);
+        QVERIFY2(n.states.isEmpty(), qPrintable(n.states.join(u' ')));
+        n.m.r.q.rig.write(QStringLiteral("go2"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("done"), 10000);
+    }
+
+    // Which process trees are an agent in another: from the hook's parent up,
+    // each {argv, process group, pane id}.
+    void nestedAgentIsTold_data() {
+        using P = agentancestry::Process;
+        const auto p = [](const char* argv, int group, std::optional<QByteArray> pane = QByteArray("p")) {
+            P made;
+            made.group = group;
+            made.argv = QByteArray(argv).split(' ');
+            made.pane = pane;
+            return made;
+        };
+        const std::optional<QByteArray> hidden;  // an environment that can't be read
+        const P shell = p("-zsh", 10), daemon = p("cortlandd", 1, QByteArray());
+        QTest::addColumn<QList<P>>("up");
+        QTest::addColumn<bool>("nested");
+        const auto row = [](const char* name, const QList<P>& up, bool nested) { QTest::newRow(name) << up << nested; };
+
+        row("from a shell", {p("sh -c hook", 20), p("claude", 20), shell, daemon}, false);
+        row("no agent at all", {shell, daemon}, false);
+        row("the pane's own command", {p("/usr/bin/agy", 20), daemon}, false);
+        row("sandboxed pane", {p("/usr/lib/claude-code/claude", 2), p("bwrap -- claude", 0)}, false);
+        row("claude's shell script launcher", {p("/usr/lib/claude-code/claude", 20), p("/bin/bash /usr/bin/claude", 20), shell}, false);
+        row("codex under npm's launcher", {p("/opt/codex/codex", 20, hidden), p("node /usr/bin/codex", 20), shell}, false);
+        row("codex under its own launcher", {p("codex", 20, hidden), p("codex", 20, hidden), shell}, false);
+        row("codex's app server", {p("codex app-server --listen unix://", 30, hidden), p("codex", 20, hidden), shell}, false);
+        row("claude's background session", {p("/h/.local/share/claude/versions/2.1.9 --x", 31), p("claude daemon run", 30), p("claude", 20), shell}, false);
+        row("an agent named in an argument", {p("codex exec", 20, hidden), p("bash -c codex claude", 20), p("vim claude", 10), shell}, false);
+
+        row("agy in claude", {p("sh -c hook", 30), p("agy -p hi", 30), p("bash -c agy", 30), p("claude", 20), shell}, true);
+        row("agy in claude, no shell left", {p("agy -p hi", 30), p("claude", 20), shell}, true);
+        row("agy in codex", {p("agy -p hi", 30), p("bash -lc agy", 30), p("codex", 20, hidden), shell}, true);
+        row("claude in claude", {p("claude -p hi", 30), p("bash -c claude", 30), p("claude", 20), shell}, true);
+        row("codex in codex", {p("codex exec hi", 30, hidden), p("codex", 20, hidden), shell}, true);
+        row("npm codex in npm codex", {p("/o/codex exec", 30, hidden), p("node /usr/bin/codex exec", 30), p("/o/codex", 20, hidden), p("node /usr/bin/codex", 20), shell}, true);
+        row("agy in agy", {p("agy -p hi", 30), p("agy", 20), shell}, true);
+        row("a pi subagent", {p("pi --mode json -p", 20), p("pi", 20), shell}, true);
+        row("codex's app server, started in claude", {p("codex app-server", 40, hidden), p("codex", 30, hidden), p("bash -c codex", 30), p("claude", 20), shell}, true);
+        row("a nested one's own child", {p("agy", 40), p("bash -c x", 40), p("codex exec", 30, hidden), p("claude", 20), shell}, true);
+
+        // Cortland started from an agent, in a pane of another Cortland or none.
+        row("a worker of a Cortland an agent started", {p("claude", 30), p("cortlandd", 25, QByteArray("other")), p("bash -c cortland", 25, QByteArray("other")), p("claude", 20, QByteArray("other"))}, false);
+        row("codex worker of one", {p("codex", 30, hidden), p("cortlandd", 25, QByteArray()), p("codex", 20, hidden)}, false);
+        row("nothing readable", {}, false);
+    }
+    void nestedAgentIsTold() {
+        QFETCH(QList<agentancestry::Process>, up);
+        QFETCH(bool, nested);
+        const auto lookup = [&](pid_t pid) -> std::optional<agentancestry::Process> {
+            if (pid < 100 || pid >= 100 + up.size()) return std::nullopt;
+            agentancestry::Process p = up.at(pid - 100);
+            p.parent = pid + 1;
+            return p;
+        };
+        QCOMPARE(agentancestry::isNested(100, "p", lookup), nested);
+        QVERIFY(!agentancestry::isNested(100, "", lookup));
+    }
+
+    // A nested agent's edit is still the person's to approve, and their answer
+    // reaches it.
+    void nestedAgentEditIsGated() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        const QString file = n.path(QStringLiteral("edited.txt"));
+        n.m.r.q.rig.write(QStringLiteral("edited.txt"), "old\n");
+        n.m.r.q.rig.write(QStringLiteral("edit.json"),
+                          "{\"hookEventName\":\"PreToolUse\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"" +
+                              file.toUtf8() + "\",\"Target\":\"old\",\"Replacement\":\"new\"}}}");
+        QFile::remove(n.path(QStringLiteral("a/ran")));
+        n.m.r.q.rig.write(QStringLiteral("a/run.new"),
+                          ". '" + n.path(QStringLiteral("env")).toUtf8() + "'\n"
+                          "\"$d/bin/agy\" -c '\"$0\" edit-gate <\"$1\"; exit $?' \"$S\" \"$d/edit.json\"; echo \"[$?]\"\n");
+        QFile::rename(n.path(QStringLiteral("a/run.new")), n.path(QStringLiteral("a/run")));
+        QJsonObject parked;
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            const QJsonArray all = n.m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("approval_list")}})
+                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("approvals")).toArray();
+            if (!all.isEmpty()) parked = all.first().toObject();
+            return !all.isEmpty();
+        }(), 8000);
+        QCOMPARE(parked.value(QStringLiteral("path")).toString(), QFileInfo(file).canonicalFilePath());
+        QVERIFY(!QFileInfo::exists(n.path(QStringLiteral("a/ran"))));
+        QVERIFY(n.m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("approval_resolve")},
+                                 {QStringLiteral("id"), parked.value(QStringLiteral("id")).toInt()},
+                                 {QStringLiteral("accepted"), false}})
+                    .value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(n.m.r.q.rig.read(QStringLiteral("a/ran")).contains("[0]"), 8000);
+        const QByteArray said = n.m.r.q.rig.read(QStringLiteral("a/ran"));
+        QVERIFY2(said.contains("\"decision\":\"deny\""), said.constData());
     }
 
     // A worker's question to its lead (a fake agent that added the item):

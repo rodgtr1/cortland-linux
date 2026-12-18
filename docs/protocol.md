@@ -1113,6 +1113,31 @@ same on Linux.
 A hook running outside any Cortland pane, with no tty and no env var, reports
 nothing.
 
+**An agent inside another agent. [linux]** An agent that another one runs in
+the same pane (`agy -p …` in a shell call of Claude's) inherits the pane's id,
+but only the pane's **outermost** agent speaks for the pane. For a nested one
+`cortland-agent-status <status>` and `cortland-telemetry` read their stdin,
+send nothing by either transport, and exit 0. Its edits still take the edit
+gate (§6). The server can't tell, so the helpers do, from `/proc`
+(`tools/agentancestry.cpp`):
+
+- They walk up from the hook's parent. A process is an agent when its
+  `argv[0]` is named `claude`, `codex`, `agy`, or `pi`. A script that launches
+  one (a shim, npm's `codex.js`) runs under its interpreter's name, so it
+  doesn't count. The first agent found is the hook's own; another above it
+  means the hook's agent is nested.
+- Two processes of the same agent, one started directly by the other, can be
+  one agent. For Claude they always are, for Pi never. For Codex and agy they
+  are when they share a process group (a shell call has its own), or when the
+  lower one is `codex app-server`.
+- The walk ends at a process whose environment has no `CORTLAND_PANE_ID`, or
+  another pane's: it's outside the pane. So a worker isn't nested in the agent
+  that asked for it, nor a pane in an agent that started Cortland.
+- If a process can't be read, or `CORTLAND_PANE_ID` is empty, the hook reports
+  as if it weren't nested. That includes an agent in a sandbox with its own
+  pid namespace, which can't see the agent outside, and one left running after
+  the shell that started it exited.
+
 ### 5.4 Protocol version handshake and stale-helper warning
 
 - `AgentStatusReport.protocolVersion = 2`. Version 1 added the
@@ -1363,7 +1388,10 @@ Codex pane returns to `idle` when its process exits (§5.5).
 ### 7.3 Pi (`~/.pi/agent/extensions/cortland-status.ts`)
 
 Pi reports **through OSC 666 on `/dev/tty` only**. It has no socket fallback
-for status, so in print or RPC mode it reports nothing. The two shipped
+for status, so in print or RPC mode it reports nothing. A Pi run by another
+agent can share its terminal (a subagent does), so on Linux the app-installed
+extension asks `cortland-agent-status nested` once, at its first report, and
+reports no status when the answer is `yes` (§5.3). The two shipped
 variants **behave differently**:
 
 | Pi event | App-installed (embedded in `AgentIntegrationInstaller.swift`) | Script-installed (`scripts/pi-cortland-status.ts`) |
@@ -1386,6 +1414,8 @@ installer installs it. Before its own confirmation dialog for a dangerous
 
 - **argv[1]:**
   - `edit-gate` runs §6.1.
+  - `nested` **[linux]** prints `yes` if the agent that runs it is inside
+    another agent in the pane (§5.3), else `no`, and reports nothing.
   - Any token from §5.2 is accepted, matched case-insensitively.
   - Anything else prints `usage: cortland-agent-status busy|ready|done|idle|edit-gate`
     to stderr and exits 2.
@@ -1396,11 +1426,14 @@ installer installs it. Before its own confirmation dialog for a dangerous
   - `CORTLAND_SOCKET_PATH`: the socket path.
   - `CORTLAND_ACTIVE_APPROVAL_REVIEWER`: if it is exactly `auto_review`, a
     requested `ready` is sent as `gated`. No other status is changed.
+- **Nested agents [linux]:** a status from an agent inside another one isn't
+  sent (§5.3).
 - **Exit:** always 0, except for the usage error.
 
 **`cortland-telemetry [claude|codex|pi|agy]`**
 
-- Exits silently unless `CORTLAND_PANE_ID` is non-empty.
+- Exits silently unless `CORTLAND_PANE_ID` is non-empty, and, on Linux, for an
+  agent inside another one (§5.3).
 - argv[1] selects the transcript parser (default `claude`).
 - stdin (read only if it isn't a TTY) is the hook payload JSON. The transcript
   path is `transcript_path`, else `agent_transcript_path`, else agy's

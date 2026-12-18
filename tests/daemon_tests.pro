@@ -63,6 +63,7 @@ HEADERS += \
     ../src/proofsite.h \
     ../src/verify.h \
     ../src/worktrees.h \
+    ../tools/agentancestry.h \
     ../tools/telemetrycore.h \
     ../tools/daemon/daemonserver.h \
     ../tools/daemon/daemonqueue_p.h \
@@ -125,6 +126,7 @@ SOURCES += \
     ../src/proofsite.cpp \
     ../src/verify.cpp \
     ../src/worktrees.cpp \
+    ../tools/agentancestry.cpp \
     ../tools/telemetrycore.cpp \
     ../tools/daemon/daemonserver.cpp \
     ../tools/daemon/daemoncontrol.cpp \
