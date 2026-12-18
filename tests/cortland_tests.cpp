@@ -765,7 +765,7 @@ private slots:
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
-        QCOMPARE(theme.accent(), QString("#FFD60A"));
+        QCOMPARE(theme.accent(), QString("#7aa2f7"));
         QCOMPARE(theme.palette().ansi.size(), 16);
     }
 
@@ -4639,7 +4639,8 @@ private slots:
         QVERIFY(config.error().isEmpty());
         QCOMPARE(config.padding(), 14);
         QCOMPARE(config.cursorShape(), QString("block"));
-        QVERIFY(config.restoreSession());
+        // Off by default: only sessions kept running come back.
+        QVERIFY(!config.restoreSession());
         QCOMPARE(config.value("approval", "mode").toString(), QString("ask"));
     }
 
@@ -6366,35 +6367,43 @@ private slots:
             current = &window;
             QObject* onboarding = root->findChild<QObject*>("onboarding");
             QVERIFY(onboarding);
+            onboarding->setProperty("checkMs", 30);
             QMetaObject::invokeMethod(onboarding, "show");
             QMetaObject::invokeMethod(onboarding, "goTo", Q_ARG(QVariant, 1));
-            QTRY_COMPARE(onboarding->property("stepName").toString(), QString("agents"));
+            QTRY_COMPARE(onboarding->property("stepName").toString(), QString("setup"));
+            // The checklist looks for agents by itself, then stops at
+            // Install for the person.
+            QTRY_COMPARE(onboarding->property("stageName").toString(), QString("hooks"));
+            QVERIFY(!onboarding->property("checking").toBool());
             QQuickItem* g = nullptr;
-            QTRY_VERIFY((g = item(onboarding, "onboardingGuidance-codex")) && g->isVisible());
-            QCOMPARE(g->property("text").toString(), installer.guidance("codex"));
-            QVERIFY(item(onboarding, "onboardingGuidance-pi")->property("text").toString().startsWith(installer.guidance("pi")));
-            QCOMPARE(item(onboarding, "onboardingGuidance-agy")->property("text").toString(),
-                     installer.guidance("agy") + " Skipping it is fine.");
-            QVERIFY(item(onboarding, "onboardingGuidance-claude")->property("text").toString().contains("~/.claude/settings.json"));
-            QCOMPARE(item(onboarding, "onboardingCli-codex")->property("text").toString(), QString("codex on PATH"));
-            QCOMPARE(item(onboarding, "onboardingCli-pi")->property("text").toString(), QString("No pi on PATH"));
-            // Connect is offered where the settings folder is, as before:
-            // Claude and Pi (off PATH), not Codex, which hasn't run yet.
-            QVERIFY(item(onboarding, "onboardingCheck-claude")->isVisible());
-            QVERIFY(item(onboarding, "onboardingCheck-pi")->isVisible());
-            QVERIFY(!item(onboarding, "onboardingCheck-codex")->isVisible());
-            QVERIFY(!item(onboarding, "onboardingCheck-agy")->isVisible());
+            QTRY_VERIFY((g = item(onboarding, "onboardingGuidance-claude")) && g->isVisible());
+            // Install says what it changes.
+            QVERIFY(g->property("text").toString().contains("~/.claude/settings.json"));
+            // agy isn't here at all: no row, only named as not installed.
+            QVERIFY(!item(onboarding, "onboardingAgent-agy"));
+            // Install is offered for every agent that's here: Claude, Pi (off
+            // PATH, with its folder) and Codex, which hasn't run yet (Install
+            // creates its settings file).
+            QVERIFY(item(onboarding, "onboardingInstall-claude")->isVisible());
+            QVERIFY(item(onboarding, "onboardingInstall-pi")->isVisible());
+            QVERIFY(item(onboarding, "onboardingInstall-codex")->isVisible());
             QTest::qWait(250);
-            if (!shots.isEmpty()) {
-                QVERIFY(window.grabWindow().save(shots + "/onboarding-agents.png"));
-                // The rest of the list: agy, not installed.
-                QObject* flick = item(onboarding, "onboardingScroll")->property("contentItem").value<QObject*>();
-                QVERIFY(flick);
-                flick->setProperty("contentY", flick->property("contentHeight").toReal() -
-                                                   flick->property("height").toReal());
-                QTest::qWait(150);
-                QVERIFY(window.grabWindow().save(shots + "/onboarding-agents-scrolled.png"));
-            }
+            if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/onboarding-agents.png"));
+            // Install turns Claude's row done, and installs its hooks.
+            QMetaObject::invokeMethod(item(onboarding, "onboardingInstall-claude"), "clicked");
+            QTRY_VERIFY(installer.installed("claude"));
+            QTRY_VERIFY(item(onboarding, "onboardingGuidance-claude")->property("text").toString().startsWith("Hooks installed."));
+            QVERIFY(!item(onboarding, "onboardingInstall-claude")->isVisible());
+            // Skip passes Pi over; Continue moves on and skips what's left.
+            QMetaObject::invokeMethod(item(onboarding, "onboardingSkip-pi"), "clicked");
+            QTRY_VERIFY(item(onboarding, "onboardingGuidance-pi")->property("text").toString().startsWith("Skipped."));
+            QTest::qWait(150);
+            if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/onboarding-agents-connected.png"));
+            QMetaObject::invokeMethod(item(onboarding, "onboardingNext"), "clicked");
+            QTRY_COMPARE(onboarding->property("stageName").toString(), QString("ready"));
+            QVERIFY(item(onboarding, "onboardingGuidance-codex")->property("text").toString().startsWith("Skipped."));
+            QVERIFY(!installer.installed("codex"));
+            QVERIFY(!installer.installed("pi"));
             // Start offers what's on PATH or has its folder: Claude, Codex, Pi.
             QVariant startable;
             QVERIFY(QMetaObject::invokeMethod(onboarding, "startableAgents", Q_RETURN_ARG(QVariant, startable)));

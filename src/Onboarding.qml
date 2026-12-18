@@ -3,19 +3,28 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// First run: what Cortland is, which agents it can connect to, the desktop
-// pieces that apply here, and how to start. Every step can be skipped, and
-// nothing changes on disk until the person ticks an agent and presses
-// Connect; desktop pieces are only pointed at (Preferences → Integrations
-// sets them up). Esc, or Skip setup, closes it at any step with nothing
-// changed. Reopened from the palette ("Show First-Run Setup") or
-// Preferences → General.
+// First run, as a guided checklist. Welcome says what's about to happen;
+// Setup works down a short list, one item at a time, so someone who has
+// never seen Cortland can't miss a step:
+//
+//   1. Find your coding agents  (spins, then lists what it found)
+//   2. Install their hooks      (an Install button per agent; each turns
+//                                green, or is skipped)
+//   3. You're set
+//
+// then Start working offers a way in. Desktop extras (bar widget,
+// keybinding, default terminal) aren't part of it: they're opt-in, in
+// Preferences → Integrations. Nothing changes on disk until the person
+// presses Install. Esc, or Skip setup, closes it at any point. Reopened from
+// the palette ("Show First-Run Setup") or Preferences → General.
+//
+// Finding agents is an instant file read; it spins for a moment anyway so
+// the person sees what is being looked at.
 //
 // It never says whether an agent is signed in: Cortland can't know, and it
-// never runs an agent's CLI to find out. What it shows is what
-// AgentInstaller can see, as three facts: the CLI on PATH (`onPath`), the
-// agent's settings folder (`detected`) and Cortland's hooks in it
-// (`installed`), with AgentInstaller's `guidance` for what to do next.
+// never runs an agent's CLI to find out. An agent installed but never run
+// has no settings folder yet; Install creates its settings file with the
+// hooks in it, as a person could by hand.
 Dialog {
     id: dialog
     modal: true
@@ -23,15 +32,21 @@ Dialog {
     topPadding: 0
     closePolicy: Popup.CloseOnEscape
     Material.roundedScale: appTheme.radius
-    implicitWidth: Math.min(620, parent ? parent.width - 48 : 620)
-    implicitHeight: Math.min(600, parent ? parent.height - 48 : 600)
+    implicitWidth: Math.min(760, parent ? parent.width - 64 : 760)
+    // As tall as the page needs (the checklist grows as it goes), up to
+    // the window.
+    implicitHeight: Math.min(parent ? parent.height - 64 : 780, pages.height + 150)
+    Behavior on implicitHeight { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    // A dark dim over the terminal, in every theme.
+    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
     background: Rectangle {
         color: dialog.Material.dialogColor
         radius: Math.min(10, appTheme.radius)
         border.color: appTheme.surface0
     }
 
-    // Preferences' page to show: "agents" or "integrations".
+    // Preferences' page to show: "general", "terminal", "agents" or
+    // "integrations".
     signal openPreferences(string page)
     signal openFiles()
     signal recallSession()
@@ -42,7 +57,7 @@ Dialog {
 
     // The commands Start runs, by AgentInstaller id.
     readonly property var agentCommands: ({ claude: "claude", codex: "codex", pi: "pi", agy: "agy" })
-    // What Connect changes, by AgentInstaller id (agentinstaller.cpp).
+    // What Install changes, by AgentInstaller id (agentinstaller.cpp).
     readonly property var agentChanges: ({
         claude: qsTr("Adds hooks to ~/.claude/settings.json and the cortland-panes skill to ~/.claude/skills."),
         codex: qsTr("Adds hooks to ~/.codex/config.toml (turning on its hooks feature) and the cortland-panes skill to ~/.codex/skills."),
@@ -50,37 +65,54 @@ Dialog {
         agy: qsTr("Adds hooks to ~/.gemini/config/hooks.json and the cortland-panes skill to ~/.gemini/config/skills.")
     })
 
-    readonly property var steps: integrations.anyAvailable ? ["welcome", "agents", "desktop", "start"]
-                                                           : ["welcome", "agents", "start"]
+    readonly property var steps: ["welcome", "setup", "start"]
     property int step: 0
     readonly property string stepName: steps[Math.min(step, steps.length - 1)]
     readonly property bool lastStep: step >= steps.length - 1
 
-    // AgentInstaller.agents reads the disk on every read; Check again
-    // re-reads it for an agent installed while this is open.
+    // --- The checklist ---------------------------------------------------------
+    // Its items, in order: find, hooks, ready.
+    property var stages: []
+    // The item being worked on; the ones before it are finished.
+    property int stage: 0
+    readonly property string stageName: stages[stage] || ""
+    // An automatic check is spinning.
+    property bool checking: false
+    // How long each automatic check spins before it shows what it found.
+    property int checkMs: 900
+    readonly property bool setupDone: stageName === "ready"
+
+    // AgentInstaller.agents reads the disk on every read.
     property var agents: []
-    // id -> ticked for Connect. Nothing is ticked until the person ticks it.
-    property var chosen: ({})
-    // id -> { ok, error } from this run's Connect or Retry.
+    // id -> true, for agents the person passed over.
+    property var agentSkipped: ({})
+    // id -> { ok, error } from this run's Install or Retry.
     property var results: ({})
     property bool finishing: false
 
+    function tint(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
+
     function reloadAgents() {
-        integrations.refresh()
         dialog.agents = agentInstaller.agents
     }
-    function chosenIds() {
-        const out = []
-        for (const a of dialog.agents)
-            if (a.detected && !a.installed && dialog.chosen[a.id]) out.push(a.id)
-        return out
+    // The agents worth a row in Install: here in some form. One that isn't
+    // installed at all is only named in the Find result.
+    function presentAgents() { return dialog.agents.filter(a => a.onPath || a.detected || a.installed) }
+    function missingAgents() { return dialog.agents.filter(a => !(a.onPath || a.detected || a.installed)) }
+    // A row in Install: done (hooks in), skipped, error (this run's Install
+    // failed) or ready (Install is offered).
+    function agentState(a) {
+        if (a.installed) return "done"
+        if (dialog.agentSkipped[a.id]) return "skipped"
+        const r = dialog.results[a.id]
+        if (r && !r.ok) return "error"
+        return "ready"
     }
-    function setChosen(id, on) {
-        const c = Object.assign({}, dialog.chosen)
-        c[id] = on
-        dialog.chosen = c
-    }
-    // Installs each one in turn; one failing doesn't stop the others.
+    function connectableIds() { return presentAgents().filter(a => agentState(a) === "ready").map(a => a.id) }
+    // Start offers these: on PATH, or with a settings folder (an
+    // installation that isn't on Cortland's PATH but is in the shell's).
+    function startableAgents() { return dialog.agents.filter(a => a.onPath || a.detected) }
+
     function connect(ids) {
         const r = Object.assign({}, dialog.results)
         for (const id of ids) {
@@ -88,43 +120,107 @@ Dialog {
             r[id] = { ok: ok, error: ok ? "" : agentInstaller.lastError }
         }
         dialog.results = r
-        dialog.chosen = ({})
-        reloadAgents()
+        dialog.agents = agentInstaller.agents
     }
-    // Start offers these: on PATH (including one that hasn't run yet, which
-    // is the next step for it), or detected as before, for an installation
-    // that isn't on Cortland's PATH but is in the shell's.
-    function startableAgents() { return dialog.agents.filter(a => a.onPath || a.detected) }
+    function skipAgent(id) {
+        const s = Object.assign({}, dialog.agentSkipped)
+        s[id] = true
+        dialog.agentSkipped = s
+    }
 
+    // An item's mark: pending, running (an automatic check), active (waiting
+    // on the person), done.
+    function stageState(i) {
+        if (i < dialog.stage || (i === dialog.stage && dialog.setupDone)) return "done"
+        if (i === dialog.stage) return dialog.checking ? "running" : "active"
+        return "pending"
+    }
+    function beginStage(i) {
+        dialog.stage = Math.min(i, dialog.stages.length - 1)
+        const name = dialog.stageName
+        if (name === "find") {
+            dialog.checking = true
+            checkTimer.restart()
+        } else {
+            dialog.checking = false
+        }
+        Qt.callLater(dialog.scrollToStage)
+    }
+    function scrollToStage() {
+        const row = stageRepeater.itemAt(dialog.stage)
+        const flick = scroll.contentItem
+        if (!row || !flick) return
+        const y = row.mapToItem(pages, 0, 0).y
+        if (y + row.height > flick.contentY + flick.height || y < flick.contentY)
+            flick.contentY = Math.max(0, Math.min(y - 12, flick.contentHeight - flick.height))
+    }
+    // On from the item the person is on: what's left undone there is skipped.
+    function advance() {
+        if (dialog.stageName === "hooks")
+            for (const a of presentAgents()) if (agentState(a) !== "done") skipAgent(a.id)
+        beginStage(dialog.stage + 1)
+    }
+    Timer {
+        id: checkTimer
+        interval: dialog.checkMs
+        onTriggered: {
+            if (dialog.stageName === "find") dialog.reloadAgents()
+            dialog.checking = false
+            // Found it: on to the next item after a beat, so the tick shows.
+            advanceTimer.restart()
+        }
+    }
+    Timer { id: advanceTimer; interval: 450; onTriggered: dialog.advance() }
+    // Every agent installed or skipped: that item is finished, so the list
+    // moves on by itself instead of leaving it looking unfinished.
+    readonly property bool hooksHandled: stageName === "hooks"
+        && presentAgents().every(a => ["done", "skipped"].includes(agentState(a)))
+    onHooksHandledChanged: if (hooksHandled && opened) hooksDoneTimer.restart()
+    Timer { id: hooksDoneTimer; interval: 700; onTriggered: if (dialog.hooksHandled) dialog.advance() }
     function show() {
+        checkTimer.stop()
+        advanceTimer.stop()
         step = 0
-        chosen = ({})
+        stage = 0
+        checking = false
+        agentSkipped = ({})
         results = ({})
         finishing = false
+        stages = ["find", "hooks", "ready"]
         reloadAgents()
         open()
     }
+    property bool started: false
+    onAboutToShow: started = false
     function goTo(i) {
         step = Math.max(0, Math.min(steps.length - 1, i))
         scroll.contentItem.contentY = 0
+        // The checklist starts the first time it's reached, not on Back.
+        if (stepName === "setup" && !started) {
+            started = true
+            beginStage(0)
+        }
         Qt.callLater(focusStep)
     }
     function focusStep() {
-        const first = stepFirst[stepName]
-        if (first) first.forceActiveFocus(Qt.TabFocusReason)
+        if (stepName === "start") fontButton.forceActiveFocus(Qt.TabFocusReason)
         else nextButton.forceActiveFocus(Qt.TabFocusReason)
     }
-    readonly property var stepFirst: ({ welcome: null, agents: null, desktop: prefsIntegrationsButton, start: filesButton })
     function finish() {
         finishing = true
         close()
     }
 
     onOpened: Qt.callLater(focusStep)
-    onClosed: dismissed(finishing)
+    onClosed: {
+        checkTimer.stop()
+        advanceTimer.stop()
+        hooksDoneTimer.stop()
+        dismissed(finishing)
+    }
 
-    // An agent connected elsewhere meanwhile (Preferences → Agents, opened
-    // from here) shows as connected here at once.
+    // An agent connected elsewhere meanwhile (Preferences → Agents) shows as
+    // connected here at once.
     Connections {
         target: agentInstaller
         enabled: dialog.opened
@@ -133,7 +229,7 @@ Dialog {
 
     // A button that Enter presses too, drawn like the quit dialog's
     // (Main.qml QuitButton): `primary` is filled with the theme's accent, for
-    // the step's way forward; a ring shows keyboard focus.
+    // the way forward; a ring shows keyboard focus.
     component KeyButton: Button {
         id: kb
         property bool primary: false
@@ -143,15 +239,16 @@ Dialog {
         contentItem: Text {
             text: kb.text
             font: kb.font
-            color: kb.primary ? appTheme.accentForeground : appTheme.foreground
-            opacity: kb.enabled ? 1 : 0.45
+            color: kb.primary && kb.enabled ? appTheme.accentForeground : appTheme.foreground
+            opacity: kb.enabled ? 1 : 0.5
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
         }
         background: Rectangle {
-            implicitHeight: 36
+            implicitHeight: 34
             radius: Math.min(6, appTheme.radius)
-            color: kb.primary ? appTheme.accent : kb.hovered || kb.down ? appTheme.surface0 : "transparent"
+            color: kb.primary ? (kb.enabled ? appTheme.accent : appTheme.surface0)
+                              : kb.hovered || kb.down ? appTheme.surface0 : "transparent"
             border.width: kb.visualFocus ? 2 : (kb.primary ? 0 : 1)
             border.color: kb.visualFocus ? (kb.primary ? appTheme.foreground : appTheme.accent) : appTheme.surface0
         }
@@ -160,24 +257,101 @@ Dialog {
     }
     component Heading: Label {
         Layout.fillWidth: true
-        font.pixelSize: 18
+        font.pixelSize: 20
         font.weight: Font.DemiBold
         wrapMode: Text.WordWrap
     }
     component Body: Label {
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
-        opacity: 0.8
+        opacity: 0.85
         font.pixelSize: 13
         lineHeight: 1.15
     }
-    // A fact about an agent: a dot and a word, in the theme's colors.
-    component Fact: RowLayout {
-        property string text
-        property color tone: appTheme.overlay0
-        spacing: 6
-        Rectangle { implicitWidth: 7; implicitHeight: 7; radius: 3.5; color: parent.tone }
-        Label { text: parent.text; font.pixelSize: 12; opacity: 0.85 }
+    component Note: Label {
+        Layout.fillWidth: true
+        wrapMode: Text.WordWrap
+        font.pixelSize: 12
+        opacity: 0.65
+        lineHeight: 1.1
+    }
+    // An arc going round, in the accent.
+    component Spinner: Item {
+        id: spin
+        implicitWidth: 20
+        implicitHeight: 20
+        Rectangle {
+            anchors.fill: parent
+            radius: width / 2
+            color: "transparent"
+            border.width: 2
+            border.color: appTheme.surface1
+        }
+        Canvas {
+            id: arc
+            anchors.fill: parent
+            property color tone: appTheme.accent
+            onToneChanged: requestPaint()
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.reset()
+                ctx.lineWidth = 2
+                ctx.lineCap = "round"
+                ctx.strokeStyle = tone
+                ctx.beginPath()
+                ctx.arc(width / 2, height / 2, width / 2 - 1, -Math.PI / 2, Math.PI / 4)
+                ctx.stroke()
+            }
+        }
+        RotationAnimator on rotation {
+            from: 0
+            to: 360
+            duration: 900
+            loops: Animation.Infinite
+            running: spin.visible
+        }
+    }
+    // A mark: pending (an empty ring), running (spinning: Cortland is
+    // working), active (an accent ring with a dot: the person's turn),
+    // done (a green tick), skipped (a dash), error (!).
+    component StatusMark: Item {
+        id: sm
+        property string mark: "pending"
+        property bool large: false
+        readonly property bool spinning: mark === "running"
+        implicitWidth: large ? 24 : 20
+        implicitHeight: implicitWidth
+        Spinner {
+            anchors.fill: parent
+            visible: sm.spinning
+        }
+        Rectangle {
+            anchors.fill: parent
+            radius: width / 2
+            visible: !sm.spinning
+            color: sm.mark === "done" ? appTheme.success
+                 : sm.mark === "error" ? appTheme.error : "transparent"
+            border.width: sm.mark === "done" || sm.mark === "error" ? 0 : 2
+            border.color: sm.mark === "active" ? appTheme.accent : appTheme.surface1
+            Rectangle {
+                anchors.centerIn: parent
+                visible: sm.mark === "active"
+                width: parent.width * 0.36
+                height: width
+                radius: width / 2
+                color: appTheme.accent
+            }
+            scale: sm.mark === "done" ? 1 : 0.92
+            Behavior on scale { NumberAnimation { duration: 200; easing.type: Easing.OutBack } }
+            Behavior on color { ColorAnimation { duration: 200 } }
+            Text {
+                anchors.centerIn: parent
+                text: sm.mark === "done" ? "✓" : sm.mark === "error" ? "!" : sm.mark === "skipped" ? "–" : ""
+                color: sm.mark === "done" || sm.mark === "error" ? appTheme.crust : appTheme.overlay0
+                font.pixelSize: sm.large ? 14 : 12
+                font.bold: true
+            }
+        }
     }
 
     contentItem: ColumnLayout {
@@ -186,9 +360,9 @@ Dialog {
         // Step indicator.
         RowLayout {
             Layout.fillWidth: true
-            Layout.leftMargin: 24
-            Layout.rightMargin: 24
-            Layout.topMargin: 18
+            Layout.leftMargin: 28
+            Layout.rightMargin: 28
+            Layout.topMargin: 20
             spacing: 6
             Repeater {
                 model: dialog.steps.length
@@ -214,33 +388,29 @@ Dialog {
             objectName: "onboardingScroll"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.topMargin: 12
+            Layout.topMargin: 14
             contentWidth: availableWidth
             contentHeight: pages.height
             clip: true
 
             StackLayout {
                 id: pages
-                x: 24
-                width: scroll.availableWidth - 48
-                // By name: without the Desktop step, step 2 is Start (child 3).
-                currentIndex: ["welcome", "agents", "desktop", "start"].indexOf(dialog.stepName)
-                // The current step's own height, not the tallest step's, with
-                // room below its last row.
+                x: 28
+                width: scroll.availableWidth - 56
+                currentIndex: dialog.step
                 height: children[currentIndex] ? children[currentIndex].implicitHeight + 24 : 0
 
                 // --- Welcome ---------------------------------------------------------------
                 ColumnLayout {
-                    spacing: 12
+                    spacing: 14
                     Heading { text: qsTr("Welcome to Cortland") }
                     Body { text: qsTr("A terminal for working with coding agents. It runs your shell as it is, and shows what each agent is doing: working, waiting for you, or done.") }
-                    Body { text: qsTr("This takes a minute. Nothing changes on your machine unless you choose it on the next pages.") }
+                    Body { text: qsTr("Next, Cortland sets itself up with you:") }
                     Repeater {
                         model: [
-                            { title: qsTr("Connect your agents"), detail: qsTr("See which agents are here and, if you want, add Cortland's hooks to them.") },
-                            { title: qsTr("Fit it into your desktop"), detail: qsTr("The bar, keybinding and default-terminal options that apply here."), desktop: true },
-                            { title: qsTr("Start working"), detail: qsTr("Open a project, recall a session, or start an agent.") }
-                        ].filter(i => !i.desktop || integrations.anyAvailable)
+                            { title: qsTr("Find your coding agents"), detail: qsTr("Claude Code, Codex, Pi and Antigravity.") },
+                            { title: qsTr("Install their hooks"), detail: qsTr("So Cortland can show when each one is working, waiting for you, or done.") }
+                        ]
                         delegate: RowLayout {
                             required property var modelData
                             required property int index
@@ -257,211 +427,163 @@ Dialog {
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 spacing: 1
-                                Label { text: modelData.title; font.weight: Font.Medium }
-                                Label { text: modelData.detail; font.pixelSize: 12; opacity: 0.7; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                Label { text: modelData.title; font.weight: Font.Medium; font.pixelSize: 14 }
+                                Note { text: modelData.detail }
                             }
                         }
                     }
-                    Body {
-                        text: qsTr("Skip setup leaves everything as it is and gives you a terminal. You can come back here any time from the command palette (Ctrl+Shift+P, \"Show First-Run Setup\") or Preferences → General.")
-                        opacity: 0.6
-                    }
+                    Body { text: qsTr("Nothing changes on your machine until you press Install. It takes about a minute.") }
+                    Note { text: qsTr("Skip setup leaves everything as it is. You can come back here any time from the command palette (Ctrl+Shift+P, \"Show First-Run Setup\") or Preferences → General.") }
                 }
 
-                // --- Agents ----------------------------------------------------------------
+                // --- Setup: the checklist --------------------------------------------------
                 ColumnLayout {
-                    spacing: 10
-                    Heading { text: qsTr("Connect your agents") }
-                    Body { text: qsTr("Connecting adds Cortland's hooks to an agent's own settings, so its state, context use and cost show up live, and its file edits can go through Cortland for review. The hooks do nothing while Cortland isn't running.") }
-                    Body {
-                        text: qsTr("Cortland looks for three things without running anything: the agent's command on PATH, its settings folder, and Cortland's hooks in that folder. Whether you're signed in is up to the agent: it asks when you start it.")
-                        opacity: 0.6
+                    spacing: 6
+                    Heading {
+                        text: dialog.setupDone ? qsTr("Cortland is set up") : qsTr("Setting up Cortland")
+                        Layout.bottomMargin: 8
                     }
-
                     Repeater {
-                        model: dialog.agents
+                        id: stageRepeater
+                        model: dialog.stages
                         delegate: Rectangle {
-                            id: agentRow
-                            required property var modelData
-                            readonly property var result: dialog.results[modelData.id]
-                            readonly property bool connectable: modelData.detected && !modelData.installed
+                            id: stageRow
+                            required property string modelData
+                            required property int index
+                            readonly property string mark: dialog.stageState(index)
+                            readonly property bool current: index === dialog.stage && !dialog.setupDone
+                            objectName: "onboardingStage-" + modelData
                             Layout.fillWidth: true
-                            implicitHeight: agentCol.implicitHeight + 20
+                            implicitHeight: stageCol.implicitHeight + 28
                             radius: Math.min(8, appTheme.radius)
-                            color: appTheme.mantle
-                            border.color: agentCheck.checked ? appTheme.accent : appTheme.surface0
-                            ColumnLayout {
-                                id: agentCol
-                                x: 12
-                                y: 10
-                                width: parent.width - 24
-                                spacing: 4
-                                RowLayout {
+                            color: current ? appTheme.mantle : "transparent"
+                            border.color: current ? appTheme.surface1 : "transparent"
+                            opacity: mark === "pending" ? 0.45 : 1
+                            Behavior on opacity { NumberAnimation { duration: 200 } }
+
+                            RowLayout {
+                                id: stageCol
+                                x: 14
+                                y: 14
+                                width: parent.width - 28
+                                spacing: 14
+                                StatusMark {
+                                    Layout.alignment: Qt.AlignTop
+                                    large: true
+                                    mark: stageRow.mark
+                                }
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    spacing: 8
-                                    CheckBox {
-                                        id: agentCheck
-                                        objectName: "onboardingCheck-" + agentRow.modelData.id
-                                        visible: agentRow.connectable
-                                        checked: !!dialog.chosen[agentRow.modelData.id]
-                                        onToggled: dialog.setChosen(agentRow.modelData.id, checked)
-                                        // Through `chosen` only: assigning `checked` here would end its binding.
-                                        Keys.onReturnPressed: dialog.setChosen(agentRow.modelData.id, !checked)
-                                        Keys.onEnterPressed: dialog.setChosen(agentRow.modelData.id, !checked)
-                                        Accessible.name: qsTr("Connect %1").arg(agentRow.modelData.name)
-                                        leftPadding: 0
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                    }
+                                    spacing: 6
                                     Label {
                                         Layout.fillWidth: true
-                                        text: agentRow.modelData.name
-                                        font.weight: Font.Medium
-                                        elide: Text.ElideRight
-                                    }
-                                }
-                                // CLI, settings, hooks: each its own fact. A
-                                // folder without the CLI is amber: left over,
-                                // or an installation off PATH.
-                                Flow {
-                                    Layout.fillWidth: true
-                                    spacing: 14
-                                    Fact {
-                                        objectName: "onboardingCli-" + agentRow.modelData.id
-                                        text: agentRow.modelData.onPath ? qsTr("%1 on PATH").arg(agentRow.modelData.command)
-                                                                        : qsTr("No %1 on PATH").arg(agentRow.modelData.command)
-                                        tone: agentRow.modelData.onPath ? appTheme.success : appTheme.overlay0
-                                    }
-                                    Fact {
-                                        text: agentRow.modelData.detected ? qsTr("Settings in %1").arg(agentRow.modelData.configDir)
-                                                                          : qsTr("No %1 yet").arg(agentRow.modelData.configDir)
-                                        tone: !agentRow.modelData.detected ? appTheme.overlay0
-                                              : agentRow.modelData.onPath ? appTheme.success : appTheme.warning
-                                    }
-                                    Fact {
-                                        text: agentRow.modelData.installed ? qsTr("Hooks connected") : qsTr("Hooks not connected")
-                                        tone: agentRow.modelData.installed ? appTheme.success : appTheme.overlay0
-                                    }
-                                }
-                                Label {
-                                    objectName: "onboardingGuidance-" + agentRow.modelData.id
-                                    Layout.fillWidth: true
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: 12
-                                    opacity: 0.7
-                                    visible: !(agentRow.result && agentRow.result.ok)
-                                    // Connected: nothing to do. Connectable
-                                    // with its CLI here: what Connect changes.
-                                    // Anything else (missing, never launched,
-                                    // left over): AgentInstaller's guidance.
-                                    text: agentRow.modelData.status === "connected"
-                                          ? qsTr("Already connected; nothing to do. Preferences → Agents can reinstall it.")
-                                          : agentRow.modelData.status === "ready"
-                                            ? (dialog.agentChanges[agentRow.modelData.id] || "")
-                                            : (agentRow.modelData.guidance || "")
-                                              + (agentRow.modelData.status === "missing" ? " " + qsTr("Skipping it is fine.") : "")
-                                }
-                                RowLayout {
-                                    visible: !!agentRow.result && !agentRow.result.ok
-                                    Layout.fillWidth: true
-                                    spacing: 8
-                                    Label {
-                                        Layout.fillWidth: true
+                                        font.pixelSize: 15
+                                        font.weight: Font.DemiBold
                                         wrapMode: Text.WordWrap
-                                        font.pixelSize: 12
-                                        color: appTheme.error
-                                        text: agentRow.result && agentRow.result.error.length > 0
-                                              ? agentRow.result.error : qsTr("Couldn't connect %1.").arg(agentRow.modelData.name)
+                                        text: ({
+                                            find: stageRow.mark === "running" ? qsTr("Looking for coding agents…") : qsTr("Find your coding agents"),
+                                            hooks: qsTr("Install their hooks"),
+                                            ready: qsTr("You're set")
+                                        })[stageRow.modelData] || ""
                                     }
-                                    KeyButton {
-                                        flat: true
-                                        text: qsTr("Retry")
-                                        onClicked: dialog.connect([agentRow.modelData.id])
+                                    Loader {
+                                        Layout.fillWidth: true
+                                        active: stageRow.mark !== "pending" && stageRow.mark !== "running"
+                                        visible: active
+                                        sourceComponent: ({
+                                            find: findResult, hooks: hooksBody, ready: readyBody
+                                        })[stageRow.modelData]
                                     }
-                                }
-                                Label {
-                                    visible: !!agentRow.result && agentRow.result.ok
-                                    font.pixelSize: 12
-                                    color: appTheme.success
-                                    text: qsTr("Connected. Agents started from now on report to Cortland; one already running picks it up when restarted.")
-                                    Layout.fillWidth: true
-                                    wrapMode: Text.WordWrap
                                 }
                             }
                         }
-                    }
-
-                    Body {
-                        visible: dialog.agents.length > 0 && dialog.startableAgents().length === 0
-                        text: qsTr("No supported agent was found. Cortland works as a plain terminal without one; install Claude Code, Codex, Pi or Antigravity whenever you like, then come back here or to Preferences → Agents.")
-                    }
-                    Body {
-                        visible: dialog.chosenIds().length > 0
-                        text: qsTr("Connect also copies Cortland's helper commands (cortland-ctl and the hook scripts) into ~/.local/bin. Existing settings are kept; only Cortland's entries are added.")
-                        opacity: 0.6
-                    }
-                }
-
-                // --- Desktop ---------------------------------------------------------------
-                ColumnLayout {
-                    spacing: 10
-                    Heading { text: qsTr("Fit it into your desktop") }
-                    Body { text: qsTr("Optional pieces that apply on this machine. Each is set up in Preferences → Integrations, only when you ask; nothing here changes your desktop.") }
-                    Repeater {
-                        model: [
-                            { on: integrations.omarchyShell, title: qsTr("Omarchy bar widget"),
-                              detail: qsTr("Agents that need you, in the bar."),
-                              state: integrations.barWidgetInstalled ? qsTr("Added") : qsTr("Not added") },
-                            { on: integrations.waybar && !integrations.omarchyShell, title: qsTr("Waybar module"),
-                              detail: qsTr("A module to copy into your Waybar config."), state: "" },
-                            { on: integrations.hyprland, title: qsTr("Hyprland keybinding"),
-                              detail: qsTr("Jump to the agent that needs you from any workspace."), state: "" },
-                            { on: integrations.terminalChooser, title: qsTr("Default terminal"),
-                              detail: qsTr("Open Cortland with Super+Return."),
-                              state: integrations.isDefaultTerminal ? qsTr("Cortland is the default") : qsTr("Not the default") }
-                        ].filter(i => i.on)
-                        delegate: RowLayout {
-                            required property var modelData
-                            Layout.fillWidth: true
-                            spacing: 10
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 1
-                                Label { text: modelData.title; font.weight: Font.Medium }
-                                Label { text: modelData.detail; font.pixelSize: 12; opacity: 0.7; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            }
-                            Label { visible: modelData.state.length > 0; text: modelData.state; font.pixelSize: 12; opacity: 0.6 }
-                        }
-                    }
-                    KeyButton {
-                        id: prefsIntegrationsButton
-                        Layout.topMargin: 4
-                        text: qsTr("Open Preferences → Integrations…")
-                        onClicked: dialog.openPreferences("integrations")
                     }
                 }
 
                 // --- Start -----------------------------------------------------------------
                 ColumnLayout {
-                    spacing: 10
-                    Heading { text: qsTr("Start working") }
-                    Body { text: qsTr("Your terminal is ready behind this window. A few ways in:") }
-                    RowLayout {
+                    spacing: 12
+                    Heading { text: qsTr("Make it yours") }
+                    Body { text: qsTr("Cortland starts with plain defaults. Set the font, text size and spacing to your liking. Changes apply as you make them; close Preferences to come back here.") }
+                    Flow {
+                        Layout.fillWidth: true
                         spacing: 8
+                        KeyButton {
+                            id: fontButton
+                            objectName: "onboardingFont"
+                            text: qsTr("Font and text size…")
+                            onClicked: dialog.openPreferences("terminal")
+                        }
+                        KeyButton {
+                            text: qsTr("Interface size and opacity…")
+                            onClicked: dialog.openPreferences("general")
+                        }
+                    }
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: 2
+                        columnSpacing: 14
+                        rowSpacing: 4
+                        Repeater {
+                            model: ["Ctrl+,", "Ctrl+=  Ctrl+-  Ctrl+0", "Ctrl+Shift+K", "Ctrl+Shift+P"]
+                            delegate: Item {
+                                required property var modelData
+                                required property int index
+                                Layout.row: index
+                                Layout.column: 0
+                                implicitWidth: keyLabel.implicitWidth + 12
+                                implicitHeight: keyLabel.implicitHeight + 6
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: 4
+                                    color: appTheme.surface0
+                                }
+                                Label {
+                                    id: keyLabel
+                                    anchors.centerIn: parent
+                                    text: modelData
+                                    font.pixelSize: 12
+                                    font.family: "monospace"
+                                }
+                            }
+                        }
+                        Repeater {
+                            model: [
+                                qsTr("Preferences: fonts, theme, padding, cursor, notifications and more"),
+                                qsTr("Make the terminal text bigger, smaller, or reset it"),
+                                qsTr("Every keyboard shortcut"),
+                                qsTr("The command palette: search for any action")
+                            ]
+                            delegate: Note {
+                                required property var modelData
+                                required property int index
+                                Layout.row: index
+                                Layout.column: 1
+                                text: modelData
+                                opacity: 0.8
+                            }
+                        }
+                    }
+                    Note { text: qsTr("Desktop extras (agents in the bar, a global keybinding) are optional, in Preferences → Integrations.") }
+
+                    Heading { text: qsTr("Start working"); Layout.topMargin: 10 }
+                    Body { text: qsTr("Your terminal is ready behind this window. Pick a way in:") }
+                    RowLayout {
+                        spacing: 10
                         KeyButton {
                             id: filesButton
                             text: qsTr("Open a project…")
                             onClicked: { dialog.finish(); dialog.openFiles() }
                         }
-                        Label { text: qsTr("Files panel (Ctrl+Shift+E): browse to a folder and open a terminal there."); font.pixelSize: 12; opacity: 0.7; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Note { text: qsTr("Files panel (Ctrl+Shift+E): browse to a folder and open a terminal there.") }
                     }
                     RowLayout {
-                        spacing: 8
+                        spacing: 10
                         KeyButton {
                             text: qsTr("Recall a session…")
                             onClicked: { dialog.finish(); dialog.recallSession() }
                         }
-                        Label { text: qsTr("Pick up an earlier agent conversation (Ctrl+Shift+S)."); font.pixelSize: 12; opacity: 0.7; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Note { text: qsTr("Pick up an earlier agent conversation (Ctrl+Shift+S).") }
                     }
                     Label {
                         Layout.topMargin: 6
@@ -481,46 +603,15 @@ Dialog {
                             }
                         }
                     }
-                    Body {
+                    Note {
                         visible: dialog.startableAgents().length > 0
                         text: qsTr("It opens the agent's own prompt and sends nothing: no request is made until you type one.")
-                        opacity: 0.6
                     }
                 }
             }
         }
 
-        // The Agents step's actions, outside the scroll so they stay in
-        // view however many results and errors the step shows.
-        RowLayout {
-            visible: dialog.stepName === "agents"
-            Layout.fillWidth: true
-            Layout.leftMargin: 24
-            Layout.rightMargin: 24
-            Layout.topMargin: 6
-            Layout.bottomMargin: 10
-            spacing: 8
-            KeyButton {
-                id: connectButton
-                primary: enabled
-                enabled: dialog.chosenIds().length > 0
-                text: dialog.chosenIds().length > 1 ? qsTr("Connect %1 agents").arg(dialog.chosenIds().length)
-                                                    : qsTr("Connect")
-                onClicked: dialog.connect(dialog.chosenIds())
-            }
-            KeyButton {
-                flat: true
-                text: qsTr("Check again")
-                onClicked: dialog.reloadAgents()
-            }
-            KeyButton {
-                flat: true
-                text: qsTr("Agent preferences…")
-                onClicked: dialog.openPreferences("agents")
-            }
-        }
-
-        // Footer: Skip / Back / Next.
+        // Footer: Skip / Back / the way forward.
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: 1
@@ -528,13 +619,13 @@ Dialog {
         }
         RowLayout {
             Layout.fillWidth: true
-            Layout.margins: 12
-            Layout.leftMargin: 18
-            Layout.rightMargin: 18
-            spacing: 6
+            Layout.margins: 14
+            Layout.leftMargin: 20
+            Layout.rightMargin: 20
+            spacing: 8
             KeyButton {
                 id: skipButton
-                visible: !dialog.lastStep
+                visible: dialog.stepName === "welcome" || (dialog.stepName === "setup" && !dialog.setupDone)
                 text: qsTr("Skip setup")
                 ToolTip.visible: hovered
                 ToolTip.delay: 600
@@ -550,10 +641,150 @@ Dialog {
             }
             KeyButton {
                 id: nextButton
+                objectName: "onboardingNext"
                 primary: true
-                text: dialog.lastStep ? qsTr("Done") : dialog.step === 0 ? qsTr("Get started") : qsTr("Next")
-                onClicked: dialog.lastStep ? dialog.finish() : dialog.goTo(dialog.step + 1)
+                readonly property bool busy: dialog.stepName === "setup"
+                                             && (dialog.checking || advanceTimer.running || hooksDoneTimer.running)
+                enabled: !busy
+                text: {
+                    if (dialog.lastStep) return qsTr("Done")
+                    if (dialog.step === 0) return qsTr("Get started")
+                    if (dialog.setupDone) return qsTr("Next")
+                    if (busy) return qsTr("Checking…")
+                    if (dialog.stageName === "hooks")
+                        return dialog.presentAgents().every(a => ["done", "skipped"].includes(dialog.agentState(a)))
+                               ? qsTr("Continue") : qsTr("Skip the rest")
+                    return qsTr("Continue")
+                }
+                onClicked: {
+                    if (dialog.lastStep) dialog.finish()
+                    else if (dialog.stepName === "setup" && !dialog.setupDone) dialog.advance()
+                    else dialog.goTo(dialog.step + 1)
+                }
             }
+        }
+    }
+
+    // --- What each checklist item shows once it's reached ---------------------
+
+    Component {
+        id: findResult
+        ColumnLayout {
+            spacing: 2
+            Body {
+                text: dialog.presentAgents().length === 0
+                      ? qsTr("No coding agents found. Cortland works as a plain terminal without one.")
+                      : qsTr("Found %1.").arg(dialog.presentAgents().map(a => a.name).join(", "))
+            }
+            Note {
+                visible: dialog.missingAgents().length > 0
+                text: qsTr("Not installed: %1. Install one any time and add its hooks from Preferences → Agents.")
+                      .arg(dialog.missingAgents().map(a => a.name).join(", "))
+            }
+        }
+    }
+
+    Component {
+        id: hooksBody
+        ColumnLayout {
+            spacing: 8
+            Body {
+                visible: dialog.presentAgents().length > 0
+                text: qsTr("Hooks let Cortland show what each agent is doing, and when it needs you. They go in the agent's own settings, and do nothing while Cortland isn't running.")
+            }
+            Body {
+                visible: dialog.presentAgents().length === 0
+                text: qsTr("Nothing to install. Install Claude Code, Codex, Pi or Antigravity whenever you like, then add its hooks from Preferences → Agents.")
+            }
+            Repeater {
+                model: dialog.presentAgents()
+                delegate: Rectangle {
+                    id: agentRow
+                    required property var modelData
+                    readonly property string rowState: dialog.agentState(modelData)
+                    readonly property var result: dialog.results[modelData.id]
+                    objectName: "onboardingAgent-" + modelData.id
+                    Layout.fillWidth: true
+                    implicitHeight: agentCol.implicitHeight + 20
+                    radius: Math.min(8, appTheme.radius)
+                    color: rowState === "done" ? dialog.tint(appTheme.success, 0.08) : appTheme.background
+                    border.color: rowState === "done" ? dialog.tint(appTheme.success, 0.5)
+                                : rowState === "ready" ? appTheme.accent : appTheme.surface0
+                    Behavior on color { ColorAnimation { duration: 200 } }
+                    RowLayout {
+                        id: agentCol
+                        x: 12
+                        y: 10
+                        width: parent.width - 24
+                        spacing: 12
+                        StatusMark {
+                            Layout.alignment: Qt.AlignTop
+                            mark: agentRow.rowState === "ready" ? "pending" : agentRow.rowState
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label {
+                                Layout.fillWidth: true
+                                text: agentRow.modelData.name
+                                font.weight: Font.Medium
+                                font.pixelSize: 14
+                                elide: Text.ElideRight
+                            }
+                            Note {
+                                objectName: "onboardingGuidance-" + agentRow.modelData.id
+                                color: agentRow.rowState === "done" ? appTheme.success
+                                     : agentRow.rowState === "error" ? appTheme.error : appTheme.foreground
+                                opacity: agentRow.rowState === "done" || agentRow.rowState === "error" ? 1 : 0.7
+                                text: agentRow.rowState === "done"
+                                      ? (agentRow.result && agentRow.result.ok
+                                         ? qsTr("Hooks installed. Sessions started from now on report to Cortland.")
+                                         : qsTr("Hooks already installed."))
+                                      : agentRow.rowState === "skipped" ? qsTr("Skipped. Install its hooks later from Preferences → Agents.")
+                                      : agentRow.rowState === "error"
+                                        ? (agentRow.result.error.length > 0 ? agentRow.result.error
+                                                                             : qsTr("Couldn't install hooks for %1.").arg(agentRow.modelData.name))
+                                      : (dialog.agentChanges[agentRow.modelData.id] || agentRow.modelData.guidance || "")
+                            }
+                        }
+                        RowLayout {
+                            Layout.alignment: Qt.AlignVCenter
+                            spacing: 4
+                            visible: agentRow.rowState !== "done" && agentRow.rowState !== "skipped"
+                            KeyButton {
+                                objectName: "onboardingSkip-" + agentRow.modelData.id
+                                text: qsTr("Skip")
+                                onClicked: dialog.skipAgent(agentRow.modelData.id)
+                            }
+                            KeyButton {
+                                objectName: "onboardingInstall-" + agentRow.modelData.id
+                                visible: agentRow.rowState === "ready" || agentRow.rowState === "error"
+                                primary: true
+                                text: agentRow.rowState === "error" ? qsTr("Retry") : qsTr("Install")
+                                onClicked: dialog.connect([agentRow.modelData.id])
+                            }
+                        }
+                    }
+                }
+            }
+            KeyButton {
+                visible: dialog.connectableIds().length > 1
+                text: qsTr("Install all %1").arg(dialog.connectableIds().length)
+                onClicked: dialog.connect(dialog.connectableIds())
+            }
+            Note {
+                visible: dialog.presentAgents().length > 0
+                text: qsTr("Install also copies Cortland's helper commands into ~/.local/bin. Your existing settings are kept; only Cortland's entries are added.")
+            }
+        }
+    }
+
+    Component {
+        id: readyBody
+        ColumnLayout {
+            spacing: 2
+            Body { text: qsTr("Press Next to start working.") }
+            Note { text: qsTr("Next, make it look the way you want, and start working.") }
         }
     }
 }
