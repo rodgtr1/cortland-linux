@@ -17,8 +17,10 @@ Dialog {
     Material.roundedScale: appTheme.radius
     // Fixed sizes: Material's Dialog derives its natural size from its
     // contents, which take theirs from the dialog, a binding loop.
-    implicitWidth: Math.min(780, parent ? parent.width - 60 : 780)
-    implicitHeight: Math.min(640, parent ? parent.height - 60 : 640)
+    implicitWidth: Math.min(920, parent ? parent.width - 60 : 920)
+    implicitHeight: Math.min(760, parent ? parent.height - 60 : 760)
+    // A dark dim over the terminal, as first-run setup has.
+    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
 
     signal editConfigFile()
     signal showOnboarding()
@@ -703,6 +705,7 @@ Dialog {
                                                 modelData.onPath ? qsTr("%1 on PATH").arg(modelData.command)
                                                                  : qsTr("No %1 on PATH").arg(modelData.command),
                                                 modelData.detected ? qsTr("%1 found").arg(modelData.configDir)
+                                                : modelData.onPath ? qsTr("%1 not created yet (made on first run)").arg(modelData.configDir)
                                                                    : qsTr("No %1").arg(modelData.configDir),
                                                 modelData.installed ? qsTr("Hooks installed") : qsTr("No hooks")
                                             ].concat(!modelData.installed ? []
@@ -735,7 +738,9 @@ Dialog {
                                         Layout.alignment: Qt.AlignTop
                                         visible: !modelData.installed
                                         text: qsTr("Install")
-                                        enabled: modelData.detected
+                                        // On PATH is enough: an agent that has never run gets its
+                                        // settings file created, as first-run setup does.
+                                        enabled: modelData.detected || modelData.onPath
                                         onClicked: dialog.installAgent(modelData.id, false)
                                     }
                                     OutlinedButton {
@@ -743,7 +748,7 @@ Dialog {
                                         Layout.alignment: Qt.AlignTop
                                         visible: modelData.installed
                                         text: qsTr("Reinstall")
-                                        enabled: modelData.detected
+                                        enabled: modelData.detected || modelData.onPath || modelData.installed
                                         onClicked: dialog.installAgent(modelData.id, true)
                                     }
                                     // Opens a preview below; nothing changes
@@ -1455,7 +1460,7 @@ Dialog {
                     // --- About -----------------------------------------------------------------
                     ColumnLayout {
                         spacing: 6
-                        Heading { text: qsTr("Build"); Layout.topMargin: 0 }
+                        Heading { text: qsTr("Build") }
                         Label {
                             objectName: "aboutVersion"
                             Layout.fillWidth: true
@@ -1488,35 +1493,86 @@ Dialog {
                         Help {
                             text: qsTr("A read-only report of what Cortland can see: versions, what's installed, and whether cortlandd answers. It leaves out paths, user names, keys, settings and pane text, so it's safe to paste into a bug report. Nothing is sent anywhere; Copy diagnostics puts exactly this text on the clipboard.")
                         }
+                        // The report as a table, in the app's own font, as tall as it
+                        // needs (the page scrolls). `text` is exactly what Copy
+                        // diagnostics copies.
                         Rectangle {
+                            id: reportView
+                            objectName: "aboutReport"
+                            readonly property string text: diagnostics.report
                             Layout.fillWidth: true
-                            Layout.topMargin: 4
-                            Layout.preferredHeight: 230
-                            radius: Math.min(4, appTheme.radius)
+                            Layout.topMargin: 6
+                            implicitHeight: reportRows.implicitHeight + 24
+                            radius: Math.min(6, appTheme.radius)
                             color: appTheme.mantle
-                            border.color: reportView.activeFocus ? appTheme.accent : appTheme.surface0
-                            ScrollView {
-                                anchors.fill: parent
-                                anchors.margins: 1
-                                clip: true
-                                TextArea {
-                                    id: reportView
-                                    objectName: "aboutReport"
-                                    readOnly: true
-                                    selectByMouse: true
-                                    selectByKeyboard: true
-                                    activeFocusOnTab: true
-                                    // Columns stay lined up; long lines scroll sideways.
-                                    wrapMode: TextEdit.NoWrap
-                                    textFormat: TextEdit.PlainText
-                                    background: null
-                                    color: appTheme.foreground
-                                    font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
-                                    font.pixelSize: 11
-                                    Accessible.name: qsTr("Diagnostics report")
-                                    // Exactly what Copy diagnostics copies.
-                                    text: diagnostics.report
-                                    placeholderText: diagnostics.running ? qsTr("Checking…") : ""
+                            border.color: appTheme.surface0
+                            Accessible.name: qsTr("Diagnostics report")
+                            Label {
+                                anchors.centerIn: parent
+                                visible: diagnostics.checks.length === 0
+                                text: diagnostics.running ? qsTr("Checking…") : ""
+                                opacity: 0.7
+                            }
+                            ColumnLayout {
+                                id: reportRows
+                                x: 14
+                                y: 12
+                                width: parent.width - 28
+                                spacing: 0
+                                Repeater {
+                                    model: diagnostics.checks
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        required property int index
+                                        readonly property color tone: modelData.status === "ok" ? appTheme.success
+                                            : modelData.status === "warn" ? appTheme.warning
+                                            : modelData.status === "FAIL" ? appTheme.error : appTheme.overlay0
+                                        Layout.fillWidth: true
+                                        Layout.topMargin: index === 0 ? 0 : 7
+                                        spacing: 12
+                                        Rectangle {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 1
+                                            Layout.preferredWidth: 84
+                                            implicitHeight: statusText.implicitHeight + 4
+                                            radius: height / 2
+                                            color: Qt.rgba(parent.tone.r, parent.tone.g, parent.tone.b, 0.16)
+                                            Label {
+                                                id: statusText
+                                                anchors.centerIn: parent
+                                                text: modelData.status === "FAIL" ? qsTr("failed") : modelData.status
+                                                color: parent.parent.tone
+                                                font.pixelSize: 11
+                                                font.weight: Font.Medium
+                                            }
+                                        }
+                                        Label {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.preferredWidth: 170
+                                            text: modelData.label
+                                            font.weight: Font.Medium
+                                            elide: Text.ElideRight
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.alignment: Qt.AlignTop
+                                            spacing: 2
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: modelData.detail
+                                                wrapMode: Text.WordWrap
+                                                opacity: 0.85
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: modelData.remedy.length > 0
+                                                text: "→ " + modelData.remedy
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: 12
+                                                color: parent.parent.tone
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

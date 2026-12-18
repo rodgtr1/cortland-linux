@@ -5,6 +5,7 @@
 #include <QFutureWatcher>
 #include <QObject>
 #include <QString>
+#include <QVariantList>
 
 // Preferences > About: the `cortland doctor` report (doctor.h) inside the
 // window, with the build's version and id, and a Copy diagnostics action.
@@ -26,6 +27,9 @@ class Diagnostics : public QObject {
     Q_PROPERTY(QString installKind READ installKind CONSTANT)
     Q_PROPERTY(QString renderer READ renderer NOTIFY changed)
     Q_PROPERTY(QString report READ report NOTIFY changed)
+    // The same checks as `report`, one map each ({label, status, detail,
+    // remedy}; status as statusName gives it), for a table in the window.
+    Q_PROPERTY(QVariantList checks READ checks NOTIFY changed)
     Q_PROPERTY(bool running READ running NOTIFY changed)
     Q_PROPERTY(int failures READ failures NOTIFY changed)
     Q_PROPERTY(int warnings READ warnings NOTIFY changed)
@@ -41,6 +45,7 @@ public:
     QString installKind() const { return m_installKind; }
     QString renderer() const { return m_renderer; }
     QString report() const { return m_report; }
+    QVariantList checks() const { return m_checks; }
     bool running() const { return m_running; }
     int failures() const { return m_failures; }
     int warnings() const { return m_warnings; }
@@ -72,6 +77,7 @@ private:
     QString m_installKind;
     QString m_renderer;
     QString m_report;
+    QVariantList m_checks;
     bool m_running = false;
     int m_failures = 0;
     int m_warnings = 0;

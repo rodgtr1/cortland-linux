@@ -72,6 +72,12 @@ void Diagnostics::refresh(QObject* window) {
 void Diagnostics::finished() {
     const QList<doctor::Check> checks = withRenderer(m_watcher.result(), m_renderer);
     m_report = doctor::format(checks);
+    m_checks.clear();
+    for (const doctor::Check& c : checks)
+        m_checks << QVariantMap{{"label", c.label},
+                                {"status", doctor::statusName(c.status)},
+                                {"detail", c.detail},
+                                {"remedy", c.remedy}};
     m_failures = 0;
     m_warnings = 0;
     for (const doctor::Check& c : checks) {
