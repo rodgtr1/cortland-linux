@@ -8,6 +8,7 @@
 // falls back to its own permission prompt.
 
 #include "../src/pathutil.h"
+#include "agentancestry.h"
 #include "ipcclient.h"
 
 #include <QDir>
@@ -69,14 +70,12 @@ QByteArray procFile(pid_t pid, const char* name) {
 }
 
 pid_t parentOf(pid_t pid) {
-    // /proc/<pid>/stat: "pid (comm) state ppid ..."; comm may hold spaces or
-    // parentheses, so read from after the last ')'.
-    const QByteArray stat = procFile(pid, "stat");
-    const qsizetype close = stat.lastIndexOf(')');
-    if (close < 0) return 0;
-    const QList<QByteArray> fields = stat.mid(close + 2).split(' ');
-    return fields.size() > 1 ? pid_t(fields[1].toInt()) : 0;
+    const auto process = agentancestry::readProcess(pid);
+    return process ? process->parent : 0;
 }
+
+// Run by another agent in the pane, which then speaks for it.
+bool isNested() { return agentancestry::isNested(getppid(), qgetenv("CORTLAND_PANE_ID")); }
 
 // Claude Code's Stop with a background command still going (a Bash call run
 // in the background, a Monitor): the turn ended, but Claude wakes again when
@@ -112,7 +111,9 @@ int runStatus(const QString& arg) {
         fputs("usage: cortland-agent-status busy|ready|done|idle|edit-gate\n", stderr);
         return 2;
     }
+    // Read even when nothing is sent: the agent is writing it.
     const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
+    if (isNested()) return 0;
     // agy has no notification hook, but a question it puts to the user is a
     // tool call, so the any-tool `busy` hook sees it first (protocol §7.5).
     if (status == "busy" && payload.value("toolCall").toObject().value("name").toString() == "ask_question")
@@ -273,6 +274,12 @@ int runEditGate() {
 
 int main(int argc, char** argv) {
     const QString arg = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
+    // A nested agent's edits are gated too: only its status isn't the pane's.
     if (arg == "edit-gate") return runEditGate();
+    // For Pi's extension, which writes its status to the terminal itself.
+    if (arg == "nested") {
+        fputs(isNested() ? "yes\n" : "no\n", stdout);
+        return 0;
+    }
     return runStatus(arg);
 }

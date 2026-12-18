@@ -72,7 +72,8 @@ find "$ROOT/build" -name '*.o' -empty -delete
 inputs() {
     find "$ROOT/tests/fixtures" -type f 2>/dev/null | sort | xargs cat 2>/dev/null
     if [ "$1" = daemon ]; then
-        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl "$ROOT"/bin/build-id; do
+        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl \
+            "$ROOT"/build/tools/cortland-agent-status "$ROOT"/build/tools/cortland-telemetry "$ROOT"/bin/build-id; do
             [ -f "$f" ] && cat "$f"
         done
     fi
