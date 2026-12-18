@@ -71,7 +71,8 @@ struct Verdict {
 // failed part or check is "Doesn't work."; anything still running "Not
 // checked yet."; anything else — a note, a command or screenshots nothing
 // was checked against, a part that couldn't run, one asked for and left out
-// — "Needs a look.".
+// — "Needs a look.". That coverage is unknown isn't in the text: the card
+// says it once, under "What was asked".
 Verdict verdict(const Checks& checks, const Risk& risk, const Tally& tally, const Coverage& coverage, bool proofSent);
 
 // Each part the agent listed, with where its proof comes from, what Cortland
@@ -79,7 +80,8 @@ Verdict verdict(const Checks& checks, const Risk& risk, const Tally& tally, cons
 // when it has none and nothing ran), claim (the agent's words, possibly
 // empty), source ("agent" or "cortland"), evidence (proof::evidenceName),
 // evidenceText, proved (verified), run, assertions [{what, state, counts,
-// why}], covers [indices into the request's checklist]}].
+// why, folds (it passed, and the command's output is shown right below: the
+// card folds it)}], covers [indices into the request's checklist]}].
 // A screenshot part Cortland ran also has {ranState, status, steps (as
 // text), shots [{label, source (a file URL), failure}], error, failedStep,
 // output (errors on the page)}.
@@ -101,7 +103,8 @@ QString sendBackText(const QString& note, const proof::Proof& p);
 //   Worktree - a linked worktree with a branch: the Changes panel's Merge
 //              dialog for it; a task's worker is then accepted (task_accept).
 //   Accept   - a task's worker in the main checkout: task_accept.
-//   None     - a plain pane in the main checkout: nothing to merge.
+//   None     - a plain pane in the main checkout: nothing to merge, so the
+//              card has no Merge it.
 // The queue's workers and reviewers never get a card (taskboard::isQueueTask):
 // the queue panel accepts and sends back its items.
 enum class MergeWay { None, Accept, Worktree };
@@ -143,6 +146,9 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString askedFrom READ askedFrom NOTIFY changed)
     Q_PROPERTY(bool proofSent READ proofSent NOTIFY changed)
     Q_PROPERTY(QString mergeWay READ mergeWayName NOTIFY changed)
+    // False when there's nothing to merge or accept (MergeWay::None): Merge it
+    // is hidden, and mergeHint is empty.
+    Q_PROPERTY(bool canMerge READ canMerge NOTIFY changed)
     Q_PROPERTY(QString mergeLabel READ mergeLabel NOTIFY changed)
     Q_PROPERTY(QString mergeHint READ mergeHint NOTIFY changed)
     Q_PROPERTY(bool canSendBack READ canSendBack NOTIFY changed)
@@ -205,6 +211,7 @@ public:
     bool proofSent() const { return !m_proof.summary.isEmpty(); }
     QString mergeWayName() const { return proofcard::mergeWayName(m_way); }
     proofcard::MergeWay mergeWayValue() const { return m_way; }
+    bool canMerge() const { return m_way != proofcard::MergeWay::None; }
     QString mergeLabel() const;
     QString mergeHint() const;
     bool canSendBack() const { return !m_stale && !m_busy && !closed(); }

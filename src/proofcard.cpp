@@ -95,7 +95,7 @@ Verdict verdict(const Checks& c, const Risk& risk, const Tally& t, const Coverag
     if (cover.known && cover.missing == 1 && cover.asked == 1) clauses << tr("the one thing asked for has no part");
     else if (cover.known && cover.missing == 1) clauses << tr("1 of %1 things asked for has no part").arg(cover.asked);
     else if (cover.known && cover.missing > 1) clauses << tr("%1 of %2 things asked for have no part").arg(cover.missing).arg(cover.asked);
-    else if (!cover.known) clauses << tr("coverage unknown: the request has no single checklist");
+    // With no checklist, the card's "What was asked" says coverage is unknown.
 
     Verdict v;
     QString lead;
@@ -136,12 +136,14 @@ QVariantList checklist(const proof::Proof& p) {
         const QString text = part.proof.trimmed();
         const proof::Evidence e = proof::evidence(part);
         const bool cortland = proof::runs(part) || proof::shoots(part);
+        const bool outputShown = proof::runs(part) && !part.ran.output.isEmpty();
         QVariantList assertions;
         for (const proof::Assertion& a : proof::assertions(part))
             assertions << QVariantMap{{QStringLiteral("what"), a.what},
                                       {QStringLiteral("state"), a.state},
                                       {QStringLiteral("counts"), a.counts},
-                                      {QStringLiteral("why"), a.why}};
+                                      {QStringLiteral("why"), a.why},
+                                      {QStringLiteral("folds"), outputShown && a.counts && a.state == QLatin1String("held")}};
         QVariantList covers;
         for (int r : coverBy[i]) covers << r;
         QVariantMap m{{QStringLiteral("asked"), part.asked.trimmed()},
@@ -376,8 +378,7 @@ QString ProofCard::mergeHint() const {
     case MergeWay::Accept: return tr("Accepts %1's work; it's in the main checkout, so there's nothing to merge.").arg(m_worker);
     case MergeWay::None: break;
     }
-    if (closed()) return tr("Nothing to merge: its pane has closed, and its work isn't on a branch of its own.");
-    return tr("Nothing to merge: this agent works in the main checkout.");
+    return {};
 }
 
 bool ProofCard::canTry() const {

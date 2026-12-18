@@ -10,8 +10,9 @@ import QtQuick.Controls
 // as a chip (verified, seen not checked, the agent's word, not proved,
 // failed, couldn't run), the agent's own words, what Cortland ran (a command
 // with its exit status and output; screenshots of the site, to flip
-// through, captioned) and each expected result it checked. Then Merge it,
-// Send it back with a note, and Try it (the site, started in the agent's
+// through, captioned) and each expected result it checked (the passed ones
+// folded when the command's output is right below). Then Merge it (not there
+// when there's nothing to merge), Send it back with a note, and Try it (the site, started in the agent's
 // checkout, in the person's browser; it stops when the card closes). Escape
 // or ✕ closes it, and so does going to a tab or pane (Main.qml's
 // leaveProof). A note not sent yet is kept with its card (ProofCard::draft)
@@ -212,7 +213,9 @@ Rectangle {
             Text {
                 visible: proofCard.stale
                 width: page.width
-                text: qsTr("This proof is out of date: the agent has started again, or its session closed. Merge it and Send it back are off.")
+                text: proofCard.canMerge
+                      ? qsTr("This proof is out of date: the agent has started again, or its session closed. Merge it and Send it back are off.")
+                      : qsTr("This proof is out of date: the agent has started again, or its session closed. Send it back is off.")
                 color: view.warn
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
@@ -233,7 +236,7 @@ Rectangle {
                 visible: proofCard.asked.length === 0
                 width: page.width
                 text: qsTr("Coverage unknown: the request has no single checklist, so Cortland can't tell whether a part was left out. Compare the parts below with what you asked.")
-                color: view.warn
+                color: appTheme.subtext0
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
             }
@@ -405,9 +408,14 @@ Rectangle {
                                 font.weight: partRow.modelData.evidence === "unverified" ? Font.DemiBold : Font.Normal
                                 wrapMode: Text.Wrap
                             }
-                            // What Cortland checked: each expected result and how it went.
+                            // What Cortland checked: each expected result and how it
+                            // went. Passed ones fold into one line when the output
+                            // is right below; any other is always shown in full.
                             Column {
+                                id: assertionsBox
                                 objectName: "proofAssertions"
+                                property bool expanded: false
+                                readonly property int folded: (partRow.modelData.assertions || []).filter(function(a) { return a.folds }).length
                                 visible: (partRow.modelData.assertions || []).length > 0
                                 width: partColumn.width
                                 spacing: 2
@@ -416,6 +424,7 @@ Rectangle {
                                     delegate: Text {
                                         required property var modelData
                                         objectName: "proofAssertion"
+                                        visible: !modelData.folds || assertionsBox.expanded
                                         width: partColumn.width
                                         text: view.assertionMark(modelData.state, modelData.counts) + " " + qsTr("Expected: %1").arg(modelData.what)
                                               + ((modelData.why || "").length > 0 ? " — " + modelData.why : "")
@@ -423,6 +432,28 @@ Rectangle {
                                         color: view.assertionColor(modelData.state, modelData.counts)
                                         font.pixelSize: 12
                                         wrapMode: Text.Wrap
+                                    }
+                                }
+                                Row {
+                                    objectName: "proofAssertionsFold"
+                                    visible: assertionsBox.folded > 0
+                                    spacing: 8
+                                    Text {
+                                        objectName: "proofAssertionsPassed"
+                                        visible: !assertionsBox.expanded
+                                        text: assertionsBox.folded === 1 ? qsTr("✓ 1 expected result passed")
+                                                                         : qsTr("✓ %1 expected results passed").arg(assertionsBox.folded)
+                                        color: view.good
+                                        font.pixelSize: 12
+                                    }
+                                    Text {
+                                        objectName: "showPassed"
+                                        text: assertionsBox.expanded ? qsTr("Hide passed") : qsTr("Show")
+                                        color: appTheme.accent
+                                        font.pixelSize: 12
+                                        font.underline: showPassedHover.hovered
+                                        HoverHandler { id: showPassedHover; cursorShape: Qt.PointingHandCursor }
+                                        TapHandler { onTapped: assertionsBox.expanded = !assertionsBox.expanded }
                                     }
                                 }
                             }
@@ -689,9 +720,10 @@ Rectangle {
                 spacing: 8
                 CardButton {
                     objectName: "mergeButton"
+                    visible: proofCard.canMerge
                     label: proofCard.mergeLabel
                     primary: true
-                    enabled: !proofCard.stale && !proofCard.busy && proofCard.mergeWay !== "none"
+                    enabled: !proofCard.stale && !proofCard.busy
                     tip: proofCard.mergeHint
                     onClicked: proofCard.merge()
                 }
@@ -726,6 +758,8 @@ Rectangle {
                 }
             }
             Text {
+                objectName: "mergeHint"
+                visible: proofCard.canMerge
                 width: page.width
                 text: proofCard.mergeHint
                 color: appTheme.overlay0

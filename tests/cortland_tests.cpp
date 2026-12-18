@@ -2032,8 +2032,7 @@ private slots:
         QVERIFY(proofcard::sendBackText("fix it", back).contains("- b ($ two: timed out after 9 s; failed)"));
         QCOMPARE(proofcard::verdict({}, {}, proofcard::tally(back), proofcard::coverage(back), true).text,
                  QStringLiteral("Doesn't work. No checks ran, no risky changes found, 0 of 4 parts verified, 1 failed, "
-                                "1 couldn't run, 1 seen but not checked, 1 only the agent's word, coverage unknown: "
-                                "the request has no single checklist."));
+                                "1 couldn't run, 1 seen but not checked, 1 only the agent's word."));
     }
 
     // Commands that wait for the checkout's checks say so, and go back to
@@ -3459,8 +3458,7 @@ private slots:
                                 "asked for has no part."));
         // No checklist in the request: everything shown holds, but not Works.
         QCOMPARE(v({"passed"}, {}, all(2), Coverage{}).text,
-                 QStringLiteral("Works as far as shown. Checks passed, no risky changes found, both parts verified, "
-                                "coverage unknown: the request has no single checklist."));
+                 QStringLiteral("Works as far as shown. Checks passed, no risky changes found, both parts verified."));
         QCOMPARE(v({"passed"}, {}, all(2), Coverage{}).tone, QStringLiteral("neutral"));
         // No proof at all, or no checks.
         QCOMPARE(v({}, {}, {}, covered, false).text,
@@ -3649,7 +3647,7 @@ private slots:
         QCOMPARE(t.reported, 4);
         QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, t, proofcard::coverage(p), true).text,
                  QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, 0 of 4 parts verified, "
-                                "4 only the agent's word, coverage unknown: the request has no single checklist."));
+                                "4 only the agent's word."));
         // What cortland-ctl tells the agent as it sends it.
         const QStringList hints = proof::hints(p);
         QCOMPARE(hints.size(), 4);
@@ -4056,7 +4054,7 @@ private slots:
         QVERIFY(old.asked.isEmpty());
         QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(old), proofcard::coverage(old), true).text,
                  QStringLiteral("Needs a look. Checks passed, no risky changes found, 0 of 4 parts verified, 1 couldn't run, "
-                                "2 seen but not checked, 1 only the agent's word, coverage unknown: the request has no single checklist."));
+                                "2 seen but not checked, 1 only the agent's word."));
         QCOMPARE(proof::stored(proof::toJson(old)).parts, old.parts);
     }
 
@@ -4156,7 +4154,7 @@ private slots:
         QVERIFY(r.value("proofAskedFrom").toString().isEmpty());
         card.refresh();
         QVERIFY(card.asked().isEmpty());
-        QVERIFY(card.verdict().endsWith("coverage unknown: the request has no single checklist."));
+        QVERIFY(!card.verdict().contains("coverage", Qt::CaseInsensitive));
     }
 
     // From the inbox to the verdict: a sole worker assigned "- Export CSV" of
@@ -4260,7 +4258,7 @@ private slots:
         card.refresh();
         QVERIFY(card.asked().isEmpty());
         QCOMPARE(card.verdict(), QStringLiteral("Works as far as shown. All 3 checks passed, no risky changes found, the part "
-                                                "verified, coverage unknown: the request has no single checklist."));
+                                                "verified."));
         QVERIFY(!card.verdict().startsWith("Works."));
     }
 
@@ -4385,6 +4383,178 @@ private slots:
         QTRY_VERIFY((checks.clear(), all("proofAssertion", window.rootObject(), &checks), checks.size() == 1));
         QVERIFY2(checks[0]->property("text").toString().contains("Expected: #name has the value \"Ada\" — expected #name to have the value \"Ada\"; it has \"\""),
                  qPrintable(checks[0]->property("text").toString()));
+    }
+
+    // No noise on the card: "Coverage unknown" once and muted, no Merge it
+    // when there's nothing to merge, and passed expectations folded when the
+    // command's output is right below. (Screenshots in CORTLAND_PROOF_SHOT_DIR
+    // when it's set.)
+    void proofCardLeavesOutNoiseAndDeadEnds() {
+        auto command = [](const char* asked, const char* output, const QStringList& contains, int exit = 0) {
+            proof::Part p{asked, {}, "command", "./feed show 1", {}, proof::Ran{"passed", exit, 40, 60, output, {}}};
+            p.expect = proof::Expect{true, 0, contains, {}};
+            return p;
+        };
+        const proof::Part passed = command("dates in RFC 822", "date: Tue, 01 Dec 2026", {"Tue, 01 Dec 2026"});
+        const proof::Part mixed = command("titles are kept", "title: Hello", {"Hello", "World"});
+        const proof::Part silent = command("the linter is clean", "", {});
+        // Held, but it proves nothing: the command itself has the text.
+        const proof::Part echo = command("shows the feed", "feed 1", {"feed"});
+        proof::Part cut = command("the log has the import", "start\n[cut]\nend", {"imported"});
+        cut.ran.cut = true;
+        cut.ran.kept = {"start", "end"};
+        proof::Part notRun = command("the export works", "", {"wrote 3"});
+        notRun.ran = proof::Ran{"error", -1, 0, 0, {}, "no such directory"};
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QVariantMap row;
+        bool linked = false;
+        QString branch = "main";
+        ProofCard card;
+        card.setEnvironment({[&](const QString&) { return row; },
+                             [](const QString&, const QVariantMap&) { return proofcard::Checks{"passed", 3, 0, 3}; },
+                             [&](const QString&, bool* l, QString* b) {
+                                 *l = linked;
+                                 *b = branch;
+                             }});
+        QQuickView window;
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("proofCard", &card);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(900, 1250);
+        window.setSource(QUrl("qrc:/ProofCardView.qml"));
+        QVERIFY(window.rootObject());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        // Every visible item `match` takes.
+        auto visible = [&](const std::function<bool(QQuickItem*)>& match) {
+            QList<QQuickItem*> out;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* in) {
+                if (!in->isVisible()) return;
+                if (match(in)) out << in;
+                for (QQuickItem* c : in->childItems()) walk(c);
+            };
+            walk(window.rootObject());
+            return out;
+        };
+        auto named = [&](const QString& name) { return visible([&](QQuickItem* i) { return i->objectName() == name; }); };
+        auto texts = [&](const QString& name) {
+            QStringList out;
+            for (QQuickItem* i : named(name)) out << i->property("text").toString();
+            return out;
+        };
+        auto show = [&](const QList<proof::Part>& parts, const QStringList& asked = {}) {
+            proof::Proof p;
+            p.summary = "The feed is fixed";
+            p.parts = parts;
+            row["paneId"] = "p1";
+            row["title"] = "feed worker";
+            row["proofLevel"] = "card";
+            row["proofRoot"] = "/repo";
+            row["proof"] = proof::toJson(p).toVariantMap();
+            row["proofAsked"] = asked;
+            row["proofAskedFrom"] = asked.isEmpty() ? QString() : QStringLiteral("request");
+            card.show("p1");
+        };
+        auto save = [&](const char* name) {
+            const QString dir = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+            if (dir.isEmpty()) return;
+            QDir().mkpath(dir);
+            QTest::qWait(150);
+            QVERIFY(window.grabWindow().save(QDir(dir).filePath(QString::fromLatin1(name))));
+        };
+        auto coverageLines = [&] {
+            return visible([](QQuickItem* i) {
+                return i->property("text").toString().contains("coverage unknown", Qt::CaseInsensitive);
+            });
+        };
+
+        // A request in prose: coverage unknown, once and muted.
+        show({passed});
+        QTRY_COMPARE(named("proofPart").size(), 1);
+        QCOMPARE(coverageLines().size(), 1);
+        QCOMPARE(coverageLines()[0]->objectName(), QStringLiteral("proofCoverageUnknown"));
+        QCOMPARE(coverageLines()[0]->property("color").value<QColor>(), QColor(theme.property("subtext0").toString()));
+        QVERIFY(card.verdict().startsWith("Works as far as shown."));
+        // With a checklist: not at all.
+        show({passed}, {"dates in RFC 822"});
+        QCOMPARE(coverageLines().size(), 0);
+
+        // A plain pane in the main checkout: nothing to merge, so no button
+        // and no line about it.
+        QVERIFY(!card.canMerge());
+        QCOMPARE(named("mergeButton").size(), 0);
+        QCOMPARE(named("mergeHint").size(), 0);
+        QCOMPARE(named("sendBackButton").size(), 1);
+        // A worker in the main checkout: Merge it accepts its work.
+        row["worker"] = "tfeed.1";
+        card.refresh();
+        QVERIFY(card.canMerge());
+        QCOMPARE(named("mergeButton").size(), 1);
+        // Closed, its work in the main checkout: nothing left to merge.
+        row["kept"] = true;
+        row["keptId"] = "p1@1";
+        card.refresh();
+        QVERIFY(!card.canMerge());
+        QCOMPARE(named("mergeButton").size(), 0);
+        // Closed, its work on a worktree's branch: still to merge.
+        linked = true;
+        branch = "fix-feed";
+        card.refresh();
+        QVERIFY(card.canMerge());
+        QCOMPARE(named("mergeButton").size(), 1);
+        // A plain pane in a worktree.
+        for (const char* key : {"kept", "keptId", "worker"}) row.remove(key);
+        card.refresh();
+        QVERIFY(card.canMerge());
+        QCOMPARE(named("mergeButton").size(), 1);
+        QVERIFY(named("mergeButton")[0]->isEnabled());
+        QVERIFY(texts("mergeHint").value(0).contains("'fix-feed'"));
+        save("proof-card-mergeable.png");
+        linked = false;
+        branch = "main";
+
+        // Passed, with the output right below: one line, until Show.
+        show({passed});
+        QTRY_COMPARE(texts("proofAssertionsPassed"), QStringList{"✓ 2 expected results passed"});
+        QCOMPARE(texts("proofAssertion"), QStringList());
+        QCOMPARE(texts("commandOutput"), QStringList{"date: Tue, 01 Dec 2026"});
+        auto click = [&](QQuickItem* i) {
+            QTest::mouseClick(&window, Qt::LeftButton, {}, i->mapToScene(QPointF(i->width() / 2, i->height() / 2)).toPoint());
+        };
+        QTest::qWait(50);  // laid out
+        click(named("showPassed").value(0));
+        QTRY_COMPARE(texts("proofAssertion").size(), 2);
+        QCOMPARE(texts("proofAssertion")[1], QStringLiteral("✓ Expected: output has \"Tue, 01 Dec 2026\""));
+        QCOMPARE(texts("proofAssertionsPassed"), QStringList());
+        QTest::qWait(50);
+        click(named("showPassed").value(0));
+        QTRY_COMPARE(texts("proofAssertion").size(), 0);
+
+        // A failed one stays in full beside the passed ones.
+        show({mixed});
+        QTRY_COMPARE(texts("proofAssertion"), QStringList{"✗ Expected: output has \"World\" — not in the output"});
+        QCOMPARE(texts("proofAssertionsPassed"), QStringList{"✓ 2 expected results passed"});
+        // No output below: nothing repeats it, so it's shown.
+        show({silent});
+        QTRY_COMPARE(texts("proofAssertion"), QStringList{"✓ Expected: exit 0"});
+        QCOMPARE(named("proofAssertionsFold").size(), 0);
+        // Held but proving nothing, maybe in the part cut out, or never run:
+        // each in full, with why.
+        show({echo});
+        QTRY_COMPARE(texts("proofAssertion").size(), 1);
+        QVERIFY(texts("proofAssertion")[0].startsWith("~ Expected: output has \"feed\" — "));
+        show({cut});
+        QTRY_COMPARE(texts("proofAssertion").size(), 1);
+        QVERIFY(texts("proofAssertion")[0].startsWith("? Expected: output has \"imported\" — "));
+        show({notRun});
+        QTRY_COMPARE(texts("proofAssertion"), (QStringList{"– Expected: exit 0", "– Expected: output has \"wrote 3\""}));
+        QCOMPARE(named("proofAssertionsFold").size(), 0);
+
+        show({passed, mixed, silent, cut});
+        QTRY_COMPARE(named("proofPart").size(), 4);
+        save("proof-card-prose-nothing-to-merge.png");
     }
 
     // Going to a tab or pane closes the proof card over the tabs, and the keys
@@ -4710,8 +4880,7 @@ private slots:
         QCOMPARE(card.title(), QStringLiteral("Proof ready"));
         QCOMPARE(card.summary(), QStringLiteral("Moved the button"));
         QCOMPARE(card.verdict(), QStringLiteral("Needs a look. Checks passed, no risky changes found, 0 of 2 parts verified, "
-                                                "1 only the agent's word, 1 with no proof, coverage unknown: the request "
-                                                "has no single checklist."));
+                                                "1 only the agent's word, 1 with no proof."));
         QCOMPARE(card.parts().size(), 2);
         QCOMPARE(card.parts()[1].toMap().value("proof").toString(), QStringLiteral("No proof"));
         // A worker in the main checkout: Merge it accepts it (task_accept).

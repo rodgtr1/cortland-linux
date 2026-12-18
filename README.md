@@ -530,14 +530,16 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   (`command · verified`, `screenshot · seen, not checked`, `note · the agent's
   word`, …), the agent's own words, what Cortland ran (a command's exit status
   and output, see Command proof; screenshots, see Screenshot proof), and each
-  expected result with ✓ or ✗. A part with no proof says **No proof**, in red.
+  expected result with ✓ or ✗. When a command's output is right below, the
+  results that passed fold into one line (**Show** lists them); failed and
+  unchecked ones are always shown in full. A part with no proof says **No proof**, in red.
   When interface files changed, no screenshots were taken and the project has
   no `[proof] serve` and `url`, a note says so and how to set them.
 - **Merge it**, by the path that already finishes that agent's work: a linked
   worktree opens the Changes panel's Merge dialog for its branch (and a task's
   worker is accepted once the merge lands); a task's worker in the main
   checkout is accepted (`cortland-ctl task accept`). An agent in the main
-  checkout that isn't a worker has nothing to merge.
+  checkout that isn't a worker has nothing to merge, so there's no **Merge it**.
 - **Try it**, when the project sets `[proof] serve` and `url`: the site,
   started in the agent's checkout, opens in your browser, and stops when the
   card closes or its proof goes out of date.
