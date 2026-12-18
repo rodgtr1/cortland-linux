@@ -176,11 +176,11 @@ Rectangle {
                     Text {
                         id: chipText
                         objectName: "queueChipText"
-                        // A command Cortland doesn't list is shown whole, in
-                        // the terminal font, wrapping rather than eliding.
-                        readonly property real room: chips.width - card.qv.px(40)
-                        width: chip.modelData.unlisted && implicitWidth > room ? room : implicitWidth
-                        wrapMode: chip.modelData.unlisted ? Text.WrapAnywhere : Text.NoWrap
+                        // Keep long chip labels inside narrow sidebars instead
+                        // of overflowing past the card edge.
+                        readonly property real room: Math.max(0, chips.width - card.qv.px(24))
+                        width: room > 0 && implicitWidth > room ? room : implicitWidth
+                        wrapMode: chip.modelData.unlisted ? Text.WrapAnywhere : Text.WordWrap
                         anchors.verticalCenter: parent.verticalCenter
                         text: chip.modelData.text
                         textFormat: Text.PlainText
