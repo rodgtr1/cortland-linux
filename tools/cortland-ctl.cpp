@@ -917,11 +917,13 @@ QJsonObject makeRequest(const QStringList& args) {
   <pane> is a pane id, a pane's name, or the title of a tab with one pane
   run [--name name] [--direction right|down] [--cwd dir] [--worktree branch] [--focus] -- command args...
                       start a worker beside this pane that reports back to it:
-                      its exit is typed into this pane as <cortland from="name">…</cortland>
+                      its exit is typed into this pane as <cortland from="name">…</cortland>,
+                      or returned by wait children when this pane is waiting
   send <pane> <message>                            type a message into an agent's pane, labeled
                                                    <cortland from="this pane">…</cortland>, then Enter
   wait children [--timeout ms] [--pane pane]       block until a worker started with run exits,
-                                                   messages this pane, finishes a turn, or needs input
+                                                   messages this pane, finishes a turn, or needs input;
+                                                   prints what it said, which isn't typed here as well
   task new <request, verbatim | -> [--title t]     start a task led by this pane; writes .cortland/tasks/<id>.md
   task spawn <task> [--role r] [--part text] [--done-when text] [--name n] [--direction d]
              [--cwd dir] [--worktree branch] [--brief | --no-brief] [--headless | --pane]

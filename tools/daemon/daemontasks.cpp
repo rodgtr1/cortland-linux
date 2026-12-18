@@ -693,10 +693,12 @@ bool DaemonSession::feedInputBox(const QByteArray& bytes) {
                                                                                              : Box::AtPrompt);
 }
 
-void DaemonServer::deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag) {
+void DaemonServer::deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag,
+                               const QJsonObject& event) {
     OutMail m;
     m.envelope = envelope;
     m.tag = tag;
+    m.event = event;
     m_outbox[paneId] << m;
     flushOutbox(paneId);
 }
@@ -739,8 +741,10 @@ void DaemonServer::flushOutbox(const QString& paneId) {
     if (!s || s->exited || !s->pty) {
         // Nobody left to read it. Mail already in the box went with the pane.
         const QList<OutMail> gone = m_outbox.take(paneId);
-        for (const OutMail& m : gone)
+        for (const OutMail& m : gone) {
             if (m.stage != OutMail::Queued) mailOutcome(paneId, m.tag, MailOutcome::Unconfirmed, QStringLiteral("its pane closed"));
+            else if (s && !m.event.isEmpty()) keepChildEvent(paneId, m.event);  // for a wait, if it runs again
+        }
         return;
     }
     OutMail& m = box->first();
@@ -956,46 +960,88 @@ void DaemonServer::mailOutcome(const QString& paneId, const MailTag& tag, MailOu
     }
 }
 
-void DaemonServer::workerEvent(const QString& childId, QJsonObject event) {
-    const QString lead = m_parentOf.value(childId);
-    if (lead.isEmpty()) return;
-    // A queue item's worker: the runner is its lead (daemonqueue.cpp).
-    if (queueWorkerEvent(childId, event)) return;
-    event[QStringLiteral("pane_id")] = childId;
-    event[QStringLiteral("name")] = senderLabel(childId);
-    taskboard::Worker* worker = nullptr;
-    if (taskboard::Task* task = taskOfWorker(childId, &worker)) {
-        event[QStringLiteral("task")] = task->id;
-        event[QStringLiteral("worker")] = worker->id;
-    }
-    event[QStringLiteral("at")] = isoNow();
-
-    // A waiter whose client went away can't take the event: drop it, and
-    // queue the event for the next wait unless a live waiter takes it.
-    QList<ChildWaiter> waiting;
-    for (int i = m_childWaiters.size() - 1; i >= 0; --i) {
-        if (m_childWaiters[i].lead != lead) continue;
-        const ChildWaiter w = m_childWaiters.takeAt(i);
-        if (w.connection && !w.connection->peerGone()) {
-            waiting << w;
-        } else if (w.timer) {
-            w.timer->stop();
-            w.timer->deleteLater();
+// The oldest wait_children on `lead` whose client is still there, no longer
+// waiting; null when there is none. Ones whose client went away are dropped.
+IpcConnection* DaemonServer::takeChildWaiter(const QString& lead) {
+    for (qsizetype i = 0; i < m_childWaiters.size();) {
+        if (m_childWaiters[i].lead != lead) {
+            ++i;
+            continue;
         }
-    }
-    if (waiting.isEmpty()) {
-        QList<QJsonObject>& pending = m_childEvents[lead];
-        pending << event;
-        while (pending.size() > 100) pending.removeFirst();
-        return;
-    }
-    for (const ChildWaiter& w : waiting) {
+        const ChildWaiter w = m_childWaiters.takeAt(i);
         if (w.timer) {
             w.timer->stop();
             w.timer->deleteLater();
         }
-        w.connection->reply(ipcOk({{QStringLiteral("matched"), true}, {QStringLiteral("events"), QJsonArray{event}}}));
+        if (!w.connection) continue;
+        if (!w.connection->peerGone()) return w.connection;
+        w.connection->reply(ipcFail(QStringLiteral("The client is gone")));  // closes it
     }
+    return nullptr;
+}
+
+// A worker's news reaches its lead once: in a live wait_children's reply, or
+// typed into the lead's pane. Mail not typed yet (the lead is busy, say) goes
+// to the lead's next wait instead (takeChildEvents). True: a wait took it.
+bool DaemonServer::tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
+                            const QString& taskId, QJsonObject event, const MailTag& tag) {
+    // A queue item's worker: the runner is its lead (daemonqueue.cpp).
+    if (queueWorkerEvent(childId, event) || lead.isEmpty() || isQueueLead(lead)) return false;
+    const QString type = event.value(QStringLiteral("type")).toString();
+    event[QStringLiteral("pane_id")] = childId;
+    event[QStringLiteral("name")] = senderLabel(childId);
+    event[QStringLiteral("from")] = from;
+    event[QStringLiteral("text")] = agentmail::clean(text);
+    if (!taskId.isEmpty()) event[QStringLiteral("task")] = taskId;
+    taskboard::Worker* worker = nullptr;
+    if (taskOfWorker(childId, &worker)) event[QStringLiteral("worker")] = worker->id;
+    event[QStringLiteral("at")] = isoNow();
+
+    if (IpcConnection* waiter = takeChildWaiter(lead)) {
+        waiter->reply(ipcOk({{QStringLiteral("matched"), true}, {QStringLiteral("events"), QJsonArray{event}}}));
+        return true;
+    }
+    const DaemonSession* s = findSessionByPaneId(lead);
+    if (!s || s->exited) {
+        keepChildEvent(lead, event);  // no pane to type it into
+        return false;
+    }
+    QList<QPair<QString, QString>> attributes{{QStringLiteral("task"), taskId}};
+    if (type != QLatin1String("message")) attributes << qMakePair(QStringLiteral("kind"), type);
+    deliverMail(lead, agentmail::wrap(from, text, attributes), tag, event);
+    return false;
+}
+
+void DaemonServer::keepChildEvent(const QString& lead, const QJsonObject& event) {
+    QList<QJsonObject>& pending = m_childEvents[lead];
+    pending << event;
+    while (pending.size() > 100) pending.removeFirst();
+}
+
+// What `lead`'s workers sent that hasn't reached it, oldest first: taken out
+// of its mail, so it isn't typed as well. Mail already typed stays there.
+QList<QJsonObject> DaemonServer::takeChildEvents(const QString& lead) {
+    QList<QJsonObject> events = m_childEvents.take(lead);
+    QList<MailTag> released;
+    if (auto box = m_outbox.find(lead); box != m_outbox.end()) {
+        for (qsizetype i = 0; i < box->size();) {
+            if (box->at(i).stage != OutMail::Queued || box->at(i).event.isEmpty()) {
+                ++i;
+                continue;
+            }
+            const OutMail m = box->takeAt(i);
+            events << m.event;
+            if (m.heldReported) released << m.tag;
+        }
+        if (box->isEmpty()) m_outbox.erase(box);
+    }
+    // The Queue said it waits on the person: no longer.
+    for (const MailTag& tag : std::as_const(released))
+        mailOutcome(lead, tag, MailOutcome::Released, QStringLiteral("its agent's wait took it"));
+    std::stable_sort(events.begin(), events.end(), [](const QJsonObject& a, const QJsonObject& b) {
+        return a.value(QStringLiteral("at")).toString() < b.value(QStringLiteral("at")).toString();
+    });
+    return events;
 }
 
 void DaemonServer::onWorkerSessionExited(DaemonSession* session, int exitCode) {
@@ -1009,18 +1055,14 @@ void DaemonServer::onWorkerSessionExited(DaemonSession* session, int exitCode) {
     const QString target = worker ? worker->id : (name.isEmpty() ? id : name);
     const QString screen = headlessvt::readVisible(session->replay.snapshot(), session->lastCols, session->lastRows);
     const QString report = agentmail::exitReport(exitCode, screen, target);
-    if (DaemonSession* leadSess = findSessionByPaneId(lead); leadSess && !leadSess->exited) {
-        deliverMail(lead, agentmail::wrap(senderLabel(id), report,
-                                          {{QStringLiteral("task"), task ? task->id : QString()},
-                                           {QStringLiteral("kind"), QStringLiteral("exit")}}));
-    }
     if (task && worker) {
         if (!worker->status.startsWith(QLatin1String("accepted"))) {
             worker->status = exitCode < 0 ? QStringLiteral("ended") : QStringLiteral("exited %1").arg(exitCode);
         }
         logToTask(*task, taskboard::label(*worker), QStringLiteral("lead"), QStringLiteral("exit"), report);
     }
-    workerEvent(id, {{QStringLiteral("type"), QStringLiteral("exit")}, {QStringLiteral("exit_code"), exitCode}});
+    tellLead(id, lead, senderLabel(id), report, task ? task->id : QString(),
+             {{QStringLiteral("type"), QStringLiteral("exit")}, {QStringLiteral("exit_code"), exitCode}});
 }
 
 // --- Task commands ----------------------------------------------------------
@@ -1216,14 +1258,11 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         const QString kind = ask ? QStringLiteral("question") : QStringLiteral("report");
         w->status = ask ? QStringLiteral("waiting on lead") : QStringLiteral("reported");
         DaemonSession* leadSess = findSessionByPaneId(t->leadPane);
-        const bool delivered = leadSess && leadSess->runsAgent();
-        const bool queued = leadSess && !leadSess->exited && !delivered;
-        if (delivered || queued) {
-            deliverMail(t->leadPane, agentmail::wrap(taskboard::label(*w), text,
-                                                     {{QStringLiteral("task"), t->id}, {QStringLiteral("kind"), kind}}));
-        }
         logToTask(*t, taskboard::label(*w), QStringLiteral("lead"), kind, text);
-        workerEvent(caller, {{QStringLiteral("type"), kind}});
+        const bool waited =
+            tellLead(caller, t->leadPane, taskboard::label(*w), text, t->id, {{QStringLiteral("type"), kind}});
+        const bool delivered = waited || (leadSess && leadSess->runsAgent());
+        const bool queued = leadSess && !leadSess->exited && !delivered;
         if (!ask) lookAtWorkerFiles(caller, true);
         // Reported after its turn ended (from a background process): nothing
         // else starts the checks that waited for it.
@@ -1516,7 +1555,7 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
         conn->reply(ipcFail(QStringLiteral("A pane can't send a message to itself")));
         return;
     }
-    const bool queued = !target->runsAgent();
+    bool queued = !target->runsAgent();
     taskboard::Worker* fromWorker = nullptr;
     taskboard::Task* fromTask = taskOfWorker(sender, &fromWorker);
     taskboard::Worker* toWorker = nullptr;
@@ -1529,8 +1568,15 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
     taskboard::Task* task = fromTask ? fromTask : toTask;
     QString label = findSessionByPaneId(sender) ? senderLabel(sender) : QStringLiteral("outside Cortland");
     if (task && !sender.isEmpty() && sender == task->leadPane) label = task->id + QStringLiteral(" lead");
-    deliverMail(paneId, agentmail::wrap(label, text, {{QStringLiteral("task"), task ? task->id : QString()}}),
-                workerMailTag(paneId, QStringLiteral("answer")));
+    const QString taskId = task ? task->id : QString();
+    const MailTag tag = workerMailTag(paneId, QStringLiteral("answer"));
+    if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) {
+        // A worker writing to its lead: a wait there takes it.
+        if (tellLead(sender, paneId, label, text, taskId, {{QStringLiteral("type"), QStringLiteral("message")}}, tag))
+            queued = false;
+    } else {
+        deliverMail(paneId, agentmail::wrap(label, text, {{QStringLiteral("task"), taskId}}), tag);
+    }
     if (task) {
         const QString to = (toWorker && toTask == task) ? taskboard::label(*toWorker)
                            : (paneId == task->leadPane) ? QStringLiteral("lead")
@@ -1550,9 +1596,6 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
         if (setAside)
             logToTask(*task, QStringLiteral("Cortland"), taskboard::label(*toWorker), QStringLiteral("note"),
                       taskboard::proofSetAsideText());
-    }
-    if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) {
-        workerEvent(sender, {{QStringLiteral("type"), QStringLiteral("message")}});
     }
     // Your answer from the queue drawer, with an agent's draft in its box:
     // logged as yours, drafted by it (only from you, not an agent's pane).
@@ -1595,16 +1638,20 @@ void DaemonServer::handleWaitChildren(IpcConnection* conn, const QJsonObject& r,
         conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: wait_children")));
         return;
     }
-    const bool hasWorkers =
-        std::any_of(m_parentOf.cbegin(), m_parentOf.cend(), [&](const QString& p) { return p == lead; });
-    if (!hasWorkers && !m_childEvents.contains(lead)) {
-        conn->reply(ipcFail(QStringLiteral("No workers report to that pane; start them with report (cortland-ctl run)")));
+    if (conn->peerGone()) {  // nobody to take what's pending
+        conn->reply(ipcFail(QStringLiteral("The client is gone")));
         return;
     }
-    if (QList<QJsonObject> pending = m_childEvents.take(lead); !pending.isEmpty()) {
+    if (const QList<QJsonObject> pending = takeChildEvents(lead); !pending.isEmpty()) {
         QJsonArray events;
         for (const QJsonObject& e : pending) events.append(e);
         conn->reply(ipcOk({{QStringLiteral("matched"), true}, {QStringLiteral("events"), events}}));
+        return;
+    }
+    const bool hasWorkers =
+        std::any_of(m_parentOf.cbegin(), m_parentOf.cend(), [&](const QString& p) { return p == lead; });
+    if (!hasWorkers) {
+        conn->reply(ipcFail(QStringLiteral("No workers report to that pane; start them with report (cortland-ctl run)")));
         return;
     }
     auto* timer = new QTimer(this);
@@ -2325,6 +2372,7 @@ QJsonObject DaemonServer::serializeHandoffState() const {
             }
             // Typed, but not confirmed: the next cortlandd never presses Enter on it.
             if (m.stage != OutMail::Queued) o[QStringLiteral("typed")] = true;
+            if (!m.event.isEmpty()) o[QStringLiteral("event")] = m.event;
             mails.append(o);
         }
         outbox[it.key()] = mails;
@@ -2439,6 +2487,7 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
                 } else {
                     const QJsonObject o = mv.toObject();
                     m.envelope = o.value(QStringLiteral("envelope")).toString();
+                    m.event = o.value(QStringLiteral("event")).toObject();
                     m.tag = {o.value(QStringLiteral("root")).toString(), o.value(QStringLiteral("item")).toString(),
                              o.value(QStringLiteral("kind")).toString(), o.value(QStringLiteral("stamp")).toString()};
                     if (o.value(QStringLiteral("typed")).toBool()) {

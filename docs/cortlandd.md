@@ -613,7 +613,7 @@ headless worker spawning, and replay-backed `pane_read` / `wait_output` into
 | Component / Command | Owner in Step 2b | Behavior with No Window Attached |
 |---|---|---|
 | `task_new`, `task_spawn`, `task_ask`, `task_report`, `task_proof`, `task_note`, `task_status`, `task_accept`, `task_close`, `task_done` | `cortlandd` | Full lifecycle works headlessly; task `.md` files in `.cortland/tasks/` keep the same format |
-| `pane_message`, `wait_children`, worker exit reports (`onSessionExited`) | `cortlandd` | Envelopes delivered to PTY via per-pane outbox; `wait_children` wakes on message/question/report/exit |
+| `pane_message`, `wait_children`, worker exit reports (`onSessionExited`) | `cortlandd` | Each reaches the lead once: in a live `wait_children`'s reply, else as an envelope typed via the per-pane outbox (the lead's next wait takes one not typed yet) |
 | `worktree_list`, `worktree_remove`, `worktree_prune` | `cortlandd` (background thread) | Runs git off the daemon event loop; enforces sandbox `gitConfigProtected` and confinement rules |
 | `pane_split` (headless fallback) & `task_spawn` | `cortlandd` (forwards visual split when window attached) | Spawns a daemon session directly with no tab yet; when a window attaches it reopens as a tab |
 | `pane_read`, `wait_output` | `cortlandd` (forwards attached panes when window attached) | Served from daemon's replay buffer + on-demand `libghostty-vt` rendering and live `StreamScanner` transcript matching |

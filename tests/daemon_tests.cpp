@@ -5396,7 +5396,8 @@ private slots:
     }
 
     // A `wait children` whose client went away doesn't swallow the next
-    // worker event: it is queued and the next wait returns it.
+    // worker event: with no agent in the lead's pane to type it into, the
+    // next wait returns it.
     void waitChildrenKeepsEventsWhenWaiterLeft() {
         QTemporaryDir dir(QStringLiteral("/tmp/cd-waitgone-XXXXXX"));
         QVERIFY(dir.isValid());
@@ -14087,6 +14088,253 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("clicked</cortland>"), 5000);
         m.type(pane, "\x1b[I\x1b[<0;10;5M\x1b[<0;10;5m");
         QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 6000);
+    }
+
+    // --- a worker's news reaches its lead once (protocol §13.2) ---------
+    //
+    // A fake agent leads a task with two headless workers, which report, ask,
+    // message and exit when told to.
+
+private:
+    struct NewsRig {
+        MailRig m;
+        QString lead, task, file;
+        QHash<int, int> told;  // worker -> commands given
+        QList<int> waits;
+        ~NewsRig() {
+            for (int fd : std::as_const(waits)) ::close(fd);
+        }
+        bool ready() {  // after wire(m.r.q.rig)
+            if (!m.ready()) return false;
+            m.r.q.rig.write(QStringLiteral("news-worker.sh"),
+                            "ctl=$1 d=$2 n=$3 lead=$4 k=1\nexec 3>&1\n"
+                            "while :; do\n"
+                            "  if [ -s \"$d/w$n.$k\" ]; then\n"
+                            "    read -r verb text <\"$d/w$n.$k\"\n"
+                            "    case $verb in\n"
+                            "      exit) echo \"$text\" >&3; exit 7 ;;\n"
+                            "      send) \"$ctl\" send \"$lead\" \"$text\" ;;\n"
+                            "      *) \"$ctl\" \"$verb\" \"$text\" ;;\n"
+                            "    esac >\"$d/w$n.$k.out\" 2>&1\n"
+                            "    echo \"[exit $?]\" >>\"$d/w$n.$k.out\"\n"
+                            "    k=$((k+1))\n"
+                            "  fi\n"
+                            "  sleep 0.05\n"
+                            "done\n");
+            lead = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            const QString spawn =
+                QStringLiteral("for n in 1 2; do \"$CTL\" task spawn $(cat $d/tid) --headless --no-brief --role w$n --part p "
+                               "-- bash $d/news-worker.sh \"$CTL\" $d $n %1 >$d/spawn$n.json 2>&1; done;")
+                    .arg(lead);
+            if (m.agent(QStringLiteral("lead"),
+                        QStringLiteral("\"$CTL\" task new 'the request' >$d/task.json 2>&1; "
+                                       "grep -o '\"task\": *\"[^\"]*\"' $d/task.json | cut -d'\"' -f4 >$d/tid; ") + spawn,
+                        lead).isEmpty())
+                return false;
+            task = QString::fromUtf8(m.r.q.rig.read(QStringLiteral("tid"))).trimmed();
+            file = QJsonDocument::fromJson(m.r.q.rig.read(QStringLiteral("task.json"))).object()
+                       .value(QStringLiteral("file")).toString();
+            return !task.isEmpty() && m.r.q.rig.read(QStringLiteral("spawn1.json")).contains("pane_id") &&
+                   m.r.q.rig.read(QStringLiteral("spawn2.json")).contains("pane_id");
+        }
+        // Worker `n` runs `cortland-ctl <verb> <text>` (or exits 7).
+        void tell(int n, const QString& verb, const QString& text) {
+            m.r.q.rig.write(QStringLiteral("w%1.%2").arg(n).arg(++told[n]), (verb + QLatin1Char(' ') + text + QLatin1Char('\n')).toUtf8());
+        }
+        // What the command printed, once it's done.
+        QByteArray said(int n) {
+            const QString out = QStringLiteral("w%1.%2.out").arg(n).arg(told[n]);
+            QTest::qWaitFor([&] { return m.r.q.rig.read(out).contains("[exit "); }, 5000);
+            return m.r.q.rig.read(out);
+        }
+        // A wait_children on the lead, under way when this returns.
+        int wait(int timeoutMs = 20000) {
+            const int fd = sendIpcNoReply(m.r.q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("wait_children")},
+                                                           {QStringLiteral("pane_id"), lead},
+                                                           {QStringLiteral("timeout_ms"), timeoutMs}});
+            waits << fd;
+            QTest::qWait(300);
+            return fd;
+        }
+        // Its reply's events; a null array when none came in time.
+        std::optional<QJsonArray> events(int fd, int ms = 8000) {
+            QByteArray got;
+            QTest::qWaitFor([&] {
+                char buf[4096];
+                const ssize_t n = ::recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+                if (n > 0) got.append(buf, n);
+                return got.contains('\n');
+            }, ms);
+            const QJsonObject r = QJsonDocument::fromJson(got).object();
+            if (!r.value(QStringLiteral("ok")).toBool()) return std::nullopt;
+            return r.value(QStringLiteral("result")).toObject().value(QStringLiteral("events")).toArray();
+        }
+        int typed(const QString& text) { return int(m.raw(QStringLiteral("lead")).count(text.toUtf8())); }
+        QString log() const {
+            QFile f(file);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        }
+    };
+    static QString newsType(const QString& verb) {
+        return verb == QLatin1String("ask")    ? QStringLiteral("question")
+               : verb == QLatin1String("send") ? QStringLiteral("message")
+                                               : verb;
+    }
+
+private slots:
+    // The lead waits: each comes whole in the wait's event, and nothing is
+    // typed into its pane. The task file logs them all.
+    void workerNewsGoesToTheLeadsWait() {
+        NewsRig n;
+        if (!QFileInfo(n.m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(n.m.r.q.rig);
+        QVERIFY2(n.ready(), n.m.r.q.rig.read(QStringLiteral("spawn1.json")).constData());
+        for (const QString& verb : {QStringLiteral("report"), QStringLiteral("ask"), QStringLiteral("send"), QStringLiteral("exit")}) {
+            const QString text = QStringLiteral("news by %1: %2 the end").arg(verb, QString(200, QLatin1Char('x')));
+            const int fd = n.wait();
+            n.tell(1, verb, text);
+            const auto events = n.events(fd);
+            QVERIFY2(events, qPrintable(verb));
+            QCOMPARE(int(events->size()), 1);
+            const QJsonObject e = events->first().toObject();
+            QCOMPARE(e.value(QStringLiteral("type")).toString(), newsType(verb));
+            QCOMPARE(e.value(QStringLiteral("task")).toString(), n.task);
+            QCOMPARE(e.value(QStringLiteral("worker")).toString(), n.task + QStringLiteral(".1"));
+            QVERIFY2(!e.value(QStringLiteral("from")).toString().isEmpty(), qPrintable(verb));
+            const QString got = e.value(QStringLiteral("text")).toString();
+            if (verb == QLatin1String("exit")) {
+                QVERIFY2(got.startsWith(QStringLiteral("exited 7")) && got.contains(QStringLiteral("the end")), qPrintable(got));
+                QCOMPARE(e.value(QStringLiteral("exit_code")).toInt(), 7);
+            } else {
+                QCOMPARE(got, text);
+                const QByteArray said = n.said(1);
+                QVERIFY2(said.contains("[exit 0]") && !said.contains("queued"), said.constData());
+            }
+        }
+        QTest::qWait(1500);
+        const QByteArray raw = n.m.raw(QStringLiteral("lead"));
+        QVERIFY2(!raw.contains("<cortland"), raw.constData());
+        for (const char* verb : {"report", "ask", "send"})
+            QTRY_VERIFY2_WITH_TIMEOUT(n.log().contains(QStringLiteral("news by %1").arg(QLatin1String(verb))), verb, 3000);
+        QVERIFY(n.log().contains(QStringLiteral("exited 7")));
+    }
+
+    // Nobody waits: each is typed into the lead once, and the next wait
+    // doesn't say it again.
+    void workerNewsIsTypedOnceWithNoWait() {
+        NewsRig n;
+        if (!QFileInfo(n.m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(n.m.r.q.rig);
+        QVERIFY2(n.ready(), n.m.r.q.rig.read(QStringLiteral("spawn1.json")).constData());
+        int sent = 0;
+        for (const QString& verb : {QStringLiteral("report"), QStringLiteral("ask"), QStringLiteral("send"), QStringLiteral("exit")}) {
+            const QString text = QStringLiteral("news by ") + verb;
+            n.tell(1, verb, text);
+            ++sent;
+            QTRY_COMPARE_WITH_TIMEOUT(n.m.submitted(QStringLiteral("lead")).size(), sent, 10000);
+            const QString got = n.m.submitted(QStringLiteral("lead")).last();
+            QVERIFY2(got.contains(text), qPrintable(got));
+            QTest::qWait(500);  // its turn is over
+            const auto events = n.events(n.wait(500));
+            QVERIFY2(events && events->isEmpty(), qPrintable(verb));
+            QCOMPARE(n.typed(text), 1);
+        }
+        QTest::qWait(1000);
+        QCOMPARE(n.m.submitted(QStringLiteral("lead")).size(), sent);
+        QVERIFY(n.log().contains(QStringLiteral("news by ask")));
+    }
+
+    // A wait that timed out, or whose client went away, takes nothing: the
+    // report is typed, once.
+    void workerNewsIgnoresWaitsThatEnded() {
+        NewsRig n;
+        if (!QFileInfo(n.m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(n.m.r.q.rig);
+        QVERIFY2(n.ready(), n.m.r.q.rig.read(QStringLiteral("spawn1.json")).constData());
+        const auto timedOut = n.events(n.wait(200));
+        QVERIFY(timedOut && timedOut->isEmpty());
+        n.tell(1, QStringLiteral("report"), QStringLiteral("after a timeout"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.m.submitted(QStringLiteral("lead")).size(), 1, 10000);
+        QTest::qWait(500);
+
+        const int gone = n.wait();
+        n.waits.removeAll(gone);
+        ::close(gone);
+        n.tell(1, QStringLiteral("report"), QStringLiteral("after a hangup"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.m.submitted(QStringLiteral("lead")).size(), 2, 10000);
+        QTest::qWait(500);
+
+        // One that left doesn't hide a live one behind it.
+        const int left = n.wait(), live = n.wait();
+        n.waits.removeAll(left);
+        ::close(left);
+        n.tell(1, QStringLiteral("report"), QStringLiteral("to the live one"));
+        const auto events = n.events(live);
+        QVERIFY(events && events->size() == 1);
+        QCOMPARE(events->first().toObject().value(QStringLiteral("text")).toString(), QStringLiteral("to the live one"));
+
+        const auto after = n.events(n.wait(500));
+        QVERIFY(after && after->isEmpty());
+        QCOMPARE(n.typed(QStringLiteral("after a timeout")), 1);
+        QCOMPARE(n.typed(QStringLiteral("after a hangup")), 1);
+        QCOMPARE(n.typed(QStringLiteral("to the live one")), 0);
+    }
+
+    // Two reports together: one wakes the wait, the other is typed (the lead
+    // at its prompt), or goes to the lead's next wait (the lead in a turn, as
+    // it is between two waits: it can't be typed yet, and then never is).
+    void workerNewsTwoReportsTogether() {
+        NewsRig n;
+        if (!QFileInfo(n.m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(n.m.r.q.rig);
+        QVERIFY2(n.ready(), n.m.r.q.rig.read(QStringLiteral("spawn1.json")).constData());
+        const int fd = n.wait();
+        n.tell(1, QStringLiteral("report"), QStringLiteral("idle one"));
+        n.tell(2, QStringLiteral("report"), QStringLiteral("idle two"));
+        const auto first = n.events(fd);
+        QVERIFY(first && first->size() == 1);
+        const QString woke = first->first().toObject().value(QStringLiteral("text")).toString();
+        QVERIFY2(woke == QLatin1String("idle one") || woke == QLatin1String("idle two"), qPrintable(woke));
+        const QString other = woke == QLatin1String("idle one") ? QStringLiteral("idle two") : QStringLiteral("idle one");
+        QTRY_COMPARE_WITH_TIMEOUT(n.m.submitted(QStringLiteral("lead")).size(), 1, 10000);
+        QVERIFY(n.m.submitted(QStringLiteral("lead"))[0].contains(other));
+        QCOMPARE(n.typed(woke), 0);
+        QCOMPARE(n.typed(other), 1);
+        QTest::qWait(500);
+        const auto none = n.events(n.wait(500));
+        QVERIFY(none && none->isEmpty());
+
+        // Two waits: one report each.
+        const int a = n.wait(), b = n.wait();
+        n.tell(1, QStringLiteral("report"), QStringLiteral("pair one"));
+        n.tell(2, QStringLiteral("report"), QStringLiteral("pair two"));
+        const auto ea = n.events(a), eb = n.events(b);
+        QVERIFY(ea && eb && ea->size() == 1 && eb->size() == 1);
+        QStringList pair{ea->first().toObject().value(QStringLiteral("text")).toString(),
+                         eb->first().toObject().value(QStringLiteral("text")).toString()};
+        pair.sort();
+        QCOMPARE(pair, (QStringList{QStringLiteral("pair one"), QStringLiteral("pair two")}));
+
+        // The lead in a turn.
+        n.m.mode(QStringLiteral("lead"), "busy");
+        n.m.type(n.lead, "wait for them\r");
+        QTRY_COMPARE_WITH_TIMEOUT(n.m.submitted(QStringLiteral("lead")).size(), 2, 5000);
+        const int turn = n.wait();
+        n.tell(1, QStringLiteral("report"), QStringLiteral("busy one"));
+        const auto one = n.events(turn);
+        QVERIFY(one && one->size() == 1);
+        n.tell(2, QStringLiteral("report"), QStringLiteral("busy two"));
+        QVERIFY(n.said(2).contains("[exit 0]"));
+        const auto two = n.events(n.wait());
+        QVERIFY(two && two->size() == 1);
+        QCOMPARE(two->first().toObject().value(QStringLiteral("text")).toString(), QStringLiteral("busy two"));
+        // Its turn ends: nothing is left to type.
+        n.m.mode(QStringLiteral("lead"), "");
+        n.m.type(n.lead, "\x03");
+        QTest::qWait(2000);
+        QCOMPARE(n.typed(QStringLiteral("busy")), 0);
+        QCOMPARE(n.typed(QStringLiteral("pair")), 0);
+        QCOMPARE(n.m.submitted(QStringLiteral("lead")).size(), 2);
     }
 
     // A worker's question to its lead (a fake agent that added the item):

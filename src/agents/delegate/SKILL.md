@@ -20,7 +20,8 @@ implementation; you own the spec and the verdict.
 It runs as a Cortland **task** with one worker (see the `cortland-panes`
 skill, "Tasks"). Cortland writes the worker's prompt from the user's request
 word for word, its part, and "done when"; the worker asks and reports with
-`cortland-ctl ask` / `report`, and those arrive in your input. Nothing is
+`cortland-ctl ask` / `report`, and each reaches you once: in the output of your
+`cortland-ctl wait children` if you're waiting, else in your input. Nothing is
 scraped from the screen.
 
 ## Preconditions
@@ -142,8 +143,12 @@ Don't end your turn after spawning. Block until the worker has something:
 cortland-ctl wait children --timeout 900000
 ```
 
-It returns events as they happen. Each one also arrives in your input as
-`<cortland from="tk3f9.1 impl" task="tk3f9" kind="…">`.
+It returns events as they happen. A question, report, message or exit comes
+with its whole text in the event's `text` (and who sent it in `from`): act on
+it from there, since it isn't typed into your input as well. One sent while
+you aren't waiting arrives once in your input instead, as
+`<cortland from="tk3f9.1 impl" task="tk3f9" kind="…">`, or from your next wait
+if it hadn't been typed yet. Either way, don't wait for a second copy.
 
 - **`question`**: answer it with `cortland-ctl send tk3f9.1 "<answer>"`, then
   wait again. If it's a real decision the user should make, ask the user.
@@ -155,7 +160,7 @@ It returns events as they happen. Each one also arrives in your input as
 - **`agent_state` "done" with no report**: its turn ended without reporting.
   Read the pane, then `send` it: "Report against done-when with cortland-ctl
   report."
-- **`exit`**: the worker's program ended. Read the last lines in the event and
+- **`exit`**: the worker's program ended. Read the last lines in `text` and
   report what happened.
 - **Timeout (exit 1)**: check `pane read tk3f9.1 --source visible --lines 20`;
   if it's still working, wait again.

@@ -4913,6 +4913,149 @@ private slots:
         QCOMPARE(lines.size(), 1);
     }
 
+    // Without cortlandd the window tells a lead its worker's news once, as
+    // cortlandd does (protocol §13.2): in its live wait, whole, or typed into
+    // its pane, never both.
+    void workerNewsReachesTheLeadOnce() {
+        if (QStandardPaths::findExecutable("python3").isEmpty()) QSKIP("python3 not installed");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("lead"));
+        Automation automation;
+        TestTerminalView lead, one, two;
+        const QString leadId = "66666666-5555-4555-8555-555555555401", oneId = "66666666-5555-4555-8555-555555555402",
+                      twoId = "66666666-5555-4555-8555-555555555403";
+        auto open = [&](TestTerminalView& v, const QString& id, const QString& script) {
+            v.classBegin();
+            v.setPaneId(id);
+            v.setSize(QSizeF(800, 500));
+            v.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            v.setProperty("shellIntegration", false);
+            v.setProperty("argv", QStringList{"/bin/bash", "-c", script});
+            v.componentComplete();
+            automation.registerPane(&v);
+        };
+        open(lead, leadId, QStringLiteral("exec python3 %1/tests/fixtures/fake-agent.py %2/lead")
+                               .arg(QStringLiteral(CORTLAND_SOURCE_DIR), dir.path()));
+        const QString worker = QStringLiteral("while [ ! -e %1/exit-now ]; do sleep 0.05; done; exit 7").arg(dir.path());
+        open(one, oneId, worker);
+        open(two, twoId, "exec sleep 60");
+        QTRY_VERIFY_WITH_TIMEOUT(lead.agentState() == "done", 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(one.processId() > 0 && two.processId() > 0, 5000);
+
+        taskboard::Task task;
+        task.id = "tnews";
+        task.title = "news";
+        task.request = "the request";
+        task.leadPane = leadId;
+        task.file = dir.path() + "/tnews.md";
+        task.workers << taskboard::Worker{"tnews.1", oneId, "impl", "part", {}, "bash", "working"}
+                     << taskboard::Worker{"tnews.2", twoId, "tests", "part", {}, "bash", "working"};
+        automation.applyDaemonSnapshot({{"tasks", QJsonArray{taskboard::toJson(task)}},
+                                        {"parentOf", QJsonObject{{oneId, leadId}, {twoId, leadId}}}});
+
+        auto read = [&](const QString& name) {
+            QFile f(dir.filePath(name));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        auto submitted = [&] { return int(read("lead/submitted").count('\n')); };
+        // From inside `from`'s pane, as cortland-ctl there would.
+        auto tell = [&](TerminalView& from, const char* action, const QString& text) {
+            QJsonObject reply;
+            auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+            c->setPeerPid(from.processId());
+            QJsonObject r{{"action", action}, {"text", text}};
+            if (QByteArray(action) == "pane_message") r["pane_id"] = leadId;
+            automation.handle(c, QJsonDocument(r).toJson(QJsonDocument::Compact));
+            return reply;
+        };
+        // Waits come over a real socket, so a client can go away.
+        IpcServer server(dir.path() + "/s.sock");
+        QVERIFY(server.listen());
+        connect(&server, &IpcServer::request, &automation,
+                [&](IpcConnection* c, const QByteArray& line) { automation.handle(c, line); });
+        auto wait = [&](int timeoutMs) {
+            const int fd = connectTo(server.path());
+            const QByteArray line = QJsonDocument(QJsonObject{{"action", "wait_children"}, {"pane_id", leadId},
+                                                              {"timeout_ms", timeoutMs}})
+                                        .toJson(QJsonDocument::Compact) + '\n';
+            if (::send(fd, line.constData(), size_t(line.size()), MSG_NOSIGNAL) != line.size()) qWarning("wait not sent");
+            QTest::qWait(100);
+            return fd;
+        };
+        auto events = [&](int fd) {
+            const QJsonObject r = QJsonDocument::fromJson(drain(fd, 5000)).object();
+            ::close(fd);
+            QStringList out{r.value("ok").toBool() ? "ok" : "failed"};
+            // (agent_state events aren't the workers' words.)
+            for (const QJsonValue& e : r.value("result").toObject().value("events").toArray())
+                out << e.toObject().value("type").toString() + ": " + e.toObject().value("text").toString();
+            return out;
+        };
+
+        // 1. The lead waits: whole in the event, nothing typed.
+        int fd = wait(10000);
+        QVERIFY(tell(one, "task_report", "all\ndone").value("result").toObject().value("delivered").toBool());
+        QCOMPARE(events(fd), (QStringList{"ok", "report: all\ndone"}));
+        fd = wait(10000);
+        QVERIFY(tell(one, "task_ask", "which one?").value("ok").toBool());
+        QCOMPARE(events(fd), (QStringList{"ok", "question: which one?"}));
+        fd = wait(10000);
+        QVERIFY(tell(one, "pane_message", "by the way").value("ok").toBool());
+        QCOMPARE(events(fd), (QStringList{"ok", "message: by the way"}));
+        QTest::qWait(1000);
+        QVERIFY2(!read("lead/raw").contains("<cortland"), read("lead/raw").constData());
+
+        // 2. Nobody waits: typed once, and not said again by the next wait.
+        QVERIFY(tell(one, "task_report", "typed report").value("ok").toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(submitted(), 1, 5000);
+        QCOMPARE(events(wait(300)), QStringList{"ok"});
+
+        // 3. A wait that timed out (above) or whose client left isn't live.
+        ::close(wait(10000));
+        QVERIFY(tell(one, "task_report", "after a hangup").value("ok").toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(submitted(), 2, 5000);
+        QCOMPARE(events(wait(300)), QStringList{"ok"});
+
+        // 4. Two together: the first to the wait, the second typed.
+        QTest::qWait(1000);
+        fd = wait(10000);
+        QVERIFY(tell(one, "task_report", "first of two").value("ok").toBool());
+        QVERIFY(tell(two, "task_report", "second of two").value("ok").toBool());
+        QCOMPARE(events(fd), (QStringList{"ok", "report: first of two"}));
+        QTRY_COMPARE_WITH_TIMEOUT(submitted(), 3, 5000);
+        QCOMPARE(events(wait(300)), QStringList{"ok"});
+
+        // Held by the person's unsent text: the next wait takes it, and it's
+        // never typed.
+        QTest::qWait(1000);
+        QGuiApplication::clipboard()->setText("half a thought");
+        lead.pasteClipboard();
+        QVERIFY(lead.hasUnsentInput());
+        QVERIFY(tell(two, "task_report", "held report").value("ok").toBool());
+        QCOMPARE(events(wait(10000)), (QStringList{"ok", "report: held report"}));
+
+        // An exit, to a wait.
+        fd = wait(10000);
+        QFile go(dir.filePath("exit-now"));
+        QVERIFY(go.open(QIODevice::WriteOnly));
+        go.close();
+        const QStringList exited = events(fd);
+        QCOMPARE(exited.size(), 2);
+        QVERIFY2(exited[1].startsWith("exit: exited 7"), qPrintable(exited[1]));
+
+        QTest::qWait(1000);
+        const QByteArray raw = read("lead/raw");
+        for (const char* text : {"typed report", "after a hangup", "second of two"}) QCOMPARE(int(raw.count(text)), 1);
+        for (const char* text : {"all", "which one?", "by the way", "first of two", "held report", "exited 7"})
+            QVERIFY2(!raw.contains(text), text);
+        for (const char* text : {"which one?", "by the way", "typed report", "second of two", "held report", "exited 7"})
+            QTRY_VERIFY2_WITH_TIMEOUT(read("tnews.md").contains(text), text, 3000);
+    }
+
     // Idle clients are dropped, and only so many may be connected at once.
     void ipcConnectionsAreLimited() {
         QTemporaryDir dir;
