@@ -2078,7 +2078,9 @@ event (`paneId`, `changed`; empty when the next turn clears them) and the
 snapshot's `proofAsks` (`{paneId: [files]}`), so its row shows the "Proof
 ready — no proof sent" card through the answer, as a worker's does. Inbox rows carry `proofLevel` (`line`/`card`),
 `proofLine`, `proofWhy`, `proof` (the stored proof), `proofAsked` and
-`proofAskedFrom` (below), and for a card `proofTitle` ("Proof ready") and
+`proofAskedFrom` (below), `proofNoSite` (interface files changed, no
+screenshots were taken, and `[proof]` lacks `serve` or `url`:
+`proof::missingSite`; the card says how to set them), and for a card `proofTitle` ("Proof ready") and
 `proofText`: the summary, then a line per part, `<mark> asked: <what> —
 <judgment>` (`~ dates: test feed_dates (test) — the agent's word`, `✓ dates:
 $ ./feed show 1 → exit 0 — verified`, `✗ links: not proved`), then `✗ item:
@@ -2148,8 +2150,8 @@ every part is verified and every item covered; with no checklist, `Works as
 far as shown.`; with no checks, `Looks done.`. The text goes on to say the
 checks, the risky changes, how many parts are verified and what each kind of
 short is (`1 of 3 parts verified, 1 seen but not checked, 1 only the agent's
-word`), and `N of M things asked for have no part` or `coverage unknown: the
-request has no single checklist`. After "Proof saved.", `cortland-ctl proof` lists
+word`), and `N of M things asked for have no part`. That coverage is
+unknown is said once, under "What was asked", not in the verdict. After "Proof saved.", `cortland-ctl proof` lists
 each part that can't be verified as sent (`proof::hints`); it's sent anyway.
 
 The queue's tasks (`taskboard::isQueueTask`: `leadPane` is `queue:<root>`, or

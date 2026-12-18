@@ -156,7 +156,48 @@ ApplicationWindow {
             tabs.insert(at, { entryTabId: tabId })
             tabOrder++
             stack.currentIndex = at
+            leaveProof()
         }
+    }
+
+    // A fresh tab in place of the last one, which closed on its own: nobody
+    // went to it, so a proof card over the tabs stays.
+    function openFallbackTab() {
+        openTab(null, expandHome(config.defaultCwd), "", false)
+        tabOrder++
+        stack.currentIndex = 0
+    }
+
+    // The proof card covers the tabs, so going to a tab or a pane closes it
+    // and gives the pane showing the keys. Only for going somewhere: tabs
+    // opened, closed or moved in the background leave the card up.
+    function leaveProof() {
+        if (!proofCard.shown) return
+        proofCard.close()
+        focusShown()
+    }
+    // The keys to what the main area shows: the proof card, or the tab's pane.
+    function focusShown() {
+        if (proofCard.shown) proofCardView.forceActiveFocus()
+        else if (currentGrid) currentGrid.focusActivePane()
+    }
+    // Keyboard moves and splits within the tab showing.
+    function movePaneFocus(direction) {
+        leaveProof()
+        if (currentGrid) currentGrid.moveFocus(direction)
+    }
+    function cyclePaneFocus(step) {
+        leaveProof()
+        if (currentGrid) currentGrid.cycleFocus(step)
+    }
+    function splitCurrent(direction, sandbox) {
+        if (!currentGrid) return
+        leaveProof()
+        currentGrid.splitPane(currentGrid.activePane, direction, newPaneId(), "", [], true, sandbox)
+    }
+    function findInPane() {
+        leaveProof()
+        if (currentGrid) currentGrid.openFind()
     }
 
     // `sandbox` as for openTab.
@@ -184,8 +225,11 @@ ApplicationWindow {
             if (tabs.get(i).entryTabId === selected) stack.currentIndex = i
     }
 
+    // Goes to a tab, also when it's the current one behind the proof card.
     function selectTab(i) {
-        if (i >= 0 && i < tabs.count) stack.currentIndex = i
+        if (i < 0 || i >= tabs.count) return
+        stack.currentIndex = i
+        leaveProof()
     }
 
     function removeTab(i, userInitiated) {
@@ -217,7 +261,7 @@ ApplicationWindow {
             }
             // Never quit silently when the last tab closed on its own:
             // keep a fresh tab open instead.
-            openTab(null, expandHome(config.defaultCwd), "")
+            openFallbackTab()
             return
         }
         const back = shown.length > 0 ? tabIndexOf(shown) : -1
@@ -497,7 +541,7 @@ ApplicationWindow {
         tabs.remove(at)
         tabOrder++
         if (tabs.count === 0) {
-            openTab(null, expandHome(config.defaultCwd), "")
+            openFallbackTab()
             return
         }
         const back = tabIndexOf(keep)
@@ -643,23 +687,22 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+Alt+T"; context: Qt.ApplicationShortcut; enabled: automation.sandboxAvailable; onActivated: win.newTab({ sandbox: true }) }
     Shortcut { sequence: "Ctrl+Shift+W"; context: Qt.ApplicationShortcut; onActivated: win.closeTab(stack.currentIndex) }
     Shortcut { sequence: "Ctrl+Shift+Alt+W"; context: Qt.ApplicationShortcut; onActivated: win.closePane() }
-    Shortcut { sequence: "Ctrl+Shift+D"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.split("row", win.newPaneId()) }
-    Shortcut { sequence: "Ctrl+Shift+Alt+D"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) }
+    Shortcut { sequence: "Ctrl+Shift+D"; context: Qt.ApplicationShortcut; onActivated: win.splitCurrent("row") }
+    Shortcut { sequence: "Ctrl+Shift+Alt+D"; context: Qt.ApplicationShortcut; onActivated: win.splitCurrent("column") }
     Shortcut {
         sequence: "Ctrl+Shift+Alt+S"
         context: Qt.ApplicationShortcut
         enabled: automation.sandboxAvailable
-        onActivated: if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row",
-                                                                    win.newPaneId(), "", [], true, { sandbox: true })
+        onActivated: win.splitCurrent("row", { sandbox: true })
     }
     Shortcut { sequences: ["Ctrl+Tab", "Ctrl+PgDown"]; context: Qt.ApplicationShortcut; onActivated: win.selectTab((stack.currentIndex + 1) % tabs.count) }
     Shortcut { sequences: ["Ctrl+Shift+Tab", "Ctrl+Shift+Backtab", "Ctrl+PgUp"]; context: Qt.ApplicationShortcut; onActivated: win.selectTab((stack.currentIndex - 1 + tabs.count) % tabs.count) }
-    Shortcut { sequences: ["Ctrl+Shift+]", "Ctrl+}"]; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.cycleFocus(1) }
-    Shortcut { sequences: ["Ctrl+Shift+[", "Ctrl+{"]; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.cycleFocus(-1) }
-    Shortcut { sequence: "Ctrl+Alt+Left"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("left") }
-    Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("right") }
-    Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("up") }
-    Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("down") }
+    Shortcut { sequences: ["Ctrl+Shift+]", "Ctrl+}"]; context: Qt.ApplicationShortcut; onActivated: win.cyclePaneFocus(1) }
+    Shortcut { sequences: ["Ctrl+Shift+[", "Ctrl+{"]; context: Qt.ApplicationShortcut; onActivated: win.cyclePaneFocus(-1) }
+    Shortcut { sequence: "Ctrl+Alt+Left"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("left") }
+    Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("right") }
+    Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("up") }
+    Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("down") }
     // The oldest waiting edit: accept or reject from the keyboard.
     Shortcut { sequence: "Ctrl+Shift+Return"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(true) }
     Shortcut { sequence: "Ctrl+Shift+Backspace"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(false) }
@@ -667,7 +710,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+O"; context: Qt.ApplicationShortcut; onActivated: win.showQuickOpen() }
     Shortcut { sequence: "Ctrl+Shift+P"; context: Qt.ApplicationShortcut; onActivated: commandPalette.show(win.paletteCommands()) }
     Shortcut { sequence: "Ctrl+Shift+K"; context: Qt.ApplicationShortcut; onActivated: shortcutsOverlay.open() }
-    Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.openFind() }
+    Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: win.findInPane() }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("agents"); if (win.sidebarVisible) sidebar.focusPanel() } }
@@ -994,6 +1037,7 @@ ApplicationWindow {
                         width: stack.width
                         height: stack.height
                         topInset: agentView ? agentViewBar.height : 0
+                        covered: proofCard.shown
 
                         // The agent view's bar: what it shows, and the way
                         // to keep it as a tab or close it.
@@ -1086,7 +1130,12 @@ ApplicationWindow {
                 id: proofCardView
                 anchors.fill: parent
                 visible: proofCard.shown
-                onClosed: if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
+                // The keys go back to the inbox it was opened from, else to
+                // the tab now showing.
+                onClosed: {
+                    if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
+                    else win.focusShown()
+                }
             }
             }
         }
@@ -1097,7 +1146,8 @@ ApplicationWindow {
         sessions.open()
     }
     function nextAttention() {
-        const next = automation.nextAttentionPane(automation.currentPaneId)
+        // The current pane counts too while the proof card hides it.
+        const next = automation.nextAttentionPane(proofCard.shown ? "" : automation.currentPaneId)
         if (next.length > 0) win.focusPaneAnywhere(next)
     }
     function showPanel(id) {
@@ -1164,22 +1214,20 @@ ApplicationWindow {
             { title: qsTr("New Tab"), shortcut: "Ctrl+Shift+T", icon: icon.plus, run: () => win.newTab() },
             { title: qsTr("Close Tab"), shortcut: "Ctrl+Shift+W", icon: icon.close, run: () => win.closeTab(stack.currentIndex) },
             { title: qsTr("Split Pane Right"), shortcut: "Ctrl+Shift+D", icon: icon.splitRight,
-              run: () => { if (win.currentGrid) win.currentGrid.split("row", win.newPaneId()) } },
+              run: () => win.splitCurrent("row") },
             { title: qsTr("Split Pane Down"), shortcut: "Ctrl+Shift+Alt+D", icon: icon.splitDown,
-              run: () => { if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) } },
+              run: () => win.splitCurrent("column") },
             { title: qsTr("New Sandboxed Pane"), shortcut: "Ctrl+Shift+Alt+S", icon: icon.splitRight,
-              run: () => { if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row",
-                                                                         win.newPaneId(), "", [], true, { sandbox: true }) } },
+              run: () => win.splitCurrent("row", { sandbox: true }) },
             { title: qsTr("New Sandboxed Tab"), shortcut: "Ctrl+Shift+Alt+T", icon: icon.plus, run: () => win.newTab({ sandbox: true }) },
             { title: qsTr("New Offline Sandboxed Pane"), icon: icon.splitRight,
-              run: () => { if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row", win.newPaneId(), "",
-                                                                         [], true, { sandbox: true, sandboxNetwork: false }) } },
+              run: () => win.splitCurrent("row", { sandbox: true, sandboxNetwork: false }) },
             { title: qsTr("New Offline Sandboxed Tab"), icon: icon.plus,
               run: () => win.newTab({ sandbox: true, sandboxNetwork: false }) },
             { title: qsTr("Close Pane"), shortcut: "Ctrl+Shift+Alt+W", icon: icon.close, run: () => win.closePane() },
             { title: qsTr("Rename Pane"), shortcut: "", icon: icon.config, run: () => win.renamePane(stack.currentIndex) },
             { title: qsTr("Find in Terminal"), shortcut: "Ctrl+Shift+F", icon: icon.find,
-              run: () => { if (win.currentGrid) win.currentGrid.openFind() } },
+              run: () => win.findInPane() },
             { title: qsTr("Jump to Previous Prompt"), shortcut: "Ctrl+Shift+Up", icon: icon.up,
               run: () => { if (term) term.jumpToPrompt(-1) } },
             { title: qsTr("Jump to Next Prompt"), shortcut: "Ctrl+Shift+Down", icon: icon.down,
@@ -1308,8 +1356,10 @@ ApplicationWindow {
             }
         }
         const g = currentGrid
-        if (g && g.activePane.length > 0 && g.splitWithEditor(g.activePane, "row", newPaneId(), path, line, column, true, term))
+        if (g && g.activePane.length > 0 && g.splitWithEditor(g.activePane, "row", newPaneId(), path, line, column, true, term)) {
+            leaveProof()
             return
+        }
         const paneId = newPaneId()
         const panes = {}
         panes[paneId] = { editor: { path: path, line: line, column: column, term: term } }
@@ -1501,8 +1551,7 @@ ApplicationWindow {
         onRejected: error = ""
         // Only a close that isn't followed by a reopen returns focus.
         onClosed: Qt.callLater(() => {
-            if (!paneRenameDialog.visible && error.length === 0 && win.currentGrid)
-                win.currentGrid.focusPane(win.currentGrid.activePane)
+            if (!paneRenameDialog.visible && error.length === 0) win.focusShown()
         })
         Column {
             width: paneRenameDialog.availableWidth
@@ -1541,7 +1590,7 @@ ApplicationWindow {
         Material.roundedScale: appTheme.radius
         onOpened: { renameField.forceActiveFocus(); renameField.selectAll() }
         onAccepted: if (grid) grid.customTitle = renameField.text.trim()
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
         Column {
             width: renameDialog.availableWidth
             spacing: 8
@@ -1565,8 +1614,7 @@ ApplicationWindow {
         id: verifyDialog
         onOpenFile: (path) => win.openInEditor(path)
         onClosed: Qt.callLater(() => {
-            if (!verifyDialog.visible && !alertDialog.visible && win.currentGrid)
-                win.currentGrid.focusPane(win.currentGrid.activePane)
+            if (!verifyDialog.visible && !alertDialog.visible) win.focusShown()
         })
     }
     // An agent's risky changes (riskcenter.h).
@@ -1613,7 +1661,7 @@ ApplicationWindow {
             wrapMode: Text.WordWrap
             width: alertDialog.availableWidth
         }
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     FilterList {
@@ -1627,17 +1675,17 @@ ApplicationWindow {
                    : quickOpenModel.searching ? "" : qsTr("No matching files")
         onQueryChanged: quickOpenModel.query = query
         onActivated: (i) => win.openInEditor(quickOpenModel.pathAt(i))
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     ShortcutsOverlay {
         id: shortcutsOverlay
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     CommandPalette {
         id: commandPalette
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     function showIntegrations() {
@@ -2319,7 +2367,7 @@ ApplicationWindow {
                 onboarding.reloadAgents()
                 onboarding.focusStep()
             }
-            else if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+            else win.focusShown()
         }
     }
 
@@ -2348,7 +2396,7 @@ ApplicationWindow {
             // stands in for the integrations card: no second prompt later.
             if (finished && integrations.anyAvailable && integrations.offerPending) integrations.dismissOffer()
         }
-        onClosed: if (!handedOff && win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: if (!handedOff) win.focusShown()
     }
 
     ThemedDialog {
@@ -2367,7 +2415,7 @@ ApplicationWindow {
             width: confirm.availableWidth
         }
         onAccepted: if (action) action()
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     ThemedDialog {
@@ -2384,7 +2432,7 @@ ApplicationWindow {
         title: qsTr("Quit Cortland?")
         implicitWidth: Math.min(580, win.width - 80)
         onOpened: defaultButton.forceActiveFocus()
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
 
         component QuitButton: Button {
             id: qb
@@ -2564,7 +2612,7 @@ ApplicationWindow {
 
     SessionsPanel {
         id: sessions
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     Connections {

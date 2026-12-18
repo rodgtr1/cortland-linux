@@ -964,6 +964,9 @@ void Automation::fillProof(QVariantMap& row, const proof::Proof& sent, proof::Si
     row["proofRoot"] = root;
     row["proofAsked"] = sent.asked;
     row["proofAskedFrom"] = sent.askedFrom;
+    // A checkout that isn't here (a remote window's, a removed worktree) can't
+    // be read: nothing to say about its setup.
+    row["proofNoSite"] = QFileInfo(root).isDir() && proof::missingSite(sent, sig.changed, sig.config);
     if (d.level == proof::Level::Card) {
         // Skipping proof doesn't lower the level: the card says none came,
         // over what the report and checks say.
@@ -1437,7 +1440,7 @@ void Automation::flushOutbox(const QString& paneId) {
     });
 }
 
-QJsonObject Automation::childEvent(const QString& childId, QJsonObject event) {
+QJsonObject Automation::buildChildEvent(const QString& childId, QJsonObject event) {
     event["pane_id"] = childId;
     event["name"] = senderLabel(childId);
     taskboard::Worker* worker = nullptr;
@@ -1475,7 +1478,7 @@ void Automation::keepChildEvent(const QString& lead, const QJsonObject& event) {
 void Automation::workerEvent(const QString& childId, QJsonObject event) {
     const QString lead = m_parentOf.value(childId);
     if (lead.isEmpty()) return;
-    event = childEvent(childId, event);
+    event = buildChildEvent(childId, event);
     QList<IpcConnection*> waiting;
     while (IpcConnection* c = takeChildWaiter(lead)) waiting << c;
     if (waiting.isEmpty()) return keepChildEvent(lead, event);
@@ -1488,7 +1491,7 @@ bool Automation::tellLead(const QString& childId, const QString& lead, const QSt
                           const QString& taskId, QJsonObject event) {
     if (lead.isEmpty()) return false;
     const QString type = event.value("type").toString();
-    event = childEvent(childId, event);
+    event = buildChildEvent(childId, event);
     event["from"] = from;
     event["text"] = agentmail::clean(text);
     if (!taskId.isEmpty()) event["task"] = taskId;

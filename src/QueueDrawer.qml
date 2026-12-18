@@ -388,9 +388,85 @@ Rectangle {
         }
     }
 
+    // Pinned top bar: always visible while scrolling so Close (X) and Edit spec
+    // never scroll out of reach in long specs or narrow sidebars.
+    Rectangle {
+        id: topBar
+        objectName: "queueDrawerTopBar"
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.leftMargin: 1
+        anchors.right: parent.right
+        height: drawer.v.px(44)
+        color: drawer.color
+        z: 2
+        MouseArea {
+            anchors.fill: parent
+            onPressed: (mouse) => { drawer.v.press(true); mouse.accepted = true }
+            onReleased: drawer.v.press(false)
+            onCanceled: drawer.v.press(false)
+        }
+        Text {
+            anchors.left: parent.left
+            anchors.leftMargin: drawer.v.px(drawer.v.narrow ? 16 : 26)
+            anchors.right: topBarActions.left
+            anchors.rightMargin: drawer.v.px(8)
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
+            text: (drawer.it.id || "") + " · " + (drawer.it.where || "")
+            color: drawer.v.cSub
+            font.family: drawer.v.mono
+            font.pixelSize: drawer.v.px(12)
+        }
+        Row {
+            id: topBarActions
+            anchors.right: parent.right
+            anchors.rightMargin: drawer.v.px(drawer.v.narrow ? 10 : 18)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: drawer.v.px(6)
+            QueueButton {
+                objectName: "queueDrawerTopEditSpec"
+                qv: drawer.v
+                shown: !drawer.readOnly && (drawer.state_ === "draft" || drawer.state_ === "ready")
+                text: qsTr("Edit spec")
+                onClicked: drawer.v.openFile(drawer.it.file)
+            }
+            Rectangle {
+                id: close
+                objectName: "queueDrawerClose"
+                anchors.verticalCenter: parent.verticalCenter
+                width: 34; height: 34; radius: 17
+                color: closeHover.hovered ? drawer.v.cLine : "transparent"
+                VectorIcon {
+                    anchors.centerIn: parent
+                    width: 16; height: 16
+                    svg: '<path d="M6 6l12 12M18 6L6 18"/>'
+                    color: drawer.v.cSub
+                    strokeWidth: 2.2
+                }
+                HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
+                TapHandler {  // as QueueView's Tap
+                    gesturePolicy: TapHandler.ReleaseWithinBounds
+                    onPressedChanged: drawer.v.press(pressed)
+                    onTapped: drawer.v.closeDrawer()
+                }
+            }
+        }
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: 1
+            color: drawer.v.cLine
+        }
+    }
+
     Flickable {
         id: flick
-        anchors.fill: parent
+        anchors.top: topBar.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
         anchors.leftMargin: 1
         contentWidth: width
         contentHeight: Math.max(height, col.implicitHeight + 2 * col.y)
@@ -416,81 +492,49 @@ Rectangle {
             width: flick.width - 2 * x
             spacing: drawer.v.px(22)
 
-            // id · where, title, status; and the close button.
-            Item {
+            // title and status (id · where and Close live in the pinned topBar above).
+            Column {
+                id: titleCol
                 width: parent.width
-                height: Math.max(titleCol.implicitHeight, close.height)
-                Column {
-                    id: titleCol
-                    width: parent.width - close.width - 12
-                    spacing: drawer.v.px(6)
-                    Text {
-                        width: parent.width
-                        elide: Text.ElideRight
-                        text: (drawer.it.id || "") + " · " + (drawer.it.where || "")
-                        color: drawer.v.cSub
-                        font.family: drawer.v.mono
-                        font.pixelSize: drawer.v.px(12)
+                spacing: drawer.v.px(6)
+                Text {
+                    width: parent.width
+                    text: drawer.v.titleOf(drawer.it)
+                    textFormat: Text.PlainText
+                    color: drawer.v.cText
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: drawer.v.px(19)
+                    font.weight: Font.DemiBold
+                }
+                Row {
+                    spacing: drawer.v.px(7)
+                    width: parent.width
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: drawer.v.px(7); height: width; radius: width / 2
+                        color: drawer.v.tone(drawer.it.role)
                     }
                     Text {
-                        width: parent.width
-                        text: drawer.v.titleOf(drawer.it)
-                        textFormat: Text.PlainText
-                        color: drawer.v.cText
+                        width: parent.width - drawer.v.px(14)
+                        text: drawer.it.status || ""
+                        color: drawer.v.tone(drawer.it.role)
                         wrapMode: Text.WordWrap
-                        font.pixelSize: drawer.v.px(19)
-                        font.weight: Font.DemiBold
-                    }
-                    Row {
-                        spacing: drawer.v.px(7)
-                        width: parent.width
-                        Rectangle {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: drawer.v.px(7); height: width; radius: width / 2
-                            color: drawer.v.tone(drawer.it.role)
-                        }
-                        Text {
-                            width: parent.width - drawer.v.px(14)
-                            text: drawer.it.status || ""
-                            color: drawer.v.tone(drawer.it.role)
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: drawer.v.px(13)
-                        }
-                    }
-                    // "Recovered once": why the time above is shorter than
-                    // the work (docs/queue.md, "Resume").
-                    Text {
-                        objectName: "queueDrawerRecovered"
-                        readonly property int count: drawer.it.auto_resumes || 0
-                        width: parent.width
-                        visible: drawer.state_ === "running" && count > 0
-                        text: (count === 1 ? qsTr("The worker's session ended, and Cortland resumed its conversation once.")
-                                           : qsTr("The worker's session ended, and Cortland resumed its conversation %1 times.").arg(count))
-                              + " " + qsTr("The timer measures the current run only.")
-                        color: drawer.v.cSub
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: drawer.v.px(12)
+                        font.pixelSize: drawer.v.px(13)
                     }
                 }
-                Rectangle {
-                    id: close
-                    objectName: "queueDrawerClose"
-                    anchors.right: parent.right
-                    width: 36; height: 36; radius: 18
-                    color: closeHover.hovered ? drawer.v.cLine : "transparent"
-                    VectorIcon {
-                        anchors.centerIn: parent
-                        width: 16; height: 16
-                        svg: '<path d="M6 6l12 12M18 6L6 18"/>'
-                        color: drawer.v.cSub
-                        strokeWidth: 2.2
-                    }
-                    HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
-                    TapHandler {  // as QueueView's Tap
-                        gesturePolicy: TapHandler.ReleaseWithinBounds
-                        onPressedChanged: drawer.v.press(pressed)
-                        onTapped: drawer.v.closeDrawer()
-                    }
+                // "Recovered once": why the time above is shorter than
+                // the work (docs/queue.md, "Resume").
+                Text {
+                    objectName: "queueDrawerRecovered"
+                    readonly property int count: drawer.it.auto_resumes || 0
+                    width: parent.width
+                    visible: drawer.state_ === "running" && count > 0
+                    text: (count === 1 ? qsTr("The worker's session ended, and Cortland resumed its conversation once.")
+                                       : qsTr("The worker's session ended, and Cortland resumed its conversation %1 times.").arg(count))
+                          + " " + qsTr("The timer measures the current run only.")
+                    color: drawer.v.cSub
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: drawer.v.px(12)
                 }
             }
 
@@ -765,7 +809,7 @@ Rectangle {
                         qv: drawer.v
                         visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
                         enabled: !drawer.v.prBusy(integrationCol.unit)
-                        text: drawer.v.prLabel(integrationCol.unit, qsTr("Push to PR")); primary: true
+                        text: drawer.v.prLabel(integrationCol.unit, qsTr("Update PR")); primary: true
                         onClicked: drawer.v.openStackPr(integrationCol.unit, drawer.v.confirmPush.expect, true)
                     }
                     QueueButton {

@@ -168,7 +168,7 @@ QString repairPrSpec(const QString& title, const QString& prUrl, const QString& 
                "2. Fix the cause. Don't skip, loosen or delete a check or a test to make it pass. If the failure isn't "
                "from this work (a service that was down, a flaky test), change nothing for it and say so in the report.\n"
                "3. Make the repository's own checks pass, and commit.\n\n"
-               "Don't push: the person updates the pull request with Push to PR once this is accepted. In the report, say "
+               "Don't push: the person updates the pull request with Update PR once this is accepted. In the report, say "
                "what failed, why, and how you know it's fixed.\n")
         .arg(title, prUrl, branch, commit, list);
 }
