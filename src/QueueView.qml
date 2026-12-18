@@ -548,7 +548,7 @@ Rectangle {
         if (t < 3600) return qsTr("%1m %2s").arg(Math.floor(t / 60)).arg(t % 60)
         return qsTr("%1h %2m").arg(Math.floor(t / 3600)).arg(Math.floor(t % 3600 / 60))
     }
-    function toneOf(t) { return t === "done" ? cDone : t === "needs" ? cNeeds : t === "blocked" ? cBlocked : cSub }
+    function toneOf(t) { return t === "done" ? cDone : t === "needs" ? cNeeds : t === "blocked" ? cBlocked : t === "run" ? cRunning : cSub }
     // The card's PR once Open PR made it: "PR #12 opened", or "PR opened".
     function prOpenedText(r) {
         if (!r || !r.pr_url) return ""

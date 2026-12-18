@@ -194,7 +194,7 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
             enabled = gh;
         } else if (ciState == QLatin1String("pending")) {
             headline = QStringLiteral("CI running");
-            tone = QStringLiteral("sub");
+            tone = QStringLiteral("run");
         } else if (ciState == QLatin1String("pass")) {
             headline = QStringLiteral("All checks passed · %1")
                            .arg(github == QLatin1String("BLOCKED")  ? QStringLiteral("GitHub blocks the merge")
