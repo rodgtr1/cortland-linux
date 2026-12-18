@@ -1762,9 +1762,16 @@ Rectangle {
                             // blocked, but it's the Unsent card, so the drawer and no
                             // review/blocked/stale actions.
                             readonly property bool unsent: n.kind === "Unsent"
-                            // A review card opens the review box; the rest, the drawer.
+                            // A review card opens the review box; ready/held cards
+                            // open the drawer on their latest phase (or loose item);
+                            // the rest open the drawer directly.
                             function open() {
-                                if (n.role === "stack_ready" || n.role === "stack_held") return
+                                if (n.role === "stack_ready" || n.role === "stack_held") {
+                                    const phases = (n.ready && n.ready.phases) || []
+                                    const targetId = phases.length > 0 ? phases[phases.length - 1].id : (n.loose ? n.id : "")
+                                    if (targetId) view.select(targetId)
+                                    return
+                                }
                                 if (n.role === "review" && !unsent) view.openReview(n.id)
                                 else view.select(n.id)
                             }
@@ -1772,9 +1779,11 @@ Rectangle {
                             // Its PR is open with everything accepted: the PR, one line
                             // on how it does, and what to do. The rest is the drawer's.
                             readonly property bool prOpen: !!n.next && n.next.status === "published"
-                            // Anywhere on a review card (its buttons keep their own taps).
-                            HoverHandler { enabled: card.n.role === "review" && !card.unsent; cursorShape: Qt.PointingHandCursor }
-                            Tap { enabled: card.n.role === "review" && !card.unsent; onTapped: card.open() }
+                            // Anywhere on a review or ready/held card (buttons keep their own taps).
+                            readonly property bool cardClickable: (card.n.role === "review" && !card.unsent)
+                                                                  || card.n.role === "stack_ready" || card.n.role === "stack_held"
+                            HoverHandler { enabled: card.cardClickable; cursorShape: Qt.PointingHandCursor }
+                            Tap { enabled: card.cardClickable; onTapped: card.open() }
                             Column {
                                 id: cardCol
                                 x: view.px(view.narrow ? 14 : 18)
