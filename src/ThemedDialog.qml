@@ -10,6 +10,9 @@ import QtQuick.Controls.Material
 Dialog {
     id: dialog
     Material.roundedScale: appTheme.radius
+    // A dark dim over the window. Material's own, in its dark theme, lays a
+    // light grey over the terminal and brightens it instead.
+    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
     background: Rectangle {
         color: dialog.Material.dialogColor
         radius: Math.min(10, appTheme.radius)

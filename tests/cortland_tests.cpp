@@ -6306,7 +6306,11 @@ private slots:
             QTRY_VERIFY((facts = item(prefs, "agentFacts-claude")) != nullptr);
             QCOMPARE(facts->property("text").toString(), QString("claude on PATH  ·  ~/.claude found  ·  No hooks"));
             QCOMPARE(item(prefs, "agentFacts-codex")->property("text").toString(),
-                     QString("codex on PATH  ·  No ~/.codex  ·  No hooks"));
+                     QString("codex on PATH  ·  ~/.codex not created yet (made on first run)  ·  No hooks"));
+            // Install is offered for an agent on PATH that has never run (it
+            // creates the settings file), not for one that isn't installed.
+            QVERIFY(item(prefs, "agentInstall-codex")->property("enabled").toBool());
+            QVERIFY(!item(prefs, "agentInstall-agy")->property("enabled").toBool());
             QCOMPARE(item(prefs, "agentFacts-pi")->property("text").toString(),
                      QString("No pi on PATH  ·  ~/.pi found  ·  No hooks"));
             QCOMPARE(item(prefs, "agentFacts-agy")->property("text").toString(),

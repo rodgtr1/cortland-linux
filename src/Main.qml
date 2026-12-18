@@ -1694,6 +1694,7 @@ ApplicationWindow {
     // Step 4a: Explicit takeover prompt (or unsupported-daemon message) when another window is attached.
     Dialog {
         id: takeoverDialog
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
         anchors.centerIn: parent
         modal: true
         closePolicy: Popup.NoAutoClose
@@ -1793,6 +1794,7 @@ ApplicationWindow {
     // Step 3c: Consent dialog for first-connect install or managed update.
     Dialog {
         id: remoteConsentDialog
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
         anchors.centerIn: parent
         modal: true
         closePolicy: Popup.NoAutoClose
@@ -2041,6 +2043,7 @@ ApplicationWindow {
     // Step 3c: One-step uninstall dialog with running-session warning.
     Dialog {
         id: remoteUninstallDialog
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
         anchors.centerIn: parent
         modal: true
         width: Math.min(460, win.width - 48)

@@ -15,6 +15,7 @@ Popup {
     modal: true
     focus: true
     padding: 0
+    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
     Material.roundedScale: appTheme.radius
     background: Rectangle {
         color: appTheme.mantle
