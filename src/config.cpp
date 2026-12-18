@@ -204,8 +204,10 @@ scrollback_lines = 10000
 allow_hyperlinks = true
 # clipboard_write: true | false. Lets programs copy to the clipboard (OSC 52).
 clipboard_write = true
-# restore_session: true | false. Restores tabs, splits, and directories.
-restore_session = true
+# restore_session: true | false. Reopens every tab, split, and directory from
+#   last time, including idle shells. Off by default: sessions kept running
+#   when you quit (agents, servers) come back on their own either way.
+restore_session = false
 # confirm_close: true | false. Asks before quitting or closing a tab or pane
 #   that is running something other than the shell.
 confirm_close = true

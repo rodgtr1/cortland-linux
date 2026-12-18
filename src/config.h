@@ -98,7 +98,7 @@ public:
     qint64 scrollbackLines() const { return qint64(num("behavior", "scrollback_lines", 10000)); }
     bool allowHyperlinks() const { return flag("behavior", "allow_hyperlinks", true); }
     bool clipboardWrite() const { return flag("behavior", "clipboard_write", true); }
-    bool restoreSession() const { return flag("behavior", "restore_session", true); }
+    bool restoreSession() const { return flag("behavior", "restore_session", false); }
     // [sessions] keep_running_on_quit: leave cortlandd PTY sessions alive when
     // the window quits so the next launch reattaches.
     bool keepRunningOnQuit() const { return flag("sessions", "keep_running_on_quit", true); }

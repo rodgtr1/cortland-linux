@@ -495,8 +495,8 @@ Dialog {
 
                         Heading { text: qsTr("Behavior") }
                         Check {
-                            section: "behavior"; key: "restore_session"; fallback: true
-                            text: qsTr("Reopen previous tabs on launch (off starts with one tab at ~/)")
+                            section: "behavior"; key: "restore_session"; fallback: false
+                            text: qsTr("Reopen all previous tabs on launch, idle shells too (sessions kept running come back either way)")
                         }
                         Check {
                             section: "behavior"; key: "confirm_close"; fallback: true

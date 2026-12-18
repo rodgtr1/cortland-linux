@@ -109,7 +109,7 @@ private:
     void closeEvents();
 
     QString m_directory;
-    QString m_accent = "#FFD60A";
+    QString m_accent = "#7aa2f7";
     TerminalPalette m_palette;
     QColor m_muted{"#414868"};
     QColor m_surface{"#13141c"};

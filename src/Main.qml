@@ -557,9 +557,12 @@ ApplicationWindow {
     // the launch that created config.toml, so the setup waits for a launch it
     // can show on, and true once it's put away; an existing config without the
     // key is an existing user, never shown it. Not over a scripted run, a
-    // remote window, a launch with a command, or sessions that came back.
+    // remote window or a launch with a command. Sessions that came back (from
+    // a cortlandd already running) don't count as having been set up: a
+    // config that never finished setup gets it, so it is never skipped
+    // without a word.
     property bool onboardingShown: false
-    function maybeShowOnboarding(restored) {
+    function maybeShowOnboarding() {
         if (launch.scripted) return
         if (config.value("onboarding", "done", true) !== false) return
         // Cortland was set up here before (its hooks or bar widget are in place).
@@ -567,7 +570,7 @@ ApplicationWindow {
             config.setBool("onboarding", "done", true)
             return
         }
-        if (remoteHelper.isRemote || restored || launch.command.length > 0) return
+        if (remoteHelper.isRemote || launch.command.length > 0) return
         showOnboarding()
     }
     function showOnboarding() {
@@ -605,7 +608,8 @@ ApplicationWindow {
             takeoverDialog.open()
             return
         }
-        maybeShowOnboarding(openInitialSessions())
+        openInitialSessions()
+        maybeShowOnboarding()
     }
 
     // What's running, for SessionStore.quitPromptText (QuitGuard.qml).
@@ -2207,57 +2211,98 @@ ApplicationWindow {
     }
 
     // Once, on Omarchy: what Cortland can do for the desktop. Either answer
-    // puts it away for good; nothing is set up from here.
+    // puts it away for good; nothing is set up from here. In the middle of
+    // the window over a dimmed terminal, so it isn't missed.
     Rectangle {
         id: integrationsCard
         property bool due: false
         // Not beside (or after) the first-run setup, which covers the same.
         visible: due && integrations.offerPending && !launch.scripted && !win.onboardingShown
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: 16
+        anchors.fill: parent
         z: 50
-        width: Math.min(380, win.width - 32)
-        height: cardColumn.implicitHeight + 28
-        radius: Math.min(8, appTheme.radius)
-        color: appTheme.mantle
-        border.color: appTheme.surface1
+        color: Qt.rgba(0, 0, 0, 0.45)
+        opacity: visible ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
         Timer { running: true; interval: 2500; onTriggered: integrationsCard.due = true }
-        Column {
-            id: cardColumn
-            x: 16
-            y: 14
-            width: parent.width - 32
-            spacing: 8
-            Label {
-                width: parent.width
-                text: qsTr("Cortland works with your Omarchy desktop")
-                font.pixelSize: 14
-                font.weight: Font.DemiBold
-                wrapMode: Text.WordWrap
+        // The terminal underneath takes no clicks while this is up.
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: (w) => w.accepted = true }
+
+        component CardButton: Button {
+            id: cb
+            property bool primary: false
+            flat: true
+            font.pixelSize: 15
+            font.weight: primary ? Font.DemiBold : Font.Normal
+            leftPadding: 20
+            rightPadding: 20
+            contentItem: Text {
+                text: cb.text
+                font: cb.font
+                color: cb.primary ? appTheme.accentForeground : appTheme.foreground
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
             }
-            Label {
-                width: parent.width
-                text: qsTr("Show agents that need you in the bar, jump to them from any workspace with Super+Shift+J, and make Cortland your default terminal. Each is optional, and nothing changes until you choose it.")
-                opacity: 0.75
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
+            background: Rectangle {
+                implicitHeight: 42
+                radius: Math.min(6, appTheme.radius)
+                color: cb.primary ? (cb.down ? Qt.darker(appTheme.accent, 1.15) : cb.hovered ? Qt.lighter(appTheme.accent, 1.08) : appTheme.accent)
+                                  : (cb.hovered || cb.down ? appTheme.surface0 : "transparent")
+                border.width: cb.visualFocus ? 2 : (cb.primary ? 0 : 1)
+                border.color: cb.visualFocus ? appTheme.foreground : appTheme.surface1
             }
-            Row {
-                anchors.right: parent.right
-                spacing: 4
-                Button {
-                    flat: true
-                    text: qsTr("Not now")
-                    onClicked: integrations.dismissOffer()
+            Keys.onReturnPressed: cb.clicked()
+            Keys.onEnterPressed: cb.clicked()
+        }
+
+        Rectangle {
+            id: cardBox
+            anchors.centerIn: parent
+            width: Math.min(560, win.width - 48)
+            height: cardColumn.implicitHeight + 64
+            radius: Math.min(12, appTheme.radius)
+            color: appTheme.mantle
+            border.color: appTheme.surface1
+            scale: integrationsCard.visible ? 1 : 0.96
+            Behavior on scale { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+            Column {
+                id: cardColumn
+                x: 32
+                y: 32
+                width: parent.width - 64
+                spacing: 16
+                Label {
+                    width: parent.width
+                    text: qsTr("Cortland works with your Omarchy desktop")
+                    font.pixelSize: 22
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.WordWrap
                 }
-                Button {
-                    highlighted: true
-                    text: qsTr("Set Up…")
-                    onClicked: { integrations.dismissOffer(); win.showIntegrations() }
+                Label {
+                    width: parent.width
+                    text: qsTr("Show agents that need you in the bar, jump to them from any workspace with Super+Shift+J, and make Cortland your default terminal. Each is optional, and nothing changes until you choose it.")
+                    opacity: 0.8
+                    font.pixelSize: 15
+                    lineHeight: 1.2
+                    wrapMode: Text.WordWrap
+                }
+                Row {
+                    anchors.right: parent.right
+                    spacing: 10
+                    topPadding: 4
+                    CardButton {
+                        text: qsTr("Not now")
+                        onClicked: integrations.dismissOffer()
+                    }
+                    CardButton {
+                        id: cardSetUp
+                        primary: true
+                        text: qsTr("Set Up…")
+                        onClicked: { integrations.dismissOffer(); win.showIntegrations() }
+                    }
                 }
             }
         }
+        onVisibleChanged: if (visible) cardSetUp.forceActiveFocus(Qt.TabFocusReason)
     }
 
     PreferencesDialog {
@@ -2279,7 +2324,8 @@ ApplicationWindow {
         id: onboarding
         anchors.centerIn: parent
         onOpenPreferences: (page) => {
-            preferences.page = page === "integrations" ? preferences.integrationsPage : preferences.agentsPage
+            preferences.page = ({ general: 0, terminal: 1, integrations: preferences.integrationsPage })[page]
+                               ?? preferences.agentsPage
             preferences.open()
             // Keys (Esc) go to Preferences, on top, not the setup beneath.
             preferences.forceActiveFocus()
@@ -2295,7 +2341,8 @@ ApplicationWindow {
         }
         onDismissed: (finished) => {
             config.setBool("onboarding", "done", true)
-            // Its desktop page stood in for the integrations card.
+            // Its last page points at Preferences → Integrations, which
+            // stands in for the integrations card: no second prompt later.
             if (finished && integrations.anyAvailable && integrations.offerPending) integrations.dismissOffer()
         }
         onClosed: if (!handedOff && win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)

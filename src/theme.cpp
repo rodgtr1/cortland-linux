@@ -192,7 +192,7 @@ ColorKeys colorKeys(const QString& text) {
     return keys;
 }
 
-QString accentOf(const ColorKeys& keys) { return keys.accent.isEmpty() ? QStringLiteral("#FFD60A") : keys.accent; }
+QString accentOf(const ColorKeys& keys) { return keys.accent.isEmpty() ? QStringLiteral("#7aa2f7") : keys.accent; }
 
 // The same mapping Omarchy uses when it writes terminal configs (foot.ini,
 // alacritty.toml) from colors.toml.
