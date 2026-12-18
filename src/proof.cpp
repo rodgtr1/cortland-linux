@@ -331,6 +331,15 @@ QStringList cardFiles(const QStringList& changed, const Config& config) {
     return out;
 }
 
+bool missingSite(const Proof& p, const QStringList& changed, const Config& config) {
+    if (!config.serve.isEmpty() && !config.url.isEmpty()) return false;
+    for (const Part& part : p.parts)
+        if (!part.ran.shots.isEmpty()) return false;
+    for (const QString& f : cardFiles(changed, config))
+        if (matchesAny(interfaceGlobs(), f)) return true;
+    return false;
+}
+
 bool cardsOff(const QStringList& changed, const Config& config) {
     if (config.never.isEmpty() || changed.isEmpty()) return false;
     for (const QString& f : changed)
@@ -1484,6 +1493,14 @@ QJsonObject workerResults(const QJsonObject& o, const QString& request, const QS
     return results(p);
 }
 
+QString rulesText() {
+    return QStringLiteral(
+        "Prove the outcome, not that you did the work: run what you changed and show what it does now. If people "
+        "use it in a browser, use screenshot steps with an expect. If you changed a value, config or copy, show the "
+        "new value and where it came from. Every claim in the summary needs a part that supports it. Searching the "
+        "source (grep), git status or git diff --stat alone doesn't prove that anything works.");
+}
+
 QString askText() {
     return QStringLiteral(
         "You changed files and sent no proof. Run cortland-ctl proof once, with JSON on stdin: "
@@ -1496,7 +1513,8 @@ QString askText() {
         "{\"shot\": \"Saved\"}] and Cortland starts the site, runs them and checks each expect. Only a part whose "
         "expected result Cortland checked counts as verified; a note, a command without expect or a screenshot "
         "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
-        "prove. This is the only time Cortland asks.");
+        "prove. ") +
+        rulesText() + QStringLiteral(" This is the only time Cortland asks.");
 }
 
 QString queueRefusalText() {
