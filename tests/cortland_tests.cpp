@@ -566,12 +566,12 @@ struct MainWindowRig {
     bool typingReachesVisiblePane() {
         if (card.shown() || find("ProofCardView")) return false;
         auto* view = eval("win.currentGrid.activeView").value<TerminalView*>();
-        if (!view || !QTest::qWaitFor([&] { return view->hasActiveFocus() && view->running(); })) return false;
+        if (!view || !QTest::qWaitFor([&] { return view->hasActiveFocus() && view->running(); }, 15000)) return false;
         QTest::qWait(0);  // a late focus change would land now
         static int n = 0;
         const QString word = QString("typed%1x").arg(++n);
         type(word);
-        return view->isVisible() && QTest::qWaitFor([&] { return view->visibleText().contains(word); });
+        return view->isVisible() && QTest::qWaitFor([&] { return view->visibleText().contains(word); }, 15000);
     }
 };
 

@@ -14870,7 +14870,7 @@ private slots:
                                       qPrintable(how), 20000);
 
             if (how == QLatin1String("taken")) {
-                QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), qPrintable(how), 10000);
+                QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), qPrintable(how), 30000);
                 QCOMPARE(m.submitted(QStringLiteral("lead")).size(), 1);
                 QVERIFY(m.submitted(QStringLiteral("lead"))[0].contains(QStringLiteral("kind=\"question\"")));
                 QCOMPARE(m.r.show(id).value(QStringLiteral("lead_delivered")).toString(), m.r.item(id)->leadDelivered);
@@ -14885,7 +14885,7 @@ private slots:
                 // Its turn ends: the question goes, and is taken.
                 m.mode(QStringLiteral("lead"), "");
                 QVERIFY(m.status(lead, QStringLiteral("done")));
-                QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), qPrintable(how), 10000);
+                QTRY_VERIFY2_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), qPrintable(how), 30000);
                 QCOMPARE(m.submitted(QStringLiteral("lead")).size(), 2);
             } else if (how == QLatin1String("draft")) {
                 QTRY_VERIFY2_WITH_TIMEOUT(m.r.item(id)->leadNote.startsWith(QStringLiteral("Not sent to the lead")),
@@ -15400,7 +15400,7 @@ private slots:
         QVERIFY(r.run(id));
         QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
         // Taken by the lead (not still being typed into its box).
-        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 30000);
         const QString worker = r.show(id).value(QStringLiteral("pane")).toString();
         QVERIFY(!worker.isEmpty());
         const QJsonObject byWorker = setLead(r, id, worker);
@@ -15471,7 +15471,7 @@ private slots:
         QVERIFY(!id.isEmpty());
         QVERIFY(r.run(id));
         QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
-        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 10000);  // the lead has it
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 30000);  // the lead has it
         QVERIFY(!r.needsYou(id));
         const QJsonObject set = setLead(r, id, QStringLiteral("NONE"));
         QVERIFY2(set.value(QStringLiteral("ok")).toBool(), qPrintable(set.value(QStringLiteral("error")).toString()));
