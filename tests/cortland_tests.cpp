@@ -16360,7 +16360,7 @@ private slots:
         QCOMPARE(update->property("text").toString(), QString("Update onto main and recheck"));
         QVERIFY(update->property("primary").toBool());
         // Old evidence: every attempt, a tap away.
-        h.tap(inChecks("queueChecksAttempt"));
+        h.tapVisible(inChecks("queueChecksAttempt"));
         QTRY_VERIFY(inChecks("queueChecksAttempts")->isVisible());
         QTRY_VERIFY(h.findText("#1 · 2026-12-14 11:02:03 · fail · report · commit bbbbbbbbbbbb · base aaaaaaaaaaaa · waited 125s"));
         if (!shot.isEmpty()) {
