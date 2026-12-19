@@ -1241,7 +1241,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                     if (!pr) {
                         // Its worktree if it's still there, else one made for it.
-                        const auto wt = worktree::ensure(branch, root);
+                        const auto wt = worktree::ensure(branch, root, worktree::Source::UntrustedBranch);
                         if (!wt.value) return {{QStringLiteral("error"), wt.error}};
                         return {{QStringLiteral("worktree"), *wt.value}, {QStringLiteral("base"), base},
                                 {QStringLiteral("branch"), branch}};
@@ -1763,9 +1763,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                            .arg(iid, from.left(12)));
                     // Its commits since the pinned base, replayed onto the base
                     // branch's commit you were shown. No autostash (it's clean),
-                    // and no other branch moves with it.
-                    const Git rb = git(wt, {QStringLiteral("-c"), QStringLiteral("rebase.autoStash=false"), QStringLiteral("rebase"),
-                                            QStringLiteral("--no-update-refs"), QStringLiteral("--onto"), expectOnto, from},
+                    // no other branch moves with it, and no hook runs from
+                    // inside the worker's checkout.
+                    const QStringList hookArgs = worktree::safeHookArgs(root, wt);
+                    const Git rb = git(wt, hookArgs + QStringList{QStringLiteral("-c"), QStringLiteral("rebase.autoStash=false"),
+                                                                  QStringLiteral("rebase"), QStringLiteral("--no-update-refs"),
+                                                                  QStringLiteral("--onto"), expectOnto, from},
                                        120000);
                     if (rb.ok) {
                         d.outcome = QStringLiteral("updated");
@@ -1775,7 +1778,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     // A conflict (or any failure): put it back as it was.
                     d.files = git(wt, {QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("--diff-filter=U")})
                                   .out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-                    git(wt, {QStringLiteral("rebase"), QStringLiteral("--abort")});
+                    git(wt, hookArgs + QStringList{QStringLiteral("rebase"), QStringLiteral("--abort")});
                     const QString back = git(wt, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}).out.trimmed();
                     const QString reason = rb.err.trimmed().isEmpty() ? rb.out.trimmed() : rb.err.trimmed();
                     d.outcome = QStringLiteral("conflict");

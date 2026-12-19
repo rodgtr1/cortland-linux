@@ -883,7 +883,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             }
             p.identity = gitIdentityEnv(root);
             if (agy && p.error.isEmpty()) {
-                const worktree::Result<QString> wt = worktree::ensure(branch, root);
+                const worktree::Result<QString> wt = worktree::ensure(branch, root, worktree::Source::UntrustedBranch);
                 // Not made: the spawn's own ensure says why.
                 if (wt.value) p.trustLog = trustItemWorktree(root, branch, *wt.value);
             }

@@ -28,26 +28,31 @@ struct Git {
     bool ok = false;
     QString out;
     QString err;
+    int code = -1;
 };
 
 Git git(const QString& directory, const QStringList& args, int timeoutMs = 30 * 60 * 1000) {
 #ifndef CORTLANDD_DAEMON
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
-        if (!b->isConnected()) return {false, {}, b->disconnectedMessage(QStringLiteral("run git"))};
+        if (!b->isConnected()) return {false, {}, b->disconnectedMessage(QStringLiteral("run git")), -1};
         git::RunOptions opts;
         opts.timeoutMs = timeoutMs;
+        opts.optionalLocks = false;
         const git::ProcessResult r = b->runGit(directory, QStringList{"-c", "color.ui=never", "-c", "core.fsmonitor=false"} + args, opts);
-        if (!r.started) return {false, {}, r.startError.isEmpty() ? QStringLiteral("git failed to start") : r.startError};
-        if (r.timedOut) return {false, {}, QStringLiteral("git timed out")};
-        return {r.exitCode == 0, r.out(), r.err()};
+        if (!r.started) return {false, {}, r.startError.isEmpty() ? QStringLiteral("git failed to start") : r.startError, -1};
+        if (r.timedOut) return {false, {}, QStringLiteral("git timed out"), -1};
+        return {r.exitCode == 0, r.out(), r.err(), r.exitCode};
     }
 #endif
     QProcess p;
     p.setWorkingDirectory(directory);
-    // Plain, untranslated output, and never a prompt that would hang us.
+    // Plain, untranslated output, never a prompt that would hang us, and no
+    // optional index refresh (which would lock against a worker or run a
+    // worktree's post-index-change hook).
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert("LC_ALL", "C");
     env.insert("GIT_TERMINAL_PROMPT", "0");
+    env.insert("GIT_OPTIONAL_LOCKS", "0");
     p.setProcessEnvironment(env);
     // core.fsmonitor names a program git runs: never one a repository's
     // config (written from inside a sandboxed pane, say) chose. For the same
@@ -57,10 +62,11 @@ Git git(const QString& directory, const QStringList& args, int timeoutMs = 30 * 
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
-        return {false, {}, QStringLiteral("git timed out")};
+        return {false, {}, QStringLiteral("git timed out"), -1};
     }
-    return {p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
-            QString::fromUtf8(p.readAllStandardError())};
+    const bool normal = p.exitStatus() == QProcess::NormalExit;
+    return {normal && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
+            QString::fromUtf8(p.readAllStandardError()), normal ? p.exitCode() : -1};
 }
 
 QStringList untracked(const QString& root, const QString& excludeArg) {
@@ -128,7 +134,7 @@ void copyIncluded(const QString& root, const QString& worktreePath, Source sourc
         if (!ignored.contains(rel)) continue;
         const QString to = worktreePath + "/" + rel;
         if (QFileInfo::exists(to)) continue;  // never clobber the checkout
-        if (source == Source::SandboxWritable && !staysInside(rel)) continue;
+        if (source != Source::Trusted && !staysInside(rel)) continue;
         QDir().mkpath(QFileInfo(to).absolutePath());
         if (source == Source::SandboxWritable) copyWithoutLinks(root, rel, to);
         else QFile::copy(root + "/" + rel, to);
@@ -232,6 +238,53 @@ Result<QList<Info>> list(const QString& directory) {
     return Result<QList<Info>>::ok(g.ok ? parsePorcelain(g.out) : QList<Info>{});
 }
 
+QStringList safeHookArgs(const QString& repoRoot, const QString& worktreePath) {
+    const QStringList disable{QStringLiteral("-c"), QStringLiteral("core.hooksPath=/dev/null")};
+    if (repoRoot.isEmpty() || !QFileInfo(repoRoot).isDir()) return disable;
+    const Git g = git(repoRoot, {QStringLiteral("config"), QStringLiteral("--path"), QStringLiteral("--get"),
+                                 QStringLiteral("core.hooksPath")},
+                      10000);
+    // Exit 1: core.hooksPath is unset, so git uses <git-common-dir>/hooks,
+    // which is mounted read-only inside sandboxed panes.
+    if (g.code == 1) return {};
+    if (!g.ok) return disable;
+    const QString raw = g.out.trimmed();
+    if (raw.isEmpty() || !QDir::isAbsolutePath(raw)) return disable;
+    auto resolve = [](const QString& path) {
+        const QString clean = QDir::cleanPath(path);
+        const QString canon = QFileInfo(clean).canonicalFilePath();
+        if (!canon.isEmpty()) return canon;
+        // Not created yet: resolve symlinks on the nearest existing ancestor.
+        QString cur = clean;
+        QStringList tail;
+        while (true) {
+            const QString parent = QFileInfo(cur).path();
+            if (parent == cur) return clean;
+            tail.prepend(QFileInfo(cur).fileName());
+            cur = parent;
+            const QString c = QFileInfo(cur).canonicalFilePath();
+            if (!c.isEmpty()) return QDir::cleanPath(c + QLatin1Char('/') + tail.join(QLatin1Char('/')));
+        }
+    };
+    auto within = [](const QString& p, const QString& dir) {
+        if (dir.isEmpty()) return false;
+        return p == dir || p.startsWith(dir.endsWith(QLatin1Char('/')) ? dir : dir + QLatin1Char('/'));
+    };
+    const QString hooks = resolve(raw);
+    const Git common = git(repoRoot, {QStringLiteral("rev-parse"), QStringLiteral("--path-format=absolute"),
+                                      QStringLiteral("--git-common-dir")},
+                           10000);
+    if (common.ok && !common.out.trimmed().isEmpty() &&
+        hooks == resolve(common.out.trimmed() + QStringLiteral("/hooks"))) {
+        return {};
+    }
+    const QString root = resolve(repoRoot);
+    const QString worktreesDir = resolve(QFileInfo(pathForBranch(QStringLiteral("x"), root)).absolutePath());
+    if (within(hooks, root) || within(hooks, worktreesDir)) return disable;
+    if (!worktreePath.isEmpty() && within(hooks, resolve(worktreePath))) return disable;
+    return {};
+}
+
 Result<QString> ensure(const QString& branch, const QString& directory, Source source) {
     if (!isValidBranchName(branch)) return Result<QString>::fail("git worktree failed: invalid branch name: " + branch);
     const QString root = repositoryRoot(directory);
@@ -247,6 +300,7 @@ Result<QString> ensure(const QString& branch, const QString& directory, Source s
     const bool exists = git(root, {"rev-parse", "--verify", "--quiet", "refs/heads/" + branch}).ok;
     QStringList args;
     if (source == Source::SandboxWritable) args << "-c" << "core.hooksPath=/dev/null";
+    else if (source == Source::UntrustedBranch) args << safeHookArgs(root, path);
     args << "worktree" << "add";
     if (exists) args << path << branch;
     else args << "-b" << branch << path;

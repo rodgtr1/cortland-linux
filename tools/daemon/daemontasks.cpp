@@ -2030,8 +2030,9 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
                               : !cwd.isEmpty()          ? cwd
                                                         : QDir::currentPath();
         const bool confine = !worktreeRepo.isEmpty();
-        const worktree::Source trust =
-            sandboxRepo.isEmpty() ? worktree::Source::Trusted : worktree::Source::SandboxWritable;
+        const worktree::Source trust = !sandboxRepo.isEmpty() ? worktree::Source::SandboxWritable
+                                     : !pinnedRepo.isEmpty()  ? worktree::Source::UntrustedBranch
+                                                              : worktree::Source::Trusted;
         inBackground(
             this,
             [branch, repoDir, confine, trust]() -> worktree::Result<QString> {

@@ -1317,6 +1317,12 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     on, and a base branch that no longer holds the pinned base. A conflict
     is aborted, the branch put back where it was, and the error names the
     files: resolve it by hand, or send it back for the worker to update.
+    When `cortlandd` runs `git worktree add` or `git rebase` on a queue
+    branch, hooks from `.git/hooks` or an absolute `core.hooksPath` outside
+    the checkout and its worktrees still run, while a relative or
+    in-checkout `core.hooksPath` (such as `.githooks`, which a sandboxed
+    worker can commit into) is disabled, and `.worktreeinclude` never writes
+    through a symbolic link committed on the branch.
     Only then is `base_commit` moved to the new commit (logged in the task
     file and in `reports/<id>.base-updates.jsonl`, `queue show`'s
     `base_updates`, conflicts too), and every check runs again;

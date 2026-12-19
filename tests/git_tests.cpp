@@ -1619,6 +1619,79 @@ private slots:
         QVERIFY(QFile::exists(cleanMark));
     }
 
+    // Read-only worktree status/diff checks (isDirty, statusSummary,
+    // uncommittedFiles, worktree::remove, SnapshotService) must not refresh
+    // the index and trigger a worker-committed .githooks/post-index-change
+    // hook outside the sandbox.
+    void worktreeStatusRunsNoPostIndexChangeHook() {
+        Repo repo;
+        identify(repo);
+        repo.write("a.txt", "hello\n");
+        repo.commitAll("init");
+
+        const QString wt = worktree::pathForBranch("q-idx", repo.path);
+        QDir().mkpath(QFileInfo(wt).absolutePath());
+        repo.git({"worktree", "add", "-q", "-b", "q-idx", wt});
+
+        QTemporaryDir marks;
+        const QString ran = marks.filePath("post-index-change-ran");
+        const QString hookDir = wt + "/.githooks";
+        QVERIFY(QDir().mkpath(hookDir));
+        {
+            QFile f(hookDir + "/post-index-change");
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n");
+            f.close();
+            QVERIFY(QFile::setPermissions(hookDir + "/post-index-change",
+                                          QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        }
+        Repo::gitIn(wt, {"add", "-A"});
+        Repo::gitIn(wt, {"commit", "-q", "-m", "plant post-index-change"});
+        // Armed as in a repository whose owner sets core.hooksPath = .githooks.
+        repo.git({"config", "core.hooksPath", ".githooks"});
+
+        auto makeStatDirty = [&] {
+            QFile f(wt + "/a.txt");
+            QVERIFY(f.open(QIODevice::ReadWrite));
+            QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(3600), QFileDevice::FileModificationTime));
+        };
+
+        makeStatDirty();
+        QVERIFY(!worktree::isDirty(wt));
+        QVERIFY2(!QFile::exists(ran), "worktree::isDirty ran .githooks/post-index-change");
+
+        makeStatDirty();
+        const auto sum = worktree::statusSummary(wt);
+        QVERIFY(sum.has_value() && sum->clean());
+        QVERIFY2(!QFile::exists(ran), "worktree::statusSummary ran .githooks/post-index-change");
+
+        makeStatDirty();
+        QVERIFY(worktree::uncommittedFiles(wt).isEmpty());
+        QVERIFY2(!QFile::exists(ran), "worktree::uncommittedFiles ran .githooks/post-index-change");
+
+        // SnapshotService temp-index refresh must not run post-index-change either.
+        makeStatDirty();
+        const turns::SnapshotService snaps;
+        const QString head = Repo::gitIn(wt, {"rev-parse", "HEAD"}).trimmed();
+        QVERIFY(snaps.changesSinceSnapshot(head, wt).ok());
+        QVERIFY2(!QFile::exists(ran), "SnapshotService::changesSinceSnapshot ran .githooks/post-index-change");
+
+        // Control: prove the worktree really is armed (plain git status runs it).
+        makeStatDirty();
+        QProcess p;
+        p.setWorkingDirectory(wt);
+        p.start("git", {"status", "--porcelain"});
+        QVERIFY(p.waitForFinished(30000));
+        QVERIFY2(QFile::exists(ran), "control: plain git status should trigger post-index-change");
+        QVERIFY(QFile::remove(ran));
+
+        // worktree::remove runs a status check itself and must not run it either.
+        makeStatDirty();
+        const auto removed = worktree::remove("q-idx", repo.path, false);
+        QVERIFY2(removed.value.has_value(), qPrintable(removed.error));
+        QVERIFY2(!QFile::exists(ran), "worktree::remove ran .githooks/post-index-change");
+    }
+
     void panelModelCachedDirectoryCancelsInFlightPromptResolve() {
         Repo r1;
         Repo r2;

@@ -325,8 +325,12 @@ git::ProcessResult SnapshotService::runGit(const QString& root, const QStringLis
     git::RunOptions o;
     o.env = env;
     // Nothing here refreshes or locks the real index the agent is about to
-    // `git add` into.
+    // `git add` into, and internal temp-index operations never run repo hooks
+    // (such as .githooks/post-index-change).
     o.optionalLocks = false;
+    o.env.insert(QStringLiteral("GIT_CONFIG_COUNT"), QStringLiteral("1"));
+    o.env.insert(QStringLiteral("GIT_CONFIG_KEY_0"), QStringLiteral("core.hooksPath"));
+    o.env.insert(QStringLiteral("GIT_CONFIG_VALUE_0"), QStringLiteral("/dev/null"));
     return m_runner(root, args, o);
 }
 

@@ -17,6 +17,7 @@
 #include "queuecandidate.h"
 #include "sandbox.h"
 #include "verify.h"
+#include "worktrees.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -401,8 +402,11 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
             if (!commit.ok) return {QStringLiteral("git commit-tree failed: %1").arg(commit.err.trimmed().left(500)), {}};
             const QString made = commit.out.trimmed();
             if (!QDir().mkpath(QFileInfo(dir).path())) return {QStringLiteral("couldn't make %1").arg(QFileInfo(dir).path()), {}};
-            const Git add = git(root, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("--detach"),
-                                       QStringLiteral("--quiet"), dir, made}, 300000);
+            const Git add = git(root,
+                                worktree::safeHookArgs(root, dir) +
+                                    QStringList{QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("--detach"),
+                                                QStringLiteral("--quiet"), dir, made},
+                                300000);
             if (!add.ok) return {QStringLiteral("git worktree add failed: %1").arg(add.err.trimmed().left(500)), {}};
             return {{}, made};
         },
