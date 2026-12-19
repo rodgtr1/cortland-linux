@@ -338,6 +338,8 @@ QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSess
                 sandbox[QStringLiteral("confine")] = QVariantMap{
                     {QStringLiteral("root"), meta.value(QStringLiteral("sandboxRoot")).toString()},
                     {QStringLiteral("gitCommonDir"), meta.value(QStringLiteral("sandboxGitCommonDir")).toString()},
+                    {QStringLiteral("gitConfigProtected"),
+                     meta.value(QStringLiteral("sandboxGitConfigProtected")).toBool()},
                 };
             }
         } else {

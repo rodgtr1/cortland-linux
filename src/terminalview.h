@@ -231,6 +231,14 @@ public:
     QVariantMap sandboxConfine() const { return m_sandboxConfine; }
     void setSandboxConfine(const QVariantMap& confine) { if (!m_started) m_sandboxConfine = confine; }
     // bwrap's arguments once a sandboxed pane has started (pane_sandbox_info).
+    // Its repository's git config was mounted read-only when it started, so
+    // git may run on the workspace out here. As of the start, also after
+    // reattaching (from the session's metadata): never worked out again from
+    // what the sandbox has since put there.
+    bool sandboxGitConfigProtected() const { return m_sandboxed && m_sandboxGitConfigProtected; }
+    // Where Cortland may run git for this pane by itself: its folder, or a
+    // sandboxed pane's workspace if its git config is protected, else empty.
+    QString gitDirectory() const;
     QStringList sandboxArgs() const { return m_sandboxed ? m_sandboxArgs : QStringList(); }
     // What a check run for this pane's agent is sandboxed with: the pane's own
     // arguments or, for one reattached to, the same sandbox built again.
@@ -517,6 +525,7 @@ private:
     bool m_sandboxAllowNetwork = true;
     QString m_sandboxRoot;
     QString m_sandboxGitCommonDir;
+    bool m_sandboxGitConfigProtected = false;
     QVariantMap m_sandboxConfine;
     QStringList m_sandboxExtraRw;
     QStringList m_sandboxExtraRo;

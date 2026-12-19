@@ -148,14 +148,16 @@ QString trimmedOr(const QString& s, const QString& fallback) {
 
 } // namespace
 
-QString sandboxWorkspaceHolding(const QString& root, const QStringList& sandboxRoots) {
+QString sandboxWorkspaceHolding(const QString& root, const SandboxRoots& sandboxRoots) {
     if (root.isEmpty()) return {};
     auto canonical = [](const QString& path) {
         const QString c = QFileInfo(path).canonicalFilePath();
         return QDir::cleanPath(c.isEmpty() ? path : c);
     };
     const QString r = canonical(root);
-    for (const QString& s : sandboxRoots) {
+    for (const QString& s : sandboxRoots.unprotected)
+        if (!s.isEmpty() && canonical(s) == r) return r;
+    for (const QString& s : sandboxRoots.all) {
         if (s.isEmpty()) continue;
         const QString w = canonical(s);
         if (w != r && r.startsWith(w.endsWith('/') ? w : w + '/')) return w;
@@ -594,7 +596,7 @@ void WorktreeModel::refresh(const QString& directory) {
     }
 #endif
     const QString dir = m_directory;
-    const QStringList sandboxRoots = m_sandboxRoots ? m_sandboxRoots() : QStringList();
+    const worktree::SandboxRoots sandboxRoots = m_sandboxRoots ? m_sandboxRoots() : worktree::SandboxRoots();
     const int generation = ++m_refreshGeneration;
     struct Listing {
         QString root;

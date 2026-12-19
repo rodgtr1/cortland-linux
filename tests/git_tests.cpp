@@ -1598,6 +1598,24 @@ private slots:
         QCOMPARE(worktree::sandboxWorkspaceHolding(nested, sandboxRoots), outer.path);
         QVERIFY(worktree::sandboxWorkspaceHolding(outer.path, sandboxRoots).isEmpty());
         QVERIFY(worktree::sandboxWorkspaceHolding(outer.path + "-sibling", sandboxRoots).isEmpty());
+        // A workspace whose own git config the sandbox could write (it became
+        // a repository after the pane started) is refused itself.
+        const worktree::SandboxRoots unprotected({nested}, {nested});
+        QCOMPARE(worktree::sandboxWorkspaceHolding(nested, unprotected), nested);
+        GitPanelModel late;
+        late.setSandboxRoots([&] { return unprotected; });
+        late.setPanelVisible(true);
+        late.setDirectory(nested);
+        QTRY_VERIFY_WITH_TIMEOUT(!late.refusal().isEmpty(), 5000);
+        late.refresh();
+        late.onPromptReturned(nested);
+        WorktreeModel lateWorktrees;
+        lateWorktrees.setSandboxRoots([&] { return unprotected; });
+        lateWorktrees.refresh(nested);
+        QTest::qWait(500);
+        QCOMPARE(late.repositoryRoot(), QString());
+        QVERIFY(lateWorktrees.worktrees().isEmpty());
+        ranNothing("a workspace whose git config the sandbox can write");
 
         // Shown when no sandbox holds it: the panel model follows it there
         // (a person's own nested clone), as before.
