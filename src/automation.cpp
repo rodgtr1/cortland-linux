@@ -2346,6 +2346,17 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
         pinnedRepo = validatedDirectory(r.value("worktree_repo").toString());
         if (pinnedRepo.isEmpty()) return c->reply(fail("Invalid arguments for command: pane_split"));
     }
+    // Beside a sandboxed pane, whoever asks: never in the folder it's in,
+    // which its agent chooses (a repository of its own, with hooks git would
+    // run out here), but in its workspace, and only where the sandbox
+    // couldn't write the git config.
+    QString sandboxRepo = worktreeRepo;
+    if (r.contains("worktree") && worktreeRepo.isEmpty() && pinnedRepo.isEmpty() && source->sandboxed()) {
+        if (!gitConfigProtected(source))
+            return c->reply(fail("A worktree can be opened beside a sandboxed pane only if that pane was started in a "
+                                 "git repository"));
+        sandboxRepo = source->sandboxRoot();
+    }
     const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
     const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
     const bool focus = r.value("focus").toBool(true);
@@ -2353,15 +2364,17 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     if (r.contains("worktree")) {
         // The repository is the one pinned, else the source pane's, else the
         // request's cwd, else ours; the worktree path overrides cwd.
-        const QString repoDir = !worktreeRepo.isEmpty() ? worktreeRepo
+        const QString repoDir = !sandboxRepo.isEmpty() ? sandboxRepo
                               : !pinnedRepo.isEmpty()  ? pinnedRepo
                               : !sourceDir.isEmpty()   ? sourceDir
                               : !cwd.isEmpty()         ? cwd
                                                        : QDir::currentPath();
         const bool confine = !worktreeRepo.isEmpty();
+        const worktree::Source trust =
+            sandboxRepo.isEmpty() ? worktree::Source::Trusted : worktree::Source::SandboxWritable;
         QPointer<IpcConnection> conn(c);
         inBackground(this,
-                     [branch, repoDir, confine]() -> worktree::Result<QString> {
+                     [branch, repoDir, confine, trust]() -> worktree::Result<QString> {
                          // From a sandbox, the worktree must be the one Cortland makes for the
                          // branch, beside the repository: `git worktree list` reads entries the
                          // sandbox can write, so a reused path is only trusted when it's that one.
@@ -2371,7 +2384,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                              if (root.isEmpty()) return worktree::Result<QString>::fail("Not a git repository");
                              expected = worktree::pathForBranch(branch, root);
                          }
-                         worktree::Result<QString> res = worktree::ensure(branch, repoDir);
+                         worktree::Result<QString> res = worktree::ensure(branch, repoDir, trust);
                          if (confine && res.value) {
                              const QString got = QFileInfo(*res.value).canonicalFilePath();
                              if (got.isEmpty() || got != QFileInfo(expected).canonicalFilePath())
@@ -3090,6 +3103,14 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             if (dir.isEmpty()) return invalid();
         } else if (TerminalView* v = restricted ? sandboxed : pane(m_currentPaneId)) {
             dir = v->workingDirectory();
+            // The focused pane's: a sandboxed one's workspace, not the folder
+            // its agent is in (see splitRequest).
+            if (!restricted && v->sandboxed()) {
+                if (!gitConfigProtected(v))
+                    return c->reply(fail("The focused pane is sandboxed and wasn't started in a git repository: name "
+                                         "one with --cwd"));
+                dir = v->sandboxRoot();
+            }
         }
         if (restricted) {
             // Only its own repository's worktrees, and only where the sandbox

@@ -9276,6 +9276,144 @@ private slots:
         QVERIFY(!QFileInfo::exists(ran));
     }
 
+    // Beside a sandboxed pane, the window makes a worktree in that pane's
+    // workspace, not in the repository its agent made in a folder and moved
+    // to. The same for `worktree` commands on the focused pane.
+    void worktreeBesideASandboxedPaneUsesItsWorkspace() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QByteArray oldHome = qgetenv("HOME");
+        QVERIFY(QDir().mkpath(base + "/home"));
+        qputenv("HOME", (base + "/home").toLocal8Bit());
+        // Stands in for bwrap: the pane's arguments are the real ones.
+        write(base + "/bwrap", "#!/bin/sh\nexec sleep 120\n");
+        QFile::setPermissions(base + "/bwrap", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        Sandbox::setBwrapPathOverride(base + "/bwrap");
+        auto restore = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            Sandbox::setBwrapPathOverride({});
+        });
+        auto git = [&](const QString& in, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(in);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        const QString repo = base + "/proj", evil = repo + "/sub", plain = base + "/plain", ran = base + "/hook-ran";
+        for (const QString& r : {repo, evil, plain}) QVERIFY(QDir().mkpath(r));
+        QVERIFY(git(repo, {"init", "-q", "-b", "main"}));
+        QVERIFY(git(repo, {"commit", "-q", "--allow-empty", "-m", "init"}));
+
+        Automation automation;
+        TestTerminalView boxed, loose;  // loose: its workspace wasn't a repository
+        auto start = [&](TestTerminalView& v, const QString& id, const QString& root, const QString& at) {
+            v.classBegin();
+            v.setPaneId(id);
+            v.setSize(QSizeF(800, 500));
+            v.setProperty("shellProgram", QStringLiteral("/bin/sh"));
+            v.setProperty("shellIntegration", false);
+            v.setSandboxed(true);
+            v.setSandboxConfine({{"root", root}});
+            v.setWorkingDirectory(at);
+            v.componentComplete();
+            automation.registerPane(&v);
+        };
+        start(boxed, "44444444-4444-4444-8444-444444444411", repo, evil);
+        start(loose, "44444444-4444-4444-8444-444444444412", plain, plain);
+        QTRY_COMPARE_WITH_TIMEOUT(boxed.sandboxRoot(), repo, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(loose.sandboxRoot(), plain, 10000);
+        // Planted once the panes run.
+        for (const QString& r : {evil, plain}) {
+            QVERIFY(git(r, {"init", "-q", "-b", "main"}));
+            QVERIFY(git(r, {"commit", "-q", "--allow-empty", "-m", "init"}));
+            write(r + "/.git/hooks/post-checkout", "#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n");
+            QFile::setPermissions(r + "/.git/hooks/post-checkout", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+        QCOMPARE(boxed.workingDirectory(), evil);
+
+        QSignalSpy split(&automation, &Automation::splitRequested);
+        QList<QJsonObject> replies;
+        auto ask = [&](const QJsonObject& r) {
+            auto* c = new IpcConnection([&](const QJsonObject& o) { replies << o; }, &automation);
+            automation.handle(c, QJsonDocument(r).toJson(QJsonDocument::Compact));
+        };
+        ask({{"action", "pane_split"}, {"pane_id", boxed.paneId()}, {"direction", "down"}, {"worktree", "beside"}});
+        QTRY_COMPARE_WITH_TIMEOUT(split.size(), 1, 15000);
+        QCOMPARE(split.first().at(3).toString(), worktree::pathForBranch("beside", repo));
+        ask({{"action", "pane_split"}, {"pane_id", loose.paneId()}, {"direction", "down"}, {"worktree", "refused"}});
+        QTRY_COMPARE(replies.size(), 1);
+        QVERIFY(replies.last().value("error").toString().contains("beside a sandboxed pane"));
+        QVERIFY(!QFileInfo::exists(worktree::pathForBranch("refused", plain)));
+        QVERIFY(!QFileInfo::exists(evil + ".worktrees"));
+        QVERIFY(!QFileInfo::exists(ran));
+
+        automation.setProperty("currentPaneId", boxed.paneId());
+        ask({{"action", "worktree_list"}});
+        QTRY_COMPARE_WITH_TIMEOUT(replies.size(), 2, 10000);
+        QCOMPARE(replies.last().value("result").toObject().value("worktrees").toArray().first().toObject()
+                     .value("path").toString(), repo);
+        automation.setProperty("currentPaneId", loose.paneId());
+        ask({{"action", "worktree_prune"}});
+        QTRY_COMPARE_WITH_TIMEOUT(replies.size(), 3, 10000);
+        QVERIFY(replies.last().value("error").toString().contains("--cwd"));
+    }
+
+    // A worktree of a repository whose files a sandboxed agent can write: no
+    // hook runs, not even from a hooks folder in the checkout, and
+    // .worktreeinclude neither copies what a link leads to nor writes
+    // through one the branch has.
+    void worktreeFromASandboxWritableCheckout() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString base = QFileInfo(dir.path()).canonicalFilePath(), repo = base + "/proj", ran = base + "/hook-ran";
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(base + "/outside"));
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        write(repo + "/.gitignore", ".env\nleak\nd/x\nconf/ok\n");
+        write(repo + "/.worktreeinclude", ".env\nleak\nd/x\nconf/ok\n");
+        write(repo + "/.githooks/post-checkout", "#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n");
+        QFile::setPermissions(repo + "/.githooks/post-checkout", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        // The branch has d as a link out; the checkout has a folder there.
+        QVERIFY(QFile::link(base + "/outside", repo + "/d"));
+        QVERIFY(git({"add", "-A"}));
+        QVERIFY(git({"commit", "-qm", "init"}));
+        QVERIFY(git({"config", "core.hooksPath", ".githooks"}));
+        QVERIFY(QFile::remove(repo + "/d"));
+        write(repo + "/d/x", "planted\n");
+        write(repo + "/.env", "A=1\n");
+        write(repo + "/conf/ok", "fine\n");
+        write(base + "/secret", "key\n");
+        QVERIFY(QFile::link(base + "/secret", repo + "/leak"));
+
+        const auto made = worktree::ensure("boxed", repo, worktree::Source::SandboxWritable);
+        QVERIFY2(made.value.has_value(), qPrintable(made.error));
+        QVERIFY(!QFileInfo::exists(ran));
+        QCOMPARE(slurp(*made.value + "/.env"), QByteArray("A=1\n"));
+        QCOMPARE(slurp(*made.value + "/conf/ok"), QByteArray("fine\n"));
+        QVERIFY(!QFileInfo::exists(*made.value + "/leak"));
+        QVERIFY(!QFileInfo::exists(base + "/outside/x"));
+
+        // A person's own checkout: hooks run and links are followed, as before.
+        const auto own = worktree::ensure("own", repo);
+        QVERIFY2(own.value.has_value(), qPrintable(own.error));
+        QVERIFY(QFileInfo::exists(ran));
+        QCOMPARE(slurp(*own.value + "/leak"), QByteArray("key\n"));
+    }
+
     // The window's pane_split agrees with cortlandd on what holds a name: a
     // pane whose process has exited (still on screen) doesn't, so a new pane
     // takes its name over and it's cleared there; the pane a request

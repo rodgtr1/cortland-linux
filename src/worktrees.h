@@ -52,8 +52,12 @@ QString pathForBranch(const QString& branch, const QString& repoRoot);
 
 Result<QList<Info>> list(const QString& directory);
 // The worktree for `branch`, created (with the branch, if it doesn't exist)
-// when there isn't one yet.
-Result<QString> ensure(const QString& branch, const QString& directory);
+// when there isn't one yet. SandboxWritable: a sandboxed agent can write the
+// files at `directory`, and git and the copying here run outside its sandbox.
+// So no hook runs (core.hooksPath may name a folder of the checkout), and a
+// link .worktreeinclude names isn't followed (it may lead to ~/.ssh).
+enum class Source { Trusted, SandboxWritable };
+Result<QString> ensure(const QString& branch, const QString& directory, Source source = Source::Trusted);
 Result<QString> remove(const QString& branch, const QString& directory, bool force);
 Result<QString> prune(const QString& directory);
 // Merges `branch` into the primary checkout, which must be clean; a failed
