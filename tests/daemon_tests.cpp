@@ -17324,6 +17324,100 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(list().value(QStringLiteral("error")).toString().contains(QStringLiteral("--cwd")), 5000);
     }
 
+    // Queue worktrees hold branches an agent can write. When core.hooksPath
+    // names a folder inside the checkout (such as .githooks), rebasing the
+    // worker's worktree outside the sandbox (queue_update_base) must not run
+    // hooks from it; .git/hooks and an absolute hooksPath outside the checkout
+    // still run. And .worktreeinclude on a queue worktree must not write
+    // through a symlink directory committed on the worker's branch.
+    void queueWorktreeRunsNoPlantedHook() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 1\nreview = \"off\"\n"));
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+
+        // 1. Worker commits .githooks/{pre-rebase,post-rewrite} in its worktree,
+        //    and the repo uses core.hooksPath = .githooks.
+        const QString id = QStringLiteral("qhook");
+        q.add(id);
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(id).isEmpty(), 15000);
+        queue::Item it = *queue::loadItem(q.qdir, id);
+        if (!QFileInfo(it.worktree).isDir()) q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), it.worktree, it.branch});
+
+        const QString ranPre = q.rig.dir.filePath(QStringLiteral("ran-pre-rebase"));
+        const QString ranRewrite = q.rig.dir.filePath(QStringLiteral("ran-post-rewrite"));
+        const QString wtHooks = it.worktree + QStringLiteral("/.githooks");
+        QVERIFY(QDir().mkpath(wtHooks));
+        auto writeHook = [](const QString& path, const QString& marker) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\ntouch '" + marker.toUtf8() + "'\n");
+            f.close();
+            QVERIFY(QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        };
+        writeHook(wtHooks + QStringLiteral("/pre-rebase"), ranPre);
+        writeHook(wtHooks + QStringLiteral("/post-rewrite"), ranRewrite);
+        q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("add"), QStringLiteral("-A")});
+        q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("plant hooks")});
+        const QString head = sha(it.branch);
+        it.state = queue::State::Review;
+        it.checks = QStringLiteral("pass");
+        QVERIFY(queue::saveItem(q.qdir, it));
+
+        // Main moves forward; core.hooksPath points at tracked .githooks.
+        q.rig.git({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"), QStringLiteral("main moves")});
+        q.rig.git({QStringLiteral("config"), QStringLiteral("core.hooksPath"), QStringLiteral(".githooks")});
+        const QJsonObject updated = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_update_base")},
+                                               {QStringLiteral("id"), id},
+                                               {QStringLiteral("cwd"), q.root},
+                                               {QStringLiteral("expect_head"), head},
+                                               {QStringLiteral("expect_onto"), sha(QStringLiteral("main"))}});
+        QVERIFY2(updated.value(QStringLiteral("ok")).toBool(), qPrintable(updated.value(QStringLiteral("error")).toString()));
+        QVERIFY2(!QFileInfo::exists(ranPre), "planted .githooks/pre-rebase ran outside the sandbox");
+        QVERIFY2(!QFileInfo::exists(ranRewrite), "planted .githooks/post-rewrite ran outside the sandbox");
+
+        // 2. Person's own absolute core.hooksPath outside the checkout still runs.
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state == queue::State::Review, 15000);
+        const QString extDir = q.rig.dir.filePath(QStringLiteral("person-hooks"));
+        const QString ranExt = q.rig.dir.filePath(QStringLiteral("ran-ext"));
+        QVERIFY(QDir().mkpath(extDir));
+        writeHook(extDir + QStringLiteral("/pre-rebase"), ranExt);
+        q.rig.git({QStringLiteral("config"), QStringLiteral("core.hooksPath"), extDir});
+        q.rig.git({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"), QStringLiteral("main moves 2")});
+        const QString head2 = sha(it.branch);
+        const QJsonObject updated2 = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_update_base")},
+                                                {QStringLiteral("id"), id},
+                                                {QStringLiteral("cwd"), q.root},
+                                                {QStringLiteral("expect_head"), head2},
+                                                {QStringLiteral("expect_onto"), sha(QStringLiteral("main"))}});
+        QVERIFY2(updated2.value(QStringLiteral("ok")).toBool(), qPrintable(updated2.value(QStringLiteral("error")).toString()));
+        QVERIFY2(QFileInfo::exists(ranExt), "person's own external core.hooksPath should still run");
+
+        // 3. Queue worktree creation (.worktreeinclude) must not write through
+        //    a symlink directory committed on the worker's branch.
+        const QString outside = q.rig.dir.filePath(QStringLiteral("outside"));
+        QVERIFY(QDir().mkpath(outside));
+        q.rig.git({QStringLiteral("config"), QStringLiteral("--unset"), QStringLiteral("core.hooksPath")});
+        q.rig.write(QStringLiteral("repo/.gitignore"), "d/x\n");
+        q.rig.write(QStringLiteral("repo/.worktreeinclude"), "d/x\n");
+        q.rig.write(QStringLiteral("repo/d/x"), "secret\n");
+        QVERIFY(QFile::link(outside, it.worktree + QStringLiteral("/d")));
+        q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("add"), QStringLiteral("d")});
+        q.rig.git({QStringLiteral("-C"), it.worktree, QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("plant symlink dir")});
+        q.rig.git({QStringLiteral("worktree"), QStringLiteral("remove"), QStringLiteral("--force"), it.worktree});
+        // Recreate via queue_stack_diff (worktree::ensure on the queue branch).
+        it.state = queue::State::Done;
+        it.acceptedCommit = sha(it.branch);
+        QVERIFY(queue::saveItem(q.qdir, it));
+        const QJsonObject diff = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stack_diff")},
+                                            {QStringLiteral("id"), id},
+                                            {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(diff.value(QStringLiteral("ok")).toBool(), qPrintable(diff.value(QStringLiteral("error")).toString()));
+        QVERIFY2(!QFileInfo::exists(outside + QStringLiteral("/x")),
+                 ".worktreeinclude wrote through a symlink directory on a queue branch");
+    }
+
     // A sandboxed pane's agy spawn in a worktree: cortlandd runs no git for
     // it (the sandbox's checks refuse: the workspace wasn't a repository when
     // it started, so the sandbox could have written its git config and hooks)

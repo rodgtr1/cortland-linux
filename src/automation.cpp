@@ -2370,8 +2370,9 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                               : !cwd.isEmpty()         ? cwd
                                                        : QDir::currentPath();
         const bool confine = !worktreeRepo.isEmpty();
-        const worktree::Source trust =
-            sandboxRepo.isEmpty() ? worktree::Source::Trusted : worktree::Source::SandboxWritable;
+        const worktree::Source trust = !sandboxRepo.isEmpty() ? worktree::Source::SandboxWritable
+                                     : !pinnedRepo.isEmpty()  ? worktree::Source::UntrustedBranch
+                                                              : worktree::Source::Trusted;
         QPointer<IpcConnection> conn(c);
         inBackground(this,
                      [branch, repoDir, confine, trust]() -> worktree::Result<QString> {
@@ -2462,7 +2463,9 @@ void Automation::newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const
         emit splitRequested(id, QString(), "row", dir, argv, false, options);
     };
     if (!r.contains("worktree")) return open(cwd);
-    inBackground(this, [branch, cwd]() { return worktree::ensure(branch, cwd); },
+    const worktree::Source trust =
+        r.contains("worktree_repo") ? worktree::Source::UntrustedBranch : worktree::Source::Trusted;
+    inBackground(this, [branch, cwd, trust]() { return worktree::ensure(branch, cwd, trust); },
                  [conn, open](const worktree::Result<QString>& res) {
                      if (!conn) return;
                      if (!res.value) return conn->reply(fail(res.error));

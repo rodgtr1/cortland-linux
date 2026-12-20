@@ -2122,13 +2122,19 @@ void VerifyModel::finishCommand(const QString& root, int index, State state, int
 
 namespace {
 // No changes in `dir`, untracked files included (files git ignores, such as
-// build output, don't count). False when git can't say. fsmonitor is off: a
-// hook in a checkout's config never runs from here.
+// build output, don't count). False when git can't say. fsmonitor and optional
+// index locks are off, and nested repositories are not recursed into: no hook
+// or clean filter in a checkout runs from here.
 bool cleanCheckout(const QString& dir) {
     QProcess p;
     p.setWorkingDirectory(dir);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+    env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
+    p.setProcessEnvironment(env);
     p.start(QStringLiteral("git"), {QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"), QStringLiteral("status"),
-                                    QStringLiteral("--porcelain"), QStringLiteral("--untracked-files=normal")});
+                                    QStringLiteral("--porcelain"), QStringLiteral("--untracked-files=normal"),
+                                    QStringLiteral("--ignore-submodules=dirty")});
     if (!p.waitForFinished(60000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return false;
     return p.readAllStandardOutput().trimmed().isEmpty();
 }

@@ -9412,6 +9412,30 @@ private slots:
         QVERIFY2(own.value.has_value(), qPrintable(own.error));
         QVERIFY(QFileInfo::exists(ran));
         QCOMPARE(slurp(*own.value + "/leak"), QByteArray("key\n"));
+
+        // UntrustedBranch (queue worktrees): skips relative / in-checkout
+        // hooksPath and symlink targets on the branch, while keeping .git/hooks
+        // and an external absolute core.hooksPath working.
+        QVERIFY(QFile::remove(ran));
+        QVERIFY(QFile::remove(base + "/outside/x"));
+        const auto qRel = worktree::ensure("q-rel", repo, worktree::Source::UntrustedBranch);
+        QVERIFY2(qRel.value.has_value(), qPrintable(qRel.error));
+        QVERIFY(!QFileInfo::exists(ran));
+        QVERIFY(!QFileInfo::exists(base + "/outside/x"));
+        QVERIFY(git({"config", "core.hooksPath", repo + "/.githooks"}));
+        QCOMPARE(worktree::safeHookArgs(repo), QStringList({"-c", "core.hooksPath=/dev/null"}));
+        const QString extHooks = base + "/ext-hooks";
+        const QString extRan = base + "/ext-ran";
+        QVERIFY(QDir().mkpath(extHooks));
+        write(extHooks + "/post-checkout", "#!/bin/sh\ntouch '" + extRan.toUtf8() + "'\n");
+        QFile::setPermissions(extHooks + "/post-checkout", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QVERIFY(git({"config", "core.hooksPath", extHooks}));
+        QCOMPARE(worktree::safeHookArgs(repo), QStringList{});
+        const auto qExt = worktree::ensure("q-ext", repo, worktree::Source::UntrustedBranch);
+        QVERIFY2(qExt.value.has_value(), qPrintable(qExt.error));
+        QVERIFY(QFileInfo::exists(extRan));
+        QVERIFY(git({"config", "--unset", "core.hooksPath"}));
+        QCOMPARE(worktree::safeHookArgs(repo), QStringList{});
     }
 
     // The window's pane_split agrees with cortlandd on what holds a name: a

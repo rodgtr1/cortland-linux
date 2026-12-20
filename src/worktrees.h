@@ -52,12 +52,25 @@ QString pathForBranch(const QString& branch, const QString& repoRoot);
 
 Result<QList<Info>> list(const QString& directory);
 // The worktree for `branch`, created (with the branch, if it doesn't exist)
-// when there isn't one yet. SandboxWritable: a sandboxed agent can write the
-// files at `directory`, and git and the copying here run outside its sandbox.
-// So no hook runs (core.hooksPath may name a folder of the checkout), and a
-// link .worktreeinclude names isn't followed (it may lead to ~/.ssh).
-enum class Source { Trusted, SandboxWritable };
+// when there isn't one yet.
+// - Trusted: the person's own checkout and branch; hooks and links work as git
+//   and .worktreeinclude normally do.
+// - UntrustedBranch: the repository at `directory` is the person's own, but the
+//   branch or worktree may hold content a sandboxed agent wrote (the queue's
+//   worktrees). Hooks from inside the checkout or worktrees are skipped
+//   (.git/hooks and an absolute core.hooksPath outside the checkout still run),
+//   and .worktreeinclude never writes through a link the branch has.
+// - SandboxWritable: a sandboxed agent can write the files at `directory`, and
+//   git and the copying here run outside its sandbox. No hook runs at all, and
+//   no link .worktreeinclude names is followed (it may lead to ~/.ssh).
+enum class Source { Trusted, UntrustedBranch, SandboxWritable };
 Result<QString> ensure(const QString& branch, const QString& directory, Source source = Source::Trusted);
+// Extra git arguments (`-c core.hooksPath=/dev/null`, or empty) for running
+// hook-executing git commands (rebase, worktree add) on a branch or worktree an
+// agent can write: keeps .git/hooks and an absolute core.hooksPath outside the
+// checkout and its worktrees working, and disables any hooksPath that resolves
+// into content an agent can write.
+QStringList safeHookArgs(const QString& repoRoot, const QString& worktreePath = {});
 Result<QString> remove(const QString& branch, const QString& directory, bool force);
 Result<QString> prune(const QString& directory);
 // Merges `branch` into the primary checkout, which must be clean; a failed

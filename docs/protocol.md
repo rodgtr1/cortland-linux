@@ -551,7 +551,11 @@ Behavior:
   5. Copy the files that `.worktreeinclude` lists. A file is copied only if it
      is both included and gitignored ([app policy], best-effort).
      Linux: from or beside a sandboxed pane, git hooks don't run in step 4
-     and symbolic links are not copied or followed in step 5.
+     and symbolic links are not copied or followed in step 5; for a queue
+     worktree (`worktree_repo`), hooks from a relative or in-checkout
+     `core.hooksPath` don't run (`.git/hooks` and an absolute `core.hooksPath`
+     outside the checkout still do), and step 5 never writes through a
+     symbolic link in the checked-out branch.
   6. Split with `cwd` set to the worktree path.
 - `command` launch (§8.2): the new pane runs
   `$SHELL -i -c '<workerLaunchScript>' -<shellname> <argv...>`, where

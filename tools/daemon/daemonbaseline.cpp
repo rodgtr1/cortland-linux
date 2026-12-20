@@ -12,6 +12,7 @@
 #include "queue.h"
 #include "taskboard.h"
 #include "verify.h"
+#include "worktrees.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -121,8 +122,10 @@ bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, 
             if (!QDir().mkpath(QFileInfo(dir).path())) return QStringLiteral("couldn't make %1").arg(QFileInfo(dir).path());
             const Git c = git(root, {QStringLiteral("cat-file"), QStringLiteral("-e"), baseCommit + QStringLiteral("^{commit}")});
             if (!c.ok) return QStringLiteral("the pinned base commit %1 isn't in the repository").arg(baseCommit.left(12));
-            const Git g = git(root, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("--detach"),
-                                     QStringLiteral("--quiet"), dir, baseCommit},
+            const Git g = git(root,
+                              worktree::safeHookArgs(root, dir) +
+                                  QStringList{QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("--detach"),
+                                              QStringLiteral("--quiet"), dir, baseCommit},
                               300000);
             if (!g.ok) return QStringLiteral("git worktree add failed: %1").arg(g.err.trimmed().left(500));
             return {};
