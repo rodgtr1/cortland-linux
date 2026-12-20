@@ -388,7 +388,16 @@ void TerminalView::setSandboxAllowNetwork(bool on) {
 
 QVariantMap TerminalView::sandboxScope() const {
     if (!m_sandboxed || !m_started) return {};
-    return {{QStringLiteral("root"), m_sandboxRoot}, {QStringLiteral("gitCommonDir"), m_sandboxGitCommonDir}};
+    return {{QStringLiteral("root"), m_sandboxRoot},
+            {QStringLiteral("gitCommonDir"), m_sandboxGitCommonDir},
+            // For this session attached again; a pane started with this scope
+            // works out its own.
+            {QStringLiteral("gitConfigProtected"), m_sandboxGitConfigProtected}};
+}
+
+QString TerminalView::gitDirectory() const {
+    if (!m_sandboxed) return workingDirectory();
+    return m_sandboxGitConfigProtected ? m_sandboxRoot : QString();
 }
 
 bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList& env, QString& dir) {
@@ -721,6 +730,7 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {
         m_sandboxRoot = m_sandboxConfine.value(QStringLiteral("root")).toString();
         m_sandboxGitCommonDir = m_sandboxConfine.value(QStringLiteral("gitCommonDir")).toString();
+        m_sandboxGitConfigProtected = m_sandboxConfine.value(QStringLiteral("gitConfigProtected")).toBool();
         rebuildSandboxArgs();
         emit sandboxedChanged();
     }
@@ -928,6 +938,7 @@ void TerminalView::start() {
         m_scopedToSelf = launch.scopedToSelf;
         m_sandboxRoot = launch.sandboxRoot;
         m_sandboxGitCommonDir = launch.sandboxGitCommonDir;
+        m_sandboxGitConfigProtected = launch.sandboxGitConfigProtected;
         m_claudeStateCopy = launch.claudeStateCopy;
         emit sandboxedChanged();
         if (!launch.notice.isEmpty()) setNotice(launch.notice);

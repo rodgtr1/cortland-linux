@@ -70,7 +70,6 @@
 #include "palette.h"
 #include "queuemodel.h"
 #include "markdowntext.h"
-#include "panelaunch.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
 #include "sessionstore.h"
@@ -774,12 +773,6 @@ int main(int argc, char* argv[]) {
                 if (!view->paneName().isEmpty()) meta[QStringLiteral("name")] = view->paneName();
                 if (!view->title().isEmpty()) meta[QStringLiteral("title")] = view->title();
                 if (!view->repoRoot().isEmpty()) meta[QStringLiteral("repoRoot")] = view->repoRoot();
-                if (view->sandboxed()) {
-                    const QVariantMap scope = view->sandboxScope();
-                    meta[QStringLiteral("sandboxGitConfigProtected")] = panelaunch::isGitConfigProtected(
-                        scope.value(QStringLiteral("root")).toString(),
-                        scope.value(QStringLiteral("gitCommonDir")).toString(), view->sandboxArgs());
-                }
                 daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("pane_meta")},
                                                 {QStringLiteral("sessionId"), view->daemonSessionId()},
                                                 {QStringLiteral("paneId"), view->paneId()},
@@ -835,14 +828,15 @@ int main(int argc, char* argv[]) {
                                  // Reopened during a turn: go on with it.
                                  if (QJsonObject turn = view->attachedTurn(); !turn.isEmpty() && !automation.checksElsewhere(id)) {
                                      turn[QStringLiteral("state")] = int(state);
-                                     turn[QStringLiteral("directory")] = view->workingDirectory();
+                                     turn[QStringLiteral("directory")] = view->gitDirectory();
                                      turnCoordinator.restorePane(id, turn);
                                      return;
                                  }
                                  const QDateTime at = view->agent()->changedAt();
                                  turnCoordinator.agentStateChanged(id, turns::AgentState(int(state)),
                                                                    view->agent()->hookAuthoritative(),
-                                                                   view->workingDirectory(),
+                                                                   // Its snapshots run git out here.
+                                                                   view->gitDirectory(),
                                                                    automation.turnBeganElsewhere(id, at) ? at : QDateTime());
                              });
             QObject::connect(view, &QObject::destroyed, &turnCoordinator,
@@ -1090,9 +1084,12 @@ int main(int argc, char* argv[]) {
     // A repository nested in a workspace a sandboxed pane can write is never
     // shown there, nor is git run in it: its config is the sandbox's.
     const auto sandboxRoots = [&automation] {
-        QStringList out;
-        for (TerminalView* v : automation.panes())
-            if (v && !v->sandboxRoot().isEmpty()) out << v->sandboxRoot();
+        worktree::SandboxRoots out;
+        for (TerminalView* v : automation.panes()) {
+            if (!v || v->sandboxRoot().isEmpty()) continue;
+            out.all << v->sandboxRoot();
+            if (!v->sandboxGitConfigProtected()) out.unprotected << v->sandboxRoot();
+        }
         return out;
     };
     gitModel.setSandboxRoots(sandboxRoots);

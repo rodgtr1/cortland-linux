@@ -1,6 +1,5 @@
 #include "gitpanelmodel.h"
 #include "workspacebackend.h"
-#include "worktrees.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -244,7 +243,7 @@ void GitPanelModel::onPromptReturned(const QString& directory) {
 }
 
 QString GitPanelModel::sandboxWorkspaceHolding(const QString& root) const {
-    return worktree::sandboxWorkspaceHolding(root, m_sandboxRoots ? m_sandboxRoots() : QStringList());
+    return worktree::sandboxWorkspaceHolding(root, m_sandboxRoots ? m_sandboxRoots() : worktree::SandboxRoots());
 }
 
 void GitPanelModel::rootResolved(const QString& directory, const QString& resolved) {
@@ -252,9 +251,13 @@ void GitPanelModel::rootResolved(const QString& directory, const QString& resolv
     QString root = resolved;
     QString refusal;
     if (const QString workspace = sandboxWorkspaceHolding(root); !workspace.isEmpty()) {
-        refusal = tr("%1 isn't shown: it's a repository inside %2, which a sandboxed pane can write, so its git "
-                     "settings could run programs outside the sandbox.")
-                      .arg(root, workspace);
+        refusal = QFileInfo(root).canonicalFilePath() == workspace
+                      ? tr("%1 isn't shown: a sandboxed pane can write its git settings, which could run programs "
+                           "outside the sandbox.")
+                            .arg(root)
+                      : tr("%1 isn't shown: it's a repository inside %2, which a sandboxed pane can write, so its git "
+                           "settings could run programs outside the sandbox.")
+                            .arg(root, workspace);
         root.clear();
     }
     if (refusal != m_refusal) {

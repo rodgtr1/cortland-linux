@@ -9337,6 +9337,14 @@ private slots:
             QFile::setPermissions(r + "/.git/hooks/post-checkout", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         }
         QCOMPARE(boxed.workingDirectory(), evil);
+        // Cortland's own git (turn snapshots) goes by the same rule, and by
+        // how the pane started, not what's there since.
+        QCOMPARE(boxed.gitDirectory(), repo);
+        QVERIFY(boxed.sandboxGitConfigProtected());
+        QCOMPARE(loose.gitDirectory(), QString());
+        QVERIFY(!loose.sandboxGitConfigProtected());
+        QCOMPARE(boxed.sandboxScope().value("gitConfigProtected"), QVariant(true));
+        QCOMPARE(loose.sandboxScope().value("gitConfigProtected"), QVariant(false));
 
         QSignalSpy split(&automation, &Automation::splitRequested);
         QList<QJsonObject> replies;
@@ -11802,7 +11810,8 @@ private slots:
                           {QStringLiteral("sandbox"), true},
                           {QStringLiteral("sandboxAllowNetwork"), false},
                           {QStringLiteral("sandboxRoot"), QStringLiteral("/work/cortland")},
-                          {QStringLiteral("sandboxGitCommonDir"), QStringLiteral("/work/cortland/.git")}}}});
+                          {QStringLiteral("sandboxGitCommonDir"), QStringLiteral("/work/cortland/.git")},
+                          {QStringLiteral("sandboxGitConfigProtected"), true}}}});
         mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
                             {QStringLiteral("sessionId"), QStringLiteral("s2")},
                             {QStringLiteral("paneId"), QStringLiteral("p2")},
@@ -11823,6 +11832,7 @@ private slots:
         const QVariantMap sandbox = first.value(QStringLiteral("sandbox")).toMap();
         QCOMPARE(sandbox.value(QStringLiteral("sandbox")).toBool(), true);
         QCOMPARE(sandbox.value(QStringLiteral("sandboxNetwork")).toBool(), false);
+        QVERIFY(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("gitConfigProtected")).toBool());
         QCOMPARE(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("root")).toString(),
                  QStringLiteral("/work/cortland"));
         QCOMPARE(listed.at(1).toMap().value(QStringLiteral("label")).toString(), QStringLiteral("src"));

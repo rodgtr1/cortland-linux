@@ -2,6 +2,7 @@
 
 #include "gitservice.h"
 #include "gitwatch.h"
+#include "worktrees.h"
 
 #include <QHash>
 #include <QObject>
@@ -78,7 +79,7 @@ public:
     // The workspaces sandboxed panes can write, asked each time a repository
     // is picked. A repository nested in one is never shown, and no git runs
     // in it (worktree::sandboxWorkspaceHolding).
-    void setSandboxRoots(std::function<QStringList()> roots) { m_sandboxRoots = std::move(roots); }
+    void setSandboxRoots(std::function<worktree::SandboxRoots()> roots) { m_sandboxRoots = std::move(roots); }
     bool panelVisible() const { return m_panelVisible; }
     void setPanelVisible(bool visible);
     bool isStale() const { return m_stale; }
@@ -163,7 +164,7 @@ private:
     git::RepositoryState m_state;
     QString m_error;
     QString m_refusal;
-    std::function<QStringList()> m_sandboxRoots;
+    std::function<worktree::SandboxRoots()> m_sandboxRoots;
     bool m_loading = false;
     QHash<QString, QString> m_operations;  // by root
 

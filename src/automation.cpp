@@ -2234,20 +2234,7 @@ bool Automation::agentDrivesQueueReviewer(const QString& caller, const QString& 
 }
 
 bool Automation::gitConfigProtected(const TerminalView* caller) const {
-    if (!caller || caller->sandboxRoot().isEmpty()) return false;
-    const QVariantMap scope = caller->sandboxScope();
-    const QString root = scope.value("root").toString();
-    const QString common = scope.value("gitCommonDir").toString();
-    const QString config = QFileInfo(root + "/.git").isDir() ? root + "/.git/config"
-                         : !common.isEmpty()                 ? common + "/config"
-                                                             : QString();
-    if (config.isEmpty()) return false;
-    // Mounted read-only into the pane: it existed when the pane started and
-    // nothing inside could have changed it.
-    const QStringList args = caller->sandboxArgs();
-    for (int i = 0; i + 2 < args.size() && args[i] != "--"; ++i)
-        if (args[i] == "--ro-bind" && args[i + 1] == config && args[i + 2] == config) return true;
-    return false;
+    return caller && !caller->sandboxRoot().isEmpty() && caller->sandboxGitConfigProtected();
 }
 
 QString Automation::confinedDirectory(const TerminalView* caller, const QString& requested, const QString& fallback,
