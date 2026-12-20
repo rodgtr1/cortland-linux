@@ -537,7 +537,10 @@ Behavior:
   that is empty or `~`. If neither exists, the new pane starts in `$HOME`.
 - With `worktree`, the server works off the main thread:
   1. The repository directory is the source pane's directory, else the
-     request's `cwd`, else the app process's current directory.
+     request's `cwd`, else the app process's current directory. Linux: beside
+     a sandboxed pane it is that pane's workspace root, never the folder its
+     agent is in. The request fails if the pane's git config wasn't mounted
+     read-only.
   2. Find the repo root. If there is none, fail with
      `"Not a git repository — worktree commands need a directory inside one"`.
   3. Look the branch up in `git worktree list --porcelain`. If a worktree
@@ -547,6 +550,8 @@ Behavior:
      `refs/heads/<branch>` exists, else `git worktree add -b <branch> <path>`.
   5. Copy the files that `.worktreeinclude` lists. A file is copied only if it
      is both included and gitignored ([app policy], best-effort).
+     Linux: from or beside a sandboxed pane, git hooks don't run in step 4
+     and symbolic links are not copied or followed in step 5.
   6. Split with `cwd` set to the worktree path.
 - `command` launch (§8.2): the new pane runs
   `$SHELL -i -c '<workerLaunchScript>' -<shellname> <argv...>`, where
@@ -750,7 +755,9 @@ on the visible screen.** It does not mean "new output only".
 | `cwd` | string | no | If present it must pass validatedDirectory, otherwise the request is invalid. |
 
 The directory is `cwd`, else the active pane's directory, else the app's
-current directory. The server finds the repo root (no repo gives the
+current directory. (Linux: for a sandboxed active pane it is the pane's
+workspace root, and the request fails if its git config wasn't mounted
+read-only. The same goes for `worktree_remove` and `worktree_prune`.) The server finds the repo root (no repo gives the
 "Not a git repository — …" error), runs `git worktree list --porcelain`, and
 parses it. If git fails, the result is an empty list.
 

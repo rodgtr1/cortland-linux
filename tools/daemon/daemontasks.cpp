@@ -1944,6 +1944,19 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
             worktreeRepo = callerSession->sandboxRoot();
         }
     }
+    // Beside a sandboxed pane, whoever asks: never in the folder it's in,
+    // which its agent chooses (a repository of its own, with hooks git would
+    // run out here), but in its workspace, and only where the sandbox
+    // couldn't write the git config.
+    QString sandboxRepo = worktreeRepo;
+    if (r.contains(QStringLiteral("worktree")) && worktreeRepo.isEmpty() && pinnedRepo.isEmpty() &&
+        source->isSandboxed()) {
+        if (source->sandboxRoot().isEmpty() || !source->sandboxGitConfigProtected()) {
+            return failAndRollback(QStringLiteral(
+                "A worktree can be opened beside a sandboxed pane only if that pane was started in a git repository"));
+        }
+        sandboxRepo = source->sandboxRoot();
+    }
 
     const QString sourceDir = (!from.isEmpty() && from != QLatin1String("~")) ? from : QString();
     // A queue worker's (see task_spawn); never from a sandboxed caller, as
@@ -2011,22 +2024,24 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     };
 
     if (r.contains(QStringLiteral("worktree"))) {
-        const QString repoDir = !worktreeRepo.isEmpty() ? worktreeRepo
+        const QString repoDir = !sandboxRepo.isEmpty() ? sandboxRepo
                               : !pinnedRepo.isEmpty()   ? pinnedRepo
                               : !sourceDir.isEmpty()    ? sourceDir
                               : !cwd.isEmpty()          ? cwd
                                                         : QDir::currentPath();
         const bool confine = !worktreeRepo.isEmpty();
+        const worktree::Source trust =
+            sandboxRepo.isEmpty() ? worktree::Source::Trusted : worktree::Source::SandboxWritable;
         inBackground(
             this,
-            [branch, repoDir, confine]() -> worktree::Result<QString> {
+            [branch, repoDir, confine, trust]() -> worktree::Result<QString> {
                 QString expected;
                 if (confine) {
                     const QString root = worktree::repositoryRoot(repoDir);
                     if (root.isEmpty()) return worktree::Result<QString>::fail(QStringLiteral("Not a git repository"));
                     expected = worktree::pathForBranch(branch, root);
                 }
-                worktree::Result<QString> res = worktree::ensure(branch, repoDir);
+                worktree::Result<QString> res = worktree::ensure(branch, repoDir, trust);
                 if (confine && res.value) {
                     const QString got = QFileInfo(*res.value).canonicalFilePath();
                     if (got.isEmpty() || got != QFileInfo(expected).canonicalFilePath()) {
@@ -2069,6 +2084,16 @@ void DaemonServer::handleWorktree(IpcConnection* conn, const QString& action, co
         if (dir.isEmpty()) return invalid();
     } else if (const DaemonSession* s = restricted ? callerSession : findSessionByPaneId(m_focusedPaneId)) {
         dir = s->currentCwd();
+        // The focused pane's: a sandboxed one's workspace, not the folder its
+        // agent is in (see handleSplitOrSpawn).
+        if (!restricted && s->isSandboxed()) {
+            if (s->sandboxRoot().isEmpty() || !s->sandboxGitConfigProtected()) {
+                conn->reply(ipcFail(QStringLiteral(
+                    "The focused pane is sandboxed and wasn't started in a git repository: name one with --cwd")));
+                return;
+            }
+            dir = s->sandboxRoot();
+        }
     }
 
     if (restricted) {

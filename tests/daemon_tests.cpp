@@ -17254,6 +17254,76 @@ private slots:
         DaemonPty::killAllSessions(rig.sock);
     }
 
+    // Without a pinned repository (a person or an unsandboxed agent asks), a
+    // worktree beside a sandboxed pane is made in that pane's workspace, not
+    // the folder its agent moved to, and not at all where the sandbox could
+    // have written the git config. `worktree` commands with no --cwd treat
+    // the focused pane the same way.
+    void worktreeBesideASandboxedPaneRunsNoPlantedHook() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString evil = root + QStringLiteral("/sub");
+        QVERIFY(QDir().mkpath(evil));
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(evil);
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        QVERIFY(git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(git({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"),
+                     QStringLiteral("x")}));
+        const QString ran = rig.dir.filePath(QStringLiteral("hook-ran"));
+        rig.write(QStringLiteral("repo/sub/.git/hooks/post-checkout"), "#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n");
+        QFile::setPermissions(evil + QStringLiteral("/.git/hooks/post-checkout"),
+                              QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        // Two sandboxed panes in that folder: one whose repository's config
+        // was read-only to it, one whose wasn't.
+        DaemonPty ptys[2];
+        QString panes[2];
+        for (int i = 0; i < 2; ++i) {
+            panes[i] = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            ptys[i].setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), panes[i]},
+                                                 {QStringLiteral("cwd"), evil},
+                                                 {QStringLiteral("sandbox"), true},
+                                                 {QStringLiteral("sandboxRoot"), root},
+                                                 {QStringLiteral("sandboxGitConfigProtected"), i == 0}});
+            QVERIFY(ptys[i].start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
+                                  evil, {}, 80, 24, 0, 0));
+        }
+        auto split = [&](const QString& pane, const QString& branch) {
+            return rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_split")},
+                            {QStringLiteral("pane_id"), pane},
+                            {QStringLiteral("direction"), QStringLiteral("down")},
+                            {QStringLiteral("headless"), true},
+                            {QStringLiteral("worktree"), branch},
+                            {QStringLiteral("command"), QJsonArray{QStringLiteral("sh")}}});
+        };
+        const QJsonObject made = split(panes[0], QStringLiteral("beside"));
+        QVERIFY2(made.value(QStringLiteral("ok")).toBool(), qPrintable(made.value(QStringLiteral("error")).toString()));
+        QVERIFY(QFileInfo(worktree::pathForBranch(QStringLiteral("beside"), root)).isDir());
+        const QJsonObject refused = split(panes[1], QStringLiteral("refused"));
+        QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
+        QVERIFY(refused.value(QStringLiteral("error")).toString().contains(QStringLiteral("beside a sandboxed pane")));
+        QVERIFY(!QFileInfo::exists(worktree::pathForBranch(QStringLiteral("refused"), root)));
+        QVERIFY(!QFileInfo::exists(evil + QStringLiteral(".worktrees")));
+        QVERIFY(!QFileInfo::exists(ran));
+
+        // The focused pane's repository, when no folder is named.
+        DaemonControlClient win;
+        QVERIFY2(win.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(win.lastError()));
+        auto detach = qScopeGuard([&] { win.detach(); });
+        auto list = [&] { return rig.ipc({{QStringLiteral("action"), QStringLiteral("worktree_list")}}); };
+        win.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")}, {QStringLiteral("paneId"), panes[0]}});
+        QTRY_COMPARE_WITH_TIMEOUT(list().value(QStringLiteral("result")).toObject().value(QStringLiteral("worktrees"))
+                                      .toArray().first().toObject().value(QStringLiteral("path")).toString(), root, 5000);
+        win.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")}, {QStringLiteral("paneId"), panes[1]}});
+        QTRY_VERIFY_WITH_TIMEOUT(list().value(QStringLiteral("error")).toString().contains(QStringLiteral("--cwd")), 5000);
+    }
+
     // A sandboxed pane's agy spawn in a worktree: cortlandd runs no git for
     // it (the sandbox's checks refuse: the workspace wasn't a repository when
     // it started, so the sandbox could have written its git config and hooks)

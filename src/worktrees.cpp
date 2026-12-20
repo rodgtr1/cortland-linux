@@ -17,6 +17,10 @@
 #include <QStandardPaths>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace worktree {
 namespace {
 
@@ -65,10 +69,40 @@ QStringList untracked(const QString& root, const QString& excludeArg) {
     return g.out.split(QChar(0), Qt::SkipEmptyParts);
 }
 
+// Copies the regular file `rel` under `root` to `to`, following no link in
+// `rel`: what's there may change under us, so each step is opened from the
+// one before rather than checked first.
+void copyWithoutLinks(const QString& root, const QString& rel, const QString& to) {
+    int at = ::open(QFile::encodeName(root).constData(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    const QStringList parts = rel.split('/', Qt::SkipEmptyParts);
+    for (qsizetype i = 0; at >= 0 && i < parts.size(); ++i) {
+        const bool last = i + 1 == parts.size();
+        // O_NONBLOCK: a pipe put in the file's place mustn't hang the open.
+        const int flags = O_NOFOLLOW | O_CLOEXEC | (last ? O_RDONLY | O_NONBLOCK : O_PATH | O_DIRECTORY);
+        const int next = parts[i] == QLatin1String("..") ? -1 : ::openat(at, QFile::encodeName(parts[i]).constData(), flags);
+        ::close(at);
+        at = next;
+    }
+    if (at < 0) return;
+    struct stat st{};
+    QFile in;
+    if (::fstat(at, &st) != 0 || !S_ISREG(st.st_mode) || !in.open(at, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+        ::close(at);
+        return;
+    }
+    QFile out(to);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner)) return;
+    while (!in.atEnd()) {
+        const QByteArray chunk = in.read(1 << 20);
+        if (chunk.isEmpty() || out.write(chunk) != chunk.size()) break;
+    }
+    out.setPermissions(in.permissions());
+}
+
 // A fresh checkout leaves out gitignored files (.env, local caches). Like
 // `claude --worktree`, copy those a .worktreeinclude at the repo root names,
 // but only ones git ignores, so tracked files are never duplicated.
-void copyIncluded(const QString& root, const QString& worktreePath) {
+void copyIncluded(const QString& root, const QString& worktreePath, Source source) {
 #ifndef CORTLANDD_DAEMON
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) return;
 #endif
@@ -78,12 +112,26 @@ void copyIncluded(const QString& root, const QString& worktreePath) {
     if (matched.isEmpty()) return;
     const QStringList ignoredList = untracked(root, "--exclude-standard");
     const QSet<QString> ignored(ignoredList.begin(), ignoredList.end());
+    const QString checkout = QFileInfo(worktreePath).canonicalFilePath();
+    // A folder on the way that the branch has as a link would put the copy
+    // wherever it leads.
+    auto staysInside = [&](const QString& rel) {
+        QString dir = checkout;
+        const QStringList parts = rel.split('/', Qt::SkipEmptyParts);
+        for (qsizetype i = 0; i + 1 < parts.size(); ++i) {
+            dir += '/' + parts[i];
+            if (QFileInfo(dir).isSymLink()) return false;
+        }
+        return !checkout.isEmpty();
+    };
     for (const QString& rel : matched) {
         if (!ignored.contains(rel)) continue;
         const QString to = worktreePath + "/" + rel;
         if (QFileInfo::exists(to)) continue;  // never clobber the checkout
+        if (source == Source::SandboxWritable && !staysInside(rel)) continue;
         QDir().mkpath(QFileInfo(to).absolutePath());
-        QFile::copy(root + "/" + rel, to);
+        if (source == Source::SandboxWritable) copyWithoutLinks(root, rel, to);
+        else QFile::copy(root + "/" + rel, to);
     }
 }
 
@@ -184,7 +232,7 @@ Result<QList<Info>> list(const QString& directory) {
     return Result<QList<Info>>::ok(g.ok ? parsePorcelain(g.out) : QList<Info>{});
 }
 
-Result<QString> ensure(const QString& branch, const QString& directory) {
+Result<QString> ensure(const QString& branch, const QString& directory, Source source) {
     if (!isValidBranchName(branch)) return Result<QString>::fail("git worktree failed: invalid branch name: " + branch);
     const QString root = repositoryRoot(directory);
     if (root.isEmpty()) return Result<QString>::fail(kNotARepository);
@@ -197,10 +245,14 @@ Result<QString> ensure(const QString& branch, const QString& directory) {
     const QString path = pathForBranch(branch, root);
     QDir().mkpath(QFileInfo(path).absolutePath());
     const bool exists = git(root, {"rev-parse", "--verify", "--quiet", "refs/heads/" + branch}).ok;
-    const Git add = exists ? git(root, {"worktree", "add", path, branch})
-                           : git(root, {"worktree", "add", "-b", branch, path});
+    QStringList args;
+    if (source == Source::SandboxWritable) args << "-c" << "core.hooksPath=/dev/null";
+    args << "worktree" << "add";
+    if (exists) args << path << branch;
+    else args << "-b" << branch << path;
+    const Git add = git(root, args);
     if (!add.ok) return Result<QString>::fail("git worktree failed: " + trimmedOr(add.err, "git worktree add failed"));
-    copyIncluded(root, path);
+    copyIncluded(root, path, source);
     return Result<QString>::ok(path);
 }
 
