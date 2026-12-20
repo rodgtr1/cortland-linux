@@ -362,8 +362,6 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     broadcastIpcEvent(ev);
     resolveStatusWaiters(sessionId, state, false);
 
-    // Before feedTurn, so the turn's snapshot is never older than its start.
-    followOwnTurn(s, previous, state);
     feedTurn(s);
     // A queue worker stopped at a prompt (or went back to work): its runner hears.
     if (!s->exited && isQueueLead(m_parentOf.value(pid)))
@@ -1118,11 +1116,6 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
     QJsonObject proofs;
     for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
     snap[QStringLiteral("proofs")] = proofs;
-    // What an agent's own pane changed in the turn it was asked about.
-    QJsonObject asks;
-    for (auto it = m_ownTurns.cbegin(); it != m_ownTurns.cend(); ++it)
-        if (!it->askedFor.isEmpty()) asks[it.key()] = QJsonArray::fromStringList(it->askedFor);
-    snap[QStringLiteral("proofAsks")] = asks;
     // Finished proof of panes that have closed, until dismissed (keptproof.h).
     snap[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
     return snap;

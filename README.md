@@ -312,8 +312,9 @@ kept", and still opens its card, until you dismiss it.
 A task's worker that changed files and reports without proof is asked once to
 send it; if it still doesn't, its row gets the line from its report and the
 checks, as a "Proof ready — no proof sent" card when Cortland called for one.
-An agent working in its own pane is asked once too, when a turn changed
-interface files and sent no proof, and its row shows that card. Which files call for a card is set per repository in
+An agent in a plain pane (one you talk to yourself) is never asked, and shows
+no card unless it sends proof: ask it ("prove it", "show me it works") when
+you want one. Which files call for a card is set per repository in
 `.cortland/verify.toml`; `always` beats `never`, and `never = ["**"]` turns
 cards off for changed files and risky changes alike:
 

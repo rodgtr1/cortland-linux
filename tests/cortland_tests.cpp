@@ -3119,18 +3119,19 @@ private slots:
         QVERIFY(!rows()["plain"].contains("proofLevel"));
     }
 
-    // A pane that isn't a worker, at the end of a turn that changed interface
-    // files: a card saying no proof came, whether the window saw the turn's
-    // files itself or cortlandd's `proof_asked` named them (as it does for a
-    // headless pane, and through the agent's answer to the ask). A turn that
-    // changed only other files and sent nothing shows nothing, and proof that
-    // comes makes it "Proof ready".
-    void ownPaneWithoutProofShowsTheCard() {
+    // A pane that isn't a worker shows no proof row or card unless it sent
+    // proof — even when its turn changed interface files, matched [proof]
+    // always, had a risk warning, or an older daemon sent proof_asked /
+    // proofAsks. When it does send proof, its turn's files and want: "card"
+    // decide between line and card as before.
+    void ownPaneWithoutProofShowsNothing() {
         Automation automation;
         QTemporaryDir repo;
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         QStringList turnFiles;
+        QVariantMap risk;
         automation.setTurnFiles([&](const QString& paneId) { return paneId == "own" ? turnFiles : QStringList(); });
+        automation.setRiskSummary([&](const QString& paneId) { return paneId == "own" ? risk : QVariantMap(); });
         auto rows = [&] {
             QHash<QString, QVariantMap> out;
             for (const QVariant& v : automation.agentInbox()) out.insert(v.toMap().value("paneId").toString(), v.toMap());
@@ -3147,49 +3148,21 @@ private slots:
         QVERIFY(rows().contains("own"));
         QVERIFY(!rows()["own"].contains("proofLevel"));
 
-        // Only docs changed, nothing sent: nothing, as before.
-        turnFiles = {"README.md"};
-        QVERIFY(!rows()["own"].contains("proofLevel"));
-
-        // An interface file, from the window's own turn files.
+        // Interface files, [proof] always globs, and risk warnings: still no
+        // card or proof row without proof sent.
         turnFiles = {"README.md", "src/Main.qml"};
-        QHash<QString, QVariantMap> r = rows();
-        QCOMPARE(r["own"].value("proofLevel").toString(), QStringLiteral("card"));
-        QCOMPARE(r["own"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
-        QCOMPARE(r["own"].value("proofText").toString(), QStringLiteral("Finished"));
-        QVERIFY2(r["own"].value("proofWhy").toString().contains("src/Main.qml"), qPrintable(r["own"].value("proofWhy").toString()));
-        QVERIFY(r["own"].value("proofAsked").toStringList().isEmpty());
-        // Not while it's still at work.
-        state("working");
+        risk = {{"count", 1}, {"summary", "Dangerous change"}};
+        QVERIFY(QDir(repo.path()).mkpath(".cortland"));
+        QFile toml(repo.filePath(".cortland/verify.toml"));
+        QVERIFY(toml.open(QIODevice::WriteOnly));
+        toml.write("[proof]\nalways = [\"**\"]\n");
+        toml.close();
         QVERIFY(!rows()["own"].contains("proofLevel"));
-        state("done");
 
-        // The window knows of no files (a headless pane, or the agent's
-        // answer turn): cortlandd's proof_asked names them.
-        turnFiles.clear();
-        QVERIFY(!rows()["own"].contains("proofLevel"));
+        // An older daemon sending proof_asked or proofAsks is tolerated and ignored.
         automation.applyDaemonStateEvent({{"kind", "proof_asked"}, {"paneId", "own"},
                                           {"changed", QJsonArray{"src/Page.astro"}}});
-        r = rows();
-        QCOMPARE(r["own"].value("proofLevel").toString(), QStringLiteral("card"));
-        QCOMPARE(r["own"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
-        QVERIFY(r["own"].value("proofWhy").toString().contains("src/Page.astro"));
-
-        // Proof comes: the card says so.
-        proof::Proof p;
-        QVERIFY(proof::parse(R"({"summary": "Laid out the page", "parts": [{"asked": "page", "proof": "tst", "kind": "test"}]})",
-                             &p, nullptr));
-        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "own"}, {"proof", proof::toJson(p)}});
-        r = rows();
-        QCOMPARE(r["own"].value("proofLevel").toString(), QStringLiteral("card"));
-        QCOMPARE(r["own"].value("proofTitle").toString(), QStringLiteral("Proof ready"));
-        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "own"}, {"proof", QJsonObject()}});
-
-        // The next turn clears the ask (an empty list).
-        automation.applyDaemonStateEvent({{"kind", "proof_asked"}, {"paneId", "own"}, {"changed", QJsonArray{}}});
         QVERIFY(!rows()["own"].contains("proofLevel"));
-
-        // A window attaching later gets it in the snapshot.
         const QJsonObject snap{
             {"sessions", QJsonObject{{"sido", QJsonObject{{"paneId", "own"}, {"state", "done"}, {"changedAtMs", nowMs},
                                                           {"headless", true},
@@ -3200,17 +3173,35 @@ private slots:
             {"proofs", QJsonObject{}},
             {"proofAsks", QJsonObject{{"own", QJsonArray{"src/Page.astro"}}}}};
         automation.applyDaemonSnapshot(snap);
-        QCOMPARE(rows()["own"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
-
-        // The repository turns cards off: nothing without proof.
-        QVERIFY(QDir(repo.path()).mkpath(".cortland"));
-        QFile toml(repo.filePath(".cortland/verify.toml"));
-        QVERIFY(toml.open(QIODevice::WriteOnly));
-        toml.write("[proof]\nnever = [\"**\"]\n");
-        toml.close();
         QVERIFY(!rows()["own"].contains("proofLevel"));
 
-        // Closed: its ask goes with it.
+        // When the plain pane does send proof, its turn's files still raise a card.
+        risk.clear();
+        QVERIFY(QFile::remove(repo.filePath(".cortland/verify.toml")));
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Laid out the page", "parts": [{"asked": "page", "proof": "tst", "kind": "test"}]})",
+                             &p, nullptr));
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "own"}, {"proof", proof::toJson(p)}});
+        QHash<QString, QVariantMap> r = rows();
+        QCOMPARE(r["own"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(r["own"].value("proofTitle").toString(), QStringLiteral("Proof ready"));
+        QVERIFY2(r["own"].value("proofWhy").toString().contains("src/Main.qml"), qPrintable(r["own"].value("proofWhy").toString()));
+        // Not while it's still at work.
+        state("working");
+        QVERIFY(!rows()["own"].contains("proofLevel"));
+        state("done");
+
+        // With no interface files, a plain proof is a line, and want: "card" raises a card.
+        turnFiles = {"README.md"};
+        QCOMPARE(rows()["own"].value("proofLevel").toString(), QStringLiteral("line"));
+        proof::Proof card;
+        QVERIFY(proof::parse(R"({"summary": "Laid out the page", "want": "card", "parts": [{"asked": "page", "proof": "tst", "kind": "test"}]})",
+                             &card, nullptr));
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "own"}, {"proof", proof::toJson(card)}});
+        QCOMPARE(rows()["own"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(rows()["own"].value("proofTitle").toString(), QStringLiteral("Proof ready"));
+
+        // Closed: gone.
         automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "sido"}, {"paneId", "own"}});
         QVERIFY(!rows().contains("own"));
     }

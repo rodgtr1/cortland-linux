@@ -2062,9 +2062,9 @@ is done and it sent proof):
   extensions: `src/proof.cpp`, `interfaceGlobs`), the repository's `[proof]`
   `always` globs match one, the request or the worker's part asks for proof
   ("show me it works", "prove it", "with proof"; not a bare "show me"), the risky change alarm has a warning on the pane, or
-  the proof has `want: "card"`. Skipping proof never lowers it: a card with
-  none sent stays a card, titled "Proof ready — no proof sent", with the line
-  as its text.
+  the proof has `want: "card"`. For a task's worker, skipping proof never
+  lowers it: a card with none sent stays a card, titled "Proof ready — no
+  proof sent", with the line as its text.
 
 The agent can raise the level, never lower it. Files changed are the worker's
 working tree against its oldest turn snapshot (committed changes count), kept
@@ -2079,15 +2079,8 @@ file name anywhere.
 When a worker reports with files changed and no proof, Cortland asks it once,
 as mail `<cortland kind="proof">…</cortland>`, and sets `proofAsked` on the
 worker; it never asks again. An agent working in its own pane (not a task's
-worker, nor the queue's) is asked the same way, once, when a turn ends having
-changed interface files (`proof::cardFiles`, since the turn's snapshot) with no
-proof sent in it; cortlandd checks only where it may run git for the pane (a
-sandboxed one only on its own workspace, with its git config protected). Its
-answer, the turn the mail starts, isn't asked about again; the turn after that
-starts afresh. The asked turn's files go to windows as the `proof_asked` state
-event (`paneId`, `changed`; empty when the next turn clears them) and the
-snapshot's `proofAsks` (`{paneId: [files]}`), so its row shows the "Proof
-ready — no proof sent" card through the answer, as a worker's does. Inbox rows carry `proofLevel` (`line`/`card`),
+worker, nor the queue's) is never asked for proof, and shows no row or card
+unless it sent one. Inbox rows carry `proofLevel` (`line`/`card`),
 `proofLine`, `proofWhy`, `proof` (the stored proof), `proofAsked` and
 `proofAskedFrom` (below), `proofNoSite` (interface files changed, no
 screenshots were taken, and `[proof]` lacks `serve` or `url`:

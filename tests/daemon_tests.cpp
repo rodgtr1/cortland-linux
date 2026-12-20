@@ -19765,12 +19765,10 @@ private slots:
     }
 
     // An agent working in its own pane (not a task's worker, nor the
-    // queue's): a turn that changed an interface file and sent no proof is
-    // asked once, never twice. The asked turn's files are in the snapshot's
-    // proofAsks (what the inbox's "Proof ready — no proof sent" card goes by)
-    // through the agent's answer, and the next turn clears them. A turn that
-    // changed no interface file isn't asked, nor one that sent proof.
-    void ownPaneIsAskedOnceForInterfaceChanges() {
+    // queue's): never asked for proof, even when a turn changes interface
+    // files, and the window snapshot carries no proofAsks. Proof it sends
+    // when asked by the person (with want: "card") is still kept.
+    void ownPaneIsNeverAskedForInterfaceChanges() {
         const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
         if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
         HeadlessChecksRig rig;
@@ -19779,18 +19777,18 @@ private slots:
                                  "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
         rig.write(QStringLiteral("own.sh"), "stty -echo\n" + serve + "serve ../own &\n" + playedAgent("../inbox.log").toUtf8() + "\n");
         rig.write(QStringLiteral("proof.json"),
-                  R"({"summary": "Laid out the page", "parts": [{"asked": "page", "proof": "looked", "kind": "test"}]})");
+                  R"({"summary": "Laid out the page", "want": "card", "parts": [{"asked": "page", "proof": "looked", "kind": "test"}]})");
         QVERIFY(rig.listen());
         auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
         QVERIFY(rig.spawn({{QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("../own.sh")}}}));
         const QString own = rig.pane;  // no task's worker: the pane's own work
 
         auto proofMails = [&] { return int(rig.read(QStringLiteral("inbox.log")).count("kind=\"proof\"")); };
-        auto asks = [&] {
+        auto snapshot = [&] {
             DaemonControlClient window;
             window.setMultiAttach(true);
             if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonObject{{QStringLiteral("attach"), false}};
-            return window.snapshot().value(QStringLiteral("proofAsks")).toObject();
+            return window.snapshot();
         };
         auto turn = [&](const std::function<void()>& work) {
             const int before = rig.snapshots();
@@ -19801,55 +19799,28 @@ private slots:
             return true;
         };
 
-        // Docs only: not asked.
-        QVERIFY(turn([&] { rig.write(QStringLiteral("repo/README.md"), "docs\n"); }));
+        // Interface file changed, no proof sent: never asked.
+        QVERIFY(turn([&] { rig.write(QStringLiteral("repo/src/Page.astro"), "<main/>\n"); }));
         QTest::qWait(1500);
         QCOMPARE(proofMails(), 0);
-        QVERIFY(!asks().contains(own));
+        const QJsonObject snap = snapshot();
+        QVERIFY(!snap.contains(QStringLiteral("attach")));
+        QVERIFY(!snap.contains(QStringLiteral("proofAsks")));
 
-        // An interface file, no proof: asked once, for that turn's files.
-        QVERIFY(turn([&] { rig.write(QStringLiteral("repo/src/Page.astro"), "<main/>\n"); }));
-        QTRY_COMPARE_WITH_TIMEOUT(proofMails(), 1, 10000);
-        QVERIFY(rig.read(QStringLiteral("inbox.log")).contains("cortland-ctl proof"));
-        // The played agent leaves it in its box, which would hold the next mail.
-        QVERIFY(rig.clearUntaken(1));
-        QJsonObject seen = asks();
-        QCOMPARE(seen.value(own).toArray(), QJsonArray{QStringLiteral("src/Page.astro")});
-        // What the inbox makes of it with no proof: the card, saying none came.
-        proof::Signals sig;
-        for (const QJsonValue& v : seen.value(own).toArray()) sig.changed << v.toString();
-        sig.config = verify::proofConfig(rig.repo);
-        const proof::Decision d = proof::decide(sig);
-        QCOMPARE(d.level, proof::Level::Card);
-        QVERIFY2(d.why.join(QLatin1Char(';')).contains(QStringLiteral("src/Page.astro")), qPrintable(d.why.join(';')));
-        QCOMPARE(proof::cardTitle(false), QStringLiteral("Proof ready — no proof sent"));
-
-        // Its answer (the mail's turn) sends none and changes another
-        // interface file: never asked twice, and the asked turn still stands.
+        // Another turn with another interface file: still never asked.
         QVERIFY(turn([&] { rig.write(QStringLiteral("repo/src/Other.qml"), "Item {}\n"); }));
         QTest::qWait(1500);
-        QCOMPARE(proofMails(), 1);
-        QCOMPARE(asks().value(own).toArray(), QJsonArray{QStringLiteral("src/Page.astro")});
+        QCOMPARE(proofMails(), 0);
 
-        // The next turn starts afresh: the ask is cleared. This one sends
-        // proof, so it isn't asked.
-        rig.report("busy");
-        QTRY_VERIFY_WITH_TIMEOUT((seen = asks(), !seen.contains(QStringLiteral("attach")) && !seen.contains(own)), 5000);
-        rig.report("done");
+        // Proof sent explicitly (e.g. when the person asks) with want: "card" is stored.
         QVERIFY(turn([&] {
-            rig.write(QStringLiteral("repo/src/Third.qml"), "Item {}\n");
             const QByteArray sent = tell(rig, "own", ctl + QStringLiteral(" proof < ../proof.json"));
             QVERIFY2(sent.startsWith("Proof saved."), sent.constData());
         }));
-        QTest::qWait(1500);
-        QCOMPARE(proofMails(), 1);
-        QVERIFY(!asks().contains(own));
-
-        // And a later turn that changes an interface file again is asked, once.
-        QVERIFY(turn([&] { rig.write(QStringLiteral("repo/src/Fourth.qml"), "Item {}\n"); }));
-        QTRY_COMPARE_WITH_TIMEOUT(proofMails(), 2, 10000);
-        QTest::qWait(1000);
-        QCOMPARE(proofMails(), 2);
+        const QJsonObject stored = snapshot().value(QStringLiteral("proofs")).toObject().value(own).toObject();
+        QCOMPARE(stored.value(QStringLiteral("summary")).toString(), QStringLiteral("Laid out the page"));
+        QCOMPARE(stored.value(QStringLiteral("want")).toString(), QStringLiteral("card"));
+        QCOMPARE(proofMails(), 0);
     }
 
     // A standalone pane's proof (not a task worker's: that travels with its
