@@ -19,7 +19,7 @@
 namespace doctor {
 
 // The app's version, shared with main.cpp's QCoreApplication version.
-inline constexpr const char* kAppVersion = "0.1.5";
+inline constexpr const char* kAppVersion = "1.0.0";
 
 enum class Status {
     Ok,           // works
