@@ -14732,6 +14732,7 @@ private slots:
     // hook prints nothing. (A queue worker's: queueWorkersAndReviewersSkipProof.)
     void promptHookNotesAnAskForProof() {
         if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()) QSKIP("setsid not installed");
         NestRig n;
         wire(n.m.r.q.rig);
         QVERIFY(n.ready());
@@ -14793,6 +14794,33 @@ private slots:
         clock.start();
         QCOMPARE(n.tool("export CORTLAND_SOCKET_PATH=\"$d/mute.sock\"; " + ask), QByteArray("[busy 0]\n"));
         QVERIFY2(clock.elapsed() < 5000, qPrintable(QString::number(clock.elapsed())));
+
+        // One that has stopped accepting, with room for a single connection.
+        // Without a terminal, as Claude Code runs hooks, the busy report takes
+        // it, and the question about the pane can't even connect.
+        const QByteArray full = QFile::encodeName(n.path(QStringLiteral("full.sock")));
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        QVERIFY(size_t(full.size()) < sizeof addr.sun_path);
+        std::memcpy(addr.sun_path, full.constData(), size_t(full.size()));
+        const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        const auto closeListener = qScopeGuard([&] { ::close(listener); });
+        QCOMPARE(::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof addr), 0);
+        QCOMPARE(::listen(listener, 0), 0);
+        n.m.r.q.rig.write(QStringLiteral("full"), ". '" + n.path(QStringLiteral("env")).toUtf8() + "'\n" + ask + "\n");
+        clock.restart();
+        QCOMPARE(n.tool("export CORTLAND_SOCKET_PATH=\"$d/full.sock\"; setsid -w bash \"$d/full\""), QByteArray("[busy 0]\n"));
+        QVERIFY2(clock.elapsed() < 3000, qPrintable(QString::number(clock.elapsed())));
+        // The report is what filled it, and nothing else got in.
+        const int report = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        QVERIFY(report >= 0);
+        char sent[1024];
+        const ssize_t got = ::recv(report, sent, sizeof sent, 0);
+        ::close(report);
+        QVERIFY(got > 0);
+        QCOMPARE(QJsonDocument::fromJson(QByteArray(sent, got)).object().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("agent_status"));
+        QCOMPARE(::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC), -1);
     }
 
     // Mail for an agent in its turn waits for that turn's end, whatever an

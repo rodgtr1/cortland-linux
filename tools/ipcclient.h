@@ -33,7 +33,8 @@ bool stream(const QJsonObject& request, const std::function<void(const QByteArra
 QString staleServerError(const QString& error, const QString& runningBuild, const QString& ownBuild);
 
 enum class WaitOutcome { Matched, TimedOut, Disconnected };
-// Like stream(), but returns once `match` accepts a line or `timeoutMs` passes.
+// Like stream(), but returns once `match` accepts a line or `timeoutMs` passes,
+// connecting and writing the request included.
 WaitOutcome waitForLine(const QJsonObject& request, int timeoutMs,
                         const std::function<bool(const QByteArray&)>& match);
 

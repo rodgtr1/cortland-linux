@@ -152,7 +152,7 @@ For each accepted fd:
 | `send(cmd)` | Write the line, `SHUT_WR`, then read until the **first `\n`** or EOF, up to 16 MiB. Parse the bytes as one JSON object. A `nil` result means "Cortland is not responding". The client does not wait for EOF, because a forked pane shell may hold an inherited fd. | `cortland-ctl`, `cortland-agent-status edit-gate` |
 | `sendFireAndForget(cmd)` | Write the line, `SHUT_WR`, `close`. **Never reads the reply.** | `cortland-agent-status <status>`, `cortland-telemetry` |
 | `stream(cmd, onLine)` | Write the line and **keep the write side open**. Hand every `\n`-terminated line to the callback until EOF. | `cortland-ctl events` |
-| `waitForLine(cmd, timeoutMS, match)` | Like `stream`, but returns on the first line the predicate accepts. Uses `SO_RCVTIMEO` for the deadline. | `cortland-ctl wait event`, MCP `cortland_wait_event`, `cortland-agent-status busy` when the prompt asks for proof (§7.4) |
+| `waitForLine(cmd, timeoutMS, match)` | Like `stream`, but returns on the first line the predicate accepts. Uses `SO_RCVTIMEO` for the deadline. **[linux]** The deadline covers connecting and writing the request too, so a server that has stopped accepting can't hold the client. | `cortland-ctl wait event`, MCP `cortland_wait_event`, `cortland-agent-status busy` when the prompt asks for proof (§7.4) |
 | Pi `cortlandRequestDiff` | `socket.end(line)` (which half-closes), reads until the first `\n` or `end`, gives up after 600 s idle. | Pi edit gate |
 
 Consequences for the server:
@@ -1449,7 +1449,7 @@ installer installs it. Before its own confirmation dialog for a dangerous
   worker or reviewer, whose proof is refused (§13.3). To tell the last, it asks
   `pane_current` and, for a task's worker, `task_status` (`queue_item` or
   `queue_root` in the reply). It waits at most 1 s for both answers together,
-  and prints nothing without them.
+  connecting and writing included, and prints nothing without them.
 - **env:**
   - `CORTLAND_PANE_ID`: the socket address.
   - `CORTLAND_SOCKET_PATH`: the socket path.

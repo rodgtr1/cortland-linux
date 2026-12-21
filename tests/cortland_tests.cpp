@@ -1595,6 +1595,44 @@ private slots:
         QCOMPARE(panenames::takenMessage("qq67d", live, panes), QString("Another pane is already named \"qq67d\" (#603)"));
     }
 
+    // A Cortland that has stopped accepting: waitForLine's timeout covers
+    // connecting, when the queue of connections is full, and writing, when a
+    // request doesn't fit the socket's buffer.
+    void waitForLineTimesOutBeforeItsRequestIsTaken() {
+        QTemporaryDir dir;
+        const QByteArray path = QFile::encodeName(dir.filePath("full.sock"));
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        QVERIFY(size_t(path.size()) < sizeof addr.sun_path);
+        memcpy(addr.sun_path, path.constData(), size_t(path.size()));
+        const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        const auto closeListener = qScopeGuard([&] { ::close(listener); });
+        QCOMPARE(::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof addr), 0);
+        QCOMPARE(::listen(listener, 0), 0);
+
+        const bool had = qEnvironmentVariableIsSet("CORTLAND_SOCKET_PATH");
+        const QByteArray before = qgetenv("CORTLAND_SOCKET_PATH");
+        const auto restore = qScopeGuard([&] {
+            if (had) qputenv("CORTLAND_SOCKET_PATH", before);
+            else qunsetenv("CORTLAND_SOCKET_PATH");
+        });
+        qputenv("CORTLAND_SOCKET_PATH", path);
+
+        const auto any = [](const QByteArray&) { return true; };
+        QElapsedTimer clock;
+        clock.start();
+        // The one free slot: connects, and blocks writing.
+        QCOMPARE(ipc::waitForLine({{"action", QString(8 * 1024 * 1024, 'x')}}, 300, any), ipc::WaitOutcome::TimedOut);
+        QVERIFY2(clock.elapsed() >= 250 && clock.elapsed() < 2000, qPrintable(QString::number(clock.elapsed())));
+        // It's still taken, so this one can't connect.
+        clock.restart();
+        QCOMPARE(ipc::waitForLine({{"action", "ping"}}, 300, any), ipc::WaitOutcome::TimedOut);
+        QVERIFY2(clock.elapsed() >= 250 && clock.elapsed() < 2000, qPrintable(QString::number(clock.elapsed())));
+        // Nothing there at all is a failure, not a timeout.
+        qputenv("CORTLAND_SOCKET_PATH", path + "-none");
+        QCOMPARE(ipc::waitForLine({{"action", "ping"}}, 300, any), ipc::WaitOutcome::Disconnected);
+    }
+
     // A request the running Cortland doesn't know, from a newer cortland-ctl:
     // it says the running one is older and needs a restart, not "Unknown
     // command". The same build (a typo'd action), or another error: as it was.
