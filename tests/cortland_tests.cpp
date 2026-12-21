@@ -18041,6 +18041,43 @@ private slots:
         QCOMPARE(QDir(home).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
         QCOMPARE(QDir(run).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
     }
+
+    // The built binary, as `cortland --version` with no display (over SSH, in
+    // a script), in a scratch HOME. After -e it's the command's own option.
+    void versionNeedsNoDisplay() {
+        const QString gui = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../cortland");
+        if (!QFileInfo(gui).isExecutable()) QSKIP("the cortland binary isn't built (bin/build)");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-version-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home");
+        const QString run = dir.filePath("run");
+        QVERIFY(QDir().mkpath(home) && QDir().mkpath(run));
+        // No DISPLAY, WAYLAND_DISPLAY or QT_QPA_PLATFORM: a GUI start aborts.
+        QProcessEnvironment env;
+        env.insert("HOME", home);
+        env.insert("PATH", "/usr/bin:/bin");
+        env.insert("XDG_RUNTIME_DIR", run);
+        for (const char* option : {"--version", "-v"}) {
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.setWorkingDirectory(home);
+            p.start(gui, {option});
+            QVERIFY2(p.waitForFinished(20000), option);
+            const QByteArray err = p.readAllStandardError();
+            QVERIFY2(p.exitStatus() == QProcess::NormalExit, err.constData());
+            QCOMPARE(p.exitCode(), 0);
+            QCOMPARE(p.readAllStandardOutput(), QByteArray("cortland ") + doctor::kAppVersion + "\n");
+            QCOMPARE(err, QByteArray());
+        }
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.setWorkingDirectory(home);
+        p.start(gui, {"-e", "something", "--version"});
+        QVERIFY(p.waitForFinished(20000));
+        QCOMPARE(p.readAllStandardOutput(), QByteArray());
+        QCOMPARE(QDir(home).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
+    }
+
     // --- Preferences > About: diagnostics -----------------------------------------------
     // The window's report is doctor's, run off the UI thread, once at a time,
     // with the renderer the window shows. What Copy diagnostics copies is

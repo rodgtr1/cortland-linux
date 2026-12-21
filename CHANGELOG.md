@@ -11,6 +11,7 @@ the next release's.
 
 - Saying "prove it" or "show me it works" gets a proof card more reliably: agents now see that the Cortland skill covers it
 - A task file you drop into the queue folder is no longer lost when the disk is full: it stays where it is, the queue shows why it couldn't be added, and it's added once there's room. A stack is added whole or not at all
+- `cortland --version` works with no display, such as over SSH or in a script
 
 ## 1.0.0 (2026-12-20)
 
