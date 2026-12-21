@@ -83,7 +83,7 @@ void DaemonServer::queueWatch(const QString& root) {
     if (!run.folderDebounce) {
         run.folderDebounce = new QTimer(this);
         run.folderDebounce->setSingleShot(true);
-        run.folderDebounce->setInterval(250);
+        run.folderDebounce->setInterval(kQueueFolderDebounceMs);
         connect(run.folderDebounce, &QTimer::timeout, this, [this, root] { queueFolderChanged(root); });
     }
     const QString qdir = queue::queueDir(root);
@@ -237,6 +237,7 @@ void DaemonServer::queueFolderChanged(const QString& root) {
     // ready (and may be). A stack plan becomes its stack. "+ Add"'s template
     // waits until it's been edited.
     QJsonArray renamed;
+    bool notSaved = false;
     const QString repoName = QFileInfo(root).fileName();
     for (const QFileInfo& f : QDir(qdir).entryInfoList({QStringLiteral("*.md")}, QDir::Files, QDir::Name)) {
         if (!queue::isDroppedFile(f.fileName())) continue;
@@ -251,6 +252,7 @@ void DaemonServer::queueFolderChanged(const QString& root) {
         const QJsonObject res = queueAdd(root, {{QStringLiteral("text"), queue::withoutTemplateNote(text)}}, false, true);
         if (!res.value(QStringLiteral("ok")).toBool()) {
             run.dropErrors.insert(f.fileName(), res.value(QStringLiteral("error")).toString());
+            notSaved |= res.value(QStringLiteral("not_saved")).toBool();
             continue;
         }
         run.dropErrors.remove(f.fileName());
@@ -268,6 +270,9 @@ void DaemonServer::queueFolderChanged(const QString& root) {
         }
         renamed << entry;
     }
+    // A save that failed made and removed a file here, which the watcher
+    // reports: that's the next try, but not four times a second.
+    if (run.folderDebounce) run.folderDebounce->setInterval(notSaved ? kQueueSaveRetryMs : kQueueFolderDebounceMs);
     // Forget errors for files that are gone.
     for (auto it = run.dropErrors.begin(); it != run.dropErrors.end();) {
         if (QFileInfo::exists(QDir(qdir).filePath(it.key()))) ++it;

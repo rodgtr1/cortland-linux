@@ -35,6 +35,7 @@
 #include <sys/un.h>
 #include <atomic>
 #include <csignal>
+#include <sys/resource.h>
 #include <thread>
 #include <optional>
 #include <cstring>
@@ -1871,6 +1872,56 @@ private slots:
         f.close();
         QVERIFY(f.open(QIODevice::ReadOnly));
         QCOMPARE(f.readAll(), QByteArray("updated"));
+    }
+
+    // A write that fails, as on a full disk, says so and leaves no file, cut
+    // off part-way or empty. A file already there isn't touched.
+    void aTaskFileThatCantBeWrittenIsNotLeftBehind() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("tk3f9.md");
+        const QString there = dir.filePath("tk3fa.md");
+        const QString large(100 * 1024, 'x');
+        QString error, smallError, thereError;
+        QVERIFY(taskboard::createNew(there, "first", &error, false));
+        bool limited = false, made = true, smallMade = true, thereMade = true, left = true;
+        {
+            // No file may grow past the limit: the write fails with EFBIG.
+            // Nothing is printed meanwhile, as the output may be a file too.
+            rlimit was{};
+            QVERIFY(::getrlimit(RLIMIT_FSIZE, &was) == 0);
+            const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+            const auto restore = qScopeGuard([&] {
+                ::setrlimit(RLIMIT_FSIZE, &was);
+                std::signal(SIGXFSZ, handler);
+            });
+            rlimit low = was;
+            low.rlim_cur = 4096;
+            limited = ::setrlimit(RLIMIT_FSIZE, &low) == 0;
+            made = taskboard::createNew(path, large, &error, false);
+            left = QFileInfo::exists(path);
+            thereMade = taskboard::createNew(there, large, &thereError, false);
+            // Small enough to be buffered: only the flush fails.
+            low.rlim_cur = 0;
+            limited = limited && ::setrlimit(RLIMIT_FSIZE, &low) == 0;
+            smallMade = taskboard::createNew(path, "small", &smallError, false);
+        }
+        QVERIFY(limited);
+        QVERIFY(!made);
+        QVERIFY(!left);
+        const QString reason = QString::fromLocal8Bit(std::strerror(EFBIG));
+        QCOMPARE(error, QString("Couldn't write %1: %2").arg(path, reason));
+        QVERIFY(!smallMade);
+        QCOMPARE(smallError, QString("Couldn't write %1: %2").arg(path, reason));
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(!thereMade);
+        QVERIFY2(thereError.contains("already exists"), qPrintable(thereError));
+        QFile f(there);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("first"));
+        // With room again, it saves.
+        QVERIFY2(taskboard::createNew(path, large, &error, false), qPrintable(error));
+        QCOMPARE(QFileInfo(path).size(), qint64(large.size()));
     }
 
     // `cortland-ctl proof` input (proof.h): the documented shape, and what
@@ -17990,6 +18041,43 @@ private slots:
         QCOMPARE(QDir(home).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
         QCOMPARE(QDir(run).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
     }
+
+    // The built binary, as `cortland --version` with no display (over SSH, in
+    // a script), in a scratch HOME. After -e it's the command's own option.
+    void versionNeedsNoDisplay() {
+        const QString gui = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../cortland");
+        if (!QFileInfo(gui).isExecutable()) QSKIP("the cortland binary isn't built (bin/build)");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-version-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home");
+        const QString run = dir.filePath("run");
+        QVERIFY(QDir().mkpath(home) && QDir().mkpath(run));
+        // No DISPLAY, WAYLAND_DISPLAY or QT_QPA_PLATFORM: a GUI start aborts.
+        QProcessEnvironment env;
+        env.insert("HOME", home);
+        env.insert("PATH", "/usr/bin:/bin");
+        env.insert("XDG_RUNTIME_DIR", run);
+        for (const char* option : {"--version", "-v"}) {
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.setWorkingDirectory(home);
+            p.start(gui, {option});
+            QVERIFY2(p.waitForFinished(20000), option);
+            const QByteArray err = p.readAllStandardError();
+            QVERIFY2(p.exitStatus() == QProcess::NormalExit, err.constData());
+            QCOMPARE(p.exitCode(), 0);
+            QCOMPARE(p.readAllStandardOutput(), QByteArray("cortland ") + doctor::kAppVersion + "\n");
+            QCOMPARE(err, QByteArray());
+        }
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.setWorkingDirectory(home);
+        p.start(gui, {"-e", "something", "--version"});
+        QVERIFY(p.waitForFinished(20000));
+        QCOMPARE(p.readAllStandardOutput(), QByteArray());
+        QCOMPARE(QDir(home).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden), QStringList());
+    }
+
     // --- Preferences > About: diagnostics -----------------------------------------------
     // The window's report is doctor's, run off the UI thread, once at a time,
     // with the renderer the window shows. What Copy diagnostics copies is

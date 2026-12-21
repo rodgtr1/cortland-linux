@@ -84,7 +84,30 @@ bool createNew(const QString& path, const QString& contents, QString* error, boo
                                                     : QStringLiteral("Couldn't write %1").arg(path);
         return false;
     }
-    f.write(contents.toUtf8());
+    // A full disk can fail any of these: the write (some of it may go in
+    // first), the flush, or the close.
+    const QByteArray data = contents.toUtf8();
+    qint64 written = 0;
+    while (written < data.size()) {
+        const qint64 n = f.write(data.constData() + written, data.size() - written);
+        if (n <= 0) break;
+        written += n;
+    }
+    bool ok = written == data.size() && f.flush();
+    QString why = f.errorString();
+    if (ok) {
+        f.close();
+        ok = f.error() == QFileDevice::NoError;
+        why = f.errorString();
+    }
+    if (!ok) {
+        // Ours: NewOnly made it just now. Not f.remove(), which gives up when
+        // the close fails, as it does with unwritten data.
+        f.close();
+        QFile::remove(path);
+        if (error) *error = QStringLiteral("Couldn't write %1: %2").arg(path, why);
+        return false;
+    }
     return true;
 }
 

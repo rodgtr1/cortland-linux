@@ -2348,6 +2348,14 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         if (!parts.isEmpty()) out[QStringLiteral("note")] = parts.join(QStringLiteral(". "));
     };
 
+    // The spec is fine but its file couldn't be written (a full disk):
+    // queueFolderChanged tries a dropped file again.
+    auto notSaved = [](const QString& error) {
+        QJsonObject res = qFail(error);
+        res[QStringLiteral("not_saved")] = true;
+        return res;
+    };
+
     if (queue::isStackPlan(text)) {
         if (r.contains(QStringLiteral("fix_of"))) return qFail(QStringLiteral("--fix-of adds one item, not a stack"));
         if (pathsGiven) return qFail(QStringLiteral("--paths is for one item: in a stack plan, write paths: under each phase's heading"));
@@ -2368,13 +2376,19 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         }
         if (as.dryRun) return qOk({{QStringLiteral("title"), plan->stack.title}, {QStringLiteral("phases"), int(plan->items.size())}});
         QString error;
-        if (!queue::createStack(qdir, plan->stack, &error)) return qFail(error);
+        if (!queue::createStack(qdir, plan->stack, &error)) return notSaved(error);
         QJsonArray ids;
         for (const queue::Item& it : plan->items) {
-            if (!queue::createItem(qdir, it, &error)) return qFail(error);
-            if (yours && it.state == queue::State::Ready) queueTrust(root, it);
+            if (!queue::createItem(qdir, it, &error)) {
+                // All of it or none: what was saved would be added again on the next try.
+                for (const QJsonValue& id : std::as_const(ids)) QFile::remove(queue::itemPath(qdir, id.toString()));
+                QFile::remove(queue::stackPath(qdir, plan->stack.id));
+                return notSaved(error);
+            }
             ids << it.id;
         }
+        for (const queue::Item& it : plan->items)
+            if (yours && it.state == queue::State::Ready) queueTrust(root, it);
         QJsonObject out{{QStringLiteral("stack"), plan->stack.id}, {QStringLiteral("items"), ids},
                         {QStringLiteral("state"), queue::stateName(plan->items.first().state)},
                         {QStringLiteral("dir"), qdir}};
@@ -2447,7 +2461,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     if (const QString e = makeReady(it); !e.isEmpty()) return qFail(e);
     if (as.dryRun) return qOk({{QStringLiteral("title"), it.title}, {QStringLiteral("phases"), 1}});
     QString error;
-    if (!queue::createItem(qdir, it, &error)) return qFail(error);
+    if (!queue::createItem(qdir, it, &error)) return notSaved(error);
     if (yours && it.state == queue::State::Ready) queueTrust(root, it);
     if (owner && !queue::saveItem(qdir, *owner, &error)) return qFail(error);
     if (stack && !queue::saveStack(qdir, *stack, &error)) return qFail(error);

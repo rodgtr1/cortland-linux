@@ -692,6 +692,10 @@ private:
     void queuePrune(const QString& root);
     static constexpr qint64 kMergeTickEveryMs = 10 * 1000;  // how often a merge or pull is looked for (queueCheckLimits)
     static constexpr qint64 kQueuePruneEveryMs = 60 * 60 * 1000;
+    // How long the queue folder settles before queueFolderChanged, and how
+    // long while a dropped file's item can't be saved (a full disk).
+    static constexpr int kQueueFolderDebounceMs = 250;
+    static constexpr int kQueueSaveRetryMs = 5000;
     void queueFolderChanged(const QString& root);
     // `needs`: an item that just came to need you ({id, title, kind, reason,
     // pane}), for the window's desktop notification.

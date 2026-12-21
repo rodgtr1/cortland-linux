@@ -139,6 +139,11 @@ int main(int argc, char* argv[]) {
         doctorApp.setApplicationVersion(doctor::kAppVersion);
         return doctor::runCommand();
     }
+    // `cortland --version`, likewise: over SSH there's no display to start on.
+    if (argc == 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-v") == 0)) {
+        printf("cortland %s\n", doctor::kAppVersion);
+        return 0;
+    }
     // GTK's accessibility bridge, loaded with the desktop's platform theme,
     // warns on every launch when no accessibility bus is running. Off while Qt
     // starts, then removed again so pane shells inherit a normal environment.
