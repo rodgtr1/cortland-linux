@@ -8,5 +8,5 @@ TEMPLATE = app
 DESTDIR = $$OUT_PWD
 OBJECTS_DIR = obj/ctl
 MOC_DIR = moc/ctl
-HEADERS += ipcclient.h barstatus.h ../src/proof.h ../src/queuenext.h ../src/queueexplain.h
-SOURCES += cortland-ctl.cpp ipcclient.cpp barstatus.cpp ../src/proof.cpp ../src/queuenext.cpp ../src/queueexplain.cpp
+HEADERS += ipcclient.h barstatus.h ../src/proof.h ../src/proofask.h ../src/queuenext.h ../src/queueexplain.h
+SOURCES += cortland-ctl.cpp ipcclient.cpp barstatus.cpp ../src/proof.cpp ../src/proofask.cpp ../src/queuenext.cpp ../src/queueexplain.cpp

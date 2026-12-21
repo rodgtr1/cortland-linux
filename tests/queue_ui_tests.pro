@@ -8,9 +8,9 @@ TARGET = queue_ui_tests
 TEMPLATE = app
 INCLUDEPATH += ../src
 HEADERS += ../src/queue.h ../src/queuenext.h ../src/queuecandidate.h ../src/queueexplain.h ../src/queuemodel.h ../src/taskboard.h \
-    ../src/verify.h ../src/proof.h ../src/proofsite.h ../src/config.h ../src/gitservice.h ../src/workspacebackend.h ../src/gitbranch.h ../src/gitwatch.h ../src/reviewcomments.h ../src/searchcore.h ../src/editor/editortext.h ../src/ipcserver.h \
+    ../src/verify.h ../src/proof.h ../src/proofask.h ../src/proofsite.h ../src/config.h ../src/gitservice.h ../src/workspacebackend.h ../src/gitbranch.h ../src/gitwatch.h ../src/reviewcomments.h ../src/searchcore.h ../src/editor/editortext.h ../src/ipcserver.h \
     ../src/theme.h ../src/markdowntext.h ../src/editor/markdownreader.h
 SOURCES += queue_ui_tests.cpp ../src/queue.cpp ../src/queueoverlap.cpp ../src/queuenext.cpp ../src/queuecandidate.cpp ../src/queueexplain.cpp ../src/queuemodel.cpp \
-    ../src/taskboard.cpp ../src/verify.cpp ../src/proof.cpp ../src/proofsite.cpp ../src/config.cpp \
+    ../src/taskboard.cpp ../src/verify.cpp ../src/proof.cpp ../src/proofask.cpp ../src/proofsite.cpp ../src/config.cpp \
     ../src/gitservice.cpp ../src/workspacebackend.cpp ../src/gitbranch.cpp ../src/gitwatch.cpp ../src/reviewcomments.cpp ../src/searchcore.cpp ../src/editor/editortext.cpp ../src/ipcserver.cpp ../src/theme.cpp ../src/markdowntext.cpp ../src/editor/markdownreader.cpp
 RESOURCES += ../src/resources.qrc

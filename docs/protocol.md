@@ -152,7 +152,7 @@ For each accepted fd:
 | `send(cmd)` | Write the line, `SHUT_WR`, then read until the **first `\n`** or EOF, up to 16 MiB. Parse the bytes as one JSON object. A `nil` result means "Cortland is not responding". The client does not wait for EOF, because a forked pane shell may hold an inherited fd. | `cortland-ctl`, `cortland-agent-status edit-gate` |
 | `sendFireAndForget(cmd)` | Write the line, `SHUT_WR`, `close`. **Never reads the reply.** | `cortland-agent-status <status>`, `cortland-telemetry` |
 | `stream(cmd, onLine)` | Write the line and **keep the write side open**. Hand every `\n`-terminated line to the callback until EOF. | `cortland-ctl events` |
-| `waitForLine(cmd, timeoutMS, match)` | Like `stream`, but returns on the first line the predicate accepts. Uses `SO_RCVTIMEO` for the deadline. | `cortland-ctl wait event`, MCP `cortland_wait_event` |
+| `waitForLine(cmd, timeoutMS, match)` | Like `stream`, but returns on the first line the predicate accepts. Uses `SO_RCVTIMEO` for the deadline. **[linux]** The deadline covers connecting and writing the request too, so a server that has stopped accepting can't hold the client. | `cortland-ctl wait event`, MCP `cortland_wait_event`, `cortland-agent-status busy` when the prompt asks for proof (§7.4) |
 | Pi `cortlandRequestDiff` | `socket.end(line)` (which half-closes), reads until the first `\n` or `end`, gives up after 600 s idle. | Pi edit gate |
 
 Consequences for the server:
@@ -1352,7 +1352,7 @@ Each entry is `{"hooks":[{"type":"command","command":"<cmd>"[,"timeout":N]}][,"m
 
 | Event | Command | Matcher | Timeout | What reaches the socket |
 |---|---|---|---|---|
-| `UserPromptSubmit` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` (or OSC) |
+| `UserPromptSubmit` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` (or OSC). A prompt that asks for proof also gets a note on stdout (§7.4) **[linux]**. |
 | `Stop` | `<bin>/cortland-agent-status done` | none | none | `agent_status done` |
 | `PreToolUse` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` |
 | `PermissionRequest` | `<bin>/cortland-agent-status ready` | none | none | `agent_status ready` (or `gated`, §7.4) |
@@ -1386,7 +1386,7 @@ command = "<cmd>"
 
 | Event | Command | What reaches the socket |
 |---|---|---|
-| `UserPromptSubmit` | `<bin>/cortland-agent-status busy` | OSC 666 if the hook has a tty, else `agent_status` |
+| `UserPromptSubmit` | `<bin>/cortland-agent-status busy` | OSC 666 if the hook has a tty, else `agent_status`. A prompt that asks for proof also gets a note on stdout (§7.4) **[linux]**. |
 | `Stop` | `<bin>/cortland-agent-status done` | same |
 | `PreToolUse` | `<bin>/cortland-agent-status busy` | same |
 | `PermissionRequest` | `<bin>/cortland-agent-status ready` | same. Sent as `gated` when `CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review`. |
@@ -1431,7 +1431,25 @@ installer installs it. Before its own confirmation dialog for a dangerous
   - Anything else prints `usage: cortland-agent-status busy|ready|done|idle|edit-gate`
     to stderr and exits 2.
 - **stdin:** read only if it isn't a TTY. Parsed as JSON for `message`, which
-  is used to drop the idle reminder.
+  is used to drop the idle reminder, and for `hook_event_name` and `prompt`
+  (below).
+- **stdout [linux]:** nothing, except for `busy` on a `UserPromptSubmit` whose
+  `prompt` asks for proof ("prove it", "show me it works":
+  `proof::asksForProof`). Then, after reporting the status, it prints one line,
+  which Claude Code and Codex both add to the agent's context for the turn:
+
+  ```json
+  {"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"The person asked for proof. …"}}
+  ```
+
+  The note says to open the `cortland-panes` skill and send a proof card with
+  `cortland-ctl proof` and `"want": "card"`. It isn't printed for text Cortland
+  wrote (a worker's brief, or a message starting with `<cortland`), for a
+  nested agent, without `CORTLAND_PANE_ID`, or in the pane of a queue item's
+  worker or reviewer, whose proof is refused (§13.3). To tell the last, it asks
+  `pane_current` and, for a task's worker, `task_status` (`queue_item` or
+  `queue_root` in the reply). It waits at most 1 s for both answers together,
+  connecting and writing included, and prints nothing without them.
 - **env:**
   - `CORTLAND_PANE_ID`: the socket address.
   - `CORTLAND_SOCKET_PATH`: the socket path.

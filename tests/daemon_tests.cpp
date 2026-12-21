@@ -6777,7 +6777,8 @@ private slots:
     // Proof isn't for the queue (taskboard::isQueueTask): a queue item's worker
     // and reviewer get no proof paragraph in their briefs, `cortland-ctl proof`
     // from either is refused and stores nothing, and the worker that reports
-    // having changed files isn't asked for it.
+    // having changed files isn't asked for it. "Prove it" typed to either gets
+    // no note about proof from the prompt hook.
     void queueWorkersAndReviewersSkipProof() {
         ReviewRig r;
         if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
@@ -6785,11 +6786,17 @@ private slots:
         QVERIFY(r.ready(""));
         r.verdict("accept", "Fine.");
         r.q.rig.write(QStringLiteral("proof.json"), R"({"summary": "s", "parts": [{"asked": "a", "proof": "b", "kind": "test"}]})");
+        const auto hook = [](const QByteArray& who) {
+            return "printf '%s' '{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"prove it\"}' | '" +
+                   NestRig::helper("cortland-agent-status").toUtf8() + "' busy >\"$d/" + who + "-hook.out\" 2>&1; "
+                   "echo \"exit=$?\" >>\"$d/" + who + "-hook.out\"\n";
+        };
         r.q.rig.write(QStringLiteral("worker.sh"),
                       "d=$(dirname \"$0\")\nbrief=${!#}\n"
                       "id=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
                       "printf '%s' \"$brief\" >\"$d/worker-brief-$id.txt\"\n" +
                           ReviewRig::inWorktree() +
+                          hook("worker") +
                           "echo changed > changed.txt\n"
                           "\"$CTL\" proof < \"$d/proof.json\" >\"$d/worker-proof.out\" 2>&1; echo \"exit=$?\" >>\"$d/worker-proof.out\"\n"
                           "git add changed.txt && git -c user.name=t -c user.email=t@t commit -qm changed\n"
@@ -6797,7 +6804,7 @@ private slots:
         r.q.rig.write(QStringLiteral("reviewer.sh"),
                       "d=$(dirname \"$0\")\nbrief=${!#}\n"
                       "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
-                      "printf '%s' \"$brief\" >\"$d/brief-$id.txt\"\n"
+                      "printf '%s' \"$brief\" >\"$d/brief-$id.txt\"\n" + hook("reviewer") +
                       "\"$CTL\" proof < \"$d/proof.json\" >\"$d/reviewer-proof.out\" 2>&1; echo \"exit=$?\" >>\"$d/reviewer-proof.out\"\n"
                       "\"$CTL\" queue verdict \"$id\" accept Fine. >>\"$d/verdict.out\" 2>&1\nsleep 60\n");
         r.add(QStringLiteral("qprfa"));
@@ -6816,6 +6823,9 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("reviewer-proof.out")).contains("exit="), 5000);
         const QByteArray reviewerOut = r.q.rig.read(QStringLiteral("reviewer-proof.out"));
         QVERIFY2(reviewerOut.contains("proof isn't for queue items") && reviewerOut.contains("exit=1"), reviewerOut.constData());
+
+        QCOMPARE(r.q.rig.read(QStringLiteral("worker-hook.out")), QByteArray("exit=0\n"));
+        QCOMPARE(r.q.rig.read(QStringLiteral("reviewer-hook.out")), QByteArray("exit=0\n"));
 
         const QString workerBrief = QString::fromUtf8(r.q.rig.read(QStringLiteral("worker-brief-qprfa.txt")));
         QVERIFY2(workerBrief.contains(QStringLiteral("Do queue item qprfa")), qPrintable(workerBrief.left(400)));
@@ -14714,6 +14724,103 @@ private slots:
             QVERIFY2(n.telemetry.isEmpty(), agent);
             QCOMPARE(n.state(), QStringLiteral("working"));
         }
+    }
+
+    // "Prove it", typed to an agent the person talks to: its prompt hook
+    // reports busy as ever, and prints what the agent is to do about it. Any
+    // other prompt or event, a message Cortland wrote, or a nested agent's
+    // hook prints nothing. (A queue worker's: queueWorkersAndReviewersSkipProof.)
+    void promptHookNotesAnAskForProof() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()) QSKIP("setsid not installed");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        int files = 0;
+        const auto payload = [&](const QString& event, const QString& prompt) {
+            const QString name = QStringLiteral("payload%1.json").arg(++files);
+            n.m.r.q.rig.write(name, QJsonDocument(QJsonObject{{QStringLiteral("hook_event_name"), event},
+                                                              {QStringLiteral("prompt"), prompt}}).toJson());
+            return QByteArray("status busy \"$(cat '" + n.path(name).toUtf8() + "')\"");
+        };
+        const QString submit = QStringLiteral("UserPromptSubmit");
+        const QByteArray ask = payload(submit, QStringLiteral("Prove it"));
+
+        QCOMPARE(n.tool("status ready"), QByteArray("[ready 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("ready"), 5000);
+        QByteArray said = n.tool(ask);
+        QVERIFY2(said.endsWith("\n[busy 0]\n") && said.count('\n') == 2, said.constData());
+        const QJsonObject out = QJsonDocument::fromJson(said.left(said.indexOf('\n'))).object();
+        QCOMPARE(out.keys(), QStringList{QStringLiteral("hookSpecificOutput")});
+        const QJsonObject hook = out.value(QStringLiteral("hookSpecificOutput")).toObject();
+        QCOMPARE(hook.value(QStringLiteral("hookEventName")).toString(), submit);
+        const QString note = hook.value(QStringLiteral("additionalContext")).toString();
+        for (const char* part : {"cortland-panes", "cortland-ctl proof", "\"want\": \"card\""})
+            QVERIFY2(note.contains(QLatin1String(part)), qPrintable(note));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 5000);
+
+        taskboard::Task t;
+        t.id = QStringLiteral("tk3f9");
+        t.request = QStringLiteral("Fix the dates and prove it");
+        taskboard::Worker w;
+        w.id = QStringLiteral("tk3f9.1");
+        w.role = QStringLiteral("impl");
+        const QList<QByteArray> silent{
+            payload(submit, QStringLiteral("Fix the dates")),
+            payload(QStringLiteral("PreToolUse"), QStringLiteral("prove it")),
+            payload(submit, agentmail::wrap(QStringLiteral("reviewer"), QStringLiteral("prove it"))),
+            payload(submit, taskboard::brief(t, w)),
+            "status busy '{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"prove it\"'",  // cut short
+            "status busy '{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":[\"prove it\"]}'",
+        };
+        for (const QByteArray& one : silent) {
+            QCOMPARE(n.tool("status ready"), QByteArray("[ready 0]\n"));
+            QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("ready"), 5000);
+            QCOMPARE(n.tool(one), QByteArray("[busy 0]\n"));
+            QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 5000);
+        }
+        // Outside a pane, in one this Cortland doesn't have, and nested.
+        QCOMPARE(n.tool("unset CORTLAND_PANE_ID; " + ask), QByteArray("[busy 0]\n"));
+        QCOMPARE(n.tool("CORTLAND_PANE_ID=" + QUuid::createUuid().toByteArray(QUuid::WithoutBraces) + "; " + ask),
+                 QByteArray("[busy 0]\n"));
+        n.m.r.q.rig.write(QStringLiteral("nested"), ". '" + n.path(QStringLiteral("env")).toUtf8() + "'\n" + ask + "\n");
+        QCOMPARE(n.tool("\"$d/bin/codex\" -c '. \"$0\"; exit $?' \"$d/nested\"; echo over"), QByteArray("[busy 0]\nover\n"));
+        // No Cortland, and one that takes the request and never answers.
+        QCOMPARE(n.tool("export CORTLAND_SOCKET_PATH=\"$d/none.sock\"; " + ask), QByteArray("[busy 0]\n"));
+        QLocalServer mute;
+        QVERIFY(mute.listen(n.path(QStringLiteral("mute.sock"))));
+        QElapsedTimer clock;
+        clock.start();
+        QCOMPARE(n.tool("export CORTLAND_SOCKET_PATH=\"$d/mute.sock\"; " + ask), QByteArray("[busy 0]\n"));
+        QVERIFY2(clock.elapsed() < 5000, qPrintable(QString::number(clock.elapsed())));
+
+        // One that has stopped accepting, with room for a single connection.
+        // Without a terminal, as Claude Code runs hooks, the busy report takes
+        // it, and the question about the pane can't even connect.
+        const QByteArray full = QFile::encodeName(n.path(QStringLiteral("full.sock")));
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        QVERIFY(size_t(full.size()) < sizeof addr.sun_path);
+        std::memcpy(addr.sun_path, full.constData(), size_t(full.size()));
+        const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        const auto closeListener = qScopeGuard([&] { ::close(listener); });
+        QCOMPARE(::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof addr), 0);
+        QCOMPARE(::listen(listener, 0), 0);
+        n.m.r.q.rig.write(QStringLiteral("full"), ". '" + n.path(QStringLiteral("env")).toUtf8() + "'\n" + ask + "\n");
+        clock.restart();
+        QCOMPARE(n.tool("export CORTLAND_SOCKET_PATH=\"$d/full.sock\"; setsid -w bash \"$d/full\""), QByteArray("[busy 0]\n"));
+        QVERIFY2(clock.elapsed() < 3000, qPrintable(QString::number(clock.elapsed())));
+        // The report is what filled it, and nothing else got in.
+        const int report = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        QVERIFY(report >= 0);
+        char sent[1024];
+        const ssize_t got = ::recv(report, sent, sizeof sent, 0);
+        ::close(report);
+        QVERIFY(got > 0);
+        QCOMPARE(QJsonDocument::fromJson(QByteArray(sent, got)).object().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("agent_status"));
+        QCOMPARE(::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC), -1);
     }
 
     // Mail for an agent in its turn waits for that turn's end, whatever an
