@@ -2732,6 +2732,19 @@ private slots:
         QVERIFY(!taskboard::brief(t, t.workers[0]).contains("Prove the outcome"));
     }
 
+    // Agents see only the description until they open the skill, and Claude
+    // Code cuts it short when the person has many skills.
+    void panesSkillDescriptionOpensWithAskingForProof() {
+        QFile file(QStringLiteral(CORTLAND_SOURCE_DIR "/src/agents/cortland-panes/SKILL.md"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QString prefix = QStringLiteral("\ndescription: ");
+        const QString skill = QString::fromUtf8(file.readAll());
+        const qsizetype at = skill.indexOf(prefix);
+        QVERIFY(at >= 0);
+        const QString start = skill.mid(at + prefix.size(), 150);
+        for (const char* said : {"\"prove it\"", "\"show me it works\""}) QVERIFY2(start.contains(said), said);
+    }
+
     // Interface files changed, no screenshots, and no [proof] serve and url:
     // the card says why and how to have them, read from the checkout's own
     // verify.toml; it goes once that's set. Otherwise there's no note.

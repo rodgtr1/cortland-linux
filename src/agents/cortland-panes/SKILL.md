@@ -1,6 +1,6 @@
 ---
 name: cortland-panes
-description: Control Cortland terminal panes and orchestrate visible worker agents. Use when running inside Cortland and asked to split work into panes, launch separate Claude/Codex processes, run servers or tests beside the current agent, inspect pane output, or wait for another pane or agent to finish. Also use when the user refers to a Cortland tab or pane by number or name, such as "see 779", "look at #482", or "the tab beside this one". Also use before building or running tests inside Cortland in a repository with `.cortland/verify.toml`.
+description: Control Cortland panes and worker agents, and send proof cards. Use inside Cortland when the person says "prove it" or "show me it works" (never send proof unasked), or asks to split work into panes, launch separate Claude/Codex processes, run servers or tests beside the current agent, inspect pane output, or wait for another pane or agent to finish. Also use when the user refers to a Cortland tab or pane by number or name, such as "see 779", "look at #482", or "the tab beside this one". Also use before building or running tests inside Cortland in a repository with `.cortland/verify.toml`.
 ---
 
 # Cortland Panes
