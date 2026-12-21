@@ -98,6 +98,9 @@ jobs:
       - name: Test the test runner
         run: sh tests/bin_test.sh
 
+      - name: Test the release script
+        run: sh tests/release_test.sh
+
       - name: Build
         run: bin/build
 
