@@ -35,6 +35,7 @@
 #include <sys/un.h>
 #include <atomic>
 #include <csignal>
+#include <sys/resource.h>
 #include <thread>
 #include <optional>
 #include <cstring>
@@ -1871,6 +1872,56 @@ private slots:
         f.close();
         QVERIFY(f.open(QIODevice::ReadOnly));
         QCOMPARE(f.readAll(), QByteArray("updated"));
+    }
+
+    // A write that fails, as on a full disk, says so and leaves no file, cut
+    // off part-way or empty. A file already there isn't touched.
+    void aTaskFileThatCantBeWrittenIsNotLeftBehind() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("tk3f9.md");
+        const QString there = dir.filePath("tk3fa.md");
+        const QString large(100 * 1024, 'x');
+        QString error, smallError, thereError;
+        QVERIFY(taskboard::createNew(there, "first", &error, false));
+        bool limited = false, made = true, smallMade = true, thereMade = true, left = true;
+        {
+            // No file may grow past the limit: the write fails with EFBIG.
+            // Nothing is printed meanwhile, as the output may be a file too.
+            rlimit was{};
+            QVERIFY(::getrlimit(RLIMIT_FSIZE, &was) == 0);
+            const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+            const auto restore = qScopeGuard([&] {
+                ::setrlimit(RLIMIT_FSIZE, &was);
+                std::signal(SIGXFSZ, handler);
+            });
+            rlimit low = was;
+            low.rlim_cur = 4096;
+            limited = ::setrlimit(RLIMIT_FSIZE, &low) == 0;
+            made = taskboard::createNew(path, large, &error, false);
+            left = QFileInfo::exists(path);
+            thereMade = taskboard::createNew(there, large, &thereError, false);
+            // Small enough to be buffered: only the flush fails.
+            low.rlim_cur = 0;
+            limited = limited && ::setrlimit(RLIMIT_FSIZE, &low) == 0;
+            smallMade = taskboard::createNew(path, "small", &smallError, false);
+        }
+        QVERIFY(limited);
+        QVERIFY(!made);
+        QVERIFY(!left);
+        const QString reason = QString::fromLocal8Bit(std::strerror(EFBIG));
+        QCOMPARE(error, QString("Couldn't write %1: %2").arg(path, reason));
+        QVERIFY(!smallMade);
+        QCOMPARE(smallError, QString("Couldn't write %1: %2").arg(path, reason));
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(!thereMade);
+        QVERIFY2(thereError.contains("already exists"), qPrintable(thereError));
+        QFile f(there);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("first"));
+        // With room again, it saves.
+        QVERIFY2(taskboard::createNew(path, large, &error, false), qPrintable(error));
+        QCOMPARE(QFileInfo(path).size(), qint64(large.size()));
     }
 
     // `cortland-ctl proof` input (proof.h): the documented shape, and what

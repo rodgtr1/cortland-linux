@@ -28,6 +28,7 @@
 #include <cstring>
 #include <poll.h>
 #include <csignal>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -13398,6 +13399,89 @@ private slots:
         QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
         QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qalow"))->sandboxAllow, QStringList{QDir::cleanPath(ok)});
         q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+    }
+
+    // A dropped file whose item can't be saved (a full disk) stays as it was,
+    // with the reason in the queue's errors, and leaves no item, whole or in part. A
+    // stack is saved whole or not at all. With room again, both are added,
+    // once each.
+    void queueKeepsADroppedFileItCantSave() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 1\n"));
+        QVERIFY(!q.status().isEmpty());  // the queue folder is watched from here
+        const QByteArray large = QByteArray(100 * 1024, 'x') + '\n';
+        const QByteArray one = "---\ntitle: Large idea\n---\n" + large;
+        // Its first phase fits under the limit below; the second doesn't.
+        const QByteArray stack = "---\ntitle: Large stack\nstack: true\n---\n\n## Phase one\n\nSmall.\n\n## Phase two\n\n" + large;
+        QVERIFY(queue::isStackPlan(QString::fromUtf8(stack)));
+        const QString onePath = QDir(q.qdir).filePath(QStringLiteral("large-idea.md"));
+        const QString stackPath = QDir(q.qdir).filePath(QStringLiteral("large-stack.md"));
+        // Written outside the queue folder first: the limit is this process's too.
+        q.rig.write(QStringLiteral("one.txt"), one);
+        q.rig.write(QStringLiteral("stack.txt"), stack);
+        auto files = [&] {
+            QStringList out;
+            QDirIterator walk(q.qdir, {QStringLiteral("*.md")}, QDir::Files, QDirIterator::Subdirectories);
+            while (walk.hasNext()) out << QFileInfo(walk.next()).fileName();
+            out.sort();
+            return out;
+        };
+        const QStringList dropped{QStringLiteral("large-idea.md"), QStringLiteral("large-stack.md")};
+        // As the queue panel gets them.
+        auto errors = [&] {
+            QStringList out;
+            const QJsonObject list = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                                {QStringLiteral("cwd"), q.root}});
+            for (const QJsonValue& v : list.value(QStringLiteral("result")).toObject().value(QStringLiteral("errors")).toArray())
+                out << v.toString();
+            return out.join(QLatin1Char('\n'));
+        };
+        {
+            // No file may grow past 64 KB (cortlandd runs in this process).
+            rlimit was{};
+            QVERIFY(::getrlimit(RLIMIT_FSIZE, &was) == 0);
+            const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+            const auto restore = qScopeGuard([&] {
+                ::setrlimit(RLIMIT_FSIZE, &was);
+                std::signal(SIGXFSZ, handler);
+            });
+            rlimit low = was;
+            low.rlim_cur = 64 * 1024;
+            QVERIFY(::setrlimit(RLIMIT_FSIZE, &low) == 0);
+            QVERIFY(QFile::rename(q.rig.dir.filePath(QStringLiteral("one.txt")), onePath));
+            QVERIFY(QFile::rename(q.rig.dir.filePath(QStringLiteral("stack.txt")), stackPath));
+            QTRY_VERIFY_WITH_TIMEOUT(errors().contains(QStringLiteral("large-idea.md: Couldn't write ")) &&
+                                         errors().contains(QStringLiteral("large-stack.md: Couldn't write ")),
+                                     10000);
+            QVERIFY2(errors().contains(QString::fromLocal8Bit(std::strerror(EFBIG))), qPrintable(errors()));
+            QCOMPARE(files(), dropped);
+            // The failed save changed the folder itself: that doesn't have it
+            // tried again and again, a few times a second.
+            QSet<QDateTime> tries;
+            QElapsedTimer t;
+            t.start();
+            while (t.elapsed() < 2000) {
+                tries << QFileInfo(q.qdir).lastModified();
+                QTest::qWait(20);
+            }
+            QVERIFY2(tries.size() <= 3, qPrintable(QString::number(tries.size())));
+            QCOMPARE(files(), dropped);
+        }
+        QFile f(onePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QVERIFY(f.readAll() == one);
+        QFile g(stackPath);
+        QVERIFY(g.open(QIODevice::ReadOnly));
+        QVERIFY(g.readAll() == stack);
+
+        // Room again: added without another change to the folder.
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(onePath) && !QFileInfo::exists(stackPath), 15000);
+        QStringList titles;
+        for (const queue::Item& it : queue::loadItems(q.qdir)) titles << it.title;
+        titles.sort();
+        QCOMPARE(titles, (QStringList{QStringLiteral("Large idea"), QStringLiteral("Phase one"), QStringLiteral("Phase two")}));
+        QCOMPARE(errors(), QString());
     }
 
     // Item files can come with a clone or pull (docs/queue.md, "By hand").
