@@ -1,5 +1,7 @@
 #pragma once
 
+#include "proofask.h"
+
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -289,10 +291,6 @@ bool missingSite(const Proof& p, const QStringList& changed, const Config& confi
 // repository turned off cards for this change. `never = ["**"]` turns them
 // off for the repository.
 bool cardsOff(const QStringList& changed, const Config& config);
-
-// Whether the request (or a worker's part) asks for proof: "show me it
-// works", "prove it", "with proof", ... (not a bare "show me").
-bool asksForProof(const QString& text);
 
 // A pane's agent began a new turn (`next` is "working", from "done", "idle"
 // or no state yet, and its hooks say so): a plain pane's proof from the turn

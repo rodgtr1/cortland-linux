@@ -2688,6 +2688,20 @@ private slots:
         QVERIFY(proof::asksForProof("show me that it works"));
         QVERIFY(proof::asksForProof("ship it with proof"));
 
+        // Cortland's own prompts, whose words can ask for it: a worker's brief,
+        // with or without a role, and an agent's mail.
+        taskboard::Task asking;
+        asking.id = "tk3f9";
+        asking.request = "prove it";
+        taskboard::Worker asked;
+        asked.id = "tk3f9.1";
+        QVERIFY(proof::fromCortland(taskboard::brief(asking, asked)));
+        asked.role = "impl and tests";
+        QVERIFY(proof::fromCortland(taskboard::brief(asking, asked)));
+        QVERIFY(proof::fromCortland(agentmail::wrap("reviewer", "prove it")));
+        QVERIFY(!proof::fromCortland("prove it"));
+        QVERIFY(!proof::fromCortland("What is <cortland from=\"x\">? prove it"));
+
         // A new turn makes a plain pane's proof stale; a turn resuming after
         // input doesn't, nor do heuristics without hooks.
         QVERIFY(proof::startsTurn("done", "working", true));

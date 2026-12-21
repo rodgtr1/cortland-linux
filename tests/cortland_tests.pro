@@ -40,6 +40,7 @@ HEADERS += \
     ../src/shellintegration.h \
     ../src/config.h \
     ../src/proof.h \
+    ../src/proofask.h \
     ../src/keptproof.h \
     ../src/proofsite.h \
     ../src/proofcard.h \
@@ -118,6 +119,7 @@ SOURCES += \
     ../src/shellintegration.cpp \
     ../src/config.cpp \
     ../src/proof.cpp \
+    ../src/proofask.cpp \
     ../src/keptproof.cpp \
     ../src/proofsite.cpp \
     ../src/proofcard.cpp \

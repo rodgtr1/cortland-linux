@@ -1,22 +1,25 @@
 // cortland-agent-status: called by agent hooks (Claude Code, Codex, Pi, agy)
 // to tell Cortland what the agent is doing, and (`edit-gate`) to route a Claude
-// Code or agy file edit through Cortland's approval desk. docs/protocol.md
-// §5–7.
+// Code or agy file edit through Cortland's approval desk. `busy` also tells an
+// agent whose person asked for proof how to send it. docs/protocol.md §5–7.
 //
 // A hook must never disrupt the agent: every failure exits 0 silently, and
 // the edit gate prints nothing when it can't get a decision, so the agent
 // falls back to its own permission prompt.
 
 #include "../src/pathutil.h"
+#include "../src/proofask.h"
 #include "agentancestry.h"
 #include "ipcclient.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringDecoder>
+#include <csignal>
 #include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
@@ -24,6 +27,7 @@
 namespace {
 
 constexpr int kProtocolVersion = 2;
+constexpr int kProofAskMs = 1000;  // for Cortland's answers about the pane, all told
 constexpr qsizetype kMaxBodyBytes = 4 * 1024 * 1024;
 
 QByteArray readStdin() {
@@ -105,6 +109,45 @@ bool claudeHasBackgroundShell() {
     return false;
 }
 
+void printLine(const QJsonObject& reply) {
+    const QByteArray out = QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n';
+    fwrite(out.constData(), 1, size_t(out.size()), stdout);
+}
+
+// Whether Cortland says the pane takes proof: it refuses a queue item's worker
+// or reviewer (taskboard::isQueueTask), whose task task_status names. False
+// when it can't tell, or Cortland doesn't answer in time.
+bool paneTakesProof(const QString& pane) {
+    QElapsedTimer clock;
+    clock.start();
+    const auto ask = [&](const QJsonObject& request) {
+        QJsonObject reply;
+        ipc::waitForLine(request, int(qMax<qint64>(0, kProofAskMs - clock.elapsed())), [&](const QByteArray& line) {
+            reply = QJsonDocument::fromJson(line).object();
+            return true;
+        });
+        return reply.value("ok").toBool() ? reply.value("result").toObject() : QJsonObject();
+    };
+    const QJsonObject info = ask({{"action", "pane_current"}, {"pane_id", pane}}).value("pane").toObject();
+    if (info.isEmpty()) return false;
+    const QString task = info.value("task").toString();
+    if (task.isEmpty()) return true;  // nobody's worker
+    const QJsonObject status = ask({{"action", "task_status"}, {"task", task}});
+    return !status.isEmpty() && !status.contains("queue_item") && !status.contains("queue_root");
+}
+
+// The person asked for proof ("prove it"): tells the agent to send a proof
+// card, as context for this turn. Claude Code and Codex take the same reply.
+void noteProofAsk(const QJsonObject& payload) {
+    if (payload.value("hook_event_name").toString() != "UserPromptSubmit") return;
+    const QString prompt = payload.value("prompt").toString();
+    if (!proof::asksForProof(prompt) || proof::fromCortland(prompt)) return;
+    const QString pane = qEnvironmentVariable("CORTLAND_PANE_ID");
+    if (pane.isEmpty() || !paneTakesProof(pane)) return;
+    printLine({{"hookSpecificOutput",
+                QJsonObject{{"hookEventName", "UserPromptSubmit"}, {"additionalContext", proof::cardNote()}}}});
+}
+
 int runStatus(const QString& arg) {
     QString status = canonical(arg);
     if (status.isEmpty()) {
@@ -139,6 +182,7 @@ int runStatus(const QString& arg) {
         if (qEnvironmentVariable("CORTLAND_ACTIVE_APPROVAL_REVIEWER") == "auto_review") status = "gated";
     }
     if (!reportOverTty(status)) reportOverSocket(status);
+    if (status == "busy") noteProofAsk(payload);
     return 0;
 }
 
@@ -209,9 +253,7 @@ void printDecision(bool agy, bool accepted, const QString& reason) {
             : QJsonObject{{"hookSpecificOutput", QJsonObject{{"hookEventName", "PreToolUse"},
                                                              {"permissionDecision", accepted ? "allow" : "deny"},
                                                              {"permissionDecisionReason", reason}}}};
-    const QByteArray out = QJsonDocument(decision).toJson(QJsonDocument::Compact);
-    fwrite(out.constData(), 1, size_t(out.size()), stdout);
-    fputc('\n', stdout);
+    printLine(decision);
 }
 
 int runEditGate() {
@@ -273,6 +315,7 @@ int runEditGate() {
 } // namespace
 
 int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);  // an agent that stopped reading: exit 0 all the same
     const QString arg = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
     // A nested agent's edits are gated too: only its status isn't the pane's.
     if (arg == "edit-gate") return runEditGate();

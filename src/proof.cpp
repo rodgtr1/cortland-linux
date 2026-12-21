@@ -347,14 +347,6 @@ bool cardsOff(const QStringList& changed, const Config& config) {
     return true;
 }
 
-bool asksForProof(const QString& text) {
-    static const QRegularExpression re(
-        QStringLiteral("\\b(show me (that )?(it|this|they|that) (works?|passes|pass)|prove (it|that|to me|this)|"
-                       "proof that|with proof|show (me )?(the )?proof|demonstrate (it|that))\\b"),
-        QRegularExpression::CaseInsensitiveOption);
-    return re.match(text).hasMatch();
-}
-
 Decision decide(const Signals& s) {
     Decision d;
     if (s.changed.isEmpty()) {

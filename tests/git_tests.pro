@@ -39,6 +39,7 @@ HEADERS += \
     ../src/turncoordinator.h \
     ../src/config.h \
     ../src/proof.h \
+    ../src/proofask.h \
     ../src/proofsite.h \
     ../src/proofcard.h \
     ../src/verify.h \
@@ -74,6 +75,7 @@ SOURCES += \
     ../src/turncoordinator.cpp \
     ../src/config.cpp \
     ../src/proof.cpp \
+    ../src/proofask.cpp \
     ../src/proofsite.cpp \
     ../src/proofcard.cpp \
     ../src/verify.cpp \
