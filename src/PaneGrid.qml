@@ -361,7 +361,15 @@ Item {
                  title: customTitle, sessions: sessions }
     }
 
-    onCurrentChanged: if (current) Qt.callLater(focusActivePane)
+    onCurrentChanged: if (current) Qt.callLater(focusOnShow)
+    // Not from a dialog that came up as the tab did, such as a question about
+    // one of its files: Enter would reach the pane behind it. Only one with
+    // the keys counts, as a tooltip is in the overlay too.
+    function focusOnShow() {
+        for (let i = grid.Window.activeFocusItem; i; i = i.parent)
+            if (i === grid.Overlay.overlay) return
+        focusActivePane()
+    }
     onTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
     onCustomTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
     onTabIdChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)

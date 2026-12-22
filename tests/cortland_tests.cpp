@@ -5433,6 +5433,39 @@ private slots:
         QCOMPARE(rig.pane(0), left);
     }
 
+    // A shortened tab title shows a tooltip under the pointer. Switching tabs
+    // while it's up gives the new tab's pane the keys all the same.
+    void switchingTabsUnderATooltipFocusesThePane() {
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.tabs() == 2 && rig.running(1), 15000);
+        rig.eval("[0, 1].forEach(i => grids.itemAt(i).customTitle = 'a title too long for its tab '.repeat(5))");
+        QVERIFY(rig.typingReachesVisiblePane());
+        const auto tooltip = [&] { return rig.eval("win.Overlay.overlay.visible").toBool(); };
+        // Rests the pointer on tab `i`'s title until its tooltip shows.
+        const auto hover = [&](int i) {
+            QQuickItem* strip = rig.find("TabStrip");
+            const qreal w = strip->property("tabWidth").toReal();
+            const QPoint at = strip->mapToScene(QPointF(i * (w + 1) + 30, strip->height() - 14)).toPoint();
+            QTest::mouseMove(rig.window, QPoint(at.x(), 400));
+            QTest::qWait(50);
+            QTest::mouseMove(rig.window, at);
+            QTest::mouseMove(rig.window, at + QPoint(1, 0));
+            return QTest::qWaitFor(tooltip, 5000);
+        };
+        QVERIFY(hover(0));
+        rig.clickTab(0);
+        QTRY_COMPARE(rig.current(), 0);
+        QVERIFY(rig.typingReachesVisiblePane());
+
+        QVERIFY(hover(0));
+        QTest::keyClick(rig.window, Qt::Key_Tab, Qt::ControlModifier);
+        QCOMPARE(rig.current(), 1);
+        QVERIFY(tooltip());
+        QVERIFY(rig.typingReachesVisiblePane());
+    }
+
     // No pane has it, two do, or its agent has ended or moved on: resumed in a
     // new tab, as before.
     void recallResumesWhatIsNotRunningInOnePlace_data() {
@@ -5603,14 +5636,18 @@ private slots:
         QVERIFY(daemon.start());
         RecallRig r;
         QVERIFY(r.w.ready());
-        DaemonPty worker;
-        QVERIFY(worker.start("/bin/sh", {"-c", "exec cat"}, "/tmp", {}, 80, 24, 0, 0));
-        QTRY_VERIFY(!worker.sessionId().isEmpty());
+        QString sid;
+        {
+            DaemonPty worker;  // detached again: nothing shows it
+            QVERIFY(worker.start("/bin/sh", {"-c", "exec cat"}, "/tmp", {}, 80, 24, 0, 0));
+            QTRY_VERIFY(!worker.sessionId().isEmpty());
+            sid = worker.sessionId();
+        }
         const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
         const QJsonObject meta{{"paneId", pane}, {"headless", true}, {"cwd", "/tmp"}, {"name", "worker"},
                                {"argv", QJsonArray{"codex"}}};
         r.w.automation.applyDaemonSnapshot(
-            {{"sessions", QJsonObject{{worker.sessionId(), QJsonObject{{"paneId", pane}, {"state", "working"},
+            {{"sessions", QJsonObject{{sid, QJsonObject{{"paneId", pane}, {"state", "working"},
                                                                        {"headless", true}, {"meta", meta},
                                                                        {"logPath", r.home.realLog("alpha")}}}}}});
         // Another pane's report leaves the worker's log known.
@@ -5632,7 +5669,7 @@ private slots:
 
         // Ended: it no longer counts, though its row is still listed.
         r.w.eval("win.closeAgentView()");
-        r.w.automation.applyDaemonStateEvent({{"kind", "session_exited"}, {"sessionId", worker.sessionId()}, {"paneId", pane}});
+        r.w.automation.applyDaemonStateEvent({{"kind", "session_exited"}, {"sessionId", sid}, {"paneId", pane}});
         QVERIFY(r.w.automation.isHeadless(pane));
         QCOMPARE(r.w.automation.paneRunningSession(r.home.log("alpha")), QString());
         r.pick("alpha");
@@ -5710,7 +5747,10 @@ private slots:
         QTRY_COMPARE(rig.question(1, order[0]), order[0] + " changed on disk");
         QCOMPARE(rig.current(), 1);
         rig.shot("3-question");
-        // Enter doesn't reach the text behind the question.
+        // The question has the keys: Enter reaches neither the text behind it
+        // nor the tab's terminal.
+        QVERIFY(rig.eval("(() => { for (let i = win.activeFocusItem; i; i = i.parent)"
+                         " if (i === win.Overlay.overlay) return true; return false })()").toBool());
         rig.key(Qt::Key_Return);
         QCOMPARE(rig.doc(1, order[0])->text(), QStringLiteral("new old"));
         if (!rig.question(1, order[0]).isEmpty()) rig.answer(1, order[0], "accept");
