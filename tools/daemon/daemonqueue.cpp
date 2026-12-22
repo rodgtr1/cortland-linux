@@ -93,6 +93,13 @@ QString now(bool ms) {
                                                       : QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"));
 }
 
+// "30 minutes", "60 s", "500 ms".
+static QString durationText(int ms) {
+    if (ms >= 120000 && ms % 60000 == 0) return QStringLiteral("%1 minutes").arg(ms / 60000);
+    if (ms >= 1000 && ms % 1000 == 0) return QStringLiteral("%1 s").arg(ms / 1000);
+    return QStringLiteral("%1 ms").arg(ms);
+}
+
 Git git(const QString& dir, const QStringList& args, int timeoutMs) {
     offTheEventLoop("git", args);
     {
@@ -113,7 +120,7 @@ Git git(const QString& dir, const QStringList& args, int timeoutMs) {
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
-        return {false, {}, QStringLiteral("git timed out")};
+        return {false, {}, QStringLiteral("git %1 timed out after %2").arg(args.value(0), durationText(timeoutMs))};
     }
     const bool normal = p.exitStatus() == QProcess::NormalExit;
     return {normal && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),

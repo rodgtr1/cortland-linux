@@ -270,7 +270,7 @@ QJsonObject conflictRefusal(const QString& root, const QString& commit, const QS
 QJsonObject updatePr(const QString& root, const QString& branch, const QString& commit, const QString& onto,
                      const QString& url, const QString& head, const QString& published, const Expect& expect,
                      bool preview, const std::function<QString()>& stopped,
-                     const std::function<QJsonObject()>& conflicts, QJsonObject out) {
+                     const std::function<QJsonObject()>& conflicts, int pushTimeoutMs, QJsonObject out) {
     auto fail = failWith;
     const int number = queue::prNumber(url);
     if (head.isEmpty() || number <= 0)
@@ -363,7 +363,8 @@ QJsonObject updatePr(const QString& root, const QString& branch, const QString& 
     // Leased on what origin had as checked: should it move meanwhile, the
     // push is refused (and it's a fast-forward, checked above).
     const Git push = git(root, {QStringLiteral("push"), QStringLiteral("--force-with-lease=refs/heads/%1:%2").arg(head, remote),
-                                QStringLiteral("origin"), QStringLiteral("%1:refs/heads/%2").arg(commit, head)});
+                                QStringLiteral("origin"), QStringLiteral("%1:refs/heads/%2").arg(commit, head)},
+                         pushTimeoutMs);
     if (!push.ok)
         return fail(QStringLiteral("Couldn't push %1 to %2: %3").arg(branch, head, lastLine(push.err, QStringLiteral("git push failed"))));
     out[QStringLiteral("pushed")] = true;
@@ -1237,7 +1238,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             inBackground(
                 this,
                 [root, branch, base, def, owner, pr, title, body, recUrl, recBranch, recPublished, commit, commitOf,
-                 accepted, preview, expect, expectBase, qdir, sid, cache = queueIntegrationCache()]() -> QJsonObject {
+                 accepted, preview, expect, expectBase, qdir, sid, cache = queueIntegrationCache(),
+                 pushTimeoutMs = m_queuePushTimeoutMs > 0 ? m_queuePushTimeoutMs : kGitPushTimeoutMs]() -> QJsonObject {
                     if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                     if (!pr) {
                         // Its worktree if it's still there, else one made for it.
@@ -1268,7 +1270,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), onto.onto}};
                     if (!onto.note.isEmpty()) out[QStringLiteral("note")] = onto.note;
                     if (!recUrl.isEmpty())
-                        return updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, stopped, conflicts, out);
+                        return updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, stopped, conflicts, pushTimeoutMs, out);
                     out[QStringLiteral("pr_branch")] = branch;
                     out[QStringLiteral("commit")] = commit;
                     // Origin's branch of that name, as origin has it now.
@@ -1301,7 +1303,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (remote != commit) {
                         const Git push = git(root, {QStringLiteral("push"),
                                                     QStringLiteral("--force-with-lease=refs/heads/%1:%2").arg(branch, remote),
-                                                    QStringLiteral("origin"), QStringLiteral("%1:refs/heads/%2").arg(commit, branch)});
+                                                    QStringLiteral("origin"), QStringLiteral("%1:refs/heads/%2").arg(commit, branch)},
+                                             pushTimeoutMs);
                         if (!push.ok)
                             return failWith(QStringLiteral("Couldn't push %1: %2")
                                                 .arg(branch, lastLine(push.err, QStringLiteral("git push failed"))));

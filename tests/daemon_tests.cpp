@@ -7273,6 +7273,20 @@ private slots:
         };
         auto check = [](const QString& why) { return why.isEmpty() ? true : (qWarning("%s", qPrintable(why)), false); };
 
+        // A pre-push hook slower than the push's limit (30 minutes, cut
+        // short here): the push is stopped, and says after how long.
+        const QString prePush = rig.dir.filePath(QStringLiteral("repo/.git/hooks/pre-push"));
+        auto slowHook = [&](bool on) {
+            QFile::remove(prePush);
+            if (on) {
+                rig.write(QStringLiteral("repo/.git/hooks/pre-push"), "#!/bin/sh\nsleep 3\n");
+                QFile(prePush).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            }
+            cortlandd::DaemonServer* server = rig.daemon->server;
+            QMetaObject::invokeMethod(server, [server, on] { server->setQueuePushTimeoutForTest(on ? 500 : 0); },
+                                      Qt::BlockingQueuedConnection);
+        };
+
         // New commits under the same name since the accept: never published as accepted.
         const QString a2 = commitOn(a, QStringLiteral("not accepted"));
         rig.git({QStringLiteral("update-ref"), QStringLiteral("refs/heads/queue/qpina-a"), a2});
@@ -7302,6 +7316,11 @@ private slots:
                               QStringLiteral("origin's queue/qpina-a moved since the preview"),
                               {{QStringLiteral("expect_remote"), QString()}, {QStringLiteral("expect_commit"), a}})));
         rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral(":refs/heads/queue/qpina-a")});
+        slowHook(true);
+        QVERIFY(check(refused("Open PR's push timed out", QStringLiteral("qpina"),
+                              QStringLiteral("Couldn't push queue/qpina-a: git push timed out after 500 ms"),
+                              {{QStringLiteral("expect_remote"), QString()}, {QStringLiteral("expect_commit"), a}})));
+        slowHook(false);
         // As previewed: pushed, created, and what origin has read back.
         res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("expect_remote"), QString()}, {QStringLiteral("expect_commit"), a}});
         QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
@@ -7376,6 +7395,11 @@ private slots:
         QCOMPARE(pv.value(QStringLiteral("remote_head")).toString(), x);
         QVERIFY(pv.value(QStringLiteral("foreign_push")).toBool());
         QCOMPARE(originHas(QStringLiteral("queue/qpina-a")), x);
+        slowHook(true);
+        QVERIFY(check(refused("Update PR's push timed out", QStringLiteral("qpina"),
+                              QStringLiteral("Couldn't push queue/qpinf-f to queue/qpina-a: git push timed out after 500 ms"),
+                              {{QStringLiteral("expect_remote"), x}, {QStringLiteral("expect_commit"), f}})));
+        slowHook(false);
         res = call("queue_stack_pr", QStringLiteral("qpina"), {{QStringLiteral("expect_remote"), x}, {QStringLiteral("expect_commit"), f}});
         QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
         QVERIFY(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("pushed")).toBool());
