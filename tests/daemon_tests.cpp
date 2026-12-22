@@ -10740,9 +10740,11 @@ private slots:
 
     // Queue items whose workers do what the test says (tell), each in its own
     // worktree, and whose window holds the checks it's asked to run.
-    static bool toldWorkers(ReviewRig& r, const QByteArray& config, const QStringList& ids, const QString& timeout = {}) {
+    static bool toldWorkers(ReviewRig& r, const QByteArray& config, const QStringList& ids, const QString& timeout = {},
+                            bool takesMail = false) {
         if (!r.ready("review = \"off\"\nmax_running = 2\n" + config)) return false;
         r.q.window->holdVerify = true;
+        r.q.window->commandPanes = takesMail;
         worktreePanes(r);
         r.q.rig.write(QStringLiteral("worker.sh"),
                       "d=$(dirname \"$0\")\nbrief=${!#}\n"
@@ -10879,7 +10881,7 @@ private slots:
         if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
         wire(r.q.rig);
         const QString holds = QStringLiteral("qapia"), id = QStringLiteral("qapib");
-        QVERIFY(toldWorkers(r, "", {holds, id}));
+        QVERIFY(toldWorkers(r, "", {holds, id}, {}, true));
         tell(r, holds, verifyAndWait());
         QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 10000);
         tell(r, id, QByteArray(kHook) + "hook busy\n" + verifyAndWait());
@@ -10900,7 +10902,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("api_error")), 5000);
         const QString note = blocked.workerId + QStringLiteral("'s turn ended on an API error (\"") + error +
                              QStringLiteral("\"). Answer it to try again, or open it from its card.");
-        QVERIFY2(r.taskFile(id).contains(note), qPrintable(r.taskFile(id)));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(note), 5000);  // written up to 250 ms later
         QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
         QVERIFY(!r.q.status().contains(QStringLiteral("paused_why")));
 
