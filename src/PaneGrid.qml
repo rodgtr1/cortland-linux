@@ -66,7 +66,7 @@ Item {
     // The queue pane's Go to pane and Open diff.
     signal queueGoToPane(string paneId)
     signal queueOpenDiff(string worktree, string base)
-    // The queue pane's Plan work with an agent: a new agent pane.
+    // The queue pane's Plan work with an agent or Fix with an agent: a new agent pane.
     signal queueOpenAgent(string directory, var argv, string title)
 
     ListModel { id: panes }

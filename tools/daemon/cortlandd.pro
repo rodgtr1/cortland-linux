@@ -70,6 +70,7 @@ SOURCES += \
     daemonqueue_pr.cpp \
     daemonqueue_audit.cpp \
     daemonqueue_followup.cpp \
+    daemonqueue_fix.cpp \
     daemonchecks.cpp \
     daemongate.cpp \
     daemonbaseline.cpp \

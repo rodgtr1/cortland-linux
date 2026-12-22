@@ -393,6 +393,12 @@ QString DaemonSession::currentCwd() const {
 
 bool DaemonSession::isWorker() const { return !meta.value(QStringLiteral("argv")).toArray().isEmpty(); }
 
+QStringList DaemonSession::launchArgv() const {
+    QStringList argv;
+    for (const QJsonValue& v : meta.value(QStringLiteral("argv")).toArray()) argv << v.toString();
+    return argv;
+}
+
 QString DaemonSession::repoRoot() const { return meta.value(QStringLiteral("repoRoot")).toString(); }
 
 bool DaemonSession::acceptsMessages() const {

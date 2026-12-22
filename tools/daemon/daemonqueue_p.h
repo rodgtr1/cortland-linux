@@ -20,6 +20,7 @@
 #include <QThreadPool>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -161,6 +162,27 @@ taskboard::Worker* latestReviewer(taskboard::Task& t);
 
 QString sandboxAllowError(const queue::Item& item);
 
+// git's (or gh's) last line, else `fallback`; and a commit in short.
+QString lastLine(const QString& err, const QString& fallback);
+QString shortSha(const QString& sha);
+// What a PR publishes is the accepted commit (`commit`, of item `of`), never
+// the branch as it is later (daemonqueue_rpc.cpp): why it doesn't hold any
+// more, empty when it does. missingAccepted: only whether every other
+// accepted phase and fix is in it.
+QString pinnedHolds(const QString& root, const QString& branch, const QString& commit, const QString& of,
+                    const QHash<QString, QString>& accepted);
+QString missingAccepted(const QString& root, const QString& branch, const QString& commit, const QString& of,
+                        const QHash<QString, QString>& accepted);
+QString heldText(const QString& sid, const queue::StackReady& rd);
+// A unit as the queue's files have it, for Fix with an agent: what it
+// publishes, or why nothing can be fixed for it.
+struct FixableUnit {
+    QString error, title;
+    QString prUrl, prBranch;
+    queue::StackReady rd;
+};
+FixableUnit fixableUnit(const QString& root, const QString& sid, const QString& def);
+
 // ---- Integration (daemonqueue_integration.cpp; docs/queue.md, "Integration") ----
 
 // What origin and GitHub last said, per repository, shared by every
@@ -239,6 +261,35 @@ struct TargetConflicts {
     QStringList files;  // in conflict (none: it merges)
 };
 TargetConflicts targetConflicts(const QString& root, const QString& head, const QString& branch, IntegrationCache& cache);
+// ---- Start a fix (daemonqueue_fix.cpp; docs/queue.md, "Fix with an agent") ----
+// All off the event loop.
+
+// The conflicts of a unit's accepted work with where its PR goes, or would
+// go. `error`: where that is isn't known yet.
+struct FoundConflicts {
+    QString error, onto;
+    TargetConflicts conflicts;
+};
+FoundConflicts findConflicts(const QString& root, const queue::StackReady& rd, const QString& def, IntegrationCache& cache);
+// The checks that failed on a unit's PR at the accepted commit, as origin and
+// GitHub have it now. `error`: why they can't be fixed from there.
+struct FoundChecks {
+    QString error, checks, target;  // `target`: the branch the PR goes onto
+    QJsonArray failed;
+};
+FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, IntegrationCache& cache);
+// The failing checks of `pr`, the first few with the end of their log.
+QJsonArray failedChecks(const QString& root, const queue::RemotePr& pr);
+// `f`'s fixTip and fixCommits: the unit's branch's tip and its commits on top
+// of the accepted one, when you started a fix there (by `f->contains`).
+void fixCommits(const QString& root, const queue::IntegrationUnit& u, const QList<queue::Item>& items, const Refs& refs,
+                queue::IntegrationFacts* f);
+// Commits from `from` to `to`, counted along the branch: a merge is one.
+int countCommits(const QString& root, const QString& from, const QString& to);
+// Why Update PR can't accept a fix's commits, `from` (accepted) to `tip` (as
+// the card showed it), as things are now. Empty when it can.
+QString fixRefusal(const QString& root, const QString& branch, const QString& from, const QString& tip, const QString& worktree);
+
 // Off the event loop: a disposable worktree, its folder and git's record of
 // it gone; what went wrong, if anything. The caller checks that it's one.
 QString removeDisposable(const QString& root, const QString& dir);

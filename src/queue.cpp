@@ -57,7 +57,7 @@ const QStringList kItemKeys = {
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
     QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"), QStringLiteral("checks_wait_ms"),
     QStringLiteral("base_commit"), QStringLiteral("paths"), QStringLiteral("tests"), QStringLiteral("merge_target"),
-    QStringLiteral("pr_repair"),
+    QStringLiteral("pr_repair"), QStringLiteral("fix_started"), QStringLiteral("reviewed_commit"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"),
@@ -285,6 +285,8 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("fix_of")) it.fixOf = v;
     else if (key == QLatin1String("merge_target")) it.mergeTarget = v;
     else if (key == QLatin1String("pr_repair")) it.prRepair = v;
+    else if (key == QLatin1String("fix_started")) it.fixStarted = v;
+    else if (key == QLatin1String("reviewed_commit")) it.reviewedCommit = v;
     else if (key == QLatin1String("checked")) it.checked = v;
     else if (key == QLatin1String("checks_detail")) it.checksDetail = v;
     else if (key == QLatin1String("finished")) it.finished = v;
@@ -382,6 +384,8 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("fix_of")) return formatString(it.fixOf);
     if (key == QLatin1String("merge_target")) return formatString(it.mergeTarget);
     if (key == QLatin1String("pr_repair")) return formatString(it.prRepair);
+    if (key == QLatin1String("fix_started")) return formatString(it.fixStarted);
+    if (key == QLatin1String("reviewed_commit")) return formatString(it.reviewedCommit);
     if (key == QLatin1String("checked")) return formatString(it.checked);
     if (key == QLatin1String("checks_detail")) return formatString(it.checksDetail);
     if (key == QLatin1String("finished")) return formatString(it.finished);
@@ -604,7 +608,8 @@ QStringList limitAgentItem(Item& it) {
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
                          !it.acceptedBy.isEmpty() || !it.acceptedCommit.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
                          !it.leadDelivered.isEmpty() || !it.unsent.isEmpty() ||
-                         !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.mergeTarget.isEmpty() || !it.prRepair.isEmpty() || !it.workerConversation.isEmpty() ||
+                         !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.mergeTarget.isEmpty() || !it.prRepair.isEmpty() ||
+                         !it.fixStarted.isEmpty() || !it.reviewedCommit.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
                          !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted ||
                          !it.runningSince.isEmpty() || it.ranSecs != 0 || !it.timedOut.isEmpty() || it.checksWaitMs != 0;
@@ -918,6 +923,8 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         // What was accepted belonged to the run a retry replaces: the next
         // accept records its own (published_* stay: they say what origin got).
         it.acceptedCommit.clear();
+        it.fixStarted.clear();
+        it.reviewedCommit.clear();
         it.leadAsked.clear();
         it.leadNote.clear();
         it.leadDelivered.clear();
@@ -1309,6 +1316,10 @@ bool canStart(const Item& it, const Lookup& lookup, const IsMerged& isMerged, co
                 if (!d || d->branch != b.branch || d->state != State::Done || d->acceptedCommit.isEmpty() ||
                     d->acceptedCommit == b.commit)
                     continue;
+                if (!d->fixStarted.isEmpty())
+                    return wait(QStringLiteral("%1's branch has moved since you started a fix there (accepted %2, at %3 now): "
+                                               "it waits until you accept the fix's commits with Update PR")
+                                    .arg(id, d->acceptedCommit.left(7), b.commit.left(7)));
                 return wait(QStringLiteral("%2's branch moved since it was accepted (accepted %3, at %4 now): move it back "
                                            "(git branch -f %1 %3), or put the new commits in a fix item and accept that")
                                 .arg(b.branch, id, d->acceptedCommit.left(7), b.commit.left(7)));
@@ -1752,12 +1763,14 @@ QString planBrief() {
         "and propose a plan with cortland-ctl queue propose (not queue add), so I can preview it in the queue panel.");
 }
 
-QStringList planAgentArgv(const QString& worker) {
+QStringList agentArgv(const QString& worker, const QString& brief) {
     QStringList argv = QProcess::splitCommand(worker.trimmed());
     if (argv.isEmpty()) argv << QStringLiteral("claude");
-    argv << planBrief();
+    argv << brief;
     return argv;
 }
+
+QStringList planAgentArgv(const QString& worker) { return agentArgv(worker, planBrief()); }
 
 QString taskRequest(const Item& it, const QList<Handoff>& deps) {
     QString out = QStringLiteral("Queue item %1: %2\n\n").arg(it.id, it.title.isEmpty() ? it.id : it.title);
@@ -2333,6 +2346,8 @@ QJsonObject toJson(const Item& it, bool body) {
     put("fix_of", it.fixOf);
     put("merge_target", it.mergeTarget);
     put("pr_repair", it.prRepair);
+    put("fix_started", it.fixStarted);
+    put("reviewed_commit", it.reviewedCommit);
     if (!it.fixOf.isEmpty()) put("fix_summary", fixSummary(it.body));
     if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;
     put("review_by", it.reviewBy);
@@ -2984,6 +2999,7 @@ BaseOwner baseOwner(const QString& base, const QList<Item>& items, const StackLo
     if (!owner) return o;
     o.id = owner->id;
     o.title = owner->title;
+    o.reviewedCommit = owner->reviewedCommit;
     if (!owner->stack.isEmpty()) {
         if (const std::optional<Stack> st = stack ? stack(owner->stack) : std::nullopt) {
             if (!st->title.trimmed().isEmpty()) o.title = st->title.trimmed();
@@ -3172,6 +3188,8 @@ QString stackPrBody(const Stack& stack, const StackReady& r, const QList<Item>& 
                                                 : QStringLiteral("review (%1): %2").arg(it->reviewModel, v));
         if (it->acceptedBy == QLatin1String("agent")) parts << QStringLiteral("accepted by agent");
         else if (it->acceptedBy == QLatin1String("you")) parts << QStringLiteral("accepted by you");
+        if (!it->reviewedCommit.isEmpty())
+            parts << QStringLiteral("commits since %1 are from a fix, not reviewed").arg(it->reviewedCommit.left(7));
         out << parts.join(QStringLiteral(" · "));
         const QString signoff = it->verdictText.trimmed();
         if (!signoff.isEmpty())
@@ -3182,9 +3200,12 @@ QString stackPrBody(const Stack& stack, const StackReady& r, const QList<Item>& 
     for (const QString& id : r.fixes) {
         const Item* it = byId.value(id);
         if (!it) continue;
-        fixes << QStringLiteral("- %1 · %2%3")
+        fixes << QStringLiteral("- %1 · %2%3%4")
                      .arg(it->title, stateName(it->state),
-                          r.openFixes.contains(id) ? QStringLiteral(", not on this branch") : QString());
+                          r.openFixes.contains(id) ? QStringLiteral(", not on this branch") : QString(),
+                          it->reviewedCommit.isEmpty()
+                              ? QString()
+                              : QStringLiteral(" · commits since %1 are from a fix, not reviewed").arg(it->reviewedCommit.left(7)));
     }
     if (!fixes.isEmpty()) out << QString() << QStringLiteral("## Fixes") << QString() << fixes;
     return out.join(QLatin1Char('\n')) + QLatin1Char('\n');
@@ -3402,6 +3423,21 @@ QString normUrl(QString u) {
 }
 
 }  // namespace
+
+QString fixCommitsText(int n) {
+    return n == 1 ? QStringLiteral("1 new commit from your fix") : QStringLiteral("%1 new commits from your fix").arg(n);
+}
+
+QString fixHistoryText(int n, const QString& from, const QString& to) {
+    return QStringLiteral("%1 from a fix you accepted, not reviewed: %2 to %3.")
+        .arg(n == 1 ? QStringLiteral("1 commit") : QStringLiteral("%1 commits").arg(n), sha7(from), sha7(to));
+}
+
+void acceptFix(Item& it, const QString& tip) {
+    if (it.reviewedCommit.isEmpty()) it.reviewedCommit = it.acceptedCommit;
+    it.acceptedCommit = tip;
+    it.acceptedBy = QStringLiteral("you");
+}
 
 QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, const IntegrationFacts& f) {
     QHash<QString, const Item*> byId;
@@ -3645,8 +3681,22 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
                        .arg(titled(openFix), fixStands(openFix),
                             hasPr ? QStringLiteral(" (%1 will need it)").arg(prName) : QString()),
                    QStringLiteral("wait"));
+    // Commits of a fix you started, on top of the accepted one: yours to
+    // accept, so not `diverged` as anyone else's would be.
+    const QString fixText = QStringLiteral("%1 has %2 (%3) on top of the accepted %4, not reviewed")
+                                .arg(newest ? newest->branch : QString(), fixCommitsText(f.fixCommits), sha7(f.fixTip),
+                                     sha7(acceptedCommit));
+    if (f.fixCommits > 0)
+        out[QStringLiteral("fix")] = QJsonObject{{QStringLiteral("tip"), f.fixTip},
+                                                 {QStringLiteral("commits"), f.fixCommits},
+                                                 {QStringLiteral("text"), fixCommitsText(f.fixCommits)}};
     if (!hasPr) {
         if (!f.onto.waits.isEmpty()) return set(QStringLiteral("waiting"), f.onto.waits, QStringLiteral("wait"));
+        if (f.fixCommits > 0)
+            return set(QStringLiteral("fix_commits"),
+                       QStringLiteral("%1: Open PR accepts it and publishes it onto %2")
+                           .arg(fixText, f.onto.onto.isEmpty() ? f.defaultBranch : f.onto.onto),
+                       QStringLiteral("open_pr"));
         return set(QStringLiteral("not_published"),
                    QStringLiteral("%1 (accepted %2) isn't on a PR yet: Open PR publishes it onto %3")
                        .arg(newest ? newest->branch : QString(), sha7(acceptedCommit),
@@ -3656,6 +3706,12 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     // A recorded PR: only fresh answers tell what it has. GitHub's first
     // (a merged PR's answer never goes stale), then, for an open PR, origin's.
     auto notKnown = [&](const QString& state, const QString& who, const QString& error, qint64 at) {
+        // The fix is known without asking anyone, and Update PR asks origin
+        // and GitHub itself.
+        if (f.fixCommits > 0 && (!f.pr.ok || f.pr.state == QLatin1String("OPEN")))
+            return set(QStringLiteral("fix_commits"),
+                       QStringLiteral("%1: Update PR checks what %2 has, then accepts it and moves %2 to it").arg(fixText, prName),
+                       QStringLiteral("push_to_pr"));
         QString reason;
         if (state == QLatin1String("offline")) {
             QString why = error.trimmed();
@@ -3722,8 +3778,26 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     if (remoteHead.isEmpty())
         return set(QStringLiteral("diverged"), QStringLiteral("origin has no %1 (%2's head branch)").arg(u.prBranch, prName),
                    QStringLiteral("resolve"));
-    const bool external = !u.publishedCommit.isEmpty() && remoteHead != u.publishedCommit;
+    // One that already has the fix is what Update PR would push.
+    const bool external = !u.publishedCommit.isEmpty() && remoteHead != u.publishedCommit &&
+                          !(f.fixCommits > 0 && remoteHead == f.fixTip);
     if (external) out[QStringLiteral("external_push")] = true;
+    if (f.fixCommits > 0) {
+        const std::optional<bool> forward = contains(remoteHead, f.fixTip);
+        if (!forward)
+            return set(QStringLiteral("unknown"),
+                       QStringLiteral("origin's %1 is at %2, which this repository doesn't have (pushed from elsewhere?): "
+                                      "fetch origin to tell")
+                           .arg(u.prBranch, sha7(remoteHead)),
+                       QStringLiteral("resolve"));
+        if (!*forward)
+            return set(QStringLiteral("diverged"),
+                       QStringLiteral("origin's %1 (%2) has commits your fix (%3) doesn't: pushed from elsewhere")
+                           .arg(u.prBranch, sha7(remoteHead), sha7(f.fixTip)),
+                       QStringLiteral("resolve"));
+        return set(QStringLiteral("fix_commits"),
+                   QStringLiteral("%1: Update PR accepts it and moves %2 to it").arg(fixText, prName), QStringLiteral("push_to_pr"));
+    }
     if (missing.isEmpty()) {
         if (remoteHead == acceptedCommit)
             return set(QStringLiteral("published"), QStringLiteral("%1 has %2, everything accepted").arg(prName, sha7(acceptedCommit)),

@@ -28,6 +28,20 @@ public slots:
     void open(const QUrl& url) { urls << url.toString(); }
 };
 
+// What the panel asks its window for: a new agent tab, {directory, argv,
+// title}, or a pane to go to.
+class WindowAsks : public QObject {
+    Q_OBJECT
+public:
+    QList<QVariantList> agents;
+    QStringList wentTo;
+public slots:
+    void agent(const QString& directory, const QVariant& argv, const QString& title) {
+        agents << QVariantList{directory, argv.toList(), title};
+    }
+    void pane(const QString& id) { wentTo << id; }
+};
+
 class FakeDesktop : public QObject {
     Q_OBJECT
 public:
@@ -197,6 +211,9 @@ struct Panel {
     FakeDesktop desktop;
     QQmlPropertyMap config;
     UrlCatcher urls;
+    WindowAsks asks;
+    QList<QVariantList>& agents = asks.agents;
+    QStringList& wentTo = asks.wentTo;
     QQuickView window;
     QQuickItem* view = nullptr;
 
@@ -220,6 +237,8 @@ struct Panel {
         view = window.rootObject();
         QVERIFY(view);
         view->setProperty("directory", daemon.root);
+        QVERIFY(QObject::connect(view, SIGNAL(openAgent(QString,QVariant,QString)), &asks, SLOT(agent(QString,QVariant,QString))));
+        QVERIFY(QObject::connect(view, SIGNAL(goToPane(QString)), &asks, SLOT(pane(QString))));
         window.show();
         QVERIFY(QTest::qWaitForWindowExposed(&window));
         QTRY_VERIFY(find("queueReady:qlos1"));
@@ -276,6 +295,7 @@ struct Panel {
 };
 
 static const QString kMarking = QStringLiteral("Marking…");
+static const QString kFix = QStringLiteral("Fix with an agent");
 static const QString kOpenPr = QStringLiteral("Open PR");
 static const QString kOpening = QStringLiteral("Opening PR…");
 static const QString kChecking = QStringLiteral("Checking…");
@@ -510,6 +530,33 @@ private slots:
         QTRY_COMPARE(p.daemon.waiting.size(), 1);
         QTest::qWait(100);
         QCOMPARE(p.daemon.count("queue_stack_pr"), 1);
+    }
+
+    // It offers the same fix, and the way to its agent while that's open.
+    void theDrawerOffersTheFixToo() {
+        Panel p;
+        p.open(1300);
+        p.view->setProperty("selected", "qlos1");
+        QTRY_VERIFY(p.view->property("drawerOpen").toBool());
+        p.settle();
+        QJsonObject v{{"unit", "sone1"}, {"kind", "stack"}, {"title", "x"}, {"status", "not_published"}, {"next_action", "open_pr"},
+                      {"candidate", QJsonObject{{"state", "conflict"}, {"headline", "Conflict with main · 1 file"},
+                                                {"action", "start_fix"}, {"label", kFix}}}};
+        auto show = [&] { p.view->setProperty("detail", QVariantMap{{"id", "qlos1"}, {"integration", v.toVariantMap()}}); };
+        show();
+        QTRY_COMPARE(p.text("queueDrawerNext"), kFix);
+        QVERIFY(!p.find("queueMergeAction:sone1", p.find("queueDrawer"))->isVisible());  // one button, not two
+        p.tap("queueDrawerNext");
+        QTRY_COMPARE(p.daemon.count("queue_start_fix", "sone1"), 1);
+        p.daemon.ok(0, {{"existing", false}, {"worktree", "/r/wt"}, {"argv", QJsonArray{"claude", "Fix it"}}});
+        QTRY_COMPARE(p.agents.size(), 1);
+        p.settle();
+        v["fix_pane"] = "p2";
+        show();
+        QTRY_COMPARE(p.text("queueDrawerNext"), QString("Go to agent"));
+        p.tap("queueDrawerNext");
+        QTRY_COMPARE(p.wentTo, QStringList{"p2"});
+        QCOMPARE(p.daemon.count("queue_start_fix"), 1);
     }
 
     // No answer in time, and cortlandd is at it still: nothing is sent
@@ -747,10 +794,53 @@ private slots:
         p.shot(QString("next-wait-%1").arg(width));
     }
 
+    // Commits of a fix you started: the card says how many, and Update PR
+    // sends the tip it showed. Accepted, the drawer says they weren't reviewed.
+    void fixCommitsOfferUpdatePr_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1300;
+        QTest::newRow("sidebar") << 360;
+    }
+    void fixCommitsOfferUpdatePr() {
+        QFETCH(int, width);
+        const QString a(40, 'a'), tip(40, 'b');
+        Panel p;
+        p.open(width);
+        QJsonObject v = published();
+        v["status"] = "fix_commits";
+        v["next_action"] = "push_to_pr";
+        v["accepted"] = QJsonObject{{"commit", a}};
+        v["fix"] = QJsonObject{{"tip", tip}, {"commits", 1}, {"text", queue::fixCommitsText(1)}};
+        p.daemon.integ["sone1"] = v;
+        p.daemon.changed();
+        QTRY_COMPARE(p.text("queueNextHeadline:sone1"), QString("1 new commit from your fix"));
+        p.settle();
+        QCOMPARE(p.text("queueStackPr:sone1"), QString("Update PR"));
+        p.shot(QString("fix-commits-card-%1").arg(width));
+        p.tap("queueStackPr:sone1");
+        QTRY_COMPARE(p.daemon.count("queue_stack_pr", "sone1"), 1);
+        QCOMPARE(p.daemon.asked.last()["expect_commit"].toString(), tip);
+
+        p.daemon.integ["sone1"] = published();
+        p.daemon.extra["qone1"] = QJsonObject{
+            {"accepted_commit", tip}, {"accepted_by", "you"}, {"reviewed_commit", a},
+            {"reviews", QJsonArray{QJsonObject{{"round", 1}, {"verdict", "accept"}, {"label", "accept"}, {"text", "Reads well."},
+                                               {"by", "agent"}, {"action", "accepted"}, {"at", "2026-12-21T10:00:00Z"}},
+                                   QJsonObject{{"verdict", ""}, {"label", "not reviewed"}, {"text", queue::fixHistoryText(1, a, tip)},
+                                               {"by", "you"}, {"action", "fix_accepted"}, {"at", "2026-12-21T11:00:00Z"}}}}};
+        p.daemon.ok(0, {{"url", "https://example.invalid/pull/9"}, {"accepted_commit", tip}});
+        p.settle();
+        QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
+        QTRY_VERIFY(p.shown("queueDrawerNotReviewed"));
+        QTest::qWait(350);
+        QCOMPARE(p.find("queueDrawerNotReviewed")->property("value").toString(), QString("commits after aaaaaaa, from a fix you accepted"));
+        p.shot(QString("fix-accepted-drawer-%1").arg(width));
+    }
+
     // Its work conflicts with main: the card says with what and in how many
-    // files, and Fix conflicts is the one button in Open PR's place. Which
-    // files is the drawer's (and the tooltip's) at any width. One request a
-    // click, and what came of it is said.
+    // files, once, and Fix with an agent is the one button in Open PR's place.
+    // Which files is the drawer's (and the tooltip's) at any width. A click
+    // opens the agent cortlandd answers with, or goes to the open one.
     void conflictOffersOneFix_data() {
         QTest::addColumn<int>("width");
         QTest::newRow("pane") << 1300;
@@ -776,14 +866,14 @@ private slots:
         QTRY_COMPARE(p.daemon.count("queue_stack_pr"), 1);
         p.daemon.integ["sone1"] = conflict;
         p.daemon.fail(0, "Nothing was pushed: it conflicts with main in 3 files.");
-        QTRY_COMPARE(p.text("queueStackPr:sone1"), QString("Fix conflicts"));
+        QTRY_COMPARE(p.text("queueStackPr:sone1"), kFix);
         p.settle();
         QCOMPARE(p.text("queueStackPrProblem:sone1"), QString());
         QMetaObject::invokeMethod(p.view, "say", Q_ARG(QVariant, ""), Q_ARG(QVariant, false));
-        QCOMPARE(p.text("queueMergeHeadline:sone1"), QString("Conflict with main · 3 files"));
-        QVERIFY(!p.find("queueMergeHeadline:sone1")->property("truncated").toBool());
-        QCOMPARE(p.find("queueMergeHeadline:sone1")->property("lineCount").toInt(), 1);
-        QVERIFY(!p.shown("queueMergeAction:sone1"));  // one button, not two
+        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("Conflict with main · 3 files"));
+        QVERIFY(!p.find("queueNextHeadline:sone1")->property("truncated").toBool());
+        QCOMPARE(p.find("queueNextHeadline:sone1")->property("lineCount").toInt(), 1);
+        QVERIFY(!p.shown("queueMerge:sone1") && !p.shown("queueMergeAction:sone1"));  // one line and one button, not two
         QVERIFY(!p.shown("queueMergeLine:0") && !p.shown("queueMergeWhy:sone1"));
         p.shot(QString("conflict-card-%1").arg(width));
 
@@ -797,23 +887,57 @@ private slots:
             QVERIFY(line && line->isVisible());
             QVERIFY(line->property("text").toString().contains(f.trial.files[i].toObject()["path"].toString()));
         }
-        QVERIFY(!p.find("queueMergeAction:sone1", drawer)->isVisible());  // read only: no new fix item
+        QVERIFY(!p.find("queueMergeAction:sone1", drawer)->isVisible());  // read only: no fix from here
+        QVERIFY(p.find("queueNextHeadline:sone1", drawer)->isVisible());
+        QVERIFY(!p.find("queueMergeHeadline:sone1", drawer)->isVisible());  // the same words, said once
         p.shot(QString("conflict-drawer-%1").arg(width));
         QMetaObject::invokeMethod(p.view, "closeDrawer");
         QTest::qWait(350);
 
         p.tap("queueStackPr:sone1");
         p.tap("queueStackPr:sone1");
-        QTRY_COMPARE(p.daemon.count("queue_fix_conflicts", "sone1"), 1);
+        QTRY_COMPARE(p.daemon.count("queue_start_fix", "sone1"), 1);
         QVERIFY(!p.enabled("queueStackPr:sone1"));
-        p.daemon.ok(1, {{"created", true}, {"id", "qfix1"}, {"target_branch", "main"}});
-        QTRY_COMPARE(p.notice(), QString("Added qfix1 to resolve the conflicts with main."));
-        QCOMPARE(p.daemon.count("queue_fix_conflicts"), 1);
+        p.daemon.ok(1, {{"existing", false}, {"worktree", "/r/wt"}, {"argv", QJsonArray{"claude", "Fix it"}}});
+        QTRY_COMPARE(p.agents.size(), 1);
+        QCOMPARE(p.agents[0], (QVariantList{"/r/wt", QVariantList{"claude", "Fix it"}, "Fix · Stack sone1"}));
+        QCOMPARE(p.daemon.count("queue_start_fix"), 1);
+        QVERIFY(p.wentTo.isEmpty());
+        QCOMPARE(p.notice(), QString());
+        // Open already, though the card hadn't heard: its pane.
+        p.settle();
         p.tap("queueStackPr:sone1");
-        QTRY_COMPARE(p.daemon.count("queue_fix_conflicts"), 2);
-        p.daemon.ok(2, {{"created", false}, {"conflict", false}, {"target_branch", "main"}});
-        QTRY_COMPARE(p.notice(), QString("It doesn't conflict with main any more."));
+        QTRY_COMPARE(p.daemon.count("queue_start_fix"), 2);
+        p.daemon.ok(2, {{"existing", true}, {"pane", "p1"}});
+        QTRY_COMPARE(p.wentTo, QStringList{"p1"});
+        QCOMPARE(p.agents.size(), 1);
+        // Refused: why stays beside the button, and it's offered again.
+        p.settle();
+        p.tap("queueStackPr:sone1");
+        QTRY_COMPARE(p.daemon.count("queue_start_fix"), 3);
+        const QString no = "Nothing was started: /r/wt has uncommitted changes (a.txt). Commit or remove them first";
+        p.daemon.fail(3, no);
+        QTRY_COMPARE(p.text("queueStackPrProblem:sone1"), no);
+        p.daemon.changed();
+        p.settle();
+        QCOMPARE(p.text("queueStackPrProblem:sone1"), no);
+        QVERIFY(p.enabled("queueStackPr:sone1"));
         QCOMPARE(p.daemon.count("queue_stack_pr"), 1);
+
+        // Its agent's tab is open: the button goes there and asks nothing.
+        QJsonObject open = conflict;
+        open["fix_pane"] = "p2";
+        p.daemon.integ["sone1"] = open;
+        p.daemon.changed();
+        QTRY_COMPARE(p.text("queueStackPr:sone1"), QString("Go to agent"));
+        p.settle();
+        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("Conflict with main · 3 files"));
+        QVERIFY(!p.shown("queueStackPrProblem:sone1") && !p.shown("queueMergeAction:sone1"));
+        QMetaObject::invokeMethod(p.view, "say", Q_ARG(QVariant, ""), Q_ARG(QVariant, false));
+        p.shot(QString("conflict-go-to-agent-%1").arg(width));
+        p.tap("queueStackPr:sone1");
+        QTRY_COMPARE(p.wentTo, (QStringList{"p1", "p2"}));
+        QCOMPARE(p.daemon.count("queue_start_fix"), 3);
 
         // On its PR already: the same one line and one button, and the PR's
         // own line still opens it.
@@ -824,16 +948,16 @@ private slots:
         QTRY_VERIFY(p.text("queueNextPr:sone1").startsWith("PR #9"));
         p.settle();
         QCOMPARE(p.text("queueNextHeadline:sone1"), QString("Conflict with main · 3 files"));
-        QCOMPARE(p.text("queueStackPr:sone1"), QString("Fix conflicts"));
+        QCOMPARE(p.text("queueStackPr:sone1"), kFix);
         QVERIFY(!p.shown("queueMerge:sone1"));
         p.shot(QString("pr-conflict-%1").arg(width));
         p.tap("queueStackPr:sone1");
-        QTRY_COMPARE(p.daemon.count("queue_fix_conflicts"), 3);
+        QTRY_COMPARE(p.daemon.count("queue_start_fix"), 4);
     }
 
     // With its PR open the card stays: the PR, one line saying how it does on
-    // GitHub, and one filled button. Each check is the drawer's. Repair PR
-    // asks once a click and says what came of it; it never pushes.
+    // GitHub, and one filled button. Each check is the drawer's. Fix with
+    // an agent asks once a click, and opens the agent; it never pushes.
     void openPrSaysHowItDoes_data() {
         QTest::addColumn<int>("width");
         QTest::newRow("pane") << 1300;
@@ -902,11 +1026,11 @@ private slots:
         // GitHub's word on a conflict, where git here had no say.
         set({check("build", "COMPLETED", "SUCCESS")}, "DIRTY", "CONFLICTING");
         refresh();
-        calm("Conflict with main", "Fix conflicts");
+        calm("Conflict with main", kFix);
 
         set({check("build", "COMPLETED", "SUCCESS"), check("app-tests", "COMPLETED", "FAILURE")});
         refresh();
-        calm("CI failed · app-tests", "Repair PR");
+        calm("CI failed · app-tests", kFix);
         p.shot(QString("pr-ci-failed-%1").arg(width));
         // The drawer has each check, the failed one first.
         QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
@@ -921,17 +1045,28 @@ private slots:
 
         p.tap(button);
         p.tap(button);
-        QTRY_COMPARE(p.daemon.count("queue_repair_pr", "sone1"), 1);
+        QTRY_COMPARE(p.daemon.count("queue_start_fix", "sone1"), 1);
         QVERIFY(!p.enabled(button));
-        p.daemon.ok(0, {{"created", true}, {"id", "qfix1"}, {"failed_checks", QJsonArray{"app-tests"}}});
-        QTRY_COMPARE(p.notice(), QString("Added qfix1 to repair app-tests."));
-        QCOMPARE(p.daemon.count("queue_repair_pr"), 1);
+        p.daemon.ok(0, {{"existing", false}, {"worktree", "/r/wt"}, {"argv", QJsonArray{"claude", "Fix it"}}});
+        QTRY_COMPARE(p.agents.size(), 1);
+        QCOMPARE(p.daemon.count("queue_start_fix"), 1);
         p.settle();
         p.tap(button);
-        QTRY_COMPARE(p.daemon.count("queue_repair_pr"), 2);
-        p.daemon.fail(1, "Nothing was added: someone else pushed to it");
-        QTRY_COMPARE(p.text("queueStackPrProblem:sone1"), QString("Nothing was added: someone else pushed to it"));
+        QTRY_COMPARE(p.daemon.count("queue_start_fix"), 2);
+        const QString no = "Nothing was started: someone else pushed to it";
+        p.daemon.fail(1, no);
+        QTRY_COMPARE(p.text("queueStackPrProblem:sone1"), no);
+        refresh();  // as after every refusal: it's still why
+        QCOMPARE(p.text("queueStackPrProblem:sone1"), no);
         QCOMPARE(p.daemon.count("queue_stack_pr"), 0);
+        // Its agent's tab is open: the check is still what's wrong.
+        p.daemon.integ["sone1"]["fix_pane"] = "p1";
+        refresh();
+        calm("CI failed · app-tests", "Go to agent");
+        QVERIFY(!p.shown("queueStackPrProblem:sone1"));
+        p.tap(button);
+        QTRY_COMPARE(p.wentTo, QStringList{"p1"});
+        QCOMPARE(p.daemon.count("queue_start_fix"), 2);
 
         // Merged: the card is gone.
         p.daemon.integ["sone1"] = {{"status", "merged"}, {"next_action", "none"}};
@@ -1024,8 +1159,8 @@ private slots:
             f.trial.files = {QJsonObject{{"path", "src/QueueView.qml"}, {"kind", "contents"}, {"why", "both changed the same lines"}}};
         });
         refresh();
-        QCOMPARE(p.text("queueMergeHeadline:sone1"), QString("Conflict with main · 1 file"));
-        QCOMPARE(p.text("queueStackPr:sone1"), QString("Fix conflicts"));
+        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("Conflict with main · 1 file"));
+        QCOMPARE(p.text("queueStackPr:sone1"), kFix);
         for (const char* outcome : {"failed", "error"}) {
             set("main", at, 0, last(outcome));
             refresh();

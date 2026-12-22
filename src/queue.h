@@ -159,8 +159,9 @@ struct Item {
     // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
     QString acceptedBy;  // accepted_by
     // accepted_commit: the commit its branch had when it was accepted (the
-    // one reviewed, for the agent's accept), set once by the accept and
-    // never moved after it; a retry clears it (a new run accepts its own).
+    // one reviewed, for the agent's accept), set by the accept and moved
+    // after it only by you, accepting a fix's commits (acceptFix); a retry
+    // clears it (a new run accepts its own).
     // A PR publishes this commit, never the branch as it is later, so
     // commits added to the branch since are never passed off as accepted.
     // Empty on items accepted before it was kept, or whose branch was gone.
@@ -238,14 +239,20 @@ struct Item {
     // so Resume carries it on in the same conversation (cleared by a new run).
     QString timedOut;  // timed_out
 
-    // Set by Fix conflicts on the fix item it makes (docs/queue.md, "Fix
-    // conflicts"): the target branch's commit its worker merges in, the one
-    // merge a worker is told to make. Marks the fix, so a unit gets one.
+    // On a fix item made before Fix with an agent (docs/queue.md, "Fix with an
+    // agent"), to settle a conflict: the target branch's commit its worker
+    // merges in, the one merge a worker is told to make.
     QString mergeTarget;  // merge_target
-    // Set by Repair PR on the fix item it makes (docs/queue.md, "Repair PR"):
-    // the PR head's commit whose checks failed on GitHub. Marks the fix, so a
-    // unit gets one at a time.
+    // On one made then for a PR's failed checks: the PR head's commit they
+    // failed on.
     QString prRepair;  // pr_repair
+    // When you started a fix on its branch (docs/queue.md, "Fix with an agent"), at
+    // the accepted commit: what's committed there since is yours to accept
+    // with Update PR. A retry clears both of these.
+    QString fixStarted;  // fix_started
+    // The commit accepted before you first accepted a fix's commits on top of
+    // it: nobody reviewed what's between it and accepted_commit.
+    QString reviewedCommit;  // reviewed_commit
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -580,6 +587,9 @@ QStringList workerArgv(const Item& item, const QString& fallback);
 // when empty) with the brief as its first prompt.
 QString planBrief();
 QStringList planAgentArgv(const QString& worker);
+// An agent you work with, from the queue: `worker`'s command ([queue] worker;
+// claude when unset) with the brief as its first prompt.
+QStringList agentArgv(const QString& worker, const QString& brief);
 
 // The task a run becomes: its request (what the worker reads verbatim: the
 // spec, then a handoff note per dependency with its report), and the
@@ -881,6 +891,7 @@ struct BaseOwner {
     QString id;        // that item (empty: the base is no queue item's branch)
     QString title;     // its stack's title, else its own (a fix: what it fixes)
     QString prBranch;  // the branch its stack's (or its own) Open PR pushed, if any
+    QString reviewedCommit;  // what was accepted before a fix's commits went on top, if any did
 };
 using StackLookup = std::function<std::optional<Stack>(const QString& id)>;
 BaseOwner baseOwner(const QString& base, const QList<Item>& items, const StackLookup& stack);
@@ -1028,11 +1039,22 @@ struct IntegrationFacts {
     // Whether commit `a` is in commit `b` (the same, or an ancestor); nullopt
     // when this repository doesn't have one of them.
     std::function<std::optional<bool>(const QString& a, const QString& b)> contains;
+    // The branch's tip and its commits on top of the accepted one, when you
+    // started a fix there (0: none).
+    QString fixTip;
+    int fixCommits = 0;
 };
+// "1 new commit from your fix".
+QString fixCommitsText(int n);
+// The item's history entry for a fix's commits you accepted.
+QString fixHistoryText(int n, const QString& from, const QString& to);
+// `it` with a fix's commits, up to `tip`, accepted on top of its accepted commit.
+void acceptFix(Item& it, const QString& tip);
 // The view: {unit, kind, title, status, reason, next_action, accepted,
-// published, pr, base, target, remote_head, evidence, outstanding, items}
-// (docs/protocol.md, "integration"). status: in_progress, waiting,
-// not_published, published, outstanding, merged, closed, diverged or
+// published, pr, base, target, remote_head, evidence, outstanding, items,
+// fix?: {tip, commits, text}} (docs/protocol.md, "integration"). status:
+// in_progress, waiting, not_published, fix_commits (a fix you started has
+// commits you haven't accepted), published, outstanding, merged, closed, diverged or
 // unknown; next_action: none, wait, refresh, open_pr, push_to_pr,
 // open_new_pr, retry or resolve.
 QJsonObject integration(const IntegrationUnit& unit, const QList<Item>& items, const IntegrationFacts& facts);

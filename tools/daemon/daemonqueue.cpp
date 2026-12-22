@@ -257,8 +257,11 @@ queue::BaseFacts baseFacts(const QString& root, const QString& branch, const QSt
         if (c.ok && !lines.isEmpty() &&
             std::all_of(lines.cbegin(), lines.cend(), [](const QString& l) { return l.startsWith(QLatin1Char('-')); })) {
             f.merged = true;
-            // Its commits still on the card's branch (not rebased off them yet).
-            f.onBranch = git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, branch}).ok;
+            // Its commits still on the card's branch (not rebased off them
+            // yet). A fix may have moved the base since the branch left it.
+            f.onBranch = git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), base, branch}).ok ||
+                         (!owner.reviewedCommit.isEmpty() &&
+                          git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), owner.reviewedCommit, branch}).ok);
         }
     };
     if (hasLocalBase) {

@@ -141,6 +141,7 @@ SOURCES += \
     ../tools/daemon/daemonqueue_pr.cpp \
     ../tools/daemon/daemonqueue_audit.cpp \
     ../tools/daemon/daemonqueue_followup.cpp \
+    ../tools/daemon/daemonqueue_fix.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemongate.cpp \
     ../tools/daemon/daemonbaseline.cpp \

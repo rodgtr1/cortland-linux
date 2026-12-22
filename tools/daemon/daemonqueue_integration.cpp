@@ -311,6 +311,7 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
         const queue::BaseOwner owner =
             queue::baseOwner(u.base, items, [&qdir](const QString& s) { return queue::loadStack(qdir, s); });
         f.onto = queue::prOnto(u.base, def, owner, baseFacts(root, branch, u.base, def, owner, &refs));
+        fixCommits(root, u, items, refs, &f);
         QJsonObject view = queue::integration(u, items, f);
         addCandidate(root, refs, heads, now, results, cache, view);
         out << view;
