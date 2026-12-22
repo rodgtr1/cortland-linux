@@ -1112,6 +1112,10 @@ private:
         // `launch` needs no pane (a merge check: its work is accepted, so its
         // worker's is gone).
         bool paneless = false;
+        // Set for `verify --wait` from a queue item's worker's own pane: its
+        // time in line isn't the item's running time (CheckWait).
+        QString waiterRoot, waiterItem, waiterTask, waiterId;  // the queue, the item, its task and worker
+        quint64 wait = 0;  // its CheckWait while it's in line (gateEnter)
     };
     struct GateTicket {
         QList<GateCall> calls;  // waiting for the permit, or running
@@ -1159,6 +1163,36 @@ private:
     // queue_status's heavy_checks: the permit's use for root's repository.
     QJsonObject gateStatus(const QString& queueRoot) const;
     queue::CheckGate m_gate;
+
+    // A queue item's worker in line for the permit (docs/queue.md, "Limits"):
+    // the time from sinceMs isn't out of the item's run clock yet.
+    struct CheckWait {
+        QString root, item, task, worker;
+        qint64 sinceMs = 0;
+        qint64 seenMs = 0;  // when its caller was last seen waiting
+        std::function<bool()> alive;
+        bool of(const QString& r, const queue::Item& it) const {
+            return root == r && item == it.id && task == it.task && worker == it.workerId;
+        }
+    };
+    QHash<quint64, CheckWait> m_checkWaits;
+    quint64 m_checkWaitNext = 0;
+    // Takes `item`'s waits so far out of its clock, in memory only.
+    bool checkWaitsSkip(const QString& root, queue::Item& item, qint64 nowMs) const;
+    // Its waits so far are out of its clock: the ones going on start again
+    // from now, and those whose caller went are forgotten.
+    void checkWaitsRestart(const QString& root, const queue::Item& item, qint64 nowMs);
+    // Both, on the item's file.
+    void checkWaitsSave(const QString& root, const QString& id);
+    // A call left the line (granted, or given up).
+    void checkWaitEnd(const GateCall& call);
+    // From the queue's clock: notes the callers still waiting, and ends the
+    // waits of those that went.
+    void checkWaitsLook();
+    // queue::apply, for an event that can take an item out of running: its
+    // waits so far come out of its clock first. The caller saves the item.
+    bool queueApply(const QString& root, queue::Item& item, queue::Event event, QString* error = nullptr,
+                    const QString& reason = {});
 
     // --- One integration operation per branch (daemongate.cpp) ---
     // Open PR, Push to PR and Update onto its base each change one branch

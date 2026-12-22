@@ -331,6 +331,11 @@ qint64 runSeconds(const Item& item, const QDateTime& now);
 // A new run of an item that stays running (its gone worker resumed by
 // itself): the clock back at 0 from `now`, and no longer timed out.
 void restartRun(Item& item, const QDateTime& now);
+// Takes a wait in line for heavy checks (`from` to `to`) out of a running
+// item's clock: running_since moves later by the part of it inside the
+// current stretch (time before that is out already). Whether it changed;
+// never for an item in any other state.
+bool skipCheckWait(Item& item, const QDateTime& from, const QDateTime& to);
 
 // An item an agent's pane adds (docs/queue.md, "Adding items"): the person
 // runs it, so nothing in its front matter may widen what runs. Its sandbox
