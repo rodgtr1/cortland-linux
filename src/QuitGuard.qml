@@ -12,9 +12,20 @@ QtObject {
 
     // Closing would interrupt or lose something: ask first. hasSessions:
     // there are sessions the dialog can keep or end, not only unsaved files.
-    signal ask(string message, bool hasSessions)
+    // hasUnsaved: there are edits it can save.
+    signal ask(string message, bool hasSessions, bool hasUnsaved)
     // The window closes: save what to reopen.
     signal accepted()
+
+    // The editors with unsaved edits, in every tab.
+    function unsavedEditors() {
+        let out = []
+        for (let i = 0; i < (tabGrids ? tabGrids.count : 0); ++i) {
+            const g = tabGrids.itemAt(i)
+            if (g && !g.agentView) out = out.concat(g.unsavedEditors())
+        }
+        return out
+    }
 
     // What's running, for SessionStore.quitPromptText, with `sessions`: how
     // many sessions the quit dialog can keep or end.
@@ -69,7 +80,7 @@ QtObject {
             const prompt = session.quitPromptText(r)
             if (prompt.length > 0) {
                 close.accepted = false
-                guard.ask(prompt, r.sessions > 0)
+                guard.ask(prompt, r.sessions > 0, r.unsaved.length > 0)
                 return
             }
             guard.accepted()

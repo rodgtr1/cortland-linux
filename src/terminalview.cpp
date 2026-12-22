@@ -633,6 +633,8 @@ void TerminalView::attachBackend(PtyBackend* backend) {
 
 bool TerminalView::daemonBacked() const { return m_pty && m_pty->isDaemonBacked(); }
 
+bool TerminalView::replaying() const { return m_pty && m_pty->isReplaying(); }
+
 void TerminalView::closeSession() {
     const bool wasConnecting = m_connecting;
     m_connecting = false;

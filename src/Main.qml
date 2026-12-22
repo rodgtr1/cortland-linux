@@ -271,23 +271,37 @@ ApplicationWindow {
     }
 
     // Asks first when closing would interrupt something running, or lose
-    // an editor's unsaved edits (asked whatever confirm_close says).
-    // `message` names the processes (%1); `unsavedMessage` the files when
-    // nothing is running.
-    function confirmThen(processes, message, action, unsaved, unsavedMessage) {
-        unsaved = unsaved || []
+    // an editor's unsaved edits (asked whatever confirm_close says), which it
+    // offers to save. `message` names the processes (%1); `unsavedMessage` the
+    // files when nothing is running. `unsavedEditors()`: the editors with
+    // edits in what's closing.
+    function confirmThen(processes, message, action, unsavedEditors, unsavedMessage) {
+        const files = unsavedEditors().map(v => v.document.fileName).join(", ")
         const running = config.confirmClose && processes.length > 0
-        if (!running && unsaved.length === 0) {
+        if (!running && files.length === 0) {
             action()
             return
         }
-        const files = unsaved.join(", ")
-        confirm.title = unsaved.length > 0 ? qsTr("Unsaved changes") : qsTr("Still running")
-        confirm.message = running && unsaved.length > 0
+        saveBeforeClose.stop()
+        if (files.length === 0) {
+            confirm.title = qsTr("Still running")
+            confirm.message = message.arg(processes.join(", "))
+            confirm.action = action
+            confirm.open()
+            return
+        }
+        unsavedDialog.message = running
             ? message.arg(processes.join(", ")) + " " + qsTr("Unsaved changes to %1 will be lost.").arg(files)
-            : running ? message.arg(processes.join(", ")) : unsavedMessage.arg(files)
-        confirm.action = action
-        confirm.open()
+            : unsavedMessage.arg(files)
+        unsavedDialog.unsavedEditors = unsavedEditors
+        unsavedDialog.action = action
+        unsavedDialog.open()
+    }
+    // The save a close waits for. A question or an error is shown over the
+    // file it's about.
+    SaveBeforeClose {
+        id: saveBeforeClose
+        onAttention: (editor) => win.focusPaneAnywhere(editor.paneId)
     }
     // Asks before `action`, always.
     function askThen(title, message, action) {
@@ -313,9 +327,10 @@ ApplicationWindow {
         // The tab by id: while the dialog is up, tabs can be moved or closed,
         // and the index would then name another tab.
         const tabId = g.tabId
+        const unsaved = () => { const at = tabIndexOf(tabId); return at >= 0 ? grids.itemAt(at).unsavedEditors() : [] }
         confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."),
                     () => { const at = tabIndexOf(tabId); if (at >= 0) removeTab(at, true) },
-                    g.unsavedFiles(), qsTr("Close this tab? Unsaved changes to %1 will be lost."))
+                    unsaved, qsTr("Close this tab? Unsaved changes to %1 will be lost."))
     }
 
     function closePane() {
@@ -331,10 +346,14 @@ ApplicationWindow {
             closeAgentView()
             return
         }
+        // Looked up again when it closes: a save can take a while, and the
+        // pane or its tab be gone by then.
+        const tabId = g.tabId
+        const grid = () => { const at = tabIndexOf(tabId); return at >= 0 ? grids.itemAt(at) : null }
+        const unsaved = () => { const at = grid(); return at ? at.unsavedEditors().filter(e => e.paneId === id) : [] }
         confirmThen(v.hasRunningProcess() ? [v.foregroundProcess()] : [],
-                    qsTr("Close this pane? It is still running %1."), () => g.removePane(id, true),
-                    v.isEditorPane && v.modified ? [v.document.fileName] : [],
-                    qsTr("Close this pane? Unsaved changes to %1 will be lost."))
+                    qsTr("Close this pane? It is still running %1."), () => { const at = grid(); if (at && at.hasPane(id)) at.removePane(id, true) },
+                    unsaved, qsTr("Close this pane? Unsaved changes to %1 will be lost."))
     }
 
     function sessionState() {
@@ -380,8 +399,59 @@ ApplicationWindow {
         }
     }
 
+    // For quitting: the quit dialog has asked, so this doesn't.
     function stopAllSessions() {
         session.stopAllDaemonSessions()
+    }
+
+    // The command palette's End All Sessions: asks first, and says why when
+    // there's nothing to end or it couldn't.
+    function askEndAllSessions() {
+        const count = session.runningDaemonSessionCount()
+        if (count > 0) {
+            endSessionsDialog.count = count
+            endSessionsDialog.open()
+        } else {
+            sayEndAllSessions(count < 0 ? "unreachable" : "none")
+        }
+    }
+
+    function endAllSessions() {
+        const result = session.endAllDaemonSessions()
+        if (result === "ended") closeEndedPanes()
+        else sayEndAllSessions(result)
+    }
+
+    function sayEndAllSessions(result) {
+        alertDialog.title = qsTr("End All Sessions")
+        alertDialog.text = result === "none" ? qsTr("No sessions are running in cortlandd.")
+            : result === "unreachable" ? qsTr("Cortland couldn't reach cortlandd, so nothing was stopped.")
+            : qsTr("cortlandd didn't answer, so sessions may still be running.")
+        alertDialog.open()
+    }
+
+    // After cortlandd ended every session: closes the panes that showed one
+    // (cortlandd doesn't tell them it's gone). Editors, changes and the queue
+    // stay, as do panes whose process had already exited, kept open for their
+    // final output, and shells running outside cortlandd.
+    function closeEndedPanes() {
+        const ended = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            for (const id of paneLayout.panes(g.tree)) {
+                const v = g.views[id]
+                if (v && v.isTerminal && v.daemonBacked && (v.running || v.connecting))
+                    ended.push({ tabId: g.tabId, paneId: id })
+            }
+        }
+        // By id: closing a tab's last pane closes the tab, moving the others,
+        // and the window's last tab is replaced by a fresh one.
+        for (const e of ended) {
+            const at = tabIndexOf(e.tabId)
+            if (at >= 0) grids.itemAt(at).removePane(e.paneId, false)
+        }
+        focusShown()
     }
 
     function closeIdleSessions() {
@@ -669,14 +739,22 @@ ApplicationWindow {
         close()
     }
 
+    // The quit dialog's Save. With sessions to keep or end, closing then asks
+    // that alone; otherwise the person has answered everything.
+    function saveThenQuit(hasSessions) {
+        saveBeforeClose.start(quitGuard.unsavedEditors, () => { if (hasSessions) close(); else quitWith("") })
+    }
+
     // Closing asks first when it would interrupt or lose something.
     QuitGuard {
         id: quitGuard
         window: win
         tabGrids: grids
-        onAsk: (message, hasSessions) => {
+        onAsk: (message, hasSessions, hasUnsaved) => {
+            saveBeforeClose.stop()
             quitDialog.message = message
             quitDialog.hasSessions = hasSessions
+            quitDialog.hasUnsaved = hasUnsaved
             quitDialog.open()
         }
         onAccepted: win.saveSession()
@@ -1260,7 +1338,7 @@ ApplicationWindow {
             { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
               run: () => win.continueInFreshSession(stack.currentIndex) },
             { title: qsTr("End All Sessions"), shortcut: "", icon: icon.close,
-              run: () => win.stopAllSessions() }
+              run: () => win.askEndAllSessions() }
         ]
         // The queue (experimental), for the focused pane's repository.
         if (config.queueEnabled && !remoteHelper.isRemote) {
@@ -1661,6 +1739,9 @@ ApplicationWindow {
             wrapMode: Text.WordWrap
             width: alertDialog.availableWidth
         }
+        // Escape closes it, also over a palette that is still closing.
+        focus: true
+        onOpened: forceActiveFocus()
         onClosed: win.focusShown()
     }
 
@@ -2419,44 +2500,147 @@ ApplicationWindow {
     }
 
     ThemedDialog {
+        id: endSessionsDialog
+        objectName: "endSessionsDialog"
+        property int count: 0
+        anchors.centerIn: parent
+        modal: true
+        focus: true
+        title: count === 1 ? qsTr("End 1 session?") : qsTr("End all %1 sessions?").arg(count)
+        implicitWidth: Math.min(460, win.width - 80)
+        Label {
+            text: qsTr("This ends every agent and command running in cortlandd, including any that no pane shows.")
+            wrapMode: Text.WordWrap
+            width: endSessionsDialog.availableWidth
+        }
+        footer: DialogButtonBox {
+            Button {
+                id: endSessionsCancel
+                objectName: "endSessionsCancel"
+                text: qsTr("Cancel")
+                flat: true
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                objectName: "endSessionsConfirm"
+                text: endSessionsDialog.count === 1 ? qsTr("End Session") : qsTr("End All Sessions")
+                flat: true
+                Material.foreground: appTheme.error
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+        }
+        // Once open, as the palette it was picked in gives the keys back to
+        // the pane when it has closed. Cancel, so no stray key ends anything.
+        onOpened: endSessionsCancel.forceActiveFocus()
+        onAccepted: win.endAllSessions()
+        onClosed: if (!alertDialog.visible) win.focusShown()
+    }
+
+    // A dialog's button; the default one is filled.
+    component DialogButton: Button {
+        id: qb
+        property color textColor: appTheme.foreground
+        property bool isDefault: false
+        flat: true
+        leftPadding: 14
+        rightPadding: 14
+        contentItem: Text {
+            text: qb.text
+            font: qb.font
+            color: qb.isDefault ? appTheme.accentForeground : qb.textColor
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            implicitHeight: 36
+            radius: Math.min(6, appTheme.radius)
+            color: qb.isDefault ? appTheme.accent : qb.hovered ? appTheme.surface0 : "transparent"
+            border.width: qb.activeFocus ? 2 : 0
+            border.color: qb.isDefault ? appTheme.foreground : appTheme.accent
+        }
+        Keys.onReturnPressed: clicked()
+        Keys.onEnterPressed: clicked()
+    }
+
+    // Closing a pane or tab with unsaved edits. Without any, `confirm` asks.
+    ThemedDialog {
+        id: unsavedDialog
+        objectName: "unsavedDialog"
+        property string message: ""
+        property var action: null
+        property var unsavedEditors: null
+        property bool saving: false
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Unsaved changes")
+        implicitWidth: Math.min(460, win.width - 80)
+        onAboutToShow: saving = false
+        onOpened: unsavedSave.forceActiveFocus()
+        onAccepted: if (action) action()
+        onClosed: {
+            win.focusShown()
+            if (saving) saveBeforeClose.start(unsavedEditors, action)
+        }
+        Label {
+            text: unsavedDialog.message
+            wrapMode: Text.WordWrap
+            width: unsavedDialog.availableWidth
+        }
+        footer: Item {
+            implicitHeight: unsavedButtons.implicitHeight + 24
+            Flow {
+                id: unsavedButtons
+                anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 16; rightMargin: 16 }
+                layoutDirection: Qt.RightToLeft
+                spacing: 8
+                DialogButton {
+                    id: unsavedSave
+                    objectName: "unsavedSave"
+                    isDefault: true
+                    text: qsTr("Save")
+                    onClicked: { unsavedDialog.saving = true; unsavedDialog.close() }
+                }
+                DialogButton {
+                    objectName: "unsavedOk"
+                    text: qsTr("OK")
+                    onClicked: unsavedDialog.accept()
+                }
+                DialogButton {
+                    objectName: "unsavedCancel"
+                    text: qsTr("Cancel")
+                    onClicked: unsavedDialog.reject()
+                }
+            }
+        }
+    }
+
+    ThemedDialog {
         id: quitDialog
         objectName: "quitDialog"
         property string message: ""
         // Sessions that can be kept or ended, not only unsaved files or
         // programs that end with the window.
         property bool hasSessions: false
-        readonly property Item defaultButton: !hasSessions ? quitButton : config.keepRunningOnQuit ? keepButton : endButton
+        // Files with edits: Save comes before the rest.
+        property bool hasUnsaved: false
+        property bool saving: false
+        readonly property Item defaultButton: hasUnsaved ? quitSaveButton : !hasSessions ? quitButton : config.keepRunningOnQuit ? keepButton : endButton
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
         title: qsTr("Quit Cortland?")
         implicitWidth: Math.min(580, win.width - 80)
+        onAboutToShow: saving = false
         onOpened: defaultButton.forceActiveFocus()
-        onClosed: win.focusShown()
+        onClosed: {
+            win.focusShown()
+            if (saving) win.saveThenQuit(hasSessions)
+        }
 
-        component QuitButton: Button {
-            id: qb
-            property color textColor: appTheme.foreground
-            readonly property bool isDefault: quitDialog.defaultButton === qb
-            flat: true
-            leftPadding: 14
-            rightPadding: 14
-            contentItem: Text {
-                text: qb.text
-                font: qb.font
-                color: qb.isDefault ? appTheme.accentForeground : qb.textColor
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Rectangle {
-                implicitHeight: 36
-                radius: Math.min(6, appTheme.radius)
-                color: qb.isDefault ? appTheme.accent : qb.hovered ? appTheme.surface0 : "transparent"
-                border.width: qb.activeFocus ? 2 : 0
-                border.color: qb.isDefault ? appTheme.foreground : appTheme.accent
-            }
-            Keys.onReturnPressed: clicked()
-            Keys.onEnterPressed: clicked()
+        component QuitButton: DialogButton {
+            id: quitChoiceButton
+            isDefault: quitDialog.defaultButton === quitChoiceButton
         }
 
         Label {
@@ -2473,6 +2657,13 @@ ApplicationWindow {
                 spacing: 8
                 // Right to left, the default first in the corner; Tab goes on
                 // from it.
+                QuitButton {
+                    id: quitSaveButton
+                    objectName: "quitSave"
+                    visible: quitDialog.hasUnsaved
+                    text: qsTr("Save")
+                    onClicked: { quitDialog.saving = true; quitDialog.close() }
+                }
                 QuitButton {
                     id: keepButton
                     visible: quitDialog.hasSessions
@@ -2534,6 +2725,12 @@ ApplicationWindow {
         if (i < 0) return
         selectTab(i)
         grids.itemAt(i).focusPane(paneId)
+    }
+
+    // The pane, or the agent view for a worker with no pane.
+    function showAgent(paneId) {
+        if (gridIndexFor(paneId) >= 0) focusPaneAnywhere(paneId)
+        else if (paneId.length > 0) showAgentView(paneId)
     }
 
     // Whether `directory` is in the worktree at `path`, and not in another kept
@@ -2618,6 +2815,7 @@ ApplicationWindow {
     Connections {
         target: recall
         function onResumeRequested(cwd, argv, title) { win.openWorkerTab(cwd, argv, title) }
+        function onShowRequested(paneId) { win.showAgent(paneId) }
     }
 
     Connections {
@@ -2680,8 +2878,7 @@ ApplicationWindow {
         // cortland-ctl attention, from the bar widget or a global keybinding.
         function onAttentionRequested(paneId, approvals) {
             desktop.raise(win)
-            if (win.gridIndexFor(paneId) >= 0) win.focusPaneAnywhere(paneId)
-            else if (paneId.length > 0) win.showAgentView(paneId)  // a worker with no pane
+            win.showAgent(paneId)
             if (approvals) win.showPanel("agents")
         }
         // Cortland closing a pane. With its tab (a queue item's run ending,

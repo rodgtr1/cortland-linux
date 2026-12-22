@@ -205,6 +205,8 @@ public:
         emit daemonSessionIdChanged();
     }
     bool daemonBacked() const;
+    // Showing its session's past output again, on attaching to it.
+    bool replaying() const;
     bool reattachedExited() const { return m_reattachedExited; }
     // Its process has ended (or its session was gone when it reattached),
     // though the pane may stay on screen. Such a pane holds no name: a new

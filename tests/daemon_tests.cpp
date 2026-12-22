@@ -20966,6 +20966,53 @@ private slots:
                                  5000);
     }
 
+    // A pane's shell command finished, so the agent that reported a log there
+    // is over: the next window isn't given that log. The pane's status, which
+    // waits and checks follow, stays as the hooks left it, and another
+    // session's log is kept.
+    void commandFinishedForgetsTheAgentsLog() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString other = QStringLiteral("71717171-7171-4717-8717-717171717002");
+        DaemonPty shells[2];
+        const QString panes[2] = {rig.leadPane, other};
+        for (int i = 0; i < 2; ++i) {
+            shells[i].setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), panes[i]}, {QStringLiteral("cwd"), rig.repo}});
+            QVERIFY(shells[i].start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec cat")}, rig.repo, {},
+                                    80, 24, 0, 0));
+            QTRY_VERIFY_WITH_TIMEOUT(!shells[i].sessionId().isEmpty(), 5000);
+            QVERIFY(rig.ipc({{QStringLiteral("action"), QStringLiteral("reset_telemetry")},
+                             {QStringLiteral("pane_id"), panes[i]},
+                             {QStringLiteral("agent"), QStringLiteral("claude")},
+                             {QStringLiteral("log_path"), QStringLiteral("/logs/%1.jsonl").arg(i)}})
+                        .value(QStringLiteral("ok")).toBool());
+            QVERIFY(rig.ipc({{QStringLiteral("action"), QStringLiteral("agent_status")},
+                             {QStringLiteral("pane_id"), panes[i]},
+                             {QStringLiteral("status"), QStringLiteral("done")}})
+                        .value(QStringLiteral("ok")).toBool());
+        }
+        const auto session = [&](int i, const char* key) {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QStringLiteral("no window");
+            return window.snapshot().value(QStringLiteral("sessions")).toObject().value(shells[i].sessionId()).toObject()
+                .value(QLatin1String(key)).toString();
+        };
+        QCOMPARE(session(0, "logPath"), QStringLiteral("/logs/0.jsonl"));
+        QCOMPARE(session(0, "state"), QStringLiteral("done"));
+
+        DaemonControlClient window;
+        window.setMultiAttach(true);
+        QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+        window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("command_finished")},
+                                 {QStringLiteral("sessionId"), shells[0].sessionId()}});
+        QTRY_COMPARE_WITH_TIMEOUT(session(0, "logPath"), QString(), 5000);
+        QCOMPARE(session(0, "state"), QStringLiteral("done"));
+        QCOMPARE(session(1, "logPath"), QStringLiteral("/logs/1.jsonl"));
+    }
+
     // Kept proof (keptproof.h), start to finish in cortlandd: a worker sends
     // proof and reports, its lead accepts it and closes its pane, and the
     // proof is still there for a window (its snapshot's keptProofs), through

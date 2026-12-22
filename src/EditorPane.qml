@@ -122,21 +122,34 @@ FocusScope {
     }
 
     // --- saving -----------------------------------------------------------------------------
+    // How a save() ended, its question answered: saved, or not (it failed, or
+    // the question was cancelled). Can come after save() returns, and twice.
+    signal saveSettled(bool ok)
+    // A save is about to ask something, or say why it failed.
+    signal saveNeedsPerson()
+
     function handleSaveResult(r, toUtf8) {
+        if (r !== "") saveNeedsPerson()
         if (r === "external") {
             ask(qsTr("%1 changed on disk").arg(doc.fileName),
                 qsTr("Something else modified this file after you opened it. Saving replaces those changes with what's in the editor. Cancel to keep them, then reload the file to see them."),
                 qsTr("Overwrite"), () => pane.save(true, toUtf8))
+            askDialog.aboutSave = true
         } else if (r === "encoding") {
             ask(qsTr("Save %1 as UTF-8?").arg(doc.fileName),
                 qsTr("This file was opened as %1, and some of the text in it can't be written in that encoding. Saving converts the file to UTF-8.").arg(doc.encodingName),
                 qsTr("Save as UTF-8"), () => pane.save(true, true))
+            askDialog.aboutSave = true
         } else if (r.startsWith("error:")) {
             alert(qsTr("Couldn't save %1").arg(doc.fileName), r.substring(6))
+            saveSettled(false)
+        } else {
+            saveSettled(true)
         }
     }
     function save(overwrite, toUtf8) {
         if (doc.isImage) return true  // a picture has nothing to save
+        askDialog.aboutSave = false  // this save asks again if it needs to
         pendingSaveToUtf8 = !!toUtf8
         const r = doc.save(!!overwrite, !!toUtf8)
         if (r === "pending") return true
@@ -230,6 +243,7 @@ FocusScope {
 
     // --- dialogs ------------------------------------------------------------------------------
     function alert(title, text) {
+        askDialog.dropSaveQuestion()
         askDialog.title = title
         askDialog.text = text
         askDialog.okText = ""
@@ -237,6 +251,7 @@ FocusScope {
         askDialog.open()
     }
     function ask(title, text, okText, action) {
+        askDialog.dropSaveQuestion()
         askDialog.title = title
         askDialog.text = text
         askDialog.okText = okText
@@ -844,9 +859,26 @@ FocusScope {
         property string text: ""
         property string okText: ""
         property var action: null
+        // Asking about a save, which waits for the answer.
+        property bool aboutSave: false
+        // What was agreed to, done once the dialog has closed and given the
+        // keys back: it may close the pane, or open the next file's question.
+        property var agreed: null
+        function dropSaveQuestion() {
+            if (!aboutSave) return
+            aboutSave = false
+            pane.saveSettled(false)
+        }
+        function runAgreed() {
+            const run = agreed
+            agreed = null
+            if (run) Qt.callLater(run)
+        }
         anchors.centerIn: parent
         parent: Overlay.overlay
         modal: true
+        // The keys too: Enter must not reach the text behind it.
+        focus: true
         Material.roundedScale: appTheme.radius
         implicitWidth: Math.min(460, (parent ? parent.width : 500) - 80)
         standardButtons: okText.length > 0 ? Dialog.Ok | Dialog.Cancel : Dialog.Ok
@@ -856,8 +888,17 @@ FocusScope {
             wrapMode: Text.WordWrap
             width: askDialog.availableWidth
         }
-        onAccepted: if (action) Qt.callLater(action)
-        // Back to whichever is showing: the editor is hidden in read mode.
-        onClosed: if (pane.readMode) reader.forceActiveFocus(); else edit.forceActiveFocus()
+        onAccepted: {
+            aboutSave = false
+            if (action) agreed = action
+            if (!visible) runAgreed()
+        }
+        onRejected: dropSaveQuestion()
+        onClosed: {
+            // Back to whichever is showing: the editor is hidden in read mode.
+            if (pane.readMode) reader.forceActiveFocus()
+            else edit.forceActiveFocus()
+            runAgreed()
+        }
     }
 }

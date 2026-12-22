@@ -122,9 +122,13 @@ public:
     static bool takeoverDaemon(const QString& socketPathOverride = {}, QString* error = nullptr);
     static void resetTakeoverStateForTest();
 
-    // Sends KillAll to cortlandd (used by "Stop All Sessions" and quit when
-    // keep_running_on_quit is false). Returns true if the daemon answered OK
-    // or was not running.
+    // Sends KillAll to cortlandd and says how far it got: Unreachable stopped
+    // nothing; Unconfirmed was sent but not answered, so it may have.
+    enum class KillAllResult { Ended, Unreachable, Unconfirmed };
+    static KillAllResult endAllSessions(const QString& socketPathOverride = {}, QString* error = nullptr,
+                                        bool* notRunning = nullptr);
+    // endAllSessions for quitting: true if the daemon answered OK or was not
+    // running.
     static bool killAllSessions(const QString& socketPathOverride = {}, QString* error = nullptr);
     // Sends Kill for a specific sessionId without attaching to it.
     static bool killSession(const QString& sessionId, const QString& socketPathOverride = {}, QString* error = nullptr);

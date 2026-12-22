@@ -21,6 +21,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QQuickTextDocument>
 #include <QTemporaryDir>
 #include <QTranslator>
 #include <QJsonArray>
@@ -59,12 +60,16 @@
 #include "markdowntext.h"
 #include "daemonprotocol.h"
 #include "sessionrecall.h"
+#include "sessionrecallmodel.h"
 #include "terminalview.h"
 #include "sandbox.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
 #include "droppaths.h"
 #include "ipcserver.h"
+#include "editor/editordocument.h"
+#include "editor/linegutter.h"
+#include "workspacebackend.h"
 #include "daemonpty.h"
 #include "diagnostics.h"
 #include "doctor.h"
@@ -312,7 +317,7 @@ struct QuitRig {
                   "                                          programs: [\"npm\"] } }\n"
                   "    function runningProcesses(all) { return [] } }\n"
                   "  QuitGuard { window: win; tabGrids: ({ count: 1, itemAt: i => grid })\n"
-                  "    onAsk: (message, hasSessions) => win.asked = { message: message, hasSessions: hasSessions }\n"
+                  "    onAsk: (message, hasSessions, hasUnsaved) => win.asked = { message: message, hasSessions: hasSessions, hasUnsaved: hasUnsaved }\n"
                   "    onAccepted: ++win.saved }\n"
                   "  PausedBanner { objectName: \"banner\"; window: win; visible: daemonControl.displaced\n"
                   "    anchors.horizontalCenter: parent.horizontalCenter; y: 44 }\n"
@@ -344,6 +349,7 @@ class FakeDesktop : public QObject {
 public:
     QStringList copied;
     Q_INVOKABLE void copyText(const QString& text) { copied << text; }
+    Q_INVOKABLE QString homePath() const { return QDir::homePath(); }
 };
 
 // Preferences' `desktop` for the Remote page: a runtime folder and what it copied.
@@ -390,6 +396,16 @@ public:
     Q_INVOKABLE void setTabLayout(const QString&, const QVariantMap&) {}
 };
 
+// The command palette's helper: plain matching, no skills.
+class FakePaletteHelper : public QObject {
+    Q_OBJECT
+public:
+    Q_INVOKABLE int score(const QString& title, const QString& query) const {
+        return title.contains(query, Qt::CaseInsensitive) ? 1 : -1;
+    }
+    Q_INVOKABLE QVariantList skills(const QString&) const { return {}; }
+};
+
 // Loads plain stand-ins for the parts of Main.qml that need the rest of the app.
 class StubQml : public QQmlAbstractUrlInterceptor {
 public:
@@ -415,6 +431,7 @@ struct MainWindowRig {
     IpcServer server{dir.path() + "/cortland.sock"};
     FakeDaemonControl daemon;
     FakeDesktop desktop;
+    FakePaletteHelper palette;
     ProofCard card;
     QVariantMap rows;             // inbox rows by pane id
     QList<QJsonObject> requests;  // what the card asked cortlandd
@@ -424,12 +441,16 @@ struct MainWindowRig {
     QQmlApplicationEngine engine;
     QQuickWindow* window = nullptr;
 
-    MainWindowRig() {
+    // realEditor: src/EditorPane.qml in editor panes, not a stand-in.
+    // recall: src/SessionsPanel.qml with this model, not a stand-in.
+    explicit MainWindowRig(bool realEditor = false, SessionRecallModel* recall = nullptr) {
         static const bool registered = [] {
             qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
             qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
+            qmlRegisterType<EditorDocument>("Cortland", 1, 0, "EditorDocument");
+            qmlRegisterType<LineGutter>("Cortland", 1, 0, "LineGutter");
             qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
@@ -452,9 +473,9 @@ struct MainWindowRig {
               "  signal openQueue(string root); signal queueOpenDiff(string worktree, string base)\n"
               "  signal queueOpenAgent(string directory, var argv, string title)\n"
               "  function focusPanel() { forceActiveFocus() } }\n");
-        write("qml/EditorPane.qml",
+        if (!realEditor) write("qml/EditorPane.qml",
               "import QtQuick\nItem { property bool dimmed; property string paneId; property string filePath\n"
-              "  property var document: ({}); readonly property bool isEditorPane: true\n"
+              "  property var document: ({}); readonly property bool isEditorPane: true; property bool modified\n"
               "  readonly property bool isTerminal: false; property string paneTitle\n"
               "  signal closeRequested(); signal confirmLink(string url)\n"
               "  function openPath(path, line, column) { filePath = path } }\n");
@@ -464,7 +485,7 @@ struct MainWindowRig {
               "import QtQuick.Controls\nPopup { signal openPreferences(string page); signal openFiles()\n"
               "  signal recallSession(); signal startAgent(string command)\n"
               "  signal dismissed(bool finished) }\n");
-        write("qml/SessionsPanel.qml", "import QtQuick.Controls\nPopup { property string fallbackCwd }\n");
+        if (!recall) write("qml/SessionsPanel.qml", "import QtQuick.Controls\nPopup { property string fallbackCwd }\n");
         write("qml/VerifyDialog.qml", "import QtQuick.Controls\nPopup { signal openFile(string path) }\n");
         write("qml/RiskDialog.qml",
               "import QtQuick.Controls\nPopup { property string paneId; signal showChange(var w) }\n");
@@ -501,8 +522,11 @@ struct MainWindowRig {
             maps[name] = new QQmlPropertyMap(&engine);
             ctx->setContextProperty(name, maps[name]);
         }
+        if (recall) ctx->setContextProperty("recall", recall);
         maps["remoteHelper"]->insert("isRemote", false);
         maps["remoteHelper"]->insert("notice", QString());
+        maps["remoteHelper"]->insert("availableHosts",
+                                     QVariant::fromValue(engine.evaluate("(function() { return [] })")));
         maps["approvals"]->insert("count", 0);
         maps["fileTree"]->insert("root", QString());
         maps["multiWindow"]->insert("otherWindowCount", 0);
@@ -514,6 +538,7 @@ struct MainWindowRig {
         ctx->setContextProperty("daemonControl", &daemon);
         ctx->setContextProperty("desktop", &desktop);
         ctx->setContextProperty("proofCard", &card);
+        ctx->setContextProperty("paletteHelper", &palette);
         // legacyDaemon: no looking for a cortlandd's sessions.
         ctx->setContextProperty("launch", QVariantMap{{"scripted", true}, {"command", ""}, {"directory", "/tmp"},
                                                       {"daemonCheck", QVariantMap{{"legacyDaemon", true}}}});
@@ -575,6 +600,285 @@ struct MainWindowRig {
         type(word);
         return view->isVisible() && QTest::qWaitFor([&] { return view->visibleText().contains(word); }, 15000);
     }
+};
+
+// A cortlandd of the test's own, which the panes' sessions run in.
+struct PrivateDaemon {
+    QTemporaryDir dir{QStringLiteral("/tmp/ct-end-XXXXXX")};
+    QString sock = dir.filePath(QStringLiteral("d.sock"));
+    QProcess process;
+
+    static QString binary() {
+        return QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+    }
+    bool start() {
+        process.start(binary(), {"--socket", sock, "--idle-timeout", "10000"});
+        if (!process.waitForStarted(3000) || !QTest::qWaitFor([&] { return QFileInfo::exists(sock); }, 3000)) return false;
+        DaemonPty::setSocketPathOverride(sock);
+        return true;
+    }
+    void stop() {
+        process.terminate();
+        if (!process.waitForFinished(3000)) process.kill();
+        process.waitForFinished(3000);
+    }
+    ~PrivateDaemon() {
+        if (process.state() != QProcess::NotRunning) {
+            DaemonPty::killAllSessions(sock);
+            stop();
+        }
+        DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+    }
+    // The pids of the sessions running.
+    QList<pid_t> running() const {
+        QJsonArray list;
+        DaemonPty::listSessions(list, sock);
+        QList<pid_t> out;
+        for (const QJsonValue& s : list)
+            if (!s[QStringLiteral("exited")].toBool()) out << pid_t(s[QStringLiteral("pid")].toInteger());
+        return out;
+    }
+};
+
+// End All Sessions as the person uses it, in Main.qml's window.
+struct EndSessionsRig : MainWindowRig {
+    using MainWindowRig::MainWindowRig;
+    bool ready() {
+        if (!window || !QTest::qWaitForWindowExposed(window)) return false;
+        window->requestActivate();
+        return QTest::qWaitFor([&] { return tabs() == 1 && running(0); }, 15000);
+    }
+    bool running(int tab) { return eval(QString("grids.itemAt(%1).activeView.running").arg(tab)).toBool(); }
+    bool dialogOpen() { return eval("endSessionsDialog.opened").toBool(); }
+    QString alert() { return eval("alertDialog.opened ? alertDialog.text : ''").toString(); }
+    // Picks it in the command palette, by keyboard.
+    void pick() {
+        QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(QTest::qWaitFor([&] { return eval("commandPalette.opened").toBool(); }));
+        type("End All Sessions");
+        QTest::keyClick(window, Qt::Key_Return);
+    }
+    void press(const QString& button) {
+        QTest::qWait(50);  // laid out in the window's next polish
+        QQuickItem* b = find(button);
+        QVERIFY2(b, qPrintable(button));
+        click(b);
+    }
+    void shot(const QString& name) {
+        const QString dir = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+        if (dir.isEmpty()) return;
+        QDir().mkpath(dir);
+        QTest::qWait(300);
+        window->grabWindow().save(QDir(dir).filePath(name + ".png"));
+    }
+};
+
+// Session Recall as the person uses it, in Main.qml's window. $HOME is the
+// test's own, with Codex sessions "alpha", "beta"... in its logs, and a `codex`
+// that only notes how it was started.
+struct RecallHome {
+    QTemporaryDir dir;
+    QByteArray home = qgetenv("HOME"), path = qgetenv("PATH");
+    RecallHome() {
+        qputenv("HOME", QFile::encodeName(dir.path()));
+        write("bin/codex", "#!/bin/sh\necho \"$@\" >> \"" + QFile::encodeName(dir.path()) + "/started\"\nexec cat\n");
+        write("bin/ollama", "#!/bin/sh\nexit 1\n");  // no titles from the real one
+        for (const char* name : {"bin/codex", "bin/ollama"})
+            QFile::setPermissions(dir.filePath(name), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("PATH", QFile::encodeName(dir.filePath("bin")) + ":" + path);
+        for (const QString& name : {QStringLiteral("alpha"), QStringLiteral("beta"), QStringLiteral("gamma")}) {
+            const auto line = [](const QJsonObject& o) { return QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n"; };
+            write("logs/2026/07/rollout-" + name + ".jsonl",
+                  line({{"type", "session_meta"},
+                        {"payload", QJsonObject{{"cwd", "/tmp"}, {"session_id", name}, {"id", name},
+                                                {"timestamp", "2026-07-05T12:00:00.000Z"}}}}) +
+                      line({{"type", "event_msg"},
+                            {"payload", QJsonObject{{"type", "user_message"}, {"message", name + " work"}}}}));
+        }
+        // ~/.codex/sessions is a link, as someone's dotfiles may have it.
+        QDir().mkpath(dir.filePath(".codex"));
+        QFile::link(dir.filePath("logs"), dir.filePath(".codex/sessions"));
+    }
+    ~RecallHome() {
+        qputenv("HOME", home);
+        qputenv("PATH", path);
+    }
+    void write(const QString& name, const QByteArray& text) {
+        QDir().mkpath(QFileInfo(dir.filePath(name)).path());
+        QFile f(dir.filePath(name));
+        if (!f.open(QIODevice::WriteOnly)) qFatal("can't write %s", qPrintable(f.fileName()));
+        f.write(text);
+    }
+    // As Session Recall lists it, and the file itself.
+    QString log(const QString& name) const { return dir.filePath(".codex/sessions/2026/07/rollout-" + name + ".jsonl"); }
+    QString realLog(const QString& name) const {
+        return QFileInfo(dir.path()).canonicalFilePath() + "/logs/2026/07/rollout-" + name + ".jsonl";
+    }
+    QStringList started() const {
+        QFile f(dir.filePath("started"));
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts) : QStringList();
+    }
+};
+
+struct RecallRig {
+    RecallHome home;  // its PATH outlives the panes
+    SessionRecallModel recall{home.dir.path()};
+    EndSessionsRig w{false, &recall};
+
+    RecallRig() {
+        recall.setRunningPane([this](const QString& log) { return w.automation.paneRunningSession(log); });
+    }
+    // What the agent's hook in `pane` reports; no log for a new session that has none yet.
+    bool report(const QString& pane, const QString& log) {
+        QJsonObject r{{"action", "reset_telemetry"}, {"pane_id", pane}, {"agent", "codex"}};
+        if (!log.isEmpty()) r["log_path"] = log;
+        QLocalSocket s;
+        s.connectToServer(w.server.path());
+        s.write(QJsonDocument(r).toJson(QJsonDocument::Compact) + "\n");
+        QByteArray reply;
+        QTest::qWaitFor([&] { reply += s.readAll(); return reply.contains('\n'); });
+        return reply.contains("true");
+    }
+    // Finds `name` in Session Recall and presses Enter.
+    void pick(const QString& name, const QString& shot = {}) {
+        QTest::keyClick(w.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(w.eval("sessions.opened").toBool() && !recall.loading());
+        w.type(name);
+        QTRY_COMPARE(recall.rows().size(), 1);
+        QCOMPARE(recall.rows().first().toMap().value("title").toString(), name + " work");
+        if (!shot.isEmpty()) w.shot(shot);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_VERIFY(!w.eval("sessions.visible").toBool());
+    }
+    // Another tab, running a program; its pane.
+    QString newTab() {
+        const int at = w.tabs();
+        w.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        return QTest::qWaitFor([&] { return w.tabs() == at + 1 && w.running(at); }, 15000) ? w.pane(at) : QString();
+    }
+};
+
+// Another machine's files, whose writes wait until the test lets them go.
+class SlowRemoteFiles : public WorkspaceBackend {
+public:
+    QSemaphore go;
+    std::atomic<bool> fails{false};
+    std::atomic<int> writes{0};
+
+    bool isRemote() const override { return true; }
+    bool isSupported() const override { return true; }
+    bool isConnected() const override { return true; }
+    QString hostName() const override { return QStringLiteral("buildbox"); }
+    workspace::ListDirResult listDir(const QString&, const QString&, bool) override { return {}; }
+    workspace::StatResult stat(const QString&, const QString&, bool) override { return {}; }
+    workspace::ReadFileResult readFile(const QString&, const QString& path, qint64, bool) override {
+        workspace::ReadFileResult r;
+        QFile f(path);
+        r.ok = f.open(QIODevice::ReadOnly);
+        r.bytes = f.readAll();
+        r.size = r.bytes.size();
+        r.mtimeMs = 1000;
+        r.writable = true;
+        return r;
+    }
+    workspace::WriteFileResult writeFile(const QString&, const QString& path, const QByteArray& bytes,
+                                         const workspace::WriteConflictCheck&, bool) override {
+        ++writes;
+        go.tryAcquire(1, 20000);
+        workspace::WriteFileResult w;
+        if (fails.load()) {
+            w.code = QStringLiteral("io");
+            w.error = QStringLiteral("No space left on device");
+            return w;
+        }
+        QFile f(path);
+        w.ok = f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
+        w.size = bytes.size();
+        w.mtimeMs = 2000;
+        return w;
+    }
+    workspace::SearchResult search(const QString&, const QString&, const QString&, int, int,
+                                   const std::shared_ptr<std::atomic<bool>>&, const QString&, bool) override {
+        return {};
+    }
+    git::ProcessResult runGit(const QString&, const QStringList&, const git::RunOptions&,
+                              const std::shared_ptr<std::atomic<bool>>&) override {
+        return {};
+    }
+    workspace::HeadResult headAt(const QString&, const QString&) override { return {}; }
+    quint64 addWatch(workspace::WatchKind, const QString&, const QStringList&,
+                     std::function<void(const QStringList&)>) override {
+        return 1;
+    }
+    void removeWatch(quint64) override {}
+};
+
+// Closing with unsaved edits, in Main.qml's window with the real editor. The
+// files are a.txt, b.txt...: "old" on disk, "new old" in the editor.
+struct UnsavedRig : EndSessionsRig {
+    bool quitOnLast = QGuiApplication::quitOnLastWindowClosed();
+
+    UnsavedRig() : EndSessionsRig(true) { QGuiApplication::setQuitOnLastWindowClosed(false); }
+    ~UnsavedRig() { QGuiApplication::setQuitOnLastWindowClosed(quitOnLast); }
+
+    QString path(const QString& name) { return dir.filePath(name); }
+    void put(const QString& name, const QByteArray& text) {
+        QFile f(path(name));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(text);
+    }
+    QByteArray onDisk(const QString& name) {
+        QFile f(path(name));
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }
+    EditorDocument* doc(int tab, const QString& name) {
+        return eval(QString("(grids.itemAt(%1).views['%2'] || {}).document || null").arg(tab).arg(name)).value<EditorDocument*>();
+    }
+    bool has(int tab, const QString& name) { return eval(QString("grids.itemAt(%1).hasPane('%2')").arg(tab).arg(name)).toBool(); }
+    void type(EditorDocument* d, const QString& text) { QTextCursor(d->textDocument()->textDocument()).insertText(text); }
+    // An editor beside `tab`'s first pane, with an edit; its pane id is `name`.
+    void edit(int tab, const QString& name, WorkspaceBackend* backend = nullptr) {
+        put(name, "old");
+        QVERIFY(eval(QString("grids.itemAt(%1).splitWithEditor(grids.itemAt(%1).activePane, 'row', '%2', '%3', 0, 0, false)")
+                         .arg(tab).arg(name, path(name))).toBool());
+        EditorDocument* d = doc(tab, name);
+        QVERIFY(d);
+        if (backend) {
+            d->setBackend(backend);
+            QVERIFY(d->open(path(name)));
+        }
+        QTRY_COMPARE(d->text(), QStringLiteral("old"));
+        QTRY_VERIFY(!d->opening());
+        type(d, "new ");
+        QVERIFY(d->modified());
+    }
+    // Something else writes the file: saving asks first.
+    void changeOnDisk(const QString& name) { put(name, "someone else's"); }
+    void newTab() {
+        const int at = tabs();
+        eval("win.newTab()");
+        QTRY_VERIFY_WITH_TIMEOUT(tabs() == at + 1 && running(at), 15000);
+    }
+    bool open(const QString& id) { return eval(id + ".opened").toBool(); }
+    bool gone(const QString& id) { return !eval(id + ".visible").toBool(); }
+    // The editor's own dialog, open over the window: its title.
+    QObject* editorDialog(int tab, const QString& name) {
+        const QObject* view = eval(QString("grids.itemAt(%1).views['%2']").arg(tab).arg(name)).value<QObject*>();
+        if (!view) return nullptr;
+        for (QObject* o : view->findChildren<QObject*>())
+            if (o->property("okText").isValid() && o->property("opened").toBool()) return o;
+        return nullptr;
+    }
+    QString question(int tab, const QString& name) {
+        QObject* d = editorDialog(tab, name);
+        return d ? d->property("title").toString() : QString();
+    }
+    void answer(int tab, const QString& name, const char* how) {
+        QObject* d = editorDialog(tab, name);
+        QVERIFY(d);
+        QMetaObject::invokeMethod(d, how);
+    }
+    void key(int k) { QTest::keyClick(window, Qt::Key(k)); }
 };
 
 // The queue panel in a window, over a stack of three with phase 3 running.
@@ -4901,6 +5205,762 @@ private slots:
         // Escape reaches the card, and the pane behind it then has the keys.
         QTest::keyClick(rig.window, Qt::Key_Escape);
         QVERIFY(rig.typingReachesVisiblePane());
+    }
+
+    // End All Sessions asks with the number running, ones without a pane
+    // included. Cancel ends nothing; confirming ends them and closes their
+    // panes, not editors or panes that had exited before.
+    void endAllSessionsAsksThenClosesTheirPanes() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        QVERIFY(rig.eval("grids.itemAt(0).activeView.daemonBacked").toBool());
+        const QString shell = rig.pane(0);
+        // An editor beside the shell, a worker, a worker that has exited, and
+        // a session no pane shows.
+        QVERIFY(rig.eval(QString("grids.itemAt(0).splitWithEditor('%1', 'row', 'notes', '/tmp/notes.txt', 0, 0, false)")
+                             .arg(shell)).toBool());
+        rig.eval("(() => { const e = grids.itemAt(0).views['notes']; e.document = { fileName: 'notes.txt' }; e.modified = true })()");
+        QCOMPARE(rig.eval("grids.itemAt(0).unsavedFiles()").toStringList(), QStringList{"notes.txt"});
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], 'worker')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.running(1), 15000);
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'echo finished'], 'exited')");
+        const QString exited = rig.pane(2);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.eval("grids.itemAt(2).activeView").value<TerminalView*>()->processExited(), 15000);
+        rig.eval("win.selectTab(1)");  // any key, the palette's too, closes an exited pane that has the keys
+        QTRY_VERIFY(rig.eval("grids.itemAt(1).activeView.activeFocus").toBool());
+        {
+            DaemonPty noPane;
+            QVERIFY(noPane.start("/bin/sh", {"-c", "exec sleep 60"}, "/tmp", {}, 80, 24, 0, 0));
+        }
+        QTRY_COMPARE(daemon.running().size(), 3);
+        const QList<pid_t> pids = daemon.running();
+
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        QCOMPARE(rig.eval("endSessionsDialog.title").toString(), QStringLiteral("End all 3 sessions?"));
+        QCOMPARE(rig.find("endSessionsConfirm")->property("text").toString(), QStringLiteral("End All Sessions"));
+        rig.shot("1-end-all-3-sessions");
+        rig.press("endSessionsCancel");
+        QTRY_VERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        QCOMPARE(daemon.running(), pids);
+        QCOMPARE(rig.tabs(), 3);
+        // Escape cancels too.
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        QCOMPARE(daemon.running(), pids);
+        QCOMPARE(rig.tabs(), 3);
+
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        rig.press("endSessionsConfirm");
+        QTRY_VERIFY(daemon.running().isEmpty());
+        for (const pid_t pid : pids) QTRY_VERIFY(::kill(pid, 0) != 0);
+        QTRY_COMPARE(rig.tabs(), 2);
+        QCOMPARE(rig.eval("paneLayout.panes(grids.itemAt(0).tree)").toStringList(), QStringList{"notes"});
+        QCOMPARE(rig.eval("grids.itemAt(0).unsavedFiles()").toStringList(), QStringList{"notes.txt"});
+        QCOMPARE(rig.pane(1), exited);
+        QVERIFY(rig.alert().isEmpty());
+        QTRY_VERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        rig.shot("2-after-ending-editor-and-exited-pane-stay");
+
+        // Nothing left to end: says so, and asks nothing.
+        rig.pick();
+        QTRY_COMPARE(rig.alert(), QStringLiteral("No sessions are running in cortlandd."));
+        QVERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        rig.shot("3-none-running");
+    }
+
+    // The window's last pane closing leaves one fresh tab, not a quit.
+    void endAllSessionsKeepsAFreshTab() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        const QString before = rig.pane(0);
+        const QList<pid_t> pids = daemon.running();
+        QCOMPARE(pids.size(), 1);
+
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        QCOMPARE(rig.eval("endSessionsDialog.title").toString(), QStringLiteral("End 1 session?"));
+        QCOMPARE(rig.find("endSessionsConfirm")->property("text").toString(), QStringLiteral("End Session"));
+        rig.shot("4-end-1-session");
+        rig.press("endSessionsConfirm");
+        QTRY_VERIFY(::kill(pids[0], 0) != 0);
+        QTRY_VERIFY(rig.tabs() == 1 && rig.pane(0) != before && rig.running(0));
+        QVERIFY(rig.window->isVisible());
+        QTRY_VERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        QVERIFY(rig.typingReachesVisiblePane());
+        QVERIFY(!daemon.running().contains(pids[0]));
+    }
+
+    // cortlandd gone before it's asked, gone once the person has answered, and
+    // one that takes the kill without answering: each says so, closing nothing.
+    void endAllSessionsSaysWhenItCouldNot() {
+        const QString unreachable = QStringLiteral("Cortland couldn't reach cortlandd, so nothing was stopped.");
+        EndSessionsRig rig;  // no cortlandd: its shell runs in the window
+        QVERIFY(rig.ready());
+        const QString pane = rig.pane(0);
+        rig.pick();
+        QTRY_COMPARE(rig.alert(), unreachable);
+        QVERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        rig.shot("5-unreachable");
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rig.eval("alertDialog.visible").toBool());
+
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-mute-XXXXXX"));
+        const QByteArray sock = dir.filePath("d.sock").toUtf8();
+        const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(listenFd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        QVERIFY(sock.size() < int(sizeof(addr.sun_path)));
+        ::memcpy(addr.sun_path, sock.constData(), size_t(sock.size()));
+        QCOMPARE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        QCOMPARE(::listen(listenFd, 4), 0);
+        std::atomic<bool> stop{false};
+        std::atomic<int> kills{0};
+        std::thread server([&] {
+            while (!stop.load()) {
+                pollfd p{listenFd, POLLIN, 0};
+                if (::poll(&p, 1, 50) <= 0) continue;
+                const int fd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (fd < 0) continue;
+                const auto send = [fd](const QByteArray& d) { (void)::send(fd, d.constData(), size_t(d.size()), MSG_NOSIGNAL); };
+                QByteArray in;
+                bool open = true;
+                while (open && !stop.load()) {
+                    pollfd c{fd, POLLIN, 0};
+                    if (::poll(&c, 1, 50) <= 0) continue;
+                    char buf[4096];
+                    const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    in.append(buf, n);
+                    cortlandd::Frame f;
+                    while (open && cortlandd::decodeFrame(in, f) == cortlandd::DecodeResult::Ok) {
+                        if (f.type == cortlandd::FrameType::Hello) {
+                            send(cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {}, cortlandd::buildId()));
+                        } else if (f.type == cortlandd::FrameType::List) {
+                            send(cortlandd::encodeJsonFrame(cortlandd::FrameType::SessionList,
+                                {{"sessions", QJsonArray{QJsonObject{{"sessionId", "s1"}, {"exited", false}},
+                                                         QJsonObject{{"sessionId", "s2"}, {"exited", true}}}}}));
+                        } else if (f.type == cortlandd::FrameType::KillAll) {
+                            ++kills;
+                            open = false;
+                        }
+                    }
+                }
+                ::close(fd);
+            }
+        });
+        const auto cleanup = qScopeGuard([&] {
+            stop.store(true);
+            server.join();
+            ::close(listenFd);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+        DaemonPty::setSocketPathOverride(QString::fromUtf8(sock));
+
+        // A session that has exited isn't counted.
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        QCOMPARE(rig.eval("endSessionsDialog.title").toString(), QStringLiteral("End 1 session?"));
+        rig.press("endSessionsConfirm");
+        QTRY_COMPARE(rig.alert(), QStringLiteral("cortlandd didn't answer, so sessions may still be running."));
+        QCOMPARE(kills.load(), 1);
+        rig.shot("6-unconfirmed");
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rig.eval("alertDialog.visible || endSessionsDialog.visible").toBool());
+
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        rig.press("endSessionsConfirm");
+        QTRY_COMPARE(rig.alert(), unreachable);
+        QCOMPARE(kills.load(), 1);
+        QCOMPARE(rig.tabs(), 1);
+        QCOMPARE(rig.pane(0), pane);
+        QVERIFY(rig.running(0));
+    }
+
+    // Quit and end sessions: the quit dialog is the only question.
+    void quittingWithEndAsksOnce() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], 'worker')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.running(1), 15000);
+        {
+            DaemonPty noPane;
+            QVERIFY(noPane.start("/bin/sh", {"-c", "exec sleep 60"}, "/tmp", {}, 80, 24, 0, 0));
+        }
+        QTRY_COMPARE(daemon.running().size(), 3);
+
+        const bool quitOnLast = QGuiApplication::quitOnLastWindowClosed();
+        QGuiApplication::setQuitOnLastWindowClosed(false);
+        const auto restore = qScopeGuard([&] { QGuiApplication::setQuitOnLastWindowClosed(quitOnLast); });
+        auto* dialog = rig.eval("endSessionsDialog").value<QObject*>();
+        auto* alert = rig.eval("alertDialog").value<QObject*>();
+        auto* quit = rig.eval("quitDialog").value<QObject*>();
+        QVERIFY(dialog && alert && quit);
+        QSignalSpy askedAgain(dialog, SIGNAL(aboutToShow())), alerted(alert, SIGNAL(aboutToShow())),
+            quitAsked(quit, SIGNAL(aboutToShow()));
+        rig.window->close();
+        QTRY_VERIFY(rig.eval("quitDialog.opened").toBool());
+        QVERIFY(rig.window->isVisible());
+        QCOMPARE(daemon.running().size(), 3);
+        rig.eval("endButton.clicked()");
+        QTRY_VERIFY(!rig.window->isVisible());
+        rig.eval("Qt.application.aboutToQuit()");
+        // Ended by the time quitting goes on: nothing was waited for.
+        QCOMPARE(daemon.running().size(), 0);
+        QCOMPARE(quitAsked.count(), 1);
+        QCOMPARE(askedAgain.count(), 0);
+        QCOMPARE(alerted.count(), 0);
+    }
+
+    // Picking a session still running in a pane goes to that pane, in its tab
+    // and with the keys, rather than resuming it in a second one.
+    void recallGoesToTheRunningPane() {
+        RecallRig r;
+        QVERIFY(r.w.ready());
+        const QString first = r.w.pane(0), second = r.newTab();
+        QVERIFY(!second.isEmpty());
+        const QString split = r.w.eval("(() => { const id = win.newPaneId();"
+                                       " grids.itemAt(0).splitPane(grids.itemAt(0).activePane, 'row', id, '/tmp', [], true, {});"
+                                       " return id })()").toString();
+        QVERIFY(QTest::qWaitFor([&] { return r.w.pane(0) == split && r.w.running(0); }, 15000));
+        QVERIFY(r.report(first, r.home.log("alpha")));
+        // By its real path; Session Recall lists it through the link.
+        QVERIFY(r.home.log("beta") != r.home.realLog("beta"));
+        QVERIFY(r.report(second, r.home.realLog("beta")));
+
+        r.w.eval("win.selectTab(1)");
+        r.pick("alpha", "1-pick-alpha");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.current(), 0);
+        QCOMPARE(r.w.pane(0), first);
+        QVERIFY(r.w.typingReachesVisiblePane());
+        r.w.shot("2-alpha-pane");
+        r.pick("beta");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.current(), 1);
+        QVERIFY(r.w.typingReachesVisiblePane());
+        QCOMPARE(r.home.started(), QStringList());
+    }
+
+    // Going to a pane in another tab gives it the keys, also when the split's
+    // other half was the last one used there. Switching to the tab doesn't
+    // change which half that is.
+    void goingToAPaneInAnotherTabsSplitFocusesIt() {
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        const QString left = rig.pane(0);
+        const QString right = rig.eval("(() => { const id = win.newPaneId();"
+                                       " grids.itemAt(0).splitPane(grids.itemAt(0).activePane, 'row', id, '/tmp', [], true, {});"
+                                       " return id })()").toString();
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pane(0) == right && rig.running(0), 15000);
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.tabs() == 2 && rig.running(1), 15000);
+        QTRY_COMPARE(rig.current(), 1);
+
+        rig.clickTab(0);
+        QTRY_COMPARE(rig.current(), 0);
+        QVERIFY(rig.typingReachesVisiblePane());
+        QCOMPARE(rig.pane(0), right);
+
+        rig.clickTab(1);
+        QTRY_COMPARE(rig.current(), 1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        rig.eval(QString("win.focusPaneAnywhere('%1')").arg(left));
+        QCOMPARE(rig.current(), 0);
+        QVERIFY(rig.typingReachesVisiblePane());
+        QCOMPARE(rig.pane(0), left);
+
+        // Now the left half is the one last used.
+        rig.clickTab(1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        rig.clickTab(0);
+        QVERIFY(rig.typingReachesVisiblePane());
+        QCOMPARE(rig.pane(0), left);
+    }
+
+    // A shortened tab title shows a tooltip under the pointer. Switching tabs
+    // while it's up gives the new tab's pane the keys all the same.
+    void switchingTabsUnderATooltipFocusesThePane() {
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.tabs() == 2 && rig.running(1), 15000);
+        rig.eval("[0, 1].forEach(i => grids.itemAt(i).customTitle = 'a title too long for its tab '.repeat(5))");
+        QVERIFY(rig.typingReachesVisiblePane());
+        const auto tooltip = [&] { return rig.eval("win.Overlay.overlay.visible").toBool(); };
+        // Rests the pointer on tab `i`'s title until its tooltip shows.
+        const auto hover = [&](int i) {
+            QQuickItem* strip = rig.find("TabStrip");
+            const qreal w = strip->property("tabWidth").toReal();
+            const QPoint at = strip->mapToScene(QPointF(i * (w + 1) + 30, strip->height() - 14)).toPoint();
+            QTest::mouseMove(rig.window, QPoint(at.x(), 400));
+            QTest::qWait(50);
+            QTest::mouseMove(rig.window, at);
+            QTest::mouseMove(rig.window, at + QPoint(1, 0));
+            return QTest::qWaitFor(tooltip, 5000);
+        };
+        QVERIFY(hover(0));
+        rig.clickTab(0);
+        QTRY_COMPARE(rig.current(), 0);
+        QVERIFY(rig.typingReachesVisiblePane());
+
+        QVERIFY(hover(0));
+        QTest::keyClick(rig.window, Qt::Key_Tab, Qt::ControlModifier);
+        QCOMPARE(rig.current(), 1);
+        QVERIFY(tooltip());
+        QVERIFY(rig.typingReachesVisiblePane());
+    }
+
+    // No pane has it, two do, or its agent has ended or moved on: resumed in a
+    // new tab, as before.
+    void recallResumesWhatIsNotRunningInOnePlace_data() {
+        QTest::addColumn<QString>("why");
+        for (const char* why : {"none", "two", "command ended", "process ended", "another session", "unnamed session", "closed"})
+            QTest::newRow(why) << QString(why);
+    }
+    void recallResumesWhatIsNotRunningInOnePlace() {
+        QFETCH(QString, why);
+        RecallRig r;
+        QVERIFY(r.w.ready());
+        const QString first = r.w.pane(0), second = r.newTab();
+        QVERIFY(!second.isEmpty());
+        if (why != "none") {
+            QVERIFY(r.report(second, r.home.log("alpha")));
+            QCOMPARE(r.w.automation.paneRunningSession(r.home.log("alpha")), second);
+        }
+        auto* view = r.w.eval("grids.itemAt(1).activeView").value<TerminalView*>();
+        QVERIFY(view);
+        if (why == "two") QVERIFY(r.report(first, r.home.realLog("alpha")));
+        if (why == "command ended") emit view->commandCompleted("codex", 0, 1, true);
+        if (why == "process ended") {
+            ::kill(pid_t(view->processId()), SIGKILL);
+            QTRY_VERIFY(!view->running());
+            QVERIFY(r.w.automation.pane(second));
+        }
+        if (why == "another session") QVERIFY(r.report(second, r.home.log("beta")));
+        if (why == "unnamed session") QVERIFY(r.report(second, {}));
+        if (why == "closed") {
+            r.w.eval("config.setBool('behavior', 'confirm_close', false)");
+            r.w.eval("win.closeTab(1)");
+            QTRY_VERIFY(!r.w.automation.pane(second));
+            QCOMPARE(r.w.tabs(), 1);
+        }
+        r.pick("alpha");
+        // In a new tab, at the end. (An ended pane closes at any key.)
+        QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"resume alpha"}, 15000);
+        QCOMPARE(r.w.current(), r.w.tabs() - 1);
+        const QString shown = r.w.pane(r.w.current());
+        QVERIFY(shown != first && shown != second);
+    }
+
+    // Back at the prompt of a shell with no integration, nothing says the
+    // agent ended; the pane doesn't count all the same.
+    void recallSkipsAPaneAtItsPrompt() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        RecallHome home;
+        Automation automation;
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setPaneId("pane-shell");
+        view.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+        view.setProperty("shellArgs", QStringList{"--norc", "--noprofile"});
+        view.setProperty("shellIntegration", false);
+        view.setWorkingDirectory(home.dir.path());
+        automation.registerPane(&view);
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.running(), 15000);
+        automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", "pane-shell"}, {"logPath", home.log("alpha")},
+                                          {"agent", "codex"}, {"telemetry", QJsonObject()}});
+        view.sendText("cat\n");
+        QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(home.log("alpha")), QString("pane-shell"), 15000);
+        view.sendText("\x04");
+        QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(home.log("alpha")), QString(), 15000);
+        QCOMPARE(automation.paneRunningSession({}), QString());
+    }
+
+    // Cortland restarts: cortlandd gives back each pane's log and replays its
+    // output. A command that finished before the agent started, seen again
+    // there, doesn't end the agent's session. One that finishes live does, and
+    // cortlandd is told; that window's own replay isn't news to it.
+    void recallFindsARunningPaneAfterARestart() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        RecallHome home;
+        const QString pane = "pane-restart", log = home.log("alpha");
+        const auto open = [&](TestTerminalView& view, const QString& sid) {
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setPaneId(pane);
+            view.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            view.setProperty("shellArgs", QStringList{"--norc", "--noprofile"});
+            view.setProperty("shellIntegration", false);
+            view.setWorkingDirectory("/tmp");
+            view.setDaemonSessionId(sid);
+        };
+        // What cortlandd knows: a report sets the log, and command_finished clears it.
+        QString kept, sid;
+        const auto snapshot = [&] {
+            QJsonObject s{{"paneId", pane}, {"state", "working"}};
+            if (!kept.isEmpty()) s["logPath"] = kept;
+            return QJsonObject{{"sessions", QJsonObject{{sid, s}}}};
+        };
+        QStringList told;
+        const auto listen = [&](Automation& a) {
+            connect(&a, &Automation::shellCommandFinished, this, [&](const QString& session) { told << session; kept.clear(); });
+        };
+        {
+            Automation automation;
+            listen(automation);
+            TestTerminalView view;
+            open(view, {});
+            automation.registerPane(&view);
+            QSignalSpy finished(&view, &TerminalView::commandCompleted);
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.running() && !view.daemonSessionId().isEmpty(), 15000);
+            sid = view.daemonSessionId();
+            // As the shell integration marks a command, then an "agent".
+            view.sendText("printf '\\033]133;C;bHM=\\033\\\\out\\033]133;D;0\\033\\\\'; echo agent-$((1+1)); cat\n");
+            QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("agent-2"), 15000);
+            QCOMPARE(finished.count(), 1);
+            QCOMPARE(told, QStringList{sid});
+            kept = log;
+            automation.applyDaemonSnapshot(snapshot());
+            QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), pane, 15000);
+        }
+        told.clear();
+        {
+            Automation automation;
+            listen(automation);
+            automation.applyDaemonSnapshot(snapshot());
+            TestTerminalView view;
+            open(view, sid);
+            automation.registerPane(&view);
+            QSignalSpy finished(&view, &TerminalView::commandCompleted);
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("agent-2"), 15000);
+            QCOMPARE(finished.count(), 1);  // its command record is rebuilt all the same
+            QCOMPARE(finished[0][0].toString(), QStringLiteral("ls"));
+            QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), pane, 15000);
+            QCOMPARE(told, QStringList());
+
+            // The agent ends; something else runs there, which has no session.
+            view.sendText("\x04");
+            QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), QString(), 15000);
+            view.sendText("printf '\\033]133;D;0\\033\\\\'; echo other-$((1+1)); cat\n");
+            QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("other-2") && view.isBusySession(), 15000);
+            QCOMPARE(told, QStringList{sid});
+            QCOMPARE(automation.paneRunningSession(log), QString());
+        }
+        {
+            Automation automation;
+            automation.applyDaemonSnapshot(snapshot());
+            TestTerminalView view;
+            open(view, sid);
+            automation.registerPane(&view);
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("other-2") && view.isBusySession(), 15000);
+            QCOMPARE(automation.paneRunningSession(log), QString());
+            view.closeSession();
+        }
+    }
+
+    // One running with no pane opens in the agent view, as its inbox row does,
+    // and stays the one place it runs while it shows there.
+    void recallOpensAHeadlessWorkerInTheAgentView() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        RecallRig r;
+        QVERIFY(r.w.ready());
+        QString sid;
+        {
+            DaemonPty worker;  // detached again: nothing shows it
+            QVERIFY(worker.start("/bin/sh", {"-c", "exec cat"}, "/tmp", {}, 80, 24, 0, 0));
+            QTRY_VERIFY(!worker.sessionId().isEmpty());
+            sid = worker.sessionId();
+        }
+        const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QJsonObject meta{{"paneId", pane}, {"headless", true}, {"cwd", "/tmp"}, {"name", "worker"},
+                               {"argv", QJsonArray{"codex"}}};
+        r.w.automation.applyDaemonSnapshot(
+            {{"sessions", QJsonObject{{sid, QJsonObject{{"paneId", pane}, {"state", "working"},
+                                                                       {"headless", true}, {"meta", meta},
+                                                                       {"logPath", r.home.realLog("alpha")}}}}}});
+        // Another pane's report leaves the worker's log known.
+        QVERIFY(r.report(r.w.pane(0), r.home.log("beta")));
+        QCOMPARE(r.w.automation.paneRunningSession(r.home.log("alpha")), pane);
+
+        r.pick("alpha");
+        QTRY_COMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.automation.agentViewPane(), pane);
+        QCOMPARE(r.w.pane(1), pane);
+        QCOMPARE(r.w.current(), 1);
+        QVERIFY(r.w.automation.isHeadless(pane));
+        QVERIFY(r.w.typingReachesVisiblePane());
+        r.w.shot("3-agent-view");
+        r.pick("alpha");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.current(), 1);
+        QCOMPARE(r.home.started(), QStringList());
+
+        // Ended: it no longer counts, though its row is still listed.
+        r.w.eval("win.closeAgentView()");
+        r.w.automation.applyDaemonStateEvent({{"kind", "session_exited"}, {"sessionId", sid}, {"paneId", pane}});
+        QVERIFY(r.w.automation.isHeadless(pane));
+        QCOMPARE(r.w.automation.paneRunningSession(r.home.log("alpha")), QString());
+        r.pick("alpha");
+        QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"resume alpha"}, 15000);
+    }
+
+    // Save, the default, saves a pane's file and closes it. Cancel and OK are
+    // as they were, and without edits, or for a program, there's no Save.
+    void closingAPaneOffersSave() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.edit(0, "a.txt");
+        rig.eval("config.setBool('behavior', 'confirm_close', false)");
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        QCOMPARE(rig.eval("unsavedDialog.message").toString(),
+                 QStringLiteral("Close this pane? Unsaved changes to a.txt will be lost."));
+        QCOMPARE(rig.find("unsavedOk")->property("text").toString(), QStringLiteral("OK"));
+        QVERIFY(rig.eval("unsavedSave.activeFocus").toBool());
+        rig.shot("1-close-pane");
+        rig.press("unsavedCancel");
+        QTRY_VERIFY(rig.gone("unsavedDialog"));
+        QVERIFY(rig.has(0, "a.txt") && rig.doc(0, "a.txt")->modified());
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("old"));
+
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.key(Qt::Key_Return);
+        QTRY_VERIFY(!rig.has(0, "a.txt"));
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("new old"));
+
+        rig.edit(0, "b.txt");
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'b.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedOk");
+        QTRY_VERIFY(!rig.has(0, "b.txt"));
+        QCOMPARE(rig.onDisk("b.txt"), QByteArray("old"));
+
+        // Nothing unsaved: closed without asking.
+        QTRY_VERIFY(rig.gone("unsavedDialog"));
+        rig.edit(0, "c.txt");
+        QCOMPARE(rig.doc(0, "c.txt")->save(), QString());
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'c.txt')");
+        QVERIFY(!rig.has(0, "c.txt"));
+        QVERIFY(rig.gone("unsavedDialog") && rig.gone("confirm"));
+        // A program running: OK and Cancel, as before.
+        rig.eval("win.confirmThen(['npm'], 'Close this pane? It is still running %1.', () => {}, () => [], '')");
+        QVERIFY(rig.gone("confirm"));
+        rig.eval("config.setBool('behavior', 'confirm_close', true)");
+        rig.eval("win.confirmThen(['npm'], 'Close this pane? It is still running %1.', () => {}, () => [], '')");
+        QTRY_VERIFY(rig.open("confirm"));
+        QCOMPARE(rig.eval("confirm.title").toString(), QStringLiteral("Still running"));
+        QVERIFY(rig.gone("unsavedDialog"));
+    }
+
+    // Both of a tab's files are saved. Cancelling the second one's question
+    // keeps the tab, with the first file saved.
+    void closingATabSavesEveryFile() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.newTab();
+        rig.edit(1, "a.txt");
+        rig.edit(1, "b.txt");
+        rig.changeOnDisk("a.txt");
+        rig.changeOnDisk("b.txt");
+        rig.eval("win.selectTab(0)");  // the question brings its tab forward
+        rig.eval("win.closeTab(1)");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        const QString files = rig.eval("unsavedDialog.message").toString();
+        QVERIFY2(files.contains("a.txt") && files.contains("b.txt"), qPrintable(files));
+        rig.shot("2-close-tab");
+        rig.key(Qt::Key_Return);
+        const QStringList order = rig.eval("grids.itemAt(1).unsavedFiles()").toStringList();
+        QCOMPARE(order.size(), 2);
+        QTRY_COMPARE(rig.question(1, order[0]), order[0] + " changed on disk");
+        QCOMPARE(rig.current(), 1);
+        rig.shot("3-question");
+        // The question has the keys: Enter reaches neither the text behind it
+        // nor the tab's terminal.
+        QVERIFY(rig.eval("(() => { for (let i = win.activeFocusItem; i; i = i.parent)"
+                         " if (i === win.Overlay.overlay) return true; return false })()").toBool());
+        rig.key(Qt::Key_Return);
+        QCOMPARE(rig.doc(1, order[0])->text(), QStringLiteral("new old"));
+        if (!rig.question(1, order[0]).isEmpty()) rig.answer(1, order[0], "accept");
+        QTRY_COMPARE(rig.question(1, order[1]), order[1] + " changed on disk");
+        QCOMPARE(rig.onDisk(order[0]), QByteArray("new old"));
+        QTest::qWait(300);  // the first question has closed: this one keeps the keys
+        rig.key(Qt::Key_Escape);
+        QTRY_VERIFY(!rig.editorDialog(1, order[1]));
+        QTest::qWait(100);
+        QCOMPARE(rig.tabs(), 2);
+        QVERIFY(!rig.doc(1, order[0])->modified());
+        QVERIFY(rig.doc(1, order[1])->modified());
+        QCOMPARE(rig.onDisk(order[1]), QByteArray("someone else's"));
+
+        // Saving that file by hand later doesn't close what was cancelled.
+        rig.eval(QString("grids.itemAt(1).views['%1'].save(true, false)").arg(order[1]));
+        QVERIFY(!rig.doc(1, order[1])->modified());
+        QTest::qWait(100);
+        QCOMPARE(rig.tabs(), 2);
+
+        // Two plain saves, then the tab closes.
+        rig.type(rig.doc(1, "a.txt"), "2 ");
+        rig.type(rig.doc(1, "b.txt"), "2 ");
+        rig.eval("win.closeTab(1)");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedSave");
+        QTRY_COMPARE(rig.tabs(), 1);
+        QVERIFY(rig.onDisk("a.txt").contains("2 ") && rig.onDisk("b.txt").contains("2 "));
+    }
+
+    // A save that finishes later: the pane closes after it, with what was
+    // typed meanwhile saved too. One that fails keeps it open.
+    void closingWaitsForASlowSave() {
+        SlowRemoteFiles remote;
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        const auto release = qScopeGuard([&] { remote.go.release(10); });
+        rig.edit(0, "a.txt", &remote);
+        EditorDocument* a = rig.doc(0, "a.txt");
+        auto save = [&] {
+            rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+            QTRY_VERIFY(rig.open("unsavedDialog"));
+            rig.press("unsavedSave");
+        };
+        remote.fails = true;
+        save();
+        QTRY_COMPARE(remote.writes.load(), 1);
+        QVERIFY(a->saving());
+        remote.go.release();
+        QTRY_COMPARE(rig.question(0, "a.txt"), QStringLiteral("Couldn't save a.txt"));
+        rig.shot("4-failed");
+        rig.answer(0, "a.txt", "accept");
+        QTRY_VERIFY(!rig.editorDialog(0, "a.txt"));
+        QVERIFY(rig.has(0, "a.txt") && a->modified());
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("old"));
+
+        remote.fails = false;
+        save();
+        QTRY_COMPARE(remote.writes.load(), 2);
+        QTest::qWait(200);
+        QVERIFY(rig.has(0, "a.txt"));
+        rig.type(a, "more ");
+        remote.go.release();
+        QTRY_COMPARE(remote.writes.load(), 3);  // what was typed since
+        QVERIFY(rig.has(0, "a.txt"));
+        remote.go.release();
+        QTRY_VERIFY(!rig.has(0, "a.txt"));
+        QVERIFY2(rig.onDisk("a.txt").contains("more "), rig.onDisk("a.txt").constData());
+    }
+
+    // Asked again during a slow save, and cancelled: it stays open.
+    void cancellingASecondCloseStopsTheFirst() {
+        SlowRemoteFiles remote;
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        const auto release = qScopeGuard([&] { remote.go.release(10); });
+        rig.edit(0, "a.txt", &remote);
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedSave");
+        QTRY_COMPARE(remote.writes.load(), 1);
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedCancel");
+        remote.go.release();
+        QTRY_VERIFY(!rig.doc(0, "a.txt")->modified());
+        QTest::qWait(100);
+        QVERIFY(rig.has(0, "a.txt"));
+    }
+
+    // Quitting saves the files of every tab, then the window closes. Without
+    // edits there's no Save.
+    void quittingOffersSave() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.newTab();
+        rig.edit(0, "a.txt");
+        rig.edit(1, "b.txt");
+        rig.changeOnDisk("a.txt");
+        rig.window->close();
+        QTRY_VERIFY(rig.open("quitDialog"));
+        QVERIFY(!rig.eval("quitDialog.hasSessions").toBool());
+        QVERIFY(rig.eval("quitSaveButton.activeFocus").toBool());
+        rig.shot("5-quit-no-sessions");
+        rig.key(Qt::Key_Return);
+        QTRY_COMPARE(rig.question(0, "a.txt"), QStringLiteral("a.txt changed on disk"));
+        QCOMPARE(rig.current(), 0);
+        rig.answer(0, "a.txt", "reject");
+        QTRY_VERIFY(!rig.editorDialog(0, "a.txt"));
+        QTest::qWait(100);
+        QVERIFY(rig.window->isVisible());
+        QVERIFY(rig.gone("quitDialog"));
+
+        rig.window->close();
+        QTRY_VERIFY(rig.open("quitDialog"));
+        rig.press("quitSave");
+        QTRY_VERIFY(rig.editorDialog(0, "a.txt"));
+        rig.answer(0, "a.txt", "accept");
+        QTRY_VERIFY(!rig.window->isVisible());
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("new old"));
+        QCOMPARE(rig.onDisk("b.txt"), QByteArray("new old"));
+    }
+
+    // With sessions, Save comes first and the choice to keep or end them next.
+    void quittingSavesBeforeKeepingOrEndingSessions() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], 'worker')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.running(1), 15000);
+        rig.edit(0, "a.txt");
+        rig.window->close();
+        QTRY_VERIFY(rig.open("quitDialog"));
+        QVERIFY(rig.eval("quitDialog.hasSessions && keepButton.visible && endButton.visible").toBool());
+        QVERIFY(rig.eval("quitDialog.message").toString().contains("a.txt"));
+        QVERIFY(rig.eval("quitSaveButton.activeFocus").toBool());
+        rig.shot("6-quit-with-sessions");
+        rig.key(Qt::Key_Return);
+        QTRY_COMPARE(rig.onDisk("a.txt"), QByteArray("new old"));
+        QTRY_VERIFY(rig.open("quitDialog") && !rig.eval("quitDialog.hasUnsaved").toBool());
+        QVERIFY(rig.window->isVisible());
+        QVERIFY(!rig.eval("quitDialog.message").toString().contains("a.txt"));
+        QVERIFY(!rig.find("quitSave"));
+        QVERIFY(rig.eval("quitDialog.defaultButton.activeFocus").toBool());
+        rig.shot("7-quit-after-saving");
+        rig.eval("keepButton.clicked()");
+        QTRY_VERIFY(!rig.window->isVisible());
+        QCOMPARE(rig.eval("win.quitChoice").toString(), QStringLiteral("keep"));
     }
 
     // An unsent Send it back note is kept with its own card.

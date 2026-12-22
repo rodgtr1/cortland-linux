@@ -38,6 +38,7 @@
         <file alias="ActivityRail.qml">ActivityRail.qml</file>
         <file alias="QueueShortcut.qml">QueueShortcut.qml</file>
         <file alias="QuitGuard.qml">QuitGuard.qml</file>
+        <file alias="SaveBeforeClose.qml">SaveBeforeClose.qml</file>
         <file alias="PausedBanner.qml">PausedBanner.qml</file>
         <file alias="SessionsPanel.qml">SessionsPanel.qml</file>
         <file alias="EditorPane.qml">EditorPane.qml</file>

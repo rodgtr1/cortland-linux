@@ -184,8 +184,13 @@ void Automation::registerPane(TerminalView* view) {
                 broadcast(e);
                 m_lastExit[view->paneId()] = exitCode;
                 // The shell got its prompt back, so whatever agent session the
-                // pane was in has ended; its title goes with it.
-                m_paneLog.remove(view->paneId());
+                // pane was in has ended; its title goes with it. Not when it's
+                // an old command, seen again as cortlandd replays the pane: the
+                // log cortlandd gave is of an agent started since.
+                if (!view->replaying()) {
+                    m_paneLog.remove(view->paneId());
+                    if (!view->daemonSessionId().isEmpty()) emit shellCommandFinished(view->daemonSessionId());
+                }
                 // A failure in the pane the person is looking at needs no
                 // reminder; anywhere else it waits for a visit.
                 const bool watched = view->hasActiveFocus() && view->window() && view->window()->isActive();
@@ -1278,6 +1283,29 @@ QVariantMap Automation::headlessDescriptor(const QString& paneId) const {
     const auto it = m_headless.constFind(paneId);
     if (it == m_headless.cend()) return {};
     return MultiWindowState::descriptorFromMeta(it->sessionId, it->paneId, it->meta);
+}
+
+QString Automation::paneRunningSession(const QString& logPath) const {
+    // The file itself, however it's reached; a log not written yet has only a name.
+    auto resolved = [](const QString& path) {
+        if (path.isEmpty()) return QString();
+        const QString real = QFileInfo(path).canonicalFilePath();
+        return real.isEmpty() ? QDir::cleanPath(path) : real;
+    };
+    const QString wanted = resolved(logPath);
+    if (wanted.isEmpty()) return {};
+    QStringList found;
+    for (const TerminalView* v : panes()) {
+        const QString id = v->paneId();
+        // At its shell's prompt, the agent that reported the log is gone, even
+        // if no mark said so (a shell without the integration).
+        if (m_headless.contains(id) || !v->running() || v->processExited() || !v->isBusySession()) continue;
+        if (resolved(m_paneLog.value(id)) == wanted) found << id;
+    }
+    // One shown in the agent view is still a headless worker.
+    for (const Headless& h : m_headless)
+        if (!h.exited && resolved(m_paneLog.value(h.paneId)) == wanted) found << h.paneId;
+    return found.size() == 1 ? found.first() : QString();
 }
 
 TerminalView* Automation::paneHere(const QString& paneId) const {
@@ -2942,7 +2970,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         for (const QString& id : m_telemetry.keys())
             if (id != paneId && !pane(id) && !m_headless.contains(id)) m_telemetry.remove(id);
         for (const QString& id : m_paneLog.keys())
-            if (id != paneId && !pane(id)) m_paneLog.remove(id);
+            if (id != paneId && !pane(id) && !m_headless.contains(id)) m_paneLog.remove(id);
         // The session the pane is now in. A SessionStart means a new one even
         // when its log can't be named, so the old title goes either way.
         const QString logPath = r.value("log_path").toString();
@@ -3286,6 +3314,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
             if (kind == QLatin1String("session_closed")) {
                 keepLocally(it.key());
                 m_paneProofs.remove(it.key());
+                m_paneLog.remove(it.key());
                 m_headlessOrder.removeAll(it.key());
                 m_headless.erase(it);
             } else {
@@ -3338,6 +3367,9 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
                 ag && m_titles) {
                 m_titles->request(logPath, *ag);
             }
+        } else if (tel.isEmpty()) {
+            // reset_telemetry: a new session whose log can't be named.
+            m_paneLog.remove(paneId);
         }
         emit telemetryChanged(paneId);
         emit agentRowsChanged();

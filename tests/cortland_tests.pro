@@ -11,6 +11,8 @@ TEMPLATE = app
 GHOSTTY = $$PWD/../third_party/ghostty-vt
 INCLUDEPATH += ../src ../tools $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
+# The editor, for closing panes with unsaved edits.
+LIBS += $$PWD/../third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
     nestedfixstack.h \
@@ -29,6 +31,7 @@ HEADERS += \
     ../src/links.h \
     ../src/sessionrecall.h \
     ../src/sessionrecall_p.h \
+    ../src/sessionrecallmodel.h \
     ../src/terminalview.h \
     ../src/multiwindow.h \
     ../src/sizeclaim.h \
@@ -56,6 +59,11 @@ HEADERS += \
     ../src/queuemodel.h \
     ../src/markdowntext.h \
     ../src/editor/markdownreader.h \
+    ../src/editor/editordocument.h \
+    ../src/editor/formatter.h \
+    ../src/editor/linegutter.h \
+    ../src/editor/syntaxhighlighter.h \
+    ../src/editor/treesitter.h \
     ../src/turnsnapshots.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
@@ -109,6 +117,7 @@ SOURCES += \
     ../src/sessionrecall.cpp \
     ../src/sessionrecall_scan.cpp \
     ../src/sessionrecall_search.cpp \
+    ../src/sessionrecallmodel.cpp \
     ../src/terminalview.cpp \
     ../src/multiwindow.cpp \
     ../tools/telemetrycore.cpp \
@@ -160,6 +169,11 @@ SOURCES += \
     ../src/diagnostics.cpp \
     ../src/sessioncosts.cpp \
     ../src/editor/editortext.cpp \
+    ../src/editor/editordocument.cpp \
+    ../src/editor/formatter.cpp \
+    ../src/editor/linegutter.cpp \
+    ../src/editor/syntaxhighlighter.cpp \
+    ../src/editor/treesitter.cpp \
     ../src/reviewcomments.cpp \
     ../src/gitdiff.cpp \
     ../src/gitservice.cpp \
