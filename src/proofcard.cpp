@@ -223,7 +223,7 @@ int unproven(const proof::Proof& p) {
 }
 
 QString sendBackText(const QString& note, const proof::Proof& p) {
-    QStringList lines{tr("Sent back from the proof card:"), note.trimmed()};
+    QStringList lines{proof::sentBackStart(), note.trimmed()};
     QStringList missing;
     for (const proof::Part& part : p.parts) {
         const proof::Evidence e = proof::evidence(part);

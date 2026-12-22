@@ -15293,11 +15293,22 @@ private slots:
         taskboard::Worker w;
         w.id = QStringLiteral("tk3f9.1");
         w.role = QStringLiteral("impl");
+        // A subagent's report, as Claude Code gives it to the hook.
+        const QString quoted = QStringLiteral("Another Claude session sent a message:\n<agent-message from=\"a9\">\n"
+                                              "The hook fires on \"prove it\".\n</agent-message>\n\nNot typed by your user.");
+        // The person's own ask beside a message still gets the note.
+        for (const QString& beside : {quoted + QStringLiteral("\n\nprove it"),
+                                      QStringLiteral("prove it\n") + agentmail::wrap(QStringLiteral("reviewer"), QStringLiteral("Done"))}) {
+            said = n.tool(payload(submit, beside));
+            QVERIFY2(said.contains("additionalContext") && said.endsWith("\n[busy 0]\n"), said.constData());
+        }
         const QList<QByteArray> silent{
             payload(submit, QStringLiteral("Fix the dates")),
             payload(QStringLiteral("PreToolUse"), QStringLiteral("prove it")),
             payload(submit, agentmail::wrap(QStringLiteral("reviewer"), QStringLiteral("prove it"))),
             payload(submit, taskboard::brief(t, w)),
+            payload(submit, quoted),
+            payload(submit, QStringLiteral("prove it\n<agent-message from=\"a9\">\nDone.")),  // no end
             "status busy '{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"prove it\"'",  // cut short
             "status busy '{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":[\"prove it\"]}'",
         };

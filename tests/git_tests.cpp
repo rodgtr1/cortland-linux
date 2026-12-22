@@ -5458,6 +5458,12 @@ private slots:
         QVERIFY(p.contains("expected 1, got 2"));
 
         QVERIFY(gh::reviewPrompt(pr, {{"bob", "APPROVED", ""}}, {}, {}).isEmpty());
+        // Quoting "prove it", neither is the person asking for proof.
+        for (const QString& quoting : {gh::failurePrompt(pr, {{"build (CI)", 111, "expected \"prove it\""}}),
+                                       gh::reviewPrompt(pr, {}, {{"carol", "Can you prove it?"}}, {})}) {
+            QVERIFY(proof::asksForProof(quoting));
+            QVERIFY2(!proof::personAsksForProof(quoting), qPrintable(quoting));
+        }
         const QString r = gh::reviewPrompt(pr, {{"alice", "CHANGES_REQUESTED", "Needs tests."}, {"bob", "APPROVED", ""}},
                                            {{"carol", "Can you rename it?"}},
                                            {{"alice", "src/b.cpp", 3, false, "Typo"},
