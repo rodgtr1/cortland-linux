@@ -422,9 +422,9 @@ QStringList hints(const Proof& p);
 //    duration_ms?, error?, failed_step?, assertions: [{what, state, counts,
 //    why}], output?, cut?, shots?: [{label, path, failure}], covers: [i]}]}
 // `outcome` is "failed" (a part failed), "pending" (one still runs),
-// "verified" (every part verified and no checklist item left out; check
-// `coverage` too: "unknown" means nothing says it's everything asked), else
-// "needs_a_look". The checks aren't in it: they're the checkout's.
+// "verified" (every part verified, a checklist known and none of it left
+// out), else "needs_a_look": with `coverage` "unknown" nothing says the parts
+// are everything asked, so all of them verified is still "needs_a_look". The checks aren't in it: they're the checkout's.
 QJsonObject results(const Proof& p);
 
 // A task worker's stored proof (proof::toJson) as results(), with the

@@ -13,6 +13,7 @@ the next release's.
 - "Prove it" gets a proof card from Codex too: when you ask Codex or Claude Code for proof, Cortland's hook now tells the agent to send one
 - A task file you drop into the queue folder is no longer lost when the disk is full: it stays where it is, the queue shows why it couldn't be added, and it's added once there's room. A stack is added whole or not at all
 - `cortland --version` works with no display, such as over SSH or in a script
+- A lead agent reading a worker's proof no longer sees "verified" when Cortland has no checklist of what was asked: it gets "needs a look", matching the card's "Works as far as shown."
 
 ## 1.0.0 (2026-12-20)
 

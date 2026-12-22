@@ -4165,6 +4165,43 @@ private slots:
         QCOMPARE(proof::stored(proof::toJson(old)).parts, old.parts);
     }
 
+    // What a lead reads of proof (proof::results) is "verified" only with a
+    // checklist: every part verified with none is "needs_a_look", coverage
+    // "unknown", while the card still says "Works as far as shown.".
+    void proofResultsVerifiedOnlyWithAChecklist() {
+        proof::Proof p;
+        QString error;
+        QVERIFY(proof::parse(R"({"summary": "Fixed the feed", "parts": [
+                                   {"asked": "dates in RFC 822", "kind": "command", "run": "./feed show 1",
+                                    "expect": {"contains": ["Tue, 01 Dec 2026"]}},
+                                   {"asked": "a --json flag", "kind": "command", "run": "./feed --json",
+                                    "expect": {"exit": 0, "contains": ["{}"]}}]})",
+                             &p, &error));
+        p.parts[0].ran = proof::Ran{"passed", 0, 5, 60, "date: Tue, 01 Dec 2026 10:00:00 +0000", {}};
+        p.parts[1].ran = proof::Ran{"passed", 0, 5, 60, "{}", {}};
+        QCOMPARE(proof::evidence(p.parts[0]), proof::Evidence::Verified);
+        QCOMPARE(proof::evidence(p.parts[1]), proof::Evidence::Verified);
+
+        QVERIFY(p.asked.isEmpty());
+        QJsonObject r = proof::results(p);
+        QCOMPARE(r.value("coverage").toString(), QStringLiteral("unknown"));
+        QCOMPARE(r.value("outcome").toString(), QStringLiteral("needs_a_look"));
+        QCOMPARE(r.value("counts").toObject().value("verified").toInt(), 2);
+        for (const QJsonValue& part : r.value("parts").toArray())
+            QCOMPARE(part.toObject().value("outcome").toString(), QStringLiteral("verified"));
+        QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text,
+                 QStringLiteral("Works as far as shown. Checks passed, no risky changes found, both parts verified."));
+
+        p.asked = {"dates in RFC 822", "a --json flag"};
+        p.askedFrom = "request";
+        r = proof::results(p);
+        QCOMPARE(r.value("coverage").toString(), QStringLiteral("known"));
+        QCOMPARE(r.value("outcome").toString(), QStringLiteral("verified"));
+        QCOMPARE(r.value("counts").toObject().value("missing").toInt(), 0);
+        QCOMPARE(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text,
+                 QStringLiteral("Works. Checks passed, no risky changes found, both parts verified."));
+    }
+
     // The inbox row carries what the person asked for, from the task (the
     // worker's part, else the request of a task with one worker), whatever
     // the agent sent; the card shows it, and what no part covers.
