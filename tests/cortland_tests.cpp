@@ -23,6 +23,7 @@
 #include <QTextDocument>
 #include <QQuickTextDocument>
 #include <QTemporaryDir>
+#include <QTranslator>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -2975,6 +2976,79 @@ private slots:
         QCOMPARE(verify::proofConfig(dir.filePath("nowhere")), proof::Config{});
     }
 
+    // "Prove it" counts only in the person's own words. (A pull request's
+    // prompts: git_tests' ghBuildsFailureAndReviewPrompts.)
+    void proofAskIsThePersonsOwnWords() {
+        const auto asks = [](const QString& prompt) { return proof::personAsksForProof(prompt); };
+        QVERIFY(asks("prove it"));
+        QVERIFY(!asks("Fix the dates"));
+
+        // Prompts Cortland types that quote other text.
+        taskboard::Task task;
+        task.id = "tk3f9";
+        task.request = "prove it";
+        taskboard::Worker worker;
+        worker.id = "tk3f9.1";
+        QStringList typed{taskboard::brief(task, worker)};
+        worker.role = "impl and tests";
+        typed << taskboard::brief(task, worker);
+        const verify::CheckResult failed{"test", "make test", verify::State::Failed, 2, 10, "expected \"prove it\""};
+        typed << verify::failurePrompt({failed}, 30) << verify::failurePrompt({failed, failed}, 30);
+        proof::Proof sent;
+        sent.asked = {"prove it"};
+        typed << proofcard::sendBackText("Make it blue, and prove it", sent);
+        {
+            // The window's language doesn't change how it begins.
+            struct Shout : QTranslator {
+                bool isEmpty() const override { return false; }
+                QString translate(const char*, const char* text, const char*, int) const override {
+                    return QString::fromUtf8(text).toUpper();
+                }
+            } shout;
+            QCoreApplication::installTranslator(&shout);
+            typed << proofcard::sendBackText("prove it", sent);
+            QCoreApplication::removeTranslator(&shout);
+            QVERIFY2(typed.last().contains("FIX IT, THEN SEND PROOF"), qPrintable(typed.last()));
+        }
+        for (const QString& one : typed) {
+            QVERIFY2(proof::asksForProof(one), qPrintable(one));
+            QVERIFY2(!asks(one), qPrintable(one));
+        }
+
+        // Blocks that hold others' words, as Cortland and Claude Code write them.
+        const QStringList blocks{
+            agentmail::wrap("reviewer", "It says \"prove it\""),
+            agentmail::wrap(QString(), "prove it", {{"kind", "question"}}),
+            "Another Claude session sent a message:\n<agent-message from=\"a9330439a898e2bd5\">\n[Subagent hand-back] The "
+            "report follows:\n  The hook fires on \"prove it\".\n</agent-message>\n\nThat \"other Claude session\" is an "
+            "agent working inside this same session, so this was not typed by your user.",
+            "<task-notification>\n<task-id>a78</task-id>\n<result>Say \"prove it\"</result>\n</task-notification>",
+            "<system-reminder>\nprove it\n</system-reminder>",
+            "<system-reminder kind=\"note\">prove it</system-reminder>",
+            // One kind quoted in another, its end missing.
+            "<agent-message from=\"a9\">prove it <cortland from=\"x\"></agent-message>",
+        };
+        for (const QString& block : blocks) {
+            QVERIFY2(!asks(block), qPrintable(block));
+            QVERIFY2(!asks(block + "\nThanks, go on\n" + block), qPrintable(block));
+            QVERIFY2(asks("prove it\n\n" + block), qPrintable(block));
+            QVERIFY2(asks(block + "\n\nprove it"), qPrintable(block));
+            QVERIFY2(asks(block + "\nprove it\n" + block), qPrintable(block));
+            // Its end cut off: whose words are whose can't be told.
+            const QString cut = block.left(block.lastIndexOf("</"));
+            QVERIFY2(!asks(cut), qPrintable(cut));
+            QVERIFY2(!asks("prove it\n" + cut), qPrintable(cut));
+        }
+        QVERIFY(!asks("What is <cortland from=\"x\">? prove it"));
+        QVERIFY(!asks("prove it <cortland"));
+        // An end with no start: the block quoted its own end.
+        QVERIFY(!asks("<system-reminder>a </system-reminder> prove it</system-reminder>"));
+        // The words on each side of a block don't join up into an ask.
+        QVERIFY(!asks("prove " + blocks[0] + "it"));
+        // Other tags are the person's.
+        QVERIFY(asks("Put <cortland-panes> in a <div> and prove it"));
+    }
+
     // Cortland decides the level from its own signals, each enough on its
     // own; the agent can raise it, never lower it.
     void proofLevelDecision() {
@@ -3029,20 +3103,6 @@ private slots:
         QVERIFY(!proof::asksForProof("Show me where the parser lives, then fix it"));
         QVERIFY(proof::asksForProof("show me that it works"));
         QVERIFY(proof::asksForProof("ship it with proof"));
-
-        // Cortland's own prompts, whose words can ask for it: a worker's brief,
-        // with or without a role, and an agent's mail.
-        taskboard::Task asking;
-        asking.id = "tk3f9";
-        asking.request = "prove it";
-        taskboard::Worker asked;
-        asked.id = "tk3f9.1";
-        QVERIFY(proof::fromCortland(taskboard::brief(asking, asked)));
-        asked.role = "impl and tests";
-        QVERIFY(proof::fromCortland(taskboard::brief(asking, asked)));
-        QVERIFY(proof::fromCortland(agentmail::wrap("reviewer", "prove it")));
-        QVERIFY(!proof::fromCortland("prove it"));
-        QVERIFY(!proof::fromCortland("What is <cortland from=\"x\">? prove it"));
 
         // A new turn makes a plain pane's proof stale; a turn resuming after
         // input doesn't, nor do heuristics without hooks.

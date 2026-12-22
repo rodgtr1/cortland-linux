@@ -530,6 +530,21 @@ Result<StatusSummary> Service::statusSummary(const QString& root) const {
     return Result<StatusSummary>::success(StatusSummary::of(*s));
 }
 
+QStringList pullConfigArgs() {
+    return {"config", "--get-regexp", R"(^(pull\.(rebase|ff)|branch\..*\.rebase)$)"};
+}
+
+bool pullIsConfigured(const QString& configOutput, const QString& branch) {
+    // Lines are "<key> <value>", or just the key for a setting with no value.
+    // git lowercases a key except for the branch name in it.
+    const QString branchKey = "branch." + branch + ".rebase";
+    for (const QString& line : configOutput.split('\n', Qt::SkipEmptyParts)) {
+        const QString key = line.section(' ', 0, 0);
+        if (key == QLatin1String("pull.rebase") || key == QLatin1String("pull.ff") || key == branchKey) return true;
+    }
+    return false;
+}
+
 Result<QString> Service::currentBranch(const QString& root) const {
     const ProcessResult symbolic = exec(root, {"symbolic-ref", "--short", "HEAD"}, kDefaultTimeoutMs, false);
     if (symbolic.succeeded()) return Result<QString>::success(symbolic.out().trimmed());
@@ -852,7 +867,24 @@ Result<QString> Service::commit(const QString& root, const QString& message) con
 }
 
 Result<QString> Service::push(const QString& root) const { return userOperation(root, {"push"}); }
-Result<QString> Service::pull(const QString& root) const { return userOperation(root, {"pull"}); }
+
+Result<QString> Service::pull(const QString& root) const {
+    const QStringList plain{"pull"};
+    const ProcessResult config = exec(root, pullConfigArgs(), kDefaultTimeoutMs, false);
+    // git config exits 1 when nothing matches. Any other failure (a broken
+    // config, a cortlandd too old to allow the query) leaves the choice to git.
+    const bool noneSet = config.started && !config.timedOut && config.exitCode == 1;
+    if (!config.succeeded() && !noneSet) return userOperation(root, plain);
+    // The full ref: --short says "heads/x" when a tag is also called x.
+    const ProcessResult head = exec(root, {"symbolic-ref", "--quiet", "HEAD"}, kDefaultTimeoutMs, false);
+    const QString prefix = QStringLiteral("refs/heads/");
+    QString branch = head.succeeded() ? head.out() : QString();
+    if (branch.endsWith('\n')) branch.chop(1);
+    branch = branch.startsWith(prefix) ? branch.mid(prefix.size()) : QString();
+    if (branch.isEmpty() || pullIsConfigured(config.out(), branch)) return userOperation(root, plain);
+    return userOperation(root, {"pull", "--no-rebase"});
+}
+
 Result<QString> Service::fetch(const QString& root) const { return userOperation(root, {"fetch"}); }
 
 } // namespace git

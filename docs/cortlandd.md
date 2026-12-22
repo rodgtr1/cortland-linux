@@ -1488,7 +1488,8 @@ All additions are **additive on protocol v2** (`kProtocolVersion` stays `2`):
   `src/filetreemodel.cpp`, `src/turnsnapshots.cpp`): `rev-parse`, `rev-list`,
   `status`, `diff`, `ls-files`, `symbolic-ref`, `for-each-ref`, `add`, `reset`,
   `rm`, `clean`, `checkout`, `commit`, `push`, `pull`, `fetch`, `worktree`,
-  `merge`, and `update-index`. The internal `-c core.fsmonitor=false` form is
+  `merge`, and `update-index`. The one `config` command allowed is the exact
+  read-only query Pull makes (`git::pullConfigArgs`). The internal `-c core.fsmonitor=false` form is
   permitted; arbitrary `-c`, `--exec-path`, `--git-dir`, `--work-tree`,
   `--upload-pack`, and unknown subcommands are rejected with an error.
 - **Notifications (`FsWatch` / `FsEvent`):** Replaces local

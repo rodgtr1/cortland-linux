@@ -56,6 +56,14 @@ struct Git {
 };
 // Timed out: killed, and `err` says after how long.
 Git git(const QString& dir, const QStringList& args, int timeoutMs = 60000);
+// The first `maxBytes` of what git prints, as bytes: past that, git is
+// stopped and `cut` set, so output of any size isn't held in memory.
+struct GitHead {
+    bool ok = false;
+    QByteArray out;
+    QString err;
+};
+GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs = 60000);
 // Open PR's and Update PR's pushes: a pre-push hook can run a test suite, so
 // they get as long as the Git panel's push does. A cortlandd that quits or
 // hands off meanwhile stays running until the push ends (~QCoreApplication
@@ -182,6 +190,13 @@ struct FixableUnit {
     queue::StackReady rd;
 };
 FixableUnit fixableUnit(const QString& root, const QString& sid, const QString& def);
+
+// ---- Reading an item remotely (daemonqueue_read.cpp) ----
+
+// queue_item_diff's and queue_evidence_read's whole replies, off the event
+// loop. `path`: only that file's patch.
+QJsonObject itemDiff(const QString& root, const QString& id, const std::optional<QString>& path);
+QJsonObject evidenceRead(const QString& root, const QString& id, const QString& name);
 
 // ---- Integration (daemonqueue_integration.cpp; docs/queue.md, "Integration") ----
 
@@ -314,6 +329,9 @@ QHash<QString, QJsonObject> overlapViews(const QString& root, const QList<queue:
 // none. False, with `why`, when origin couldn't be asked or answers more
 // than one.
 bool originHead(const QString& root, const QString& branch, QString* sha, QString* why);
+// Whether `s` is a whole commit id (lowercase hex, SHA-1 or SHA-256), never a
+// name or a short id.
+bool isCommitId(const QString& s);
 // The commit of a full ref name ("refs/heads/main"); empty when there's none.
 QString branchCommit(const QString& root, const QString& ref);
 // A local branch's commit (queue::Tip), each asked of git once.

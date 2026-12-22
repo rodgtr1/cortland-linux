@@ -1,6 +1,7 @@
 #include "daemonserver.h"
 
 #include "gitbranch.h"
+#include "gitservice.h"
 #include "gitwatch.h"
 #include "pathutil.h"
 #include "searchcore.h"
@@ -227,7 +228,10 @@ bool validateGitArgs(const QStringList& rawArgs, QStringList* outArgs, QString* 
         return false;
     }
     const QString& subcmd = rawArgs[idx];
-    if (!allowedGitSubcommands().contains(subcmd)) {
+    // Pull reads how the person wants to pull. No other `git config` runs: it
+    // could write settings, or read credentials out of them.
+    const bool pullConfig = rawArgs.mid(idx) == git::pullConfigArgs();
+    if (!pullConfig && !allowedGitSubcommands().contains(subcmd)) {
         if (errorOut) *errorOut = QStringLiteral("Disallowed git subcommand: %1").arg(subcmd);
         return false;
     }

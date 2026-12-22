@@ -12,10 +12,42 @@ bool asksForProof(const QString& text) {
     return re.match(text).hasMatch();
 }
 
-bool fromCortland(const QString& prompt) {
-    static const QRegularExpression re(
-        QStringLiteral("^\\s*(<cortland[\\s>]|You are worker \\S+ .*on task \\S+, started by its lead agent in Cortland\\.)"));
-    return re.match(prompt).hasMatch();
+QString sentBackStart() { return QStringLiteral("Sent back from the proof card:"); }
+
+QString ownWords(const QString& prompt) {
+    static const QRegularExpression tag(
+        QStringLiteral("<(/?)(cortland|agent-message|task-notification|system-reminder)(?=[\\s>]|$)"));
+    QString own;
+    qsizetype at = 0;
+    for (;;) {
+        const QRegularExpressionMatch open = tag.match(prompt, at);
+        if (!open.hasMatch()) break;
+        // An end with no start: a block's text may have run on past its end.
+        if (!open.capturedView(1).isEmpty()) return {};
+        const QString close = QStringLiteral("</") + open.capturedView(2) + QLatin1Char('>');
+        const qsizetype end = prompt.indexOf(close, open.capturedEnd());
+        if (end < 0) return {};
+        // A line's end in its place, so the words around it don't join up.
+        own += prompt.mid(at, open.capturedStart() - at) + QLatin1Char('\n');
+        at = end + close.size();
+    }
+    own = (own + prompt.mid(at)).trimmed();
+
+    // In order: taskboard::brief, verify::failurePrompt (one check, several),
+    // gh::failurePrompt, gh::reviewPrompt.
+    static const QRegularExpression typed(QStringLiteral(
+        "^(You are worker \\S+ .*on task \\S+, started by its lead agent in Cortland\\."
+        "|This project's check failed after your changes\\. Please fix it:"
+        "|\\d+ of this project's checks failed after your changes\\. Please fix them:"
+        "|CI checks failed on pull request #\\d+ \""
+        "|Review feedback on pull request #\\d+ \")"));
+    if (own.startsWith(sentBackStart()) || typed.match(own).hasMatch()) return {};
+    return own;
+}
+
+bool personAsksForProof(const QString& prompt) {
+    // Most prompts don't ask at all: those stop at the first check.
+    return asksForProof(prompt) && asksForProof(ownWords(prompt));
 }
 
 QString cardNote() {

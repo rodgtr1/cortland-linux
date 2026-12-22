@@ -11,11 +11,14 @@ the next release's.
 
 - Saying "prove it" or "show me it works" gets a proof card more reliably: agents now see that the Cortland skill covers it
 - "Prove it" gets a proof card from Codex too: when you ask Codex or Claude Code for proof, Cortland's hook now tells the agent to send one
+- "Prove it" counts only in your own words: a subagent's report, a failed check's output or a review comment that quotes it no longer has the agent send a proof card, and your own "prove it" beside such a message is no longer missed
 - A task file you drop into the queue folder is no longer lost when the disk is full: it stays where it is, the queue shows why it couldn't be added, and it's added once there's room. A stack is added whole or not at all
 - `cortland --version` works with no display, such as over SSH or in a script
 - Open PR and Update PR in the queue no longer give up on a push after 60 seconds: a slow pre-push hook, such as one that runs your tests, gets 30 minutes, as a push from the Git panel does. If it runs out, the error says how long it waited
 - When a pull request conflicts with its target or its CI fails, its Queue card offers Fix with an agent, which opens an agent on the pull request's branch in a new tab to fix it with you. It replaces Fix conflicts and Repair PR
 - A lead agent reading a worker's proof no longer sees "verified" when Cortland has no checklist of what was asked: it gets "needs a look", matching the card's "Works as far as shown."
+- Pull in the Changes panel works when your branch and its upstream both have new commits: it merges them, where git used to stop with "Need to specify how to reconcile divergent branches". If your git config says how to pull (`pull.rebase`, `pull.ff` or the branch's own `rebase`), Pull still follows it
+- Remote clients using `cortland-api` can now read a queue item's diff and the screenshots and text files its worker saved, so you can review it away from the desktop
 - End All Sessions in the command palette asks first, with how many sessions are running, and says so when none are or when it couldn't end them. Afterwards it closes the panes whose sessions it ended; editors stay
 - Closing a pane or tab, or quitting, with unsaved edits offers Save: it saves every edited file, then closes. If a save fails or you cancel its question, nothing closes. When quitting, you still choose whether to keep or end your sessions, after saving
 - Picking a session in Session Recall that's still running goes to its pane, or opens its worker in the agent view, instead of starting a second copy in a new tab
