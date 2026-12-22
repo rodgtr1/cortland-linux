@@ -4255,6 +4255,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (kind == QLatin1String("prompt")) return QStringLiteral("Blocked · at a prompt");
             if (kind == QLatin1String("sandbox")) return QStringLiteral("Blocked · sandbox denied");
             if (kind == QLatin1String("limit")) return QStringLiteral("Blocked · usage limit");
+            if (kind == QLatin1String("api_error")) return QStringLiteral("Blocked · API error");
             if (kind == QLatin1String("idle")) return QStringLiteral("Blocked · idle without reporting");
             if (!str(o, "lead_asked").isEmpty())
                 return str(o, "lead_delivered").isEmpty() ? QStringLiteral("Blocked · on its way to the lead")
@@ -4933,6 +4934,7 @@ QString blockedKind(const Item& it) {
     if (it.reason.startsWith(QLatin1String(kPromptReason))) return QStringLiteral("prompt");
     if (it.reason.startsWith(QLatin1String(kSandboxReason), Qt::CaseInsensitive)) return QStringLiteral("sandbox");
     if (it.reason.startsWith(QLatin1String(kLimitReason))) return QStringLiteral("limit");
+    if (it.reason.startsWith(QLatin1String(kApiErrorReason))) return QStringLiteral("api_error");
     if (it.reason.startsWith(QLatin1String(kIdleReason))) return QStringLiteral("idle");
     return QStringLiteral("question");
 }
@@ -5030,6 +5032,21 @@ QString sandboxDenialLine(const QString& screen) {
                        "^bwrap: )"),
         QRegularExpression::CaseInsensitiveOption);
     return lastMatchingLine(screen, re);
+}
+
+QString apiErrorLine(const QString& screen) {
+    static const QRegularExpression re(QStringLiteral("^\\W*(API Error:.*)$"), QRegularExpression::CaseInsensitiveOption);
+    const QStringList lines = screen.split(QLatin1Char('\n'));
+    for (qsizetype i = lines.size() - 1; i >= 0; --i) {
+        const auto m = re.match(lines[i].simplified());
+        if (!m.hasMatch()) continue;
+        QString line = m.captured(1);
+        // A narrow pane wraps the message onto the next row.
+        const QString next = i + 1 < lines.size() ? lines[i + 1].simplified() : QString();
+        if (!next.isEmpty() && (next[0] == QLatin1Char('(') || next[0].isLower())) line += QLatin1Char(' ') + next;
+        return line.left(300);
+    }
+    return {};
 }
 
 int backgroundShells(const QString& screen) {

@@ -1452,7 +1452,13 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     <what>"; Allow for this item (`queue allow <id> <path>`: the path is
     mounted read-write on a fresh run) or re-run it unsandboxed (`queue retry
     <id> --unsandboxed`). Workers are told to ask "sandbox denied: …" too.
-    Neither: the worker is idle without a report, and its idle clock starts
+    An API error (no network, a 5xx) blocks the item at once with "API error
+    in pane N: <the error>" (blocked kind `api_error`, "Blocked · API
+    error"), with a note in the task log; the runner stays on. Answer it to
+    try again (Send answer with the box empty tells it to go on), or go to
+    its pane; once it works again it's `running` again. "API Error: 429 …"
+    is a usage limit.
+    None of these: the worker is idle without a report, and its idle clock starts
     (see Limits). Claude Code's footer is read too: "2 shells still
     running" (or "1 shell", or "· 2 shells" in its status line) puts
     "waiting on 2 background shells" on the item's running line in the
@@ -1526,8 +1532,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   priced from its telemetry with the rate card, crosses it, and puts the item
   in review with the reason.
 - **Idle without reporting:** a running item's worker whose turn ended
-  without a report (and no usage limit or sandbox denial) starts an idle
-  clock. Working again (`busy`/`working`), a report, a question or its exit
+  without a report (and no usage limit, sandbox denial or API error) starts
+  an idle clock. Working again (`busy`/`working`), a report, a question or its exit
   clears it. After `[queue] idle_timeout` (default `15m`, parsed like
   `lead_timeout`; `0` or `off` turns it off) of idling, the worker gets one
   message, logged to the task as `idle`: "Your turn ended <N> ago without a
@@ -1776,8 +1782,8 @@ questions; the reviewer checks the work.
   typing, a prompt there) or Cortland can't confirm the lead took it, it
   comes to you at once with why ("Not sent to the lead (pane …): …", or
   "Cortland couldn't confirm the question to the lead was sent: …"). Prompts in
-  the worker's pane, sandbox denials ("sandbox denied: …" questions too) and
-  usage limits are always yours.
+  the worker's pane, sandbox denials ("sandbox denied: …" questions too),
+  usage limits and API errors are always yours.
 - **Its reply,** from the lead's own pane only (the item's recorded lead; its
   sandbox socket too), never the worker's or another pane's:
   - `cortland-ctl queue answer <id> "<answer>"`: what the plan settles. It
@@ -2274,7 +2280,7 @@ start, report → checks → review, the automatic round, send back, accept with
 worktree cleanup, a two-phase stack, a fix item, retry, drop, a question and
 its answer, an early exit, `sandbox: false`, a sandboxed pane's add, and
 phase 4: no trust prompt, the person's git identity, the task file, a worker's
-fix item, a prompt, a usage limit, a sandbox denial with allow and
+fix item, a prompt, a usage limit, an API error, a sandbox denial with allow and
 unsandboxed re-run, timeout, budget, stale), prints a
 line per step and a summary, then stops the app and its cortlandd and puts the
 testbed back on a clean `main`.

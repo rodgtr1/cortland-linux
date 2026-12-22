@@ -1651,7 +1651,7 @@ shell rc files on the remote host).
     the exact `hooks` object produced by `agenthooks::addClaudeHooks`
     (`UserPromptSubmit`, `Stop`, `PreToolUse` status + `Edit|Write` `edit-gate`
     with 600 s timeout, `PermissionRequest`, `Notification`, `PostToolUse`,
-    `PostToolUseFailure`, `SessionEnd`, plus `SessionStart`/`Stop` telemetry).
+    `PostToolUseFailure`, `SessionEnd`, `StopFailure`, plus `SessionStart`/`Stop` telemetry).
     The remote `claude` shim injects `--settings <claude-settings.json>` (which
     Claude Code merges on top of user/project/local settings) unless:
     - `$HOME/.claude/settings.json` already references `cortland-agent-status`

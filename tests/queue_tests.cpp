@@ -4280,6 +4280,8 @@ private slots:
         QCOMPARE(blockedKind(it), QStringLiteral("sandbox"));
         it.reason = QStringLiteral("usage limit: You've hit your limit");
         QCOMPARE(blockedKind(it), QStringLiteral("limit"));
+        it.reason = QStringLiteral("API error in pane 7: API Error: Can't reach the API server");
+        QCOMPARE(blockedKind(it), QStringLiteral("api_error"));
         it.reason = idleBlockedReason(QStringLiteral("7"));
         QCOMPARE(it.reason, QStringLiteral("idle without reporting in pane 7"));
         QCOMPARE(blockedKind(it), QStringLiteral("idle"));
@@ -4625,6 +4627,32 @@ private slots:
         QCOMPARE(sandboxDenialLine(QStringLiteral("Wrote 3 files.")), QString());
     }
 
+    void apiErrorLine_fromTheScreen() {
+        QCOMPARE(apiErrorLine(QStringLiteral("● Reading the code\n  ⎿  API Error: Can't reach the API server\n\n> ")),
+                 QStringLiteral("API Error: Can't reach the API server"));
+        QCOMPARE(apiErrorLine(QStringLiteral("api error: 500 Internal server error")),
+                 QStringLiteral("api error: 500 Internal server error"));
+        // Wrapped onto the next row; a row that isn't its rest stays out.
+        QCOMPARE(apiErrorLine(QStringLiteral("● API Error: Unable to connect to API\n  (ConnectionRefused)\n> ")),
+                 QStringLiteral("API Error: Unable to connect to API (ConnectionRefused)"));
+        QCOMPARE(apiErrorLine(QStringLiteral("● API Error: Can't reach the\n  server right now\n  Try again")),
+                 QStringLiteral("API Error: Can't reach the server right now"));
+        QCOMPARE(apiErrorLine(QStringLiteral("API Error: 503\nBrewed for 2m")), QStringLiteral("API Error: 503"));
+        // The last one, at most 300 characters.
+        QCOMPARE(apiErrorLine(QStringLiteral("API Error: 500\n\nAPI Error: 503\n")), QStringLiteral("API Error: 503"));
+        QCOMPARE(apiErrorLine(QStringLiteral("API Error: ") + QString(400, QLatin1Char('x'))).size(), 300);
+        // Ordinary text about API errors.
+        for (const char* text : {"Added API error handling to the client.", "● API error handling: done",
+                                 "The log says API Error: 500 when it's down", "All done.\n> ", ""})
+            QCOMPARE(apiErrorLine(QString::fromUtf8(text)), QString());
+        // A 429 matches both; the usage limit, asked first, takes it.
+        const QString limited = QStringLiteral("  ⎿  API Error: 429 rate_limit_error");
+        QVERIFY(!rateLimitLine(limited).isEmpty());
+        QCOMPARE(apiErrorLine(limited), QStringLiteral("API Error: 429 rate_limit_error"));
+        QCOMPARE(rateLimitLine(QStringLiteral("API Error: Can't reach the API server")), QString());
+        QCOMPARE(rateLimitLine(QStringLiteral("API Error: 500 Internal server error")), QString());
+    }
+
     void sandboxAllow_roundTrips() {
         Item it = make(QStringLiteral("q7k2m"), State::Ready);
         it.sandboxAllow = {QStringLiteral("/home/me/.cache/x"), QStringLiteral("/srv/data")};
@@ -4668,6 +4696,8 @@ private slots:
             QJsonObject{{"id", "qcccc"}, {"title", "None"}, {"state", "running"}, {"started", "2026-12-09T12:00:00Z"}},
             QJsonObject{{"id", "qdddd"}, {"title", "Idle"}, {"state", "blocked"}, {"blocked_kind", "idle"},
                         {"reason", "idle without reporting in pane 4"}},
+            QJsonObject{{"id", "qeeee"}, {"title", "Error"}, {"state", "blocked"}, {"blocked_kind", "api_error"},
+                        {"reason", "API error in pane 4: API Error: 500"}},
         };
         const QJsonObject v = panelView(items, {}, now, {}, true);
         auto statusOf = [&](const QString& id) {
@@ -4680,6 +4710,7 @@ private slots:
         QVERIFY(statusOf("qaaaa").startsWith(QStringLiteral("Running")));
         QVERIFY(!statusOf("qcccc").contains(QStringLiteral("waiting")));
         QCOMPARE(statusOf("qdddd"), QStringLiteral("Blocked · idle without reporting"));
+        QCOMPARE(statusOf("qeeee"), QStringLiteral("Blocked · API error"));
     }
 
     // A running item Cortland resumed by itself (auto_resumes) says so after
@@ -5392,8 +5423,9 @@ private slots:
         r = routeQuestion(it, shell);
         QVERIFY(!r.toLead);
         QCOMPARE(r.why, QStringLiteral("Not asked the lead: no agent runs in its pane"));
-        // Prompts, sandbox denials and usage limits are always yours.
+        // Prompts, sandbox denials, usage limits and API errors are always yours.
         for (const QString& reason : {QStringLiteral("waiting on a prompt in pane 3"),
+                                      QStringLiteral("API error in pane 3: API Error: 500"),
                                       QStringLiteral("sandbox denied: /etc/x"), QStringLiteral("usage limit: resets 5pm")}) {
             it.reason = reason;
             r = routeQuestion(it, live);

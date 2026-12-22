@@ -25,6 +25,7 @@ the next release's.
 - Going to a pane in a split in another tab puts the cursor in that pane, not in the half you used last
 - A queue item keeps a file, folder or test name that has a comma in it whole: it used to come back as two after a save, so allowing the sandbox a folder with a comma in its name kept the item from starting
 - A queue item's worker waiting in line to run its checks (`cortland-ctl verify --wait`) no longer uses up the item's time limit, so an item isn't stopped with its work finished because other checks ran first. The time its own checks run still counts
+- When a Claude Code turn ends on an API error (no network, a server error), its pane no longer stays on "working". A queue item whose worker hits one is blocked at once as "Blocked · API error" and you're notified, where it used to sit until its time limit. Answer it to try again; the queue keeps running
 
 ## 1.0.0 (2026-12-20)
 

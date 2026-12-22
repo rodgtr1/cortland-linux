@@ -767,8 +767,8 @@ private:
     // item of the chain; nothing for one in a stack.
     void queueLooseReadyCheck(const QString& root, const QString& item, const QList<queue::Item>& before);
     // A worker's turn ended without a report: a usage limit pauses the
-    // runner, a sandbox denial blocks the item (never silent); else its idle
-    // clock starts, and the footer's background shells go on the item.
+    // runner, a sandbox denial or an API error blocks the item (never
+    // silent); else its idle clock starts, and the footer's background shells go on the item.
     void queueTurnEnded(const QString& root, queue::Item& item, const QString& paneId);
     // The worker works again, reported, asked or exited: no idle clock and no
     // background shells on its item (`workerId` and `itemId`).

@@ -85,7 +85,9 @@ bool isNested() { return agentancestry::isNested(getppid(), qgetenv("CORTLAND_PA
 // in the background, a Monitor): the turn ended, but Claude wakes again when
 // that command exits, so the agent isn't done. Each Bash call is a child of
 // the agent process that sources one of Claude's shell snapshots; a
-// foreground one has already returned by the time Stop fires.
+// foreground one has already returned by the time Stop fires. A turn that
+// ended on an API error (StopFailure) is done all the same: it needs the
+// person, whatever still runs.
 bool claudeHasBackgroundShell() {
     // The hook may run under `sh -c`: the agent is the first ancestor that
     // isn't a shell.
@@ -169,7 +171,8 @@ int runStatus(const QString& arg) {
         const QString reason = payload.value("terminationReason").toString();
         if (payload.value("fullyIdle") == false) status = "busy";
         else if (reason == "ERROR" || reason.startsWith("MAX_")) status = "ready";
-    } else if (status == "done" && payload.contains("transcript_path") && claudeHasBackgroundShell()) {
+    } else if (status == "done" && payload.contains("transcript_path") &&
+               payload.value("hook_event_name").toString() != "StopFailure" && claudeHasBackgroundShell()) {
         status = "busy";
     }
     // Claude Code's idle reminder ("waiting for your input") is a

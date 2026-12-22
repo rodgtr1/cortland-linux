@@ -1360,6 +1360,7 @@ Each entry is `{"hooks":[{"type":"command","command":"<cmd>"[,"timeout":N]}][,"m
 | `PostToolUse` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` |
 | `PostToolUseFailure` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` |
 | `SessionEnd` | `<bin>/cortland-agent-status idle` | none | none | `agent_status idle` |
+| `StopFailure` | `<bin>/cortland-agent-status done` | none | none | `agent_status done`. Fires in place of `Stop` when a turn ends on an API error (no network, a 5xx); `done` even with a background shell running. |
 | `PreToolUse` | `<bin>/cortland-agent-status edit-gate` | `Edit\|Write` | `600` | `show_diff` (blocking, §6.1) |
 | `Stop` | `<bin>/cortland-telemetry` | none | none | `report_telemetry` |
 | `SessionStart` | `<bin>/cortland-telemetry` | none | none | `report_telemetry` if the transcript has billed turns, else `reset_telemetry` |
@@ -1393,8 +1394,8 @@ command = "<cmd>"
 | `Stop` | `<bin>/cortland-telemetry codex` | `report_telemetry`. App installer only. |
 
 Codex deliberately has **no edit gate**: its PreToolUse hook can veto an edit
-but can't allow one. Codex also has no Notification or SessionEnd hook. A
-Codex pane returns to `idle` when its process exits (§5.5).
+but can't allow one. Codex also has no Notification, SessionEnd or
+StopFailure hook. A Codex pane returns to `idle` when its process exits (§5.5).
 
 ### 7.3 Pi (`~/.pi/agent/extensions/cortland-status.ts`)
 
@@ -2805,7 +2806,7 @@ back for uncommitted changes this run), uncommitted? (files still uncommitted
 when the checks ran anyway), commit_note? ("couldn't check for uncommitted
 changes: …"), fixes?, fix_of?, timeout?,
 budget_usd?, sandbox_allow? (paths), blocked_kind? ("question" | "prompt" |
-"limit" | "sandbox", while blocked), behind?, behind_text? ("behind main by
+"limit" | "sandbox" | "api_error" | "idle", while blocked), behind?, behind_text? ("behind main by
 3"), waiting? (why a ready item hasn't started), review_by?, review?
 ("suggest" | "send_back" | "accept" | "off"), weakened_tests? ("allow"),
 weakened_text? (the weakened tests Cortland's scan found in its change, with
@@ -3045,8 +3046,10 @@ prompt in pane N" until the agent works again. Agent state `done` while it's
 still running (its turn ended with no report) reads the pane: a usage or
 rate limit blocks it with "usage limit: <line>" and pauses the runner
 (`paused_why`); in a sandboxed item, a denial (a read-only file system,
-permission denied, `bwrap:`) blocks it with "sandbox denied: <line>". A
-question starting "sandbox denied" is one too. `timeout` (`2h`, `90m`,
+permission denied, `bwrap:`) blocks it with "sandbox denied: <line>"; a line
+starting "API Error:" blocks it with "API error in pane N: <line>" until it's
+answered or the agent works again, and the runner stays on. A question
+starting "sandbox denied" is a denial too. `timeout` (`2h`, `90m`,
 `1h30m`, `45s`) counted from `started` while running, and `budget_usd`
 against the worker's cost from its telemetry and the rate card, stop the
 worker's process (the pane stays) and put the item in review with the

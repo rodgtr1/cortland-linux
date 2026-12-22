@@ -22,6 +22,10 @@
 # session of its own (so with no terminal), its output in <out>/ran, there only
 # when the command is done.
 #
+# Once <out>/shell exists it leaves a background shell running, as Claude's
+# Bash tool does (its command line names a shell snapshot); <out>/shell-pid
+# then holds its pid.
+#
 # Ctrl-C also comes as the kitty keyboard protocol sends it (CSI 99;5u), and
 # the terminal's own replies and reports (OSC, DCS, CSI) are never text.
 #
@@ -65,6 +69,17 @@ def run_tool():
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def run_shell():
+    try:
+        os.remove(path("shell"))
+    except OSError:
+        return
+    shell = subprocess.Popen(["bash", "-c", "sleep 60; :", "/x/shell-snapshots/snapshot-bash-1.sh"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(path("shell-pid"), "w") as f:
+        f.write(str(shell.pid))
+
+
 def draw(box):
     with open(path("box"), "w") as f:
         f.write(box)
@@ -96,6 +111,7 @@ try:
     while True:
         timeout = 0.1 if redraw_at is None else max(0.0, redraw_at - time.time())
         ready, _, _ = select.select([fd], [], [], timeout)
+        run_shell()
         run_tool()
         if not ready:
             if redraw_at is not None:

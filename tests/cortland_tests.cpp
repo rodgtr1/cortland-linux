@@ -8015,6 +8015,46 @@ private slots:
         QCOMPARE(QString::fromUtf8(codex.readAll()), codexBefore);
     }
 
+    // Claude's StopFailure hook (a turn ended on an API error): installed, and
+    // added by a launch's refresh to an install from before it. Not Codex's.
+    void installerAddsStopFailureHook() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(home + "/.claude");
+        QDir().mkpath(home + "/.codex");
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install("claude"));
+        QVERIFY(installer.install("codex"));
+        const QString path = home + "/.claude/settings.json";
+        auto settings = [&] {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject();
+        };
+        const QJsonObject installed = settings();
+        const QJsonArray groups = installed.value("hooks").toObject().value("StopFailure").toArray();
+        QCOMPARE(groups.size(), 1);
+        const QJsonArray hooks = groups[0].toObject().value("hooks").toArray();
+        QCOMPARE(hooks.size(), 1);
+        QCOMPARE(hooks[0].toObject().value("command").toString(), home + "/.local/bin/cortland-agent-status done");
+        QFile codex(home + "/.codex/config.toml");
+        QVERIFY(codex.open(QIODevice::ReadOnly));
+        QVERIFY(!codex.readAll().contains("StopFailure"));
+
+        QJsonObject older = installed, olderHooks = older.value("hooks").toObject();
+        olderHooks.remove("StopFailure");
+        older["hooks"] = olderHooks;
+        write(path, QJsonDocument(older).toJson());
+        QVERIFY(!settings().value("hooks").toObject().contains("StopFailure"));
+        AgentInstaller(home, helpers).refresh();
+        QCOMPARE(settings(), installed);
+        // Removing the integration takes it out too.
+        QVERIFY2(installer.remove("claude"), qPrintable(installer.lastError()));
+        QVERIFY(!settings().value("hooks").toObject().contains("StopFailure"));
+    }
+
     void installerWritesAgyHooks() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
@@ -8648,7 +8688,7 @@ private slots:
         QCOMPARE(preview.value("name").toString(), QString("Claude Code"));
         const QStringList changes = preview.value("changes").toStringList();
         QCOMPARE(changes.size(), 2);
-        QVERIFY2(changes[0].startsWith("Remove Cortland's 11 hooks from ~/.claude/settings.json ("), qPrintable(changes[0]));
+        QVERIFY2(changes[0].startsWith("Remove Cortland's 12 hooks from ~/.claude/settings.json ("), qPrintable(changes[0]));
         QCOMPARE(changes[1], QString("Delete Cortland's skills from ~/.claude/skills: cortland-panes, cortland-queue, delegate"));
         const QStringList keeps = preview.value("keeps").toStringList();
         QVERIFY(keeps.contains("Your other settings in ~/.claude/settings.json, and your 2 other hooks"));
@@ -17228,6 +17268,41 @@ private slots:
         QTest::qWait(300);
         if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
             h.window.grabWindow().save(QString(shot).replace(".png", "-idle-drawer.png"));
+    }
+
+    // An item blocked on an API error: the drawer says so with the error, Go
+    // to pane, and a box whose empty answer tells the worker to go on.
+    void queueDrawerApiError() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        const QString reason = QStringLiteral("API error in pane 4: API Error: Can't reach the API server");
+        FakeQueueModel::s_loose = {
+            QVariantMap{{"id", "q6"}, {"title", "Sort the list"}, {"state", "blocked"}, {"role", "blocked"},
+                        {"dot", "halo"}, {"status", "Blocked · API error"},
+                        {"reason", reason}, {"blocked_kind", "api_error"}, {"pane", "p6"}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QTRY_VERIFY(h.findText("Blocked · API error"));
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-api-error-panel.png"));
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q6"}, {"state", "blocked"}, {"blocked_kind", "api_error"},
+                                                 {"screen", "  ⎿  API Error: Can't reach the API server\n\n> "},
+                                                 {"spec", "Sort it."}});
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QQuickItem* heading = nullptr;
+        QTRY_VERIFY((heading = h.find("queueBlockedHeading")) && heading->isVisible());
+        QCOMPARE(heading->property("text").toString(), QString("The worker hit an API error"));
+        QVERIFY(h.findText(reason));
+        QTRY_VERIFY(h.find("queueGoToPane") && h.find("queueGoToPane")->isVisible());
+        QVERIFY(h.find("queueAnswer")->isVisible());
+        QCOMPARE(h.find("queueAnswer")->property("placeholderText").toString(), QString("Go on where you left off."));
+        QCOMPARE(h.find("queueAnswerLabel")->property("text").toString(), QString("Answer it to try again"));
+        QVERIFY(!h.find("queueAskAgent")->isVisible());
+        QVERIFY(h.find("queuePromptText")->isVisible());
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-api-error-drawer.png"));
     }
 
     // A running item Cortland resumed by itself: its line says so whole, in a
