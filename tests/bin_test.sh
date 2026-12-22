@@ -17,7 +17,8 @@ trap 'exit 1' HUP INT TERM
 root="$WORK/checkout"
 export STUB_LOG="$WORK/log" STUB_DIRS="$WORK/dirs" STUB_LOCK="$root/build/.lock"
 mkdir -p "$root/bin" "$root/tests/fixtures" "$WORK/stubs" \
-    "$root/third_party/ghostty-vt/lib" "$root/third_party/tree-sitter-grammars"
+    "$root/third_party/ghostty-vt/lib" "$root/third_party/tree-sitter-grammars" \
+    "$root/third_party/rapidcheck"
 cp "$SCRIPT" "$root/bin/test"
 cp "$SRC/bin/checkout-lock" "$SRC/bin/pre-publish" "$root/bin/"
 # The wrappers' folder is a stub one, whatever this machine has installed.
@@ -33,6 +34,7 @@ echo fixture > "$root/tests/fixtures/one"
 # There already, so nothing is fetched.
 : > "$root/third_party/ghostty-vt/lib/libghostty-vt.a"
 : > "$root/third_party/tree-sitter-grammars/libgrammars.a"
+: > "$root/third_party/rapidcheck/librapidcheck.a"
 
 cat > "$WORK/stubs/qmake6" <<'STUB'
 #!/bin/sh

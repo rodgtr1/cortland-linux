@@ -93,6 +93,42 @@ QString unquote(QString v) {
     return v;
 }
 
+// Where the quoted text that opens at `from` ends, just past its closing
+// quote; -1 when `from` isn't a quote or it never closes.
+qsizetype quotedEnd(const QString& v, qsizetype from) {
+    if (from >= v.size() || (v.at(from) != QLatin1Char('"') && v.at(from) != QLatin1Char('\''))) return -1;
+    const QChar q = v.at(from);
+    for (qsizetype i = from + 1; i < v.size(); ++i) {
+        if (q == QLatin1Char('"') && v.at(i) == QLatin1Char('\\')) {
+            ++i;
+            continue;
+        }
+        if (v.at(i) != q) continue;
+        if (q == QLatin1Char('\'') && i + 1 < v.size() && v.at(i + 1) == q) {
+            ++i;
+            continue;
+        }
+        return i + 1;
+    }
+    return -1;
+}
+
+// The first place in a list at or after `from` where `found` holds, outside
+// its quoted entries (a quote only opens one at the entry's start); its size
+// when there's none.
+qsizetype findUnquoted(const QString& v, qsizetype from, const std::function<bool(qsizetype)>& found) {
+    bool entryStart = true;
+    for (qsizetype i = from; i < v.size(); ++i) {
+        if (entryStart) {
+            if (const qsizetype end = quotedEnd(v, i); end > 0) i = end;
+            if (i >= v.size()) break;
+        }
+        if (found(i)) return i;
+        entryStart = v.at(i) == QLatin1Char(',') || (entryStart && v.at(i).isSpace());
+    }
+    return v.size();
+}
+
 // The value of a field's text: what follows "key:" with a trailing " # …"
 // comment removed (a '#' not after a space, as in "issue #42", stays), and
 // an indented "- x" list under the key read as [x, …].
@@ -101,20 +137,12 @@ QString valueOf(const QString& raw) {
     QString v = lines.first().mid(lines.first().indexOf(QLatin1Char(':')) + 1).trimmed();
     if (v.startsWith(QLatin1Char('"')) || v.startsWith(QLatin1Char('\''))) {
         // A quoted value ends at its closing quote; a comment may follow.
-        const QChar q = v.at(0);
-        for (int i = 1; i < v.size(); ++i) {
-            if (q == QLatin1Char('"') && v.at(i) == QLatin1Char('\\')) {
-                ++i;
-                continue;
-            }
-            if (v.at(i) != q) continue;
-            if (q == QLatin1Char('\'') && i + 1 < v.size() && v.at(i + 1) == q) {
-                ++i;
-                continue;
-            }
-            v.truncate(i + 1);
-            break;
-        }
+        if (const qsizetype end = quotedEnd(v, 0); end > 0) v.truncate(end);
+    } else if (v.startsWith(QLatin1Char('['))) {
+        // A list: a '#' inside a quoted entry isn't a comment.
+        v.truncate(findUnquoted(v, 1, [&](qsizetype i) {
+            return v.at(i) == QLatin1Char('#') && v.at(i - 1).isSpace() && (i + 1 == v.size() || v.at(i + 1).isSpace());
+        }));
     } else {
         static const QRegularExpression comment(QStringLiteral("(^|\\s+)#(\\s.*)?$"));
         v.remove(comment);
@@ -138,11 +166,20 @@ QStringList listOf(const QString& value) {
     QString v = value.trimmed();
     if (v.startsWith(QLatin1Char('[')) && v.endsWith(QLatin1Char(']'))) v = v.mid(1, v.size() - 2);
     QStringList out;
-    for (const QString& part : v.split(QLatin1Char(','))) {
-        const QString s = unquote(part);
+    for (qsizetype from = 0; from <= v.size();) {
+        // A comma inside a quoted entry is part of it.
+        const qsizetype end = findUnquoted(v, from, [&](qsizetype i) { return v.at(i) == QLatin1Char(','); });
+        const QString s = unquote(v.mid(from, end - from));
         if (!s.isEmpty()) out << s;
+        from = end + 1;
     }
     return out;
+}
+
+QString quoted(QString s) {
+    s.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    s.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    return QLatin1Char('"') + s + QLatin1Char('"');
 }
 
 QString formatString(QString s) {
@@ -150,15 +187,18 @@ QString formatString(QString s) {
     if (s.isEmpty()) return s;
     static const QRegularExpression risky(QStringLiteral("(^[\\[\\]{}#&*!|>'\"%@,`-])|(:\\s)|(:$)|(\\s#)|(^\\s)|(\\s$)"));
     if (!risky.match(s).hasMatch()) return s;
-    s.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    s.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-    return QLatin1Char('"') + s + QLatin1Char('"');
+    return quoted(s);
 }
 
 QString formatList(const QStringList& l) {
     if (l.isEmpty()) return {};
     QStringList parts;
-    for (const QString& s : l) parts << formatString(s);
+    for (const QString& s : l) {
+        const QString entry = formatString(s);
+        // A comma would end the entry, unless it's quoted.
+        const bool bare = entry.contains(QLatin1Char(',')) && !entry.startsWith(QLatin1Char('"'));
+        parts << (bare ? quoted(entry) : entry);
+    }
     return QLatin1Char('[') + parts.join(QStringLiteral(", ")) + QLatin1Char(']');
 }
 
