@@ -141,7 +141,7 @@ bool paneTakesProof(const QString& pane) {
 void noteProofAsk(const QJsonObject& payload) {
     if (payload.value("hook_event_name").toString() != "UserPromptSubmit") return;
     const QString prompt = payload.value("prompt").toString();
-    if (!proof::asksForProof(prompt) || proof::fromCortland(prompt)) return;
+    if (!proof::personAsksForProof(prompt)) return;
     const QString pane = qEnvironmentVariable("CORTLAND_PANE_ID");
     if (pane.isEmpty() || !paneTakesProof(pane)) return;
     printLine({{"hookSpecificOutput",

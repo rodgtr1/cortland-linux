@@ -1434,8 +1434,8 @@ installer installs it. Before its own confirmation dialog for a dangerous
   is used to drop the idle reminder, and for `hook_event_name` and `prompt`
   (below).
 - **stdout [linux]:** nothing, except for `busy` on a `UserPromptSubmit` whose
-  `prompt` asks for proof ("prove it", "show me it works":
-  `proof::asksForProof`). Then, after reporting the status, it prints one line,
+  `prompt` asks for proof in the person's own words ("prove it", "show me it
+  works": `proof::personAsksForProof`). Then, after reporting the status, it prints one line,
   which Claude Code and Codex both add to the agent's context for the turn:
 
   ```json
@@ -1443,8 +1443,12 @@ installer installs it. Before its own confirmation dialog for a dangerous
   ```
 
   The note says to open the `cortland-panes` skill and send a proof card with
-  `cortland-ctl proof` and `"want": "card"`. It isn't printed for text Cortland
-  wrote (a worker's brief, or a message starting with `<cortland`), for a
+  `cortland-ctl proof` and `"want": "card"`. Complete `<cortland …>`,
+  `<agent-message …>`, `<task-notification>` and `<system-reminder>` blocks
+  aren't the person's words, and are left out before looking. It isn't printed
+  when one of those has no end (or an end has no start), for a prompt Cortland
+  typed that quotes other text (a worker's brief, a proof sent back, failed
+  checks, a pull request's failed CI or reviews, told by how it begins), for a
   nested agent, without `CORTLAND_PANE_ID`, or in the pane of a queue item's
   worker or reviewer, whose proof is refused (§13.3). To tell the last, it asks
   `pane_current` and, for a task's worker, `task_status` (`queue_item` or
