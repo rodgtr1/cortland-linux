@@ -17,6 +17,7 @@ the next release's.
 - When a pull request conflicts with its target or its CI fails, its Queue card offers Fix with an agent, which opens an agent on the pull request's branch in a new tab to fix it with you. It replaces Fix conflicts and Repair PR
 - A lead agent reading a worker's proof no longer sees "verified" when Cortland has no checklist of what was asked: it gets "needs a look", matching the card's "Works as far as shown."
 - End All Sessions in the command palette asks first, with how many sessions are running, and says so when none are or when it couldn't end them. Afterwards it closes the panes whose sessions it ended; editors stay
+- Closing a pane or tab, or quitting, with unsaved edits offers Save: it saves every edited file, then closes. If a save fails or you cancel its question, nothing closes. When quitting, you still choose whether to keep or end your sessions, after saving
 
 ## 1.0.0 (2026-12-20)
 

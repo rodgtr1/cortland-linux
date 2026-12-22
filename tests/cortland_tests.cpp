@@ -21,6 +21,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QQuickTextDocument>
 #include <QTemporaryDir>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -64,6 +65,9 @@
 #include "boxdrawing.h"
 #include "droppaths.h"
 #include "ipcserver.h"
+#include "editor/editordocument.h"
+#include "editor/linegutter.h"
+#include "workspacebackend.h"
 #include "daemonpty.h"
 #include "diagnostics.h"
 #include "doctor.h"
@@ -311,7 +315,7 @@ struct QuitRig {
                   "                                          programs: [\"npm\"] } }\n"
                   "    function runningProcesses(all) { return [] } }\n"
                   "  QuitGuard { window: win; tabGrids: ({ count: 1, itemAt: i => grid })\n"
-                  "    onAsk: (message, hasSessions) => win.asked = { message: message, hasSessions: hasSessions }\n"
+                  "    onAsk: (message, hasSessions, hasUnsaved) => win.asked = { message: message, hasSessions: hasSessions, hasUnsaved: hasUnsaved }\n"
                   "    onAccepted: ++win.saved }\n"
                   "  PausedBanner { objectName: \"banner\"; window: win; visible: daemonControl.displaced\n"
                   "    anchors.horizontalCenter: parent.horizontalCenter; y: 44 }\n"
@@ -343,6 +347,7 @@ class FakeDesktop : public QObject {
 public:
     QStringList copied;
     Q_INVOKABLE void copyText(const QString& text) { copied << text; }
+    Q_INVOKABLE QString homePath() const { return QDir::homePath(); }
 };
 
 // Preferences' `desktop` for the Remote page: a runtime folder and what it copied.
@@ -434,12 +439,15 @@ struct MainWindowRig {
     QQmlApplicationEngine engine;
     QQuickWindow* window = nullptr;
 
-    MainWindowRig() {
+    // realEditor: src/EditorPane.qml in editor panes, not a stand-in.
+    explicit MainWindowRig(bool realEditor = false) {
         static const bool registered = [] {
             qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
             qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
+            qmlRegisterType<EditorDocument>("Cortland", 1, 0, "EditorDocument");
+            qmlRegisterType<LineGutter>("Cortland", 1, 0, "LineGutter");
             qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
@@ -462,7 +470,7 @@ struct MainWindowRig {
               "  signal openQueue(string root); signal queueOpenDiff(string worktree, string base)\n"
               "  signal queueOpenAgent(string directory, var argv, string title)\n"
               "  function focusPanel() { forceActiveFocus() } }\n");
-        write("qml/EditorPane.qml",
+        if (!realEditor) write("qml/EditorPane.qml",
               "import QtQuick\nItem { property bool dimmed; property string paneId; property string filePath\n"
               "  property var document: ({}); readonly property bool isEditorPane: true; property bool modified\n"
               "  readonly property bool isTerminal: false; property string paneTitle\n"
@@ -630,6 +638,7 @@ struct PrivateDaemon {
 
 // End All Sessions as the person uses it, in Main.qml's window.
 struct EndSessionsRig : MainWindowRig {
+    using MainWindowRig::MainWindowRig;
     bool ready() {
         if (!window || !QTest::qWaitForWindowExposed(window)) return false;
         window->requestActivate();
@@ -658,6 +667,129 @@ struct EndSessionsRig : MainWindowRig {
         QTest::qWait(300);
         window->grabWindow().save(QDir(dir).filePath(name + ".png"));
     }
+};
+
+// Another machine's files, whose writes wait until the test lets them go.
+class SlowRemoteFiles : public WorkspaceBackend {
+public:
+    QSemaphore go;
+    std::atomic<bool> fails{false};
+    std::atomic<int> writes{0};
+
+    bool isRemote() const override { return true; }
+    bool isSupported() const override { return true; }
+    bool isConnected() const override { return true; }
+    QString hostName() const override { return QStringLiteral("buildbox"); }
+    workspace::ListDirResult listDir(const QString&, const QString&, bool) override { return {}; }
+    workspace::StatResult stat(const QString&, const QString&, bool) override { return {}; }
+    workspace::ReadFileResult readFile(const QString&, const QString& path, qint64, bool) override {
+        workspace::ReadFileResult r;
+        QFile f(path);
+        r.ok = f.open(QIODevice::ReadOnly);
+        r.bytes = f.readAll();
+        r.size = r.bytes.size();
+        r.mtimeMs = 1000;
+        r.writable = true;
+        return r;
+    }
+    workspace::WriteFileResult writeFile(const QString&, const QString& path, const QByteArray& bytes,
+                                         const workspace::WriteConflictCheck&, bool) override {
+        ++writes;
+        go.tryAcquire(1, 20000);
+        workspace::WriteFileResult w;
+        if (fails.load()) {
+            w.code = QStringLiteral("io");
+            w.error = QStringLiteral("No space left on device");
+            return w;
+        }
+        QFile f(path);
+        w.ok = f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
+        w.size = bytes.size();
+        w.mtimeMs = 2000;
+        return w;
+    }
+    workspace::SearchResult search(const QString&, const QString&, const QString&, int, int,
+                                   const std::shared_ptr<std::atomic<bool>>&, const QString&, bool) override {
+        return {};
+    }
+    git::ProcessResult runGit(const QString&, const QStringList&, const git::RunOptions&,
+                              const std::shared_ptr<std::atomic<bool>>&) override {
+        return {};
+    }
+    workspace::HeadResult headAt(const QString&, const QString&) override { return {}; }
+    quint64 addWatch(workspace::WatchKind, const QString&, const QStringList&,
+                     std::function<void(const QStringList&)>) override {
+        return 1;
+    }
+    void removeWatch(quint64) override {}
+};
+
+// Closing with unsaved edits, in Main.qml's window with the real editor. The
+// files are a.txt, b.txt...: "old" on disk, "new old" in the editor.
+struct UnsavedRig : EndSessionsRig {
+    bool quitOnLast = QGuiApplication::quitOnLastWindowClosed();
+
+    UnsavedRig() : EndSessionsRig(true) { QGuiApplication::setQuitOnLastWindowClosed(false); }
+    ~UnsavedRig() { QGuiApplication::setQuitOnLastWindowClosed(quitOnLast); }
+
+    QString path(const QString& name) { return dir.filePath(name); }
+    void put(const QString& name, const QByteArray& text) {
+        QFile f(path(name));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(text);
+    }
+    QByteArray onDisk(const QString& name) {
+        QFile f(path(name));
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }
+    EditorDocument* doc(int tab, const QString& name) {
+        return eval(QString("(grids.itemAt(%1).views['%2'] || {}).document || null").arg(tab).arg(name)).value<EditorDocument*>();
+    }
+    bool has(int tab, const QString& name) { return eval(QString("grids.itemAt(%1).hasPane('%2')").arg(tab).arg(name)).toBool(); }
+    void type(EditorDocument* d, const QString& text) { QTextCursor(d->textDocument()->textDocument()).insertText(text); }
+    // An editor beside `tab`'s first pane, with an edit; its pane id is `name`.
+    void edit(int tab, const QString& name, WorkspaceBackend* backend = nullptr) {
+        put(name, "old");
+        QVERIFY(eval(QString("grids.itemAt(%1).splitWithEditor(grids.itemAt(%1).activePane, 'row', '%2', '%3', 0, 0, false)")
+                         .arg(tab).arg(name, path(name))).toBool());
+        EditorDocument* d = doc(tab, name);
+        QVERIFY(d);
+        if (backend) {
+            d->setBackend(backend);
+            QVERIFY(d->open(path(name)));
+        }
+        QTRY_COMPARE(d->text(), QStringLiteral("old"));
+        QTRY_VERIFY(!d->opening());
+        type(d, "new ");
+        QVERIFY(d->modified());
+    }
+    // Something else writes the file: saving asks first.
+    void changeOnDisk(const QString& name) { put(name, "someone else's"); }
+    void newTab() {
+        const int at = tabs();
+        eval("win.newTab()");
+        QTRY_VERIFY_WITH_TIMEOUT(tabs() == at + 1 && running(at), 15000);
+    }
+    bool open(const QString& id) { return eval(id + ".opened").toBool(); }
+    bool gone(const QString& id) { return !eval(id + ".visible").toBool(); }
+    // The editor's own dialog, open over the window: its title.
+    QObject* editorDialog(int tab, const QString& name) {
+        const QObject* view = eval(QString("grids.itemAt(%1).views['%2']").arg(tab).arg(name)).value<QObject*>();
+        if (!view) return nullptr;
+        for (QObject* o : view->findChildren<QObject*>())
+            if (o->property("okText").isValid() && o->property("opened").toBool()) return o;
+        return nullptr;
+    }
+    QString question(int tab, const QString& name) {
+        QObject* d = editorDialog(tab, name);
+        return d ? d->property("title").toString() : QString();
+    }
+    void answer(int tab, const QString& name, const char* how) {
+        QObject* d = editorDialog(tab, name);
+        QVERIFY(d);
+        QMetaObject::invokeMethod(d, how);
+    }
+    void key(int k) { QTest::keyClick(window, Qt::Key(k)); }
 };
 
 // The queue panel in a window, over a stack of three with phase 3 running.
@@ -5145,6 +5277,230 @@ private slots:
         QCOMPARE(quitAsked.count(), 1);
         QCOMPARE(askedAgain.count(), 0);
         QCOMPARE(alerted.count(), 0);
+    }
+
+    // Save, the default, saves a pane's file and closes it. Cancel and OK are
+    // as they were, and without edits, or for a program, there's no Save.
+    void closingAPaneOffersSave() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.edit(0, "a.txt");
+        rig.eval("config.setBool('behavior', 'confirm_close', false)");
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        QCOMPARE(rig.eval("unsavedDialog.message").toString(),
+                 QStringLiteral("Close this pane? Unsaved changes to a.txt will be lost."));
+        QCOMPARE(rig.find("unsavedOk")->property("text").toString(), QStringLiteral("OK"));
+        QVERIFY(rig.eval("unsavedSave.activeFocus").toBool());
+        rig.shot("1-close-pane");
+        rig.press("unsavedCancel");
+        QTRY_VERIFY(rig.gone("unsavedDialog"));
+        QVERIFY(rig.has(0, "a.txt") && rig.doc(0, "a.txt")->modified());
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("old"));
+
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.key(Qt::Key_Return);
+        QTRY_VERIFY(!rig.has(0, "a.txt"));
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("new old"));
+
+        rig.edit(0, "b.txt");
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'b.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedOk");
+        QTRY_VERIFY(!rig.has(0, "b.txt"));
+        QCOMPARE(rig.onDisk("b.txt"), QByteArray("old"));
+
+        // Nothing unsaved: closed without asking.
+        QTRY_VERIFY(rig.gone("unsavedDialog"));
+        rig.edit(0, "c.txt");
+        QCOMPARE(rig.doc(0, "c.txt")->save(), QString());
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'c.txt')");
+        QVERIFY(!rig.has(0, "c.txt"));
+        QVERIFY(rig.gone("unsavedDialog") && rig.gone("confirm"));
+        // A program running: OK and Cancel, as before.
+        rig.eval("win.confirmThen(['npm'], 'Close this pane? It is still running %1.', () => {}, () => [], '')");
+        QVERIFY(rig.gone("confirm"));
+        rig.eval("config.setBool('behavior', 'confirm_close', true)");
+        rig.eval("win.confirmThen(['npm'], 'Close this pane? It is still running %1.', () => {}, () => [], '')");
+        QTRY_VERIFY(rig.open("confirm"));
+        QCOMPARE(rig.eval("confirm.title").toString(), QStringLiteral("Still running"));
+        QVERIFY(rig.gone("unsavedDialog"));
+    }
+
+    // Both of a tab's files are saved. Cancelling the second one's question
+    // keeps the tab, with the first file saved.
+    void closingATabSavesEveryFile() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.newTab();
+        rig.edit(1, "a.txt");
+        rig.edit(1, "b.txt");
+        rig.changeOnDisk("a.txt");
+        rig.changeOnDisk("b.txt");
+        rig.eval("win.selectTab(0)");  // the question brings its tab forward
+        rig.eval("win.closeTab(1)");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        const QString files = rig.eval("unsavedDialog.message").toString();
+        QVERIFY2(files.contains("a.txt") && files.contains("b.txt"), qPrintable(files));
+        rig.shot("2-close-tab");
+        rig.key(Qt::Key_Return);
+        const QStringList order = rig.eval("grids.itemAt(1).unsavedFiles()").toStringList();
+        QCOMPARE(order.size(), 2);
+        QTRY_COMPARE(rig.question(1, order[0]), order[0] + " changed on disk");
+        QCOMPARE(rig.current(), 1);
+        rig.shot("3-question");
+        // Enter doesn't reach the text behind the question.
+        rig.key(Qt::Key_Return);
+        QCOMPARE(rig.doc(1, order[0])->text(), QStringLiteral("new old"));
+        if (!rig.question(1, order[0]).isEmpty()) rig.answer(1, order[0], "accept");
+        QTRY_COMPARE(rig.question(1, order[1]), order[1] + " changed on disk");
+        QCOMPARE(rig.onDisk(order[0]), QByteArray("new old"));
+        QTest::qWait(300);  // the first question has closed: this one keeps the keys
+        rig.key(Qt::Key_Escape);
+        QTRY_VERIFY(!rig.editorDialog(1, order[1]));
+        QTest::qWait(100);
+        QCOMPARE(rig.tabs(), 2);
+        QVERIFY(!rig.doc(1, order[0])->modified());
+        QVERIFY(rig.doc(1, order[1])->modified());
+        QCOMPARE(rig.onDisk(order[1]), QByteArray("someone else's"));
+
+        // Saving that file by hand later doesn't close what was cancelled.
+        rig.eval(QString("grids.itemAt(1).views['%1'].save(true, false)").arg(order[1]));
+        QVERIFY(!rig.doc(1, order[1])->modified());
+        QTest::qWait(100);
+        QCOMPARE(rig.tabs(), 2);
+
+        // Two plain saves, then the tab closes.
+        rig.type(rig.doc(1, "a.txt"), "2 ");
+        rig.type(rig.doc(1, "b.txt"), "2 ");
+        rig.eval("win.closeTab(1)");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedSave");
+        QTRY_COMPARE(rig.tabs(), 1);
+        QVERIFY(rig.onDisk("a.txt").contains("2 ") && rig.onDisk("b.txt").contains("2 "));
+    }
+
+    // A save that finishes later: the pane closes after it, with what was
+    // typed meanwhile saved too. One that fails keeps it open.
+    void closingWaitsForASlowSave() {
+        SlowRemoteFiles remote;
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        const auto release = qScopeGuard([&] { remote.go.release(10); });
+        rig.edit(0, "a.txt", &remote);
+        EditorDocument* a = rig.doc(0, "a.txt");
+        auto save = [&] {
+            rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+            QTRY_VERIFY(rig.open("unsavedDialog"));
+            rig.press("unsavedSave");
+        };
+        remote.fails = true;
+        save();
+        QTRY_COMPARE(remote.writes.load(), 1);
+        QVERIFY(a->saving());
+        remote.go.release();
+        QTRY_COMPARE(rig.question(0, "a.txt"), QStringLiteral("Couldn't save a.txt"));
+        rig.shot("4-failed");
+        rig.answer(0, "a.txt", "accept");
+        QTRY_VERIFY(!rig.editorDialog(0, "a.txt"));
+        QVERIFY(rig.has(0, "a.txt") && a->modified());
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("old"));
+
+        remote.fails = false;
+        save();
+        QTRY_COMPARE(remote.writes.load(), 2);
+        QTest::qWait(200);
+        QVERIFY(rig.has(0, "a.txt"));
+        rig.type(a, "more ");
+        remote.go.release();
+        QTRY_COMPARE(remote.writes.load(), 3);  // what was typed since
+        QVERIFY(rig.has(0, "a.txt"));
+        remote.go.release();
+        QTRY_VERIFY(!rig.has(0, "a.txt"));
+        QVERIFY2(rig.onDisk("a.txt").contains("more "), rig.onDisk("a.txt").constData());
+    }
+
+    // Asked again during a slow save, and cancelled: it stays open.
+    void cancellingASecondCloseStopsTheFirst() {
+        SlowRemoteFiles remote;
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        const auto release = qScopeGuard([&] { remote.go.release(10); });
+        rig.edit(0, "a.txt", &remote);
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedSave");
+        QTRY_COMPARE(remote.writes.load(), 1);
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedCancel");
+        remote.go.release();
+        QTRY_VERIFY(!rig.doc(0, "a.txt")->modified());
+        QTest::qWait(100);
+        QVERIFY(rig.has(0, "a.txt"));
+    }
+
+    // Quitting saves the files of every tab, then the window closes. Without
+    // edits there's no Save.
+    void quittingOffersSave() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.newTab();
+        rig.edit(0, "a.txt");
+        rig.edit(1, "b.txt");
+        rig.changeOnDisk("a.txt");
+        rig.window->close();
+        QTRY_VERIFY(rig.open("quitDialog"));
+        QVERIFY(!rig.eval("quitDialog.hasSessions").toBool());
+        QVERIFY(rig.eval("quitSaveButton.activeFocus").toBool());
+        rig.shot("5-quit-no-sessions");
+        rig.key(Qt::Key_Return);
+        QTRY_COMPARE(rig.question(0, "a.txt"), QStringLiteral("a.txt changed on disk"));
+        QCOMPARE(rig.current(), 0);
+        rig.answer(0, "a.txt", "reject");
+        QTRY_VERIFY(!rig.editorDialog(0, "a.txt"));
+        QTest::qWait(100);
+        QVERIFY(rig.window->isVisible());
+        QVERIFY(rig.gone("quitDialog"));
+
+        rig.window->close();
+        QTRY_VERIFY(rig.open("quitDialog"));
+        rig.press("quitSave");
+        QTRY_VERIFY(rig.editorDialog(0, "a.txt"));
+        rig.answer(0, "a.txt", "accept");
+        QTRY_VERIFY(!rig.window->isVisible());
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("new old"));
+        QCOMPARE(rig.onDisk("b.txt"), QByteArray("new old"));
+    }
+
+    // With sessions, Save comes first and the choice to keep or end them next.
+    void quittingSavesBeforeKeepingOrEndingSessions() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], 'worker')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.running(1), 15000);
+        rig.edit(0, "a.txt");
+        rig.window->close();
+        QTRY_VERIFY(rig.open("quitDialog"));
+        QVERIFY(rig.eval("quitDialog.hasSessions && keepButton.visible && endButton.visible").toBool());
+        QVERIFY(rig.eval("quitDialog.message").toString().contains("a.txt"));
+        QVERIFY(rig.eval("quitSaveButton.activeFocus").toBool());
+        rig.shot("6-quit-with-sessions");
+        rig.key(Qt::Key_Return);
+        QTRY_COMPARE(rig.onDisk("a.txt"), QByteArray("new old"));
+        QTRY_VERIFY(rig.open("quitDialog") && !rig.eval("quitDialog.hasUnsaved").toBool());
+        QVERIFY(rig.window->isVisible());
+        QVERIFY(!rig.eval("quitDialog.message").toString().contains("a.txt"));
+        QVERIFY(!rig.find("quitSave"));
+        QVERIFY(rig.eval("quitDialog.defaultButton.activeFocus").toBool());
+        rig.shot("7-quit-after-saving");
+        rig.eval("keepButton.clicked()");
+        QTRY_VERIFY(!rig.window->isVisible());
+        QCOMPARE(rig.eval("win.quitChoice").toString(), QStringLiteral("keep"));
     }
 
     // An unsent Send it back note is kept with its own card.

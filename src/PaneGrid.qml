@@ -145,9 +145,10 @@ Item {
         return out
     }
 
-    // The names of files with unsaved edits in this tab's editors.
+    // This tab's editors with unsaved edits, and the names of their files.
+    function unsavedEditors() { return editors().filter(v => v.modified) }
     function unsavedFiles() {
-        return editors().filter(v => v.modified).map(v => v.document.fileName)
+        return unsavedEditors().map(v => v.document.fileName)
     }
 
     // The queue full width on `root` (any directory in the repository).

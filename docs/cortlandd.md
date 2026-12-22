@@ -203,7 +203,9 @@ capacity, earlier scrollback and terminal mode transitions are not replayed.
   and daemon-backed or headless sessions running, quitting says what is running
   and offers **Quit and keep sessions** or **Quit and end sessions** (which
   sends `KillAll`, so headless workers and other windows' sessions end too);
-  `keep_running_on_quit` picks the default button, and what happens unasked. By default
+  `keep_running_on_quit` picks the default button, and what happens unasked.
+  With unsaved edits it also offers **Save**, the default then, which saves them
+  and asks again about the sessions alone. By default
   (`keep_running_on_quit = true`), closing the window kills idle bare shells at
   their prompt while leaving busy panes (anything running in the foreground, or
   a command pane started with `argv`/`command`) alive in `cortlandd`. With
