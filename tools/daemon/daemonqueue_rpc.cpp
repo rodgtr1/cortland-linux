@@ -1070,6 +1070,24 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return;
     }
 
+    // An item's diff, and a file its worker saved (daemonqueue_read.cpp):
+    // reads only, for a client reviewing it away from the desktop.
+    if (action == QLatin1String("queue_item_diff") || action == QLatin1String("queue_evidence_read")) {
+        const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
+        if (!queue::isItemId(id)) return fail(QStringLiteral("%1 needs an item id (q…)").arg(action));
+        const bool diff = action == QLatin1String("queue_item_diff");
+        const QString key = diff ? QStringLiteral("path") : QStringLiteral("name");
+        const QJsonValue v = r.value(key);
+        if (!v.isString() && !(diff && v.isUndefined()))
+            return fail(QStringLiteral("Invalid argument: %1 must be a string").arg(key));
+        const std::optional<QString> which = v.isString() ? std::optional<QString>(v.toString()) : std::nullopt;
+        inBackground(this, [root, id, diff, which] { return diff ? itemDiff(root, id, which) : evidenceRead(root, id, *which); },
+                     [c](const QJsonObject& o) {
+                         if (c && !c->closed()) c->reply(o);
+                     });
+        return;
+    }
+
     const bool hasChecks = repoHasChecks(root, m_config);
 
     if (action == QLatin1String("queue_add") &&
@@ -1654,6 +1672,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return fail(beingUpdated);
 
     if (action == QLatin1String("queue_accept")) {
+        // The commit the caller was looking at (queue_show's `head`): given,
+        // only that one is accepted. A bad value is refused, not ignored.
+        const bool expects = r.contains(QStringLiteral("expect_commit"));
+        const QString expected = r.value(QStringLiteral("expect_commit")).toString().toLower();
+        if (expects && !isCommitId(expected))
+            return fail(QStringLiteral("Invalid argument: expect_commit must be a full commit id (40 or 64 hex digits)"));
         if (const QString e = underReview(); !e.isEmpty()) return fail(e);
         if (const queue::Transition t = queue::next(it.state, queue::Event::Accept); !t.ok()) return fail(t.error);
         // The commit you accept: the branch as it is now, read off the event
@@ -1663,12 +1687,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         inBackground(
             this,
             [root, branch]() -> QString {
-                if (branch.isEmpty()) return {};
-                return git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
-                                  QStringLiteral("refs/heads/%1^{commit}").arg(branch)})
-                    .out.trimmed();
+                return branch.isEmpty() ? QString() : branchCommit(root, QStringLiteral("refs/heads/") + branch);
             },
-            [this, c, root, qdir, iid, branch, task](const QString& commit) {
+            [this, c, root, qdir, iid, branch, task, expects, expected](const QString& commit) {
                 auto answer = [c](const QJsonObject& o) {
                     if (c && !c->closed()) c->reply(o);
                 };
@@ -1679,6 +1700,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     return answer(qFail(QStringLiteral("The agent is reviewing %1 again: wait for its verdict").arg(iid)));
                 if (m_queues[root].updating.contains(iid))
                     return answer(qFail(QStringLiteral("%1 is being updated onto its base: try again once that's done").arg(iid)));
+                if (expects && commit != expected)
+                    return answer(qFail(
+                        commit.isEmpty()
+                            ? QStringLiteral("Nothing was accepted: can't read the commit of %1's branch %2, which was to be at %3. Look again.")
+                                  .arg(iid, branch.isEmpty() ? QStringLiteral("(none)") : branch, shortSha(expected))
+                            : QStringLiteral("Nothing was accepted: %1's branch %2 is at %3 now, not %4. Look again.")
+                                  .arg(iid, branch, shortSha(commit), shortSha(expected))));
                 if (const QString e = queueAcceptItem(root, *cur, QStringLiteral("you"), {}, commit); !e.isEmpty())
                     return answer(qFail(e));
                 QJsonObject out{{QStringLiteral("id"), cur->id}, {QStringLiteral("state"), queue::stateName(cur->state)},

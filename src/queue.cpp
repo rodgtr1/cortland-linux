@@ -16,11 +16,15 @@
 #include <QDateTime>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QSet>
 #include <QUrl>
 
 #include <algorithm>
 #include <climits>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace queue {
 
@@ -1665,7 +1669,8 @@ QString evidenceKind(const QString& name) {
     static const QSet<QString> texts{QStringLiteral("txt"),  QStringLiteral("md"),   QStringLiteral("log"),
                                      QStringLiteral("json"), QStringLiteral("csv"),  QStringLiteral("diff"),
                                      QStringLiteral("patch"), QStringLiteral("yaml"), QStringLiteral("yml"),
-                                     QStringLiteral("toml"), QStringLiteral("xml"),  QStringLiteral("svg")};
+                                     QStringLiteral("toml"), QStringLiteral("xml"),  QStringLiteral("svg"),
+                                     QStringLiteral("html"), QStringLiteral("htm")};
     if (images.contains(ext)) return QStringLiteral("image");
     if (videos.contains(ext)) return QStringLiteral("video");
     if (texts.contains(ext)) return QStringLiteral("text");
@@ -1722,6 +1727,58 @@ QString evidenceVideo(const QString& dir, const QString& id, const QString& path
     const QString mime = QMimeDatabase().mimeTypeForFile(canonical, QMimeDatabase::MatchContent).name();
     if (!mime.startsWith(QLatin1String("video/"))) return no(QStringLiteral("its content is %1, not a video").arg(mime));
     return canonical;
+}
+
+QString evidenceMime(const QString& name) {
+    const QString kind = evidenceKind(name);
+    if (kind == QLatin1String("text")) return QStringLiteral("text/plain");
+    if (kind != QLatin1String("image")) return {};
+    const QString ext = QFileInfo(name).suffix().toLower();
+    if (ext == QLatin1String("png")) return QStringLiteral("image/png");
+    if (ext == QLatin1String("jpg") || ext == QLatin1String("jpeg")) return QStringLiteral("image/jpeg");
+    if (ext == QLatin1String("gif")) return QStringLiteral("image/gif");
+    if (ext == QLatin1String("webp")) return QStringLiteral("image/webp");
+    return {};
+}
+
+std::optional<QByteArray> readEvidence(const QString& dir, const QString& id, const QString& name, QString* why) {
+    auto no = [why](const QString& w) {
+        if (why) *why = w;
+        return std::nullopt;
+    };
+    if (!isItemId(id)) return no(QStringLiteral("not an item id"));
+    const QStringList parts = name.split(QLatin1Char('/'));
+    for (const QString& p : parts)
+        if (p.isEmpty() || p == QLatin1String(".") || p == QLatin1String("..") || p.contains(QChar(0)))
+            return no(QStringLiteral("not a name in the evidence folder"));
+    const int folder = ::open(QFile::encodeName(evidenceDir(dir, id)).constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (folder < 0) return no(QStringLiteral("no evidence folder"));
+    const auto closeFolder = qScopeGuard([folder] { ::close(folder); });
+    int at = folder;
+    for (qsizetype i = 0; at >= 0 && i < parts.size(); ++i) {
+        // O_NONBLOCK: a pipe put in the file's place mustn't hang the open.
+        const int flags = O_NOFOLLOW | O_CLOEXEC | (i + 1 == parts.size() ? O_RDONLY | O_NONBLOCK : O_PATH | O_DIRECTORY);
+        const int next = ::openat(at, QFile::encodeName(parts[i]).constData(), flags);
+        if (at != folder) ::close(at);
+        at = next;
+    }
+    if (at < 0) return no(QStringLiteral("it's gone, a link or behind one, or can't be opened"));
+    const auto closeFile = qScopeGuard([at] { ::close(at); });
+    struct stat st{};
+    if (::fstat(at, &st) != 0 || !S_ISREG(st.st_mode)) return no(QStringLiteral("not a regular file"));
+    // Where they are now: a folder on the way may have been moved out.
+    auto place = [](int fd) { return QFile::symLinkTarget(QStringLiteral("/proc/self/fd/%1").arg(fd)); };
+    const QString top = place(folder);
+    if (top.isEmpty() || !place(at).startsWith(top + QLatin1Char('/'))) return no(QStringLiteral("outside the evidence folder"));
+    const QString tooBig = QStringLiteral("it's over 8 MiB, the most that can be read here");
+    if (st.st_size > kMaxEvidenceBytes) return no(tooBig);
+    QFile f;
+    if (!f.open(at, QIODevice::ReadOnly, QFileDevice::DontCloseHandle)) return no(f.errorString());
+    // It may be growing: never more than the limit.
+    const QByteArray data = f.read(kMaxEvidenceBytes + 1);
+    if (f.error() != QFileDevice::NoError) return no(f.errorString());
+    if (data.size() > kMaxEvidenceBytes) return no(tooBig);
+    return data;
 }
 
 QString slug(const QString& title) {

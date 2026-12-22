@@ -1869,6 +1869,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_set_lead"), QStringLiteral("queue_lead_panes"), QStringLiteral("queue_recheck"),
         QStringLiteral("queue_update_base"), QStringLiteral("queue_unready"), QStringLiteral("queue_unsent_clear"),
         QStringLiteral("queue_merge_check"), QStringLiteral("queue_merge_output"), QStringLiteral("queue_audit"),
+        QStringLiteral("queue_item_diff"), QStringLiteral("queue_evidence_read"),
         QStringLiteral("queue_fix_conflicts"),
         QStringLiteral("queue_repair_pr"), QStringLiteral("queue_start_fix"),
     };

@@ -34,11 +34,6 @@ Git plainGit(const QString& root, QStringList args, int timeoutMs = 60000) {
     return git(root, args, timeoutMs);
 }
 
-bool isCommitId(const QString& s) {
-    static const QRegularExpression re(QStringLiteral("\\A[0-9a-f]{40}(?:[0-9a-f]{24})?\\z"));
-    return re.match(s).hasMatch();
-}
-
 struct Origin {
     queue::RemoteHeads heads;
     QString defaultBranch;

@@ -100,13 +100,12 @@ static QString durationText(int ms) {
     return QStringLiteral("%1 ms").arg(ms);
 }
 
-Git git(const QString& dir, const QStringList& args, int timeoutMs) {
+static void startGit(QProcess& p, const QString& dir, const QStringList& args) {
     offTheEventLoop("git", args);
     {
         const QMutexLocker lock(&gitRunsMutex);
         ++gitRuns[args.value(0)];
     }
-    QProcess p;
     p.setWorkingDirectory(dir);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
@@ -117,14 +116,51 @@ Git git(const QString& dir, const QStringList& args, int timeoutMs) {
     // core.fsmonitor names a program git runs: never one a worktree's config
     // (written from inside a sandboxed pane, say) chose.
     p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false")} + args);
+}
+
+static QString timedOut(const QStringList& args, int timeoutMs) {
+    return QStringLiteral("git %1 timed out after %2").arg(args.value(0), durationText(timeoutMs));
+}
+
+Git git(const QString& dir, const QStringList& args, int timeoutMs) {
+    QProcess p;
+    startGit(p, dir, args);
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
-        return {false, {}, QStringLiteral("git %1 timed out after %2").arg(args.value(0), durationText(timeoutMs))};
+        return {false, {}, timedOut(args, timeoutMs)};
     }
     const bool normal = p.exitStatus() == QProcess::NormalExit;
     return {normal && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
             QString::fromUtf8(p.readAllStandardError()), normal ? p.exitCode() : -1};
+}
+
+GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs) {
+    QProcess p;
+    startGit(p, dir, args);
+    QElapsedTimer t;
+    t.start();
+    GitHead g;
+    bool ended = !p.waitForStarted(timeoutMs);
+    while (!ended && g.out.size() <= maxBytes && t.elapsed() < timeoutMs) {
+        const int left = qBound(1, int(timeoutMs - t.elapsed()), 200);
+        if (!p.waitForReadyRead(left)) ended = p.state() == QProcess::NotRunning || p.waitForFinished(1);
+        g.out += p.readAllStandardOutput();
+    }
+    const bool over = g.out.size() > maxBytes;
+    if (!ended) {
+        p.kill();
+        p.waitForFinished(1000);
+    }
+    if (over) {
+        g.out.truncate(maxBytes);
+        *cut = true;
+        g.ok = true;
+        return g;
+    }
+    g.err = ended ? QString::fromUtf8(p.readAllStandardError()) : timedOut(args, timeoutMs);
+    g.ok = ended && p.error() != QProcess::FailedToStart && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    return g;
 }
 
 // The main checkout of the repository holding `dir` (a worktree's too), so
@@ -309,12 +345,18 @@ bool writeText(const QString& path, const QString& text) {
 // An item's JSON with what git knows: how far its branch is behind the
 // default branch. With `refs` (queue_list: every item at once), branches are
 // looked up in it instead of one git run each, and a done item's behind is
-// left out: it's finished, and done items pile up. queue_show passes none.
+// left out: it's finished, and done items pile up. queue_show passes none, and
+// gets `head`, the commit an item in review is at.
 QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QString& def, bool body,
                         const Refs* refs, bool withGit) {
     QJsonObject o = queue::toJson(it, body);
     o[QStringLiteral("file")] = queue::itemPath(queue::queueDir(root), it.id);
     if (!withGit) return o;
+    // Read before the rest: if the branch moves meanwhile, `head` is the older
+    // commit, and accepting with it (queue_accept's expect_commit) is refused.
+    if (!refs && it.state == queue::State::Review && !it.branch.isEmpty())
+        if (const QString head = branchCommit(root, QStringLiteral("refs/heads/") + it.branch); !head.isEmpty())
+            o[QStringLiteral("head")] = head;
     auto exists = [&](const QString& b) { return refs ? refs->local(b) : branchExists(root, b); };
     const bool skipBehind = it.state == queue::State::Dropped || (refs && it.state == queue::State::Done);
     if (!it.branch.isEmpty() && !skipBehind && exists(it.branch)) {

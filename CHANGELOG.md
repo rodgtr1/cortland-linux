@@ -18,6 +18,7 @@ the next release's.
 - When a pull request conflicts with its target or its CI fails, its Queue card offers Fix with an agent, which opens an agent on the pull request's branch in a new tab to fix it with you. It replaces Fix conflicts and Repair PR
 - A lead agent reading a worker's proof no longer sees "verified" when Cortland has no checklist of what was asked: it gets "needs a look", matching the card's "Works as far as shown."
 - Pull in the Changes panel works when your branch and its upstream both have new commits: it merges them, where git used to stop with "Need to specify how to reconcile divergent branches". If your git config says how to pull (`pull.rebase`, `pull.ff` or the branch's own `rebase`), Pull still follows it
+- Remote clients using `cortland-api` can now read a queue item's diff and the screenshots and text files its worker saved, so you can review it away from the desktop
 
 ## 1.0.0 (2026-12-20)
 

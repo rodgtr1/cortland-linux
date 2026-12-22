@@ -19,6 +19,7 @@
 #include <QJsonObject>
 #include <QMutexLocker>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QThreadPool>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -152,6 +153,11 @@ bool originHead(const QString& root, const QString& branch, QString* sha, QStrin
     }
     *sha = lines.isEmpty() ? QString() : lines.first().section(QLatin1Char('\t'), 0, 0).trimmed();
     return true;
+}
+
+bool isCommitId(const QString& s) {
+    static const QRegularExpression re(QStringLiteral("\\A[0-9a-f]{40}(?:[0-9a-f]{24})?\\z"));
+    return re.match(s).hasMatch();
 }
 
 QString branchCommit(const QString& root, const QString& ref) {

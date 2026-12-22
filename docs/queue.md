@@ -1398,6 +1398,14 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   evidence folder (itself not a link), whose content (not its name) is a
   video. Anything else opens in the editor. The review box links to them ("3
   screenshots", which opens the drawer at Evidence).
+- **Reviewing from a remote client:** `queue_item_diff` gives an item's own
+  changes (its files and the patch, or one file's) and `queue_evidence_read`
+  one picture or text file from its evidence folder, both over the control
+  socket, so also through `cortland-api`. They open no checkout or window and
+  change nothing. `queue_item_diff`'s `commit` is what was read: accept with
+  it as `expect_commit`, and nothing newer is accepted unseen. They're yours,
+  not an agent's: an agent's pane is refused. Fields and limits:
+  docs/protocol.md, section 13.9.
 - **Not proof:** the standalone proof flow (`cortland-ctl proof`, the proof
   card, a lead reading `workers[].proof` in `task status`; README, "Proof")
   is for a lead's own workers and plain panes. A queue run's task leaves it
