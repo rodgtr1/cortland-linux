@@ -168,6 +168,10 @@ public:
     // A headless session's reopen descriptor (as MultiWindowState gives
     // them), for opening it in a pane; empty when there is none.
     Q_INVOKABLE QVariantMap headlessDescriptor(const QString& paneId) const;
+    // The pane id of the one pane here or headless worker now in the agent
+    // session logged at `logPath`, for Session Recall. Empty when none is, or
+    // more than one.
+    QString paneRunningSession(const QString& logPath) const;
     // Whether `paneId` is a headless session (no pane here, or only the
     // agent view's).
     // Whether the attached cortlandd runs headless sessions' checks (an older
@@ -246,6 +250,9 @@ public:
 
 signals:
     void currentPaneIdChanged();
+    // A shell command finished in the pane showing this cortlandd session, so
+    // the agent session it was in is over. Not one seen again in its replay.
+    void shellCommandFinished(const QString& sessionId);
     // A pane joined (or rejoined under a new id), for listeners that follow
     // every pane's agent.
     void paneRegistered(TerminalView* view);

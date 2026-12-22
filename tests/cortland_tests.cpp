@@ -59,6 +59,7 @@
 #include "markdowntext.h"
 #include "daemonprotocol.h"
 #include "sessionrecall.h"
+#include "sessionrecallmodel.h"
 #include "terminalview.h"
 #include "sandbox.h"
 #include "textdiff.h"
@@ -440,7 +441,8 @@ struct MainWindowRig {
     QQuickWindow* window = nullptr;
 
     // realEditor: src/EditorPane.qml in editor panes, not a stand-in.
-    explicit MainWindowRig(bool realEditor = false) {
+    // recall: src/SessionsPanel.qml with this model, not a stand-in.
+    explicit MainWindowRig(bool realEditor = false, SessionRecallModel* recall = nullptr) {
         static const bool registered = [] {
             qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
             qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
@@ -482,7 +484,7 @@ struct MainWindowRig {
               "import QtQuick.Controls\nPopup { signal openPreferences(string page); signal openFiles()\n"
               "  signal recallSession(); signal startAgent(string command)\n"
               "  signal dismissed(bool finished) }\n");
-        write("qml/SessionsPanel.qml", "import QtQuick.Controls\nPopup { property string fallbackCwd }\n");
+        if (!recall) write("qml/SessionsPanel.qml", "import QtQuick.Controls\nPopup { property string fallbackCwd }\n");
         write("qml/VerifyDialog.qml", "import QtQuick.Controls\nPopup { signal openFile(string path) }\n");
         write("qml/RiskDialog.qml",
               "import QtQuick.Controls\nPopup { property string paneId; signal showChange(var w) }\n");
@@ -519,6 +521,7 @@ struct MainWindowRig {
             maps[name] = new QQmlPropertyMap(&engine);
             ctx->setContextProperty(name, maps[name]);
         }
+        if (recall) ctx->setContextProperty("recall", recall);
         maps["remoteHelper"]->insert("isRemote", false);
         maps["remoteHelper"]->insert("notice", QString());
         maps["remoteHelper"]->insert("availableHosts",
@@ -666,6 +669,91 @@ struct EndSessionsRig : MainWindowRig {
         QDir().mkpath(dir);
         QTest::qWait(300);
         window->grabWindow().save(QDir(dir).filePath(name + ".png"));
+    }
+};
+
+// Session Recall as the person uses it, in Main.qml's window. $HOME is the
+// test's own, with Codex sessions "alpha", "beta"... in its logs, and a `codex`
+// that only notes how it was started.
+struct RecallHome {
+    QTemporaryDir dir;
+    QByteArray home = qgetenv("HOME"), path = qgetenv("PATH");
+    RecallHome() {
+        qputenv("HOME", QFile::encodeName(dir.path()));
+        write("bin/codex", "#!/bin/sh\necho \"$@\" >> \"" + QFile::encodeName(dir.path()) + "/started\"\nexec cat\n");
+        write("bin/ollama", "#!/bin/sh\nexit 1\n");  // no titles from the real one
+        for (const char* name : {"bin/codex", "bin/ollama"})
+            QFile::setPermissions(dir.filePath(name), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("PATH", QFile::encodeName(dir.filePath("bin")) + ":" + path);
+        for (const QString& name : {QStringLiteral("alpha"), QStringLiteral("beta"), QStringLiteral("gamma")}) {
+            const auto line = [](const QJsonObject& o) { return QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n"; };
+            write("logs/2026/07/rollout-" + name + ".jsonl",
+                  line({{"type", "session_meta"},
+                        {"payload", QJsonObject{{"cwd", "/tmp"}, {"session_id", name}, {"id", name},
+                                                {"timestamp", "2026-07-05T12:00:00.000Z"}}}}) +
+                      line({{"type", "event_msg"},
+                            {"payload", QJsonObject{{"type", "user_message"}, {"message", name + " work"}}}}));
+        }
+        // ~/.codex/sessions is a link, as someone's dotfiles may have it.
+        QDir().mkpath(dir.filePath(".codex"));
+        QFile::link(dir.filePath("logs"), dir.filePath(".codex/sessions"));
+    }
+    ~RecallHome() {
+        qputenv("HOME", home);
+        qputenv("PATH", path);
+    }
+    void write(const QString& name, const QByteArray& text) {
+        QDir().mkpath(QFileInfo(dir.filePath(name)).path());
+        QFile f(dir.filePath(name));
+        if (!f.open(QIODevice::WriteOnly)) qFatal("can't write %s", qPrintable(f.fileName()));
+        f.write(text);
+    }
+    // As Session Recall lists it, and the file itself.
+    QString log(const QString& name) const { return dir.filePath(".codex/sessions/2026/07/rollout-" + name + ".jsonl"); }
+    QString realLog(const QString& name) const {
+        return QFileInfo(dir.path()).canonicalFilePath() + "/logs/2026/07/rollout-" + name + ".jsonl";
+    }
+    QStringList started() const {
+        QFile f(dir.filePath("started"));
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts) : QStringList();
+    }
+};
+
+struct RecallRig {
+    RecallHome home;  // its PATH outlives the panes
+    SessionRecallModel recall{home.dir.path()};
+    EndSessionsRig w{false, &recall};
+
+    RecallRig() {
+        recall.setRunningPane([this](const QString& log) { return w.automation.paneRunningSession(log); });
+    }
+    // What the agent's hook in `pane` reports; no log for a new session that has none yet.
+    bool report(const QString& pane, const QString& log) {
+        QJsonObject r{{"action", "reset_telemetry"}, {"pane_id", pane}, {"agent", "codex"}};
+        if (!log.isEmpty()) r["log_path"] = log;
+        QLocalSocket s;
+        s.connectToServer(w.server.path());
+        s.write(QJsonDocument(r).toJson(QJsonDocument::Compact) + "\n");
+        QByteArray reply;
+        QTest::qWaitFor([&] { reply += s.readAll(); return reply.contains('\n'); });
+        return reply.contains("true");
+    }
+    // Finds `name` in Session Recall and presses Enter.
+    void pick(const QString& name, const QString& shot = {}) {
+        QTest::keyClick(w.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(w.eval("sessions.opened").toBool() && !recall.loading());
+        w.type(name);
+        QTRY_COMPARE(recall.rows().size(), 1);
+        QCOMPARE(recall.rows().first().toMap().value("title").toString(), name + " work");
+        if (!shot.isEmpty()) w.shot(shot);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_VERIFY(!w.eval("sessions.visible").toBool());
+    }
+    // Another tab, running a program; its pane.
+    QString newTab() {
+        const int at = w.tabs();
+        w.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        return QTest::qWaitFor([&] { return w.tabs() == at + 1 && w.running(at); }, 15000) ? w.pane(at) : QString();
     }
 };
 
@@ -5277,6 +5365,278 @@ private slots:
         QCOMPARE(quitAsked.count(), 1);
         QCOMPARE(askedAgain.count(), 0);
         QCOMPARE(alerted.count(), 0);
+    }
+
+    // Picking a session still running in a pane goes to that pane, in its tab
+    // and with the keys, rather than resuming it in a second one.
+    void recallGoesToTheRunningPane() {
+        RecallRig r;
+        QVERIFY(r.w.ready());
+        const QString first = r.w.pane(0), second = r.newTab();
+        QVERIFY(!second.isEmpty());
+        const QString split = r.w.eval("(() => { const id = win.newPaneId();"
+                                       " grids.itemAt(0).splitPane(grids.itemAt(0).activePane, 'row', id, '/tmp', [], true, {});"
+                                       " return id })()").toString();
+        QVERIFY(QTest::qWaitFor([&] { return r.w.pane(0) == split && r.w.running(0); }, 15000));
+        QVERIFY(r.report(first, r.home.log("alpha")));
+        // By its real path; Session Recall lists it through the link.
+        QVERIFY(r.home.log("beta") != r.home.realLog("beta"));
+        QVERIFY(r.report(second, r.home.realLog("beta")));
+
+        r.w.eval("win.selectTab(1)");
+        r.pick("alpha", "1-pick-alpha");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.current(), 0);
+        QCOMPARE(r.w.pane(0), first);
+        QVERIFY(r.w.typingReachesVisiblePane());
+        r.w.shot("2-alpha-pane");
+        r.pick("beta");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.current(), 1);
+        QVERIFY(r.w.typingReachesVisiblePane());
+        QCOMPARE(r.home.started(), QStringList());
+    }
+
+    // Going to a pane in another tab gives it the keys, also when the split's
+    // other half was the last one used there. Switching to the tab doesn't
+    // change which half that is.
+    void goingToAPaneInAnotherTabsSplitFocusesIt() {
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        const QString left = rig.pane(0);
+        const QString right = rig.eval("(() => { const id = win.newPaneId();"
+                                       " grids.itemAt(0).splitPane(grids.itemAt(0).activePane, 'row', id, '/tmp', [], true, {});"
+                                       " return id })()").toString();
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pane(0) == right && rig.running(0), 15000);
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.tabs() == 2 && rig.running(1), 15000);
+        QTRY_COMPARE(rig.current(), 1);
+
+        rig.clickTab(0);
+        QTRY_COMPARE(rig.current(), 0);
+        QVERIFY(rig.typingReachesVisiblePane());
+        QCOMPARE(rig.pane(0), right);
+
+        rig.clickTab(1);
+        QTRY_COMPARE(rig.current(), 1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        rig.eval(QString("win.focusPaneAnywhere('%1')").arg(left));
+        QCOMPARE(rig.current(), 0);
+        QVERIFY(rig.typingReachesVisiblePane());
+        QCOMPARE(rig.pane(0), left);
+
+        // Now the left half is the one last used.
+        rig.clickTab(1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        rig.clickTab(0);
+        QVERIFY(rig.typingReachesVisiblePane());
+        QCOMPARE(rig.pane(0), left);
+    }
+
+    // No pane has it, two do, or its agent has ended or moved on: resumed in a
+    // new tab, as before.
+    void recallResumesWhatIsNotRunningInOnePlace_data() {
+        QTest::addColumn<QString>("why");
+        for (const char* why : {"none", "two", "command ended", "process ended", "another session", "unnamed session", "closed"})
+            QTest::newRow(why) << QString(why);
+    }
+    void recallResumesWhatIsNotRunningInOnePlace() {
+        QFETCH(QString, why);
+        RecallRig r;
+        QVERIFY(r.w.ready());
+        const QString first = r.w.pane(0), second = r.newTab();
+        QVERIFY(!second.isEmpty());
+        if (why != "none") {
+            QVERIFY(r.report(second, r.home.log("alpha")));
+            QCOMPARE(r.w.automation.paneRunningSession(r.home.log("alpha")), second);
+        }
+        auto* view = r.w.eval("grids.itemAt(1).activeView").value<TerminalView*>();
+        QVERIFY(view);
+        if (why == "two") QVERIFY(r.report(first, r.home.realLog("alpha")));
+        if (why == "command ended") emit view->commandCompleted("codex", 0, 1, true);
+        if (why == "process ended") {
+            ::kill(pid_t(view->processId()), SIGKILL);
+            QTRY_VERIFY(!view->running());
+            QVERIFY(r.w.automation.pane(second));
+        }
+        if (why == "another session") QVERIFY(r.report(second, r.home.log("beta")));
+        if (why == "unnamed session") QVERIFY(r.report(second, {}));
+        if (why == "closed") {
+            r.w.eval("config.setBool('behavior', 'confirm_close', false)");
+            r.w.eval("win.closeTab(1)");
+            QTRY_VERIFY(!r.w.automation.pane(second));
+            QCOMPARE(r.w.tabs(), 1);
+        }
+        r.pick("alpha");
+        // In a new tab, at the end. (An ended pane closes at any key.)
+        QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"resume alpha"}, 15000);
+        QCOMPARE(r.w.current(), r.w.tabs() - 1);
+        const QString shown = r.w.pane(r.w.current());
+        QVERIFY(shown != first && shown != second);
+    }
+
+    // Back at the prompt of a shell with no integration, nothing says the
+    // agent ended; the pane doesn't count all the same.
+    void recallSkipsAPaneAtItsPrompt() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        RecallHome home;
+        Automation automation;
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setPaneId("pane-shell");
+        view.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+        view.setProperty("shellArgs", QStringList{"--norc", "--noprofile"});
+        view.setProperty("shellIntegration", false);
+        view.setWorkingDirectory(home.dir.path());
+        automation.registerPane(&view);
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.running(), 15000);
+        automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", "pane-shell"}, {"logPath", home.log("alpha")},
+                                          {"agent", "codex"}, {"telemetry", QJsonObject()}});
+        view.sendText("cat\n");
+        QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(home.log("alpha")), QString("pane-shell"), 15000);
+        view.sendText("\x04");
+        QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(home.log("alpha")), QString(), 15000);
+        QCOMPARE(automation.paneRunningSession({}), QString());
+    }
+
+    // Cortland restarts: cortlandd gives back each pane's log and replays its
+    // output. A command that finished before the agent started, seen again
+    // there, doesn't end the agent's session. One that finishes live does, and
+    // cortlandd is told; that window's own replay isn't news to it.
+    void recallFindsARunningPaneAfterARestart() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        RecallHome home;
+        const QString pane = "pane-restart", log = home.log("alpha");
+        const auto open = [&](TestTerminalView& view, const QString& sid) {
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setPaneId(pane);
+            view.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            view.setProperty("shellArgs", QStringList{"--norc", "--noprofile"});
+            view.setProperty("shellIntegration", false);
+            view.setWorkingDirectory("/tmp");
+            view.setDaemonSessionId(sid);
+        };
+        // What cortlandd knows: a report sets the log, and command_finished clears it.
+        QString kept, sid;
+        const auto snapshot = [&] {
+            QJsonObject s{{"paneId", pane}, {"state", "working"}};
+            if (!kept.isEmpty()) s["logPath"] = kept;
+            return QJsonObject{{"sessions", QJsonObject{{sid, s}}}};
+        };
+        QStringList told;
+        const auto listen = [&](Automation& a) {
+            connect(&a, &Automation::shellCommandFinished, this, [&](const QString& session) { told << session; kept.clear(); });
+        };
+        {
+            Automation automation;
+            listen(automation);
+            TestTerminalView view;
+            open(view, {});
+            automation.registerPane(&view);
+            QSignalSpy finished(&view, &TerminalView::commandCompleted);
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.running() && !view.daemonSessionId().isEmpty(), 15000);
+            sid = view.daemonSessionId();
+            // As the shell integration marks a command, then an "agent".
+            view.sendText("printf '\\033]133;C;bHM=\\033\\\\out\\033]133;D;0\\033\\\\'; echo agent-$((1+1)); cat\n");
+            QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("agent-2"), 15000);
+            QCOMPARE(finished.count(), 1);
+            QCOMPARE(told, QStringList{sid});
+            kept = log;
+            automation.applyDaemonSnapshot(snapshot());
+            QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), pane, 15000);
+        }
+        told.clear();
+        {
+            Automation automation;
+            listen(automation);
+            automation.applyDaemonSnapshot(snapshot());
+            TestTerminalView view;
+            open(view, sid);
+            automation.registerPane(&view);
+            QSignalSpy finished(&view, &TerminalView::commandCompleted);
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("agent-2"), 15000);
+            QCOMPARE(finished.count(), 1);  // its command record is rebuilt all the same
+            QCOMPARE(finished[0][0].toString(), QStringLiteral("ls"));
+            QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), pane, 15000);
+            QCOMPARE(told, QStringList());
+
+            // The agent ends; something else runs there, which has no session.
+            view.sendText("\x04");
+            QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), QString(), 15000);
+            view.sendText("printf '\\033]133;D;0\\033\\\\'; echo other-$((1+1)); cat\n");
+            QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("other-2") && view.isBusySession(), 15000);
+            QCOMPARE(told, QStringList{sid});
+            QCOMPARE(automation.paneRunningSession(log), QString());
+        }
+        {
+            Automation automation;
+            automation.applyDaemonSnapshot(snapshot());
+            TestTerminalView view;
+            open(view, sid);
+            automation.registerPane(&view);
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("other-2") && view.isBusySession(), 15000);
+            QCOMPARE(automation.paneRunningSession(log), QString());
+            view.closeSession();
+        }
+    }
+
+    // One running with no pane opens in the agent view, as its inbox row does,
+    // and stays the one place it runs while it shows there.
+    void recallOpensAHeadlessWorkerInTheAgentView() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        RecallRig r;
+        QVERIFY(r.w.ready());
+        DaemonPty worker;
+        QVERIFY(worker.start("/bin/sh", {"-c", "exec cat"}, "/tmp", {}, 80, 24, 0, 0));
+        QTRY_VERIFY(!worker.sessionId().isEmpty());
+        const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QJsonObject meta{{"paneId", pane}, {"headless", true}, {"cwd", "/tmp"}, {"name", "worker"},
+                               {"argv", QJsonArray{"codex"}}};
+        r.w.automation.applyDaemonSnapshot(
+            {{"sessions", QJsonObject{{worker.sessionId(), QJsonObject{{"paneId", pane}, {"state", "working"},
+                                                                       {"headless", true}, {"meta", meta},
+                                                                       {"logPath", r.home.realLog("alpha")}}}}}});
+        // Another pane's report leaves the worker's log known.
+        QVERIFY(r.report(r.w.pane(0), r.home.log("beta")));
+        QCOMPARE(r.w.automation.paneRunningSession(r.home.log("alpha")), pane);
+
+        r.pick("alpha");
+        QTRY_COMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.automation.agentViewPane(), pane);
+        QCOMPARE(r.w.pane(1), pane);
+        QCOMPARE(r.w.current(), 1);
+        QVERIFY(r.w.automation.isHeadless(pane));
+        QVERIFY(r.w.typingReachesVisiblePane());
+        r.w.shot("3-agent-view");
+        r.pick("alpha");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.current(), 1);
+        QCOMPARE(r.home.started(), QStringList());
+
+        // Ended: it no longer counts, though its row is still listed.
+        r.w.eval("win.closeAgentView()");
+        r.w.automation.applyDaemonStateEvent({{"kind", "session_exited"}, {"sessionId", worker.sessionId()}, {"paneId", pane}});
+        QVERIFY(r.w.automation.isHeadless(pane));
+        QCOMPARE(r.w.automation.paneRunningSession(r.home.log("alpha")), QString());
+        r.pick("alpha");
+        QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"resume alpha"}, 15000);
     }
 
     // Save, the default, saves a pane's file and closes it. Cancel and OK are

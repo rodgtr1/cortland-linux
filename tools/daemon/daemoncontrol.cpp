@@ -933,7 +933,9 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         const QString sid = obj.value(QStringLiteral("sessionId")).toString();
         const QString pid = obj.value(QStringLiteral("paneId")).toString();
         DaemonSession* s = !sid.isEmpty() ? m_sessions.value(sid, nullptr) : findSessionByPaneId(pid);
-        if (s && s->agent) s->agent->commandFinished();
+        // The agent session it was in is over. Its status is left to the hooks
+        // and heuristic_state: waits, checks and the queue follow that.
+        if (s) s->logPath.clear();
         return;
     }
 

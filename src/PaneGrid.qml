@@ -361,7 +361,7 @@ Item {
                  title: customTitle, sessions: sessions }
     }
 
-    onCurrentChanged: if (current) Qt.callLater(focusPane, activePane)
+    onCurrentChanged: if (current) Qt.callLater(focusActivePane)
     onTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
     onCustomTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
     onTabIdChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)

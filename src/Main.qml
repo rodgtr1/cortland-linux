@@ -2727,6 +2727,12 @@ ApplicationWindow {
         grids.itemAt(i).focusPane(paneId)
     }
 
+    // The pane, or the agent view for a worker with no pane.
+    function showAgent(paneId) {
+        if (gridIndexFor(paneId) >= 0) focusPaneAnywhere(paneId)
+        else if (paneId.length > 0) showAgentView(paneId)
+    }
+
     // Whether `directory` is in the worktree at `path`, and not in another kept
     // inside its folder (Claude Code's are in .claude/worktrees).
     function isInWorktree(directory, path) {
@@ -2809,6 +2815,7 @@ ApplicationWindow {
     Connections {
         target: recall
         function onResumeRequested(cwd, argv, title) { win.openWorkerTab(cwd, argv, title) }
+        function onShowRequested(paneId) { win.showAgent(paneId) }
     }
 
     Connections {
@@ -2871,8 +2878,7 @@ ApplicationWindow {
         // cortland-ctl attention, from the bar widget or a global keybinding.
         function onAttentionRequested(paneId, approvals) {
             desktop.raise(win)
-            if (win.gridIndexFor(paneId) >= 0) win.focusPaneAnywhere(paneId)
-            else if (paneId.length > 0) win.showAgentView(paneId)  // a worker with no pane
+            win.showAgent(paneId)
             if (approvals) win.showPanel("agents")
         }
         // Cortland closing a pane. With its tab (a queue item's run ending,

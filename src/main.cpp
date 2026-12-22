@@ -769,6 +769,10 @@ int main(int argc, char* argv[]) {
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")},
                                             {QStringLiteral("paneId"), automation.property("currentPaneId").toString()}});
         });
+        QObject::connect(&automation, &Automation::shellCommandFinished, &daemonControl, [&](const QString& sessionId) {
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("command_finished")},
+                                            {QStringLiteral("sessionId"), sessionId}});
+        });
         QObject::connect(&automation, &Automation::paneRegistered, &daemonControl, [&](TerminalView* view) {
             auto pushMeta = [&daemonControl, view] {
                 if (!view || view->daemonSessionId().isEmpty()) return;
@@ -909,6 +913,7 @@ int main(int argc, char* argv[]) {
     HandoffCoordinator handoffs(&automation);
     // CORTLAND_RECALL_HOME points Session Recall at another home's logs (tests).
     SessionRecallModel recall(qEnvironmentVariable("CORTLAND_RECALL_HOME"));
+    recall.setRunningPane([&automation](const QString& logPath) { return automation.paneRunningSession(logPath); });
     auto applyHandoff = [&] { handoffs.setConfiguredPrompt(config.value("handoff", "prompt").toString()); };
     QObject::connect(&config, &Config::changed, &handoffs, applyHandoff);
     applyHandoff();

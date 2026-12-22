@@ -31,6 +31,7 @@ HEADERS += \
     ../src/links.h \
     ../src/sessionrecall.h \
     ../src/sessionrecall_p.h \
+    ../src/sessionrecallmodel.h \
     ../src/terminalview.h \
     ../src/multiwindow.h \
     ../src/sizeclaim.h \
@@ -116,6 +117,7 @@ SOURCES += \
     ../src/sessionrecall.cpp \
     ../src/sessionrecall_scan.cpp \
     ../src/sessionrecall_search.cpp \
+    ../src/sessionrecallmodel.cpp \
     ../src/terminalview.cpp \
     ../src/multiwindow.cpp \
     ../tools/telemetrycore.cpp \

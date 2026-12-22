@@ -107,10 +107,10 @@ and building from source.
 - **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
   Antigravity sessions, most recently used first. Each shows the last thing
   you asked; arrow through them to read their last few exchanges beside the
-  list, and resume one in the right directory. A session is listed under the
-  agent's own title; one without (Codex never writes one) gets a short title
-  from your local Ollama if it is installed, and otherwise shows its first
-  prompt.
+  list, and resume one in the right directory, or go to it where it's still
+  running. A session is listed under the agent's own title; one without (Codex
+  never writes one) gets a short title from your local Ollama if it is
+  installed, and otherwise shows its first prompt.
 
 `Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
 `Ctrl+Shift` here, since Hyprland owns Super; plain `Ctrl` keys go to the
