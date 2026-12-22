@@ -532,6 +532,33 @@ private slots:
         QCOMPARE(p.daemon.count("queue_stack_pr"), 1);
     }
 
+    // It offers the same fix, and the way to its agent while that's open.
+    void theDrawerOffersTheFixToo() {
+        Panel p;
+        p.open(1300);
+        p.view->setProperty("selected", "qlos1");
+        QTRY_VERIFY(p.view->property("drawerOpen").toBool());
+        p.settle();
+        QJsonObject v{{"unit", "sone1"}, {"kind", "stack"}, {"title", "x"}, {"status", "not_published"}, {"next_action", "open_pr"},
+                      {"candidate", QJsonObject{{"state", "conflict"}, {"headline", "Conflict with main · 1 file"},
+                                                {"action", "start_fix"}, {"label", kFix}}}};
+        auto show = [&] { p.view->setProperty("detail", QVariantMap{{"id", "qlos1"}, {"integration", v.toVariantMap()}}); };
+        show();
+        QTRY_COMPARE(p.text("queueDrawerNext"), kFix);
+        QVERIFY(!p.find("queueMergeAction:sone1", p.find("queueDrawer"))->isVisible());  // one button, not two
+        p.tap("queueDrawerNext");
+        QTRY_COMPARE(p.daemon.count("queue_start_fix", "sone1"), 1);
+        p.daemon.ok(0, {{"existing", false}, {"worktree", "/r/wt"}, {"argv", QJsonArray{"claude", "Fix it"}}});
+        QTRY_COMPARE(p.agents.size(), 1);
+        p.settle();
+        v["fix_pane"] = "p2";
+        show();
+        QTRY_COMPARE(p.text("queueDrawerNext"), QString("Go to agent"));
+        p.tap("queueDrawerNext");
+        QTRY_COMPARE(p.wentTo, QStringList{"p2"});
+        QCOMPARE(p.daemon.count("queue_start_fix"), 1);
+    }
+
     // No answer in time, and cortlandd is at it still: nothing is sent
     // again, the card says it's being opened, then shows the PR.
     void prTimeoutWhileStillAtWork() {
@@ -861,6 +888,8 @@ private slots:
             QVERIFY(line->property("text").toString().contains(f.trial.files[i].toObject()["path"].toString()));
         }
         QVERIFY(!p.find("queueMergeAction:sone1", drawer)->isVisible());  // read only: no fix from here
+        QVERIFY(p.find("queueNextHeadline:sone1", drawer)->isVisible());
+        QVERIFY(!p.find("queueMergeHeadline:sone1", drawer)->isVisible());  // the same words, said once
         p.shot(QString("conflict-drawer-%1").arg(width));
         QMetaObject::invokeMethod(p.view, "closeDrawer");
         QTest::qWait(350);

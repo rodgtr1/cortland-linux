@@ -213,6 +213,8 @@ Column {
         Text {
             objectName: "queueMergeHeadline:" + box.unit
             width: parent.width
+            // The headline above can be this one: said once.
+            visible: text.length > 0 && text !== box.n.headline
             text: merge.m.headline || ""
             color: box.qv.toneOf(merge.m.tone)
             wrapMode: Text.WordWrap
