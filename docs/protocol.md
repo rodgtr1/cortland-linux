@@ -2207,9 +2207,10 @@ task, never the worker's list:
 ```
 
 `outcome` is `failed` (a part failed), `pending` (one still runs), `verified`
-(every part verified and no checklist item `missing`; with `coverage`
-`unknown`, nothing says the parts are all that was asked), else
-`needs_a_look`. Each part has the requirement it answers (`asked`), its
+(every part verified, `coverage` `known` and no checklist item `missing`),
+else `needs_a_look`. With `coverage` `unknown` nothing says the parts are all
+that was asked, so every part verified still gives `needs_a_look`, as the card
+says only "Works as far as shown.". Each part has the requirement it answers (`asked`), its
 source (`agent`: the worker's word; `cortland`: what Cortland ran), its
 outcome (`proof::evidenceName`), and for what Cortland ran its `state`,
 `status`, `exit_code`, `duration_ms`, `error` (why it failed or didn't run),

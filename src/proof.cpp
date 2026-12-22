@@ -1460,10 +1460,12 @@ QJsonObject results(const Proof& p) {
         o[QStringLiteral("assertions")] = checks;
         parts << o;
     }
+    // With no checklist nothing says the parts are everything asked, so all
+    // of them verified is still only "as far as shown": needs_a_look.
     const QString outcome = anyFailed                    ? QStringLiteral("failed")
                             : anyPending                 ? QStringLiteral("pending")
-                            : allVerified && missing == 0 ? QStringLiteral("verified")
-                                                         : QStringLiteral("needs_a_look");
+                            : allVerified && missing == 0 && !p.asked.isEmpty() ? QStringLiteral("verified")
+                                                                                : QStringLiteral("needs_a_look");
     QJsonObject out{{QStringLiteral("summary"), p.summary},
                     {QStringLiteral("outcome"), outcome},
                     {QStringLiteral("counts"), counts},
