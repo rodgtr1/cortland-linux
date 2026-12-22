@@ -105,11 +105,13 @@ void DaemonServer::queueWatch(const QString& root) {
     for (const QString& p : want)
         if (!have.contains(p)) add << p;
     if (!add.isEmpty()) m_queueWatcher->addPaths(add);
+    queueFixWatchNext(root);  // it stops while the queue is off
     queueRestoreRunner(root);
     if (!run.reviewsRecovered) {
         run.reviewsRecovered = true;
         QTimer::singleShot(0, this, [this, root] {
             queueRecoverReviews(root);
+            queueWatchFixes(root);
             // Its runner was on before a restart: once what was under way is
             // recovered, ready items go on.
             queueTick(root);

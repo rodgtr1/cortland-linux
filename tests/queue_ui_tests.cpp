@@ -751,6 +751,49 @@ private slots:
     // files, and Fix conflicts is the one button in Open PR's place. Which
     // files is the drawer's (and the tooltip's) at any width. One request a
     // click, and what came of it is said.
+    // Commits of a fix you started: the card says how many, and Update PR
+    // sends the tip it showed. Accepted, the drawer says they weren't reviewed.
+    void fixCommitsOfferUpdatePr_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1300;
+        QTest::newRow("sidebar") << 360;
+    }
+    void fixCommitsOfferUpdatePr() {
+        QFETCH(int, width);
+        const QString a(40, 'a'), tip(40, 'b');
+        Panel p;
+        p.open(width);
+        QJsonObject v = published();
+        v["status"] = "fix_commits";
+        v["next_action"] = "push_to_pr";
+        v["accepted"] = QJsonObject{{"commit", a}};
+        v["fix"] = QJsonObject{{"tip", tip}, {"commits", 1}, {"text", queue::fixCommitsText(1)}};
+        p.daemon.integ["sone1"] = v;
+        p.daemon.changed();
+        QTRY_COMPARE(p.text("queueNextHeadline:sone1"), QString("1 new commit from your fix"));
+        p.settle();
+        QCOMPARE(p.text("queueStackPr:sone1"), QString("Update PR"));
+        p.shot(QString("fix-commits-card-%1").arg(width));
+        p.tap("queueStackPr:sone1");
+        QTRY_COMPARE(p.daemon.count("queue_stack_pr", "sone1"), 1);
+        QCOMPARE(p.daemon.asked.last()["expect_commit"].toString(), tip);
+
+        p.daemon.integ["sone1"] = published();
+        p.daemon.extra["qone1"] = QJsonObject{
+            {"accepted_commit", tip}, {"accepted_by", "you"}, {"reviewed_commit", a},
+            {"reviews", QJsonArray{QJsonObject{{"round", 1}, {"verdict", "accept"}, {"label", "accept"}, {"text", "Reads well."},
+                                               {"by", "agent"}, {"action", "accepted"}, {"at", "2026-12-21T10:00:00Z"}},
+                                   QJsonObject{{"verdict", ""}, {"label", "not reviewed"}, {"text", queue::fixHistoryText(1, a, tip)},
+                                               {"by", "you"}, {"action", "fix_accepted"}, {"at", "2026-12-21T11:00:00Z"}}}}};
+        p.daemon.ok(0, {{"url", "https://example.invalid/pull/9"}, {"accepted_commit", tip}});
+        p.settle();
+        QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
+        QTRY_VERIFY(p.shown("queueDrawerNotReviewed"));
+        QTest::qWait(350);
+        QCOMPARE(p.find("queueDrawerNotReviewed")->property("value").toString(), QString("commits after aaaaaaa, from a fix you accepted"));
+        p.shot(QString("fix-accepted-drawer-%1").arg(width));
+    }
+
     void conflictOffersOneFix_data() {
         QTest::addColumn<int>("width");
         QTest::newRow("pane") << 1300;

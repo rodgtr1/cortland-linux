@@ -507,7 +507,8 @@ what a card says without one (an older cortlandd).
 
 **What a PR publishes.** An accept records the commit the branch had then
 (`accepted_commit:` on the item: the reviewed commit when the agent
-accepts), and only a retry clears it. Open PR and Push to PR publish that
+accepts), and only a retry clears it, or you accepting a fix's commits on
+top of it ("Start a fix" below). Open PR and Push to PR publish that
 commit, the card's newest accepted phase or fix, never the branch as it is
 later. Before anything is pushed they check, in this repository, that the
 branch still points at exactly that commit (commits added under the same
@@ -588,6 +589,39 @@ branch: their commits are never built over or replaced. Nothing is pushed:
 the repair is reviewed and accepted like any fix, and then Push to PR
 updates the PR. It's yours, not an agent's, to click, and Cortland never
 starts one by itself.
+
+**Start a fix** (`queue_start_fix`; no button for it yet) is for fixing a PR
+together with an agent, on the PR's own branch, with no fix item and no
+second review. It looks for a conflict first, as Fix conflicts does (GitHub
+runs no checks on a PR with one), then for failed checks, as Repair PR does.
+It answers with a worktree on the branch at the accepted commit (the one the
+branch is checked out in, else a new one), the `[queue] worker` command to
+run there, and its brief: what's wrong, to find the cause and say it before
+changing code, to commit on the branch, and not to push. It's refused while
+any worktree on the branch has uncommitted changes, and says which. While
+the fix's agent is open, it answers with that pane instead.
+
+cortlandd then watches the branch (a look at its ref every 2 seconds, without
+git), until the card is gone or the item is retried. Commits on top of the
+accepted one make the card say `1 new commit from your fix`, and its button,
+**Update PR** (**Open PR** with no PR yet), pushes the commit shown and then
+records it as accepted, by you. If the push fails, the old commit stays
+accepted. It's refused, with nothing pushed or accepted, when:
+
+- the branch moved since the card showed it;
+- the accepted commit isn't in it any more (it was rewritten);
+- a worktree on the branch has uncommitted changes;
+- origin's branch has commits the fix doesn't have;
+- it still conflicts with the branch the PR goes onto.
+
+Only you can start a fix or accept its commits: the fix's own pane counts as
+an agent's, whatever runs in it. Nobody reviewed those commits, and the
+record says so: the item keeps the commit accepted before them
+(`reviewed_commit:`), its history gets "1 commit from a fix you accepted, not
+reviewed: <from> to <to>.", its details have a "Not reviewed" line, and the
+PR's description says which commits they are (set when the PR is opened;
+Update PR doesn't rewrite it). An item that would start from the branch waits
+until the fix's commits are accepted.
 
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
@@ -835,6 +869,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 |---|---|---|
 | `open_pr` | **Open PR** | accepted, no PR yet |
 | `push_to_pr` | **Push to PR** | the recorded PR is open and lacks later accepts |
+| `open_pr` or `push_to_pr`, with status `fix_commits` | **Open PR** or **Update PR**, which accepts them too | a fix you started has new commits ("Start a fix" above) |
 | `push_to_pr` with `external_push` | **Preview update**, then **Push to PR** / Cancel | someone else pushed to the PR's branch (it's in the accepted commit) |
 | any of the three above, with the merge in conflict | **Fix conflicts** | the accepted work conflicts with the branch its PR goes onto ("Before a PR is pushed" above) |
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
@@ -1516,6 +1551,7 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
   `reason`, `finished`, `worktree_note`, `accepted_by` (you or agent) and
   `accepted_commit` (the commit accepted; a retry clears it),
+  `fix_started` and `reviewed_commit` ("Start a fix"; a retry clears them),
   and the review's fields (The reviewer). `queue show` and `queue list`
   add "behind main by N" from git.
 

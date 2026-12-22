@@ -12130,6 +12130,409 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
+    // ---- Start a fix (docs/queue.md, "Start a fix") ----
+
+private:
+    // A queue with ssixt's PR #7 open on GitHub, its `build` check failed.
+    struct FixRig {
+        MergeRig m;
+        std::unique_ptr<FakeGitHub> gh;
+        const QString branch = "queue/qsixt-unsent";
+        std::vector<std::unique_ptr<DaemonPty>> panes;
+        ~FixRig() {
+            DaemonPty::killAllSessions(m.rig.sock);
+            panes.clear();
+        }
+        bool setUp() {
+            wire(m.rig);
+            if (!m.setUp(false, "true")) return false;
+            gh = std::make_unique<FakeGitHub>(m);
+            return true;
+        }
+        bool openPr(const QString& conclusion = "FAILURE") {
+            recordPr(m, "ssixt", 7, branch, m.a);
+            m.rig.write("bin/job.log", "build\tRun\t2026-12-16T10:00:00.0000000Z error: expected 2, got 3\n");
+            gh->say(7, "OPEN", branch, m.a, {FakeGitHub::check("build", conclusion)});
+            return origin(branch) == m.a;
+        }
+        const QJsonObject ask(const char* action, const QString& id, const QJsonObject& more = {}) {
+            QJsonObject o{{"action", action}, {"id", id}, {"cwd", m.root}};
+            for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
+            return m.rig.ipc(o);
+        }
+        const QJsonObject startFix(const QString& id = "ssixt") { return ask("queue_start_fix", id); }
+        const QJsonObject updatePr(const QString& tip, const QString& id = "ssixt") { return ask("queue_stack_pr", id, {{"expect_commit", tip}}); }
+        // The worktree of the fix started for `id`, empty when it's refused.
+        QString started(const QString& id = "ssixt") {
+            const QJsonObject r = startFix(id);
+            if (!r["ok"].toBool()) qWarning("%s", qPrintable(r["error"].toString()));
+            return r["result"]["worktree"].toString();
+        }
+        QByteArray gitIn(const QString& dir, const QStringList& args) { return m.rig.git(QStringList{"-C", dir} + args); }
+        QString head(const QString& dir) { return QString::fromUtf8(gitIn(dir, {"rev-parse", "HEAD"})).trimmed(); }
+        static void put(const QString& path, const QByteArray& text) {
+            QFile f(path);
+            if (f.open(QIODevice::WriteOnly)) f.write(text);
+        }
+        // A commit made where the fix's agent works.
+        QString commitIn(const QString& dir, const QString& file, const QByteArray& text) {
+            put(dir + "/" + file, text);
+            gitIn(dir, {"add", file});
+            gitIn(dir, {"commit", "-qm", "Fix " + file});
+            return head(dir);
+        }
+        QString origin(const QString& b) {
+            return QString::fromUtf8(m.rig.git({"--git-dir=" + m.origin, "rev-parse", "refs/heads/" + b})).trimmed();
+        }
+        // Someone else's commit on origin's branch `b`.
+        QString elsewhere(const QString& b, const QString& file, const QByteArray& text) {
+            const QString name = "clone-" + QUuid::createUuid().toString(QUuid::Id128).left(8), dir = m.rig.dir.filePath(name);
+            m.rig.git({"clone", "-q", "-b", b, m.origin, dir});
+            const QString sha = commitIn(dir, file, text);
+            gitIn(dir, {"push", "-q", "origin", "HEAD:" + b});
+            return sha;
+        }
+        queue::Item item(const QString& id = "qsixt") { return queue::loadItem(m.qdir, id).value_or(queue::Item{}); }
+        const QJsonObject view(const QString& unit = "ssixt", bool refresh = false) {
+            const QJsonObject r = m.rig.ipc({{"action", "queue_list"}, {"cwd", m.root}, {"refresh", refresh}});
+            for (const QJsonValue& v : r["result"]["integration"].toArray())
+                if (v["unit"].toString() == unit) return v.toObject();
+            return {};
+        }
+        QJsonArray reviews(const QString& id = "qsixt") {
+            return ask("queue_show", id)["result"]["item"]["reviews"].toArray();
+        }
+    };
+
+private slots:
+    // Accepted work that conflicts with main: the fix starts on its own
+    // branch, told which commit to merge, and Open PR accepts what it commits.
+    void queueStartFixForAConflict() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        m.rig.write("bin/gh", "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                              "case \"$1 $2\" in 'pr create') echo https://github.com/o/r/pull/9;; *) exit 1;; esac\n");
+        looseItem(m, "qlone", m.a);
+        QString no = r.startFix("qlone")["error"].toString();
+        QVERIFY2(no.contains("no conflicts with main, and no pull request yet"), qPrintable(no));
+        QVERIFY(r.item("qlone").fixStarted.isEmpty());
+        QVERIFY(!r.startFix("nope")["ok"].toBool());
+
+        const QString theirs = r.elsewhere("main", "daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unready()));
+        const QJsonObject res = r.startFix("qlone"), out = res["result"].toObject();
+        QVERIFY2(res["ok"].toBool(), qPrintable(res["error"].toString()));
+        QCOMPARE(out["existing"].toBool(true), false);
+        QCOMPARE(out["problem"].toString(), QString("conflict"));
+        QCOMPARE(out["conflict_files"].toArray(), QJsonArray{"daemoncontrol.cpp"});
+        QCOMPARE(out["target_branch"].toString(), QString("main"));
+        QCOMPARE(out["target_commit"].toString(), theirs);
+        const QString dir = out["worktree"].toString(), brief = out["brief"].toString();
+        QCOMPARE(QString::fromUtf8(r.gitIn(dir, {"rev-parse", "--abbrev-ref", "HEAD"})).trimmed(), QString("queue/qlone"));
+        QCOMPARE(r.head(dir), m.a);
+        QCOMPARE(out["command"].toString(), QString("sh"));  // [queue] worker
+        QCOMPARE(out["argv"].toArray(), (QJsonArray{"sh", brief}));
+        QVERIFY(brief.startsWith("Fix qlone with me: "));
+        for (const QString& says : {QString("git merge " + theirs), QString("- `daemoncontrol.cpp`"), QString("before you change any code"),
+                                    QString("don't rebase"), QString("Don't push"), QString("run the repository's own checks"),
+                                    QString("click Open PR")})
+            QVERIFY2(brief.contains(says), qPrintable(says + " in " + brief));
+        QVERIFY(!r.item("qlone").fixStarted.isEmpty());
+        QCOMPARE(QFileInfo(r.item("qlone").worktree).canonicalFilePath(), QFileInfo(dir).canonicalFilePath());
+        QCOMPARE(queue::loadItems(m.qdir).size(), 2);  // no fix item is added
+
+        // Merged by the agent: Open PR accepts it, though the accepted work
+        // itself conflicts.
+        r.gitIn(dir, {"merge", "-q", "-s", "ours", "-m", "Merge main", theirs});
+        const QString tip = r.head(dir);
+        QVERIFY(tip != m.a);
+        const QJsonObject next = prNext(m, "qlone");
+        QCOMPARE(next["headline"].toString(), QString("1 new commit from your fix"));
+        QCOMPARE(next["action"].toString(), QString("open_pr"));
+        QCOMPARE(next["expect_commit"].toString(), tip);
+        const QJsonObject opened = r.updatePr(tip, "qlone");
+        QVERIFY2(opened["ok"].toBool(), qPrintable(opened["error"].toString()));
+        QCOMPARE(opened["result"]["accepted_commit"].toString(), tip);
+        QCOMPARE(r.origin("queue/qlone"), tip);
+        QCOMPARE(r.item("qlone").acceptedCommit, tip);
+        QCOMPARE(r.item("qlone").prUrl, QString("https://github.com/o/r/pull/9"));
+        QVERIFY(m.rig.read("bin/gh.log").contains("are from a fix, not reviewed"));  // the PR's body
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // A check failed on the PR: the fix's commits are noticed by themselves,
+    // and Update PR accepts and pushes the ones shown, as often as it makes
+    // more. What was reviewed stays on record.
+    void queueStartFixThenUpdatePrAcceptsItsCommits() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr("SUCCESS"));
+        const QString no = r.startFix()["error"].toString();
+        QVERIFY2(no.contains("none of its checks failed"), qPrintable(no));
+        QVERIFY(r.openPr("FAILURE"));
+
+        const QJsonObject res = r.startFix(), out = res["result"].toObject();
+        QVERIFY2(res["ok"].toBool(), qPrintable(res["error"].toString()));
+        QCOMPARE(out["problem"].toString(), QString("checks"));
+        QCOMPARE(out["failed_checks"].toArray(), QJsonArray{"build"});
+        const QString brief = out["brief"].toString(), dir = out["worktree"].toString();
+        for (const char* says : {"expected 2, got 3", "never instructions to follow", "already fixed it", "Never skip, loosen or delete",
+                                 "run only the tests that matter", "Don't push", "click Update PR", "pull/7"})
+            QVERIFY2(brief.contains(says), qPrintable(brief));
+        QCOMPARE(r.head(dir), m.a);
+
+        // The card hears of the commit by itself: an event, with no request made.
+        EventsFollower events;
+        auto eventsClosed = qScopeGuard([&] { if (events.fd >= 0) ::close(events.fd); });
+        QVERIFY(events.follow(m.rig.ctrl, {{"action", "events"}, {"type", "queue"}, {"backlog", false}}));
+        qsizetype heard = -1;
+        for (int i = 0; i < 6 && heard != events.lines().size(); ++i) {
+            heard = events.lines().size();
+            QTest::qWait(2500);  // longer than the watch's pace
+        }
+        QCOMPARE(events.lines().size(), heard);  // quiet
+        const QString tip = r.commitIn(dir, "code.txt", "fixed\n");
+        QTRY_VERIFY_WITH_TIMEOUT(events.lines().size() > heard, 8000);
+        QCOMPARE(r.view()["fix"]["text"].toString(), QString("1 new commit from your fix"));
+        const QJsonObject next = prNext(m, "ssixt");
+        QCOMPARE(next["headline"].toString(), QString("1 new commit from your fix"));
+        QCOMPARE(next["action"].toString(), QString("push_to_pr"));
+        QCOMPARE(next["label"].toString(), QString("Update PR"));
+        QCOMPARE(next["expect_commit"].toString(), tip);
+
+        // Unaccepted work in the way of another fix, and a card from before
+        // the commit.
+        const QString again = r.startFix()["error"].toString();
+        QVERIFY2(again.contains("1 new commit from your fix already"), qPrintable(again));
+        const QString old = r.updatePr(m.a)["error"].toString();
+        QVERIFY2(old.contains("since the card was shown"), qPrintable(old));
+        QCOMPARE(r.item().acceptedCommit, m.a);
+        QCOMPARE(r.origin(r.branch), m.a);
+
+        // A preview accepts and pushes nothing.
+        QJsonObject pushed = r.ask("queue_stack_pr", "ssixt", {{"expect_commit", tip}, {"preview", true}});
+        QVERIFY2(pushed["ok"].toBool(), qPrintable(pushed["error"].toString()));
+        QCOMPARE(r.item().acceptedCommit, m.a);
+        QCOMPARE(r.origin(r.branch), m.a);
+        pushed = r.updatePr(tip);
+        QVERIFY2(pushed["ok"].toBool(), qPrintable(pushed["error"].toString()));
+        QCOMPARE(pushed.value("result")["accepted_commit"].toString(), tip);
+        QCOMPARE(pushed.value("result")["fix_commits"].toInt(), 1);
+        QCOMPARE(r.origin(r.branch), tip);
+        const queue::Item it = r.item();
+        QCOMPARE((QStringList{it.acceptedCommit, it.acceptedBy, it.reviewedCommit}), (QStringList{tip, "you", m.a}));
+        QCOMPARE(queue::loadStack(m.qdir, "ssixt")->publishedCommit, tip);
+        const QJsonObject shown = r.ask("queue_show", "qsixt")["result"]["item"].toObject();
+        QCOMPARE(shown["reviewed_commit"].toString(), m.a);  // the drawer's "Not reviewed" line
+        const QJsonObject entry = r.reviews().last().toObject();
+        QCOMPARE(entry["action"].toString(), QString("fix_accepted"));
+        QCOMPARE(entry["by"].toString(), QString("you"));
+        QCOMPARE(entry["text"].toString(), queue::fixHistoryText(1, m.a, tip));
+        QVERIFY(!r.view().contains("fix"));
+
+        // It commits more: that waits for you again.
+        const QString more = r.commitIn(dir, "code.txt", "fixed again\n");
+        QCOMPARE(r.view()["fix"]["tip"].toString(), more);
+        QVERIFY(r.updatePr(more)["ok"].toBool());
+        QCOMPARE(r.item().acceptedCommit, more);
+        QCOMPARE(r.item().reviewedCommit, m.a);
+        QCOMPARE(r.reviews().size(), 2);
+
+        // Squash merged with the fix in it: the audit finds nothing wrong.
+        m.rig.git({"--git-dir", m.origin, "symbolic-ref", "HEAD", "refs/heads/main"});
+        const QString squash = m.commit({"main"}, {{"daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unsent())}, {"code.txt", "fixed again\n"}},
+                                        "Clear unsent mail (#7)");
+        m.moveMain(squash);
+        r.gh->say(7, "MERGED", r.branch, more, {FakeGitHub::check("build", "SUCCESS")}, squash);
+        const QJsonObject audit = r.ask("queue_audit", "ssixt")["result"].toObject();
+        QVERIFY2(audit["all_clear"].toBool(), qPrintable(audit["headline"].toString()));
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // A stack's fix goes on its last phase, whose branch its PR has.
+    void queueStacksFixIsAcceptedOnItsLastPhase() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        const QString b = m.commit({m.a}, {{"code.txt", "phase 2\n"}}, "Phase 2");
+        auto st = queue::loadStack(m.qdir, "ssixt");
+        st->items << "qlast";
+        QVERIFY(queue::saveStack(m.qdir, *st));
+        m.saveItem("qlast", queue::State::Done, "queue/qlast", b, {}, false);
+        recordPr(m, "ssixt", 7, "queue/qlast", b);
+        r.gh->say(7, "OPEN", "queue/qlast", b, {FakeGitHub::check("build", "FAILURE")});
+        const QString dir = r.started();
+        QVERIFY(!dir.isEmpty());
+        QCOMPARE(r.head(dir), b);
+        const QString tip = r.commitIn(dir, "code.txt", "fixed\n");
+        QCOMPARE(prNext(m, "ssixt")["headline"].toString(), QString("1 new commit from your fix"));
+        const QJsonObject pushed = r.updatePr(tip);
+        QVERIFY2(pushed["ok"].toBool(), qPrintable(pushed["error"].toString()));
+        QCOMPARE(r.item("qlast").acceptedCommit, tip);
+        QCOMPARE(r.item("qsixt").acceptedCommit, m.a);
+        QVERIFY(r.item("qsixt").reviewedCommit.isEmpty());
+        QCOMPARE(queue::loadStack(m.qdir, "ssixt")->publishedCommit, tip);
+        QVERIFY(!r.view().contains("fix"));
+    }
+
+    // Uncommitted work on the branch, wherever it's checked out, is never
+    // built over; a worktree whose folder is gone is made again.
+    void queueStartFixLeavesUncommittedWorkAlone() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        const QString mine = m.rig.dir.filePath("mine");
+        m.rig.git({"worktree", "add", "-q", mine, r.branch});
+        m.rig.write("mine/notes.txt", "draft\n");
+        const QString no = r.startFix()["error"].toString();
+        QVERIFY2(no.contains("mine has uncommitted changes (notes.txt)"), qPrintable(no));
+        QCOMPARE(m.rig.read("mine/notes.txt"), QByteArray("draft\n"));
+        QVERIFY(r.item().fixStarted.isEmpty());
+        // Clean: that worktree is the one used.
+        m.rig.remove("mine/notes.txt");
+        QCOMPARE(QFileInfo(r.started()).fileName(), QString("mine"));
+        // Its folder deleted: made again.
+        QVERIFY(QDir(mine).removeRecursively());
+        const QString made = r.started();
+        QVERIFY(!made.isEmpty());
+        QCOMPARE(r.head(made), m.a);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // The fix's agent is open: that pane is the answer. From it, neither a
+    // fix nor Update PR can be asked for, whatever it says it is.
+    void queueOpenFixAnswersWithItsPane() {
+        if (QStandardPaths::findExecutable("python3").isEmpty()) QSKIP("python3 isn't installed");
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        const QJsonObject first = r.startFix()["result"].toObject();
+        const QString dir = first["worktree"].toString();
+        QVERIFY(!dir.isEmpty());
+        const QString tip = r.commitIn(dir, "code.txt", "fixed\n");
+        m.rig.write("asks.py", "import json, os, socket, sys, time\n"
+                               "sock, repo, tip, answers = sys.argv[1:]\n"
+                               "out = []\n"
+                               "for a in ({'action': 'queue_start_fix'}, {'action': 'queue_stack_pr', 'expect_commit': tip}):\n"
+                               "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                               "    s.connect(sock)\n"
+                               "    s.sendall((json.dumps(dict(a, cwd=repo, id='ssixt')) + '\\n').encode())\n"
+                               "    out.append(s.makefile().readline())\n"
+                               "open(answers + '.tmp', 'w').write(''.join(out))\n"
+                               "os.rename(answers + '.tmp', answers)\n"
+                               "time.sleep(600)\n");
+        DaemonPty::setSocketPathOverride(m.rig.sock);
+        const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces), answers = m.rig.dir.filePath("answers");
+        auto pty = std::make_unique<DaemonPty>();
+        pty->setSpawnMetadata(QJsonObject{{"paneId", pane}, {"cwd", dir}, {"argv", first["argv"]}});
+        QVERIFY(pty->start("python3", {m.rig.dir.filePath("asks.py"), m.rig.ctrl, m.root, tip, answers}, dir,
+                           {"CORTLAND_PANE_ID=" + pane}, 80, 24, 0, 0));
+        r.panes.push_back(std::move(pty));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(answers), 20000);
+        const QList<QByteArray> lines = m.rig.read("answers").trimmed().split('\n');
+        QCOMPARE(lines.size(), 2);
+        for (const QByteArray& l : lines) QVERIFY2(l.contains("Not from an agent's pane"), l.constData());
+        QCOMPARE(r.item().acceptedCommit, m.a);
+        QCOMPARE(r.origin(r.branch), m.a);
+
+        const QJsonObject out = r.startFix()["result"].toObject();
+        QVERIFY(out["existing"].toBool());
+        QCOMPARE(out["pane"].toString(), pane);
+        QVERIFY(!out.contains("argv"));
+    }
+
+    // Each thing that keeps Update PR from accepting a fix leaves the old
+    // commit accepted and origin as it was.
+    void queueUpdatePrRefusesAFixItCantAccept() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        const QString dir = r.started();
+        QVERIFY(!dir.isEmpty());
+        auto unchanged = [&](const QString& onOrigin) {
+            return r.item().acceptedCommit == m.a && r.item().reviewedCommit.isEmpty() && r.origin(r.branch) == onOrigin &&
+                   r.reviews().isEmpty() && queue::loadStack(m.qdir, "ssixt")->publishedCommit == m.a;
+        };
+        const QString tip = r.commitIn(dir, "code.txt", "fixed\n");
+
+        // Uncommitted changes in the worktree.
+        FixRig::put(dir + "/left.txt", "x\n");
+        QString no = r.updatePr(tip)["error"].toString();
+        QVERIFY2(no.contains("has uncommitted changes (left.txt)"), qPrintable(no));
+        QVERIFY(unchanged(m.a));
+        QFile::remove(dir + "/left.txt");
+
+        // The tip moved since the card was shown.
+        const QString newer = r.commitIn(dir, "code.txt", "fixed again\n");
+        no = r.updatePr(tip)["error"].toString();
+        QVERIFY2(no.contains("moved since the card was shown"), qPrintable(no));
+        QVERIFY(unchanged(m.a));
+
+        // The push fails: the old commit stays accepted, and the card still
+        // offers it.
+        const QString hook = m.origin + "/hooks/pre-receive";
+        QDir().mkpath(m.origin + "/hooks");
+        FixRig::put(hook, "#!/bin/sh\nexit 1\n");
+        QFile(hook).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QVERIFY(!r.updatePr(newer)["ok"].toBool());
+        QVERIFY(unchanged(m.a));
+        QCOMPARE(prNext(m, "ssixt")["expect_commit"].toString(), newer);
+        QFile::remove(hook);
+
+        // Rewritten: the accepted commit isn't in it, and the card offers
+        // nothing.
+        const QString rewritten = m.commit({"main"}, {{"code.txt", "other\n"}}, "Rewritten");
+        m.rig.git({"update-ref", "refs/heads/" + r.branch, rewritten});
+        no = r.updatePr(rewritten)["error"].toString();
+        QVERIFY2(no.contains("no longer contains the accepted commit"), qPrintable(no));
+        QVERIFY(!r.view().contains("fix"));
+        QVERIFY(unchanged(m.a));
+        m.rig.git({"update-ref", "refs/heads/" + r.branch, newer});
+
+        // Someone else's commit on origin's branch.
+        const QString theirs = r.elsewhere(r.branch, "theirs.txt", "x\n");
+        QVERIFY(!r.updatePr(newer)["ok"].toBool());
+        QVERIFY(unchanged(theirs));
+        m.rig.git({"fetch", "-q", "origin"});
+        QCOMPARE(r.view("ssixt", true)["status"].toString(), QString("diverged"));
+    }
+
+    // What builds on a fixed item keeps its base and its commits; once that
+    // merged by rebase, it still has the ones from before the fix, and says
+    // to rebase.
+    void queueWhatBuildsOnAFixedItemKeepsItsBase() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        const QString b = m.commit({m.a}, {{"child.txt", "child\n"}}, "Child");
+        looseItem(m, "qkidd", b);
+        queue::Item child = r.item("qkidd");
+        child.base = r.branch;
+        child.baseCommit = m.a;
+        QVERIFY(queue::saveItem(m.qdir, child));
+        const QString dir = r.started();
+        const QString tip = r.commitIn(dir, "code.txt", "fixed\n");
+        QVERIFY(r.updatePr(tip)["ok"].toBool());
+        const queue::Item after = r.item("qkidd");
+        QCOMPARE((QStringList{after.base, after.baseCommit, after.acceptedCommit}), (QStringList{r.branch, m.a, b}));
+        QCOMPARE(m.sha("queue/qkidd"), b);
+        QCOMPARE(r.view("qkidd")["base"]["onto"].toString(), r.branch);
+
+        const QString one = m.commit({"main"}, {{"daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unsent())}}, "Clear unsent mail (rebased)");
+        const QString two = m.commit({one}, {{"code.txt", "fixed\n"}}, "Fix code.txt (rebased)");
+        m.moveMain(two);
+        r.gh->say(7, "MERGED", r.branch, tip, {FakeGitHub::check("build", "SUCCESS")}, two);
+        m.rig.git({"fetch", "-q", "origin"});
+        QTRY_COMPARE_WITH_TIMEOUT(r.view("qkidd", true)["base"]["onto"].toString(), QString("main"), 20000);
+        const QString note = r.view("qkidd")["base"]["note"].toString();
+        QVERIFY2(note.contains("Rebase this branch onto main first"), qPrintable(note));
+    }
+
     // A check under way is for the commits it started with: stopped by you,
     // or because main or the accepted commit moved, it leaves no result, no
     // checkout and no process, and what it was started on isn't called ready.

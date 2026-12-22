@@ -48,6 +48,29 @@ QString failedLogExcerpt(const QString& log, int maxLines = 60, int maxBytes = 4
 QString repairPrSpec(const QString& title, const QString& prUrl, const QString& branch, const QString& commit,
                      const QJsonArray& failed);
 
+// Start a fix (docs/queue.md, "Start a fix"): what the agent you fix a pull
+// request with is told. The problem is the `files` in conflict with `target`
+// at `targetCommit`, else the checks that `failed` (as repairPrSpec's). What
+// it commits on `branch` is yours to accept with Update PR (Open PR, without
+// a `prUrl`).
+struct FixBrief {
+    QString unit;  // the stack or loose item
+    QString title;
+    QString prUrl;
+    QString branch;
+    QString commit;  // the accepted one, where its worktree is
+    QString target;
+    QString targetCommit;
+    QStringList files;
+    QJsonArray failed;
+    bool hasCI = false;      // GitHub runs checks on the PR
+    bool hasChecks = false;  // Cortland has the repository's
+};
+QString fixBrief(const FixBrief& b);
+// Whether `argv` started `unit`'s fix (any unit's, without one): its brief is
+// known by how it starts.
+bool startsFix(const QStringList& argv, const QString& unit = {});
+
 // What checks on the combined commit came to, from verify's answer ({ok,
 // error, result}): "passed" only when every check passed on exactly `commit`,
 // in a checkout that was clean and stayed as it was; "failed" when one

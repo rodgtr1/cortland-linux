@@ -238,6 +238,7 @@ void DaemonServer::queuePrMerged(const QString& root, const QString& def, const 
         it->prDismissedCommit = rd.commit;
         queue::saveItem(qdir, *it, &error);
     }
+    queueWatchFixes(root);
     if (error.isEmpty()) qInfo("queue %s: %s's PR was merged: its card is done", qPrintable(root), qPrintable(unit));
     else qWarning("queue %s: %s's merged PR wasn't recorded: %s", qPrintable(root), qPrintable(unit), qPrintable(error));
 }

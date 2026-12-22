@@ -761,6 +761,14 @@ Rectangle {
                               : drawer.it.accepted_by === "you" ? " · " + qsTr("by you") : "")
                     mono: false
                 }
+                // A fix's commits you accepted with Update PR (docs/queue.md, "Start a fix").
+                Field {
+                    objectName: "queueDrawerNotReviewed"
+                    visible: !!drawer.it.reviewed_commit
+                    label: qsTr("Not reviewed")
+                    value: qsTr("commits after %1, from a fix you accepted").arg(String(drawer.it.reviewed_commit || "").slice(0, 7))
+                    mono: false
+                }
                 Field {
                     objectName: "queueDrawerPr"
                     visible: drawer.prUrl.length > 0
@@ -1662,8 +1670,9 @@ Rectangle {
                         spacing: drawer.v.px(4)
                         Text {
                             width: parent.width
-                            // "Review 1 (opus) · accepted · left for you"
-                            text: (modelData.review_model
+                            // "Review 1 (opus) · accepted · left for you"; "Fix · not reviewed · accepted by you"
+                            text: (modelData.action === "fix_accepted" ? qsTr("Fix")
+                                   : modelData.review_model
                                    ? qsTr("Review %1 (%2)").arg(modelData.round || 1).arg(modelData.review_model)
                                    : qsTr("Review %1").arg(modelData.round || 1))
                                   + " · " + qsTr("%1 · %2").arg(modelData.label || modelData.verdict)

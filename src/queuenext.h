@@ -35,13 +35,15 @@ namespace queue {
 //   publishing    cortlandd is opening or updating its PR now (the view's
 //                 `publishing`): disabled "Opening PR…" or "Updating PR…"
 //   none          nothing at all
+// A fix you started has commits to accept (status "fix_commits"): the
+// headline says how many, and open_pr or push_to_pr accepts them.
 // `problem`: the last try's failure, when its caller was gone before it
 // ended (the view's `publish_error`).
 // `enabled` is false for an update without gh (`note` says why); resolve,
 // open_new_pr and retry never get a button: nothing pushes there.
 // `expect_commit` and `expect_base` are what an update must still find
 // (queue_stack_pr's expect_commit and expect_base): the accepted commit
-// and the base the card showed, so it never publishes or aims elsewhere.
+// (with a fix's commits, the tip shown, which it accepts) and the base the card showed, so it never publishes or aims elsewhere.
 // `tone`: done, needs, blocked or sub, for the panel's colours.
 // `merge`: the view's `candidate` as it is (queuecandidate.h), when it has one:
 // whether the accepted commit merges into its target as both are now. Its

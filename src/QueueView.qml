@@ -978,6 +978,7 @@ Rectangle {
         if (a === "sent_back") return qsTr("sent back by itself")
         if (a === "accepted") return qsTr("accepted by itself")
         if (a === "stopped") return qsTr("stopped by you")
+        if (a === "fix_accepted") return qsTr("accepted by you")
         return qsTr("left for you")
     }
     // The item's evidence (queue_show's evidence): what its worker saved in

@@ -99,6 +99,9 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
                        ? QStringLiteral("%1 merged without %2").arg(prLabel, accepted(missing))
                        : QStringLiteral("%1 is missing %2").arg(prLabel, accepted(missing));
         tone = next == QLatin1String("open_new_pr") ? QStringLiteral("blocked") : QStringLiteral("needs");
+    } else if (status == QLatin1String("fix_commits")) {
+        headline = str(v.value(QStringLiteral("fix")).toObject(), "text");
+        tone = QStringLiteral("needs");
     } else if (status == QLatin1String("merged")) {
         headline = QStringLiteral("Merged");
         tone = QStringLiteral("done");
@@ -221,7 +224,9 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     // What the update must still find when it runs.
     if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
         action == QLatin1String("preview_push")) {
-        const QString commit = str(v.value(QStringLiteral("accepted")).toObject(), "commit");
+        // A fix's commits: the tip it's shown with is what gets accepted.
+        const QString commit = status == QLatin1String("fix_commits") ? str(v.value(QStringLiteral("fix")).toObject(), "tip")
+                                                                      : str(v.value(QStringLiteral("accepted")).toObject(), "commit");
         if (!commit.isEmpty()) out[QStringLiteral("expect_commit")] = commit;
         if (!onto.isEmpty()) out[QStringLiteral("expect_base")] = onto;
     }

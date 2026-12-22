@@ -196,6 +196,7 @@ struct DaemonSession {
     QString currentCwd() const;
     QString repoRoot() const;
     bool isWorker() const;
+    QStringList launchArgv() const;  // what its pane was opened to run
     bool acceptsMessages() const;
     // A program is running and the agent detector says it is an agent (any
     // state but idle): the only kind of pane mail is typed into.
@@ -646,6 +647,11 @@ private:
             qint64 nextMs = 0;  // when the next round is due (0: no PR is open)
         };
         PrWatch prWatch;
+        // Fixes being started, by unit; and the branches with one started,
+        // each with its commit's mark as last looked at (queueWatchFixes).
+        QSet<QString> fixStarting;
+        QHash<QString, QString> fixBranches;
+        bool fixWatching = false;
     };
     // The unit's integration view (queue_list, queue_show) with `publishing`
     // or `publish_error` from that.
@@ -721,6 +727,20 @@ private:
     // Repair PR: one ready fix item with what failed on the unit's open PR,
     // unless nothing did or one is open already.
     void queueRepairPr(IpcConnection* conn, const QString& root, const QString& id);
+    // Start a fix (daemonqueue_fix.cpp; docs/queue.md, "Start a fix"): finds
+    // what's wrong with the unit's PR (a conflict, else failed checks) and
+    // answers with the worktree to open the agent in, its argv and its
+    // brief; or with the pane it's open in already.
+    void queueStartFix(IpcConnection* conn, const QString& root, const QString& id);
+    // The open pane of the agent `unit`'s fix was started with, if any.
+    QString queueFixPane(const QString& root, const QString& unit, const queue::Item& item) const;
+    // A fix's commits, `from` (accepted) to `to`, accepted by you: why not, or empty.
+    QString queueAcceptFix(const QString& root, const QString& id, int commits, const QString& from, const QString& to);
+    // The branches with a fix started, watched for new commits until their
+    // card is gone; and the next look at them.
+    void queueWatchFixes(const QString& root);
+    void queueFixWatchNext(const QString& root);
+    static constexpr int kQueueFixWatchMs = 2000;
     QTimer* m_prClock = nullptr;
     // `kind` and `reason` override the item's (a review's: "review" and the
     // verdict).
