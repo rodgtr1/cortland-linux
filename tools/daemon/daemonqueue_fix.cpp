@@ -1,4 +1,4 @@
-// Start a fix (docs/queue.md, "Start a fix"): queue_start_fix finds what's
+// Fix with an agent (docs/queue.md): queue_start_fix finds what's
 // wrong with a unit's PR and answers with a worktree on the PR's own branch
 // and the agent to open there. What that agent commits is noticed here, and
 // Update PR accepts it (queue_stack_pr, daemonqueue_rpc.cpp). It never pushes.
@@ -408,7 +408,8 @@ void DaemonServer::queueWatchFixes(const QString& root) {
                 return r.id == unit && r.prDismissed == it.branch && r.prDismissedCommit == it.acceptedCommit;
             });
         }
-        if (!gone) run.fixBranches.insert(it.branch, QString::fromUtf8(branchMark(root, it.branch)));
+        if (!gone)
+            run.fixBranches.insert(it.branch, {unit, it, QString::fromUtf8(branchMark(root, it.branch)), queueFixPane(root, unit, it)});
     }
     queueFixWatchNext(root);
 }
@@ -423,7 +424,7 @@ void DaemonServer::queueFixWatchNext(const QString& root) {
         if (!m_config || !m_config->queueEnabled()) return;
         bool moved = false;
         for (auto b = run.fixBranches.cbegin(); b != run.fixBranches.cend(); ++b)
-            moved = moved || QString::fromUtf8(branchMark(root, b.key())) != b.value();
+            moved = moved || QString::fromUtf8(branchMark(root, b.key())) != b->mark || queueFixPane(root, b->unit, b->item) != b->pane;
         if (!moved) return queueFixWatchNext(root);
         queueWatchFixes(root);
         queueChanged(root);

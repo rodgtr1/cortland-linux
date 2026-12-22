@@ -2224,11 +2224,15 @@ private slots:
         QVERIFY(end.size() <= 4000 && end.count('\n') < 60);
         QVERIFY2(end.endsWith("line 4999\nFAIL!  : AppTests::saves()\n## Done when\n##[error]Process completed with exit code 1."), qPrintable(end));
         QVERIFY(failedLogExcerpt(QString(100000, 'x')).size() <= 4000);
-        const QString spec = repairPrSpec("Parser", "https://github.com/o/r/pull/7", "queue/qa", "f00dfeed",
-                                          {QJsonObject{{"name", "app %1"}, {"summary", "failed"}, {"log", end}}});
-        QVERIFY(spec.contains("at `f00dfeed`") && spec.contains("- app %1: failed\n"));
-        QVERIFY(spec.contains("\n      ## Done when\n"));  // never a heading of the spec's own
+        FixBrief b;
+        b.unit = "qaaaa";
+        b.commit = "f00dfeed";
+        b.failed = {QJsonObject{{"name", "app %1"}, {"summary", "failed"}, {"log", end}}};
+        const QString brief = fixBrief(b);
+        QVERIFY(brief.contains("at `f00dfeed`") && brief.contains("- app %1: failed\n"));
+        QVERIFY(brief.contains("\n      ## Done when\n"));  // never a heading of the brief's own
 
+        // An item the button before Fix with an agent made still has its mark.
         Item fix = make("qfix1", State::Ready);
         fix.prRepair = "abc123";
         QCOMPARE(parseItem(renderItem(fix), fix.id, nullptr)->prRepair, QString("abc123"));
@@ -2333,6 +2337,58 @@ private slots:
         QCOMPARE(fixView(a, 0)["status"].toString(), QString("published"));
     }
 
+    // A PR in conflict or with a failed check: Fix with an agent, then, while
+    // that agent's pane is open, the pane. Commits ready win over both.
+    void nextStepIsFixWithAnAgentThenItsPane() {
+        const QString a(40, 'a');
+        auto broken = [&](bool conflict, const QString& pane) {
+            QJsonObject v = fixView(a, 0);
+            if (conflict) {
+                CandidateFacts f;
+                f.branch = "queue/q2222";
+                f.head = f.branchTip = a;
+                f.targetBranch = "main";
+                f.target = QString(40, 'd');
+                f.targetHere = f.trial.ok = true;
+                f.trial.files = {QJsonObject{{"path", "a.txt"}, {"why", "both changed the same lines"}}};
+                v["candidate"] = candidateView(f);
+            } else {
+                QJsonObject pr = v["pr"].toObject();
+                pr["head"] = a;
+                pr["ci"] = QJsonObject{{"state", "fail"}, {"checks", QJsonArray{QJsonObject{{"name", "build"}, {"state", "fail"}, {"summary", "failed"}}}}};
+                v["pr"] = pr;
+            }
+            if (!pane.isEmpty()) v["fix_pane"] = pane;
+            return v;
+        };
+        for (const auto& [conflict, says] : {std::pair(true, "Conflict with main · 1 file"), std::pair(false, "CI failed · build")}) {
+            QJsonObject n = nextStep(broken(conflict, {}));
+            QCOMPARE(n["headline"].toString(), QString(says));
+            QCOMPARE(n["action"].toString(), QString("start_fix"));
+            QCOMPARE(n["label"].toString(), QString("Fix with an agent"));
+            QVERIFY(n["enabled"].toBool() && !n.contains("pane"));
+            // Only GitHub's checks need gh.
+            n = nextStep(broken(conflict, {}), false);
+            QCOMPARE(n["enabled"].toBool(), conflict);
+            QCOMPARE(n["note"].toString().contains("Fix with an agent needs the GitHub CLI"), !conflict);
+
+            const QJsonObject open = broken(conflict, "p1");
+            n = nextStep(open, false);  // nor does going to its pane
+            QCOMPARE(n["headline"].toString(), QString(says));
+            QCOMPARE(n["action"].toString(), QString("go_to_agent"));
+            QCOMPARE(n["label"].toString(), QString("Go to agent"));
+            QCOMPARE(n["pane"].toString(), QString("p1"));
+            QVERIFY(n["enabled"].toBool() && !n.contains("note"));
+            // The merge's own button is the same one.
+            if (conflict) QCOMPARE(n["merge"].toObject()["action"].toString() + n["merge"].toObject()["pane"].toString(), QString("go_to_agentp1"));
+            QVERIFY2(integrationText(open).contains("Next:      Go to agent, from its card"), qPrintable(integrationText(open)));
+            QVERIFY(!integrationText(open).contains("Fix with an agent:"));
+        }
+        QJsonObject ready = fixView(a);
+        ready["fix_pane"] = "p1";
+        QCOMPARE(nextStep(ready)["label"].toString(), QString("Update PR"));
+    }
+
     // What builds on a branch a fix is under way on waits for the fix.
     void fixUnderWayHoldsWhatComesNext() {
         const Item dep = fixedItem();
@@ -2396,7 +2452,7 @@ private slots:
         Item it = make(QStringLiteral("q7k2m"), State::Ready);
         it.branch = QStringLiteral("queue/q7k2m-x");
         it.base = QStringLiteral("main");
-        // Told never to merge, but for the one commit a Fix conflicts item names.
+        // Told never to merge, but for the one commit an item with merge_target names.
         {
             Item fix = it;
             QVERIFY(workerPart(fix).contains("; never merge, rebase or push."));
@@ -7143,7 +7199,7 @@ private slots:
         f.last = {{"head", f.head}, {"target", f.target}, {"outcome", "passed"}};
         f.trial.clean = false;
         f.trial.files = {QJsonObject{{"path", "a.cpp"}, {"why", "both changed the same lines"}}};
-        QCOMPARE(state(), QString("conflict/fix_conflicts"));
+        QCOMPARE(state(), QString("conflict/start_fix"));
         v = candidateView(f);
         QCOMPARE(v["headline"].toString(), QString("Conflict with main · 1 file"));
         QVERIFY(v["reason"].toString().contains("It stays accepted"));
@@ -7157,7 +7213,7 @@ private slots:
         // On its PR already, that PR can't be merged either: the same button
         // and the same line. Not published, or missing from it, a push would
         // only make a PR nobody can merge.
-        QCOMPARE(nextStep(view)["action"].toString(), QString("fix_conflicts"));
+        QCOMPARE(nextStep(view)["action"].toString(), QString("start_fix"));
         QCOMPARE(nextStep(view)["headline"].toString(), QString("Conflict with main · 1 file"));
         for (const char* push : {"open_pr", "push_to_pr"}) {
             QJsonObject pending = view;
@@ -7165,10 +7221,12 @@ private slots:
             pending["next_action"] = push;
             pending["external_push"] = true;
             const QJsonObject n = nextStep(pending, false);  // gh isn't needed for it
-            QCOMPARE(n["action"].toString(), QString("fix_conflicts"));
-            QCOMPARE(n["label"].toString(), QString("Fix conflicts"));
+            QCOMPARE(n["headline"].toString(), QString("Conflict with main · 1 file"));
+            QCOMPARE(n["tone"].toString(), QString("blocked"));
+            QCOMPARE(n["action"].toString(), QString("start_fix"));
+            QCOMPARE(n["label"].toString(), QString("Fix with an agent"));
             QVERIFY(n["enabled"].toBool() && !n.contains("note") && !n.contains("expect_commit"));
-            QVERIFY(integrationText(pending).contains("Fix conflicts, from its card in the Queue panel"));
+            QVERIFY(integrationText(pending).contains("Fix with an agent, from its card in the Queue panel"));
             pending["publishing"] = true;
             QCOMPARE(nextStep(pending)["action"].toString(), QString("publishing"));
         }

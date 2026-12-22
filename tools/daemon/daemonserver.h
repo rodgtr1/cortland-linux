@@ -648,13 +648,19 @@ private:
         };
         PrWatch prWatch;
         // Fixes being started, by unit; and the branches with one started,
-        // each with its commit's mark as last looked at (queueWatchFixes).
+        // each as last looked at (queueWatchFixes).
         QSet<QString> fixStarting;
-        QHash<QString, QString> fixBranches;
+        struct FixWatch {
+            QString unit;
+            queue::Item item;  // whose branch it is
+            QString mark;      // its commit's
+            QString pane;      // the open one of the fix's agent
+        };
+        QHash<QString, FixWatch> fixBranches;
         bool fixWatching = false;
     };
     // The unit's integration view (queue_list, queue_show) with `publishing`
-    // or `publish_error` from that.
+    // or `publish_error` from that, and `fix_pane`, its fix's agent's.
     QJsonObject withPublish(const QString& root, QJsonObject integration) const;
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
@@ -680,9 +686,6 @@ private:
     // that may be known already is refused until it says why it isn't.
     void queueAddFix(IpcConnection* conn, const QJsonObject& r, const QString& root, bool agent, const QString& adder,
                      bool restricted);
-    // Fix conflicts (docs/queue.md): one ready fix item that merges the
-    // unit's target in, unless it merges after all or has one open already.
-    void queueFixConflicts(IpcConnection* conn, const QString& root, const QString& id);
     // Proposed plans (docs/queue.md, "Proposed plans"): queue_propose from an
     // agent's pane, and the person's Add, Change and Discard from the panel.
     void queueProposal(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root,
@@ -724,10 +727,7 @@ private:
     void queuePrSchedule();
     // A unit's work is all merged: its card goes, as Close has it go.
     void queuePrMerged(const QString& root, const QString& def, const QString& unit, const QString& commit);
-    // Repair PR: one ready fix item with what failed on the unit's open PR,
-    // unless nothing did or one is open already.
-    void queueRepairPr(IpcConnection* conn, const QString& root, const QString& id);
-    // Start a fix (daemonqueue_fix.cpp; docs/queue.md, "Start a fix"): finds
+    // Fix with an agent (daemonqueue_fix.cpp; docs/queue.md): finds
     // what's wrong with the unit's PR (a conflict, else failed checks) and
     // answers with the worktree to open the agent in, its argv and its
     // brief; or with the pane it's open in already.
@@ -736,8 +736,9 @@ private:
     QString queueFixPane(const QString& root, const QString& unit, const queue::Item& item) const;
     // A fix's commits, `from` (accepted) to `to`, accepted by you: why not, or empty.
     QString queueAcceptFix(const QString& root, const QString& id, int commits, const QString& from, const QString& to);
-    // The branches with a fix started, watched for new commits until their
-    // card is gone; and the next look at them.
+    // The branches with a fix started, watched for new commits, and for the
+    // agent's pane opening or closing, until their card is gone; and the next
+    // look at them.
     void queueWatchFixes(const QString& root);
     void queueFixWatchNext(const QString& root);
     static constexpr int kQueueFixWatchMs = 2000;

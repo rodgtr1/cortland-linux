@@ -31,27 +31,15 @@ MergeTrial mergeTrialFrom(const QString& out, int exitCode, const QString& err);
 // accepted: …", from its {path, why, target: [commits], accepted: [commits]}.
 QString conflictLine(const QJsonObject& file, const QString& targetBranch);
 
-// What Fix conflicts (docs/queue.md) asks of the worker: merge `target`,
-// origin's `targetBranch`'s commit, into its branch, which starts from the
-// accepted `head`, and settle `files` (paths) keeping what both sides meant.
-QString conflictFixSpec(const QString& title, const QString& targetBranch, const QString& target, const QString& head,
-                        const QStringList& files);
-
 // A failed GitHub job's log, as gh run view --log-failed prints it, cut to
 // what's worth a worker's time: its last lines up to the last error, without
 // gh's columns, times or colours, at most `maxLines` lines and `maxBytes`.
 QString failedLogExcerpt(const QString& log, int maxLines = 60, int maxBytes = 4000);
 
-// What Repair PR (docs/queue.md) asks of the worker: make the checks that
-// failed on the PR's head `commit` (`branch` on origin) pass. `failed`:
-// [{name, summary, url?, log?}], log an excerpt.
-QString repairPrSpec(const QString& title, const QString& prUrl, const QString& branch, const QString& commit,
-                     const QJsonArray& failed);
-
-// Start a fix (docs/queue.md, "Start a fix"): what the agent you fix a pull
+// Start a fix (docs/queue.md, "Fix with an agent"): what the agent you fix a pull
 // request with is told. The problem is the `files` in conflict with `target`
-// at `targetCommit`, else the checks that `failed` (as repairPrSpec's). What
-// it commits on `branch` is yours to accept with Update PR (Open PR, without
+// at `targetCommit`, else the checks that `failed`: [{name, summary, url?,
+// log?}], log an excerpt. What it commits on `branch` is yours to accept with Update PR (Open PR, without
 // a `prUrl`).
 struct FixBrief {
     QString unit;  // the stack or loose item
@@ -85,7 +73,7 @@ struct CandidateFacts {
     QString targetBranch;  // what it would be merged into,
     QString target;        // that branch's commit (empty: not known),
     bool targetHere = false;  // and whether this repository has it
-    bool hasOrigin = true;    // false: no origin to publish to, so no Fix conflicts
+    bool hasOrigin = true;    // false: no origin to publish to, so no Fix with an agent
     // Origin and the PR were asked just now, so `target` and what the PR has
     // are current; else nothing is called ready.
     bool fresh = false;
@@ -113,10 +101,10 @@ struct CandidateFacts {
 //        unchecked  merges cleanly; nothing has checked the combination
 //        waiting | checking   its checks wait their turn, or run
 //        failed     merges cleanly, and the combination fails its checks
-//        conflict   `files` can't be merged: Fix conflicts makes a fix item
+//        conflict   `files` can't be merged: Fix with an agent opens one to settle them
 //        unknown    `reason` says why it can't be told
 // `ready` is true for the first alone. action: check, cancel,
-// refresh or fix_conflicts.
+// refresh or start_fix.
 QJsonObject candidateView(const CandidateFacts& facts);
 
 }  // namespace queue

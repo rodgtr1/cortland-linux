@@ -174,16 +174,14 @@ QString pinnedHolds(const QString& root, const QString& branch, const QString& c
 QString missingAccepted(const QString& root, const QString& branch, const QString& commit, const QString& of,
                         const QHash<QString, QString>& accepted);
 QString heldText(const QString& sid, const queue::StackReady& rd);
-// A unit as the queue's files have it, for Start a fix, Fix conflicts and
-// Repair PR: what it publishes, or why nothing can be fixed for it, or the
-// fix of that kind (`mark`, the field that marks one, is set) it has open already.
+// A unit as the queue's files have it, for Fix with an agent: what it
+// publishes, or why nothing can be fixed for it.
 struct FixableUnit {
     QString error, title;
     QString prUrl, prBranch;
     queue::StackReady rd;
-    std::optional<queue::Item> open;
 };
-FixableUnit fixableUnit(const QString& root, const QString& sid, const QString& def, QString queue::Item::*mark = nullptr);
+FixableUnit fixableUnit(const QString& root, const QString& sid, const QString& def);
 
 // ---- Integration (daemonqueue_integration.cpp; docs/queue.md, "Integration") ----
 
@@ -263,7 +261,7 @@ struct TargetConflicts {
     QStringList files;  // in conflict (none: it merges)
 };
 TargetConflicts targetConflicts(const QString& root, const QString& head, const QString& branch, IntegrationCache& cache);
-// ---- Start a fix (daemonqueue_fix.cpp; docs/queue.md, "Start a fix") ----
+// ---- Start a fix (daemonqueue_fix.cpp; docs/queue.md, "Fix with an agent") ----
 // All off the event loop.
 
 // The conflicts of a unit's accepted work with where its PR goes, or would

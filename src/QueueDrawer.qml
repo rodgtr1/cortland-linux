@@ -761,7 +761,7 @@ Rectangle {
                               : drawer.it.accepted_by === "you" ? " · " + qsTr("by you") : "")
                     mono: false
                 }
-                // A fix's commits you accepted with Update PR (docs/queue.md, "Start a fix").
+                // A fix's commits you accepted with Update PR (docs/queue.md, "Fix with an agent").
                 Field {
                     objectName: "queueDrawerNotReviewed"
                     visible: !!drawer.it.reviewed_commit

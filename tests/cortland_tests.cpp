@@ -17013,17 +17013,20 @@ private slots:
                 QueueHarness h(width);
                 QVERIFY(h.view);
                 QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-                QVERIFY(h.find("queueMerge:sstak")->isVisible());
-                QCOMPARE(h.find("queueMergeHeadline:sstak")->property("text").toString(), m["headline"].toString());
+                // In conflict that's the card's own headline, said once.
+                const bool conflicts = QString(name) == "conflict";
+                QCOMPARE(h.find("queueMerge:sstak")->isVisible(), !conflicts);
+                QCOMPARE(h.find(conflicts ? "queueNextHeadline:sstak" : "queueMergeHeadline:sstak")->property("text").toString(),
+                         m["headline"].toString());
                 QQuickItem* act = h.find("queueMergeAction:sstak");
                 QCOMPARE(act->isVisible(), *label != 0);
                 if (*label) QCOMPARE(act->property("text").toString(), QString(label));
                 // Open PR is still its own button, whatever this says; but in
-                // conflict with main, Fix conflicts is in its place.
+                // conflict with main, Fix with an agent is in its place.
                 QVERIFY(h.find("queueStackPr:sstak")->isVisible());
                 QCOMPARE(h.find("queueStackPr:sstak")->property("text").toString(),
-                         QString(QString(name) == "conflict" ? "Fix conflicts" : "Open PR"));
-                if (QString(name) == "conflict") {
+                         QString(conflicts ? "Fix with an agent" : "Open PR"));
+                if (conflicts) {
                     QVERIFY(!h.find("queueMergeLine:0"));  // the card only counts them
                 } else if (QString(name) == "failed") {
                     QCOMPARE(h.find("queueMergeLine:0")->property("text").toString(), QString("• app tests: exit code 1"));
@@ -17054,7 +17057,7 @@ private slots:
         QVERIFY(line && line->isVisible());
         QCOMPARE(line->property("text").toString(), "• " + queue::candidateView(conflict)["files"][0]["line"].toString());
         QVERIFY(line->property("contentWidth").toReal() <= line->width() + 0.5);
-        QCOMPARE(h.find("queueDrawerNext")->property("text").toString(), QString("Fix conflicts"));
+        QCOMPARE(h.find("queueDrawerNext")->property("text").toString(), QString("Fix with an agent"));
         if (!shots.isEmpty()) { QTest::qWait(500); h.window.grabWindow().save(shots + "/merge-conflict-drawer.png"); }
     }
 

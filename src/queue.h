@@ -239,15 +239,14 @@ struct Item {
     // so Resume carries it on in the same conversation (cleared by a new run).
     QString timedOut;  // timed_out
 
-    // Set by Fix conflicts on the fix item it makes (docs/queue.md, "Fix
-    // conflicts"): the target branch's commit its worker merges in, the one
-    // merge a worker is told to make. Marks the fix, so a unit gets one.
+    // On a fix item made before Fix with an agent (docs/queue.md, "Fix with an
+    // agent"), to settle a conflict: the target branch's commit its worker
+    // merges in, the one merge a worker is told to make.
     QString mergeTarget;  // merge_target
-    // Set by Repair PR on the fix item it makes (docs/queue.md, "Repair PR"):
-    // the PR head's commit whose checks failed on GitHub. Marks the fix, so a
-    // unit gets one at a time.
+    // On one made then for a PR's failed checks: the PR head's commit they
+    // failed on.
     QString prRepair;  // pr_repair
-    // When you started a fix on its branch (docs/queue.md, "Start a fix"), at
+    // When you started a fix on its branch (docs/queue.md, "Fix with an agent"), at
     // the accepted commit: what's committed there since is yours to accept
     // with Update PR. A retry clears both of these.
     QString fixStarted;  // fix_started

@@ -44,7 +44,7 @@ Rectangle {
     signal openFile(string path)
     signal goToPane(string paneId)
     signal openDiff(string worktree, string base)
-    // Plan work with an agent: a new agent pane in `directory` running `argv`.
+    // Plan work with an agent, Fix with an agent: a new agent pane in `directory` running `argv`.
     signal openAgent(string directory, var argv, string title)
     // A press on one of its controls, which keep the press to themselves:
     // QueuePane makes itself the active pane on it.
@@ -334,6 +334,8 @@ Rectangle {
     property var prWork: ({})
     // Why the last one failed, by unit, beside its button until the next try.
     property var prProblems: ({})
+    // Why a fix couldn't be started, the same: kept while the card offers one.
+    property var fixProblems: ({})
     function withKey(map, key, value) {
         const m = Object.assign({}, map)
         if (value) m[key] = value
@@ -341,7 +343,10 @@ Rectangle {
         return m
     }
     function setPrWork(unit, phase) { prWork = withKey(prWork, unit, phase ? { phase: phase } : null) }
-    function setPrProblem(unit, text) { prProblems = withKey(prProblems, unit, text) }
+    function setPrProblem(unit, text) {
+        prProblems = withKey(prProblems, unit, text)
+        if (fixProblems[unit]) fixProblems = withKey(fixProblems, unit, "")
+    }
     function prPhase(unit) { return (prWork[unit] || {}).phase || "" }
     function prBusy(unit) { return !!prWork[unit] && prPhase(unit) !== "unsure" }
     function prLabel(unit, label) {
@@ -352,16 +357,19 @@ Rectangle {
     // What's beside the button: this panel's failure, else one cortlandd
     // kept as nobody was waiting for it any more.
     function prProblem(unit, next) {
-        if (prProblems[unit]) return prProblems[unit]
+        if (prProblems[unit] || fixProblems[unit]) return prProblems[unit] || fixProblems[unit]
         return !prWork[unit] && next && next.problem ? next.problem : ""
     }
     // A failure is over once its PR is there, or someone is at it again; and a
     // refused push's once the card itself says it conflicts.
     function settlePrProblems() {
-        for (const n of needs)
-            if (prProblems[n.id] && !prWork[n.id] && n.next
-                    && (prOpen(n.next) || n.next.action === "publishing" || n.next.action === "fix_conflicts"))
-                setPrProblem(n.id, "")
+        for (const n of needs) {
+            if (!n.next || prWork[n.id]) continue
+            const fixing = n.next.action === "start_fix"
+            if (prProblems[n.id] && (prOpen(n.next) || n.next.action === "publishing" || n.next.action === "go_to_agent" || fixing))
+                prProblems = withKey(prProblems, n.id, "")
+            if (fixProblems[n.id] && !fixing) fixProblems = withKey(fixProblems, n.id, "")
+        }
     }
     // Its PR is there with everything accepted, however that does on GitHub.
     function prOpen(next) { return !!next && (next.status === "published" || next.action === "view_pr") }
@@ -449,8 +457,8 @@ Rectangle {
         if (next.action === "open_pr" || next.action === "push_to_pr")
             openStackPr(stack, expectOf(next), next.action === "push_to_pr")
         else if (next.action === "preview_push") previewPush(stack, next)
-        else if (next.action === "fix_conflicts") fixConflicts(stack)
-        else if (next.action === "repair_pr") repairPr(stack)
+        else if (next.action === "start_fix") startFix(stack)
+        else if (next.action === "go_to_agent") goToPane(next.pane)
         else if (next.action === "refresh") refreshRemote(stack)
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
     }
@@ -465,43 +473,36 @@ Rectangle {
             })
         else if (merge.action === "cancel") act("queue_merge_check", unit, { cancel: true })
         else if (merge.action === "refresh") refreshRemote(unit)
-        else if (merge.action === "fix_conflicts") fixConflicts(unit)
+        else if (merge.action === "start_fix") startFix(unit)
+        else if (merge.action === "go_to_agent") goToPane(merge.pane)
     }
-    // It conflicts with its target: one fix item that merges that in, ready
-    // to run. Nothing is pushed; Open PR or Push to PR is back once you've
-    // accepted it.
-    function fixConflicts(unit) {
+    // Fix with an agent: cortlandd finds what's wrong with its PR and makes a
+    // worktree on its branch, and the agent opens there in a new tab; or goes
+    // to the one that's open already. Nothing is pushed: what it commits is
+    // yours to accept with Update PR.
+    function startFix(unit) {
         if (prBusy(unit)) return
+        const title = unitTitle(unit)
         setPrWork(unit, "checking")
         setPrProblem(unit, "")
-        act("queue_fix_conflicts", unit, {}, (res) => {
+        say(qsTr("Opening an agent on its branch\u2026"), false)
+        act("queue_start_fix", unit, {}, (res) => {
             setPrWork(unit, "")
             const r = res || {}
-            say(r.created ? qsTr("Added %1 to resolve the conflicts with %2.").arg(r.id).arg(r.target_branch)
-                : r.existing ? qsTr("%1 is resolving the conflicts already.").arg(r.id)
-                : qsTr("It doesn't conflict with %1 any more.").arg(r.target_branch), false)
+            if (r.pane) goToPane(r.pane)
+            else openAgent(r.worktree || "", r.argv || [], qsTr("Fix \u00b7 %1").arg(title))
         }, (err) => {
+            const text = err || qsTr("That didn't work.")
             setPrWork(unit, "")
-            say(err || qsTr("That didn't work."), true)
+            fixProblems = withKey(fixProblems, unit, text)
+            say(text, true)
         })
     }
-    // A check failed on its PR: one fix item with what failed, ready to run.
-    // Nothing is pushed; Push to PR is back once you've accepted it.
-    function repairPr(unit) {
-        if (prBusy(unit)) return
-        setPrWork(unit, "checking")
-        setPrProblem(unit, "")
-        act("queue_repair_pr", unit, {}, (res) => {
-            setPrWork(unit, "")
-            const r = res || {}
-            say(r.created ? qsTr("Added %1 to repair %2.").arg(r.id).arg((r.failed_checks || [])[0] || qsTr("the PR"))
-                : r.existing ? qsTr("%1 is repairing it already.").arg(r.id)
-                : qsTr("No check is failing on its PR any more."), false)
-        }, (err) => {
-            setPrWork(unit, "")
-            setPrProblem(unit, err || qsTr("That didn't work."))
-            say(err || qsTr("That didn't work."), true)
-        })
+    // The unit's title: its card's, else the drawer's.
+    function unitTitle(unit) {
+        for (const n of needs) if (n.id === unit && n.title) return n.title
+        const i = detail ? detail.integration : null
+        return i && i.unit === unit && i.title ? i.title : unit
     }
     function refreshRemote(unit) {
         if (prBusy(unit)) return

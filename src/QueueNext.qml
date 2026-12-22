@@ -37,6 +37,9 @@ Column {
     // Its reason is the headline in more words, and the button is right there.
     readonly property bool plain: card && (n.status === "not_published" || prOpen) && !!n.label
     readonly property bool prOpen: n.status === "published"
+    // A card whose headline is the merge's conflict: said once, with the files
+    // in its tooltip.
+    readonly property bool saysConflict: card && (n.merge || {}).state === "conflict" && n.headline === n.merge.headline
     // What a preview found, before Push to PR: always whole.
     readonly property bool previewed: !!n.label && !!qv.confirmPush && qv.confirmPush.stack === unit
     spacing: qv.px(4)
@@ -83,10 +86,11 @@ Column {
             wrapMode: Text.WordWrap
             font.pixelSize: box.qv.px(12)
             font.weight: Font.Medium
-            HoverHandler { id: headlineHover; enabled: box.brief || box.plain }
+            HoverHandler { id: headlineHover; enabled: box.brief || box.plain || box.saysConflict }
             ToolTip.visible: headlineHover.hovered && ToolTip.text.length > 0
             ToolTip.delay: 600
-            ToolTip.text: !(box.brief || box.plain) ? ""
+            ToolTip.text: box.saysConflict ? merge.details
+                : !(box.brief || box.plain) ? ""
                 : [box.n.reason || ""].concat((box.n.remains || []).map(r => "• " + r.line)).filter(x => x).join("\n")
         }
     }
@@ -180,6 +184,7 @@ Column {
         readonly property bool folded: box.brief || (box.card && m.state === "conflict")
         readonly property var fileLines: (m.files || []).map(f => f.line)
         readonly property string why: [m.reason, m.note].filter(x => x).join("\n")
+        readonly property string details: fileLines.map(l => "• " + l).concat(why).join("\n")
         // Something to act on, or not known: a conflict, a check that failed
         // or couldn't finish (unchecked, with when it was tried).
         readonly property bool pressing: ["conflict", "failed", "unknown"].includes(m.state)
@@ -198,9 +203,9 @@ Column {
             running: merge.visible && !isNaN(merge.startedMs)
             onTriggered: merge.nowMs = Date.now()
         }
-        // A card with its PR open has said a conflict already, and GitHub
-        // checks the two combined: only a check you ran that failed is news.
-        visible: !!box.n.merge && (!box.card || going || (box.prOpen ? m.state === "failed" : !box.atTarget || pressing))
+        // A card whose headline is the conflict has said it. With its PR open
+        // GitHub checks the two combined: only a check you ran that failed is news.
+        visible: !!box.n.merge && !box.saysConflict && (!box.card || going || (box.prOpen ? m.state === "failed" : !box.atTarget || pressing))
         width: parent.width
         topPadding: box.qv.px(6)
         spacing: box.qv.px(4)
@@ -216,7 +221,7 @@ Column {
             HoverHandler { id: mergeHover; enabled: merge.folded }
             ToolTip.visible: mergeHover.hovered && merge.why.length > 0
             ToolTip.delay: 600
-            ToolTip.text: merge.folded ? merge.fileLines.map(l => "• " + l).concat(merge.why).join("\n") : ""
+            ToolTip.text: merge.folded ? merge.details : ""
         }
         // While it waits or runs: for how long so far, and what to expect.
         Text {
@@ -353,8 +358,9 @@ Column {
             // The caller's button is this one already: one is enough. Read
             // only (a past run's drawer, where work ready for its PR is too)
             // it still checks: that changes no item or branch.
-            visible: (!box.readOnly || merge.m.action !== "fix_conflicts") && !!merge.m.action && merge.m.action !== box.n.action
-            enabled: merge.m.action !== "fix_conflicts" || !box.qv.prBusy(box.unit)
+            readonly property bool fixes: merge.m.action === "start_fix" || merge.m.action === "go_to_agent"
+            visible: !(box.readOnly && fixes) && !!merge.m.action && merge.m.action !== box.n.action
+            enabled: !fixes || !box.qv.prBusy(box.unit)
             text: merge.m.label || ""
             onClicked: box.qv.runMerge(box.unit, merge.m)
             ToolTip.visible: hovered && merge.m.action === "check"

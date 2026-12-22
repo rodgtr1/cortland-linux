@@ -157,10 +157,12 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     }
     // It conflicts with its target, so a push would open or leave a PR nobody
     // can merge: resolving that comes first (gh isn't needed for it).
-    const QJsonObject merge = v.value(QStringLiteral("candidate")).toObject();
-    if (str(merge, "action") == QLatin1String("fix_conflicts") &&
+    QJsonObject merge = v.value(QStringLiteral("candidate")).toObject();
+    if (str(merge, "action") == QLatin1String("start_fix") &&
         (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") || action == QLatin1String("preview_push"))) {
-        action = QStringLiteral("fix_conflicts");
+        headline = str(merge, "headline");
+        tone = QStringLiteral("blocked");
+        action = QStringLiteral("start_fix");
         label = str(merge, "label");
         enabled = true;
         note.clear();
@@ -183,8 +185,8 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
         if (conflict) {
             headline = tried == QLatin1String("conflict") ? str(merge, "headline") : QStringLiteral("Conflict with %1").arg(into);
             tone = QStringLiteral("blocked");
-            action = QStringLiteral("fix_conflicts");
-            label = QStringLiteral("Fix conflicts");
+            action = QStringLiteral("start_fix");
+            label = QStringLiteral("Fix with an agent");
         } else if (ciState == QLatin1String("fail")) {
             QStringList failed;
             for (const QJsonValue& c : ci.value(QStringLiteral("checks")).toArray())
@@ -192,8 +194,8 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
             headline = QStringLiteral("CI failed · %1").arg(failed.value(0));
             if (failed.size() > 1) headline += QStringLiteral(" +%1").arg(failed.size() - 1);
             tone = QStringLiteral("blocked");
-            action = QStringLiteral("repair_pr");
-            label = QStringLiteral("Repair PR");
+            action = QStringLiteral("start_fix");
+            label = QStringLiteral("Fix with an agent");
             enabled = gh;
             if (github == QLatin1String("BEHIND") && !into.isEmpty())
                 note = QStringLiteral("%1 moved since this run — update the PR branch first if %1 already fixed this.").arg(into);
@@ -208,8 +210,25 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
                                                                     : QStringLiteral("Ready to merge"));
         }
     }
+    // The fix's agent is open already: that's where to go, from here and from
+    // the merge's own button.
+    if (const QString pane = str(v, "fix_pane"); !pane.isEmpty()) {
+        const QString go = QStringLiteral("go_to_agent"), goLabel = QStringLiteral("Go to agent");
+        if (action == QLatin1String("start_fix")) {
+            action = go;
+            label = goLabel;
+            enabled = true;
+            out[QStringLiteral("pane")] = pane;
+        }
+        if (str(merge, "action") == QLatin1String("start_fix")) {
+            merge[QStringLiteral("action")] = go;
+            merge[QStringLiteral("label")] = goLabel;
+            merge[QStringLiteral("pane")] = pane;
+        }
+    }
+    // A conflict needs no gh to be fixed; a failed check does.
     if ((action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
-         action == QLatin1String("preview_push") || action == QLatin1String("repair_pr")) && !gh)
+         action == QLatin1String("preview_push") || (action == QLatin1String("start_fix") && !enabled)) && !gh)
         note = QStringLiteral("%1 needs the GitHub CLI (gh) on cortlandd's PATH").arg(label);
     // cortlandd is publishing it now (any window's click): nothing to click
     // until it ends. A failure nobody was told of stays until the next try.
@@ -290,7 +309,7 @@ QString integrationText(const QJsonObject& v, bool gh) {
     for (qsizetype i = 0; i < ci.size(); ++i)
         line(i == 0 ? QStringLiteral("CI") : QString(),
              QStringLiteral("- %1: %2").arg(str(ci[i].toObject(), "name"), str(ci[i].toObject(), "summary")));
-    if (const QJsonObject m = v.value(QStringLiteral("candidate")).toObject(); !m.isEmpty()) {
+    if (const QJsonObject m = n.value(QStringLiteral("merge")).toObject(); !m.isEmpty()) {
         line(QStringLiteral("Merge"), str(m, "headline"));
         for (const QJsonValue& f : m.value(QStringLiteral("files")).toArray()) line(QString(), QStringLiteral("- ") + str(f.toObject(), "line"));
         for (const QJsonValue& c : m.value(QStringLiteral("checks")).toArray()) {
@@ -304,16 +323,17 @@ QString integrationText(const QJsonObject& v, bool gh) {
         if (act == QLatin1String("check")) line(QString(), QStringLiteral("%1: cortland-ctl queue check-merge %2").arg(str(m, "label"), unit));
         else if (act == QLatin1String("cancel")) line(QString(), QStringLiteral("%1: cortland-ctl queue check-merge %2 --cancel").arg(str(m, "label"), unit));
         else if (act == QLatin1String("refresh")) line(QString(), QStringLiteral("Refresh: cortland-ctl queue integration %1 --refresh").arg(unit));
-        else if (act == QLatin1String("fix_conflicts")) line(QString(), QStringLiteral("%1: from its card in the Queue panel").arg(str(m, "label")));
+        else if (act == QLatin1String("start_fix") || act == QLatin1String("go_to_agent"))
+            line(QString(), QStringLiteral("%1: from its card in the Queue panel").arg(str(m, "label")));
     }
     const QString action = str(n, "action");
     QString nextText;
     if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") || action == QLatin1String("preview_push"))
         nextText = QStringLiteral("%1, from its card in the Queue panel (cortland-ctl doesn't publish)").arg(str(n, "label"));
-    else if (action == QLatin1String("fix_conflicts"))
-        nextText = QStringLiteral("Fix conflicts, from its card in the Queue panel (nothing is pushed)");
-    else if (action == QLatin1String("repair_pr"))
-        nextText = QStringLiteral("Repair PR, from its card in the Queue panel (nothing is pushed)");
+    else if (action == QLatin1String("start_fix"))
+        nextText = QStringLiteral("Fix with an agent, from its card in the Queue panel (nothing is pushed)");
+    else if (action == QLatin1String("go_to_agent"))
+        nextText = QStringLiteral("Go to agent, from its card in the Queue panel: its fix is under way in pane %1").arg(str(n, "pane"));
     else if (action == QLatin1String("refresh"))
         nextText = QStringLiteral("Refresh: cortland-ctl queue integration %1 --refresh").arg(str(v, "unit"));
     else if (action == QLatin1String("view_pr"))

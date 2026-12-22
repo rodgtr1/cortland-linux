@@ -508,7 +508,7 @@ what a card says without one (an older cortlandd).
 **What a PR publishes.** An accept records the commit the branch had then
 (`accepted_commit:` on the item: the reviewed commit when the agent
 accepts), and only a retry clears it, or you accepting a fix's commits on
-top of it ("Start a fix" below). Open PR and Push to PR publish that
+top of it ("Fix with an agent" below). Open PR and Push to PR publish that
 commit, the card's newest accepted phase or fix, never the branch as it is
 later. Before anything is pushed they check, in this repository, that the
 branch still points at exactly that commit (commits added under the same
@@ -535,20 +535,10 @@ that the accepted commit still merges into the branch the PR goes onto.
 They ask origin where that branch is, fetch it if its commit isn't here, and
 try the merge with `git merge-tree` (no branch or worktree is touched). In
 conflict, nothing is pushed and no PR is made: the request fails with `code:
-"conflict"` and the files, the card says `Conflict with main · 2 files`, and
-its button is **Fix conflicts** until the two merge again. A check that
-can't be made (origin doesn't answer) refuses the push too; a git before
-2.38 can't try the merge, so it isn't checked there.
-
-**Fix conflicts** (`queue_fix_conflicts`) checks again, then adds one fix item
-of the card's newest accepted item, ready to run. Its worker merges that
-exact commit of the target in (`merge_target:`, the only merge a worker's
-brief ever allows), resolves the files keeping what both sides meant, and
-passes the checks. While it's open, another click adds nothing, and the card
-is held as by any fix. If the two merge after all, it says so and adds
-nothing. Nothing is pushed: accept the fix, and Open PR or Push to PR
-publishes it. It's yours, not an agent's, to click, and Cortland never
-starts one by itself.
+"conflict"` and the files, the card's headline is `Conflict with main · 2
+files`, and its button is **Fix with an agent** (below) until the two merge
+again. A check that can't be made (origin doesn't answer) refuses the push
+too; a git before 2.38 can't try the merge, so it isn't checked there.
 
 **While a PR is open** its card stays, and cortlandd follows the PR on
 GitHub by itself until it's merged: `gh pr view` in the background, with no
@@ -566,8 +556,8 @@ conflict that merge made shows at once. The card's one line says:
 |---|---|
 | `CI running` | View PR |
 | `All checks passed · Ready to merge` (or what GitHub still holds it for: `GitHub blocks the merge`, `Behind main`, `Draft`) | View PR |
-| `Conflict with main · 2 files` | Fix conflicts |
-| `CI failed · app-tests` | Repair PR |
+| `Conflict with main · 2 files` | Fix with an agent, or Go to agent while its tab is open |
+| `CI failed · app-tests` | Fix with an agent, or Go to agent while its tab is open |
 
 Checks count only for the accepted commit; until GitHub has caught up with a
 push, or with no checks at all, the line is "PR #12 has everything
@@ -576,37 +566,34 @@ merged into the default branch with everything accepted, the card goes by
 itself, recorded as Close records it. Close hides it sooner, and Cortland
 stops following that PR. Cortland never merges one.
 
-**Repair PR** (`queue_repair_pr`) asks GitHub again, then adds one fix item
-of the card's newest accepted item, ready to run (`pr_repair:`). Its spec
-has the checks that failed, the PR's branch and commit, and for up to three
-GitHub Actions jobs the end of the log (at most 60 lines and 4 KB each).
-Anyone who can make a check print something can write in that log, so the
-spec says it's output to read, not instructions. While the repair is open
-another click adds nothing, and the card is held as by any fix. If nothing
-fails any more it says so and adds nothing. It's refused while the PR lacks
-accepted work (push that first), and when somebody else pushed to its
-branch: their commits are never built over or replaced. Nothing is pushed:
-the repair is reviewed and accepted like any fix, and then Push to PR
-updates the PR. It's yours, not an agent's, to click, and Cortland never
-starts one by itself.
+**Fix with an agent** (`queue_start_fix`) is for fixing a PR together with
+an agent, on the PR's own branch, with no fix item and no second review. The
+card and the drawer offer it for a conflict (with or without a PR) and for a
+check that failed on GitHub. It looks for the conflict first, as Open PR does
+(GitHub runs no checks on a PR with one), then asks GitHub again for the
+failed checks. It answers with a worktree on the branch at the accepted
+commit (the one the branch is checked out in, else a new one), the `[queue]
+worker` command to run there, and its brief: what's wrong (the files in
+conflict, or the failed checks and, for up to three GitHub Actions jobs, the
+end of the log, at most 60 lines and 4 KB each), to find the cause and say it
+before changing code, to commit on the branch, and not to push. Anyone who
+can make a check print something can write in that log, so the brief says
+it's output to read, not instructions. The panel opens that agent in a new
+tab, titled `Fix · <the card's title>`.
 
-**Start a fix** (`queue_start_fix`; no button for it yet) is for fixing a PR
-together with an agent, on the PR's own branch, with no fix item and no
-second review. It looks for a conflict first, as Fix conflicts does (GitHub
-runs no checks on a PR with one), then for failed checks, as Repair PR does.
-It answers with a worktree on the branch at the accepted commit (the one the
-branch is checked out in, else a new one), the `[queue] worker` command to
-run there, and its brief: what's wrong, to find the cause and say it before
-changing code, to commit on the branch, and not to push. It's refused while
-any worktree on the branch has uncommitted changes, and says which. While
-the fix's agent is open, it answers with that pane instead.
+It's refused, saying why, while any worktree on the branch has uncommitted
+changes, while the PR lacks accepted work (Update PR first), and when
+somebody else pushed to the PR's branch: their commits are never built over.
+While the fix's agent is open, the button reads **Go to agent** and goes to
+its tab; a request then answers with that pane instead of starting another.
 
 cortlandd then watches the branch (a look at its ref every 2 seconds, without
-git), until the card is gone or the item is retried. Commits on top of the
-accepted one make the card say `1 new commit from your fix`, and its button,
-**Update PR** (**Open PR** with no PR yet), pushes the commit shown and then
-records it as accepted, by you. If the push fails, the old commit stays
-accepted. It's refused, with nothing pushed or accepted, when:
+git) and whether the agent's pane is open, until the card is gone or the item
+is retried. Commits on top of the accepted one make the card say `1 new
+commit from your fix`, and its button, **Update PR** (**Open PR** with no PR
+yet), pushes the commit shown and then records it as accepted, by you. If the
+push fails, the old commit stays accepted. It's refused, with nothing pushed
+or accepted, when:
 
 - the branch moved since the card showed it;
 - the accepted commit isn't in it any more (it was rewritten);
@@ -622,6 +609,12 @@ reviewed: <from> to <to>.", its details have a "Not reviewed" line, and the
 PR's description says which commits they are (set when the PR is opened;
 Update PR doesn't rewrite it). An item that would start from the branch waits
 until the fix's commits are accepted.
+
+It replaced Fix conflicts and Repair PR, which each added a fix item. Items
+they made (`merge_target:`, the commit to merge in, or `pr_repair:`) still
+run, and are accepted and published like any fix. A window from before that
+still sends `queue_fix_conflicts` or `queue_repair_pr` is told so, and
+nothing is added.
 
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
@@ -778,7 +771,7 @@ target branch is the PR's base, else where Open PR aims.
 | `unchecked` | no conflict, and no finished check of these two | Check with main |
 | `waiting`, `checking` | the check waits for its heavy-check permit (and says why), or runs: `Checking with main · build (1 of 3)`, the command from verify.toml that runs, with how long it has run and how long it may take (below) | Stop checking |
 | `failed` | no conflict, and a check didn't pass (each is named) | Check again |
-| `conflict` | they don't merge: each file, why, and the latest commits on each side that changed it. The card says `Conflict with main · 2 files`; the files are in the drawer and the tooltip | Fix conflicts |
+| `conflict` | they don't merge: each file, why, and the latest commits on each side that changed it. The card says `Conflict with main · 2 files`; the files are in the drawer and the tooltip | Fix with an agent |
 | `unknown` | the target's commit isn't in this repository yet (`git fetch origin`), the accepted branch has moved past what was accepted, or git couldn't try the merge | Refresh |
 
 It's there for work that's accepted and still to be merged: not while a
@@ -853,8 +846,9 @@ new accepted commit, so it needs its own check. The last result per unit is
 kept in `~/.local/state/cortland/queue-candidates/`, outside the repository,
 so a clone can't bring one along.
 
-To settle a conflict, add a fix item that merges the target into the
-accepted branch, accept it, and check again.
+To settle a conflict, use Fix with an agent, then check again once you've
+accepted what it commits. With no origin there's no PR, so no such button:
+add a fix item that merges the target into the accepted branch instead.
 
 ### The next step
 
@@ -869,13 +863,14 @@ or merged, accepted or not, with where it is), and **one** next step:
 |---|---|---|
 | `open_pr` | **Open PR** | accepted, no PR yet |
 | `push_to_pr` | **Push to PR** | the recorded PR is open and lacks later accepts |
-| `open_pr` or `push_to_pr`, with status `fix_commits` | **Open PR** or **Update PR**, which accepts them too | a fix you started has new commits ("Start a fix" above) |
+| `open_pr` or `push_to_pr`, with status `fix_commits` | **Open PR** or **Update PR**, which accepts them too | a fix you started has new commits ("Fix with an agent" above) |
 | `push_to_pr` with `external_push` | **Preview update**, then **Push to PR** / Cancel | someone else pushed to the PR's branch (it's in the accepted commit) |
-| any of the three above, with the merge in conflict | **Fix conflicts** | the accepted work conflicts with the branch its PR goes onto ("Before a PR is pushed" above) |
+| any of `open_pr` and `push_to_pr` above, with the merge in conflict | **Fix with an agent** | the accepted work conflicts with the branch its PR goes onto ("Before a PR is pushed" above) |
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
-| `none`, the open PR in conflict | **Fix conflicts** | the PR has everything, and conflicts with its target |
-| `none`, a check failed on GitHub | **Repair PR** | the PR has everything, and a check failed on it ("While a PR is open" above) |
+| `none`, the open PR in conflict | **Fix with an agent** | the PR has everything, and conflicts with its target |
+| `none`, a check failed on GitHub | **Fix with an agent** | the PR has everything, and a check failed on it ("While a PR is open" above) |
+| any that offers Fix with an agent, with `fix_pane` | **Go to agent** | that fix's agent is open; once it has commits ready, Open PR or Update PR takes its place |
 | any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
 | `wait` | nothing: the reason says what it waits for | a phase or fix (a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |
 | `resolve`, `open_new_pr`, `retry` | nothing: why no update is offered | closed or merged PR, a changed head, base or identity, history this repository can't see, an accept without a recorded commit |
@@ -1551,7 +1546,7 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
   `reason`, `finished`, `worktree_note`, `accepted_by` (you or agent) and
   `accepted_commit` (the commit accepted; a retry clears it),
-  `fix_started` and `reviewed_commit` ("Start a fix"; a retry clears them),
+  `fix_started` and `reviewed_commit` ("Fix with an agent"; a retry clears them),
   and the review's fields (The reviewer). `queue show` and `queue list`
   add "behind main by N" from git.
 
@@ -1650,7 +1645,7 @@ reviewer can't start, the item is yours as soon as its checks pass.
   phase, or for a whole plan): the findings still show, and an agent may
   accept them. It's yours to set, like `review: accept`: an agent's `queue
   add` or proposal leaves it out and says so, and it counts only as you
-  approved it (Trust). A Fix conflicts item merges its target in, so weakened
+  approved it (Trust). An item with `merge_target:` merges its target in, so weakened
   tests that came with the target hold it too. `after_mode: checks` is
   unchanged: the next phase starts once checks pass, before any accept.
   Kept on the item: `weakened_scanned` (the commit), `weakened_found`,
