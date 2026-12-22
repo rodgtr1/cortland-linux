@@ -7172,6 +7172,123 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
+    // The commit you saw (docs/protocol.md): queue_show gives an item in
+    // review its branch's commit as `head`, and queue_accept with
+    // `expect_commit` accepts that commit or nothing.
+    void queueAcceptsOnlyTheExpectedCommit() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString qdir = queue::queueDir(root);
+        QVERIFY(QDir().mkpath(qdir));
+        auto call = [&](const char* action, const QString& id, QJsonObject more = {}) {
+            more[QStringLiteral("action")] = QString::fromLatin1(action);
+            more[QStringLiteral("id")] = id;
+            more[QStringLiteral("cwd")] = root;
+            return rig.ipc(more);
+        };
+        auto accept = [&](const QString& id, const QJsonValue& expect) {
+            return call("queue_accept", id, {{QStringLiteral("expect_commit"), expect}});
+        };
+        auto show = [&](const QString& id) {
+            return call("queue_show", id).value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+        };
+        auto error = [](const QJsonObject& res) { return res.value(QStringLiteral("error")).toString(); };
+        auto commit = [&](const QString& msg) {
+            return QString::fromUtf8(rig.git({QStringLiteral("commit-tree"), QStringLiteral("main^{tree}"), QStringLiteral("-p"),
+                                              QStringLiteral("main"), QStringLiteral("-m"), msg})).trimmed();
+        };
+        const QString a = commit(QStringLiteral("a")), b = commit(QStringLiteral("b"));
+        QCOMPARE(a.size(), 40);
+        QVERIFY(a != b);
+        auto inReview = [&](const QString& id, const QString& at) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("Item ") + id;
+            it.state = queue::State::Review;
+            it.branch = QStringLiteral("queue/") + id;
+            it.base = QStringLiteral("main");
+            it.checks = QStringLiteral("pass");
+            if (!at.isEmpty()) rig.git({QStringLiteral("branch"), it.branch, at});
+            return queue::saveItem(qdir, it);
+        };
+        auto fileOf = [&](const QString& id) {
+            QFile f(queue::itemPath(qdir, id));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const QString match = QStringLiteral("qexpa"), moved = QStringLiteral("qexpb"), gone = QStringLiteral("qexpc"),
+                      plain = QStringLiteral("qexpd");
+        QVERIFY(inReview(match, a));
+        QVERIFY(inReview(moved, a));
+        QVERIFY(inReview(gone, {}));
+        QVERIFY(inReview(plain, a));
+
+        // `head`: in review with a branch, in queue_show only.
+        QCOMPARE(show(match).value(QStringLiteral("head")).toString(), a);
+        QCOMPARE(show(gone).value(QStringLiteral("id")).toString(), gone);
+        QVERIFY(!show(gone).contains(QStringLiteral("head")));
+        const QJsonArray listed = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), root}})
+                                      .value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+        QCOMPARE(listed.size(), 4);
+        for (const QJsonValue& v : listed) QVERIFY(!v.toObject().contains(QStringLiteral("head")));
+
+        // Not a full commit id: refused, whatever the branch is at.
+        QByteArray before = fileOf(match);
+        QVERIFY(!before.isEmpty());
+        for (const QJsonValue& bad : {QJsonValue(QString()), QJsonValue(a.left(7)), QJsonValue(QStringLiteral("queue/qexpa")),
+                                      QJsonValue(a + QLatin1Char('0')), QJsonValue(QString(40, QLatin1Char('g'))),
+                                      QJsonValue(a + QLatin1Char('\n')), QJsonValue(7), QJsonValue(QJsonValue::Null)}) {
+            const QJsonObject res = accept(match, bad);
+            QVERIFY(!res.value(QStringLiteral("ok")).toBool());
+            QVERIFY2(error(res).startsWith(QStringLiteral("Invalid argument: expect_commit")), qPrintable(error(res)));
+            QCOMPARE(fileOf(match), before);
+        }
+
+        // The branch moved since: nothing accepted, both commits named.
+        rig.git({QStringLiteral("branch"), QStringLiteral("-f"), QStringLiteral("queue/") + moved, b});
+        before = fileOf(moved);
+        QJsonObject res = accept(moved, a);
+        QVERIFY(!res.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(error(res).startsWith(QStringLiteral("Nothing was accepted")) && error(res).contains(a.left(7)) &&
+                     error(res).contains(b.left(7)),
+                 qPrintable(error(res)));
+        QCOMPARE(fileOf(moved), before);
+        // Looked at again: what it's at now is accepted.
+        QCOMPARE(show(moved).value(QStringLiteral("head")).toString(), b);
+        res = accept(moved, b);
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(error(res)));
+        QCOMPARE(queue::loadItem(qdir, moved)->acceptedCommit, b);
+
+        // No branch to read: nothing accepted.
+        before = fileOf(gone);
+        res = accept(gone, a);
+        QVERIFY(!res.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(error(res).startsWith(QStringLiteral("Nothing was accepted: can't read")) && error(res).contains(a.left(7)),
+                 qPrintable(error(res)));
+        QCOMPARE(fileOf(gone), before);
+
+        // The commit you saw: accepted, and no `head` once it's done.
+        res = accept(match, a);
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(error(res)));
+        QCOMPARE(res.value(QStringLiteral("result")).toObject().value(QStringLiteral("accepted_commit")).toString(), a);
+        QVERIFY(queue::loadItem(qdir, match)->state == queue::State::Done);
+        QCOMPARE(show(match).value(QStringLiteral("state")).toString(), QStringLiteral("done"));
+        QVERIFY(!show(match).contains(QStringLiteral("head")));
+
+        // Without the field: whatever the branch is at, or no branch at all.
+        rig.git({QStringLiteral("branch"), QStringLiteral("-f"), QStringLiteral("queue/") + plain, b});
+        res = call("queue_accept", plain);
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(error(res)));
+        QCOMPARE(queue::loadItem(qdir, plain)->acceptedCommit, b);
+        res = call("queue_accept", gone);
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(error(res)));
+        QVERIFY(queue::loadItem(qdir, gone)->state == queue::State::Done);
+        QVERIFY(!res.value(QStringLiteral("result")).toObject().contains(QStringLiteral("accepted_commit")));
+    }
+
     // Accepted and published commits (docs/queue.md, "What a PR publishes"):
     // an accept keeps the branch's commit; Open PR and Push to PR publish
     // that commit only, after checking the branch still has it (no new

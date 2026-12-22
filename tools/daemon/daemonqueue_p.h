@@ -314,6 +314,9 @@ QHash<QString, QJsonObject> overlapViews(const QString& root, const QList<queue:
 // none. False, with `why`, when origin couldn't be asked or answers more
 // than one.
 bool originHead(const QString& root, const QString& branch, QString* sha, QString* why);
+// Whether `s` is a whole commit id (lowercase hex, SHA-1 or SHA-256), never a
+// name or a short id.
+bool isCommitId(const QString& s);
 // The commit of a full ref name ("refs/heads/main"); empty when there's none.
 QString branchCommit(const QString& root, const QString& ref);
 // A local branch's commit (queue::Tip), each asked of git once.

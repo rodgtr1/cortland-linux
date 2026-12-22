@@ -309,12 +309,18 @@ bool writeText(const QString& path, const QString& text) {
 // An item's JSON with what git knows: how far its branch is behind the
 // default branch. With `refs` (queue_list: every item at once), branches are
 // looked up in it instead of one git run each, and a done item's behind is
-// left out: it's finished, and done items pile up. queue_show passes none.
+// left out: it's finished, and done items pile up. queue_show passes none, and
+// gets `head`, the commit an item in review is at.
 QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QString& def, bool body,
                         const Refs* refs, bool withGit) {
     QJsonObject o = queue::toJson(it, body);
     o[QStringLiteral("file")] = queue::itemPath(queue::queueDir(root), it.id);
     if (!withGit) return o;
+    // Read before the rest: if the branch moves meanwhile, `head` is the older
+    // commit, and accepting with it (queue_accept's expect_commit) is refused.
+    if (!refs && it.state == queue::State::Review && !it.branch.isEmpty())
+        if (const QString head = branchCommit(root, QStringLiteral("refs/heads/") + it.branch); !head.isEmpty())
+            o[QStringLiteral("head")] = head;
     auto exists = [&](const QString& b) { return refs ? refs->local(b) : branchExists(root, b); };
     const bool skipBehind = it.state == queue::State::Dropped || (refs && it.state == queue::State::Done);
     if (!it.branch.isEmpty() && !skipBehind && exists(it.branch)) {
