@@ -56,6 +56,14 @@ struct Git {
 };
 // Timed out: killed, and `err` says after how long.
 Git git(const QString& dir, const QStringList& args, int timeoutMs = 60000);
+// The first `maxBytes` of what git prints, as bytes: past that, git is
+// stopped and `cut` set, so output of any size isn't held in memory.
+struct GitHead {
+    bool ok = false;
+    QByteArray out;
+    QString err;
+};
+GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs = 60000);
 // Open PR's and Update PR's pushes: a pre-push hook can run a test suite, so
 // they get as long as the Git panel's push does. A cortlandd that quits or
 // hands off meanwhile stays running until the push ends (~QCoreApplication
@@ -182,6 +190,13 @@ struct FixableUnit {
     queue::StackReady rd;
 };
 FixableUnit fixableUnit(const QString& root, const QString& sid, const QString& def);
+
+// ---- Reading an item remotely (daemonqueue_read.cpp) ----
+
+// queue_item_diff's and queue_evidence_read's whole replies, off the event
+// loop. `path`: only that file's patch.
+QJsonObject itemDiff(const QString& root, const QString& id, const std::optional<QString>& path);
+QJsonObject evidenceRead(const QString& root, const QString& id, const QString& name);
 
 // ---- Integration (daemonqueue_integration.cpp; docs/queue.md, "Integration") ----
 

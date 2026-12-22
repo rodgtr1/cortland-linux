@@ -1070,6 +1070,24 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return;
     }
 
+    // An item's diff, and a file its worker saved (daemonqueue_read.cpp):
+    // reads only, for a client reviewing it away from the desktop.
+    if (action == QLatin1String("queue_item_diff") || action == QLatin1String("queue_evidence_read")) {
+        const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
+        if (!queue::isItemId(id)) return fail(QStringLiteral("%1 needs an item id (q…)").arg(action));
+        const bool diff = action == QLatin1String("queue_item_diff");
+        const QString key = diff ? QStringLiteral("path") : QStringLiteral("name");
+        const QJsonValue v = r.value(key);
+        if (!v.isString() && !(diff && v.isUndefined()))
+            return fail(QStringLiteral("Invalid argument: %1 must be a string").arg(key));
+        const std::optional<QString> which = v.isString() ? std::optional<QString>(v.toString()) : std::nullopt;
+        inBackground(this, [root, id, diff, which] { return diff ? itemDiff(root, id, which) : evidenceRead(root, id, *which); },
+                     [c](const QJsonObject& o) {
+                         if (c && !c->closed()) c->reply(o);
+                     });
+        return;
+    }
+
     const bool hasChecks = repoHasChecks(root, m_config);
 
     if (action == QLatin1String("queue_add") &&

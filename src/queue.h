@@ -570,6 +570,16 @@ QJsonArray evidence(const QString& queueDir, const QString& id, int max = 200);
 // file (not a link) inside the item's evidence folder (itself not a link)
 // whose content is a video; else empty, and `why` says why not.
 QString evidenceVideo(const QString& queueDir, const QString& id, const QString& path, QString* why = nullptr);
+// The type an evidence file is given to a remote client as: image/png,
+// image/jpeg, image/gif or image/webp for a picture, text/plain for any text
+// (SVG and HTML too: never a type a browser would run), else empty: not given.
+QString evidenceMime(const QString& name);
+// The bytes of the evidence file `name` (relative to the item's folder), at
+// most kMaxEvidenceBytes. What's there may change after it was listed, so
+// each step is opened from the one before, following no link, and what was
+// opened must be a regular file inside the folder; else nothing, and `why`.
+constexpr qint64 kMaxEvidenceBytes = 8 * 1024 * 1024;
+std::optional<QByteArray> readEvidence(const QString& queueDir, const QString& id, const QString& name, QString* why = nullptr);
 
 // "Sort results by updated_at!" → "sort-results-by-updated-at", at most 40
 // characters, "item" when nothing is left.

@@ -17,6 +17,8 @@
 #include "followupfixture.h"
 #include "queueexplain.h"
 
+#include <sys/stat.h>
+
 using namespace queue;
 
 namespace {
@@ -2566,7 +2568,66 @@ private slots:
         QCOMPARE(ev[1][QStringLiteral("size")].toInt(), 5);
         QCOMPARE(evidence(qdir, QStringLiteral("q7k2m"), 2).size(), 2);
         QCOMPARE(evidenceKind(QStringLiteral("x.gif")), QStringLiteral("image"));
+        QCOMPARE(evidenceKind(QStringLiteral("x.html")), QStringLiteral("text"));
         QVERIFY(evidence(qdir, QStringLiteral("../x")).isEmpty());  // not an item id
+    }
+
+    // Reading a file for a remote client: opened step by step, so a link put
+    // in place of the file, a folder on the way or the evidence folder itself
+    // after it was listed is not followed.
+    void evidenceReadFollowsNoLink() {
+        QTemporaryDir tmp;
+        const QString qdir = tmp.path(), id = QStringLiteral("q7k2m");
+        const QString dir = evidenceDir(qdir, id);
+        QVERIFY(QDir().mkpath(dir + QStringLiteral("/more")));
+        QVERIFY(QDir().mkpath(tmp.filePath(QStringLiteral("out"))));
+        auto write = [&](const QString& path, const QByteArray& bytes) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(bytes);
+        };
+        write(dir + QStringLiteral("/a.txt"), "a");
+        write(dir + QStringLiteral("/more/b.txt"), "b");
+        write(tmp.filePath(QStringLiteral("out/b.txt")), "secret");
+        QString why;
+        auto read = [&](const QString& name) { why.clear(); return readEvidence(qdir, id, name, &why); };
+        QCOMPARE(read(QStringLiteral("a.txt")).value_or("none"), QByteArray("a"));
+        QCOMPARE(read(QStringLiteral("more/b.txt")).value_or("none"), QByteArray("b"));
+
+        for (const QString& bad : {QString(), QStringLiteral("."), QStringLiteral(".."), QStringLiteral("../q7k2m/a.txt"),
+                                   QStringLiteral("more/../a.txt"), QStringLiteral("more//b.txt"), QStringLiteral("./a.txt"),
+                                   dir + QStringLiteral("/a.txt"), tmp.filePath(QStringLiteral("out/b.txt"))}) {
+            QVERIFY2(!read(bad), qPrintable(bad));
+            QCOMPARE(why, QStringLiteral("not a name in the evidence folder"));
+        }
+        QVERIFY(!read(QStringLiteral("more")));  // a folder
+        QVERIFY(!read(QStringLiteral("gone.txt")));
+        QVERIFY(!readEvidence(qdir, QStringLiteral("../out"), QStringLiteral("b.txt")));
+
+        // Swapped for links after a listing.
+        QCOMPARE(evidence(qdir, id).size(), 2);
+        QVERIFY(QFile::remove(dir + QStringLiteral("/a.txt")));
+        QVERIFY(QFile::link(tmp.filePath(QStringLiteral("out/b.txt")), dir + QStringLiteral("/a.txt")));
+        QVERIFY(!read(QStringLiteral("a.txt")));
+        QVERIFY(QDir(dir + QStringLiteral("/more")).removeRecursively());
+        QVERIFY(QFile::link(tmp.filePath(QStringLiteral("out")), dir + QStringLiteral("/more")));
+        QVERIFY(!read(QStringLiteral("more/b.txt")));
+        // A pipe: refused, without waiting for a writer.
+        QCOMPARE(::mkfifo(QFile::encodeName(dir + QStringLiteral("/pipe.txt")).constData(), 0600), 0);
+        QVERIFY(!read(QStringLiteral("pipe.txt")));
+        QCOMPARE(why, QStringLiteral("not a regular file"));
+        QVERIFY(QDir(dir).removeRecursively());
+        QVERIFY(QFile::link(tmp.filePath(QStringLiteral("out")), dir));
+        QVERIFY(!read(QStringLiteral("b.txt")));
+        QCOMPARE(why, QStringLiteral("no evidence folder"));
+    }
+
+    void evidenceMime_neverActive() {
+        const QList<std::pair<const char*, const char*>> want{
+            {"a.png", "image/png"}, {"a.JPG", "image/jpeg"}, {"a.jpeg", "image/jpeg"}, {"a.gif", "image/gif"},
+            {"a.webp", "image/webp"}, {"a.svg", "text/plain"}, {"a.html", "text/plain"}, {"a.HTM", "text/plain"}, {"a.xml", "text/plain"}, {"a.md", "text/plain"},
+            {"a.webm", ""}, {"a.bin", ""}, {"a", ""}};
+        for (const auto& [name, mime] : want) QCOMPARE(evidenceMime(QLatin1String(name)), QLatin1String(mime));
     }
 
     // Opening a video checks it again as it's opened: a regular file (not a
@@ -3566,7 +3627,7 @@ private slots:
                               "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
                               "queue_escalate", "queue_overrule", "queue_proposal_add", "queue_proposal_change",
                               "queue_proposal_discard", "queue_set_lead", "queue_lead_panes",
-                              "queue_start_fix", "queue_stack_pr"})
+                              "queue_start_fix", "queue_stack_pr", "queue_item_diff", "queue_evidence_read"})
             QVERIFY(!agentMay(QLatin1String(a)));
     }
 

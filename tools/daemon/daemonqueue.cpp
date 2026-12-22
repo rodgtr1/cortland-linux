@@ -100,13 +100,12 @@ static QString durationText(int ms) {
     return QStringLiteral("%1 ms").arg(ms);
 }
 
-Git git(const QString& dir, const QStringList& args, int timeoutMs) {
+static void startGit(QProcess& p, const QString& dir, const QStringList& args) {
     offTheEventLoop("git", args);
     {
         const QMutexLocker lock(&gitRunsMutex);
         ++gitRuns[args.value(0)];
     }
-    QProcess p;
     p.setWorkingDirectory(dir);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
@@ -117,14 +116,51 @@ Git git(const QString& dir, const QStringList& args, int timeoutMs) {
     // core.fsmonitor names a program git runs: never one a worktree's config
     // (written from inside a sandboxed pane, say) chose.
     p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false")} + args);
+}
+
+static QString timedOut(const QStringList& args, int timeoutMs) {
+    return QStringLiteral("git %1 timed out after %2").arg(args.value(0), durationText(timeoutMs));
+}
+
+Git git(const QString& dir, const QStringList& args, int timeoutMs) {
+    QProcess p;
+    startGit(p, dir, args);
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
-        return {false, {}, QStringLiteral("git %1 timed out after %2").arg(args.value(0), durationText(timeoutMs))};
+        return {false, {}, timedOut(args, timeoutMs)};
     }
     const bool normal = p.exitStatus() == QProcess::NormalExit;
     return {normal && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
             QString::fromUtf8(p.readAllStandardError()), normal ? p.exitCode() : -1};
+}
+
+GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs) {
+    QProcess p;
+    startGit(p, dir, args);
+    QElapsedTimer t;
+    t.start();
+    GitHead g;
+    bool ended = !p.waitForStarted(timeoutMs);
+    while (!ended && g.out.size() <= maxBytes && t.elapsed() < timeoutMs) {
+        const int left = qBound(1, int(timeoutMs - t.elapsed()), 200);
+        if (!p.waitForReadyRead(left)) ended = p.state() == QProcess::NotRunning || p.waitForFinished(1);
+        g.out += p.readAllStandardOutput();
+    }
+    const bool over = g.out.size() > maxBytes;
+    if (!ended) {
+        p.kill();
+        p.waitForFinished(1000);
+    }
+    if (over) {
+        g.out.truncate(maxBytes);
+        *cut = true;
+        g.ok = true;
+        return g;
+    }
+    g.err = ended ? QString::fromUtf8(p.readAllStandardError()) : timedOut(args, timeoutMs);
+    g.ok = ended && p.error() != QProcess::FailedToStart && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    return g;
 }
 
 // The main checkout of the repository holding `dir` (a worktree's too), so

@@ -7289,6 +7289,245 @@ private slots:
         QVERIFY(!res.value(QStringLiteral("result")).toObject().contains(QStringLiteral("accepted_commit")));
     }
 
+    // queue_item_diff: the branch's own changes since it left its base, made
+    // from one commit; one file's patch by its exact name; cut at 512 KiB on
+    // a line boundary; no program the repository names is run.
+    void queueItemDiffReadsTheBranchsChanges() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        auto git = [&](const QString& args) { return rig.git(args.split(QLatin1Char(' '))); };
+        auto file = [&](const QString& name, const QByteArray& text) { rig.write(QStringLiteral("repo/") + name, text); };
+        file(QStringLiteral("old name.txt"), "one\ntwo\nthree\nfour\nfive\n");
+        file(QStringLiteral("gone.txt"), "bye\n");
+        file(QStringLiteral("swap"), "was a file\n");
+        git(QStringLiteral("add -A"));
+        git(QStringLiteral("commit -qm base"));
+
+        const QString id = QStringLiteral("qdfaa"), branch = QStringLiteral("queue/qdfaa");
+        git(QStringLiteral("checkout -qb ") + branch);
+        file(QStringLiteral("code.txt"), "start\nmore\n");
+        file(QStringLiteral("new.txt"), "a\nb\n");
+        file(QStringLiteral("pic.bin"), QByteArray("\0\1\2\0", 4));
+        file(QStringLiteral("*.txt"), "a name git could take as a pattern\n");
+        git(QStringLiteral("rm -q gone.txt swap"));
+        file(QStringLiteral("swap/inside.txt"), "now a folder\n");
+        rig.git({QStringLiteral("mv"), QStringLiteral("old name.txt"), QStringLiteral("renamed.txt")});
+        file(QStringLiteral("renamed.txt"), "one\ntwo\nthree\nfour\nfive\nsix\n");
+        git(QStringLiteral("add -A"));
+        git(QStringLiteral("commit -qm work"));
+        const QString work = QString::fromUtf8(git(QStringLiteral("rev-parse HEAD"))).trimmed();
+        git(QStringLiteral("checkout -q main"));
+        // main moved on: not the item's change.
+        file(QStringLiteral("elsewhere.txt"), "main's\n");
+        git(QStringLiteral("add -A"));
+        git(QStringLiteral("commit -qm later"));
+        // Programs the repository's own files and config name, and settings
+        // that would change the patch's form.
+        rig.write(QStringLiteral("evil.sh"), "#!/bin/sh\ntouch " + rig.dir.filePath(QStringLiteral("ran")).toUtf8() + "\n");
+        const QString evil = rig.dir.filePath(QStringLiteral("evil.sh"));
+        QVERIFY(QFile::setPermissions(evil, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        rig.write(QStringLiteral("repo/.git/info/attributes"), "*.txt diff=evil\n");
+        for (const char* key : {"diff.external", "diff.evil.command", "diff.evil.textconv"})
+            rig.git({QStringLiteral("config"), QLatin1String(key), evil});
+        git(QStringLiteral("config color.diff always"));
+        git(QStringLiteral("config diff.noprefix true"));
+        git(QStringLiteral("config diff.renames false"));
+        git(QStringLiteral("diff HEAD~1 HEAD"));
+        QVERIFY(QFile::exists(rig.dir.filePath(QStringLiteral("ran"))));  // it would
+        rig.remove(QStringLiteral("ran"));
+
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString root = QFileInfo(rig.repo).canonicalFilePath(), qdir = queue::queueDir(root);
+        QVERIFY(QDir().mkpath(qdir));
+        auto item = [&](const QString& iid, const QString& on, const QString& base = QStringLiteral("main")) {
+            queue::Item it;
+            it.id = iid;
+            it.title = QStringLiteral("Item ") + iid;
+            it.state = queue::State::Review;
+            it.branch = on;
+            it.base = base;
+            return queue::saveItem(qdir, it);
+        };
+        auto ask = [&](const QString& iid, QJsonObject more = {}) {
+            more[QStringLiteral("action")] = QStringLiteral("queue_item_diff");
+            more[QStringLiteral("id")] = iid;
+            more[QStringLiteral("cwd")] = root;
+            return rig.ipc(more);
+        };
+        auto result = [](const QJsonObject& r) { return r.value(QStringLiteral("result")).toObject(); };
+        auto error = [](const QJsonObject& r) { return r.value(QStringLiteral("error")).toString(); };
+        auto patchOf = [&](const QString& path) {
+            const QJsonObject r = ask(id, {{QStringLiteral("path"), path}});
+            return r.value(QStringLiteral("ok")).toBool() ? result(r).value(QStringLiteral("patch")).toString() : error(r);
+        };
+        QVERIFY(item(id, branch));
+        const QByteArray refs = git(QStringLiteral("for-each-ref")), trees = git(QStringLiteral("worktree list"));
+
+        QJsonObject r = ask(id);
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(error(r)));
+        r = result(r);
+        QCOMPARE(r.value(QStringLiteral("commit")).toString(), work);
+        QCOMPARE(r.value(QStringLiteral("base")).toString(), QStringLiteral("main"));
+        QCOMPARE(r.value(QStringLiteral("truncated")), QJsonValue(false));
+        QVERIFY(!r.contains(QStringLiteral("files_total")));
+        const QJsonArray files = r.value(QStringLiteral("files")).toArray();
+        QStringList got;
+        for (const QJsonValue& v : files) {
+            const QJsonObject f = v.toObject();
+            got << QStringLiteral("%1 %2 +%3 -%4%5%6")
+                       .arg(f.value(QStringLiteral("status")).toString(), f.value(QStringLiteral("path")).toString())
+                       .arg(f.value(QStringLiteral("added")).toInt(-1)).arg(f.value(QStringLiteral("deleted")).toInt(-1))
+                       .arg(f.value(QStringLiteral("binary")).toBool() ? QStringLiteral(" binary") : QString(),
+                            f.contains(QStringLiteral("old_path")) ? QStringLiteral(" from ") + f.value(QStringLiteral("old_path")).toString()
+                                                                   : QString());
+        }
+        got.sort();
+        QStringList want{QStringLiteral("added *.txt +1 -0"), QStringLiteral("added new.txt +2 -0"),
+                         QStringLiteral("added pic.bin +0 -0 binary"), QStringLiteral("added swap/inside.txt +1 -0"),
+                         QStringLiteral("deleted gone.txt +0 -1"), QStringLiteral("deleted swap +0 -1"),
+                         QStringLiteral("modified code.txt +1 -0"), QStringLiteral("renamed renamed.txt +1 -0 from old name.txt")};
+        want.sort();
+        QCOMPARE(got, want);
+        const QString whole = r.value(QStringLiteral("patch")).toString();
+        QCOMPARE(whole.count(QStringLiteral("diff --git ")), 8);
+        QVERIFY(whole.contains(QStringLiteral("diff --git a/code.txt b/code.txt")) && whole.contains(QStringLiteral("\n+more\n")));
+        QVERIFY(!whole.contains(QLatin1Char('\033')) && !whole.contains(QStringLiteral("elsewhere")));
+
+        // One file: that one alone, however its name reads to git.
+        QVERIFY(patchOf(QStringLiteral("*.txt")).startsWith(QStringLiteral("diff --git a/*.txt b/*.txt")));
+        for (const char* one : {"*.txt", "new.txt", "gone.txt", "swap", "swap/inside.txt", "pic.bin", "code.txt", "renamed.txt"})
+            QVERIFY2(patchOf(QLatin1String(one)).count(QStringLiteral("diff --git ")) == 1, one);
+        QVERIFY(patchOf(QStringLiteral("renamed.txt")).contains(QStringLiteral("rename from old name.txt\nrename to renamed.txt")));
+        QVERIFY(patchOf(QStringLiteral("pic.bin")).contains(QStringLiteral("Binary files /dev/null and b/pic.bin differ")));
+        QCOMPARE(result(ask(id, {{QStringLiteral("path"), QStringLiteral("new.txt")}})).value(QStringLiteral("files")).toArray(), files);
+        QVERIFY(!QFile::exists(rig.dir.filePath(QStringLiteral("ran"))));
+        // Not one of its files.
+        for (const char* bad : {"elsewhere.txt", "old name.txt", "", ".", "swap/", "../repo/new.txt", ":(glob)**", "--output=x"})
+            QVERIFY2(patchOf(QLatin1String(bad)).contains(QStringLiteral("isn't a file qdfaa changes")), bad);
+        QVERIFY(error(ask(id, {{QStringLiteral("path"), 7}})).startsWith(QStringLiteral("Invalid argument: path")));
+
+        // Nothing was made or moved.
+        QCOMPARE(git(QStringLiteral("for-each-ref")), refs);
+        QCOMPARE(git(QStringLiteral("worktree list")), trees);
+
+        // Past 512 KiB: cut after a whole line; a small file still comes whole.
+        git(QStringLiteral("checkout -qb queue/qdfbb main"));
+        QByteArray lines;
+        for (int i = 0; lines.size() < 700 * 1024; ++i) lines += "line \xc3\xa9 " + QByteArray::number(i) + "\n";
+        file(QStringLiteral("big.txt"), lines);
+        file(QStringLiteral("small.txt"), "s\n");
+        git(QStringLiteral("add -A"));
+        git(QStringLiteral("commit -qm big"));
+        git(QStringLiteral("checkout -q main"));
+        QVERIFY(item(QStringLiteral("qdfbb"), QStringLiteral("queue/qdfbb")));
+        r = result(ask(QStringLiteral("qdfbb")));
+        QCOMPARE(r.value(QStringLiteral("truncated")), QJsonValue(true));
+        const QByteArray cut = r.value(QStringLiteral("patch")).toString().toUtf8();
+        QVERIFY(cut.size() <= 512 * 1024 && cut.size() > 512 * 1024 - 100);
+        QVERIFY(cut.endsWith('\n') && !cut.contains("\xef\xbf\xbd"));
+        QCOMPARE(r.value(QStringLiteral("files")).toArray().size(), 2);
+        r = result(ask(QStringLiteral("qdfbb"), {{QStringLiteral("path"), QStringLiteral("small.txt")}}));
+        QCOMPARE(r.value(QStringLiteral("truncated")), QJsonValue(false));
+        QVERIFY(r.value(QStringLiteral("patch")).toString().endsWith(QStringLiteral("+s\n")));
+
+        // Nothing to compare: said so.
+        QVERIFY(item(QStringLiteral("qdfcc"), {}));
+        QVERIFY(item(QStringLiteral("qdfdd"), QStringLiteral("queue/deleted")));
+        QVERIFY(item(QStringLiteral("qdfee"), branch, QStringLiteral("queue/no-base")));
+        QVERIFY2(error(ask(QStringLiteral("qdfcc"))).contains(QStringLiteral("has no branch yet")), qPrintable(error(ask(QStringLiteral("qdfcc")))));
+        QVERIFY(error(ask(QStringLiteral("qdfdd"))).contains(QStringLiteral("branch queue/deleted is gone")));
+        QVERIFY(error(ask(QStringLiteral("qdfee"))).contains(QStringLiteral("base queue/no-base is gone")));
+        QCOMPARE(error(ask(QStringLiteral("qdfzz"))), QStringLiteral("No queue item qdfzz"));
+        QVERIFY(error(ask(QStringLiteral("../x"))).contains(QStringLiteral("needs an item id")));
+    }
+
+    // queue_evidence_read: a file by the name it's listed under, pictures and
+    // text only, never a path, a link or more than 8 MiB.
+    void queueEvidenceReadGivesOneListedFile() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString root = QFileInfo(rig.repo).canonicalFilePath(), qdir = queue::queueDir(root), id = QStringLiteral("qevaa");
+        const QString dir = queue::evidenceDir(qdir, id);
+        QVERIFY(QDir().mkpath(dir + QStringLiteral("/more")));
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("Item");
+        it.state = queue::State::Review;
+        QVERIFY(queue::saveItem(qdir, it));
+        auto file = [&](const QString& path, const QByteArray& bytes) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
+        };
+        const QByteArray png = QByteArray::fromHex("89504e470d0a1a0a0001ff");
+        const QByteArray most(8 * 1024 * 1024, 'x');
+        QVERIFY(file(dir + QStringLiteral("/after.png"), png));
+        QVERIFY(file(dir + QStringLiteral("/more/run.log"), "ok\n"));
+        QVERIFY(file(dir + QStringLiteral("/drawing.svg"), "<svg onload=\"x()\"/>"));
+        QVERIFY(file(dir + QStringLiteral("/page.html"), "<script>x()</script>"));
+        QVERIFY(file(dir + QStringLiteral("/clip.webm"), "v"));
+        QVERIFY(file(dir + QStringLiteral("/most.txt"), most));
+        QVERIFY(file(dir + QStringLiteral("/over.txt"), most + "x"));
+        QVERIFY(file(rig.dir.filePath(QStringLiteral("secret.txt")), "secret"));
+        QVERIFY(QFile::link(rig.dir.filePath(QStringLiteral("secret.txt")), dir + QStringLiteral("/link.txt")));
+        QVERIFY(QFile::link(rig.dir.path(), dir + QStringLiteral("/linked")));
+
+        auto ask = [&](const QJsonValue& name, const QString& of = QStringLiteral("qevaa")) {
+            return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_evidence_read")}, {QStringLiteral("id"), of},
+                            {QStringLiteral("name"), name}, {QStringLiteral("cwd"), root}});
+        };
+        auto error = [&](const QJsonValue& name) { return ask(name).value(QStringLiteral("error")).toString(); };
+        auto gives = [&](const QString& name, const char* kind, const char* mime, const QByteArray& bytes) {
+            const QJsonObject want{{QStringLiteral("name"), name}, {QStringLiteral("kind"), QLatin1String(kind)},
+                                   {QStringLiteral("size"), bytes.size()}, {QStringLiteral("mime"), QLatin1String(mime)},
+                                   {QStringLiteral("data"), QString::fromLatin1(bytes.toBase64())}};
+            return ask(name).value(QStringLiteral("result")).toObject() == want;
+        };
+        QVERIFY(gives(QStringLiteral("after.png"), "image", "image/png", png));
+        QVERIFY(gives(QStringLiteral("more/run.log"), "text", "text/plain", "ok\n"));
+        QVERIFY(gives(QStringLiteral("drawing.svg"), "text", "text/plain", "<svg onload=\"x()\"/>"));
+        QVERIFY(gives(QStringLiteral("page.html"), "text", "text/plain", "<script>x()</script>"));
+        QVERIFY(gives(QStringLiteral("most.txt"), "text", "text/plain", most));
+        // Under what cortland-api passes on.
+        QVERIFY(QJsonDocument(ask(QStringLiteral("most.txt"))).toJson(QJsonDocument::Compact).size() < 16 * 1024 * 1024);
+
+        QVERIFY2(error(QStringLiteral("over.txt")).contains(QStringLiteral("over 8 MiB")), qPrintable(error(QStringLiteral("over.txt"))));
+        QVERIFY(error(QStringLiteral("clip.webm")).startsWith(QStringLiteral("Only pictures and text")));
+        for (const QString& bad : {QString(), QStringLiteral("none.txt"), QStringLiteral("../qevaa/after.png"), QStringLiteral("../qevaa.md"),
+                                   QStringLiteral("./after.png"), QStringLiteral("more/../after.png"), dir + QStringLiteral("/after.png"),
+                                   rig.dir.filePath(QStringLiteral("secret.txt")), QStringLiteral("more"), QStringLiteral("link.txt"),
+                                   QStringLiteral("linked/secret.txt")})
+            QVERIFY2(error(bad).startsWith(QStringLiteral("qevaa has no evidence file named")), qPrintable(bad));
+        QVERIFY(error(7).startsWith(QStringLiteral("Invalid argument: name")));
+        QVERIFY(error(QJsonValue::Undefined).startsWith(QStringLiteral("Invalid argument: name")));
+        QCOMPARE(ask(QStringLiteral("after.png"), QStringLiteral("qevzz")).value(QStringLiteral("error")).toString(),
+                 QStringLiteral("No queue item qevzz"));
+    }
+
+    // Both are the person's: an agent's pane is refused.
+    void queueItemReadsAreNotForAgents() {
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        LeadRig r;
+        wire(r.q.rig);
+        QVERIFY(r.ready({}));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(r.q.rig.sock); });
+        r.q.rig.write(QStringLiteral("reads.py"),
+                      "import json, os, socket, sys\n"
+                      "for action in ('queue_item_diff', 'queue_evidence_read'):\n"
+                      "    s = socket.socket(socket.AF_UNIX)\n"
+                      "    s.connect(os.environ['CORTLAND_SOCKET_PATH'])\n"
+                      "    s.sendall((json.dumps({'action': action, 'id': 'q7k2m', 'name': 'a.png', 'cwd': sys.argv[1]}) + '\\n').encode())\n"
+                      "    print(s.makefile().readline().strip(), flush=True)\n");
+        r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 1; "
+                              "python3 %1/reads.py %2 >%1/reads.out 2>&1; sleep 60").arg(r.q.rig.dir.path(), r.q.root));
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("reads.out")).count("Not from an agent's pane") == 2,
+                                  r.q.rig.read(QStringLiteral("reads.out")).constData(), 15000);
+    }
+
     // Accepted and published commits (docs/queue.md, "What a PR publishes"):
     // an accept keeps the branch's commit; Open PR and Push to PR publish
     // that commit only, after checking the branch still has it (no new
