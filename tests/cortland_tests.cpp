@@ -389,6 +389,16 @@ public:
     Q_INVOKABLE void setTabLayout(const QString&, const QVariantMap&) {}
 };
 
+// The command palette's helper: plain matching, no skills.
+class FakePaletteHelper : public QObject {
+    Q_OBJECT
+public:
+    Q_INVOKABLE int score(const QString& title, const QString& query) const {
+        return title.contains(query, Qt::CaseInsensitive) ? 1 : -1;
+    }
+    Q_INVOKABLE QVariantList skills(const QString&) const { return {}; }
+};
+
 // Loads plain stand-ins for the parts of Main.qml that need the rest of the app.
 class StubQml : public QQmlAbstractUrlInterceptor {
 public:
@@ -414,6 +424,7 @@ struct MainWindowRig {
     IpcServer server{dir.path() + "/cortland.sock"};
     FakeDaemonControl daemon;
     FakeDesktop desktop;
+    FakePaletteHelper palette;
     ProofCard card;
     QVariantMap rows;             // inbox rows by pane id
     QList<QJsonObject> requests;  // what the card asked cortlandd
@@ -453,7 +464,7 @@ struct MainWindowRig {
               "  function focusPanel() { forceActiveFocus() } }\n");
         write("qml/EditorPane.qml",
               "import QtQuick\nItem { property bool dimmed; property string paneId; property string filePath\n"
-              "  property var document: ({}); readonly property bool isEditorPane: true\n"
+              "  property var document: ({}); readonly property bool isEditorPane: true; property bool modified\n"
               "  readonly property bool isTerminal: false; property string paneTitle\n"
               "  signal closeRequested(); signal confirmLink(string url)\n"
               "  function openPath(path, line, column) { filePath = path } }\n");
@@ -502,6 +513,8 @@ struct MainWindowRig {
         }
         maps["remoteHelper"]->insert("isRemote", false);
         maps["remoteHelper"]->insert("notice", QString());
+        maps["remoteHelper"]->insert("availableHosts",
+                                     QVariant::fromValue(engine.evaluate("(function() { return [] })")));
         maps["approvals"]->insert("count", 0);
         maps["fileTree"]->insert("root", QString());
         maps["multiWindow"]->insert("otherWindowCount", 0);
@@ -513,6 +526,7 @@ struct MainWindowRig {
         ctx->setContextProperty("daemonControl", &daemon);
         ctx->setContextProperty("desktop", &desktop);
         ctx->setContextProperty("proofCard", &card);
+        ctx->setContextProperty("paletteHelper", &palette);
         // legacyDaemon: no looking for a cortlandd's sessions.
         ctx->setContextProperty("launch", QVariantMap{{"scripted", true}, {"command", ""}, {"directory", "/tmp"},
                                                       {"daemonCheck", QVariantMap{{"legacyDaemon", true}}}});
@@ -573,6 +587,76 @@ struct MainWindowRig {
         const QString word = QString("typed%1x").arg(++n);
         type(word);
         return view->isVisible() && QTest::qWaitFor([&] { return view->visibleText().contains(word); }, 15000);
+    }
+};
+
+// A cortlandd of the test's own, which the panes' sessions run in.
+struct PrivateDaemon {
+    QTemporaryDir dir{QStringLiteral("/tmp/ct-end-XXXXXX")};
+    QString sock = dir.filePath(QStringLiteral("d.sock"));
+    QProcess process;
+
+    static QString binary() {
+        return QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+    }
+    bool start() {
+        process.start(binary(), {"--socket", sock, "--idle-timeout", "10000"});
+        if (!process.waitForStarted(3000) || !QTest::qWaitFor([&] { return QFileInfo::exists(sock); }, 3000)) return false;
+        DaemonPty::setSocketPathOverride(sock);
+        return true;
+    }
+    void stop() {
+        process.terminate();
+        if (!process.waitForFinished(3000)) process.kill();
+        process.waitForFinished(3000);
+    }
+    ~PrivateDaemon() {
+        if (process.state() != QProcess::NotRunning) {
+            DaemonPty::killAllSessions(sock);
+            stop();
+        }
+        DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+    }
+    // The pids of the sessions running.
+    QList<pid_t> running() const {
+        QJsonArray list;
+        DaemonPty::listSessions(list, sock);
+        QList<pid_t> out;
+        for (const QJsonValue& s : list)
+            if (!s[QStringLiteral("exited")].toBool()) out << pid_t(s[QStringLiteral("pid")].toInteger());
+        return out;
+    }
+};
+
+// End All Sessions as the person uses it, in Main.qml's window.
+struct EndSessionsRig : MainWindowRig {
+    bool ready() {
+        if (!window || !QTest::qWaitForWindowExposed(window)) return false;
+        window->requestActivate();
+        return QTest::qWaitFor([&] { return tabs() == 1 && running(0); }, 15000);
+    }
+    bool running(int tab) { return eval(QString("grids.itemAt(%1).activeView.running").arg(tab)).toBool(); }
+    bool dialogOpen() { return eval("endSessionsDialog.opened").toBool(); }
+    QString alert() { return eval("alertDialog.opened ? alertDialog.text : ''").toString(); }
+    // Picks it in the command palette, by keyboard.
+    void pick() {
+        QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(QTest::qWaitFor([&] { return eval("commandPalette.opened").toBool(); }));
+        type("End All Sessions");
+        QTest::keyClick(window, Qt::Key_Return);
+    }
+    void press(const QString& button) {
+        QTest::qWait(50);  // laid out in the window's next polish
+        QQuickItem* b = find(button);
+        QVERIFY2(b, qPrintable(button));
+        click(b);
+    }
+    void shot(const QString& name) {
+        const QString dir = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+        if (dir.isEmpty()) return;
+        QDir().mkpath(dir);
+        QTest::qWait(300);
+        window->grabWindow().save(QDir(dir).filePath(name + ".png"));
     }
 };
 
@@ -4841,6 +4925,226 @@ private slots:
         // Escape reaches the card, and the pane behind it then has the keys.
         QTest::keyClick(rig.window, Qt::Key_Escape);
         QVERIFY(rig.typingReachesVisiblePane());
+    }
+
+    // End All Sessions asks with the number running, ones without a pane
+    // included. Cancel ends nothing; confirming ends them and closes their
+    // panes, not editors or panes that had exited before.
+    void endAllSessionsAsksThenClosesTheirPanes() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        QVERIFY(rig.eval("grids.itemAt(0).activeView.daemonBacked").toBool());
+        const QString shell = rig.pane(0);
+        // An editor beside the shell, a worker, a worker that has exited, and
+        // a session no pane shows.
+        QVERIFY(rig.eval(QString("grids.itemAt(0).splitWithEditor('%1', 'row', 'notes', '/tmp/notes.txt', 0, 0, false)")
+                             .arg(shell)).toBool());
+        rig.eval("(() => { const e = grids.itemAt(0).views['notes']; e.document = { fileName: 'notes.txt' }; e.modified = true })()");
+        QCOMPARE(rig.eval("grids.itemAt(0).unsavedFiles()").toStringList(), QStringList{"notes.txt"});
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], 'worker')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.running(1), 15000);
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'echo finished'], 'exited')");
+        const QString exited = rig.pane(2);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.eval("grids.itemAt(2).activeView").value<TerminalView*>()->processExited(), 15000);
+        rig.eval("win.selectTab(1)");  // any key, the palette's too, closes an exited pane that has the keys
+        QTRY_VERIFY(rig.eval("grids.itemAt(1).activeView.activeFocus").toBool());
+        {
+            DaemonPty noPane;
+            QVERIFY(noPane.start("/bin/sh", {"-c", "exec sleep 60"}, "/tmp", {}, 80, 24, 0, 0));
+        }
+        QTRY_COMPARE(daemon.running().size(), 3);
+        const QList<pid_t> pids = daemon.running();
+
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        QCOMPARE(rig.eval("endSessionsDialog.title").toString(), QStringLiteral("End all 3 sessions?"));
+        QCOMPARE(rig.find("endSessionsConfirm")->property("text").toString(), QStringLiteral("End All Sessions"));
+        rig.shot("1-end-all-3-sessions");
+        rig.press("endSessionsCancel");
+        QTRY_VERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        QCOMPARE(daemon.running(), pids);
+        QCOMPARE(rig.tabs(), 3);
+        // Escape cancels too.
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        QCOMPARE(daemon.running(), pids);
+        QCOMPARE(rig.tabs(), 3);
+
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        rig.press("endSessionsConfirm");
+        QTRY_VERIFY(daemon.running().isEmpty());
+        for (const pid_t pid : pids) QTRY_VERIFY(::kill(pid, 0) != 0);
+        QTRY_COMPARE(rig.tabs(), 2);
+        QCOMPARE(rig.eval("paneLayout.panes(grids.itemAt(0).tree)").toStringList(), QStringList{"notes"});
+        QCOMPARE(rig.eval("grids.itemAt(0).unsavedFiles()").toStringList(), QStringList{"notes.txt"});
+        QCOMPARE(rig.pane(1), exited);
+        QVERIFY(rig.alert().isEmpty());
+        QTRY_VERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        rig.shot("2-after-ending-editor-and-exited-pane-stay");
+
+        // Nothing left to end: says so, and asks nothing.
+        rig.pick();
+        QTRY_COMPARE(rig.alert(), QStringLiteral("No sessions are running in cortlandd."));
+        QVERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        rig.shot("3-none-running");
+    }
+
+    // The window's last pane closing leaves one fresh tab, not a quit.
+    void endAllSessionsKeepsAFreshTab() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        const QString before = rig.pane(0);
+        const QList<pid_t> pids = daemon.running();
+        QCOMPARE(pids.size(), 1);
+
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        QCOMPARE(rig.eval("endSessionsDialog.title").toString(), QStringLiteral("End 1 session?"));
+        QCOMPARE(rig.find("endSessionsConfirm")->property("text").toString(), QStringLiteral("End Session"));
+        rig.shot("4-end-1-session");
+        rig.press("endSessionsConfirm");
+        QTRY_VERIFY(::kill(pids[0], 0) != 0);
+        QTRY_VERIFY(rig.tabs() == 1 && rig.pane(0) != before && rig.running(0));
+        QVERIFY(rig.window->isVisible());
+        QTRY_VERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        QVERIFY(rig.typingReachesVisiblePane());
+        QVERIFY(!daemon.running().contains(pids[0]));
+    }
+
+    // cortlandd gone before it's asked, gone once the person has answered, and
+    // one that takes the kill without answering: each says so, closing nothing.
+    void endAllSessionsSaysWhenItCouldNot() {
+        const QString unreachable = QStringLiteral("Cortland couldn't reach cortlandd, so nothing was stopped.");
+        EndSessionsRig rig;  // no cortlandd: its shell runs in the window
+        QVERIFY(rig.ready());
+        const QString pane = rig.pane(0);
+        rig.pick();
+        QTRY_COMPARE(rig.alert(), unreachable);
+        QVERIFY(!rig.eval("endSessionsDialog.visible").toBool());
+        rig.shot("5-unreachable");
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rig.eval("alertDialog.visible").toBool());
+
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-mute-XXXXXX"));
+        const QByteArray sock = dir.filePath("d.sock").toUtf8();
+        const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(listenFd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        QVERIFY(sock.size() < int(sizeof(addr.sun_path)));
+        ::memcpy(addr.sun_path, sock.constData(), size_t(sock.size()));
+        QCOMPARE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        QCOMPARE(::listen(listenFd, 4), 0);
+        std::atomic<bool> stop{false};
+        std::atomic<int> kills{0};
+        std::thread server([&] {
+            while (!stop.load()) {
+                pollfd p{listenFd, POLLIN, 0};
+                if (::poll(&p, 1, 50) <= 0) continue;
+                const int fd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (fd < 0) continue;
+                const auto send = [fd](const QByteArray& d) { (void)::send(fd, d.constData(), size_t(d.size()), MSG_NOSIGNAL); };
+                QByteArray in;
+                bool open = true;
+                while (open && !stop.load()) {
+                    pollfd c{fd, POLLIN, 0};
+                    if (::poll(&c, 1, 50) <= 0) continue;
+                    char buf[4096];
+                    const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    in.append(buf, n);
+                    cortlandd::Frame f;
+                    while (open && cortlandd::decodeFrame(in, f) == cortlandd::DecodeResult::Ok) {
+                        if (f.type == cortlandd::FrameType::Hello) {
+                            send(cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {}, cortlandd::buildId()));
+                        } else if (f.type == cortlandd::FrameType::List) {
+                            send(cortlandd::encodeJsonFrame(cortlandd::FrameType::SessionList,
+                                {{"sessions", QJsonArray{QJsonObject{{"sessionId", "s1"}, {"exited", false}},
+                                                         QJsonObject{{"sessionId", "s2"}, {"exited", true}}}}}));
+                        } else if (f.type == cortlandd::FrameType::KillAll) {
+                            ++kills;
+                            open = false;
+                        }
+                    }
+                }
+                ::close(fd);
+            }
+        });
+        const auto cleanup = qScopeGuard([&] {
+            stop.store(true);
+            server.join();
+            ::close(listenFd);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+        DaemonPty::setSocketPathOverride(QString::fromUtf8(sock));
+
+        // A session that has exited isn't counted.
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        QCOMPARE(rig.eval("endSessionsDialog.title").toString(), QStringLiteral("End 1 session?"));
+        rig.press("endSessionsConfirm");
+        QTRY_COMPARE(rig.alert(), QStringLiteral("cortlandd didn't answer, so sessions may still be running."));
+        QCOMPARE(kills.load(), 1);
+        rig.shot("6-unconfirmed");
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rig.eval("alertDialog.visible || endSessionsDialog.visible").toBool());
+
+        rig.pick();
+        QTRY_VERIFY(rig.dialogOpen());
+        DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        rig.press("endSessionsConfirm");
+        QTRY_COMPARE(rig.alert(), unreachable);
+        QCOMPARE(kills.load(), 1);
+        QCOMPARE(rig.tabs(), 1);
+        QCOMPARE(rig.pane(0), pane);
+        QVERIFY(rig.running(0));
+    }
+
+    // Quit and end sessions: the quit dialog is the only question.
+    void quittingWithEndAsksOnce() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], 'worker')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.running(1), 15000);
+        {
+            DaemonPty noPane;
+            QVERIFY(noPane.start("/bin/sh", {"-c", "exec sleep 60"}, "/tmp", {}, 80, 24, 0, 0));
+        }
+        QTRY_COMPARE(daemon.running().size(), 3);
+
+        const bool quitOnLast = QGuiApplication::quitOnLastWindowClosed();
+        QGuiApplication::setQuitOnLastWindowClosed(false);
+        const auto restore = qScopeGuard([&] { QGuiApplication::setQuitOnLastWindowClosed(quitOnLast); });
+        auto* dialog = rig.eval("endSessionsDialog").value<QObject*>();
+        auto* alert = rig.eval("alertDialog").value<QObject*>();
+        auto* quit = rig.eval("quitDialog").value<QObject*>();
+        QVERIFY(dialog && alert && quit);
+        QSignalSpy askedAgain(dialog, SIGNAL(aboutToShow())), alerted(alert, SIGNAL(aboutToShow())),
+            quitAsked(quit, SIGNAL(aboutToShow()));
+        rig.window->close();
+        QTRY_VERIFY(rig.eval("quitDialog.opened").toBool());
+        QVERIFY(rig.window->isVisible());
+        QCOMPARE(daemon.running().size(), 3);
+        rig.eval("endButton.clicked()");
+        QTRY_VERIFY(!rig.window->isVisible());
+        rig.eval("Qt.application.aboutToQuit()");
+        // Ended by the time quitting goes on: nothing was waited for.
+        QCOMPARE(daemon.running().size(), 0);
+        QCOMPARE(quitAsked.count(), 1);
+        QCOMPARE(askedAgain.count(), 0);
+        QCOMPARE(alerted.count(), 0);
     }
 
     // An unsent Send it back note is kept with its own card.

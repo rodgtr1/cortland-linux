@@ -23,7 +23,16 @@ public:
 
     Q_INVOKABLE QVariantMap load();
     Q_INVOKABLE bool save(const QVariantMap& session);
+    // Kills every cortlandd session, asking nothing: for quitting, once the
+    // quit dialog has asked.
     Q_INVOKABLE bool stopAllDaemonSessions();
+    // For End All Sessions, which asks first: how many cortlandd sessions
+    // are running (exited ones it keeps for their output don't count), or -1
+    // when it can't be reached.
+    Q_INVOKABLE int runningDaemonSessionCount();
+    // Then kills them: "ended", "unreachable" (nothing was stopped) or
+    // "unconfirmed" (cortlandd didn't answer, so they may still be running).
+    Q_INVOKABLE QString endAllDaemonSessions();
     // Probes cortlandd on startup: if a legacy v1 daemon is running, returns
     // legacyDaemon=true and a user-facing notice without touching it; if a v2+
     // daemon has a different build id, triggers live takeover via --takeover.

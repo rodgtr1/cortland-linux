@@ -380,8 +380,59 @@ ApplicationWindow {
         }
     }
 
+    // For quitting: the quit dialog has asked, so this doesn't.
     function stopAllSessions() {
         session.stopAllDaemonSessions()
+    }
+
+    // The command palette's End All Sessions: asks first, and says why when
+    // there's nothing to end or it couldn't.
+    function askEndAllSessions() {
+        const count = session.runningDaemonSessionCount()
+        if (count > 0) {
+            endSessionsDialog.count = count
+            endSessionsDialog.open()
+        } else {
+            sayEndAllSessions(count < 0 ? "unreachable" : "none")
+        }
+    }
+
+    function endAllSessions() {
+        const result = session.endAllDaemonSessions()
+        if (result === "ended") closeEndedPanes()
+        else sayEndAllSessions(result)
+    }
+
+    function sayEndAllSessions(result) {
+        alertDialog.title = qsTr("End All Sessions")
+        alertDialog.text = result === "none" ? qsTr("No sessions are running in cortlandd.")
+            : result === "unreachable" ? qsTr("Cortland couldn't reach cortlandd, so nothing was stopped.")
+            : qsTr("cortlandd didn't answer, so sessions may still be running.")
+        alertDialog.open()
+    }
+
+    // After cortlandd ended every session: closes the panes that showed one
+    // (cortlandd doesn't tell them it's gone). Editors, changes and the queue
+    // stay, as do panes whose process had already exited, kept open for their
+    // final output, and shells running outside cortlandd.
+    function closeEndedPanes() {
+        const ended = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            for (const id of paneLayout.panes(g.tree)) {
+                const v = g.views[id]
+                if (v && v.isTerminal && v.daemonBacked && (v.running || v.connecting))
+                    ended.push({ tabId: g.tabId, paneId: id })
+            }
+        }
+        // By id: closing a tab's last pane closes the tab, moving the others,
+        // and the window's last tab is replaced by a fresh one.
+        for (const e of ended) {
+            const at = tabIndexOf(e.tabId)
+            if (at >= 0) grids.itemAt(at).removePane(e.paneId, false)
+        }
+        focusShown()
     }
 
     function closeIdleSessions() {
@@ -1260,7 +1311,7 @@ ApplicationWindow {
             { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
               run: () => win.continueInFreshSession(stack.currentIndex) },
             { title: qsTr("End All Sessions"), shortcut: "", icon: icon.close,
-              run: () => win.stopAllSessions() }
+              run: () => win.askEndAllSessions() }
         ]
         // The queue (experimental), for the focused pane's repository.
         if (config.queueEnabled && !remoteHelper.isRemote) {
@@ -1661,6 +1712,9 @@ ApplicationWindow {
             wrapMode: Text.WordWrap
             width: alertDialog.availableWidth
         }
+        // Escape closes it, also over a palette that is still closing.
+        focus: true
+        onOpened: forceActiveFocus()
         onClosed: win.focusShown()
     }
 
@@ -2416,6 +2470,43 @@ ApplicationWindow {
         }
         onAccepted: if (action) action()
         onClosed: win.focusShown()
+    }
+
+    ThemedDialog {
+        id: endSessionsDialog
+        objectName: "endSessionsDialog"
+        property int count: 0
+        anchors.centerIn: parent
+        modal: true
+        focus: true
+        title: count === 1 ? qsTr("End 1 session?") : qsTr("End all %1 sessions?").arg(count)
+        implicitWidth: Math.min(460, win.width - 80)
+        Label {
+            text: qsTr("This ends every agent and command running in cortlandd, including any that no pane shows.")
+            wrapMode: Text.WordWrap
+            width: endSessionsDialog.availableWidth
+        }
+        footer: DialogButtonBox {
+            Button {
+                id: endSessionsCancel
+                objectName: "endSessionsCancel"
+                text: qsTr("Cancel")
+                flat: true
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                objectName: "endSessionsConfirm"
+                text: endSessionsDialog.count === 1 ? qsTr("End Session") : qsTr("End All Sessions")
+                flat: true
+                Material.foreground: appTheme.error
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+        }
+        // Once open, as the palette it was picked in gives the keys back to
+        // the pane when it has closed. Cancel, so no stray key ends anything.
+        onOpened: endSessionsCancel.forceActiveFocus()
+        onAccepted: win.endAllSessions()
+        onClosed: if (!alertDialog.visible) win.focusShown()
     }
 
     ThemedDialog {

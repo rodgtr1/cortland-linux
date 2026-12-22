@@ -16,6 +16,7 @@ the next release's.
 - Open PR and Update PR in the queue no longer give up on a push after 60 seconds: a slow pre-push hook, such as one that runs your tests, gets 30 minutes, as a push from the Git panel does. If it runs out, the error says how long it waited
 - When a pull request conflicts with its target or its CI fails, its Queue card offers Fix with an agent, which opens an agent on the pull request's branch in a new tab to fix it with you. It replaces Fix conflicts and Repair PR
 - A lead agent reading a worker's proof no longer sees "verified" when Cortland has no checklist of what was asked: it gets "needs a look", matching the card's "Works as far as shown."
+- End All Sessions in the command palette asks first, with how many sessions are running, and says so when none are or when it couldn't end them. Afterwards it closes the panes whose sessions it ended; editors stay
 
 ## 1.0.0 (2026-12-20)
 

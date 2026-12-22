@@ -159,7 +159,7 @@ always_update = false
 
 Quitting with something running asks whether to **keep** the sessions or **end**
 them, background workers included. **End All Sessions** in the command palette
-ends them without quitting.
+asks first, then ends them without quitting and closes their panes.
 
 The service's socket is `$XDG_RUNTIME_DIR/cortland/cortlandd.sock` (mode `0600`)
 and its log is `~/.local/state/cortland/cortlandd.log`. The macOS app has

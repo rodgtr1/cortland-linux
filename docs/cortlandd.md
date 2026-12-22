@@ -208,7 +208,10 @@ capacity, earlier scrollback and terminal mode transitions are not replayed.
   their prompt while leaving busy panes (anything running in the foreground, or
   a command pane started with `argv`/`command`) alive in `cortlandd`. With
   `keep_running_on_quit = false`, quitting kills all sessions. **End All
-  Sessions** in the command palette sends `KillAll` to `cortlandd`.
+  Sessions** in the command palette counts the running sessions, asks, then
+  sends `KillAll` to `cortlandd` and closes the panes whose sessions it ended,
+  worker and restored panes included. Editors stay, as do panes that had
+  already exited.
 - **Reopening unattached sessions on launch (never auto-kill):** On every
   launch, regardless of `restore_session`, Cortland first probes `cortlandd`
   (upgrading a stale v2+ daemon via `--takeover`, or surfacing the legacy v1
