@@ -185,6 +185,41 @@ struct WorktreeRig {
     }
 };
 
+// A clone whose upstream has a commit it lacks and, when `diverged`, a
+// local commit of its own. Only the clone's config says who commits.
+struct PullRig {
+    Repo upstream;
+    QTemporaryDir parent;
+    QString clone;
+    explicit PullRig(bool diverged = true, const QString& branch = "main") : upstream(true, branch) {
+        upstream.write("a", "1");
+        upstream.commitAll("one");
+        clone = QFileInfo(parent.path()).canonicalFilePath() + "/clone";
+        Repo::gitIn(parent.path(), {"clone", "-q", upstream.path, clone});
+        git({"config", "user.name", "Test"});
+        git({"config", "user.email", "t@example.com"});
+        upstream.write("a", "2");
+        upstream.commitAll("theirs");
+        if (diverged) commit("b", "mine");
+    }
+    QString git(const QStringList& args) const { return Repo::gitIn(clone, args).trimmed(); }
+    void commit(const QString& name, const QString& message) const {
+        WorktreeRig::write(clone + '/' + name, message.toUtf8());
+        git({"add", "-A"});
+        git({"commit", "-q", "-m", message});
+    }
+    QByteArray config() const { return WorktreeRig::read(clone + "/.git/config"); }
+    // Pulls, and checks that the person's git config stayed as it was.
+    git::Result<QString> pull() const {
+        const QByteArray before = config();
+        const auto result = git::Service().pull(clone);
+        if (config() != before) QTest::qFail("Pull changed the git config", __FILE__, __LINE__);
+        return result;
+    }
+    bool merged() const { return git({"rev-list", "--count", "--merges", "HEAD"}) == "1"; }
+    QStringList subjects() const { return git({"log", "--topo-order", "--format=%s"}).split('\n'); }
+};
+
 // A repository with tracked.txt and a .gitignore for *.log (TurnSnapshotTests).
 void seedTracked(const Repo& r) {
     r.write("tracked.txt", "original\n");
@@ -1417,6 +1452,93 @@ private slots:
         const auto push = s.push(r.path);
         QVERIFY(!push.ok());
         QVERIFY(!push.error.message().isEmpty());
+    }
+
+    // MARK: - Pull
+
+    void pullMergesADivergedBranchWithNoSetting() {
+        PullRig rig;
+        const auto pulled = rig.pull();
+        QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+        QVERIFY(rig.merged());
+        QVERIFY(rig.subjects().contains("mine"));
+        QVERIFY(rig.subjects().contains("theirs"));
+    }
+
+    void pullStillRebasesWhenSetTo() {
+        PullRig rig;
+        rig.git({"config", "pull.rebase", "true"});
+        const auto pulled = rig.pull();
+        QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+        QCOMPARE(rig.subjects(), (QStringList{"mine", "theirs", "one"}));
+    }
+
+    void pullStillRefusesWhenFastForwardOnly() {
+        PullRig rig;
+        rig.git({"config", "pull.ff", "only"});
+        const QString head = rig.git({"rev-parse", "HEAD"});
+        const auto pulled = rig.pull();
+        QVERIFY(!pulled.ok());
+        QVERIFY2(pulled.error.message().contains("fast-forward"), qPrintable(pulled.error.message()));
+        QCOMPARE(rig.git({"rev-parse", "HEAD"}), head);
+    }
+
+    void pullFollowsOnlyItsOwnBranchsSetting_data() {
+        QTest::addColumn<QString>("branch");
+        QTest::addColumn<QString>("other");
+        QTest::newRow("plain") << "main" << "other";
+        QTest::newRow("capitals") << "Feature/Login" << "feature/login";
+        QTest::newRow("dots") << "release/1.2" << "release/1x2";
+        QTest::newRow("longer") << "fix" << "fix.rebase";
+        QTest::newRow("suffix") << "topic" << "me/topic";
+    }
+    void pullFollowsOnlyItsOwnBranchsSetting() {
+        QFETCH(QString, branch);
+        QFETCH(QString, other);
+        {
+            PullRig rig(true, branch);
+            rig.git({"config", "branch." + other + ".rebase", "true"});
+            const auto pulled = rig.pull();
+            QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+            QVERIFY(rig.merged());
+        }
+        PullRig rig(true, branch);
+        // A tag of the same name must not hide the branch.
+        rig.git({"tag", branch});
+        rig.git({"config", "branch." + branch + ".rebase", "true"});
+        const auto pulled = rig.pull();
+        QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+        QCOMPARE(rig.subjects(), (QStringList{"mine", "theirs", "one"}));
+    }
+
+    void pullFastForwards() {
+        PullRig rig(false);
+        const auto pulled = rig.pull();
+        QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+        QCOMPARE(rig.subjects(), (QStringList{"theirs", "one"}));
+        QCOMPARE(rig.git({"rev-parse", "HEAD"}), rig.git({"rev-parse", "@{upstream}"}));
+    }
+
+    void pullReportsAConflict() {
+        PullRig rig(false);
+        rig.commit("a", "mine");
+        const auto pulled = rig.pull();
+        QVERIFY(!pulled.ok());
+        QCOMPARE(pulled.error.command, QString("pull"));
+        QVERIFY(git::Service().statusSummary(rig.clone)->conflicted == 1);
+    }
+
+    void pullLeavesTheChoiceToGitWhenSettingsCannotBeRead() {
+        QList<QStringList> calls;
+        git::Service s([&](const QString&, const QStringList& args, const git::RunOptions&) {
+            calls << args;
+            git::ProcessResult r;
+            r.started = args.first() != "config";
+            r.exitCode = 0;
+            return r;
+        });
+        QVERIFY(s.pull("/repo").ok());
+        QCOMPARE(calls, (QList<QStringList>{git::pullConfigArgs(), {"pull"}}));
     }
 
     void gitTimesOut() {

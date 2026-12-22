@@ -99,6 +99,16 @@ struct ProcessResult {
 // never waits on a prompt; kills git when it overruns `options.timeoutMs`.
 ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, const RunOptions& options = {});
 
+// The read-only query for the settings that say how `git pull` combines
+// commits. cortlandd lets exactly these arguments through for remote windows,
+// and no other `git config`.
+QStringList pullConfigArgs();
+
+// Whether pullConfigArgs' output has a setting that applies to `branch` (its
+// full name): pull.rebase, pull.ff, or that
+// branch's own rebase. Another branch's doesn't count.
+bool pullIsConfigured(const QString& configOutput, const QString& branch);
+
 // The signature of runGit, so tests can record or fail calls.
 using Runner = std::function<ProcessResult(const QString&, const QStringList&, const RunOptions&)>;
 
@@ -271,6 +281,8 @@ public:
     // sheet, and time out after 30 minutes.
     Result<QString> commit(const QString& root, const QString& message) const;
     Result<QString> push(const QString& root) const;
+    // Merges when the branch and its upstream both have new commits, unless
+    // the person's git config says how to pull (see pullConfigArgs).
     Result<QString> pull(const QString& root) const;
     Result<QString> fetch(const QString& root) const;
 

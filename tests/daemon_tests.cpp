@@ -23760,6 +23760,13 @@ private slots:
         QVERIFY(!gitBadCmd.started);
         QVERIFY(gitBadCmd.startError.contains(QStringLiteral("Disallowed git subcommand")));
 
+        // Pull's own settings query is the one `config` that runs, and only as is.
+        const git::ProcessResult gitPullConfig = backend.runGit(repo, git::pullConfigArgs());
+        QVERIFY2(gitPullConfig.started, qPrintable(gitPullConfig.startError));
+        const git::ProcessResult gitPullConfigMore =
+            backend.runGit(repo, git::pullConfigArgs() + QStringList{QStringLiteral("--global")});
+        QVERIFY(!gitPullConfigMore.started);
+
         const git::ProcessResult gitBadFlag =
             backend.runGit(repo, {QStringLiteral("-c"), QStringLiteral("core.editor=id"), QStringLiteral("status")});
         QVERIFY(!gitBadFlag.started);
