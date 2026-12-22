@@ -68,7 +68,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: third_party/download
-          key: third-party-${{ hashFiles('bin/fetch-ghostty-vt', 'bin/fetch-tree-sitter-grammars', 'mise.toml') }}
+          key: third-party-${{ hashFiles('bin/fetch-ghostty-vt', 'bin/fetch-tree-sitter-grammars', 'bin/fetch-rapidcheck', 'mise.toml') }}
 
       # ccache keeps compiled objects between runs, so a push recompiles only
       # what it changed (the app, each test suite and the helpers all compile

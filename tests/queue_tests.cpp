@@ -7,6 +7,8 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <rapidcheck.h>
+
 #include "nestedfixstack.h"
 #include "queue.h"
 #include "queueaudit.h"
@@ -20,6 +22,9 @@
 #include <sys/stat.h>
 
 using namespace queue;
+
+// How RapidCheck prints a text.
+void showValue(const QString& s, std::ostream& os) { rc::show(s.toStdString(), os); }
 
 namespace {
 
@@ -46,6 +51,22 @@ QString readFile(const QString& path) {
     if (!f.open(QIODevice::ReadOnly)) return {};
     return QString::fromUtf8(f.readAll());
 }
+
+// Random text for the round trip rules: plain words mixed with what front
+// matter treats specially.
+rc::Gen<QString> anyText() {
+    const auto piece = rc::gen::element<std::string>(
+        "a", "fix", "Z9", " ", "  ", ":", ": ", "#", " #", "\"", "'", "\\", ",", ", ", "[", "]", "{", "}", "-", "- ", "---", "|",
+        ">", "%", "@", "`", "!", "&", "*", "\t", "\n", "/", "true", "0", "\xc3\xa9", "\xf0\x9f\x8e\x89");
+    return rc::gen::map(rc::gen::container<std::vector<std::string>>(piece), [](const std::vector<std::string>& pieces) {
+        QString s;
+        for (const std::string& p : pieces) s += QString::fromStdString(p);
+        return s;
+    });
+}
+
+// Front matter keeps a field on one line: a line break is saved as a space.
+QString oneLine(QString s) { return s.replace('\n', ' '); }
 
 }  // namespace
 
@@ -229,6 +250,48 @@ private slots:
         Item plain;
         plain.title = "t";
         QCOMPARE(renderItem(plain), QStringLiteral("---\ntitle: t\nstate: draft\n---\n"));
+    }
+
+    // Rules for any text, not chosen examples. A failure prints the smallest
+    // text that breaks the rule, and the RC_PARAMS that replay it.
+    void property_anyTextFieldSurvivesSaveAndLoad() {
+        QVERIFY(rc::check("title, reason and body survive save and load", [] {
+            Item it;
+            it.title = *anyText();
+            it.reason = *anyText();
+            it.body = *anyText();
+            const auto back = parseItem(renderItem(it), {});
+            RC_ASSERT(back.has_value());
+            RC_ASSERT(back->title.toStdString() == oneLine(it.title).toStdString());
+            RC_ASSERT(back->reason.toStdString() == oneLine(it.reason).toStdString());
+            RC_ASSERT(back->body.toStdString() == it.body.toStdString());
+        }));
+    }
+
+    void property_anyListEntrySurvivesSaveAndLoad() {
+        QVERIFY(rc::check("a list entry survives save and load", [] {
+            const QString entry = oneLine(*anyText());
+            RC_PRE(!entry.isEmpty());  // an empty entry is dropped
+            Item it;
+            it.tests = {"first", entry, "last"};
+            const auto back = parseItem(renderItem(it), {});
+            RC_ASSERT(back.has_value());
+            RC_ASSERT(back->tests.join('\n').toStdString() == it.tests.join('\n').toStdString());
+        }));
+    }
+
+    void list_quotedEntriesKeepCommasAndHashes() {
+        Item it;
+        it.sandboxAllow = {"/data/a,b", "/data/c # d"};
+        it.tests = {"adds(1, 2)", "it's, \"quoted\""};
+        const auto back = parseItem(renderItem(it), {});
+        QVERIFY(back);
+        QCOMPARE(back->sandboxAllow, it.sandboxAllow);
+        QCOMPARE(back->tests, it.tests);
+        // By hand: bare entries, a comment, and quotes that open nothing.
+        const auto hand = parseItem("---\ntests: [a, 'b, c' , don't, \"d]   # why, though\n---\n", {});
+        QVERIFY(hand);
+        QCOMPARE(hand->tests, (QStringList{"a", "b, c", "don't", "\"d"}));
     }
 
     void stackFile_roundTrip() {

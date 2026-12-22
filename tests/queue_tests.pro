@@ -10,3 +10,7 @@ TEMPLATE = app
 INCLUDEPATH += ../src
 HEADERS += nestedfixstack.h followupfixture.h ../src/queue.h ../src/queueaudit.h ../src/queuenext.h ../src/queueoverlap.h ../src/queuefollowup.h ../src/queuecandidate.h ../src/queueexplain.h ../src/taskboard.h
 SOURCES += queue_tests.cpp ../src/queue.cpp ../src/queueaudit.cpp ../src/queuenext.cpp ../src/queueoverlap.cpp ../src/queuefollowup.cpp ../src/queuecandidate.cpp ../src/queueexplain.cpp ../src/taskboard.cpp ../src/proof.cpp ../src/proofask.cpp
+
+# RapidCheck, for the property_ tests (bin/fetch-rapidcheck).
+QMAKE_CXXFLAGS += -isystem $$PWD/../third_party/rapidcheck/include
+LIBS += $$PWD/../third_party/rapidcheck/librapidcheck.a

@@ -61,6 +61,10 @@ fi
 if [ ! -f "$ROOT/third_party/tree-sitter-grammars/libgrammars.a" ]; then
     "$ROOT/bin/fetch-tree-sitter-grammars"
 fi
+case " $suites " in
+    *" queue "*)
+        [ -f "$ROOT/third_party/rapidcheck/librapidcheck.a" ] || "$ROOT/bin/fetch-rapidcheck" ;;
+esac
 
 # One build at a time per checkout (shared with bin/build).
 . "$ROOT/bin/checkout-lock"
