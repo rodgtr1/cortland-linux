@@ -2819,9 +2819,10 @@ the reviewer added), agent_review? ("reviewing", while the agent review
 runs), accepted_by? ("you" | "agent": who accepted it; cleared by retry),
 accepted_commit? (the branch's commit when it was accepted, or a fix's commit you
 accepted since with Update PR; cleared by retry),
-fix_started? (when you last started a fix on its branch, `queue_start_fix`),
+fix_started? (when you started the fix under way on its branch, `queue_start_fix`;
+cleared when you accept its commits, and by retry),
 reviewed_commit? (the commit accepted before you first accepted a fix's commits:
-nobody reviewed what's between it and `accepted_commit`; both cleared by retry),
+nobody reviewed what's between it and `accepted_commit`; cleared by retry),
 merge_target? (on an item the old Fix conflicts button made: the commit its worker merges in),
 pr_repair? (on an item the old Repair PR button made: the PR's commit whose checks failed),
 pr? (a loose item's PR URL, once `queue_stack_pr` made or found it),

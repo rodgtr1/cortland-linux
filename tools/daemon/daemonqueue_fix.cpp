@@ -370,6 +370,7 @@ QString DaemonServer::queueAcceptFix(const QString& root, const QString& id, int
     if (!it || it->state != queue::State::Done || it->acceptedCommit != from)
         return QStringLiteral("%1 changed while it was being pushed").arg(id);
     queue::acceptFix(*it, to);
+    it->fixStarted.clear();  // that fix is over: a later commit there isn't its
     QString error;
     if (!queue::saveItem(qdir, *it, &error)) return error;
     const QString text = queue::fixHistoryText(commits, from, to);
