@@ -4,6 +4,7 @@
 // part of daemonserver.h, and nothing else includes it.
 #pragma once
 
+#include "gitservice.h"
 #include "queue.h"
 #include "taskboard.h"
 
@@ -52,7 +53,13 @@ struct Git {
     QString err;
     int code = -1;  // its exit code (-1: it didn't run, crashed or timed out)
 };
+// Timed out: killed, and `err` says after how long.
 Git git(const QString& dir, const QStringList& args, int timeoutMs = 60000);
+// Open PR's and Update PR's pushes: a pre-push hook can run a test suite, so
+// they get as long as the Git panel's push does. A cortlandd that quits or
+// hands off meanwhile stays running until the push ends (~QCoreApplication
+// waits for the thread pool): git is left to finish, never killed mid-push.
+constexpr int kGitPushTimeoutMs = git::kUserOperationTimeoutMs;
 // `keepBytes`: only the last so many (or up to twice that) of a long output.
 Git gh(const QString& dir, const QStringList& args, int timeoutMs = 60000, qsizetype keepBytes = 0);
 

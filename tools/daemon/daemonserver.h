@@ -281,6 +281,8 @@ public:
     void setQueueLaunchHookForTest(std::function<void(const QString& item)> hook) { m_queueLaunchHook = std::move(hook); }
     // How long an integration operation waits for its branch.
     void setRefWaitForTest(qint64 ms) { m_refGate.setMaxWaitMs(ms); }
+    // How long Open PR's and Update PR's pushes may take (0: kGitPushTimeoutMs).
+    void setQueuePushTimeoutForTest(int ms) { m_queuePushTimeoutMs = ms; }
     void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
     bool paneLiveForTest(const QString& paneId) const {
         const DaemonSession* s = findSessionByPaneId(paneId);
@@ -1352,6 +1354,7 @@ private:
     QSet<QString> m_dirtyTasks;
     int m_taskFileWrites = 0;
     int m_queueSnapDelayMs = 0;
+    int m_queuePushTimeoutMs = 0;  // 0: kGitPushTimeoutMs (setQueuePushTimeoutForTest)
     std::function<void(const QString&)> m_queueLaunchHook;
     int m_queueReviewSnaps = 0;
     QString m_lastError;
