@@ -14,7 +14,7 @@ public:
     // The URL in plain text, 127.0.0.1 and 0.0.0.0 written as localhost;
     // empty when there is none.
     static QString urlIn(const QString& text);
-    // How the bar names it: "localhost:5173", without the scheme or a lone "/".
+    // How the bar names it: its host and port, "localhost:5173".
     static QString label(const QString& url);
 
 private:

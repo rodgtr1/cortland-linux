@@ -5338,31 +5338,33 @@ private slots:
         QCOMPARE(opened.first().first().toString(), log("left"));
     }
 
+    // The Mac app's ServerBannerDetectorTests, and a few more.
     void serverBannerFindsLocalServers() {
         const auto url = [](const QString& text) { return ServerBannerDetector().feed(text); };
-        QCOMPARE(url("  Local:   http://localhost:5173/\r\n"), QString("http://localhost:5173/"));
-        QCOMPARE(url("https://localhost:8443/app?x=1#top ready"), QString("https://localhost:8443/app?x=1#top"));
-        QCOMPARE(url("http://localhost"), QString("http://localhost"));
-        QCOMPARE(url("Running on http://127.0.0.1:5000"), QString("http://localhost:5000"));
+        QCOMPARE(url("Server running at http://localhost:3000/"), QString("http://localhost:3000/"));
+        QCOMPARE(url("on http://0.0.0.0:8080"), QString("http://localhost:8080"));
+        QCOMPARE(url("on http://127.0.0.1:8080"), QString("http://localhost:8080"));
+        QCOMPARE(url("Listening on port 4000"), QString("http://localhost:4000/"));
+        QVERIFY(url("listening on port 79").isEmpty());
+        QCOMPARE(url("listening on port 80"), QString("http://localhost:80/"));
+        QVERIFY(url("see https://example.com/docs for more").isEmpty());
+        QVERIFY(url("compiling module 42 of 97").isEmpty());
+        QCOMPARE(url("\x1b[32m➜\x1b[0m  Local: \x1b[36mhttp://localhost:3000/\x1b[0m"), QString("http://localhost:3000/"));
+
+        QCOMPARE(url("https://localhost:8443/App?x=1#top ready"), QString("https://localhost:8443/App?x=1#top"));
         QCOMPARE(url("Serving HTTP on 0.0.0.0 port 8000 (http://0.0.0.0:8000/) ..."), QString("http://localhost:8000/"));
-        QCOMPARE(url("Open http://localhost:3000/docs."), QString("http://localhost:3000/docs"));
-        QCOMPARE(url("Open http://localhost:3000."), QString("http://localhost:3000"));
-        QCOMPARE(url("Server listening on port 3000"), QString("http://localhost:3000/"));
+        QCOMPARE(url("http://localhost"), QString("http://localhost"));
         QCOMPARE(url("Listening on 8080."), QString("http://localhost:8080/"));
-        QCOMPARE(url("listening on 80"), QString("http://localhost:80/"));
+        QCOMPARE(url("listening on localhost:3000"), QString("http://localhost:3000/"));
+        QCOMPARE(url("listening on :3000"), QString("http://localhost:3000/"));
         // A URL goes before "listening on".
         QCOMPARE(url("listening on 9000, see http://localhost:4000/"), QString("http://localhost:4000/"));
-        // Vite's colors, and a link's own address.
-        QCOMPARE(url("\x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m"), QString("http://localhost:5173/"));
-        QCOMPARE(url("\x1b]8;;http://localhost:1/\x1b\\http://localhost:2/\x1b]8;;\x1b\\"), QString("http://localhost:2/"));
-
-        for (const char* none : {"", "ready in 300 ms", "localhost:5173", "https://example.com:3000/", "http://localhost.example.com/",
-                                 "http://localhosted:80/", "http://127.0.0.10/", "listening on 79", "listening on 70000", "listening on 123456",
-                                 "listening on 127.0.0.1:3000", "listening on socket"})
-            QVERIFY2(url(none).isEmpty(), none);
+        // Color inside the URL, and a link whose text is another address.
+        QCOMPARE(url("http://localhost:\x1b[1m5173\x1b[22m/"), QString("http://localhost:5173/"));
+        QCOMPARE(url("\x1b]8;;http://localhost:81/\x1b\\http://localhost:82/\x1b]8;;\x1b\\"), QString("http://localhost:82/"));
 
         QCOMPARE(ServerBannerDetector::label("http://localhost:5173/"), QString("localhost:5173"));
-        QCOMPARE(ServerBannerDetector::label("https://localhost:5173/app/"), QString("localhost:5173/app/"));
+        QCOMPARE(ServerBannerDetector::label("https://localhost:5173/app/?x=1"), QString("localhost:5173"));
         QCOMPARE(ServerBannerDetector::label("http://localhost"), QString("localhost"));
     }
 
@@ -5444,14 +5446,18 @@ private slots:
         auto* timer = pane->findChild<QTimer*>("serverTimer");
         QVERIFY(timer && timer->isActive());
         QCOMPARE(timer->interval(), 20000);
-        pane->sendText("http://localhost:3001/a/long/path/that/does/not/fit/in/a/small/split/pane\r\n");
-        QTRY_VERIFY(pane->serverLabel().startsWith("localhost:3001"));
+        pane->sendText("http://localhost:3001/app\r\n");
+        QTRY_COMPARE(pane->serverUrl(), QString("http://localhost:3001/app"));
         QTRY_VERIFY(bar() && bar()->y() > 0);
         QVERIFY(bar()->width() <= pane->width());
         shot("server-bar-below-a-notice");
         pane->dismissNotice();
         QTRY_COMPARE(bar()->y(), 0.0);
-        shot("server-bar-long-address");
+        // In a pane too small for all of it, it still names the port.
+        rig.window->resize(420, 300);
+        QTRY_VERIFY(pane->width() < 200);
+        QTRY_COMPARE(bar()->width(), pane->width());
+        shot("server-bar-small-pane");
         timer->start(1);  // its 20 seconds are up
         QTRY_VERIFY(!bar());
         QCOMPARE(catcher.urls.size(), 1);

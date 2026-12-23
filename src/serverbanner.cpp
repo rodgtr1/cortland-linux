@@ -16,28 +16,20 @@ QString ServerBannerDetector::feed(const QString& chunk) {
 }
 
 QString ServerBannerDetector::urlIn(const QString& text) {
-    // The host ends there: not localhost.example.com.
-    static const QRegularExpression address(
-        QStringLiteral(R"((https?)://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?![\w-]|\.\w)(:\d{1,5}(?!\d))?(/[^\s\p{C}"'`<>()\[\]{}]*)?)"),
-        QRegularExpression::CaseInsensitiveOption);
-    if (const auto m = address.match(text); m.hasMatch()) {
-        QString path = m.captured(3);
-        // The sentence's punctuation, not the URL's.
-        while (!path.isEmpty() && QStringLiteral(".,;:!?").contains(path.back())) path.chop(1);
-        return m.captured(1).toLower() + QStringLiteral("://localhost") + m.captured(2) + path;
-    }
-    // A whole number: not the start of an address (listening on 127.0.0.1:80).
-    static const QRegularExpression listening(QStringLiteral(R"(listening on (?:port )?(\d{2,5})(?!\d|[.:]\d))"),
-                                              QRegularExpression::CaseInsensitiveOption);
-    if (const auto m = listening.match(text); m.hasMatch()) {
-        const int port = m.captured(1).toInt();
-        if (port >= 80 && port <= 65535) return QStringLiteral("http://localhost:%1/").arg(port);
-    }
+    // Both patterns are the Mac app's, as they are there.
+    static const QRegularExpression address(QStringLiteral(
+        R"(https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d{2,5})?(?:/[A-Za-z0-9_\-./?#=&%]*)?)"));
+    if (const auto m = address.match(text); m.hasMatch())
+        return m.captured()
+            .replace(QLatin1String("0.0.0.0"), QLatin1String("localhost"))
+            .replace(QLatin1String("127.0.0.1"), QLatin1String("localhost"));
+    static const QRegularExpression listening(
+        QStringLiteral(R"((?i)listening on (?:port )?(?:[a-z.*]*:)?(\d{2,5})\b)"));
+    if (const auto m = listening.match(text); m.hasMatch())
+        if (const int port = m.captured(1).toInt(); port >= 80) return QStringLiteral("http://localhost:%1/").arg(port);
     return {};
 }
 
 QString ServerBannerDetector::label(const QString& url) {
-    QString s = url.section(QStringLiteral("://"), 1);
-    if (s.count(QLatin1Char('/')) == 1 && s.endsWith(QLatin1Char('/'))) s.chop(1);
-    return s;
+    return url.section(QLatin1Char('/'), 2, 2);
 }

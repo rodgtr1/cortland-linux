@@ -788,7 +788,7 @@ Item {
                 anchors.left: parent.left
                 anchors.top: noticeBar.visible ? noticeBar.bottom : parent.top
                 readonly property real cornerWidth: sandboxBadge.visible ? sandboxBadge.width + sandboxBadge.anchors.rightMargin + 6
-                                                  : noticeBar.visible ? 0
+                                                  : noticeBar.visible || view.tag ? 0
                                                   : cornerClose.width + cornerClose.anchors.rightMargin + 6
                 width: Math.min(Math.ceil(serverText.implicitWidth) + 34, Math.max(0, parent.width - cornerWidth))
                 height: serverText.implicitHeight + 12
