@@ -5684,7 +5684,9 @@ private slots:
             return QJsonObject{{"sessions", QJsonObject{{sid, s}}}};
         };
         QStringList told;
+        QList<QJsonObject> events;  // for cortlandd's `events` subscribers, at the same moments
         const auto listen = [&](Automation& a) {
+            connect(&a, &Automation::commandEvent, this, [&](const QJsonObject& e) { events << e; });
             connect(&a, &Automation::shellCommandFinished, this, [&](const QString& session) { told << session; kept.clear(); });
         };
         {
@@ -5702,11 +5704,18 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("agent-2"), 15000);
             QCOMPARE(finished.count(), 1);
             QCOMPARE(told, QStringList{sid});
+            QCOMPARE(events.size(), 1);
+            QCOMPARE(events[0].value("type").toString(), QString("command"));
+            QCOMPARE(events[0].value("pane_id").toString(), pane);
+            QCOMPARE(events[0].value("command").toString(), QString("ls"));
+            QCOMPARE(events[0].value("exit_code").toInt(-1), 0);
+            QVERIFY(events[0].contains("duration") && events[0].contains("at"));
             kept = log;
             automation.applyDaemonSnapshot(snapshot());
             QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), pane, 15000);
         }
         told.clear();
+        events.clear();
         {
             Automation automation;
             listen(automation);
@@ -5721,6 +5730,7 @@ private slots:
             QCOMPARE(finished[0][0].toString(), QStringLiteral("ls"));
             QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), pane, 15000);
             QCOMPARE(told, QStringList());
+            QVERIFY(events.isEmpty());
 
             // The agent ends; something else runs there, which has no session.
             view.sendText("\x04");
@@ -5728,6 +5738,7 @@ private slots:
             view.sendText("printf '\\033]133;D;0\\033\\\\'; echo other-$((1+1)); cat\n");
             QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("other-2") && view.isBusySession(), 15000);
             QCOMPARE(told, QStringList{sid});
+            QCOMPARE(events.size(), 1);
             QCOMPARE(automation.paneRunningSession(log), QString());
         }
         {
@@ -11027,6 +11038,68 @@ private slots:
         QVERIFY(QFileInfo::exists(extRan));
         QVERIFY(git({"config", "--unset", "core.hooksPath"}));
         QCOMPARE(worktree::safeHookArgs(repo), QStringList{});
+    }
+
+    // The window's task_note, as cortlandd's: a task takes notes from its
+    // lead, its own workers and the person, not from another task's worker,
+    // and one a sandboxed pane has no part in doesn't exist for it.
+    void taskNoteRefusesAnotherTasksWorker() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Automation automation;
+        TestTerminalView lead, own, other, plain;
+        int n = 101;
+        for (TestTerminalView* v : {&lead, &own, &other, &plain}) {
+            v->classBegin();
+            v->setPaneId(QStringLiteral("66666666-6666-4666-8666-666666666%1").arg(n++));
+            v->setSize(QSizeF(800, 500));
+            v->setProperty("shellIntegration", false);
+            v->setProperty("argv", QStringList{"/bin/bash", "-c", "exec sleep 60"});
+            v->componentComplete();
+            automation.registerPane(v);
+        }
+        for (TestTerminalView* v : {&lead, &own, &other, &plain})
+            QTRY_VERIFY_WITH_TIMEOUT(v->processId() > 0, 5000);
+        auto makeTask = [&](const QString& id, const QString& leadPane, const QString& worker) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = id;
+            t.request = "the request";
+            t.leadPane = leadPane;
+            t.file = dir.filePath(id + ".md");
+            t.workers << taskboard::Worker{id + ".1", worker, "impl", "part", {}, "bash", "working"};
+            return taskboard::toJson(t);
+        };
+        automation.applyDaemonSnapshot(
+            {{"tasks", QJsonArray{makeTask("tnota", lead.paneId(), own.paneId()),
+                                  makeTask("tnotb", "66666666-6666-4666-8666-666666666199", other.paneId())}}});
+
+        // From inside `from`'s pane (none: from outside every pane).
+        auto note = [&](const TerminalView* from, const QString& text, bool restricted = false) {
+            QJsonObject reply;
+            auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+            if (from) c->setPeerPid(from->processId());
+            c->setRestricted(restricted);
+            automation.handle(c, QJsonDocument(QJsonObject{{"action", "task_note"}, {"task", "tnota"}, {"text", text}})
+                                     .toJson(QJsonDocument::Compact));
+            return reply.value("ok").toBool() ? QString("ok") : reply.value("error").toString();
+        };
+        QCOMPARE(note(&other, "from-other"), QString("Only the task's lead, its workers, or you can add notes to it"));
+        QCOMPARE(note(&other, "from-boxed", true), QString("No task tnota"));
+        QCOMPARE(note(&lead, "from-lead"), QString("ok"));
+        QCOMPARE(note(&own, "from-own"), QString("ok"));
+        QCOMPARE(note(&plain, "from-plain"), QString("ok"));
+        QCOMPARE(note(nullptr, "from-outside"), QString("ok"));
+        QFile f(dir.filePath("tnota.md"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray md = f.readAll();
+        for (const char* text : {"from-lead", "from-own", "from-plain", "from-outside"})
+            QVERIFY2(md.contains(text), md.constData());
+        for (const char* text : {"from-other", "from-boxed"}) QVERIFY2(!md.contains(text), md.constData());
     }
 
     // The window's pane_split agrees with cortlandd on what holds a name: a
@@ -19373,6 +19446,72 @@ private slots:
         QCOMPARE(QDir(home.filePath(".claude")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList());
     }
 
+    // Hooks whose skills are gone: a warning that names the missing ones, and
+    // the command it gives, run as the built binary, puts them back.
+    void doctorNamesMissingSkills() {
+        const QString gui = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../cortland");
+        if (!QFileInfo(gui).isExecutable()) QSKIP("the cortland binary isn't built (bin/build)");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home"), run = dir.filePath("run");
+        for (const char* d : {".claude", ".codex", ".pi", ".gemini/antigravity-cli"})
+            QVERIFY(QDir().mkpath(home + "/" + d));
+        QVERIFY(QDir().mkpath(run));
+        QProcessEnvironment env;
+        env.insert("HOME", home);
+        env.insert("PATH", "/usr/bin:/bin");
+        env.insert("XDG_RUNTIME_DIR", run);
+        env.insert("QT_QPA_PLATFORM", "offscreen");
+        const auto install = [&] {
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.setWorkingDirectory(home);
+            p.start(gui, {"--install-agent-hooks"});
+            return p.waitForFinished(20000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+        };
+        doctor::Options o;
+        o.home = home;
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        const auto hooks = [&](const QString& id) {
+            const QList<doctor::Check> checks = doctor::run(o);
+            const doctor::Check* c = doctortest::find(checks, "agent." + id + ".hooks");
+            return c ? *c : doctor::Check();
+        };
+        const QHash<QString, QString> roots{{"claude", home + "/.claude/skills"}, {"codex", home + "/.codex/skills"},
+                                            {"pi", home + "/.pi/agent/skills"}, {"agy", home + "/.gemini/config/skills"}};
+        const QString all = "Cortland's hooks installed", some = all + ", skills missing (%1)";
+        QVERIFY(install());
+        for (const QString& id : AgentInstaller::agentIds()) {
+            const QString panes = roots.value(id) + "/cortland-panes", queue = roots.value(id) + "/cortland-queue";
+            QCOMPARE(hooks(id).status, doctor::Status::Ok);
+            QCOMPARE(hooks(id).detail, all);
+            QVERIFY(QDir(queue).removeRecursively());
+            QCOMPARE(hooks(id).status, doctor::Status::Warn);
+            QCOMPARE(hooks(id).detail, some.arg("cortland-queue"));
+            QVERIFY(QDir(panes).removeRecursively());
+            QCOMPARE(hooks(id).detail, some.arg("cortland-panes, cortland-queue"));
+            QCOMPARE(hooks(id).remedy, QString("Run `cortland --install-agent-hooks` to put them back, or use Preferences > Agents."));
+        }
+        QVERIFY(install());
+        for (const QString& id : AgentInstaller::agentIds()) QCOMPARE(hooks(id).status, doctor::Status::Ok);
+
+        // The person's own cortland-panes, linked: only the queue's is put back.
+        const QString panes = roots.value("claude") + "/cortland-panes";
+        QVERIFY(QDir(panes).removeRecursively());
+        QVERIFY(QDir(roots.value("claude") + "/cortland-queue").removeRecursively());
+        doctortest::writeFile(dir.filePath("mine/SKILL.md"), "mine");
+        QVERIFY(QFile::link(dir.filePath("mine"), panes));
+        QCOMPARE(hooks("claude").detail, some.arg("cortland-queue"));
+        QVERIFY(install());
+        QCOMPARE(hooks("claude").status, doctor::Status::Ok);
+        QVERIFY(QFileInfo(panes).isSymLink());
+        QFile mine(dir.filePath("mine/SKILL.md"));
+        QVERIFY(mine.open(QIODevice::ReadOnly));
+        QCOMPARE(mine.readAll(), QByteArray("mine"));
+    }
+
     // cortlandd: a stale socket file is "not running", a listener that never
     // answers is a failure, and a probe that hangs is cut off in time.
     void doctorUnavailableDaemon() {
@@ -19552,7 +19691,7 @@ private slots:
 
         QVERIFY(!report.isEmpty());
         QCOMPARE(doctortest::find(checks, "daemon.running")->status, doctor::Status::Warn);
-        QCOMPARE(doctortest::find(checks, "agent.claude.hooks")->status, doctor::Status::Ok);
+        QCOMPARE(doctortest::find(checks, "agent.claude.hooks")->status, doctor::Status::Warn);  // no skills here
         for (const QString& leak : {QString("SEEDEDSECRET"), QString("SEEDPATHX"), QString("ghp_"), QString("sk-ant"),
                                     home, dir.path(), QString("/home/"), QString("/tmp/")})
             QVERIFY2(!report.contains(leak), qPrintable(leak + " leaked:\n" + report));

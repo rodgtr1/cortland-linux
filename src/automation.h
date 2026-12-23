@@ -257,6 +257,9 @@ signals:
     // A shell command finished in the pane showing this cortlandd session, so
     // the agent session it was in is over. Not one seen again in its replay.
     void shellCommandFinished(const QString& sessionId);
+    // The same moment as the `command` event (protocol §4.3), for cortlandd to
+    // pass on to its `events` subscribers.
+    void commandEvent(const QJsonObject& event);
     // A pane joined (or rejoined under a new id), for listeners that follow
     // every pane's agent.
     void paneRegistered(TerminalView* view);

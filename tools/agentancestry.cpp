@@ -16,7 +16,8 @@ QByteArray agentOf(const Process& p) {
     // Claude Code starts itself again by its real path, named for its version.
     if (program.contains("/claude/versions/")) return "claude";
     const QByteArray name = program.mid(program.lastIndexOf('/') + 1);
-    for (const char* agent : {"claude", "codex", "agy", "pi"})
+    if (name == "antigravity") return "agy";  // the same agent
+    for (const char* agent : {"claude", "codex", "agy", "pi", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"})
         if (name == agent) return name;
     return {};
 }

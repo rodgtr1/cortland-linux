@@ -60,7 +60,9 @@ public:
     // The cortland-panes and cortland-queue skills are both there (a link or
     // an edited copy counts). A launch never puts back a missing
     // cortland-panes, so Preferences says when one is gone.
-    bool skillsInstalled(const QString& agent) const;
+    bool skillsInstalled(const QString& agent) const { return missingSkills(agent).isEmpty(); }
+    // Those of the two that aren't, by name.
+    QStringList missingSkills(const QString& agent) const;
     // The command the agent is started with ("claude", "codex", "pi", "agy").
     static QString command(const QString& agent);
     // Where that command is on PATH, or empty. Looked up, never run.

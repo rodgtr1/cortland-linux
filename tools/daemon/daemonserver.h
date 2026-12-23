@@ -416,6 +416,9 @@ private:
     void replyEvictedTask(IpcConnection* conn, const QString& action, const EvictedTask& t) const;
     QJsonObject buildStateSnapshot() const;
     void broadcastIpcEvent(const QJsonObject& event);
+    // Whether this window is the one whose word on the session's finished
+    // commands counts (several may show it).
+    bool reportsCommands(const DaemonSession* session, const QString& windowToken) const;
     void handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);
     void handleWaitAgentStatus(IpcConnection* conn, DaemonSession* session, const QString& status, int timeoutMs);
     void resolveStatusWaiters(const QString& sessionId, const QString& newState, bool closed);
@@ -430,8 +433,11 @@ private:
     // Step 2b: tasks, agent mail, worktrees, headless spawn, pane_read, wait_output (daemontasks.cpp).
     QList<panenames::Pane> paneDirectory(IpcConnection* conn, const DaemonSession* caller) const;
     QString shortIdOf(const QString& paneId) const;
+    // Why `raw` can't be the name of `s`, as the window's Automation::giveName
+    // decides it, or empty with `name` set to what will be stored.
+    QString renameError(const DaemonSession* s, const QString& raw, QString* name) const;
     // Clears `name` from the sessions that don't hold it (exited, or
-    // `replaces`), once a new pane has taken it over (panenames::staleHolders).
+    // `replaces`), once another pane has taken it over (panenames::staleHolders).
     void releaseName(const QString& name, const QString& replaces, const QString& keepId);
     QString senderLabel(const QString& paneId) const;
     taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);

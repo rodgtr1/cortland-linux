@@ -199,7 +199,9 @@ void DaemonServer::initStateSubsystem() {
                                {QStringLiteral("decision"), dec},
                                {QStringLiteral("at"), isoNow()}};
                 if (id > 0) ev[QStringLiteral("id")] = id;
-                if (!paneId.isEmpty()) ev[QStringLiteral("pane_id")] = paneId;
+                // Not pane_id: a pane-filtered subscriber gets no diff events
+                // (protocol §4.1).
+                if (!paneId.isEmpty()) ev[QStringLiteral("approval_pane_id")] = paneId;
                 broadcastIpcEvent(ev);
                 QJsonObject stateEv{{QStringLiteral("kind"), QStringLiteral("diff")},
                                     {QStringLiteral("id"), id},
@@ -953,6 +955,16 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         return;
     }
 
+    // An event only a window can tell, for the `events` stream (protocol §4):
+    // a shell command that finished, which it reads from the pane's output.
+    if (kind == QLatin1String("ipc_event")) {
+        const QJsonObject event = obj.value(QStringLiteral("event")).toObject();
+        if (event.value(QStringLiteral("type")).toString() != QLatin1String("command")) return;
+        const DaemonSession* s = findSessionByPaneId(event.value(QStringLiteral("pane_id")).toString());
+        if (s && reportsCommands(s, win->windowToken)) broadcastIpcEvent(event);
+        return;
+    }
+
     if (kind == QLatin1String("approval_resolve")) {
         if (!m_approvalDesk) return;
         const int id = obj.value(QStringLiteral("id")).toInt();
@@ -1237,10 +1249,24 @@ QJsonObject DaemonServer::sessionAgentListItem(const DaemonSession* s, const QDa
     return item;
 }
 
+// Each window showing a session sees its commands finish and says so; only one
+// of them is passed on. That's the window that has shown it longest, not the
+// size owner: a window that joined since may have seen the command only in its
+// replay, and the size owner changes whenever another window is used.
+bool DaemonServer::reportsCommands(const DaemonSession* session, const QString& windowToken) const {
+    for (const PtyAttachment& a : session->attachments)
+        if (findWindowByTokenConst(a.windowToken)) return a.windowToken == windowToken;
+    return false;
+}
+
 void DaemonServer::broadcastIpcEvent(const QJsonObject& event) {
     const QString evType = event.value(QStringLiteral("type")).toString();
     const QString evPane = event.value(QStringLiteral("pane_id")).toString();
-    const DaemonSession* target = !evPane.isEmpty() ? findSessionByPaneId(evPane) : nullptr;
+    // The pane it's about, which a sandboxed subscriber must be allowed to
+    // see. An edit whose pane is unknown or gone isn't shown to one either.
+    const bool isDiff = evType == QLatin1String("diff");
+    const QString about = isDiff ? event.value(QStringLiteral("approval_pane_id")).toString() : evPane;
+    const DaemonSession* target = findSessionByPaneId(about);
     for (int i = m_subscribers.size() - 1; i >= 0; --i) {
         const EventSubscriber& sub = m_subscribers[i];
         if (!sub.connection || sub.connection->closed()) {
@@ -1249,9 +1275,9 @@ void DaemonServer::broadcastIpcEvent(const QJsonObject& event) {
         }
         if (!sub.type.isEmpty() && sub.type != evType) continue;
         if (!sub.paneId.isEmpty() && sub.paneId != evPane) continue;
-        if (sub.restricted && target) {
+        if (sub.restricted && (isDiff || !about.isEmpty())) {
             const DaemonSession* caller = findSessionByPaneId(sub.callerPane);
-            if (!caller || !maySee(sub.connection, target, caller)) continue;
+            if (!caller || !target || !maySee(sub.connection, target, caller)) continue;
         }
         if (!sub.connection->streamLine(event)) m_subscribers.removeAt(i);
     }
@@ -1273,7 +1299,7 @@ void DaemonServer::handleEventsSubscribe(IpcConnection* conn, const QJsonObject&
         conn->reply(ipcFail(QStringLiteral("Too many event subscribers")));
         return;
     }
-    const QString paneFilter = request.value(QStringLiteral("pane_id")).toString();
+    const QString paneFilter = request.value(QStringLiteral("pane_id")).toString().toLower();
     const QString typeFilter = request.value(QStringLiteral("type")).toString();
     if (!paneFilter.isEmpty() && !isUuid(paneFilter)) {
         conn->reply(ipcFail(QStringLiteral("Invalid arguments for command: events")));
@@ -1283,8 +1309,15 @@ void DaemonServer::handleEventsSubscribe(IpcConnection* conn, const QJsonObject&
 
     const bool restricted = conn->restricted();
     const DaemonSession* caller = restricted ? findSessionByPaneId(callerPane) : nullptr;
-    if (request.value(QStringLiteral("backlog")).toBool(false)) {
-        for (const DaemonSession* s : orderedSessions()) {
+    // hello and the backlog go out before any live event can interleave:
+    // everything here runs on one thread.
+    const QString now = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss.zzz'Z'"));
+    if (!conn->streamLine({{QStringLiteral("type"), QStringLiteral("hello")}, {QStringLiteral("at"), now}})) return;
+    if (request.value(QStringLiteral("backlog")).toBool(true)) {
+        auto sessions = orderedSessions();
+        std::sort(sessions.begin(), sessions.end(),
+                  [](const DaemonSession* a, const DaemonSession* b) { return a->paneId() < b->paneId(); });
+        for (const DaemonSession* s : sessions) {
             const QString pid = s->paneId();
             if (!paneFilter.isEmpty() && paneFilter != pid) continue;
             if (!typeFilter.isEmpty() && typeFilter != QLatin1String("agent_state")) continue;
@@ -1571,7 +1604,12 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
-        const QString newName = r.value(QStringLiteral("name")).toString().trimmed();
+        QString newName;
+        if (const QString error = renameError(s, r.value(QStringLiteral("name")).toString(), &newName); !error.isEmpty()) {
+            conn->reply(ipcFail(error));
+            return;
+        }
+        releaseName(newName, {}, s->paneId());
         s->meta[QStringLiteral("name")] = newName;
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("pane_renamed")},
                         {QStringLiteral("sessionId"), s->id},

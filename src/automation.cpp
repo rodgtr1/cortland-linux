@@ -189,7 +189,10 @@ void Automation::registerPane(TerminalView* view) {
                 // log cortlandd gave is of an agent started since.
                 if (!view->replaying()) {
                     m_paneLog.remove(view->paneId());
-                    if (!view->daemonSessionId().isEmpty()) emit shellCommandFinished(view->daemonSessionId());
+                    if (!view->daemonSessionId().isEmpty()) {
+                        emit shellCommandFinished(view->daemonSessionId());
+                        emit commandEvent(e);
+                    }
                 }
                 // A failure in the pane the person is looking at needs no
                 // reminder; anywhere else it waits for a visit.
@@ -2052,11 +2055,13 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
     }
 
     if (action == "task_note") {
-        taskboard::Worker* w = nullptr;
-        taskboard::Task* t = task ? task : taskOfWorker(caller, &w);
+        taskboard::Task* own = taskOfWorker(caller);
+        // Its own task only when it names none: one it can't have isn't swapped for it.
+        taskboard::Task* t = taskId.isEmpty() ? own : task;
         if (!t) return c->reply(fail(taskId.isEmpty() ? QStringLiteral("Name the task") : "No task " + taskId));
+        if (!taskboard::mayNote(*t, caller, own != nullptr)) return c->reply(fail(taskboard::kNoteRefusal));
         if (text.trimmed().isEmpty()) return invalid();
-        if (!w) taskOfWorker(caller, &w);
+        const taskboard::Worker* w = own ? t->workerForPane(caller) : nullptr;
         const QString who = w ? taskboard::label(*w) : caller == t->leadPane ? QStringLiteral("lead") : QStringLiteral("you");
         logToTask(*t, who, QString(), "note", text);
         return c->reply(ok({{"task", t->id}}));

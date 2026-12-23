@@ -279,7 +279,13 @@ void agentChecks(QList<Check>& out, const QString& home) {
             out << make(QStringLiteral("agent.%1.settings").arg(id), name + QStringLiteral(" settings"),
                         Status::Optional, QStringLiteral("none"));
 
-        if (hooks)
+        const QStringList missingSkills = hooks ? installer.missingSkills(id) : QStringList();
+        if (!missingSkills.isEmpty())
+            out << make(QStringLiteral("agent.%1.hooks").arg(id), name + QStringLiteral(" hooks"), Status::Warn,
+                        QStringLiteral("Cortland's hooks installed, skills missing (%1)")
+                            .arg(missingSkills.join(QStringLiteral(", "))),
+                        QStringLiteral("Run `cortland --install-agent-hooks` to put them back, or use Preferences > Agents."));
+        else if (hooks)
             out << make(QStringLiteral("agent.%1.hooks").arg(id), name + QStringLiteral(" hooks"), Status::Ok,
                         QStringLiteral("Cortland's hooks installed"));
         else if (cli && settings)
