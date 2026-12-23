@@ -17,6 +17,7 @@
 #include <QQmlEngine>
 #include <QAbstractItemModelTester>
 #include <QSignalSpy>
+#include <QStyleHints>
 #include <QClipboard>
 #include <QTextBlock>
 #include <QTextCursor>
@@ -472,6 +473,7 @@ struct MainWindowRig {
               "  signal showChanges(string root, string sourceKind, string defaultBranch, string path)\n"
               "  signal openQueue(string root); signal queueOpenDiff(string worktree, string base)\n"
               "  signal queueOpenAgent(string directory, var argv, string title)\n"
+              "  signal queueOpenWorkers(string title, var paneIds, var done)\n"
               "  function focusPanel() { forceActiveFocus() } }\n");
         if (!realEditor) write("qml/EditorPane.qml",
               "import QtQuick\nItem { property bool dimmed; property string paneId; property string filePath\n"
@@ -1084,6 +1086,19 @@ static auto adviceReset() {
         FakeQueueModel::s_result.clear();
     });
 }
+
+// Open's requests: each {title, panes}, answered with `opens`.
+struct OpenAsks {
+    QSignalSpy spy;
+    explicit OpenAsks(QObject* view) : spy(view, SIGNAL(openWorkers(QString,QVariant,QVariant))) {}
+    QString title(int i) const { return spy.at(i).at(0).toString(); }
+    QStringList panes(int i) const {
+        QVariant v = spy.at(i).at(1);
+        if (v.canConvert<QJSValue>()) v = v.value<QJSValue>().toVariant();
+        return v.toStringList();
+    }
+    void answer(int i, bool opened) const { spy.at(i).at(2).value<QJSValue>().call({QJSValue(opened)}); }
+};
 
 // Finished runs, as queue::panelView shapes them: a stack of two phases
 // (a fix on the first, a PR) and a loose item dropped; and one open item.
@@ -15145,6 +15160,333 @@ private slots:
             h.tap(resume);
             QTRY_VERIFY2(FakeQueueModel::s_actions.contains("queue_resume"), qPrintable(FakeQueueModel::s_actions.join(",")));
         }
+    }
+
+    // The Mac's testATimedOutReviewItemHasResumeOnItsCardAndInItsDrawer:
+    // stopped at its time limit, the card offers Resume first and filled, then
+    // Accept; both it and the drawer's send queue_resume and say the same.
+    // One that can't be resumed, or didn't time out, has no Resume.
+    void timedOutReviewItemHasResumeOnItsCardAndInItsDrawer() {
+        auto reset = adviceReset();
+        struct Case { int width; bool timedOut; bool resumable; bool recheck; };
+        for (const Case& c : {Case{1000, true, true, false}, Case{320, true, true, false}, Case{1000, true, true, true},
+                              Case{1000, true, false, false}, Case{1000, false, true, false}}) {
+            const QByteArray what = QStringLiteral("width=%1 timed_out=%2 resumable=%3 recheck=%4")
+                                        .arg(c.width).arg(c.timedOut).arg(c.resumable).arg(c.recheck).toUtf8();
+            QVariantMap item{{"id", "q7"}, {"title", "Export the report"}, {"state", "review"}, {"role", "review"},
+                             {"dot", "halo"}, {"status", "Timed out after 3h"}, {"kind", "Review"},
+                             {"where", "q7 · Loose item"}, {"meta", "timed out after 3h: the worker was stopped"},
+                             {"pane", "p7"}, {"worktree", "/tmp/fake-queue-repo.worktrees/q7"}};
+            if (c.timedOut) item["timed_out"] = "3h";
+            if (c.resumable) item["resumable"] = true;
+            if (c.recheck)
+                item["checks_explain"] = QVariantMap{{"cleared", false}, {"reason", "It was for an earlier commit."},
+                                                     {"next", QVariantMap{{"action", "recheck"}, {"label", "Recheck"}}}};
+            FakeQueueModel::s_loose = {item};
+            FakeQueueModel::s_needs = {item};
+            QueueHarness h(c.width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            FakeQueueModel::s_requestOk = true;
+            const bool shown = c.timedOut && c.resumable;
+            QQuickItem* resume = nullptr;
+            QTRY_VERIFY((resume = h.find("queueNeedsResume:q7")));
+            QQuickItem* accept = h.find("queueNeedsAccept:q7");
+            QTRY_VERIFY(accept->isVisible() && accept->width() > 0);
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            QVERIFY2(resume->isVisible() == shown, what);
+            QVERIFY2(accept->property("primary").toBool() == !shown, what);
+            if (!shown) continue;
+            QVERIFY(resume->property("primary").toBool());
+            QVERIFY(!h.find("queueNeedsSendBack:q7")->property("primary").toBool());
+            // Resume, Accept, then the rest, as they read.
+            auto before = [](QQuickItem* a, QQuickItem* b) { return a->y() < b->y() || (a->y() == b->y() && a->x() < b->x()); };
+            QVERIFY2(before(resume, accept), what);
+            QVERIFY(before(accept, h.find("queueNeedsSendBack:q7")));
+            QQuickItem* recheck = h.find("queueNeedsRecheckAfter:q7");
+            QCOMPARE(recheck->isVisible(), c.recheck);
+            QVERIFY(!h.find("queueNeedsRecheck:q7")->isVisible());
+            if (c.recheck) QVERIFY(before(accept, recheck));
+            if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty()) {
+                QTest::qWait(300);
+                h.window.grabWindow().save(QString(shot).replace(
+                    ".png", QStringLiteral("-timed-out-card-%1%2.png").arg(c.width).arg(c.recheck ? "-recheck" : "")));
+            }
+
+            auto resumed = [&](QQuickItem* button) {
+                FakeQueueModel::s_requests.clear();
+                FakeQueueModel::s_defer = true;
+                h.tapVisible(button);
+                QCOMPARE(h.view->property("notice").toString(), QStringLiteral("Resuming q7's worker…"));
+                QCOMPARE(FakeQueueModel::s_requests.size(), 1);
+                QCOMPARE(FakeQueueModel::s_requests[0].toMap(), (QVariantMap{{"action", "queue_resume"}, {"id", "q7"}}));
+                FakeQueueModel::s_defer = false;
+                FakeQueueModel::flush();
+                QCOMPARE(h.view->property("notice").toString(), QStringLiteral("Resumed q7's worker in its conversation."));
+            };
+            resumed(resume);
+            QVERIFY(!h.view->property("drawerOpen").toBool() && !h.view->property("reviewOpen").toBool());
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q7"));
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            QQuickItem* inDrawer = h.find("queueDrawerResume");
+            QVERIFY(inDrawer->isVisible() && inDrawer->property("primary").toBool());
+            resumed(inDrawer);
+        }
+    }
+
+    // A click on an item's row opens its drawer, a double click its worker
+    // and reviewer (Open), at both widths and on every kind of row. The
+    // drawer covers the row, so with something to open the click waits out
+    // the double-click interval; without, it opens at once.
+    void queueRowsTakeSingleAndDoubleClicks() {
+        auto reset = adviceReset();
+        const int interval = QGuiApplication::styleHints()->mouseDoubleClickInterval();
+        for (const int width : {1000, 320}) {
+            const bool wide = width == 1000;
+            QVariantMap fix{{"id", "f5"}, {"title", "Fix five"}, {"fix_label", "Five"}, {"state", "running"}, {"role", "running"},
+                            {"dot", "filled"}, {"status", "Running"}, {"fix_of", "q5"}, {"pane", "pf5"}};
+            FakeQueueModel::s_loose = {
+                QVariantMap{{"id", "q5"}, {"title", "Loose five"}, {"state", "review"}, {"role", "review"}, {"dot", "halo"},
+                            {"status", "Agent reviewing…"}, {"pane", "p5"}, {"reviewer_pane", "r5"}, {"fixes", QVariantList{fix}}},
+                QVariantMap{{"id", "q6"}, {"title", "Loose six"}, {"state", "ready"}, {"role", "waiting"}, {"dot", "ring"},
+                            {"status", "Ready"}}};
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QCOMPARE(h.view->property("narrow").toBool(), !wide);
+            QVariantMap v = FakeQueueModel::s_view;
+            QVariantList tracks = v["tracks"].toList();
+            QVariantMap track = tracks[0].toMap();
+            QVariantList stations = track["stations"].toList();
+            QVariantMap q3 = stations[2].toMap();
+            q3["pane"] = "p3";
+            stations[2] = q3;
+            track["stations"] = stations;
+            tracks[0] = track;
+            v["tracks"] = tracks;
+            h.setView(v);
+            FakeQueueModel::s_requestOk = true;
+            OpenAsks asks(h.view);
+            auto selected = [&] { return h.view->property("selected").toString(); };
+            auto close = [&] {
+                QMetaObject::invokeMethod(h.view, "closeDrawer");
+                QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+            };
+            struct Row { QString name; QString id; QStringList panes; };
+            QList<Row> rows;
+            if (wide)
+                rows = {{"queueStationStatus:q5", "q5", {"p5", "r5"}}, {"queueStationStatus:q3", "q3", {"p3"}},
+                        {"queueFixStatus:f5", "f5", {"pf5"}}};
+            else  // a folded stack's line and its dot, then its phase's own row
+                rows = {{"queueLooseTitle:q5", "q5", {"p5", "r5"}}, {"queueTrackDot:q3", "q3", {"p3"}},
+                        {"queueTrackTitle:s", "q3", {"p3"}}, {"queueTrackRowTitle:q3", "q3", {"p3"}}};
+            for (const Row& r : rows) {
+                if (r.name.startsWith("queueTrackRowTitle"))
+                    QMetaObject::invokeMethod(h.view, "toggleExpanded", Q_ARG(QVariant, "s"));
+                QTest::qWait(interval + 100);  // no click of the row before counts
+                FakeQueueModel::s_result = {{"item", QVariantMap{{"id", r.id}, {"title", "Title " + r.id}, {"pane", r.panes.value(0)},
+                                                                 {"reviewer_pane", r.panes.value(1)}}}};
+                const auto row = [&] { return h.find(r.name); };
+                QTRY_VERIFY2(row() && row()->isVisible() && row()->width() > 0, qPrintable(r.name));
+                // One click: nothing yet, then the drawer.
+                QElapsedTimer since;
+                since.start();
+                h.tapVisible(row());
+                if (since.elapsed() < interval / 2) QVERIFY2(selected().isEmpty(), qPrintable(r.name));
+                QTRY_COMPARE(selected(), r.id);
+                QVERIFY2(since.elapsed() >= interval - 50, qPrintable(r.name));
+                QVERIFY(h.view->property("drawerOpen").toBool());
+                const int none = asks.spy.size();
+                close();
+                QTest::qWait(interval + 100);
+                QCOMPARE(asks.spy.size(), none);
+                // Two: its panes, and no drawer. The panel's refresh between
+                // them, which makes the rows anew, doesn't matter.
+                h.tapVisible(row());
+                QMetaObject::invokeMethod(h.view->property("model").value<QObject*>(), "changed");
+                h.tapVisible(row());
+                QTRY_COMPARE(asks.spy.size(), none + 1);
+                QCOMPARE(asks.title(none), "Title " + r.id);
+                QCOMPARE(asks.panes(none), r.panes);
+                asks.answer(none, true);
+                QTest::qWait(interval + 100);
+                QVERIFY2(selected().isEmpty(), qPrintable(r.name));
+                QCOMPARE(h.view->property("notice").toString(), QString());
+            }
+            // Clicks on two rows aren't a double click: the last one's drawer.
+            const int before = asks.spy.size();
+            h.tapVisible(h.find(rows[0].name));
+            h.tapVisible(h.find(rows.last().name));
+            QTRY_COMPARE(selected(), rows.last().id);
+            QCOMPARE(asks.spy.size(), before);
+            close();
+            // Nothing to open: at once.
+            h.tapVisible(h.find(wide ? "queueStationStatus:q6" : "queueLooseTitle:q6"));
+            QCOMPARE(selected(), QStringLiteral("q6"));
+            QCOMPARE(asks.spy.size(), before);
+        }
+    }
+
+    // Open on a blocked item's card and in the drawer, in Go to pane's place:
+    // the panes cortlandd knows of now, and why when there's nothing to see.
+    void queueOpenShowsAnItemsWorkers() {
+        auto reset = adviceReset();
+        for (const int width : {1000, 320}) {
+            QVariantMap item = adviceItem();
+            item["kind"] = "Blocked";
+            item["where"] = "q6 · Loose item";
+            item["meta"] = item["reason"];
+            QVariantMap gone = item;
+            gone["id"] = "q8";
+            gone["title"] = "Import the report";
+            gone["where"] = "q8 · Loose item";
+            gone.remove("pane");
+            FakeQueueModel::s_loose = {item, gone};
+            FakeQueueModel::s_needs = {item, gone};
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            FakeQueueModel::s_requestOk = true;
+            OpenAsks asks(h.view);
+            auto now = [](const QVariantMap& panes) {
+                QVariantMap it{{"id", "q6"}, {"title", "Export the report"}, {"state", "blocked"}, {"blocked_kind", "question"}};
+                it.insert(panes);
+                FakeQueueModel::s_result = {{"item", it}};
+            };
+            auto notice = [&] { return h.view->property("notice").toString(); };
+            now({{"pane", "p-q6"}, {"reviewer_pane", "r-q6"}});
+            QTRY_VERIFY(h.find("queueNeedsOpen:q6") && h.find("queueNeedsOpen:q6")->isVisible());
+            QVERIFY(h.find("queueNeedsAnswer:q6")->isVisible());
+            QVERIFY(!h.find("queueNeedsOpen:q8")->isVisible());  // none of it to open
+            if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty()) {
+                QTest::qWait(300);
+                h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-open-card-%1.png").arg(width)));
+            }
+            h.tapVisible(h.find("queueNeedsOpen:q6"));
+            QCOMPARE(asks.spy.size(), 1);
+            QCOMPARE(asks.title(0), QStringLiteral("Export the report"));
+            QCOMPARE(asks.panes(0), (QStringList{"p-q6", "r-q6"}));
+            asks.answer(0, true);
+            QCOMPARE(notice(), QString());
+
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            QQuickItem* open = h.find("queueDrawerOpen");
+            QVERIFY(open && open->isVisible());
+            QVERIFY(!h.findText("Go to pane", h.find("queueDrawer")));  // it asks: no prompt in the pane
+            if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty()) {
+                h.tapVisible(open);
+                QTest::qWait(300);
+                h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-open-drawer-%1.png").arg(width)));
+            }
+            const int n = asks.spy.size();
+            h.tapVisible(open);
+            QCOMPARE(asks.spy.size(), n + 1);
+            asks.answer(n, false);
+            QCOMPARE(notice(), QStringLiteral("No worker of Export the report could be opened."));
+            now({});
+            h.tapVisible(open);
+            QCOMPARE(asks.spy.size(), n + 1);
+            QCOMPARE(notice(), QStringLiteral("No worker of Export the report is running."));
+        }
+    }
+
+    // Where Open puts them, in the real window over a real cortlandd: the
+    // sessions run on (the same processes), whatever tab they come to.
+    void queueOpenPutsWorkersSideBySide() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        MainWindowRig w;
+        QVERIFY(w.window);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        w.window->requestActivate();
+        QTRY_COMPARE(w.tabs(), 1);
+        QVERIFY(w.typingReachesVisiblePane());
+        QJsonObject sessions;
+        auto headless = [&] {
+            DaemonPty worker;  // detached again: nothing shows it
+            if (!worker.start("/bin/sh", {"-c", "exec cat"}, "/tmp", {}, 80, 24, 0, 0)) return QString();
+            if (!QTest::qWaitFor([&] { return !worker.sessionId().isEmpty(); })) return QString();
+            const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            const QJsonObject meta{{"paneId", pane}, {"headless", true}, {"cwd", "/tmp"}, {"argv", QJsonArray{"claude"}}};
+            sessions[worker.sessionId()] = QJsonObject{{"paneId", pane}, {"state", "working"}, {"headless", true}, {"meta", meta}};
+            return pane;
+        };
+        QStringList p;
+        for (int i = 0; i < 8; ++i) p << headless();
+        QVERIFY(!p.contains(QString()));
+        w.automation.applyDaemonSnapshot({{"sessions", sessions}});
+        const QList<pid_t> pids = daemon.running();
+        auto open = [&](const QString& title, const QStringList& ids) {
+            return w.eval(QString("win.openQueueWorkers('%1', ['%2'])").arg(title, ids.join("','"))).toBool();
+        };
+        auto tabOf = [&](const QString& id) { return w.eval(QString("win.gridIndexFor('%1')").arg(id)).toInt(); };
+        auto titleOf = [&](int tab) { return w.eval(QString("grids.itemAt(%1).title").arg(tab)).toString(); };
+        auto rect = [&](const QString& id) {
+            return w.eval(QString("(r => Qt.rect(r.x, r.y, r.width, r.height))(grids.itemAt(%1).rects['%2'])").arg(tabOf(id)).arg(id)).toRectF();
+        };
+
+        // Neither in a tab: side by side in one of their own, the worker first.
+        QVERIFY(open("Parser", {p[0], p[1]}));
+        QCOMPARE(w.tabs(), 2);
+        QCOMPARE(tabOf(p[0]), w.current());
+        QCOMPARE(tabOf(p[1]), w.current());
+        QCOMPARE(titleOf(w.current()), QStringLiteral("Queue · Parser"));
+        QCOMPARE(rect(p[0]).y(), rect(p[1]).y());
+        QVERIFY(rect(p[0]).right() <= rect(p[1]).left());
+        QCOMPARE(w.pane(w.current()), p[0]);
+        QVERIFY(w.typingReachesVisiblePane());
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            w.window->grabWindow().save(QString(shot).replace(".png", "-open-side-by-side.png"));
+        // Again, from another tab: to that tab, nothing new.
+        w.eval("win.selectTab(0)");
+        QVERIFY(open("Parser", {p[0], p[1]}));
+        QCOMPARE(w.tabs(), 2);
+        QCOMPARE(tabOf(p[0]), w.current());
+
+        // One in a tab: it stays, and the other joins it there.
+        QVERIFY(open("Lexer", {p[2]}));
+        QCOMPARE(w.tabs(), 3);
+        const int lexer = tabOf(p[2]);
+        w.eval("win.selectTab(0)");
+        QVERIFY(open("Lexer", {p[2], p[3]}));
+        QCOMPARE(w.tabs(), 3);
+        QCOMPARE(tabOf(p[2]), lexer);
+        QCOMPARE(tabOf(p[3]), lexer);
+        QCOMPARE(w.current(), lexer);
+
+        // One shown in the agent view: that closes, and it opens as a tab.
+        w.eval(QString("win.showAgentView('%1')").arg(p[4]));
+        QCOMPARE(w.automation.agentViewPane(), p[4]);
+        QCOMPARE(w.tabs(), 4);
+        QVERIFY(w.typingReachesVisiblePane());
+        QVERIFY(open("Printer", {p[4], p[5]}));
+        QCOMPARE(w.automation.agentViewPane(), QString());
+        QCOMPARE(w.tabs(), 4);
+        QCOMPARE(tabOf(p[4]), w.current());
+        QCOMPARE(tabOf(p[5]), w.current());
+        QCOMPARE(titleOf(w.current()), QStringLiteral("Queue · Printer"));
+        QVERIFY(w.typingReachesVisiblePane());
+
+        // Both in tabs, not the same one: each stays where it is.
+        QVERIFY(open("Six", {p[6]}));
+        QVERIFY(open("Seven", {p[7]}));
+        const int count = w.tabs();
+        QVERIFY(open("Both", {p[6], p[7]}));
+        QCOMPARE(w.tabs(), count);
+        QVERIFY(tabOf(p[6]) != tabOf(p[7]));
+        QCOMPARE(w.current(), tabOf(p[6]));
+
+        // None here (another window's, or ended since).
+        const int at = w.current();
+        QVERIFY(!open("Gone", {"no-such-pane"}));
+        QCOMPARE(w.tabs(), count);
+        QCOMPARE(w.current(), at);
+        // Nothing was ended or started again.
+        const QList<pid_t> after = daemon.running();
+        for (const pid_t pid : pids) QVERIFY(after.contains(pid));
+        QCOMPARE(after.size(), pids.size());
     }
 
     // The drawer's Drop takes two taps on the same spot: the first asks

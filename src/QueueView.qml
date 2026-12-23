@@ -43,6 +43,9 @@ Rectangle {
 
     signal openFile(string path)
     signal goToPane(string paneId)
+    // Open: an item's worker and reviewer panes, side by side in one tab.
+    // `done(opened)` is called with whether any could be.
+    signal openWorkers(string title, var paneIds, var done)
     signal openDiff(string worktree, string base)
     // Plan work with an agent, Fix with an agent: a new agent pane in `directory` running `argv`.
     signal openAgent(string directory, var argv, string title)
@@ -238,19 +241,75 @@ Rectangle {
         }
         return null
     }
+    // --- an item's row: a click opens its drawer, a double click its worker ----------------------
+    // The drawer covers the row, so where there's something to open a click
+    // waits out the double-click interval first. Kept here and by id, as a
+    // refresh between the two clicks makes the rows anew.
+    property string tappedRow: ""
+    property bool linePressed: false  // a sidebar line, whose press isn't a Tap's
+    Timer {
+        id: rowTimer
+        interval: Qt.styleHints.mouseDoubleClickInterval
+        onTriggered: {
+            // The second click is down: its release decides.
+            if (qm.held || view.linePressed) { restart(); return }
+            view.select(view.tappedRow)
+        }
+    }
+    readonly property string openTip: qsTr("Its worker, and its reviewer while one runs, side by side in a tab")
+    function hasWorkers(item) { return !!item && (!!item.pane || !!item.reviewer_pane) }
+    function rowTapped(item) {
+        if (!item || !item.id) return
+        const second = rowTimer.running && tappedRow === item.id
+        rowTimer.stop()
+        if (second) { openItem(item.id); return }
+        if (!hasWorkers(item)) { select(item.id); return }
+        tappedRow = item.id
+        rowTimer.start()
+    }
+    // Open: its worker and reviewer, as cortlandd knows them now.
+    function openItem(id) {
+        act("queue_show", id, {}, (res) => {
+            const item = (res || {}).item || {}
+            const title = item.title || id
+            const panes = [item.pane, item.reviewer_pane].filter(p => !!p)
+            if (!panes.length) { say(qsTr("No worker of %1 is running.").arg(title), true); return }
+            openWorkers(title, panes, opened => {
+                if (!opened) say(qsTr("No worker of %1 could be opened.").arg(title), true)
+            })
+        })
+    }
+    // Resume (docs/queue.md, "Resume"): its worker's session is gone, or was
+    // stopped at its time limit (its ended pane still shown), but its
+    // conversation is known: the same worker again, where it left off.
+    function canResume(item) {
+        return !!item && !!item.resumable && (!item.pane || !!item.timed_out)
+               && (item.state === "review" || item.state === "blocked")
+    }
+    function resume(id) {
+        say(qsTr("Resuming %1's worker\u2026").arg(id), false)
+        act("queue_resume", id, {}, () => say(qsTr("Resumed %1's worker in its conversation.").arg(id), false))
+    }
+    function resumeTip(item) {
+        return item && item.timed_out
+            ? qsTr("Stopped at its time limit: carry on in its own conversation, worktree and sandbox, with a new limit")
+            : qsTr("Its worker's session ended: start it again in its own conversation, worktree and sandbox")
+    }
+
     function select(id) {
         reviewing = false
         pastSelected = false
         show(id)
     }
     function show(id) {
+        rowTimer.stop()
         if (selected === id) { loadDetail(); return }
         selected = id
         detail = ({})
         notice = ""
         loadDetail()
     }
-    function closeDrawer() { selected = ""; detail = ({}); notice = ""; reviewing = false; pastSelected = false }
+    function closeDrawer() { rowTimer.stop(); selected = ""; detail = ({}); notice = ""; reviewing = false; pastSelected = false }
     // A review card: the compact review box, its feedback box focused with
     // `feedback`. Full details (fullDetails) opens the drawer on it.
     function openReview(id, feedback) {
@@ -1190,6 +1249,16 @@ Rectangle {
         ToolTip.text: hold ? qsTr("Hold it: back to draft before it starts. The runner and other items go on")
                            : qsTr("Let the runner take it (Start runner starts it)")
     }
+    // Recheck on a review card.
+    component RecheckButton: QueueButton {
+        property var item: ({})
+        qv: view
+        text: qsTr("Recheck"); size: 32
+        onClicked: view.recheck(item.id)
+        ToolTip.visible: hovered
+        ToolTip.delay: 600
+        ToolTip.text: qsTr("Run every check again on the worktree as it is. Only a full pass clears a failure.")
+    }
     component RunnerPill: QueueButton {
         objectName: "queueRunnerButton"
         qv: view
@@ -1822,6 +1891,9 @@ Rectangle {
                             // blocked, but it's the Unsent card, so the drawer and no
                             // review/blocked/stale actions.
                             readonly property bool unsent: n.kind === "Unsent"
+                            // Stopped at its time limit, and Resume can carry it on.
+                            readonly property bool timedOut: n.role === "review" && !unsent && !!n.timed_out && view.canResume(n)
+                            readonly property bool recheckable: n.role === "review" && !unsent && view.needsRecheck(n)
                             // A review card opens the review box; ready/held cards
                             // open the drawer on their latest phase (or loose item);
                             // the rest open the drawer directly.
@@ -2361,15 +2433,23 @@ Rectangle {
                                         ToolTip.delay: 600
                                         ToolTip.text: qsTr("Hide this card and stop following its PR. Once the PR is merged the card goes by itself.")
                                     }
+                                    // Its worker was stopped at its time limit: carrying on
+                                    // comes first, then Accept.
                                     QueueButton {
                                         qv: view
-                                        visible: card.n.role === "review" && !card.unsent && view.needsRecheck(card.n)
-                                        objectName: "queueNeedsRecheck:" + card.n.id
-                                        text: qsTr("Recheck"); primary: true; size: 32
-                                        onClicked: view.recheck(card.n.id)
+                                        visible: card.timedOut
+                                        objectName: "queueNeedsResume:" + card.n.id
+                                        text: qsTr("Resume"); primary: true; size: 32
+                                        onClicked: view.resume(card.n.id)
                                         ToolTip.visible: hovered
                                         ToolTip.delay: 600
-                                        ToolTip.text: qsTr("Run every check again on the worktree as it is. Only a full pass clears a failure.")
+                                        ToolTip.text: view.resumeTip(card.n)
+                                    }
+                                    RecheckButton {
+                                        item: card.n
+                                        visible: card.recheckable && !card.timedOut
+                                        objectName: "queueNeedsRecheck:" + card.n.id
+                                        primary: true
                                     }
                                     QueueButton {
                                         qv: view
@@ -2378,15 +2458,20 @@ Rectangle {
                                         // Filled unless the reviewer said otherwise, or the work isn't checked.
                                         readonly property string v: card.n.verdict || ""
                                         text: qsTr("Accept"); size: 32
-                                        primary: v !== "send_back" && v !== "needs_you" && !view.uncheckedWork(card.n); fill: v ? view.cDone : view.cNeeds
+                                        primary: !card.timedOut && v !== "send_back" && v !== "needs_you" && !view.uncheckedWork(card.n); fill: v ? view.cDone : view.cNeeds
                                         onClicked: view.accept(card.n.id)
+                                    }
+                                    RecheckButton {  // after Resume and Accept
+                                        item: card.n
+                                        visible: card.recheckable && card.timedOut
+                                        objectName: "queueNeedsRecheckAfter:" + card.n.id
                                     }
                                     QueueButton {
                                         qv: view
                                         visible: card.n.role === "review" && !card.unsent
                                         objectName: "queueNeedsSendBack:" + card.n.id
                                         text: qsTr("Send back"); size: 32
-                                        primary: card.n.verdict === "send_back" && !view.needsRecheck(card.n); fill: view.cDanger
+                                        primary: !card.timedOut && card.n.verdict === "send_back" && !view.needsRecheck(card.n); fill: view.cDanger
                                         onClicked: view.openReview(card.n.id, true)
                                     }
                                     QueueButton {
@@ -2402,6 +2487,16 @@ Rectangle {
                                         objectName: "queueNeedsAnswer:" + card.n.id
                                         text: qsTr("Answer…"); primary: true; fill: view.cBlocked; size: 32
                                         onClicked: { view.select(card.n.id); drawer.focusAnswer() }
+                                    }
+                                    QueueButton {
+                                        qv: view
+                                        visible: card.n.role === "blocked" && !card.unsent && view.hasWorkers(card.n)
+                                        objectName: "queueNeedsOpen:" + card.n.id
+                                        text: qsTr("Open"); size: 32
+                                        onClicked: view.openItem(card.n.id)
+                                        ToolTip.visible: hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: view.openTip
                                     }
                                     QueueButton {
                                         qv: view
@@ -2861,7 +2956,7 @@ Rectangle {
                                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
                                                     // Its own tap (as each dot here): the
                                                     // line's handler below would open the current phase.
-                                                    Tap { onTapped: view.select(stn.modelData.id) }
+                                                    Tap { onTapped: view.rowTapped(stn.modelData) }
                                                     ToolTip.visible: dotHover.hovered
                                                     ToolTip.delay: 300
                                                     ToolTip.text: [stn.modelData.label, stn.modelData.id, stn.modelData.status].join(" · ")
@@ -2993,18 +3088,17 @@ Rectangle {
                                 }
                                 HoverHandler { id: lineHover; cursorShape: lineDrag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor }
                                 TapHandler {
-                                    onTapped: {
-                                        if (!line.isStack) { view.select(line.r.t.id); return }
-                                        const pick = view.trackPick(line.r.t)
-                                        if (pick) view.select(pick.id)
-                                    }
+                                    id: lineTap
+                                    onPressedChanged: view.linePressed = pressed
+                                    onTapped: view.rowTapped(line.isStack ? view.trackPick(line.r.t) : line.r.t)
+                                    Component.onDestruction: if (lineTap.pressed) view.linePressed = false
                                 }
                                 DragHandler {
                                     id: lineDrag
                                     target: null
                                     xAxis.enabled: false
                                     onActiveChanged: {
-                                        if (active) { narrowTracks.dragIndex = line.index; return }
+                                        if (active) { rowTimer.stop(); narrowTracks.dragIndex = line.index; return }
                                         const before = narrowTracks.dropIndex
                                         narrowTracks.dragIndex = -1
                                         narrowTracks.dropIndex = -1
@@ -3594,7 +3688,7 @@ Rectangle {
                         strong: station.item.state === "ready" && !station.item.waiting
                     }
                     HoverHandler { id: dotHover; cursorShape: station.item.id ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                    Tap { enabled: !!station.item.id; onTapped: view.select(station.item.id) }
+                    Tap { enabled: !!station.item.id; onTapped: view.rowTapped(station.item) }
                 }
                 Rectangle {
                     visible: !station.last
@@ -3640,7 +3734,7 @@ Rectangle {
                 }
                 ReadyButton { item: station.item }
                 HoverHandler { cursorShape: station.item.id ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                Tap { enabled: !!station.item.id; onTapped: view.select(station.item.id) }
+                Tap { enabled: !!station.item.id; onTapped: view.rowTapped(station.item) }
             }
             Column {
                 visible: (station.item.fixes || []).length > 0
@@ -3681,7 +3775,7 @@ Rectangle {
                                 visible: view.selected === fixRow.fix.id
                             }
                             HoverHandler { cursorShape: Qt.PointingHandCursor }
-                            Tap { onTapped: view.select(fixRow.fix.id) }
+                            Tap { onTapped: view.rowTapped(fixRow.fix) }
                         }
                         Column {
                             id: fixCol
@@ -3723,7 +3817,7 @@ Rectangle {
                             }
                             ReadyButton { item: fixRow.fix }
                             HoverHandler { id: fixHover; cursorShape: Qt.PointingHandCursor }
-                            Tap { onTapped: view.select(fixRow.fix.id) }
+                            Tap { onTapped: view.rowTapped(fixRow.fix) }
                         }
                         ToolTip.visible: fixHover.hovered && !!fixRow.fix.depth
                         ToolTip.delay: 600
@@ -3737,7 +3831,7 @@ Rectangle {
 
     // An expanded compact track's row (QueueView's narrow tracks): a phase (or
     // a fix standing on its own), its dot, title and status, a draft fix's
-    // timing, and Mark ready on a draft. A tap opens it.
+    // timing, and Mark ready on a draft. A tap opens it (rowTapped).
     component PhaseRow: Item {
         id: pr
         property var item: ({})
@@ -3818,7 +3912,7 @@ Rectangle {
             y: pr.lowY + (pr.split ? prStatus.height + view.px(4) : (pr.lineHeight - height) / 2)
         }
         HoverHandler { id: prHover; cursorShape: Qt.PointingHandCursor }
-        Tap { onTapped: view.select(pr.item.id) }
+        Tap { onTapped: view.rowTapped(pr.item) }
     }
 
     // What an action said, when its line at the top is scrolled out of sight:

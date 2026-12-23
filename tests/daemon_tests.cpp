@@ -10308,6 +10308,9 @@ private slots:
                                          .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
                                          .toArray().at(1).toObject().value(QStringLiteral("pane_id")).toString();
         QVERIFY(!reviewerPane.isEmpty());
+        // Both panes, for the panel's Open.
+        QCOMPARE(r.show(QStringLiteral("qrev5")).value(QStringLiteral("reviewer_pane")).toString(), reviewerPane);
+        QVERIFY(!r.show(QStringLiteral("qrev5")).value(QStringLiteral("pane")).toString().isEmpty());
         auto closed = [&] {
             for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
                 if (c.value(QStringLiteral("pane_id")).toString() == reviewerPane) return true;
@@ -10328,6 +10331,7 @@ private slots:
         }
         const QJsonObject shown = r.show(QStringLiteral("qrev5"));
         QVERIFY(!shown.contains(QStringLiteral("agent_review")));
+        QVERIFY(!shown.contains(QStringLiteral("reviewer_pane")));
         // Its history says why there's no verdict, and whose review it was.
         const QJsonArray reviews = shown.value(QStringLiteral("reviews")).toArray();
         QCOMPARE(reviews.size(), 1);

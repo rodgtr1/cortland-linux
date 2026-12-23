@@ -557,6 +557,34 @@ ApplicationWindow {
         scheduleSaveSession()
     }
 
+    // The queue's Open: an item's worker and reviewer (`paneIds`, the worker
+    // first) side by side in a tab. One already in a tab stays there, and one
+    // with no pane joins it, attaching to its running session; with neither in
+    // a tab they get one of their own, "Queue · <title>". False when none
+    // could be opened here (another window has them, or they just ended).
+    function openQueueWorkers(title, paneIds) {
+        if (paneIds.indexOf(automation.agentViewPane) >= 0) closeAgentView(true)
+        let beside = paneIds.find(id => gridIndexFor(id) >= 0) || ""
+        for (const id of paneIds) {
+            if (gridIndexFor(id) >= 0) continue
+            const s = automation.headlessDescriptor(id)
+            if (!s.sessionId) continue
+            const g = beside ? grids.itemAt(gridIndexFor(beside)) : null
+            // Side by side, or one below the other where that doesn't fit.
+            if (!g || !["row", "column"].some(d => g.splitWithSession(beside, d, id, sessionPaneState(s)))) {
+                s.title = qsTr("Queue \u00b7 %1").arg(title).slice(0, 80)
+                // Its own id stays its own: a closing agent view's pane doesn't take it.
+                openSessionTab(s, allPaneIds().filter(p => p !== id), true)
+            }
+            beside = beside || id
+            scheduleSaveSession()
+        }
+        const first = paneIds.find(id => gridIndexFor(id) >= 0)
+        if (!first) return false
+        focusPaneAnywhere(first)
+        return true
+    }
+
     // A headless worker's tab title: its inbox row's ("t5vzc.1 impl"),
     // else its own name, else the session's title.
     function workerTitle(paneId, s) {
@@ -1068,6 +1096,7 @@ ApplicationWindow {
                 onShowChanges: (root, sourceKind, defaultBranch, path) =>
                     win.openChanges(root, { sourceKind: sourceKind, defaultBranch: defaultBranch, focusPath: path })
                 onOpenQueue: (root) => win.openQueue(root)
+                onQueueOpenWorkers: (title, paneIds, done) => done(win.openQueueWorkers(title, paneIds))
                 onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base, closeWhenGone: true })
                 onQueueOpenAgent: (directory, argv, title) => win.openWorkerTab(directory, argv, title)
 
@@ -1195,6 +1224,7 @@ ApplicationWindow {
                         onOpenFile: (path, line, column) => win.openInEditor(path, line, column)
                         onClosePaneRequested: (paneId) => win.closePaneIn(grid, paneId)
                         onQueueGoToPane: (paneId) => win.focusPaneAnywhere(paneId)
+                        onQueueOpenWorkers: (title, paneIds, done) => done(win.openQueueWorkers(title, paneIds))
                         onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base, closeWhenGone: true })
                         onQueueOpenAgent: (directory, argv, title) => win.openWorkerTab(directory, argv, title)
                         onConfirmLink: (url) => win.askThen(qsTr("Open this link?"),

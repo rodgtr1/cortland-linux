@@ -2969,8 +2969,9 @@ Integration's `pr.ci`, only while the PR's head is the accepted commit, or `upda
 prints the views as text, or with `--json` as JSON with each one's `next`; it reads with `queue_list` (or
 `queue_show` for an item id) and `queue_status` (for `gh`).
 
-**Items** also carry `pane` (the worker's pane, while it exists) in
-`queue_list` and `queue_show`, for the panel's Go to pane.
+**Items** also carry `pane` (the worker's pane, while it exists) and
+`reviewer_pane` (its reviewer's, the same) in `queue_list` and `queue_show`,
+for the panel's Open and Go to pane.
 
 **Why checks failed (`checks_explain`).** Items of a run not finished, in
 `queue_list` and `queue_show`, once checked (or checking), carry

@@ -1588,7 +1588,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   (its pane stays, to read) and the item goes to review with "timed out after
   3h: the worker was stopped" and `timed_out: 3h`. Its conversation, worktree,
   branch and sandbox are kept. The drawer says "Timed out after 3h" and offers
-  **Resume** (below), Accept and Drop (Send back and Retry too). Resume carries
+  **Resume** (below), Accept and Drop (Send back and Retry too); its Needs you
+  card has Resume first, then Accept. Resume carries
   on in the same conversation, the worker first reading that it was stopped at
   the time limit and should carry on; Send back resumes it the same way and
   then delivers your feedback. Either is a new run, with a full new limit.
@@ -2222,6 +2223,15 @@ sketched below where they differ.
   instead of drawing over itself: + Add goes under the runner's button, Mark
   ready goes under the row's status, and a track's title gets its own line and
   its dots wrap. A title that's still cut off is whole in its tooltip.
+- **Open and double-click:** Open, on a blocked item's card and in the drawer,
+  shows the item's worker and reviewer side by side. One already in a tab
+  stays there and the other joins it; with neither in a tab they get one,
+  "Queue · <title>". Double-clicking an item's row does the same, in the
+  sidebar (a folded stack's line stands for its current phase) and full
+  width. A single click opens the drawer, which covers the row: on a row with
+  something to open it waits out the system's double-click interval first.
+  "Go to pane" stays where the drawer means one exact pane: an unsent message
+  or a worker to look at or answer there.
 - **Empty and first-item states** (`docs/design/queue-empty-states-mock.html`):
   an empty queue shows one centred message with "Plan work with an agent"
   (the primary action; Plan work with an agent), "+ Add item" under it, and
@@ -2249,8 +2259,8 @@ A sidebar panel (QML, next to Agents) for the focused pane's repo:
   - Draft: Edit (opens file), Ready, Drop.
   - Ready, not started: Move to draft (beside it on its track, and in the
     drawer), Edit, Drop.
-  - Running: Go to pane.
-  - Blocked: the question inline with an answer field, Go to pane.
+  - Running: Open.
+  - Blocked: the question inline with an answer field, Open.
   - Review: Open diff (Changes panel on the worktree, against its base),
     Check output, Accept, Send back, Add fix, Retry, Drop.
   - Stale: Retry, Drop.

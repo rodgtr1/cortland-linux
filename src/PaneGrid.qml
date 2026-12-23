@@ -63,8 +63,9 @@ Item {
     signal closePaneRequested(string paneId)
     // A link from a pane that isn't a web or mail link: the window asks first.
     signal confirmLink(string url)
-    // The queue pane's Go to pane and Open diff.
+    // The queue pane's Go to pane, Open and Open diff.
     signal queueGoToPane(string paneId)
+    signal queueOpenWorkers(string title, var paneIds, var done)
     signal queueOpenDiff(string worktree, string base)
     // The queue pane's Plan work with an agent or Fix with an agent: a new agent pane.
     signal queueOpenAgent(string directory, var argv, string title)
@@ -208,6 +209,16 @@ Item {
         addPane(newId, cwd || (from ? from.workingDirectory : ""), "", argv, "", sandbox)
         tree = paneLayout.split(tree, target, direction, newId)
         if (focus !== false) Qt.callLater(focusPane, newId)
+        return true
+    }
+
+    // Splits `target` with a pane attached to the running cortlandd session
+    // `state` names (Main.qml's sessionPaneState); false at the pane limit.
+    function splitWithSession(target, direction, newId, state) {
+        if (agentView) return false
+        if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
+        addPane(newId, state.cwd, state.command, state.argv, state.name, state.sandbox, state.sessionId)
+        tree = paneLayout.split(tree, target, direction, newId)
         return true
     }
 
@@ -962,6 +973,7 @@ Item {
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
             onOpenFile: (path) => grid.openFile(path, 0, 0)
             onGoToPane: (id) => grid.queueGoToPane(id)
+            onOpenWorkers: (title, paneIds, done) => grid.queueOpenWorkers(title, paneIds, done)
             onOpenDiff: (worktree, base) => grid.queueOpenDiff(worktree, base)
             onOpenAgent: (directory, argv, title) => grid.queueOpenAgent(directory, argv, title)
             onCloseRequested: Qt.callLater(grid.removePane, entryId)
