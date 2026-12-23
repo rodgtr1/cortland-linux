@@ -1207,17 +1207,20 @@ Prunable pruneQueue(const QString& queueDir, const QDateTime& now, int retainDay
 // What a blocked item waits on, from the start of its reason: the runner's
 // "waiting on a prompt in pane N" (an approval or menu in the pane), a
 // "sandbox denied: …" (from the worker's question or its screen), a "usage
-// limit: …", "idle without reporting in pane N" (its turn ended twice
-// without a report, see IdleClock), or else a question from the worker.
+// limit: …", "API error in pane N: …" (its turn ended on one), "idle without
+// reporting in pane N" (its turn ended twice without a report, see
+// IdleClock), or else a question from the worker.
 // Empty unless blocked.
 inline constexpr char kPromptReason[] = "waiting on a prompt";
 inline constexpr char kSandboxReason[] = "sandbox denied";
 inline constexpr char kLimitReason[] = "usage limit";
+inline constexpr char kApiErrorReason[] = "API error in pane";
 inline constexpr char kIdleReason[] = "idle without reporting";
 // worktree_note when Accept left the worktree in place because it has
 // uncommitted or untracked changes (Stack ready warns about it).
 inline constexpr char kUncommittedNote[] = "left in place: it has uncommitted changes";
-QString blockedKind(const Item& item);  // "prompt" | "sandbox" | "limit" | "idle" | "question" | ""
+// "prompt" | "sandbox" | "limit" | "api_error" | "idle" | "question" | ""
+QString blockedKind(const Item& item);
 // A worker's question cut to the short reason the item file and the cards
 // keep: at most max characters, at a word, with an ellipsis when cut. The
 // whole question is in the task log; queue_show returns it as "question".
@@ -1242,6 +1245,10 @@ QString overBudgetReason(const Item& item, double costUsd);
 // ends without a report.
 QString rateLimitLine(const QString& screen);
 QString sandboxDenialLine(const QString& screen);
+// The "API Error: …" its turn ended on, without the symbols before it and
+// with the row it wrapped onto; empty when there's none. A 429 matches too:
+// ask rateLimitLine first.
+QString apiErrorLine(const QString& screen);
 // Claude Code's background shells on a worker's screen: the footer's "2
 // shells still running" (or "1 shell"), or "· 2 shells" in its status line.
 // 0 when none is shown. Read when its turn ends without a report.
@@ -1292,8 +1299,8 @@ QString leadOf(const Item& item);
 // the agent wasn't seen to take it).
 QString unsentStage(const QString& note);
 // Where a blocked item's worker question goes. Only a question (blockedKind
-// "question") goes to a lead; prompts, sandbox denials and usage limits are
-// always yours. `live`: the lead's pane is open; `agent`: an agent runs in it.
+// "question") goes to a lead; prompts, sandbox denials, usage limits and API
+// errors are always yours. `live`: the lead's pane is open; `agent`: an agent runs in it.
 // `sameConversation`: when its pane isn't live, the other live panes running
 // an agent in the lead's recorded conversation (lead_conversation), as
 // Cortland itself knows it (see launchConversation); never a queue worker's

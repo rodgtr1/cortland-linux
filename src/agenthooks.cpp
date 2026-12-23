@@ -57,6 +57,9 @@ QList<StatusHook> claudeOnlyStatusHooks() {
         {"PostToolUse", "busy"},
         {"PostToolUseFailure", "busy"},
         {"SessionEnd", "idle"},
+        // A turn that ends on an API error (no network, a 5xx) fires this
+        // and not Stop.
+        {"StopFailure", "done"},
     };
 }
 

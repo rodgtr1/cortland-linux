@@ -274,7 +274,7 @@ question: keep it, so a late reply can't land on the worker's next question.
 - Don't fix the worker's code or start other agents to answer; don't answer from a
   guess. Every answer is logged and shown on the item, and the person can overrule it
   (the worker gets their correction).
-- Questions about prompts, sandbox denials and usage limits never come to you: they're
+- Questions about prompts, sandbox denials, usage limits and API errors never come to you: they're
   the person's.
 
 ## Asked to draft an answer

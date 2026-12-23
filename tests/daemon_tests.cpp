@@ -10804,9 +10804,11 @@ private slots:
 
     // Queue items whose workers do what the test says (tell), each in its own
     // worktree, and whose window holds the checks it's asked to run.
-    static bool toldWorkers(ReviewRig& r, const QByteArray& config, const QStringList& ids, const QString& timeout = {}) {
+    static bool toldWorkers(ReviewRig& r, const QByteArray& config, const QStringList& ids, const QString& timeout = {},
+                            bool takesMail = false) {
         if (!r.ready("review = \"off\"\nmax_running = 2\n" + config)) return false;
         r.q.window->holdVerify = true;
+        r.q.window->commandPanes = takesMail;
         worktreePanes(r);
         r.q.rig.write(QStringLiteral("worker.sh"),
                       "d=$(dirname \"$0\")\nbrief=${!#}\n"
@@ -10932,6 +10934,59 @@ private slots:
         QCOMPARE(r.item(waits)->state, queue::State::Running);
         QVERIFY(runningSince(r, waits) >= since.addSecs(2));
         QVERIFY(runningSince(r, waits) <= QDateTime::currentDateTimeUtc());
+    }
+
+    // A worker's turn ends on an API error, its checks still in line: blocked
+    // at once and yours, with the wait out of its running time and the runner
+    // still on. Your answer sets it running again, and so does the worker
+    // going back to work by itself.
+    void queueApiErrorBlocksAtOnce() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString holds = QStringLiteral("qapia"), id = QStringLiteral("qapib");
+        QVERIFY(toldWorkers(r, "", {holds, id}, {}, true));
+        tell(r, holds, verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 10000);
+        tell(r, id, QByteArray(kHook) + "hook busy\n" + verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(inLine(r), 1, 10000);
+        const qint64 worked = runningSince(r, id).secsTo(QDateTime::currentDateTimeUtc());
+        QTest::qWait(4000);
+
+        const QByteArray fails = "echo \"  ⎿  API Error: Can't reach the API server\"\nsleep 0.5\nhook done\n";
+        tell(r, id, fails + "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/got\"; "
+                            "case \"$line\" in *'</cortland>'*) break;; esac; done\nhook busy\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Blocked, 10000);
+        const queue::Item blocked = *r.item(id);
+        QCOMPARE(queue::blockedKind(blocked), QStringLiteral("api_error"));
+        const QString error = QStringLiteral("API Error: Can't reach the API server");
+        QVERIFY2(blocked.reason.startsWith(QStringLiteral("API error in pane ")) && blocked.reason.endsWith(QStringLiteral(": ") + error),
+                 qPrintable(blocked.reason));
+        QVERIFY2(blocked.ranSecs <= worked + 1, qPrintable(QStringLiteral("%1 %2").arg(blocked.ranSecs).arg(worked)));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("api_error")), 5000);
+        const QString note = blocked.workerId + QStringLiteral("'s turn ended on an API error (\"") + error +
+                             QStringLiteral("\"). Answer it to try again, or open it from its card.");
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(note), 5000);  // written up to 250 ms later
+        QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
+        QVERIFY(!r.q.status().contains(QStringLiteral("paused_why")));
+
+        // Answered: it runs again, and stays so.
+        const QString pane = r.show(id).value(QStringLiteral("pane")).toString();
+        QVERIFY(!pane.isEmpty());
+        const QJsonObject said = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                              {QStringLiteral("pane_id"), pane}, {QStringLiteral("text"), QStringLiteral("Try again.")}});
+        QVERIFY2(said.value(QStringLiteral("ok")).toBool(), QJsonDocument(said).toJson());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("got")).contains("Try again."), 10000);
+        QTest::qWait(500);
+        QCOMPARE(r.item(id)->state, queue::State::Running);
+
+        // Again; this time it goes back to work by itself.
+        tell(r, id, fails);
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Blocked, 10000);
+        tell(r, id, "hook busy\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 10000);
+        QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
     }
 
     // A wait that gives up (check_wait) comes out too.
@@ -15854,6 +15909,29 @@ private slots:
             QVERIFY2(n.telemetry.isEmpty(), agent);
             QCOMPARE(n.state(), QStringLiteral("working"));
         }
+    }
+
+    // Claude's Stop with a background shell still running isn't the end: it
+    // wakes again. A turn that ended on an API error (StopFailure) is.
+    void stopFailureIsDoneWithABackgroundShell() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        const auto ends = [](const char* event) {
+            return QByteArray("status done '{\"hook_event_name\":\"") + event + "\",\"transcript_path\":\"/none\"}'";
+        };
+        n.m.r.q.rig.write(QStringLiteral("a/shell"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!n.m.r.q.rig.read(QStringLiteral("a/shell-pid")).isEmpty(), 5000);
+        QCOMPARE(n.tool("status ready"), QByteArray("[ready 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("ready"), 5000);
+        QCOMPARE(n.tool(ends("Stop")), QByteArray("[done 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 5000);
+        QCOMPARE(n.tool(ends("StopFailure")), QByteArray("[done 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("done"), 5000);
+        // The shell was there all along.
+        QCOMPARE(::kill(pid_t(n.m.r.q.rig.read(QStringLiteral("a/shell-pid")).toInt()), 0), 0);
     }
 
     // "Prove it", typed to an agent the person talks to: its prompt hook

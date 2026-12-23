@@ -1087,9 +1087,11 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
             queueTurnEnded(root, *item, childId);
         } else if (state == QLatin1String("working")) {
             queueWorkerActive(root, w->id, item->id);
-            // At work again: a prompt it waited on is answered, an idle block is over.
+            // At work again: a prompt it waited on is answered, an API error or
+            // idle block is over.
             const QString kind = queue::blockedKind(*item);
-            if ((kind == QLatin1String("prompt") || kind == QLatin1String("idle")) &&
+            if ((kind == QLatin1String("prompt") || kind == QLatin1String("api_error") ||
+                 kind == QLatin1String("idle")) &&
                 queue::apply(*item, queue::Event::Answer))
                 queue::saveItem(qdir, *item);
         }
@@ -1141,6 +1143,22 @@ void DaemonServer::queueTurnEnded(const QString& root, queue::Item& item, const 
                 queueNeedsYou(root, item, paneId);
                 return;
             }
+        }
+    }
+    // Its turn ended on an API error: yours at once. The runner stays on, as
+    // the next worker may well get through.
+    if (const QString line = queue::apiErrorLine(screen); !line.isEmpty()) {
+        const QString reason = QStringLiteral("%1 %2: %3").arg(QLatin1String(queue::kApiErrorReason), shortIdOf(paneId), line);
+        if (queueApply(root, item, queue::Event::Ask, nullptr, reason)) {
+            queue::saveItem(qdir, item);
+            taskboard::Task* t = m_tasks.contains(item.task) ? &m_tasks[item.task] : nullptr;
+            if (t && t->worker(item.workerId))
+                logToTask(*t, QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
+                          QStringLiteral("%1's turn ended on an API error (\"%2\"). Answer it to try again, or open "
+                                         "it from its card.")
+                              .arg(item.workerId, line));
+            queueNeedsYou(root, item, paneId);
+            return;
         }
     }
     // Nothing else took it: idle without a report. The clock starts

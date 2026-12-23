@@ -17,6 +17,7 @@
 #               timeouts and budgets)
 #   prompt      stop at a "prompt" (agent state ready); a key in the pane goes on
 #   limit       print a usage limit and end its turn; a message goes on
+#   api-error   print an API error and end its turn; a message goes on
 #   denied:DIR  write in DIR, else in /usr (a read-only file system in the sandbox)
 #               and end its turn; once DIR is writable (allowed), work
 #   fixof       add a fix item for the first item in its handoff, then work
@@ -83,6 +84,7 @@ case "$mode" in
     ask) "$ctl" ask "Should $item touch the README too?" >/dev/null; echo "asked"; await ;;
     prompt) echo "Allow this command? 1. Yes  2. No"; agent ready; await any ;;
     limit) echo "You've hit your limit · resets 3pm"; await ;;
+    api-error) echo "  ⎿  API Error: Can't reach the API server"; await ;;
     denied:*)
         dir=${mode#denied:}
         if [ "${CORTLAND_SANDBOX:-}" = 1 ] && ! touch "$dir/written-by-$item" 2>/dev/null; then
