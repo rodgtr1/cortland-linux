@@ -15,8 +15,10 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QTimeZone>
 #include <QTimer>
 
+#include <algorithm>
 #include <utility>
 
 namespace cortlandd {
@@ -64,6 +66,10 @@ void DaemonServer::gateEnter(GateCall call, const QString& worktree, const QStri
     const QString repo = queue::repositoryIdentity(checkout);
     const qint64 t = nowMs();
     const queue::CheckGate::Enter e = m_gate.enter(repo, checkout, label, joinRunning, t);
+    if (!e.granted && !call.waiterItem.isEmpty()) {
+        call.wait = ++m_checkWaitNext;
+        m_checkWaits.insert(call.wait, {call.waiterRoot, call.waiterItem, call.waiterTask, call.waiterId, t, t, call.alive});
+    }
     GateTicket& ticket = m_gateTickets[e.ticket];
     ticket.calls << call;
     const QString reason = m_gate.reason(e.ticket, t);
@@ -174,6 +180,7 @@ void DaemonServer::gateStart(quint64 id) {
         ticket.started = true;
         calls = std::exchange(ticket.calls, {});
     }
+    for (const GateCall& c : std::as_const(calls)) checkWaitEnd(c);
     // Callers gone meanwhile are dropped.
     QList<GateCall> pending;
     for (const GateCall& c : std::as_const(calls)) {
@@ -267,10 +274,90 @@ void DaemonServer::gateExpire() {
         const GateTicket ticket = m_gateTickets.take(id);
         const QString reason = why.value(id, QStringLiteral("gave up waiting for heavy checks"));
         qInfo("cortlandd: checks %s", qPrintable(reason));
-        for (const GateCall& c : ticket.calls) c.done(qFail(reason), waited.value(id));
+        for (const GateCall& c : ticket.calls) {
+            checkWaitEnd(c);
+            c.done(qFail(reason), waited.value(id));
+        }
     }
     gateGranted(granted);
     gateArm();
+}
+
+// --- A worker's time in line isn't its running time ---------------------------------
+
+bool DaemonServer::checkWaitsSkip(const QString& root, queue::Item& item, qint64 nowMs) const {
+    QList<QPair<qint64, qint64>> spans;
+    for (const CheckWait& w : m_checkWaits)
+        if (w.of(root, item)) spans << qMakePair(w.sinceMs, !w.alive || w.alive() ? nowMs : w.seenMs);
+    std::sort(spans.begin(), spans.end());
+    bool changed = false;
+    qint64 upTo = 0;  // two waits at once are taken out once
+    for (const auto& [from, to] : std::as_const(spans)) {
+        if (queue::skipCheckWait(item, QDateTime::fromMSecsSinceEpoch(qMax(from, upTo), QTimeZone::UTC),
+                                 QDateTime::fromMSecsSinceEpoch(to, QTimeZone::UTC)))
+            changed = true;
+        upTo = qMax(upTo, to);
+    }
+    return changed;
+}
+
+void DaemonServer::checkWaitsRestart(const QString& root, const queue::Item& item, qint64 nowMs) {
+    for (auto it = m_checkWaits.begin(); it != m_checkWaits.end();) {
+        if (!it->of(root, item)) {
+            ++it;
+        } else if (it->alive && !it->alive()) {
+            it = m_checkWaits.erase(it);
+        } else {
+            it->sinceMs = it->seenMs = nowMs;
+            ++it;
+        }
+    }
+}
+
+void DaemonServer::checkWaitsSave(const QString& root, const QString& id) {
+    const QString qdir = queue::queueDir(root);
+    auto item = queue::loadItem(qdir, id);
+    if (!item) return;
+    const qint64 t = nowMs();
+    if (checkWaitsSkip(root, *item, t)) {
+        // Not saved (a full disk): still to be taken out.
+        if (!queue::saveItem(qdir, *item)) return;
+        queueChanged(root);
+    }
+    checkWaitsRestart(root, *item, t);
+}
+
+void DaemonServer::checkWaitEnd(const GateCall& call) {
+    if (!call.wait || !m_checkWaits.contains(call.wait)) return;
+    checkWaitsSave(call.waiterRoot, call.waiterItem);
+    m_checkWaits.remove(call.wait);
+}
+
+void DaemonServer::checkWaitsLook() {
+    const qint64 t = nowMs();
+    QList<quint64> gone;
+    for (auto it = m_checkWaits.begin(); it != m_checkWaits.end(); ++it) {
+        if (!it->alive || it->alive()) it->seenMs = t;
+        else gone << it.key();
+    }
+    for (quint64 id : std::as_const(gone)) {
+        const auto w = m_checkWaits.constFind(id);
+        if (w == m_checkWaits.cend()) continue;  // went with another of its item's
+        const QString root = w->root, item = w->item;
+        checkWaitsSave(root, item);
+        m_checkWaits.remove(id);
+    }
+}
+
+bool DaemonServer::queueApply(const QString& root, queue::Item& item, queue::Event event, QString* error,
+                              const QString& reason) {
+    const qint64 t = nowMs();
+    queue::Item next = item;
+    checkWaitsSkip(root, next, t);
+    if (!queue::apply(next, event, error, reason, QDateTime::fromMSecsSinceEpoch(t, QTimeZone::UTC))) return false;
+    item = next;
+    checkWaitsRestart(root, item, t);
+    return true;
 }
 
 void DaemonServer::gateArm() {

@@ -836,14 +836,32 @@ QDateTime clockTime(const QString& s) {
 }
 }  // namespace
 
-qint64 runSeconds(const Item& it, const QDateTime& now) {
-    qint64 secs = it.ranSecs;
-    QDateTime since = clockTime(it.runningSince);
+namespace {
+// When the current stretch of running began; invalid when it isn't running.
+QDateTime stretchStart(const Item& it) {
+    if (it.state != State::Running) return {};
     // From before the run clock: its first start is all it has.
-    if (!since.isValid() && it.runningSince.isEmpty() && it.ranSecs == 0 && it.state == State::Running)
-        since = clockTime(it.started);
-    if (since.isValid() && it.state == State::Running) secs += qMax<qint64>(0, since.secsTo(now));
-    return secs;
+    if (it.runningSince.isEmpty() && it.ranSecs == 0) return clockTime(it.started);
+    return clockTime(it.runningSince);
+}
+}  // namespace
+
+qint64 runSeconds(const Item& it, const QDateTime& now) {
+    const QDateTime since = stretchStart(it);
+    return it.ranSecs + (since.isValid() ? qMax<qint64>(0, since.secsTo(now)) : 0);
+}
+
+bool skipCheckWait(Item& it, const QDateTime& from, const QDateTime& to) {
+    const QDateTime since = stretchStart(it);
+    if (!since.isValid() || !from.isValid() || !to.isValid()) return false;
+    const qint64 waited = qMax(from, since).msecsTo(to);
+    if (waited <= 0) return false;
+    // The clock is kept to the second: the nearest one, so that many short
+    // waits don't add up to an error.
+    const QString moved = clockText(since.addMSecs(waited + 500));
+    if (moved == it.runningSince) return false;
+    it.runningSince = moved;
+    return true;
 }
 
 void restartRun(Item& it, const QDateTime& now) {

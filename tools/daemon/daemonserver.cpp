@@ -1640,6 +1640,10 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     }
 
     flushDirtyTasks();  // the new daemon may reload tasks from their files
+    // It doesn't know the waits in line for checks: what they've waited so
+    // far goes in the items now. (An aborted handoff counts on from here.)
+    const QList<CheckWait> waits = m_checkWaits.values();
+    for (const CheckWait& w : waits) checkWaitsSave(w.root, w.item);
     const QByteArray stateFrame = encodeJsonFrame(FrameType::HandoffState, serializeHandoffState());
     if (!writeAllFd(hfd, stateFrame.constData(), stateFrame.size(), 5000)) {
         abortHandoff(QStringLiteral("failed to send HandoffState"));
@@ -1669,6 +1673,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd upgrading"), false);
+    m_checkWaits.clear();  // the items' files are the new daemon's from here
     m_windows.clear();
     m_lastActiveWindowToken.clear();
     if (m_acceptNotifier) {

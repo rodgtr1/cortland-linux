@@ -4436,6 +4436,54 @@ private slots:
         QCOMPARE(runSeconds(old, t0.addSecs(90)), qint64(90));
     }
 
+    // Waiting in line for heavy checks isn't running time either: it comes
+    // out of the current stretch, once.
+    void timeout_waitingForHeavyChecksDoesntCount() {
+        const QDateTime t0 = QDateTime::fromString(QStringLiteral("2026-12-13T10:00:00Z"), Qt::ISODate);
+        Item it = make(QStringLiteral("qwtln"), State::Ready);
+        it.timeout = QStringLiteral("1h");
+        QVERIFY(!skipCheckWait(it, t0, t0.addSecs(60)));  // not running
+        QVERIFY(it.runningSince.isEmpty());
+        QVERIFY(apply(it, Event::Start, nullptr, {}, t0));
+        // 10 minutes of work, then 2 hours in line.
+        const QDateTime granted = t0.addSecs(600 + 7200);
+        QVERIFY(!timeoutReason(it, granted).isEmpty());
+        QVERIFY(skipCheckWait(it, t0.addSecs(600), granted));
+        QCOMPARE(it.state, State::Running);
+        QCOMPARE(runSeconds(it, granted), qint64(600));
+        QCOMPARE(timeoutReason(it, granted), QString());
+        // The time its checks run counts.
+        QCOMPARE(timeoutReason(it, granted.addSecs(2999)), QString());
+        QVERIFY(!timeoutReason(it, granted.addSecs(3000)).isEmpty());
+
+        // A wait partly spent blocked: 5 minutes in line, taken out as it's
+        // asked, an hour blocked, and 5 more in line once it's answered.
+        const QDateTime wait = granted.addSecs(60);
+        const QDateTime asked = wait.addSecs(300), answered = asked.addSecs(3600), end = answered.addSecs(300);
+        QVERIFY(skipCheckWait(it, wait, asked));
+        QVERIFY(apply(it, Event::Ask, nullptr, QStringLiteral("which API?"), asked));
+        QCOMPARE(it.ranSecs, qint64(660));
+        const QString blocked = renderItem(it);
+        QVERIFY(!skipCheckWait(it, wait, answered));  // blocked: its clock is stopped
+        QCOMPARE(renderItem(it), blocked);
+        QVERIFY(apply(it, Event::Answer, nullptr, {}, answered));
+        QVERIFY(skipCheckWait(it, asked, end));
+        QCOMPARE(runSeconds(it, end), qint64(660));
+
+        // A wait before this stretch, or none at all, changes nothing.
+        const QString before = renderItem(it);
+        QVERIFY(!skipCheckWait(it, wait, asked));
+        QVERIFY(!skipCheckWait(it, end.addSecs(60), end.addSecs(60)));
+        QVERIFY(!skipCheckWait(it, end.addSecs(60), end));
+        QCOMPARE(renderItem(it), before);
+
+        // An item from before the clock counts from its start.
+        Item old = make(QStringLiteral("qwtlo"), State::Running);
+        old.started = QStringLiteral("2026-12-13T10:00:00Z");
+        QVERIFY(skipCheckWait(old, t0.addSecs(600), granted));
+        QCOMPARE(runSeconds(old, granted), qint64(600));
+    }
+
     // A run that really goes past the limit is stopped, and it's a pause:
     // its conversation, worktree and branch stay, Resume carries it on in the
     // same conversation with a note about the limit, and a new run gets a

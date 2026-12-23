@@ -24,6 +24,7 @@ the next release's.
 - Picking a session in Session Recall that's still running goes to its pane, or opens its worker in the agent view, instead of starting a second copy in a new tab
 - Going to a pane in a split in another tab puts the cursor in that pane, not in the half you used last
 - A queue item keeps a file, folder or test name that has a comma in it whole: it used to come back as two after a save, so allowing the sandbox a folder with a comma in its name kept the item from starting
+- A queue item's worker waiting in line to run its checks (`cortland-ctl verify --wait`) no longer uses up the item's time limit, so an item isn't stopped with its work finished because other checks ran first. The time its own checks run still counts
 - After you accept a fix with Update PR or Open PR, a commit made later on that branch is no longer called "from your fix" and pushed by Update PR: use Fix with an agent again for another fix
 
 ## 1.0.0 (2026-12-20)

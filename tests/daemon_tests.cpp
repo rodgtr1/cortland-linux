@@ -10738,6 +10738,164 @@ private slots:
         QCOMPARE(after.value(QStringLiteral("granted")).toInt(), 3);
     }
 
+    // Queue items whose workers do what the test says (tell), each in its own
+    // worktree, and whose window holds the checks it's asked to run.
+    static bool toldWorkers(ReviewRig& r, const QByteArray& config, const QStringList& ids, const QString& timeout = {}) {
+        if (!r.ready("review = \"off\"\nmax_running = 2\n" + config)) return false;
+        r.q.window->holdVerify = true;
+        worktreePanes(r);
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "while true; do\n  if [ -e \"$d/tell-$id\" ]; then\n    mv \"$d/tell-$id\" \"$d/told-$id\"\n"
+                      "    . \"$d/told-$id\"\n  fi\n  sleep 0.1\ndone\n");
+        for (const QString& id : ids) {
+            r.add(id);
+            queue::Item it = *r.item(id);
+            it.timeout = timeout;
+            queue::saveItem(r.q.qdir, it);
+            r.approve(it);
+        }
+        if (!r.q.start().value(QStringLiteral("ok")).toBool()) return false;
+        return QTest::qWaitFor([&] {
+            return std::all_of(ids.begin(), ids.end(), [&](const QString& id) { return r.item(id)->state == queue::State::Running; }) &&
+                   r.q.window->byPane.size() == ids.size();
+        }, 30000);
+    }
+    static void tell(ReviewRig& r, const QString& id, const QByteArray& script) {
+        r.q.rig.write(QStringLiteral("tell.tmp"), script);
+        QFile::rename(r.q.rig.dir.filePath(QStringLiteral("tell.tmp")), r.q.rig.dir.filePath(QStringLiteral("tell-") + id));
+    }
+    static QByteArray verifyAndWait() { return "\"$CTL\" verify --wait >\"$d/verify-$id\" 2>&1 &\necho $! >\"$d/pid-$id\"\n"; }
+    static int inLine(ReviewRig& r) {
+        return r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("waiting")).toInt();
+    }
+    static QDateTime runningSince(ReviewRig& r, const QString& id) {
+        return QDateTime::fromString(r.item(id)->runningSince, Qt::ISODate);
+    }
+
+    // One permit, two workers that ask for their checks: the one whose checks
+    // run past its timeout is stopped, while the one in line as long still
+    // runs, and is stopped later, by its own running time.
+    void queueTimeInLineForChecksIsNotRunningTime() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString runs = QStringLiteral("qlnaa"), waits = QStringLiteral("qlnab");
+        QVERIFY(toldWorkers(r, "", {runs, waits}, QStringLiteral("10s")));
+        const QDateTime began = runningSince(r, waits);
+        tell(r, runs, verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 10000);
+        tell(r, waits, verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(inLine(r), 1, 10000);
+
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(runs)->state == queue::State::Review, 30000);
+        QCOMPARE(r.item(runs)->timedOut, QStringLiteral("10s"));
+        // Well past the limit and the queue's clock (5s), it's still in line, running.
+        QTest::qWait(int(qMax<qint64>(0, QDateTime::currentDateTimeUtc().msecsTo(began.addSecs(17)))));
+        QCOMPARE(r.item(waits)->state, queue::State::Running);
+        QCOMPARE(inLine(r), 1);
+        QCOMPARE(runningSince(r, waits), began);  // nothing saved while it waits
+
+        // Its turn: the wait is out of its clock, and its checks' time counts.
+        const QDateTime turn = QDateTime::currentDateTimeUtc();
+        r.q.window->releaseVerify();
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 10000);
+        QVERIFY(runningSince(r, waits) >= began.addSecs(6));
+        QVERIFY(runningSince(r, waits) <= turn.addSecs(2));
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(waits)->state == queue::State::Review, 30000);
+        const queue::Item stopped = *r.item(waits);
+        QCOMPARE(stopped.timedOut, QStringLiteral("10s"));
+        QVERIFY(stopped.ranSecs >= 10);
+        QVERIFY2(began.secsTo(QDateTime::currentDateTimeUtc()) >= stopped.ranSecs + 6, qPrintable(QString::number(stopped.ranSecs)));
+    }
+
+    // A wait that's still going when its item is blocked comes out once, up
+    // to then, and goes on from the answer. A caller that goes ends it, and a
+    // new cortlandd finds the wait so far in the item.
+    void queueTimeInLineIsTakenOutOnce() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString holds = QStringLiteral("qlnba"), waits = QStringLiteral("qlnbb");
+        QVERIFY(toldWorkers(r, "", {holds, waits}));
+        tell(r, holds, verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 10000);
+        tell(r, waits, verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(inLine(r), 1, 10000);
+        const qint64 worked = runningSince(r, waits).secsTo(QDateTime::currentDateTimeUtc());
+        auto ran = [&] { return queue::runSeconds(*r.item(waits), QDateTime::currentDateTimeUtc()); };
+
+        // Blocked with the wait open: what it ran is its work before the wait.
+        QTest::qWait(4000);
+        tell(r, waits, "\"$CTL\" ask 'Which API?' >/dev/null 2>&1\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(waits)->state == queue::State::Blocked, 10000);
+        const qint64 before = r.item(waits)->ranSecs;
+        QVERIFY2(before <= worked + 1, qPrintable(QStringLiteral("%1 %2").arg(before).arg(worked)));
+        QTest::qWait(2000);
+        const QString pane = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("id"), waits},
+                                          {QStringLiteral("cwd"), r.q.root}})
+                                 .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject()
+                                 .value(QStringLiteral("pane")).toString();
+        QVERIFY(!pane.isEmpty());
+        const QJsonObject said = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                              {QStringLiteral("pane_id"), pane}, {QStringLiteral("text"), QStringLiteral("The first.")}});
+        QVERIFY2(said.value(QStringLiteral("ok")).toBool(), QJsonDocument(said).toJson());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(waits)->state == queue::State::Running, 10000);
+        const QDateTime answered = runningSince(r, waits);
+        QCOMPARE(r.item(waits)->ranSecs, before);
+
+        // Still in line; then its caller goes. The wait ends when it was last
+        // seen, at most one look of the queue's clock (5s) before that.
+        QTest::qWait(8000);
+        QCOMPARE(runningSince(r, waits), answered);
+        const int pid = r.q.rig.read(QStringLiteral("pid-") + waits).trimmed().toInt();
+        QVERIFY(pid > 0);
+        QCOMPARE(::kill(pid_t(pid), SIGKILL), 0);
+        const QDateTime gone = QDateTime::currentDateTimeUtc();
+        QTRY_VERIFY_WITH_TIMEOUT(runningSince(r, waits) > answered, 10000);
+        QVERIFY(runningSince(r, waits) >= answered.addSecs(2));
+        QVERIFY(runningSince(r, waits) <= gone.addSecs(1));
+        QVERIFY(ran() >= before);
+
+        // In line again (its last caller's ticket still is) as a new cortlandd takes over.
+        const QDateTime since = runningSince(r, waits);
+        tell(r, waits, verifyAndWait());
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("pid-") + waits).trimmed().toInt() != pid, 10000);
+        QTest::qWait(4000);
+        QCOMPARE(runningSince(r, waits), since);
+        QVERIFY(takeOver(r.q.rig));
+        QCOMPARE(r.item(waits)->state, queue::State::Running);
+        QVERIFY(runningSince(r, waits) >= since.addSecs(2));
+        QVERIFY(runningSince(r, waits) <= QDateTime::currentDateTimeUtc());
+    }
+
+    // A wait that gives up (check_wait) comes out too.
+    void queueTimeInLineThatGivesUpIsTakenOut() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString holds = QStringLiteral("qlnca"), waits = QStringLiteral("qlncb");
+        QVERIFY(toldWorkers(r, "check_wait = \"4s\"\n", {holds, waits}));
+        const QDateTime began = runningSince(r, waits);
+        tell(r, holds, verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 10000);
+        tell(r, waits, verifyAndWait());
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("verify-") + waits).contains("gave up after waiting"), 20000);
+        const qint64 moved = began.secsTo(runningSince(r, waits));
+        QVERIFY2(moved >= 4 && moved <= 6, qPrintable(QString::number(moved)));
+        QCOMPARE(r.item(waits)->state, queue::State::Running);
+        // Neither the permit's holder nor a wait someone else asks for changes a clock.
+        const QDateTime holder = runningSince(r, holds), after = runningSince(r, waits);
+        const QString pane = r.show(waits).value(QStringLiteral("pane")).toString();
+        EventsFollower f;
+        QVERIFY(f.follow(r.q.rig.ctrl, verifyReq(pane)));
+        QTRY_VERIFY_WITH_TIMEOUT(!replyOf(f).isEmpty(), 20000);
+        QVERIFY(!replyOf(f).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(runningSince(r, waits), after);
+        QCOMPARE(runningSince(r, holds), holder);
+    }
+
     // Dropped while its checks wait: they never run, and the next goes.
     // Dropped while they run: their result, when it comes, is dropped (the
     // item stays as you left it). No permit is left held.

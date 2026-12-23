@@ -1950,13 +1950,27 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         const bool wait = req.value(QStringLiteral("wait")).toBool();
         QPointer<IpcConnection> c(conn);
         QString label = senderLabel(paneId);
-        {
-            const taskboard::Worker* w = nullptr;
-            if (const taskboard::Task* t = taskOfWorkerConst(paneId, &w); t && w && isQueueLead(t->leadPane))
-                label = w->role;
-        }
+        // The queue item whose worker's pane this is, if any.
+        std::optional<queue::Item> workersItem;
         GateCall call;
         call.pane = paneId;
+        {
+            const taskboard::Worker* w = nullptr;
+            const taskboard::Task* t = taskOfWorkerConst(paneId, &w);
+            if (t && w && isQueueLead(t->leadPane)) {
+                label = w->role;
+                const QString queueRoot = queueRootOf(t->leadPane);
+                if (!t->queueItem.isEmpty()) workersItem = queue::loadItem(queue::queueDir(queueRoot), t->queueItem);
+                if (workersItem && workersItem->workerId != w->id) workersItem.reset();
+                // The worker itself waits for them: its time in line isn't running time.
+                if (workersItem && wait && callerPaneId == paneId) {
+                    call.waiterRoot = queueRoot;
+                    call.waiterItem = workersItem->id;
+                    call.waiterTask = workersItem->task;
+                    call.waiterId = w->id;
+                }
+            }
+        }
         // Without --wait the run was asked for, whoever stays to hear about it.
         if (wait) call.alive = [c] { return c && !c->closed() && !c->peerGone(); };
         call.done = [c, wait](const QJsonObject& resp, qint64 waitedMs) {
@@ -1991,20 +2005,14 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         };
         // A queue item's own worker, not asking for every check: narrowed as
         // its report's checks would be.
-        if (!req.value(QStringLiteral("full")).toBool()) {
-            const taskboard::Worker* w = nullptr;
-            const taskboard::Task* t = taskOfWorkerConst(paneId, &w);
-            if (t && w && !t->queueItem.isEmpty() && isQueueLead(t->leadPane)) {
-                const auto item = queue::loadItem(queue::queueDir(t->leadPane.mid(daemonqueue::kLeadPrefix.size())), t->queueItem);
-                if (item && item->workerId == w->id)
-                    return narrowOr(call, item->baseCommit, item->worktree, [c, wait, where = item->worktree](const QString&) {
-                        if (wait || !c || c->closed()) return;
-                        c->reply({{QStringLiteral("ok"), true},
-                                  {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("running")},
-                                                                         {QStringLiteral("root"), where}}}});
-                    }, full);
-            }
-        }
+        if (workersItem && !req.value(QStringLiteral("full")).toBool())
+            return narrowOr(call, workersItem->baseCommit, workersItem->worktree,
+                            [c, wait, where = workersItem->worktree](const QString&) {
+                if (wait || !c || c->closed()) return;
+                c->reply({{QStringLiteral("ok"), true},
+                          {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("running")},
+                                                                 {QStringLiteral("root"), where}}}});
+            }, full);
         full({});
         return;
     }
