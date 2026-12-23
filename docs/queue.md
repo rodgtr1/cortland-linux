@@ -584,16 +584,19 @@ tab, titled `Fix · <the card's title>`.
 It's refused, saying why, while any worktree on the branch has uncommitted
 changes, while the PR lacks accepted work (Update PR first), and when
 somebody else pushed to the PR's branch: their commits are never built over.
-While the fix's agent is open, the button reads **Go to agent** and goes to
-its tab; a request then answers with that pane instead of starting another.
+While the fix's agent is open and you haven't accepted its commits, the
+button reads **Go to agent** and goes to its tab; a request then answers with
+that pane instead of starting another.
 
 cortlandd then watches the branch (a look at its ref every 2 seconds, without
-git) and whether the agent's pane is open, until the card is gone or the item
-is retried. Commits on top of the accepted one make the card say `1 new
-commit from your fix`, and its button, **Update PR** (**Open PR** with no PR
-yet), pushes the commit shown and then records it as accepted, by you. If the
-push fails, the old commit stays accepted. It's refused, with nothing pushed
-or accepted, when:
+git) and whether the agent's pane is open, until you accept the fix, the card
+is gone or the item is retried. Commits on top of the accepted one make the
+card say `1 new commit from your fix`, and its button, **Update PR** (**Open
+PR** with no PR yet), pushes the commit shown and then records it as accepted,
+by you. If the push fails, the old commit stays accepted. Accepting ends the fix: a commit
+made on the branch after that, by you or by an agent still open there, isn't
+offered as the fix's, and Update PR refuses to publish it. For more, start
+another fix. Update PR is refused, with nothing pushed or accepted, when:
 
 - the branch moved since the card showed it;
 - the accepted commit isn't in it any more (it was rewritten);
@@ -1565,7 +1568,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
   `reason`, `finished`, `worktree_note`, `accepted_by` (you or agent) and
   `accepted_commit` (the commit accepted; a retry clears it),
-  `fix_started` and `reviewed_commit` ("Fix with an agent"; a retry clears them),
+  `fix_started` and `reviewed_commit` ("Fix with an agent"; a retry clears
+  both, and accepting the fix's commits clears `fix_started`),
   and the review's fields (The reviewer). `queue show` and `queue list`
   add "behind main by N" from git.
 

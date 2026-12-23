@@ -248,10 +248,12 @@ struct Item {
     QString prRepair;  // pr_repair
     // When you started a fix on its branch (docs/queue.md, "Fix with an agent"), at
     // the accepted commit: what's committed there since is yours to accept
-    // with Update PR. A retry clears both of these.
+    // with Update PR. Accepting it clears this, so a later commit there isn't
+    // taken for the fix's; so does a retry.
     QString fixStarted;  // fix_started
     // The commit accepted before you first accepted a fix's commits on top of
-    // it: nobody reviewed what's between it and accepted_commit.
+    // it: nobody reviewed what's between it and accepted_commit. A retry
+    // clears it.
     QString reviewedCommit;  // reviewed_commit
 
     QString body;          // the spec, verbatim
