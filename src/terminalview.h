@@ -19,6 +19,7 @@
 #include "agentstate.h"
 #include "gitbranch.h"
 #include <QFutureWatcher>
+#include "serverbanner.h"
 #include "streamscanner.h"
 #include "terminalcore.h"
 
@@ -110,6 +111,10 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(QString branch READ branch NOTIFY branchChanged)
     Q_PROPERTY(bool inWorktree READ inWorktree NOTIFY branchChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
+    // A local server that just started here, offered for a while: its URL, and
+    // how to name it. Empty when there is none to offer.
+    Q_PROPERTY(QString serverUrl READ serverUrl NOTIFY serverUrlChanged)
+    Q_PROPERTY(QString serverLabel READ serverLabel NOTIFY serverUrlChanged)
     // Sandboxed panes (sandbox.h): set before the pane starts. Without bwrap
     // a sandboxed pane refuses to start rather than run unsandboxed;
     // sandboxRoot is the workspace mounted read-write once it has started.
@@ -287,6 +292,9 @@ public:
     // An agent_status report from the socket.
     void reportAgentStatus(const QString& token, int protocolVersion);
     Q_INVOKABLE void dismissNotice();
+    QString serverUrl() const { return m_serverUrl; }
+    QString serverLabel() const { return ServerBannerDetector::label(m_serverUrl); }
+    Q_INVOKABLE void dismissServer() { setServerUrl({}); }
     PtyBackend* pty() const { return m_pty; }
 
     Q_INVOKABLE void sendText(const QString& text);
@@ -342,6 +350,7 @@ signals:
     void agentStateChanged();
     void branchChanged();
     void noticeChanged();
+    void serverUrlChanged();
     void sandboxedChanged();
     // A shell command finished (OSC 133 D). `recorded` is false when no C
     // mark preceded it, so `command` is the previous record's or empty.
@@ -470,6 +479,9 @@ private:
     qreal m_wheelAccumulator = 0;
 
     bool m_selecting = false;
+    // Buttons whose last press switched to this pane from another one of the
+    // window: that click isn't reported to the program.
+    Qt::MouseButtons m_focusClick;
     // A Ctrl+click that opened a link: its motion and release go nowhere.
     bool m_linkClick = false;
     // The last hover's answer, so holding Ctrl over one cell doesn't stat a
@@ -489,7 +501,7 @@ private:
     QSet<int> m_pressedKeys;
     QString m_cursorShape = "block";
     qreal m_opacity = 1.0;
-    bool m_dimmed = false;
+    bool m_dimmed = false;  // another pane of the tab is the focused one
     bool m_clipboardWrite = true;
     bool m_scrollOnOutput = false;
     bool m_scrollOnKeystroke = true;
@@ -522,6 +534,11 @@ private:
     bool m_unsent = false;
     QStringList m_argv;
     QString m_notice;
+    ServerBannerDetector m_serverBanner;
+    QString m_serverUrl;
+    QTimer m_serverTimer{this};  // takes the offer away
+    void setServerUrl(const QString& url);
+    void offerServer(const QString& output);
     bool m_staleWarned = false;
     bool m_sandboxed = false;
     bool m_sandboxAllowNetwork = true;

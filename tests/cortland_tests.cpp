@@ -62,6 +62,8 @@
 #include "sessionrecall.h"
 #include "sessionrecallmodel.h"
 #include "terminalview.h"
+#include "serverbanner.h"
+#include "remotetransport.h"
 #include "sandbox.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
@@ -5178,6 +5180,356 @@ private slots:
         QVERIFY(rig.typingReachesVisiblePane());
     }
 
+    // The click that switches to another pane isn't reported to a program that
+    // tracks the mouse there; every other click is.
+    void clickThatSwitchesPaneStaysOutOfItsProgram() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(1200, 700);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        const QString shell = rig.pane(0);
+
+        // Two full-screen programs that note every byte they're sent.
+        const auto log = [&](const QString& pane) { return rig.dir.filePath(pane + ".log"); };
+        const auto view = [&](const QString& pane) {
+            return rig.eval(QString("win.currentGrid.views['%1']").arg(pane)).value<TerminalView*>();
+        };
+        for (const QString& pane : {QStringLiteral("left"), QStringLiteral("right")}) {
+            const QString program = QString("stty raw -echo; : > '%1'; printf '\\033[?1049h\\033[?1003h\\033[?1006h\\033[?1004h"
+                                            "\\033]8;;file://%1\\033\\\\LOG\\033]8;;\\033\\\\ READY'; exec cat >> '%1'").arg(log(pane));
+            const QString from = pane == "left" ? shell : QStringLiteral("left");
+            QVERIFY(rig.eval(QString("win.currentGrid.splitPane('%1', 'row', '%2', '/tmp', ['/bin/sh', '-c', %3], true)")
+                                 .arg(from, pane, QString::fromUtf8(QJsonDocument(QJsonArray{program}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)))
+                        .toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(view(pane) && view(pane)->visibleText().remove('\n').contains("READY"), 15000);
+            QTRY_VERIFY(view(pane)->hasActiveFocus());
+        }
+
+        // A spot in the pane, some cells down its middle.
+        const auto spot = [&](const QString& pane, int dy = 0) {
+            TerminalView* v = view(pane);
+            return v->mapToScene(QPointF(v->width() / 2, v->height() / 2 + dy)).toPoint();
+        };
+        const auto click = [&](const QString& pane, Qt::MouseButton b = Qt::LeftButton) {
+            QTest::mouseClick(rig.window, b, {}, spot(pane));
+        };
+        // What the pane's program was sent since the last look, up to a key
+        // typed now: "press0", "drag3", "release0" (0 left, 2 right, 3 none, as
+        // every drag is told), "in", "out".
+        QHash<QString, qsizetype> seen;
+        const auto sent = [&](const QString& pane) {
+            if (!view(pane)->hasActiveFocus()) return QStringList{"not focused"};
+            QTest::keyClick(rig.window, 'x');
+            QByteArray all;
+            const bool came = QTest::qWaitFor([&] {
+                QFile f(log(pane));
+                if (!f.open(QIODevice::ReadOnly)) return false;
+                all = f.readAll();
+                return all.size() > seen.value(pane) && all.endsWith('x');
+            }, 15000);
+            if (!came) return QStringList{"no key"};
+            QString text = QString::fromLatin1(all.mid(seen.value(pane)).chopped(1));
+            seen[pane] = all.size();
+            QStringList out;
+            static const QRegularExpression report("\x1b\\[(?:([IO])|<(\\d+);\\d+;\\d+([Mm]))|.");
+            for (auto it = report.globalMatch(text); it.hasNext();) {
+                const auto m = it.next();
+                const int code = m.captured(2).toInt();
+                if (!m.captured(1).isEmpty()) out << (m.captured(1) == "I" ? "in" : "out");
+                else if (m.captured(2).isEmpty()) out << m.captured(0);
+                else if (code >= 64) out << QString("wheel%1").arg(code);
+                else out << QString("%1%2").arg(m.captured(3) == "m" ? "release" : code >= 32 ? "drag" : "press").arg(code & 3);
+            }
+            // A drag is several, and a double-click's second press comes twice.
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+            return out;
+        };
+        using L = QStringList;
+        const L whole{"press0", "release0"};
+        for (const QString& pane : {QStringLiteral("left"), QStringLiteral("right")}) {
+            rig.eval(QString("win.currentGrid.focusPane('%1')").arg(pane));
+            sent(pane);  // what came as it started
+        }
+
+        // A drag that switches pane: focus only. The next one is the program's.
+        const auto drag = [&](const QString& pane) {
+            QTest::mousePress(rig.window, Qt::LeftButton, {}, spot(pane));
+            for (int dy = 20; dy <= 80; dy += 20) QTest::mouseMove(rig.window, spot(pane, dy));
+            QTest::mouseRelease(rig.window, Qt::LeftButton, {}, spot(pane, 80));
+        };
+        drag("left");
+        QCOMPARE(sent("left"), (L{"out", "in"}));
+        QCOMPARE(rig.pane(0), QStringLiteral("left"));
+        drag("left");
+        QCOMPARE(sent("left"), (L{"press0", "drag3", "release0"}));
+
+        // The other buttons too.
+        click("right", Qt::RightButton);
+        QCOMPARE(sent("right"), (L{"out", "in"}));
+        click("right", Qt::RightButton);
+        QCOMPARE(sent("right"), (L{"press2", "release2"}));
+
+        // QTest::mouseClick spaces its clicks out, so that none is a double-click.
+        const auto quick = [&](const QString& pane) {
+            const QPointF at = spot(pane), global = rig.window->mapToGlobal(at);
+            QTest::lastMouseTimestamp += 10;
+            qt_handleMouseEvent(rig.window, at, global, Qt::LeftButton, Qt::LeftButton, QEvent::MouseButtonPress, {},
+                                QTest::lastMouseTimestamp);
+            QTest::lastMouseTimestamp += 10;
+            qt_handleMouseEvent(rig.window, at, global, Qt::NoButton, Qt::LeftButton, QEvent::MouseButtonRelease, {},
+                                QTest::lastMouseTimestamp);
+        };
+
+        // A double-click: its second click is the program's.
+        sent("right");
+        click("left");
+        QCOMPARE(sent("left"), (L{"out", "in"}));
+        quick("right");
+        quick("right");
+        QCOMPARE(sent("right"), (L{"out", "in"} + whole));
+
+        // One that Qt takes for the second of a double-click, but the focus went
+        // to another pane in between: it switches pane.
+        QTest::lastMouseTimestamp += QTest::mouseDoubleClickInterval;
+        quick("right");
+        rig.eval("win.currentGrid.focusPane('left')");
+        QCOMPARE(rig.pane(0), QStringLiteral("left"));
+        quick("right");
+        QCOMPARE(sent("right"), (whole + L{"out", "in"}));
+
+        // The release never comes: the clicks after it still count, by either button.
+        click("left");
+        sent("left");
+        QTest::mousePress(rig.window, Qt::LeftButton, {}, spot("right"));
+        QCOMPARE(sent("right"), (L{"out", "in"}));
+        click("right", Qt::RightButton);
+        QCOMPARE(sent("right"), (L{"press2", "release2"}));
+        QTest::mouseRelease(rig.window, Qt::LeftButton, {}, QPoint(1, 1));
+        sent("right");
+        click("right");
+        QCOMPARE(sent("right"), whole);
+
+        // The wheel over a pane that isn't focused.
+        click("left");
+        sent("left");
+        QTest::wheelEvent(rig.window, spot("right"), QPoint(0, 120));
+        QTRY_VERIFY([&] { QFile f(log("right")); return f.open(QIODevice::ReadOnly) && f.readAll().contains("\x1b[<64;"); }());
+        QCOMPARE(rig.pane(0), QStringLiteral("left"));
+
+        // Not a switch between panes: the keys were elsewhere in the window, or
+        // in another window.
+        QQuickItem elsewhere(rig.window->contentItem());
+        elsewhere.forceActiveFocus();
+        QVERIFY(!view("left")->hasActiveFocus());
+        click("left");
+        QCOMPARE(sent("left"), (L{"out", "in"} + whole));
+        QQuickWindow other;
+        other.resize(200, 200);
+        other.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&other));
+        other.requestActivate();
+        QTRY_VERIFY(other.isActive() && !rig.window->isActive());
+        click("left");
+        rig.window->requestActivate();
+        QTRY_VERIFY(rig.window->isActive() && view("left")->hasActiveFocus());
+        const L back = sent("left");
+        QVERIFY2(back.contains("press0") && back.contains("release0"), qPrintable(back.join(' ')));
+
+        // Where the program doesn't track the mouse, the switching drag selects.
+        QVERIFY(!view(shell)->property("hasSelection").toBool());
+        TerminalView* plain = view(shell);
+        QTest::mousePress(rig.window, Qt::LeftButton, {}, plain->mapToScene(QPointF(plain->padding() + 1, plain->padding() + 5)).toPoint());
+        for (int x = 20; x <= 100; x += 20)
+            QTest::mouseMove(rig.window, plain->mapToScene(QPointF(plain->padding() + x, plain->padding() + 5)).toPoint());
+        QTest::mouseRelease(rig.window, Qt::LeftButton, {}, plain->mapToScene(QPointF(plain->padding() + 100, plain->padding() + 5)).toPoint());
+        QCOMPARE(rig.pane(0), shell);
+        QTRY_VERIFY(plain->property("hasSelection").toBool());
+
+        // Ctrl+click on a file opens it, in a pane that wasn't focused too.
+        QSignalSpy opened(view("left"), &TerminalView::fileActivated);
+        TerminalView* v = view("left");
+        QTest::mouseClick(rig.window, Qt::LeftButton, Qt::ControlModifier,
+                          v->mapToScene(QPointF(v->padding() + 1.5 * v->cellWidth(), v->padding() + 5)).toPoint());
+        QCOMPARE(opened.size(), 1);
+        QCOMPARE(opened.first().first().toString(), log("left"));
+    }
+
+    // The Mac app's ServerBannerDetectorTests, and a few more.
+    void serverBannerFindsLocalServers() {
+        const auto url = [](const QString& text) { return ServerBannerDetector().feed(text); };
+        QCOMPARE(url("Server running at http://localhost:3000/"), QString("http://localhost:3000/"));
+        QCOMPARE(url("on http://0.0.0.0:8080"), QString("http://localhost:8080"));
+        QCOMPARE(url("on http://127.0.0.1:8080"), QString("http://localhost:8080"));
+        QCOMPARE(url("Listening on port 4000"), QString("http://localhost:4000/"));
+        QVERIFY(url("listening on port 79").isEmpty());
+        QCOMPARE(url("listening on port 80"), QString("http://localhost:80/"));
+        QVERIFY(url("see https://example.com/docs for more").isEmpty());
+        QVERIFY(url("compiling module 42 of 97").isEmpty());
+        QCOMPARE(url("\x1b[32m➜\x1b[0m  Local: \x1b[36mhttp://localhost:3000/\x1b[0m"), QString("http://localhost:3000/"));
+
+        QCOMPARE(url("https://localhost:8443/App?x=1#top ready"), QString("https://localhost:8443/App?x=1#top"));
+        QCOMPARE(url("Serving HTTP on 0.0.0.0 port 8000 (http://0.0.0.0:8000/) ..."), QString("http://localhost:8000/"));
+        QCOMPARE(url("http://localhost"), QString("http://localhost"));
+        QCOMPARE(url("Listening on 8080."), QString("http://localhost:8080/"));
+        QCOMPARE(url("listening on localhost:3000"), QString("http://localhost:3000/"));
+        QCOMPARE(url("listening on :3000"), QString("http://localhost:3000/"));
+        // A URL goes before "listening on".
+        QCOMPARE(url("listening on 9000, see http://localhost:4000/"), QString("http://localhost:4000/"));
+        // Color inside the URL, and a link whose text is another address.
+        QCOMPARE(url("http://localhost:\x1b[1m5173\x1b[22m/"), QString("http://localhost:5173/"));
+        QCOMPARE(url("\x1b]8;;http://localhost:81/\x1b\\http://localhost:82/\x1b]8;;\x1b\\"), QString("http://localhost:82/"));
+
+        QCOMPARE(ServerBannerDetector::label("http://localhost:5173/"), QString("localhost:5173"));
+        QCOMPARE(ServerBannerDetector::label("https://localhost:5173/app/?x=1"), QString("localhost:5173"));
+        QCOMPARE(ServerBannerDetector::label("http://localhost"), QString("localhost"));
+    }
+
+    // The same URL again is nothing new; another one is, and then the first is.
+    void serverBannerGivesAUrlOnceInARow() {
+        ServerBannerDetector d;
+        QCOMPARE(d.feed("http://localhost:3000/"), QString("http://localhost:3000/"));
+        QVERIFY(d.feed("http://127.0.0.1:3000/").isEmpty());
+        QVERIFY(d.feed("listening on 3000").isEmpty());
+        QVERIFY(d.feed("nothing").isEmpty());
+        QCOMPARE(d.feed("http://localhost:3001/"), QString("http://localhost:3001/"));
+        QCOMPARE(d.feed("http://localhost:3000/"), QString("http://localhost:3000/"));
+    }
+
+    // The bar in a small split pane: opening, closing, replacing and timing
+    // out, without taking the keys or reaching the program below it.
+    void serverBarOffersToOpenADevServer() {
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("http", &catcher, "open");
+        const auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("http"); });
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(900, 560);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        const QString shell = rig.pane(0);
+
+        // A program that tracks the mouse, prints what it's sent, and logs it.
+        const QString log = rig.dir.filePath("server.log");
+        const QString program = QString("stty raw -echo; printf '\\033[?1000h\\033[?1006hREADY\\r\\n'; exec tee '%1'").arg(log);
+        QVERIFY(rig.eval(QString("win.currentGrid.splitPane('%1', 'row', 'server', '/tmp', ['/bin/sh', '-c', %2], false)")
+                             .arg(shell, QString::fromUtf8(QJsonDocument(QJsonArray{program}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)))
+                    .toBool());
+        auto* pane = rig.eval("win.currentGrid.views['server']").value<TerminalView*>();
+        auto* first = rig.eval(QString("win.currentGrid.views['%1']").arg(shell)).value<TerminalView*>();
+        QVERIFY(pane && first);
+        QTRY_VERIFY_WITH_TIMEOUT(pane->outputContains("READY"), 15000);
+        QTRY_VERIFY(first->hasActiveFocus());
+        const auto bar = [&] { return rig.find("serverBar", pane); };
+        const auto shot = [&](const QString& name) {
+            const QString dir = qEnvironmentVariable("CORTLAND_SERVER_SHOT_DIR");
+            if (dir.isEmpty()) return;
+            QTest::qWait(300);
+            QVERIFY(rig.window->grabWindow().save(QDir(dir).filePath(name + ".png")));
+        };
+        QVERIFY(!bar());
+
+        // It names the server; a click opens it and hides the bar.
+        const int rows = pane->rows(), columns = pane->columns();
+        pane->sendText("\r\n  VITE v7.1.2  ready in 214 ms\r\n\r\n  Local:   \x1b[36mhttp://127.0.0.1:\x1b[1m5173\x1b[22m/\x1b[39m\r\n");
+        QTRY_VERIFY(bar());
+        QCOMPARE(pane->serverLabel(), QString("localhost:5173"));
+        QCOMPARE(bar()->mapToItem(pane, QPointF()), QPointF(0, 0));
+        QVERIFY(bar()->width() < pane->width());
+        QCOMPARE(pane->rows(), rows);
+        QCOMPARE(pane->columns(), columns);
+        shot("server-bar");
+        rig.click(bar());
+        QCOMPARE(catcher.urls, QList<QUrl>{QUrl("http://localhost:5173/")});
+        QVERIFY(!bar());
+        QVERIFY(first->hasActiveFocus());
+
+        // The same again: nothing. Another: ✕ hides it and opens nothing.
+        pane->sendText("again http://localhost:5173/ SAME\r\n");
+        QTRY_VERIFY(pane->outputContains("SAME"));
+        QVERIFY(!bar());
+        pane->sendText("listening on port 8000\r\n");
+        QTRY_VERIFY(bar());
+        rig.click(rig.find("serverBarClose", pane));
+        QVERIFY(!bar());
+        QCOMPARE(catcher.urls.size(), 1);
+        QVERIFY(first->hasActiveFocus());
+
+        // A newer one takes its place, for its own 20 seconds. Below a notice.
+        pane->setNotice("A notice about this pane");
+        pane->sendText("http://localhost:3000/\r\n");
+        QTRY_COMPARE(pane->serverLabel(), QString("localhost:3000"));
+        auto* timer = pane->findChild<QTimer*>("serverTimer");
+        QVERIFY(timer && timer->isActive());
+        QCOMPARE(timer->interval(), 20000);
+        pane->sendText("http://localhost:3001/app\r\n");
+        QTRY_COMPARE(pane->serverUrl(), QString("http://localhost:3001/app"));
+        QTRY_VERIFY(bar() && bar()->y() > 0);
+        QVERIFY(bar()->width() <= pane->width());
+        shot("server-bar-below-a-notice");
+        pane->dismissNotice();
+        QTRY_COMPARE(bar()->y(), 0.0);
+        // In a pane too small for all of it, it still names the port.
+        rig.window->resize(420, 300);
+        QTRY_VERIFY(pane->width() < 200);
+        QTRY_COMPARE(bar()->width(), pane->width());
+        shot("server-bar-small-pane");
+        timer->start(1);  // its 20 seconds are up
+        QTRY_VERIFY(!bar());
+        QCOMPARE(catcher.urls.size(), 1);
+
+        // Not in a remote window, where localhost is another computer.
+        RemoteTransport elsewhere(RemoteHostSpec{});
+        DaemonPty::setRemoteTransport(&elsewhere);
+        const auto local = qScopeGuard([] { DaemonPty::setRemoteTransport(nullptr); });
+        pane->sendText("http://localhost:4000/ REMOTE\r\n");
+        QTRY_VERIFY(pane->outputContains("REMOTE"));
+        QVERIFY(!bar());
+
+        // None of the clicks reached the program.
+        QByteArray all;
+        QTRY_VERIFY([&] { QFile f(log); return f.open(QIODevice::ReadOnly) && (all = f.readAll()).contains("REMOTE"); }());
+        QVERIFY2(!all.contains("\x1b[<"), all.toPercentEncoding().constData());
+    }
+
+    // Reattaching replays a pane's old output, which offers nothing; what the
+    // server prints from then on does.
+    void serverBarIgnoresReplayedOutput() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        QString session;
+        {
+            TestTerminalView view;
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setProperty("argv", QStringList{"/bin/sh", "-c", "echo http://localhost:5173/ OLD; read x; echo http://localhost:5173/ NEW; exec cat"});
+            view.componentComplete();
+            QTRY_COMPARE_WITH_TIMEOUT(view.serverUrl(), QString("http://localhost:5173/"), 15000);
+            session = view.daemonSessionId();
+            QVERIFY(!session.isEmpty());
+        }
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setDaemonSessionId(session);
+        QSignalSpy offered(&view, &TerminalView::serverUrlChanged);
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("OLD") && !view.replaying(), 15000);
+        QCOMPARE(offered.size(), 0);
+        view.sendText("\n");
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("NEW"), 15000);
+        QCOMPARE(view.serverUrl(), QString("http://localhost:5173/"));
+        view.closeSession();
+    }
+
     // Tabs opened, moved or closed in the background leave the proof card up,
     // with the keys.
     void proofCardStaysThroughBackgroundTabChanges() {
@@ -5868,6 +6220,171 @@ private slots:
         QTRY_VERIFY(rig.open("confirm"));
         QCOMPARE(rig.eval("confirm.title").toString(), QStringLiteral("Still running"));
         QVERIFY(rig.gone("unsavedDialog"));
+    }
+
+    void lastCommandIsWordedAsOnTheMac() {
+        QCOMPARE(Automation::commandOutcome(0, 4.91), QString("✓ exit 0 · 4.9s"));
+        QCOMPARE(Automation::commandOutcome(1, 125.7), QString("✗ exit 1 · 2m 5s"));
+        QCOMPARE(Automation::commandOutcome(0, 0), QString("✓ exit 0 · 0.0s"));
+        QCOMPARE(Automation::commandOutcome(130, 59.94), QString("✗ exit 130 · 59.9s"));
+        QCOMPARE(Automation::commandOutcome(0, 59.97), QString("✓ exit 0 · 1m 0s"));
+        QCOMPARE(Automation::commandOutcome(0, -1), QString("✓ exit 0"));
+        QCOMPARE(Automation::commandOutcome(2, -1), QString("✗ exit 2"));
+    }
+
+    // A command that started before a reattach is seen again in the replay, so
+    // how long it took isn't known; the next one's time is.
+    void aReplayedCommandHasNoTime() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        QString session;
+        {
+            TestTerminalView view;
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setProperty("argv", QStringList{"/bin/sh", "-c",
+                "printf '\\033]133;C;bHM=\\033\\\\STARTED'; read x; printf '\\033]133;D;3\\033\\\\';"
+                " printf '\\033]133;C;bHM=\\033\\\\'; printf '\\033]133;D;0\\033\\\\'; exec cat"});
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("STARTED"), 15000);
+            session = view.daemonSessionId();
+            QVERIFY(!session.isEmpty());
+        }
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setDaemonSessionId(session);
+        QSignalSpy finished(&view, &TerminalView::commandCompleted);
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("STARTED") && !view.replaying(), 15000);
+        QCOMPARE(finished.count(), 0);
+        view.sendText("\n");
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 15000);
+        QCOMPARE(finished[0][1].toInt(), 3);
+        QCOMPARE(finished[0][2].toDouble(), -1.0);
+        QVERIFY(finished[1][2].toDouble() >= 0);
+        view.closeSession();
+    }
+
+    // The tab's ● for unsaved edits, and its tooltip's last command.
+    void aTabShowsUnsavedEditsAndItsLastCommand() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.newTab();
+        const QString shell = rig.pane(1);
+        auto* view = rig.eval("grids.itemAt(1).activeView").value<TerminalView*>();
+        QVERIFY(view);
+        QQuickItem* strip = rig.find("TabStrip");
+        QVERIFY(strip);
+        // Tab `i`'s item in the strip, found as the one in its slot.
+        const auto tab = [&](int i) -> QQuickItem* {
+            const qreal x = i * (strip->property("tabWidth").toReal() + 1);
+            QList<QQuickItem*> todo{strip};
+            while (!todo.isEmpty()) {
+                QQuickItem* item = todo.takeFirst();
+                if (item->property("info").isValid() && qAbs(item->x() - x) < 1) return item;
+                todo << item->childItems();
+            }
+            return nullptr;
+        };
+        const auto in = [&](int i, const QString& js) {
+            QQuickItem* item = tab(i);
+            if (!item) return QVariant();
+            QQmlExpression e(qmlContext(item), item, js);
+            const QVariant v = e.evaluate();
+            if (e.hasError()) qWarning() << js << e.error().toString();
+            return v;
+        };
+        const auto marked = [&](int i) { return in(i, "unsavedMark.visible").toBool(); };
+        const auto tip = [&](int i) { return in(i, "ToolTip.text").toString(); };
+        const auto tipShown = [&](int i) { return in(i, "ToolTip.visible").toBool(); };
+        const auto hover = [&](int i) {
+            const QPoint at = strip->mapToScene(QPointF(i * (strip->property("tabWidth").toReal() + 1) + 30, strip->height() - 14)).toPoint();
+            QTest::mouseMove(rig.window, QPoint(at.x(), 400));
+            QTest::qWait(50);
+            QTest::mouseMove(rig.window, at);
+            QTest::mouseMove(rig.window, at + QPoint(1, 0));
+        };
+
+        // Neither applies: no mark, all the title's room, no tooltip.
+        QVERIFY(tab(1));
+        rig.eval("grids.itemAt(1).customTitle = 'short'");
+        QTRY_COMPARE(in(1, "title.text").toString(), QString("short"));
+        QVERIFY(!marked(1));
+        QCOMPARE(in(1, "label.prefixWidth").toReal(), 0.0);
+        hover(1);
+        QTRY_VERIFY(in(1, "tabHover.hovered").toBool());
+        QTest::qWait(1000);  // past the tooltip's delay
+        QVERIFY(!tipShown(1));
+
+        // A last command: the title, then how it went.
+        emit view->commandCompleted("make", 0, 4.91, true);
+        QTRY_COMPARE(tip(1), QString("short\nLast command: ✓ exit 0 · 4.9s"));
+        QTRY_VERIFY(tipShown(1));
+        emit view->commandCompleted("make", 1, 125.7, true);
+        QTRY_COMPARE(tip(1), QString("short\nLast command: ✗ exit 1 · 2m 5s"));
+        emit view->commandCompleted("", 1, -1, false);
+        QTRY_COMPARE(tip(1), QString("short\nLast command: ✗ exit 1"));
+        QVERIFY(!tipShown(0) && !tip(0).contains("Last command"));
+        emit view->commandCompleted("make", 1, 125.7, true);
+
+        // Edits in either editor mark the tab, after the ✗ and before the title.
+        rig.edit(1, "a.txt");
+        QTRY_VERIFY(marked(1));
+        QVERIFY(!marked(0));
+        QTRY_COMPARE(rig.pane(1), QString("a.txt"));  // the editor takes the focus once it's open
+        rig.eval(QString("grids.itemAt(1).focusPane('%1')").arg(shell));
+        QTRY_VERIFY(in(1, "label.children[1].visible && label.children[1].text === '✗'"
+                          " && label.children[1].x < unsavedMark.x && unsavedMark.x < title.x").toBool());
+        hover(1);
+        QTRY_VERIFY(rig.eval("win.Overlay.overlay.visible").toBool());
+        rig.shot("tab-tooltip-failed");
+        rig.edit(1, "b.txt");
+        rig.eval("grids.itemAt(1).views['a.txt'].save(true, false)");
+        QTRY_VERIFY(!rig.doc(1, "a.txt")->modified());
+        QVERIFY(marked(1));
+
+        // Undone: gone. Typed again: back. Saved: gone.
+        QTextDocument* b = rig.doc(1, "b.txt")->textDocument()->textDocument();
+        b->undo();
+        QTRY_VERIFY(!marked(1));
+        rig.type(rig.doc(1, "b.txt"), "again ");
+        QTRY_VERIFY(marked(1));
+
+        // With that editor active the tab still says ● once, and the last
+        // command isn't its own.
+        rig.eval("grids.itemAt(1).customTitle = ''");
+        rig.eval("grids.itemAt(1).focusPane('b.txt')");
+        QTRY_COMPARE(in(1, "title.text").toString(), QString("b.txt"));
+        QVERIFY(marked(1));
+        QCOMPARE(tip(1), QString("b.txt"));
+        rig.shot("tab-unsaved-editor-active");
+        rig.eval("grids.itemAt(1).views['b.txt'].save(true, false)");
+        QTRY_VERIFY(!marked(1));
+
+        // Closing the pane with the edits takes the mark with it.
+        rig.type(rig.doc(1, "b.txt"), "more ");
+        QTRY_VERIFY(marked(1));
+        rig.eval("grids.itemAt(1).removePane('b.txt', true)");
+        QTRY_VERIFY(!marked(1));
+
+        // A title cut short, with all the marks.
+        rig.eval(QString("grids.itemAt(1).focusPane('%1')").arg(shell));
+        rig.eval("grids.itemAt(1).customTitle = 'a title too long for its tab, however wide the tab gets'");
+        rig.type(rig.doc(1, "a.txt"), "more ");
+        emit view->commandCompleted("make", 0, 4.91, true);
+        QTRY_VERIFY(marked(1) && in(1, "title.truncated").toBool());
+        QTRY_VERIFY(in(1, "label.x + label.width <= width - 24").toBool());
+        QTest::mouseMove(rig.window, QPoint(400, 400));
+        QTRY_VERIFY(!rig.eval("win.Overlay.overlay.visible").toBool());
+        hover(1);
+        QTRY_VERIFY(rig.eval("win.Overlay.overlay.visible").toBool());
+        rig.shot("tab-tooltip-long-title");
     }
 
     // Both of a tab's files are saved. Cancelling the second one's question

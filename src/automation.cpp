@@ -182,7 +182,7 @@ void Automation::registerPane(TerminalView* view) {
                 if (recorded || !command.isEmpty()) e["command"] = command;
                 if (duration >= 0) e["duration"] = duration;
                 broadcast(e);
-                m_lastExit[view->paneId()] = exitCode;
+                m_lastCommand[view->paneId()] = {exitCode, duration};
                 // The shell got its prompt back, so whatever agent session the
                 // pane was in has ended; its title goes with it. Not when it's
                 // an old command, seen again as cortlandd replays the pane: the
@@ -243,7 +243,7 @@ void Automation::registerPane(TerminalView* view) {
         m_releasedChecks.remove(id);
         m_lastAgentEvent.remove(id);
         m_failedAt.remove(id);
-        m_lastExit.remove(id);
+        m_lastCommand.remove(id);
         m_paneProofs.remove(id);
         emit agentRowsChanged();
     });
@@ -253,6 +253,21 @@ void Automation::registerPane(TerminalView* view) {
     connect(view, &TerminalView::workingDirectoryChanged, this, &Automation::agentRowsChanged);
     emit paneRegistered(view);
     emit agentRowsChanged();
+}
+
+QString Automation::lastCommandSummary(const QString& paneId) const {
+    const auto last = m_lastCommand.constFind(paneId);
+    if (last == m_lastCommand.cend()) return QString();
+    return tr("Last command: %1").arg(commandOutcome(last->exitCode, last->duration));
+}
+
+QString Automation::commandOutcome(int exitCode, double duration) {
+    const QString outcome = (exitCode == 0 ? tr("✓ exit %1") : tr("✗ exit %1")).arg(exitCode);
+    if (duration < 0) return outcome;
+    // In tenths first, so 59.97 s is "1m 0s" and not "60.0s".
+    const qint64 tenths = qRound64(duration * 10);
+    if (tenths < 600) return tr("%1 · %2s").arg(outcome, QString::number(tenths / 10.0, 'f', 1));
+    return tr("%1 · %2m %3s").arg(outcome).arg(tenths / 600).arg(tenths % 600 / 10);
 }
 
 TerminalView* Automation::pane(const QString& id) const { return m_panes.value(id.toLower()).data(); }

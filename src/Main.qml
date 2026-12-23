@@ -55,8 +55,9 @@ ApplicationWindow {
         else { sidebarPanel = id; sidebarVisible = true }
     }
 
-    // Per-tab facts for the strip: title, agent state, a failed last command
-    // in the active pane, and whether that pane is in a linked worktree.
+    // Per-tab facts for the strip: title, agent state, the active pane's last
+    // command, unsaved edits in any of its editors, and whether the active
+    // pane is in a linked worktree.
     readonly property var tabsInfo: {
         automation.agentRows
         win.tabOrder
@@ -65,9 +66,11 @@ ApplicationWindow {
             const g = grids.itemAt(i)
             const v = g ? g.activeView : null
             out.push({
-                title: g ? g.title : "",
+                title: g ? g.tabTitle : "",
                 state: g ? automation.tabState(g.tabId) : "idle",
                 failed: v ? automation.lastCommandFailed(g.activePane) : false,
+                lastCommand: v ? automation.lastCommandSummary(g.activePane) : "",
+                unsaved: g ? g.unsavedEditors().length > 0 : false,
                 worktree: v ? v.inWorktree : false,
                 // A tab with one pane shows that pane's short id; a split
                 // tab's panes show theirs in their headers.
