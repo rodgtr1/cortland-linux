@@ -165,14 +165,20 @@ void Automation::registerPane(TerminalView* view) {
     if (const auto h = m_headless.constFind(id); h != m_headless.cend() && h->startedAt.isValid())
         m_registeredAt.insert(id, h->startedAt);
     // The agent view's pane only shows a headless session: it stays one.
-    if (id != m_agentViewPane && m_headless.remove(id)) {
+    if (id != m_agentViewPane && m_headless.contains(id)) {
+        // A queue worker's checks stay cortlandd's, and on its row.
+        if (const QVariantMap checks = m_headless.take(id).checks; !checks.isEmpty() && checksElsewhere(id))
+            m_tabChecks.insert(id, checks);
         if (m_daemonRunsChecks && m_daemonRunsChecks()) m_fromHeadless.insert(id, QDateTime::currentDateTimeUtc());
         m_headlessOrder.removeAll(id);
         emit agentRowsChanged();
     }
     // (Qt::UniqueConnection can't be used with a lambda; the check above
     // keeps a view from being connected twice.)
-    connect(view, &TerminalView::agentStateChanged, this, [this, view] { onAgentState(view); });
+    connect(view, &TerminalView::agentStateChanged, this, [this, view, id] {
+        if (view->agentState() == "working") m_askedChecks.remove(id);  // its next turn
+        onAgentState(view);
+    });
     connect(view, &TerminalView::runningChanged, this, [this, id] { passOnReleasedChecks(id); });
     connect(view, &TerminalView::commandCompleted, this,
             [this, view](const QString& command, int exitCode, double duration, bool recorded) {
@@ -241,6 +247,8 @@ void Automation::registerPane(TerminalView* view) {
         m_panes.remove(id);
         m_order.removeAll(id);
         m_releasedChecks.remove(id);
+        m_tabChecks.remove(id);
+        m_askedChecks.remove(id);
         m_lastAgentEvent.remove(id);
         m_failedAt.remove(id);
         m_lastCommand.remove(id);
@@ -1104,6 +1112,8 @@ QVariantList Automation::agentInbox() const {
         const QString checks = h.checks.value("state").toString();
         if (!h.exited && (checks == "fixing" || checks == "running")) beingFixed.insert(h.checks.value("root").toString());
     }
+    for (const QVariantMap& c : m_tabChecks)
+        if (c.value("state") == "fixing" || c.value("state") == "running") beingFixed.insert(c.value("root").toString());
     auto rowFor = [&](const Facts& f) {
         const taskboard::Task* task = nullptr;
         const taskboard::Worker* w = workerOf(f.paneId, &task);
@@ -1253,6 +1263,7 @@ QVariantList Automation::agentInbox() const {
         f.failedAt = m_failedAt.value(id);
         f.changedAt = v->agent() ? v->agent()->changedAt() : QDateTime();
         f.startedAt = m_registeredAt.value(id);
+        if (checksElsewhere(id)) f.checks = m_tabChecks.value(id);
         rows << rowFor(f);
     }
     for (const QString& id : m_headlessOrder) {
@@ -1289,6 +1300,29 @@ void Automation::applyHeadlessAgentState(Headless& h, const QJsonObject& st) {
     if (!state.isEmpty()) h.state = state;
     const qint64 ms = qint64(st.value("changedAtMs").toInteger(0));
     h.changedAt = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC() : QDateTime::currentDateTimeUtc();
+}
+
+bool Automation::checksElsewhere(const QString& paneId) const {
+    if (m_headless.contains(paneId)) return m_daemonRunsChecks && m_daemonRunsChecks();
+    if (!m_daemonRunsQueueChecks || !m_daemonRunsQueueChecks()) return false;
+    for (const taskboard::Task& t : m_tasks)
+        if (t.workerForPane(paneId)) return !t.queueItem.isEmpty();
+    return false;
+}
+
+void Automation::askAboutChecks(const QString& paneId) {
+    const QVariantMap checks = m_tabChecks.value(paneId);
+    if (checks.value("state") != "approval" || m_askedChecks.contains(paneId)) return;
+    if (m_headless.contains(paneId) || !pane(paneId) || !checksElsewhere(paneId)) return;
+    m_askedChecks.insert(paneId);
+    emit checksNeedAnswer(checks.value("root").toString());
+}
+
+bool Automation::checksElsewhereIn(const QString& root) const {
+    const QString want = QDir::cleanPath(root);
+    for (const TerminalView* v : panes())
+        if (!v->repoRoot().isEmpty() && QDir::cleanPath(v->repoRoot()) == want && checksElsewhere(v->paneId())) return true;
+    return false;
 }
 
 bool Automation::turnBeganElsewhere(const QString& paneId, const QDateTime& startedAt) const {
@@ -3262,10 +3296,16 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
     }
     m_headless.clear();
     m_headlessOrder.clear();
+    m_tabChecks.clear();
     for (auto it = sessions.constBegin(); it != sessions.constEnd(); ++it) {
         const QJsonObject st = it.value().toObject();
         const QString paneId = st.value(QStringLiteral("paneId")).toString();
-        if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) continue;
+        if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) {
+            // A queue worker in a tab (whose pane may not be back yet).
+            if (const QJsonObject c = st.value(QStringLiteral("checks")).toObject(); !paneId.isEmpty() && !c.isEmpty())
+                m_tabChecks.insert(paneId, c.toVariantMap());
+            continue;
+        }
         Headless h;
         h.sessionId = it.key();
         h.paneId = paneId;
@@ -3340,6 +3380,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         return;
     }
     if (kind == QLatin1String("session_exited") || kind == QLatin1String("session_closed")) {
+        if (kind == QLatin1String("session_closed")) m_tabChecks.remove(event.value(QStringLiteral("paneId")).toString());
         const QString sid = event.value(QStringLiteral("sessionId")).toString();
         for (auto it = m_headless.begin(); it != m_headless.end(); ++it) {
             if (it->sessionId != sid) continue;
@@ -3373,6 +3414,12 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         if (auto it = m_headless.find(paneId); it != m_headless.end()) {
             it->checks = event.value(QStringLiteral("checks")).toObject().toVariantMap();
             emit agentRowsChanged();
+        } else if (!paneId.isEmpty()) {
+            const QVariantMap checks = event.value(QStringLiteral("checks")).toObject().toVariantMap();
+            if (checks.isEmpty()) m_tabChecks.remove(paneId);
+            else m_tabChecks.insert(paneId, checks);
+            emit agentRowsChanged();
+            askAboutChecks(paneId);
         }
         return;
     }

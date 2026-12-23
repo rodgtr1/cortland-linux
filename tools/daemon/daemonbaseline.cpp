@@ -161,13 +161,13 @@ bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, 
                 const DaemonSession* s = findSessionByPaneId(pane);
                 if (!s) return answer(qFail(QStringLiteral("the worker's pane is gone")));
                 initChecks();
-                if (ownsChecks(s)) {
+                auto here = [this, pane, dir, through, narrow, answer] {
                     m_verify->runBaseline(pane, dir, through, [answer](const QVariantMap& r) {
                         if (!r.value(QStringLiteral("ok")).toBool()) return answer(qFail(r.value(QStringLiteral("error")).toString()));
                         answer(qOk(verify::baselineJson(r)));
                     }, narrow);
-                    return;
-                }
+                };
+                if (ownsChecks(s)) return here();
                 // Where its own checks ran: the window that has its pane.
                 DaemonClient* win = windowForSession(s, false);
                 if (!win) win = activeWindowClient(false);
@@ -179,7 +179,13 @@ bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, 
                     req[QStringLiteral("action")] = QStringLiteral("verify_narrow_baseline");
                     req[QStringLiteral("narrow")] = narrow;
                 }
-                forwardToWindow(nullptr, req, QString(), answer, win);
+                forwardToWindow(nullptr, req, QString(), [this, pane, dir, answer, here](const QJsonObject& resp) {
+                    // That window went first, and they're ours now.
+                    if (!resp.value(QStringLiteral("ok")).toBool() && !m_shuttingDown && QFileInfo(dir).isDir() &&
+                        ownsChecks(findSessionByPaneId(pane)))
+                        return here();
+                    answer(resp);
+                }, win);
             };
             call.done = [this, root, id, generation, dir, through, baseCommit, key, evidence, checks,
                          settle](const QJsonObject& base, qint64) {

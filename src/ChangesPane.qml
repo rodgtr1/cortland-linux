@@ -509,7 +509,9 @@ FocusScope {
                         visible: text.length > 0
                         height: 22
                         verticalAlignment: Text.AlignVCenter
-                        text: checksBar.status === "idle" ? qsTr("not run yet")
+                        text: checksBar.vs.elsewhere && checksBar.status === "idle" ? qsTr("not run here; the worker's own are on its row in Agents")
+                              : checksBar.vs.elsewhere && checksBar.status === "done" ? qsTr("run by you; the worker's own are on its row in Agents")
+                              : checksBar.status === "idle" ? qsTr("not run yet")
                               : checksBar.status === "checking" ? qsTr("checking where .cortland/verify.toml came from…")
                               : checksBar.status === "untrusted" ? (checksBar.vs.asked ? qsTr("waiting for your answer about .cortland/verify.toml")
                                                                                        : qsTr("not run: .cortland/verify.toml needs your OK"))

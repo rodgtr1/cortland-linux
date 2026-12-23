@@ -691,6 +691,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     client->setWindowToken(assignedToken);
     if (WindowAttachment* w = findWindowByToken(assignedToken)) {
         w->headlessChecks = obj.value(QStringLiteral("headlessChecks")).toBool(false);
+        w->queueChecks = obj.value(QStringLiteral("queueChecks")).toBool(false);
         w->proofRuns = obj.value(QStringLiteral("proofRuns")).toBool(false);
     }
 
@@ -763,6 +764,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         caps.append(QStringLiteral("multi_window"));
     }
     caps.append(QStringLiteral("headless_checks"));
+    caps.append(QStringLiteral("queue_checks"));
     caps.append(QStringLiteral("risk_alarm"));
     caps.append(QStringLiteral("kept_proofs"));
     if (!caps.isEmpty()) {
@@ -1120,12 +1122,13 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         if (s->meta.value(QStringLiteral("headless")).toBool()) {
             entry[QStringLiteral("headless")] = true;
             entry[QStringLiteral("meta")] = s->meta;
-            if (const auto c = m_checks.constFind(s->paneId()); c != m_checks.cend()) entry[QStringLiteral("checks")] = *c;
             if (s->exited) {
                 entry[QStringLiteral("exited")] = true;
                 entry[QStringLiteral("exitCode")] = s->exitCode;
             }
         }
+        // A queue worker's in a tab too.
+        if (const auto c = m_checks.constFind(s->paneId()); c != m_checks.cend()) entry[QStringLiteral("checks")] = *c;
         if (m_risk && m_risk->knows(s->id)) entry[QStringLiteral("risk")] = m_risk->save(s->id);
         sessionsObj[s->id] = entry;
     }
@@ -1982,7 +1985,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     // --- Window-owned actions (forwarded when attached, no_window otherwise) ---
 
     // The per-project checks run in the window that shows the pane (here for a
-    // session with none), for the caller's pane unless one is named.
+    // session with none, and a queue worker), for the caller's pane unless one is named.
     if (action == QLatin1String("verify_run")) {
         if (paneId.isEmpty()) paneId = callerPaneId;
         if (paneId.isEmpty()) {

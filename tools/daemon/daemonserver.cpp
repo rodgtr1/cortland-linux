@@ -990,6 +990,7 @@ void DaemonServer::onClientDisconnected(DaemonClient* client) {
     }
 
     detachPtyClient(client);
+    if (windowRemoved) takeUpTurns();  // it may have checked panes that are ours now
     client->deleteLater();
     updateIdleTimer();
 }
@@ -1291,6 +1292,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
             if (other && other->attachedSessionId() == sessionId) other->setAttachedSessionId({});
         }
     }
+    const bool ours = ownsChecks(session);
     leaveTurn(session);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (PtyAttachment* existing = session->findAttachment(client)) {
@@ -1310,41 +1312,46 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     // Not when the window only shows it for a while (the Agents inbox's
     // agent view, keepHeadless): it stays headless, listed in the inbox and
     // not reopened in a tab, once that view detaches.
+    const bool wasPaneless = session->paneless;
     if (!obj.value(QStringLiteral("keepHeadless")).toBool(false)) {
         session->meta.remove(QStringLiteral("headless"));
-        if (std::exchange(session->paneless, false)) {
-            // A turn under way ends in the window, which scans it.
-            if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_turns) {
-                if (const QJsonObject baseline = m_turns->saveBaseline(session->paneId()); !baseline.isEmpty()) {
-                    w->client->sendJson(FrameType::StateEvent, {
-                        {QStringLiteral("kind"), QStringLiteral("turn_released")},
-                        {QStringLiteral("sessionId"), session->id},
-                        {QStringLiteral("paneId"), session->paneId()},
-                        {QStringLiteral("baseline"), baseline},
-                    });
-                }
-            }
-            if (m_turns) {
-                QJsonObject turn = m_turns->savePane(session->paneId());
-                turn.remove(QStringLiteral("finishedFrom"));
-                if (!turn.isEmpty()) m_windowTurns.insert(session->paneId(), turn);
-            }
-            // Its checks are the window's from here on.
-            if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_verify) {
-                const QVariantMap saved = m_verify->savePane(session->paneId());
-                if (!saved.isEmpty() && !session->exited) {
-                    w->client->sendJson(FrameType::StateEvent, {
-                        {QStringLiteral("kind"), QStringLiteral("checks_released")},
-                        {QStringLiteral("sessionId"), session->id},
-                        {QStringLiteral("paneId"), session->paneId()},
-                        {QStringLiteral("checks"), QJsonObject::fromVariantMap(saved)},
-                    });
-                }
-            }
-            dropChecks(session, false);
-        }
-    } else if (session->paneless && !ownsChecks(session)) {
+        session->paneless = false;
+    }
+    if (ownsChecks(session)) {
+        // A queue worker's stay here, in a tab too: a run goes on.
+        if (!session->turnsHere) takeUpTurns();
+    } else if (session->paneless) {
         dropChecks(session, false);  // an older window checks what it shows
+    } else if (wasPaneless || ours) {
+        // A turn under way ends in the window, which scans it.
+        if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_turns) {
+            if (const QJsonObject baseline = m_turns->saveBaseline(session->paneId()); !baseline.isEmpty()) {
+                w->client->sendJson(FrameType::StateEvent, {
+                    {QStringLiteral("kind"), QStringLiteral("turn_released")},
+                    {QStringLiteral("sessionId"), session->id},
+                    {QStringLiteral("paneId"), session->paneId()},
+                    {QStringLiteral("baseline"), baseline},
+                });
+            }
+        }
+        if (m_turns) {
+            QJsonObject turn = m_turns->savePane(session->paneId());
+            turn.remove(QStringLiteral("finishedFrom"));
+            if (!turn.isEmpty()) m_windowTurns.insert(session->paneId(), turn);
+        }
+        // Its checks are the window's from here on.
+        if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_verify) {
+            const QVariantMap saved = m_verify->savePane(session->paneId());
+            if (!saved.isEmpty() && !session->exited) {
+                w->client->sendJson(FrameType::StateEvent, {
+                    {QStringLiteral("kind"), QStringLiteral("checks_released")},
+                    {QStringLiteral("sessionId"), session->id},
+                    {QStringLiteral("paneId"), session->paneId()},
+                    {QStringLiteral("checks"), QJsonObject::fromVariantMap(saved)},
+                });
+            }
+        }
+        dropChecks(session, false);
     }
 
     const bool sendReplay = obj.value(QStringLiteral("replay")).toBool(true);
@@ -1879,6 +1886,7 @@ void DaemonServer::detachPtyClient(DaemonClient* client) {
     if (!s) return;
     const QString tok = client->windowToken();
     if (!s->removeAttachment(client)) return;
+    if (!s->turnsHere && ownsChecks(s)) takeUpTurns();
     if (s->attachments.isEmpty()) {
         s->sizeOwnerWindowToken.clear();
         return;

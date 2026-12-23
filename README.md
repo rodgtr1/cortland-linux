@@ -227,6 +227,14 @@ commands = [
   goes to the one whose turn started it. Start them with `--worktree` for
   separate results. Click **checks need
   approval** to answer. How they ended is also in the task's log.
+- **A queue worker** is checked by `cortlandd` too, though it has a tab, so
+  closing the window doesn't stop its checks. Its row shows the result, and
+  `auto_send` decides about sending, as for any pane, also once its window is
+  closed; what the queue itself sends back is separate. The Changes panel
+  shows only the checks you run there yourself, which wait for a run already
+  going in that checkout. A `verify.toml` that needs your OK is asked about
+  after its turn, with **Always allow** or **Don't run**: **Allow once** is
+  only for checks you run yourself.
 - **Send failures to agent** sends each failed command with its exit code and
   the end of its output. Set `auto_send = true` to send a pane's without asking,
   at most `max_auto_rounds` times in a row (2 by default).

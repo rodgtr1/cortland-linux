@@ -501,7 +501,8 @@ Rectangle {
                     // Its checks (verify.h), after the count: "1 check failed"
                     // in red, "checks running" in amber, "checks passed" in the
                     // line's own muted colour.
-                    readonly property string checks: verifyModel.paneChecks[rowItem.paneId] || ""
+                    // None when cortlandd checks it: checksLine has those.
+                    readonly property string checks: rowItem.row.checksText ? "" : verifyModel.paneChecks[rowItem.paneId] || ""
                     readonly property int failedCount: {
                         if (checks !== "failed" || !files.repositoryRoot) return 0
                         const vs = (verifyModel.revision, verifyModel.stateFor(files.repositoryRoot))
@@ -529,7 +530,7 @@ Rectangle {
                                                   { followedPane: filesLine.files.paneId })
                     }
                 }
-                // A headless worker's checks, which cortlandd runs: their result,
+                // A headless or queue worker's checks, which cortlandd runs: their result,
                 // or what keeps them from running.
                 Text {
                     id: checksLine

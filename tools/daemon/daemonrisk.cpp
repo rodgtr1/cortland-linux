@@ -27,13 +27,14 @@ void DaemonServer::initRisk() {
     // only a window's risk_warnings name. A headless session's are all its own.
     m_risk->setRechecks([this](const QString& sessionId, const QString& root) {
         const DaemonSession* s = m_sessions.value(sessionId, nullptr);
-        return s && (s->paneless || s->meta.value(QStringLiteral("headless")).toBool() || m_riskRoots.value(sessionId).contains(root));
+        return s && (s->paneless || ownsChecks(s) || s->meta.value(QStringLiteral("headless")).toBool() || m_riskRoots.value(sessionId).contains(root));
     });
     connect(m_risk, &RiskAlarm::changed, this, [this](const QString& sessionId) { pushRisk(sessionId); });
 }
 
 bool DaemonServer::scansAlone(const DaemonSession* s) const {
-    return m_risk && m_risk->enabled() && s && !s->paneless && !s->exited && !s->paneId().isEmpty() && s->attachments.isEmpty();
+    return m_risk && m_risk->enabled() && s && !s->paneless && !s->exited && !s->paneId().isEmpty() && s->attachments.isEmpty() &&
+           !ownsChecks(s);
 }
 
 bool DaemonServer::keptForRisk(const DaemonSession* s) const {
@@ -52,7 +53,7 @@ void DaemonServer::leaveTurn(const DaemonSession* s) {
 }
 
 QJsonObject DaemonServer::turnUnderWay(const DaemonSession* s) const {
-    if (s->paneless || s->exited || !s->agent) return {};
+    if (s->paneless || s->exited || !s->agent || ownsChecks(s)) return {};
     const AgentStateDetector::State state = s->agent->state();
     if (state != AgentStateDetector::Working && state != AgentStateDetector::Ready) return {};
     QJsonObject turn = m_windowTurns.value(s->paneId());
@@ -97,13 +98,13 @@ bool DaemonServer::handleRiskUpdate(DaemonClient* client, const QString& kind, c
     if (kind == QLatin1String("risk_warnings")) {
         // What a window found in one of its panes. A session that's ours to
         // scan is ours to know about.
-        if (!s || s->paneless || s->meta.value(QStringLiteral("headless")).toBool()) return true;
+        if (!s || s->paneless || s->meta.value(QStringLiteral("headless")).toBool() || ownsChecks(s)) return true;
         m_risk->restore(sid, obj.value(QStringLiteral("risk")).toObject());
         pushRisk(sid, client);
     } else if (kind == QLatin1String("risk_turn")) {
         // A pane's turn began in a window: cortlandd goes on with it if the
         // window goes. Unless it's over by now.
-        if (!s || s->paneless || s->exited || !s->agent || m_aloneTurns.contains(s->paneId())) return true;
+        if (!s || s->paneless || s->exited || !s->agent || ownsChecks(s) || m_aloneTurns.contains(s->paneId())) return true;
         const AgentStateDetector::State state = s->agent->state();
         if (state != AgentStateDetector::Working && state != AgentStateDetector::Ready) return true;
         QJsonObject turn = obj.value(QStringLiteral("turn")).toObject();

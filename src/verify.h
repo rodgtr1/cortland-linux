@@ -97,6 +97,7 @@ struct Settings {
     int lockWaitSeconds = 1800;
     bool autoSend = false;         // panes
     bool headlessAutoSend = true;  // headless workers
+    bool paneAutoSend = false;     // autoSend as set, when cortlandd's model puts the headless one there
     int maxAutoRounds = 2;
     bool hasCommands = false;  // the source set `commands` (possibly empty)
 };
@@ -506,6 +507,12 @@ public:
         // Where a verify.toml came from (verify::provenance when unset).
         // Called off the GUI thread. For tests.
         std::function<verify::Provenance(const QString& fileRoot)> provenance = {};
+        // Whether another process (cortlandd) checks a pane's turns in this
+        // checkout: here, only what the person asks for runs.
+        std::function<bool(const QString& root)> elsewhere = {};
+        // cortlandd's model: this session is in a tab (a queue worker), so
+        // auto_send decides about sending, as for any pane.
+        std::function<bool(const QString& paneId)> inTab = {};
     };
 
     explicit VerifyModel(QObject* parent = nullptr, const QString& trustPath = {});
@@ -565,6 +572,9 @@ public:
     // and testing in this checkout: its turn marks the results stale, and the
     // checks wait for releaseHeld.
     void turnFinished(const QString& paneId, const QString& root);
+    // The same for a pane whose checks run elsewhere: nothing runs, and the
+    // results shown here are stale.
+    void turnFinishedElsewhere(const QString& root);
     // A turn ended, with changes or not (TurnCoordinator::turnChecked): starts
     // the pane's held checks once it has reported, unless a run since covers them.
     void releaseHeld(const QString& paneId);
@@ -874,6 +884,12 @@ private:
     void startAfterNarrow(Root& r);
     void cancel(Root& r);
     void startNext(const QString& root);
+    // One run per checkout at a time, in any process: a run begins once it
+    // has the checkout's lock (runLockPath), until when it's queued.
+    void beginRun(const QString& root, quint64 runId);
+    QString runLockPath(const QString& root) const;
+    bool elsewhere(const QString& root) const { return m_env.elsewhere && m_env.elsewhere(root); }
+    static QString lockNote();
     // The run's fingerprint is known: reuse the last pass, or run the commands.
     void fingerprinted(const QString& root, quint64 runId, const QString& tree, const QString& revision);
     // Every command ran: the tree is looked at again, then complete().

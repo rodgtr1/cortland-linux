@@ -2729,9 +2729,10 @@ in verify.toml; why a sandboxed agent's checks can't run (no bubblewrap, or
 the repository isn't its sandbox's workspace); `"Checks don't run in a remote
 window"`.
 
-**Headless workers.** `cortlandd` runs the checks of a session with no pane and
-answers for it, window or not, on a remote host too. It can't bring up the
-dialog: the worker's row in the Agents panel asks instead.
+**Headless workers and queue workers.** `cortlandd` runs the checks of a session
+with no pane, and of a queue item's worker in a tab or not, and answers for it,
+window or not, on a remote host too. It can't bring up the dialog: the worker's
+row in the Agents panel asks instead, and for a tab its window opens it.
 
 **Sandbox socket.** Only for a pane the caller may drive (`mayDrive`).
 
@@ -2754,11 +2755,11 @@ sandboxed}}`: `config` is the fingerprint of all its checks, as on the
 item's own result; `clean` that the worktree had no changes (untracked files
 too) when they started. Nothing is replayed, reused, kept or sent. `{action:
 "verify_baseline_stop", dir, why}` stops one (`{stopped}`), which then
-answers with `why` as its error. A headless worker's run in cortlandd's own
-checks. docs/queue.md, "The base".
+answers with `why` as its error. When cortlandd runs the worker's checks, it
+runs these itself. docs/queue.md, "The base".
 
 **Narrowed checks (`verify_narrow`).** Also cortlandd's own, to the window
-with the worker's pane: `{action: "verify_narrow", pane_id, base (the item's
+that checks the worker's pane, if one does: `{action: "verify_narrow", pane_id, base (the item's
 pinned commit)}` runs the one `narrow` check that covers the change and
 replies as `verify_run` does with `wait`. It fails, having run nothing, when
 the change isn't shown to be covered; cortlandd then asks for the full checks
@@ -3067,8 +3068,9 @@ There is no other pane in the tab, so it closes with its last worker
 `why` says so.
 
 For a task led by `queue:<root>` nothing is typed into a lead: `report` moves
-the item to checking and runs `verify_run` on the worker's pane (with no
-window attached to start it in, the item stays checking, with `waiting` and
+the item to checking and runs `verify_run` on the worker's pane, in cortlandd
+(once the worker's program has ended, in a window: with none attached, the item
+stays checking, with `waiting` and
 `waits_for_window: true` in `queue_list` and `queue_show`, and it runs once
 one attaches; failures go
 back to the worker once, as `<cortland from="Cortland" kind="checks">`, then
