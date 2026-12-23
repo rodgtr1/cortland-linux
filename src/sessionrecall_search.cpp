@@ -54,6 +54,16 @@ bool firstSighting(const QJsonObject& step, QSet<qint64>& seen) {
     return true;
 }
 
+// The message in a line of a Pi log, if the person or the agent wrote it: the
+// other roles (toolResult, bashExecution, system) are output and setup.
+std::optional<QJsonObject> piMessage(const QJsonObject& object) {
+    if (object.value(QLatin1String("type")).toString() != QLatin1String("message")) return std::nullopt;
+    const QJsonObject message = object.value(QLatin1String("message")).toObject();
+    const QString role = message.value(QLatin1String("role")).toString();
+    if (role != QLatin1String("user") && role != QLatin1String("assistant")) return std::nullopt;
+    return message;
+}
+
 } // namespace
 
 // MARK: - Query
@@ -163,6 +173,9 @@ void collectContent(const QJsonValue& content, QStringList& lines) {
         } else if (type == QLatin1String("tool_use")) {
             if (const QJsonValue in = part.value(QLatin1String("input")); in.isObject())
                 addToolInput(in.toObject(), lines);
+        } else if (type == QLatin1String("toolCall")) {  // Pi
+            if (const QJsonValue in = part.value(QLatin1String("arguments")); in.isObject())
+                addToolInput(in.toObject(), lines);
         }
     }
 }
@@ -182,6 +195,10 @@ void appendText(const QJsonObject& object, QStringList& lines) {
             collectContent(m.toObject().value(QLatin1String("content")), lines);
             return;
         }
+    }
+    if (const auto message = piMessage(object)) {
+        collectContent(message->value(QLatin1String("content")), lines);
+        return;
     }
     // Codex: everything hangs off a `payload` keyed by its own type.
     const QJsonValue pv = object.value(QLatin1String("payload"));
@@ -399,6 +416,9 @@ void collectContent(const QJsonValue& content, Role role, QList<Turn>& turns) {
         } else if (type == QLatin1String("tool_use")) {
             if (const QJsonValue in = part.value(QLatin1String("input")); in.isObject())
                 addToolUse(in.toObject(), turns);
+        } else if (type == QLatin1String("toolCall")) {  // Pi
+            if (const QJsonValue in = part.value(QLatin1String("arguments")); in.isObject())
+                addToolUse(in.toObject(), turns);
         }
     }
 }
@@ -418,6 +438,11 @@ void appendTurns(const QJsonObject& object, QList<Turn>& turns) {
                            type == QLatin1String("user") ? Role::User : Role::Assistant, turns);
             return;
         }
+    }
+    if (const auto message = piMessage(object)) {
+        const bool user = message->value(QLatin1String("role")).toString() == QLatin1String("user");
+        collectContent(message->value(QLatin1String("content")), user ? Role::User : Role::Assistant, turns);
+        return;
     }
     const QJsonValue pv = object.value(QLatin1String("payload"));
     if (!pv.isObject()) return;
@@ -491,7 +516,9 @@ QList<Turn> tail(const QString& logPath, Agent agent, int exchanges, qsizetype m
     int prompts = 0;
     forEachLineFromEnd(logPath, scanner::kMaxBytesPerLine, kMaxTailBytes, [&](const QByteArray& line) {
         // Tool output is most of a log, and none of it is shown.
-        if (line.contains("\"tool_result\"") || line.contains("\"function_call_output\"")) return true;
+        if (line.contains("\"tool_result\"") || line.contains("\"function_call_output\"") ||
+            line.contains("\"role\":\"toolResult\""))
+            return true;
         auto object = detail::jsonObject(line);
         if (!object) object = detail::jsonObject(QString::fromUtf8(line).toUtf8());
         if (!object || (detail::isAgyStep(*object) && !firstSighting(*object, agySteps))) return true;
@@ -525,10 +552,7 @@ QList<Turn> tail(const QString& logPath, Agent agent, int exchanges, qsizetype m
 QString roleLabel(Role role, Agent agent) {
     switch (role) {
     case Role::User: return QStringLiteral("You");
-    case Role::Assistant:
-        return agent == Agent::Claude  ? QStringLiteral("Claude")
-               : agent == Agent::Codex ? QStringLiteral("Codex")
-                                       : QStringLiteral("Antigravity");
+    case Role::Assistant: return agentLabel(agent);
     case Role::Tool: return QStringLiteral("› tool");
     }
     return {};

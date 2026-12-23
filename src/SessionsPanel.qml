@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Session Recall: every past Claude Code, Codex, and agy session on this machine,
+// Session Recall: every past Claude Code, Codex, agy, and Pi session on this machine,
 // most recently used first, with the selected one's last few exchanges beside
 // the list when the window has room. Type to filter, Enter resumes the selected
 // one in a new tab, Ctrl+Enter shows its whole transcript, Esc closes. Deep
@@ -65,13 +65,18 @@ Popup {
         anchors.margins: 12
         spacing: 8
 
-        RowLayout {
+        // In a narrow window the agents and Deep go under the search field.
+        GridLayout {
+            readonly property bool narrow: panel.width < 640
             Layout.fillWidth: true
-            spacing: 8
+            columns: narrow ? 2 : 3
+            columnSpacing: 8
+            rowSpacing: 4
 
             TextField {
                 id: field
                 Layout.fillWidth: true
+                Layout.columnSpan: parent.narrow ? 2 : 1
                 placeholderText: qsTr("Search past sessions…    Ctrl+Enter: transcript")
                 text: recall.query
                 onTextEdited: { recall.query = text; list.currentIndex = 0 }
@@ -89,24 +94,27 @@ Popup {
                     } else if (event.key === Qt.Key_Escape) {
                         panel.close()
                         event.accepted = true
-                    } else if ((event.modifiers & Qt.ControlModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_4) {
-                        // Ctrl+1/2/3 pick All / Claude / Codex, as ⌘1-3 on the Mac; Ctrl+4 agy.
-                        recall.agentFilter = ["", "claude", "codex", "agy"][event.key - Qt.Key_1]
+                    } else if ((event.modifiers & Qt.ControlModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_5) {
+                        // As ⌘1-5 on the Mac.
+                        recall.agentFilter = ["", "claude", "codex", "agy", "pi"][event.key - Qt.Key_1]
                         list.currentIndex = 0
                         event.accepted = true
                     }
                 }
             }
 
-            // All | Claude | Codex | Antigravity
+            // All | Claude | Codex | Antigravity | Pi
             Row {
+                objectName: "agentFilter"
+                Layout.fillWidth: parent.narrow
                 spacing: 2
                 Repeater {
-                    model: [{ key: "", label: qsTr("All") }, { key: "claude", label: "Claude" }, { key: "codex", label: "Codex" }, { key: "agy", label: "Antigravity" }]
+                    model: [{ key: "", label: qsTr("All") }, { key: "claude", label: "Claude" }, { key: "codex", label: "Codex" }, { key: "agy", label: "Antigravity" }, { key: "pi", label: "Pi" }]
                     delegate: Rectangle {
                         required property var modelData
                         readonly property bool on: recall.agentFilter === modelData.key
-                        width: filterLabel.implicitWidth + 16
+                        // Closer together where all five and Deep barely fit.
+                        width: filterLabel.implicitWidth + (panel.width < 400 ? 8 : 16)
                         height: 26
                         radius: Math.min(4, appTheme.radius)
                         color: on ? Qt.alpha(Qt.color(appTheme.accent), 0.22) : "transparent"
@@ -124,6 +132,7 @@ Popup {
             }
 
             CheckBox {
+                objectName: "deepCheck"
                 text: qsTr("Deep")
                 font.pixelSize: 12
                 checked: recall.deep
@@ -209,7 +218,7 @@ Popup {
                     anchors.centerIn: parent
                     visible: list.count === 0
                     text: recall.loading ? qsTr("Reading sessions…")
-                                         : recall.query.length > 0 ? "" : qsTr("No Claude Code, Codex, or agy sessions on this machine yet.")
+                                         : recall.query.length > 0 ? "" : qsTr("No Claude Code, Codex, agy, or Pi sessions on this machine yet.")
                     color: appTheme.foreground
                     opacity: 0.55
                 }

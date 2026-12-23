@@ -172,6 +172,43 @@ class SessionRecallTests : public QObject {
                                   {"content", "All checks pass."}}});
     }
 
+    // A Pi log as Pi writes them, under <tmp>/home/.pi/agent/sessions.
+    QString writePiLog(const QString& name, const QByteArray& data) {
+        const QString path = tmp("home/.pi/agent/sessions/--work-app--/" + name);
+        writeFile(path, data);
+        return path;
+    }
+    static QJsonObject piHeader(const QString& id = "01a2-b3c4") {
+        return {{"type", "session"}, {"version", 3}, {"id", id}, {"timestamp", "2026-12-03T16:23:41.172Z"}, {"cwd", "/work/app"}};
+    }
+    static QJsonObject piMessage(const QString& role, const QJsonValue& content, const QString& ts) {
+        return {{"type", "message"}, {"id", "m"}, {"timestamp", ts}, {"message", QJsonObject{{"role", role}, {"content", content}}}};
+    }
+    static QJsonObject piName(const QString& name) {
+        return {{"type", "session_info"}, {"id", "i"}, {"timestamp", "2026-12-03T16:25:00.000Z"}, {"name", name}};
+    }
+    static QJsonArray piText(const QString& text) { return {QJsonObject{{"type", "text"}, {"text", text}}}; }
+    // The same session as the Mac's PiSessionRecallTests.
+    static QList<QJsonObject> piSession() {
+        return {piHeader(),
+                {{"type", "model_change"}, {"timestamp", "2026-12-03T16:23:41.236Z"}, {"modelId", "claude-opus-5-5"}},
+                piMessage("system", "You are a coding assistant", "2026-12-03T16:23:53.549Z"),
+                piMessage("user", QJsonArray{QJsonObject{{"type", "text"}, {"text", "why does   the\napp crash"}},
+                                             QJsonObject{{"type", "image"}, {"data", "AAAA"}}},
+                          "2026-12-03T16:23:54.000Z"),
+                piMessage("assistant",
+                          QJsonArray{QJsonObject{{"type", "thinking"}, {"thinking", "secret plan"}},
+                                     QJsonObject{{"type", "text"}, {"text", "Checking crash logs."}},
+                                     QJsonObject{{"type", "toolCall"}, {"id", "t1"}, {"name", "bash"},
+                                                 {"arguments", QJsonObject{{"command", "ls ~/Library/Logs/DiagnosticReports"}}}}},
+                          "2026-12-03T16:23:55.000Z"),
+                piMessage("toolResult", piText("secret-output.ips"), "2026-12-03T16:23:56.000Z"),
+                {{"type", "message"}, {"timestamp", "2026-12-03T16:23:57.000Z"},
+                 {"message", QJsonObject{{"role", "bashExecution"}, {"command", "secret-command"}, {"output", "secret-output"},
+                                         {"content", "secret-output"}}}},
+                piName("Old name"), piName("Crash   hunt")};
+    }
+
     Roots roots() const { return Roots::forHome(tmp("home")); }
     QString cachePath() const { return tmp("cache/session-recall-cache.json"); }
     QList<Record> refresh() const { return cache::refresh(roots(), cachePath()); }
@@ -952,7 +989,7 @@ private slots:
         QCOMPARE(scanner::buildResumeCommand(Agent::Claude, "x", "-rf"), QString("cd -- -rf && claude --resume x"));
         QVERIFY(scanner::buildResumeCommand(Agent::Claude, "--dangerously-skip-permissions", "/r").isEmpty());
         QVERIFY(scanner::buildResumeCommand(Agent::Claude, {}, "/r").isEmpty());
-        for (Agent a : {Agent::Claude, Agent::Codex, Agent::Agy}) {
+        for (Agent a : {Agent::Claude, Agent::Codex, Agent::Agy, Agent::Pi}) {
             QVERIFY(makeRecord(a, "/r", "t", {}, "--dangerously-skip-permissions").resumeArgv().isEmpty());
             QVERIFY(makeRecord(a, "/r", "t", {}, "-c").resumeArgv().isEmpty());
             QVERIFY(SessionIndex::resumeCommand(makeRecord(a, "/r", "t", {}, "-x")).argv.isEmpty());
@@ -1043,6 +1080,123 @@ private slots:
         QCOMPARE(turns[1], (transcript::Turn{transcript::Role::Tool, "run_command make check"}));
         QCOMPARE(turns[2], (transcript::Turn{transcript::Role::Assistant, "All checks pass."}));
         QCOMPARE(transcript::roleLabel(transcript::Role::Assistant, Agent::Agy), QString("Antigravity"));
+    }
+
+    // MARK: - Pi
+
+    void piRecordFromSession() {
+        const QString path = writePiLog("2026-12-03T16-23-41-172Z_01a2-b3c4.jsonl", jsonl(piSession()));
+        const auto r = scanner::parsePiSession(path);
+        QVERIFY(r);
+        QCOMPARE(r->agent, Agent::Pi);
+        QCOMPARE(r->cwd, QString("/work/app"));
+        QCOMPARE(r->repo, QString("app"));
+        QCOMPARE(r->sessionId, QString("01a2-b3c4"));
+        QCOMPARE(r->resumeId, QString("01a2-b3c4"));
+        QCOMPARE(r->title, QString("why does the app crash"));
+        QCOMPARE(r->aiTitle, QString("Crash hunt"));
+        QCOMPARE(r->displayTitle(), QString("Crash hunt"));
+        QCOMPARE(r->timestamp, QDateTime(QDate(2026, 12, 3), QTime(16, 23, 41, 172), QTimeZone::UTC));
+        QCOMPARE(r->resumeCommand, QString("cd /work/app && pi --session 01a2-b3c4"));
+        QCOMPARE(r->resumeArgv(), QStringList({"pi", "--session", "01a2-b3c4"}));
+        QCOMPARE(r->toVariantMap().value("agentName").toString(), QString("Pi"));
+        QCOMPARE(agentFromName("pi"), std::optional<Agent>(Agent::Pi));
+    }
+
+    void piIdAndTimeFallBackToTheFile() {
+        const QString path = writePiLog("2026-12-03T16-23-41-172Z_ffee-0011.jsonl",
+                                        jsonl({QJsonObject{{"type", "message"},
+                                                           {"message", QJsonObject{{"role", "user"}, {"content", "hello"}}}}}));
+        const auto r = scanner::parsePiSession(path);
+        QVERIFY(r);
+        QCOMPARE(r->resumeId, QString("ffee-0011"));
+        QCOMPARE(r->title, QString("hello"));  // content can be a bare string
+        QVERIFY(r->cwd.isEmpty());
+        QCOMPARE(r->timestamp.toMSecsSinceEpoch(), *cache::modificationTimeNs(path) / 1'000'000);
+    }
+
+    void piTitleSkipsWrappers() {
+        const auto r = scanner::parsePiSession(writePiLog(
+            "a_b.jsonl", jsonl({piHeader(), piMessage("user", piText("<skill name=\"x\">do</skill>"), "2026-12-03T16:23:42.000Z"),
+                                piMessage("user", piText("fix the parser"), "2026-12-03T16:23:43.000Z")})));
+        QVERIFY(r);
+        QCOMPARE(r->title, QString("fix the parser"));
+        QVERIFY(r->aiTitle.isEmpty());
+    }
+
+    // A name can come after more lines than a scan reads from the start.
+    void piNameCanComeLate() {
+        QList<QJsonObject> lines = piSession();
+        for (int i = 0; i < scanner::kMaxLinesPerFile + 10; ++i)
+            lines << piMessage("assistant", piText("working"), "2026-12-03T17:00:00.000Z");
+        lines << piName("Late name") << piMessage("toolResult", piText("\"session_info\""), "2026-12-03T17:00:01.000Z");
+        const auto r = scanner::parsePiSession(writePiLog("a_b.jsonl", jsonl(lines)));
+        QVERIFY(r);
+        QCOMPARE(r->aiTitle, QString("Late name"));
+    }
+
+    void piLastPromptAndTail() {
+        QList<QJsonObject> lines = piSession();
+        lines << piMessage("user", piText("now write a test for it"), "2026-12-03T18:00:00.000Z")
+              << piMessage("assistant", piText("On it."), "2026-12-03T18:00:01.000Z")
+              << piMessage("toolResult", piText("secret-output"), "2026-12-03T18:00:02.000Z")
+              << piMessage("assistant", piText("Test written."), "2026-12-03T18:00:03.000Z")
+              << piMessage("user", piText("thanks"), "2026-12-03T19:00:00.000Z");
+        const QString path = writePiLog("a_b.jsonl", jsonl(lines));
+        const auto r = scanner::parsePiSession(path);
+        QVERIFY(r);
+        QCOMPARE(r->lastPrompt, QString("now write a test for it"));
+        QCOMPARE(r->lastActivity, QDateTime(QDate(2026, 12, 3), QTime(19, 0), QTimeZone::UTC));
+        QStringList said;
+        for (const transcript::Turn& t : transcript::tail(path, Agent::Pi)) said << t.text;
+        QCOMPARE(said, QStringList({"why does   the\napp crash", "Checking crash logs.", "now write a test for it",
+                                    "Test written.", "thanks"}));
+        QCOMPARE(transcript::opening(path).reply, QString("Checking crash logs."));
+    }
+
+    void piPreviewAndSearchSkipToolOutputAndThinking() {
+        const QString path = writePiLog("a_b.jsonl", jsonl(piSession()));
+        QStringList texts;
+        for (const transcript::Turn& t : transcript::turns(path)) texts << t.text;
+        QCOMPARE(texts, QStringList({"why does   the\napp crash", "Checking crash logs.", "ls ~/Library/Logs/DiagnosticReports"}));
+        QCOMPARE(body::extract(path).lines, QStringList({"why does the app crash", "checking crash logs.",
+                                                         "ls ~/library/logs/diagnosticreports"}));
+        QCOMPARE(transcript::roleLabel(transcript::Role::Assistant, Agent::Pi), QString("Pi"));
+    }
+
+    void piScanCacheFilterAndLedger() {
+        QVERIFY(scanner::scan(roots()).isEmpty());  // no folder, no sessions
+        writePiLog("2026-12-03T16-23-41-172Z_01a2-b3c4.jsonl", jsonl(piSession()));
+        writePiLog("notes.txt", "x\n");
+        writeClaudeLog("p", "s1", "/r", "hi");
+        const QList<Record> records = scanner::scan(roots());
+        QCOMPARE(records.size(), 2);
+        QCOMPARE(refresh(), records);
+        QCOMPARE(refresh(), records);  // from the cache
+        QCOMPARE(resumeIds(query::run(records, Agent::Pi)), QStringList{"01a2-b3c4"});
+        QCOMPARE(ledger::agentNameForCommand({"/usr/bin/pi", "--session", "x"}), QString("pi"));
+        QVERIFY(ledger::agentNameForCommand({"pip"}).isEmpty());
+    }
+
+    // A Pi session nobody named gets a local title; a named one keeps its name.
+    void piLocalTitles() {
+        const QString named = writePiLog("a_named.jsonl", jsonl(piSession()));
+        const QString plain = writePiLog("a_plain.jsonl", jsonl(piSession().mid(0, 5)));
+        int asked = 0;
+        LiveTitleQueue live(cachePath(), Titler([&asked](const QString&) -> std::optional<QString> {
+                                ++asked;
+                                return QStringLiteral("Find the crash");
+                            }));
+        QHash<QString, QString> titles;
+        connect(&live, &LiveTitleQueue::titled, this, [&](const QString& log, const QString& t) { titles.insert(log, t); });
+        live.request(named, Agent::Pi);
+        live.request(plain, Agent::Pi);
+        QTRY_COMPARE(titles.size(), 2);
+        QCOMPARE(titles.value(named), QString("Crash hunt"));
+        QCOMPARE(titles.value(plain), QString("Find the crash"));
+        QCOMPARE(asked, 1);
+        for (const Record& r : refresh())
+            if (r.logPath == plain) QCOMPARE(r.displayTitle(), QString("Find the crash"));
     }
 
     void codexResumeArgv() {
@@ -1892,6 +2046,10 @@ private slots:
         // Not written yet, but its directory is: SessionStart.
         QVERIFY(isAgentLog(tmp("home/.claude/projects/p/new.jsonl"), roots()));
         QVERIFY(isAgentLog(writeCodexLog("c", "/r", "hi"), roots()));
+        const QString pi = writePiLog("x_y.jsonl", jsonl(piSession()));
+        QVERIFY(isAgentLog(pi, roots()));
+        QCOMPARE(agentForLog(pi, roots()), std::optional<Agent>(Agent::Pi));
+        QCOMPARE(agentForLog(claude, roots()), std::optional<Agent>(Agent::Claude));
         QVERIFY(!isAgentLog(writeLog("{}\n", "elsewhere.jsonl"), roots()));
         QVERIFY(!isAgentLog(tmp("home/.claude/projects/p/../../../elsewhere.jsonl"), roots()));
         QVERIFY(!isAgentLog(tmp("home/.claude/projects/p/s.txt"), roots()));

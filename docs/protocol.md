@@ -885,11 +885,11 @@ refreshes the tab, and emits a `telemetry` event with zero usage: no `model`,
 
 **Session titles (Linux only).** Either request may carry `log_path` and
 `agent` (§3.24). When `agent` names a known agent and `log_path` is a `.jsonl`
-under that user's `~/.claude/projects`, `~/.codex/sessions` or
-`~/.gemini/antigravity-cli` (symlinks resolved), the server records it as the
+under that user's `~/.claude/projects`, `~/.codex/sessions`,
+`~/.gemini/antigravity-cli` or `~/.pi/agent/sessions` (symlinks resolved), the server records it as the
 pane's current session and, in the background, titles that session once for
 the Agents panel: a title already in the Session Recall cache, else the
-agent's own (Claude's `ai-title`, agy's summary), else one the local Ollama
+agent's own (Claude's `ai-title`, agy's summary, a Pi session's name), else one the local Ollama
 makes from the first prompt and the agent's first reply. Never a cloud model.
 A `reset_telemetry` without a usable `log_path`, a pane's shell command
 finishing, and the pane closing all end the pane's session, and its title
@@ -1429,6 +1429,17 @@ variants **behave differently**:
 | `project_trust` | nothing | `ready` (returns `{trusted:"undecided"}`) |
 | `agent_end` | `done`, then telemetry: spawns `<telemetry-bin> pi` with stdin `{"transcript_path":"<session file>"}`. Only if the bin path is non-empty and `CORTLAND_PANE_ID` is set. | `done` |
 | `session_shutdown` (reason `quit`) | `idle` | `idle` |
+
+**Session Recall.** Each log,
+`~/.pi/agent/sessions/<folder per directory>/<timestamp>_<id>.jsonl`, is one
+row. Its `session` record gives the id, the cwd and the start; without one, the
+id is the part of the file name after the last `_`. The first `message` whose
+`message.role` is `user` is the title, unless the session was named: the last
+`session_info` record's `name` then wins. The preview and deep search read the
+`user` and `assistant` messages, with a `toolCall` part's `arguments`, and no
+other role. Resume is `pi --session <id>`. Logs kept elsewhere
+(`PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `sessionDir`) aren't
+read.
 
 `scripts/permission-gate.ts` is a separate Pi extension, and neither
 installer installs it. Before its own confirmation dialog for a dangerous

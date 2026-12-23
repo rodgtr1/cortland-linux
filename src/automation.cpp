@@ -1285,6 +1285,11 @@ QVariantMap Automation::headlessDescriptor(const QString& paneId) const {
     return MultiWindowState::descriptorFromMeta(it->sessionId, it->paneId, it->meta);
 }
 
+QString Automation::reportedAgent(const QString& paneId) const {
+    const auto agent = sessionrecall::agentForLog(m_paneLog.value(paneId), sessionrecall::Roots::forHome(QDir::homePath()));
+    return agent ? sessionrecall::agentName(*agent) : QString();
+}
+
 QString Automation::paneRunningSession(const QString& logPath) const {
     // The file itself, however it's reached; a log not written yet has only a name.
     auto resolved = [](const QString& path) {

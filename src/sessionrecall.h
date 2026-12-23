@@ -15,8 +15,8 @@
 
 class QThreadPool;
 
-// Session Recall (Ctrl+Shift+S): every past Claude Code, Codex, and agy
-// (Antigravity) session on the machine, read straight from the agents' own logs behind an mtime-keyed
+// Session Recall (Ctrl+Shift+S): every past Claude Code, Codex, agy
+// (Antigravity), and Pi session on the machine, read straight from the agents' own logs behind an mtime-keyed
 // cache. Nothing here touches the network except the optional local Ollama
 // titler, and nothing is kept but the cache and the launch ledger.
 //
@@ -26,9 +26,10 @@ class QThreadPool;
 // one QObject: it owns the background titling thread and reports back by signal.
 namespace sessionrecall {
 
-enum class Agent { Claude, Codex, Agy };
+enum class Agent { Claude, Codex, Agy, Pi };
 
-QString agentName(Agent agent);                 // "claude" / "codex" / "agy"
+QString agentName(Agent agent);                 // "claude" / "codex" / "agy" / "pi"
+QString agentLabel(Agent agent);                // "Claude" / "Codex" / "Antigravity" / "Pi"
 std::optional<Agent> agentFromName(const QString& name);
 
 // One past agent session, unified across Claude Code and Codex CLI logs. An
@@ -43,11 +44,11 @@ struct Record {
     // Last path component of cwd; empty when cwd is.
     QString repo;
     // The agent's own session id: the Claude file stem, Codex's session_id,
-    // agy's conversation id. Codex writes one rollout per thread, all sharing
+    // agy's conversation id, Pi's session id. Codex writes one rollout per thread, all sharing
     // this id; an agy subagent conversation carries its parent's.
     QString sessionId;
     // What resumes the session: the Claude file stem, the Codex rollout uuid,
-    // the agy conversation id.
+    // the agy conversation id, the Pi session id.
     QString resumeId;
     // Session start, from the log, falling back to the file's mtime. UTC.
     QDateTime timestamp;
@@ -55,9 +56,10 @@ struct Record {
     // collapsed and cut to 100 characters, or "(no prompt found)".
     QString title;
     // The agent's own generated title: Claude's `ai-title` line, agy's
-    // conversation summary title. Always empty for Codex.
+    // conversation summary title, the name given to a Pi session (/name).
+    // Always empty for Codex.
     QString aiTitle;
-    // A title made locally by Ollama for a Codex session; empty until titled.
+    // A title made locally by Ollama for a session with none of its own; empty until titled.
     QString generatedTitle;
     // The last thing the person asked: their last typed prompt of more than a
     // few words ("yes, fix it" says nothing in a list), or else their last one.
@@ -98,12 +100,15 @@ struct Roots {
     QString claudeProjects;  // <home>/.claude/projects
     QString codexSessions;   // <home>/.codex/sessions
     QString agyRoot;         // <home>/.gemini/antigravity-cli
+    QString piSessions;      // <home>/.pi/agent/sessions
     static Roots forHome(const QString& home);
 };
 
-// Whether `path` is an agent's log under one of `roots` (symlinks resolved;
-// the file itself may not exist yet). Guards a log path a pane reports before
-// Cortland reads it.
+// The agent whose log `path` is: a .jsonl under its root in `roots` (symlinks
+// resolved; the file itself may not exist yet). Nullopt when it's nobody's.
+std::optional<Agent> agentForLog(const QString& path, const Roots& roots);
+// Whether it is any agent's. Guards a log path a pane reports before Cortland
+// reads it.
 bool isAgentLog(const QString& path, const Roots& roots);
 
 // $XDG_CACHE_HOME/cortland, or <home>/.cache/cortland. `home` defaults to the
@@ -153,11 +158,15 @@ std::optional<Record> parseCodexRollout(const QString& path);
 // The transcript has no cwd, so it and agy's own title come from
 // <agyRoot>/conversation_summaries.db, read-only, when that is readable.
 std::optional<Record> parseAgyTranscript(const QString& path);
+// <sessions>/<folder per directory>/<timestamp>_<id>.jsonl. The name given to
+// the session is its aiTitle.
+std::optional<Record> parsePiSession(const QString& path);
 std::optional<Record> parse(const DiscoveredLog& log);
 
 // Every Claude log (<projects>/<dir>/*.jsonl), then every Codex rollout
 // (rollout-*.jsonl anywhere under the sessions root), then every agy
-// conversation's transcript. Missing roots add nothing.
+// conversation's transcript, then every Pi log (<sessions>/<dir>/*.jsonl).
+// Missing roots add nothing.
 QList<DiscoveredLog> discoverLogs(const Roots& roots);
 // discoverLogs + parse, uncached.
 QList<Record> scan(const Roots& roots);
@@ -208,8 +217,8 @@ std::optional<qint64> modificationTimeNs(const QString& path);
 
 // MARK: - The launch ledger
 
-// An append-only record of every claude/codex/agy process Cortland starts, with
-// the directory it started in. It fills in the cwd of sessions whose log never
+// An append-only record of every claude/codex/agy/pi process Cortland starts,
+// with the directory it started in. It fills in the cwd of sessions whose log never
 // recorded one, which the scanner alone cannot recover.
 namespace ledger {
 
@@ -218,18 +227,18 @@ inline constexpr int kTrimTo = 1000;      // ...to this many newest entries
 inline constexpr qint64 kMatchWindowSecs = 180;
 
 struct Entry {
-    QString agent;  // "claude", "codex", or "agy"
+    QString agent;  // "claude", "codex", "agy", or "pi"
     QString cwd;
     QString branch;  // empty when unknown
     QDateTime timestamp;
     bool operator==(const Entry&) const = default;
 };
 
-// "claude"/"codex"/"agy" from argv[0]'s basename, else empty.
+// "claude"/"codex"/"agy"/"pi" from argv[0]'s basename, else empty.
 QString agentNameForCommand(const QStringList& argv);
 
 // Records a launch on a background thread (one at a time, in order) and returns
-// at once; a no-op for anything but claude/codex/agy. Call it where a pane spawns
+// at once; a no-op for anything but claude/codex/agy/pi. Call it where a pane spawns
 // its command.
 void record(const QStringList& argv, const QString& cwd, const QString& ledgerPath = {});
 // The synchronous core of record(), for tests: resolves the branch with
@@ -369,7 +378,7 @@ inline constexpr qint64 kMaxTailBytes = qint64(64) << 20;
 // the last thing the agent said to it, with no tool calls. Reads back from the
 // end of the log until it has them. Text past `maxChars` is cut with an ellipsis.
 QList<Turn> tail(const QString& logPath, Agent agent, int exchanges = 4, qsizetype maxChars = 1000);
-// "You", "Claude"/"Codex"/"Antigravity", "› tool": the header the Mac preview
+// "You", "Claude"/"Codex"/"Antigravity"/"Pi", "› tool": the header the Mac preview
 // puts on a turn.
 QString roleLabel(Role role, Agent agent);
 
@@ -436,7 +445,7 @@ private:
 // MARK: - Resuming
 
 struct ResumeCommand {
-    QStringList argv;          // ["claude", "--resume", id], ["codex", "resume", id], ["agy", "--conversation", id]
+    QStringList argv;          // ["claude", "--resume", id], ["codex", "resume", id], ["agy", "--conversation", id], ["pi", "--session", id]
     QString workingDirectory;  // the session's cwd; empty means the caller picks
 };
 
@@ -506,7 +515,7 @@ private:
     QString m_ledgerPath;
 };
 
-// Titles Codex rows in the background, one Ollama call at a time (the model is
+// Titles rows in the background, one Ollama call at a time (the model is
 // several GB, so overlapping calls would thrash). Each log is attempted once per
 // queue lifetime, success or not, and a success is stored in the cache before
 // `titled` is emitted on the queue's thread. Without Ollama nothing happens.
@@ -516,7 +525,7 @@ public:
     explicit SessionTitleQueue(SessionIndex index, Titler titler = Titler(), QObject* parent = nullptr);
     ~SessionTitleQueue() override;
 
-    // Queues the records that want a title: Codex or agy, no aiTitle, no
+    // Queues the records that want a title: not Claude's, no aiTitle, no
     // generatedTitle, not yet attempted. Pass the visible rows.
     void enqueue(const QList<Record>& records);
     // Waits for queued work. For tests.
@@ -534,7 +543,7 @@ private:
 
 // Titles live agent sessions for the Agents panel, in the background, once
 // each. A session's title is, in order: one stored in the cache, the agent's
-// own (Claude's ai-title, agy's summary), or one Titler makes from the opening
+// own (Claude's ai-title, agy's summary, a Pi session's name), or one Titler makes from the opening
 // exchange, which is then stored. Once a log has a title it keeps it.
 // A log with nothing to title yet (no prompt, or no Ollama) may be asked
 // again; one Ollama tried and failed on is not.
