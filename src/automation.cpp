@@ -3210,6 +3210,13 @@ void Automation::setApprovalDesk(ApprovalDesk* desk) {
         TerminalView* v = pane(paneId);
         return v ? v->sandboxRoot() : QString();
     });
+    // (A queue item's panes, with their evidence folder, are cortlandd's.)
+    desk->setProjectResolver([this](const QString& paneId) -> approval::Project {
+        TerminalView* v = pane(paneId);
+        if (!v) return {};
+        if (v->sandboxed()) return {true, {}};
+        return {false, {approval::projectRoot(v->workingDirectory())}};
+    });
 }
 
 bool Automation::sandboxAvailable() const { return Sandbox::available(); }

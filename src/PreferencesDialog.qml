@@ -986,7 +986,7 @@ Dialog {
                                 { mode: "auto", title: qsTr("Auto-approve edits inside the workspace"),
                                   detail: qsTr("Edits inside the project directory apply without asking. Anything outside it still asks.") },
                                 { mode: "review", title: qsTr("Auto inside the workspace, safety-reviewed"),
-                                  detail: qsTr("The same, with requests that cross the workspace boundary going to the agent's own reviewer instead of you.") },
+                                  detail: qsTr("The same, with other requests that cross the workspace boundary going to the agent's own reviewer instead of you.") },
                                 { mode: "bypass", title: qsTr("Full access (no prompts, no sandbox)"),
                                   detail: qsTr("No boundary and no prompts anywhere.") }
                             ]

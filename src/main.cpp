@@ -873,7 +873,7 @@ int main(int argc, char* argv[]) {
         const QVariantMap a = config.section("approval");
         const QString mode = ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove());
         approval::Policy policy;
-        policy.globalAuto = mode != "ask";
+        policy.global = approval::globalFor(mode);
         for (const QVariant& v : a.value("auto_allow").toList()) policy.autoAllow << v.toString();
         for (const QVariant& v : a.value("always_ask").toList()) policy.alwaysAsk << v.toString();
         policy.worktreeAutoApprove = a.value("worktree_auto_approve").toBool();
