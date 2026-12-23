@@ -2040,7 +2040,7 @@ Rectangle {
                                         width: parent.width - view.px(15)
                                         elide: Text.ElideRight
                                         // A held stack's says what waits for you, last: whole.
-                                        wrapMode: card.n.role === "stack_held" ? Text.WordWrap : Text.NoWrap
+                                        wrapMode: card.n.role === "stack_held" ? Text.Wrap : Text.NoWrap
                                         maximumLineCount: card.n.role === "stack_held" ? 2 : 1
                                         textFormat: Text.StyledText
                                         text: card.n.kind + "<font color='" + view.cSub + "'> · "
@@ -2059,7 +2059,7 @@ Rectangle {
                                         text: view.titleOf(card.n)
                                         textFormat: Text.PlainText
                                         color: view.cText
-                                        wrapMode: Text.WordWrap
+                                        wrapMode: Text.Wrap
                                         lineHeight: 1.1
                                         font.pixelSize: view.px(view.narrow ? 14 : 15)
                                         font.weight: Font.DemiBold
@@ -2077,7 +2077,7 @@ Rectangle {
                                     readonly property string meta: card.n.meta || ""
                                     text: told && meta.endsWith(told) ? meta.slice(0, -told.length) : meta
                                     color: view.cSub
-                                    wrapMode: Text.WordWrap
+                                    wrapMode: Text.Wrap
                                     maximumLineCount: 3
                                     elide: Text.ElideRight
                                     lineHeight: 1.15
@@ -2318,7 +2318,7 @@ Rectangle {
                                         width: parent.width
                                         text: qsTr("Accept or drop each fix first")
                                         color: view.cText
-                                        wrapMode: Text.WordWrap
+                                        wrapMode: Text.Wrap
                                         font.pixelSize: view.px(12)
                                         HoverHandler { id: heldWhyHover }
                                         ToolTip.visible: heldWhyHover.hovered
@@ -2338,7 +2338,7 @@ Rectangle {
                                                    : qsTr("%1 is open"))
                                                   .arg(heldCol.h.pr_number ? qsTr("PR #%1").arg(heldCol.h.pr_number) : qsTr("Its PR"))
                                             color: view.cSub
-                                            wrapMode: Text.WordWrap
+                                            wrapMode: Text.Wrap
                                             font.pixelSize: view.px(12)
                                             font.weight: Font.Medium
                                         }
@@ -2377,7 +2377,7 @@ Rectangle {
                                                     text: draftRow.modelData.id + " · " + view.fixHeading(draftRow.modelData)
                                                     textFormat: Text.PlainText
                                                     color: view.cNeeds
-                                                    wrapMode: Text.WordWrap
+                                                    wrapMode: Text.Wrap
                                                     font.pixelSize: view.px(12)
                                                     font.weight: Font.Medium
                                                 }
@@ -2393,7 +2393,7 @@ Rectangle {
                                                 visible: !view.narrow && text.length > 0  // there, on hover
                                                 text: draftRow.modelData.reason || ""
                                                 color: view.cSub
-                                                wrapMode: Text.WordWrap
+                                                wrapMode: Text.Wrap
                                                 font.pixelSize: view.px(12)
                                             }
                                             Text {  // when it would run
@@ -2403,7 +2403,7 @@ Rectangle {
                                                 text: draftRow.modelData.timing || ""
                                                 textFormat: Text.PlainText
                                                 color: view.cText
-                                                wrapMode: Text.WordWrap
+                                                wrapMode: Text.Wrap
                                                 font.pixelSize: view.px(12)
                                             }
                                             Flow {

@@ -17390,6 +17390,27 @@ private slots:
         };
         save("folded");
 
+        // The held stack's card: no word of it wider than its text's room.
+        QQuickItem* card = h.find("queueNeedsCard:sdbqm");
+        QVERIFY(card && card->isVisible());
+        QVERIFY(h.find("queueStackHeldTiming:qr5m5", card));
+        int texts = 0;
+        const std::function<void(QQuickItem*)> fits = [&](QQuickItem* i) {
+            if (!i->isVisible()) return;
+            if (i->inherits("QQuickText") && !i->property("text").toString().isEmpty()) {
+                ++texts;
+                QVERIFY2(i->property("contentWidth").toReal() <= i->width() + 0.5,
+                         qPrintable(i->objectName() + ": " + i->property("text").toString()));
+            }
+            for (QQuickItem* c : i->childItems()) {
+                fits(c);
+                if (QTest::currentTestFailed()) return;
+            }
+        };
+        fits(card);
+        if (QTest::currentTestFailed()) return;
+        QVERIFY(texts > 3);
+
         // Each on screen, inside the margins, and clear of the others.
         auto apart = [&](const QList<QQuickItem*>& items) {
             for (int i = 0; i < items.size(); ++i) {
