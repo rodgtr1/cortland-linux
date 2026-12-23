@@ -867,10 +867,9 @@ local Cortland window (`RemoteTransport`) and a remote stdio bridge
    30 s idle timeout.
 4. **Zero local listening sockets:** the client uses anonymous `socketpair()`
    fds internally, so local sandboxed panes have nothing to reach.
-5. **Ready for a future paid relay (`monetization.md`):** a future Cortland
-   Remote relay (or Tailscale-free E2E-encrypted transport) simply provides the
-   same bidirectional byte stream to `RemoteTransport` (via a helper command or
-   in-process E2E-encrypted stream) without changing `cortlandd`, `DaemonPty`,
+5. **Open to other transports:** anything that provides the same bidirectional
+   byte stream to `RemoteTransport` (via a helper command or an in-process
+   encrypted stream) works without changing `cortlandd`, `DaemonPty`,
    `DaemonControlClient`, or the wire protocol.
 
 ### Stdio Mux Framing (`cortlandd --bridge`)
@@ -1111,7 +1110,7 @@ Remote panes are spawned on the remote host using `Spawn` with
 - **Step 3b (follow-up):**
   - Remote filesystem/git RPCs for File Tree, Search, Git Panel, Changes/Diffs,
     and built-in Editor.
-  - E2E-encrypted relay transport (for Cortland Remote).
+  - Other transports, such as an end-to-end encrypted one.
 - **Step 3c (below):**
   - Visible, consent-gated remote install, update (with remote-side takeover),
     and one-step uninstall of a self-contained `cortlandd` tarball.
