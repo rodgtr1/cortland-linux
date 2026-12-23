@@ -50,7 +50,14 @@ QString canonical(const QString& path) {
     // parent and keep the rest as written.
     QString existing = QDir::cleanPath(expanded);
     QString rest;
+    int links = 0;
     while (!QFileInfo::exists(existing) && existing != "/") {
+        // A link to a file that isn't there yet: writing it makes the target.
+        // (Links that lead to each other can't be written; the count ends it.)
+        if (const QFileInfo link(existing); link.isSymLink() && links++ < 40) {
+            existing = QDir::cleanPath(link.symLinkTarget());
+            continue;
+        }
         rest = "/" + QFileInfo(existing).fileName() + rest;
         existing = QFileInfo(existing).absolutePath();
     }
@@ -113,8 +120,24 @@ bool isAlwaysAsk(const QString& path, const Policy& policy) {
     return false;
 }
 
+Global globalFor(const QString& mode) {
+    if (mode == QLatin1String("ask")) return Global::Ask;
+    return mode == QLatin1String("bypass") ? Global::FullAccess : Global::AutoProject;
+}
+
+QString projectRoot(const QString& folder, const QString& home) {
+    const QString start = canonical(folder);
+    if (!start.startsWith('/')) return {};
+    const QString homeRoot = canonical(home);
+    // The home folder, or one that holds it (/home, /).
+    auto tooWide = [&](const QString& dir) { return dir == QLatin1String("/") || isWithin(homeRoot, dir); };
+    for (QString dir = start; dir != QLatin1String("/"); dir = QFileInfo(dir).path())
+        if (!tooWide(dir) && QFileInfo::exists(dir + QStringLiteral("/.git"))) return dir;
+    return tooWide(start) ? QString() : start;
+}
+
 Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot, const QString& sandboxRoot) {
+                const QString& worktreeRoot, const QString& sandboxRoot, const Project& project) {
     const QString c = canonical(path);
     if (isAlwaysAsk(c, policy)) return Decision::Ask;
     if (session.allows(c)) return Decision::Allow;
@@ -133,7 +156,12 @@ Decision decide(const QString& path, const Policy& policy, const SessionApproval
         }
         if (globMatch(pattern, c, false) == GlobResult::Match) return Decision::Allow;
     }
-    return policy.globalAuto ? Decision::Allow : Decision::Ask;
+    if (policy.global == Global::FullAccess) return Decision::Allow;
+    if (policy.global == Global::Ask) return Decision::Ask;
+    if (project.anywhere) return Decision::Allow;
+    for (const QString& root : project.roots)
+        if (!root.isEmpty() && isWithin(c, canonical(root))) return Decision::Allow;
+    return Decision::Ask;
 }
 
 } // namespace approval
@@ -145,7 +173,10 @@ ApprovalDesk::ApprovalDesk(QObject* parent) : QObject(parent) {}
 approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString& path) const {
     const QString root = m_policy.worktreeAutoApprove && m_worktreeRoot ? m_worktreeRoot(paneId) : QString();
     const QString sandbox = m_policy.sandboxAutoApprove && m_sandboxRoot ? m_sandboxRoot(paneId) : QString();
-    return approval::decide(path, m_policy, m_session.value(paneId), root, sandbox);
+    const approval::Project project = m_policy.global == approval::Global::AutoProject && m_project
+                                          ? m_project(paneId)
+                                          : approval::Project();
+    return approval::decide(path, m_policy, m_session.value(paneId), root, sandbox, project);
 }
 
 int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,

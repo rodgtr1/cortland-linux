@@ -400,8 +400,23 @@ Behavior:
    `{"ok":true}` straight away. There is no `accepted` key. This is
    `cortland-ctl open-diff <file>`.
 2. Otherwise run the approval policy ([app policy]; order is
-   `always_ask` > session "remember" grants > worktree auto-approve >
-   `auto_allow` globs > global auto mode):
+   `always_ask` > session "remember" grants > a sandboxed pane's workspace
+   (**[linux]**, `[sandbox] auto_approve`) > worktree auto-approve >
+   `auto_allow` globs > the approval mode). The mode is the last step:
+   - `ask` asks. `bypass` allows any path.
+   - `auto` and `review`, and `ask` raised to auto "for this session only",
+     allow a path inside the pane's project and ask for any other
+     (**[linux]**). The project is the root of the git checkout holding the
+     pane's folder (a linked worktree's own root, not the main checkout), or
+     the folder itself with no repository. The home folder, and any folder that
+     holds it (`/`), never count as a project, even as a checkout: a pane there
+     has none, so the edit asks. A queue item's worker and reviewer also have
+     the item's evidence folder. In a sandboxed pane any path is allowed, since
+     the sandbox decides what can be written. A request with no pane, or whose
+     pane is gone, has no project, so it asks. Paths are compared with symlinks
+     and `..` resolved.
+
+   Then:
    - **Allowed silently:** emit the `diff` event `accepted` and reply
      `{"ok":true,"accepted":true}`.
    - **No window to review in** (the app is closing): the request fails open.

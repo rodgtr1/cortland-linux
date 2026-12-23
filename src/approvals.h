@@ -1,7 +1,7 @@
 #pragma once
 
 #include <QDateTime>
-
+#include <QDir>
 #include <QHash>
 #include <QObject>
 #include <QSet>
@@ -35,15 +35,39 @@ enum class GlobResult { Match, NoMatch, Invalid };
 // A pattern starting with `/` or `~` is anchored to the full path; any other
 // matches on a `/` boundary anywhere in it (`.env`, `Sources/**`).
 GlobResult globMatch(const QString& pattern, const QString& canonicalPath, bool caseInsensitive);
-// ~ expanded, symlinks resolved, . and .. collapsed.
+// ~ expanded, symlinks resolved (one to a file that isn't there yet too),
+// . and .. collapsed.
 QString canonical(const QString& path);
 bool isWithin(const QString& path, const QString& root);
 // An auto_allow pattern that would match every path is ignored, so a typo
 // can never become a blanket approval.
 bool isOverBroad(const QString& pattern);
 
+// The last step of the policy, from the mode agents start with.
+enum class Global {
+    Ask,          // ask: every edit asks
+    AutoProject,  // auto, review: allowed inside the pane's project, asks outside it
+    FullAccess,   // bypass: allowed anywhere
+};
+Global globalFor(const QString& mode);
+
+// What AutoProject covers for a pane. The default, no project, covers
+// nothing: a request with no pane, or whose pane is gone.
+struct Project {
+    // A sandboxed pane: any path, as the sandbox decides what can be written.
+    bool anywhere = false;
+    // Its project's root, and any folder it's told to write in besides.
+    QStringList roots;
+};
+// The project of a pane working in `folder`: the root of the git checkout
+// holding it (a linked worktree's own root), or the folder itself when there's
+// no repository. Never the home folder or one that holds it (`/`), which would
+// cover everything the person has: such a checkout is passed over, and a pane
+// there gets an empty root. Reads the file system only; no git.
+QString projectRoot(const QString& folder, const QString& home = QDir::homePath());
+
 struct Policy {
-    bool globalAuto = false;
+    Global global = Global::Ask;
     QStringList autoAllow;
     QStringList alwaysAsk;
     bool worktreeAutoApprove = false;
@@ -54,10 +78,10 @@ struct Policy {
 enum class Decision { Ask, Allow };
 // Highest precedence first: always_ask, remembered allowances, a sandboxed
 // pane's workspace (when enabled), the pane's worktree (when enabled),
-// auto_allow, then the global mode. `sandboxRoot` is empty for a pane that
-// isn't sandboxed.
+// auto_allow, then the global mode, which in auto and review allows only what
+// is inside `project`. `sandboxRoot` is empty for a pane that isn't sandboxed.
 Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot = {}, const QString& sandboxRoot = {});
+                const QString& worktreeRoot = {}, const QString& sandboxRoot = {}, const Project& project = {});
 bool isAlwaysAsk(const QString& path, const Policy& policy);
 
 } // namespace approval
@@ -100,6 +124,11 @@ public:
     // A sandboxed pane's workspace root; empty when the pane isn't sandboxed.
     void setSandboxResolver(std::function<QString(const QString& paneId)> resolver) {
         m_sandboxRoot = std::move(resolver);
+    }
+
+    // What auto and review modes cover for a pane.
+    void setProjectResolver(std::function<approval::Project(const QString& paneId)> resolver) {
+        m_project = std::move(resolver);
     }
 
     // Decides now (allowed silently) or parks the request; `completion` runs
@@ -166,6 +195,7 @@ private:
     QList<Entry> m_entries;
     std::function<QString(const QString&)> m_worktreeRoot;
     std::function<QString(const QString&)> m_sandboxRoot;
+    std::function<approval::Project(const QString&)> m_project;
     int m_nextId = 1;
     int m_context = 3;
 };

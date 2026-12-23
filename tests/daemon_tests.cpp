@@ -5145,6 +5145,171 @@ private slots:
         return fd;
     }
 
+    // [approval] mode = "auto" covers the pane's project only: an edit outside
+    // it waits as a card, and accepting the card answers the agent.
+    void autoApprovalAsksOutsideTheProject() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-autoproj-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("c.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        auto write = [&](const QString& name, const QByteArray& text) {
+            const QString path = dir.filePath(name);
+            QFile f(path);
+            return QDir().mkpath(QFileInfo(path).path()) && f.open(QIODevice::WriteOnly) && f.write(text) == text.size();
+        };
+        QVERIFY(write(QStringLiteral("config.toml"), "[approval]\nmode = \"auto\"\n"));
+        // A main checkout, a linked worktree of it, and a folder with neither.
+        QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("main/.git/worktrees/wt"))));
+        QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("main/src"))));
+        QVERIFY(write(QStringLiteral("wt/.git"),
+                      "gitdir: " + dir.filePath(QStringLiteral("main/.git/worktrees/wt")).toUtf8() + "\n"));
+        QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("plain"))));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrl, cfgPath);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        QStringList sids;
+        auto cleanup = qScopeGuard([&] {
+            for (const QString& sid : std::as_const(sids)) DaemonPty::killSession(sid, sock);
+        });
+        auto startPane = [&](const QString& paneId, const QString& cwd, const QJsonObject& extra = {}) {
+            DaemonPty pty;
+            QJsonObject meta = extra;
+            meta[QStringLiteral("paneId")] = paneId;
+            pty.setSpawnMetadata(meta);
+            const bool ok = pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
+                                      dir.filePath(cwd), {}, 80, 24, 0, 0);
+            if (ok) sids << pty.sessionId();
+            return ok;
+        };
+        const QString repo = QStringLiteral("66666666-0000-4000-8000-00000000000a");
+        const QString worktree = QStringLiteral("66666666-0000-4000-8000-00000000000b");
+        const QString plain = QStringLiteral("66666666-0000-4000-8000-00000000000c");
+        const QString boxed = QStringLiteral("66666666-0000-4000-8000-00000000000d");
+        const QString gone = QStringLiteral("66666666-0000-4000-8000-00000000000e");
+        QVERIFY(startPane(repo, QStringLiteral("main/src")));
+        QVERIFY(startPane(worktree, QStringLiteral("wt")));
+        QVERIFY(startPane(plain, QStringLiteral("plain")));
+        QVERIFY(startPane(boxed, QStringLiteral("wt"), {{QStringLiteral("sandbox"), true},
+                                                        {QStringLiteral("sandboxRoot"), dir.filePath(QStringLiteral("wt"))}}));
+
+        const QString outside = dir.filePath(QStringLiteral("elsewhere/notes.txt"));
+        const int fd = sendIpcNoReply(ctrl, {{QStringLiteral("action"), QStringLiteral("show_diff")},
+                                             {QStringLiteral("pane_id"), repo},
+                                             {QStringLiteral("path"), outside},
+                                             {QStringLiteral("old"), QString()},
+                                             {QStringLiteral("new"), QStringLiteral("new\n")}});
+        QVERIFY(fd >= 0);
+        auto closeFd = qScopeGuard([&] { ::close(fd); });
+        auto approvals = [&] {
+            return sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("approval_list")}})
+                .value(QStringLiteral("result")).toObject().value(QStringLiteral("approvals")).toArray();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(approvals().size(), 1, 3000);
+        const QJsonObject card = approvals().first().toObject();
+        QCOMPARE(card.value(QStringLiteral("path")).toString(), outside);
+        pollfd waiting{fd, POLLIN, 0};
+        QCOMPARE(::poll(&waiting, 1, 0), 0);  // no answer yet
+        QVERIFY(sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("approval_resolve")},
+                                   {QStringLiteral("id"), card.value(QStringLiteral("id")).toInt()},
+                                   {QStringLiteral("accepted"), true}})
+                    .value(QStringLiteral("ok")).toBool());
+        QCOMPARE(::poll(&waiting, 1, 3000), 1);
+        char buf[1024];
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        QVERIFY(n > 0);
+        const QJsonObject answer = QJsonDocument::fromJson(QByteArray(buf, n).trimmed()).object();
+        QVERIFY(answer.value(QStringLiteral("ok")).toBool());
+        QVERIFY(answer.value(QStringLiteral("accepted")).toBool());
+
+        // Whether the desk asks about an edit from a pane.
+        auto asks = [&](const QString& pane, const QString& file) {
+            bool parked = false;
+            QMetaObject::invokeMethod(daemon.server, [&] {
+                ApprovalDesk* desk = daemon.server->approvalDesk();
+                const int id = desk->request(pane, dir.filePath(file), QString(), QStringLiteral("x\n"), [](bool) {});
+                parked = id > 0;
+                if (parked) desk->withdraw(id);
+            }, Qt::BlockingQueuedConnection);
+            return parked;
+        };
+        QVERIFY(!asks(repo, QStringLiteral("main/a.txt")));  // the checkout's root, not just main/src
+        QVERIFY(asks(repo, QStringLiteral("wt/a.txt")));
+        QVERIFY(!asks(worktree, QStringLiteral("wt/a.txt")));
+        QVERIFY(asks(worktree, QStringLiteral("main/a.txt")));
+        QVERIFY(!asks(plain, QStringLiteral("plain/a.txt")));
+        QVERIFY(asks(plain, QStringLiteral("a.txt")));
+        QVERIFY(asks(QString(), QStringLiteral("main/a.txt")));  // no pane
+        QVERIFY(asks(gone, QStringLiteral("main/a.txt")));       // a pane that isn't there
+        QVERIFY(!asks(boxed, QStringLiteral("elsewhere/a.txt")));  // its sandbox is the boundary
+
+        // Only full access goes further; "for this session only" acts as auto.
+        auto setMode = [&](const QByteArray& mode, bool session) {
+            const bool ok = write(QStringLiteral("config.toml"), "[approval]\nmode = \"" + mode + "\"\n");
+            QMetaObject::invokeMethod(daemon.server, [&] { daemon.server->approvalDesk()->setSessionAutoApprove(session); },
+                                      Qt::BlockingQueuedConnection);
+            return ok;
+        };
+        const QString in = QStringLiteral("main/a.txt"), out = QStringLiteral("elsewhere/a.txt");
+        QVERIFY(setMode("bypass", false));
+        QTRY_VERIFY_WITH_TIMEOUT(!asks(repo, out), 5000);
+        QVERIFY(setMode("review", false));
+        QTRY_VERIFY_WITH_TIMEOUT(asks(repo, out), 5000);
+        QVERIFY(!asks(repo, in));
+        QVERIFY(setMode("ask", false));
+        QTRY_VERIFY_WITH_TIMEOUT(asks(repo, in), 5000);
+        QVERIFY(setMode("ask", true));
+        QTRY_VERIFY_WITH_TIMEOUT(!asks(repo, in), 5000);
+        QVERIFY(asks(repo, out));
+    }
+
+    // A queue item's worker and reviewer that run without a sandbox may still
+    // write in the item's evidence folder, which is outside their worktree.
+    void autoApprovalCoversTheEvidenceFolder() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("\n[approval]\nmode = \"auto\"\n"));
+        r.verdict("accept", "Fine.");
+        const QString wt = r.q.rig.dir.filePath(QStringLiteral("elsewhere"));
+        QVERIFY(QDir().mkpath(wt));
+        r.q.window->paneCwd = [wt](const QJsonObject&) { return wt; };
+        r.add(QStringLiteral("qevd3"));
+        auto it = r.item(QStringLiteral("qevd3"));
+        it->sandbox = false;
+        QVERIFY(queue::saveItem(r.q.qdir, *it));
+        r.approve(*it);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(QStringLiteral("qevd3"))->verdict.isEmpty(), 30000);
+        // Its panes, from its task.
+        static const QRegularExpression data(QStringLiteral("<!-- cortland-task:(\\{.*\\}) -->"));
+        const QJsonArray workers = QJsonDocument::fromJson(data.match(r.taskFile(QStringLiteral("qevd3"))).captured(1).toUtf8())
+                                       .object().value(QStringLiteral("workers")).toArray();
+        QCOMPARE(workers.size(), 2);
+        auto asks = [&](const QString& pane, const QString& path) {
+            bool parked = false;
+            QMetaObject::invokeMethod(r.q.rig.daemon->server, [&] {
+                ApprovalDesk* desk = r.q.rig.daemon->server->approvalDesk();
+                const int id = desk->request(pane, path, QString(), QStringLiteral("x\n"), [](bool) {});
+                parked = id > 0;
+                if (parked) desk->withdraw(id);
+            }, Qt::BlockingQueuedConnection);
+            return parked;
+        };
+        const QString evidence = queue::evidenceDir(r.q.qdir, QStringLiteral("qevd3"));
+        for (const QJsonValue& w : workers) {
+            const QString pane = w.toObject().value(QStringLiteral("paneId")).toString();
+            QVERIFY(!pane.isEmpty());
+            QVERIFY(!asks(pane, wt + QStringLiteral("/a.txt")));
+            QVERIFY(!asks(pane, evidence + QStringLiteral("/notes.md")));
+            // Only its own: not another item's, nor the rest of the main checkout.
+            QVERIFY(asks(pane, queue::evidenceDir(r.q.qdir, QStringLiteral("qevd4")) + QStringLiteral("/notes.md")));
+            QVERIFY(asks(pane, r.q.root + QStringLiteral("/code.txt")));
+        }
+    }
+
     // An agent can't approve edits: not its own, not another agent's, and not
     // with --remember session. From a plain shell pane, or outside any pane,
     // the person still can.
@@ -26331,8 +26496,11 @@ private slots:
         const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
         const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
         const QString fakeHome = dir.filePath(QStringLiteral("home"));
-        const QString targetFile = dir.filePath(QStringLiteral("edit-target.txt"));
+        // The pane's project: review covers only what's inside it.
+        const QString project = dir.filePath(QStringLiteral("project"));
+        const QString targetFile = project + QStringLiteral("/edit-target.txt");
         QVERIFY(QDir().mkpath(fakeHome));
+        QVERIFY(QDir().mkpath(project));
         {
             QFile tf(targetFile);
             QVERIFY(tf.open(QIODevice::WriteOnly));
@@ -26419,7 +26587,7 @@ private slots:
         pty.setServerPrepare(true);
         QByteArray out;
         connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
-        QVERIFY2(pty.start(QString(), {}, fakeHome, {}, 120, 30, 0, 0), qPrintable(pty.lastError()));
+        QVERIFY2(pty.start(QString(), {}, project, {}, 120, 30, 0, 0), qPrintable(pty.lastError()));
         auto closePty = qScopeGuard([&] { pty.closeSession(); });
 
         const QString editPayload =

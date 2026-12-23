@@ -9258,7 +9258,7 @@ private slots:
         p.autoAllow = {"src/**", "**"};  // the over-broad one is ignored
         QCOMPARE(approval::decide("/repo/src/a.cpp", p, none), approval::Decision::Allow);
         QCOMPARE(approval::decide("/repo/a.cpp", p, none), approval::Decision::Ask);
-        p.globalAuto = true;
+        p.global = approval::Global::FullAccess;
         QCOMPARE(approval::decide("/repo/a.cpp", p, none), approval::Decision::Allow);
         // always_ask wins over everything, remembered allowances included.
         p.alwaysAsk = {".env"};
@@ -9270,6 +9270,132 @@ private slots:
         w.worktreeAutoApprove = true;
         QCOMPARE(approval::decide("/wt/feat/a.cpp", w, none, "/wt/feat"), approval::Decision::Allow);
         QCOMPARE(approval::decide("/repo/a.cpp", w, none, "/wt/feat"), approval::Decision::Ask);
+    }
+
+    // Auto and review allow what's inside the pane's project, and only that.
+    void approvalAutoStaysInsideTheProject() {
+        using approval::Decision;
+        using approval::Global;
+        QCOMPARE(approval::globalFor("ask"), Global::Ask);
+        QCOMPARE(approval::globalFor("auto"), Global::AutoProject);
+        QCOMPARE(approval::globalFor("review"), Global::AutoProject);
+        QCOMPARE(approval::globalFor("bypass"), Global::FullAccess);
+        // "For this session only" acts as auto.
+        QCOMPARE(approval::globalFor(ApprovalDesk::effectiveMode("ask", true)), Global::AutoProject);
+
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath(), proj = base + "/proj";
+        for (const char* d : {"/proj/src", "/proj-old", "/outside"}) QVERIFY(QDir().mkpath(base + d));
+        QVERIFY(QFile::link(base + "/outside", proj + "/link"));
+        QVERIFY(QFile::link(base + "/outside/not-yet.txt", proj + "/dangling.txt"));
+        QVERIFY(QFile::link("loop-b", proj + "/loop-a"));
+        QVERIFY(QFile::link("loop-a", proj + "/loop-b"));
+        QVERIFY(QFile::link(proj, base + "/alias"));
+        const approval::Project project{false, {proj}};
+        const approval::SessionApprovals none;
+        for (const char* mode : {"auto", "review"}) {
+            approval::Policy p;
+            p.global = approval::globalFor(mode);
+            auto decide = [&](const QString& path, const approval::SessionApprovals& s = {}) {
+                return approval::decide(path, p, s, {}, {}, project);
+            };
+            QCOMPARE(decide(proj + "/src/new.cpp"), Decision::Allow);
+            QCOMPARE(decide(proj + "/src/../a.cpp"), Decision::Allow);
+            QCOMPARE(decide(base + "/alias/a.cpp"), Decision::Allow);  // a link that leads in
+            QCOMPARE(decide(base + "/outside/a.cpp"), Decision::Ask);
+            QCOMPARE(decide(proj + "/../outside/a.cpp"), Decision::Ask);
+            QCOMPARE(decide(proj + "/link/a.cpp"), Decision::Ask);
+            QCOMPARE(decide(proj + "/dangling.txt"), Decision::Ask);
+            decide(proj + "/loop-a");  // ends
+            QCOMPARE(decide(base + "/proj-old/a.cpp"), Decision::Ask);
+            // Remembered outside the project: allowed.
+            approval::SessionApprovals file, folder;
+            file.record(approval::Remember::File, base + "/outside/a.cpp");
+            folder.record(approval::Remember::Folder, base + "/outside/a.cpp");
+            QCOMPARE(decide(base + "/outside/a.cpp", file), Decision::Allow);
+            QCOMPARE(decide(base + "/outside/b.cpp", file), Decision::Ask);
+            QCOMPARE(decide(base + "/outside/b.cpp", folder), Decision::Allow);
+            // always_ask inside asks; auto_allow outside allows.
+            p.alwaysAsk = {".env"};
+            p.autoAllow = {base + "/outside/**"};
+            QCOMPARE(decide(proj + "/.env"), Decision::Ask);
+            QCOMPARE(decide(base + "/outside/a.cpp"), Decision::Allow);
+            // No project: nothing is inside it. A sandboxed pane: everything is.
+            p.autoAllow.clear();
+            QCOMPARE(approval::decide(proj + "/a.cpp", p, none), Decision::Ask);
+            QCOMPARE(approval::decide(proj + "/a.cpp", p, none, {}, {}, {false, {QString()}}), Decision::Ask);
+            QCOMPARE(approval::decide(base + "/outside/a.cpp", p, none, {}, {}, {true, {}}), Decision::Allow);
+            QCOMPARE(approval::decide(proj + "/.env", p, none, {}, {}, {true, {}}), Decision::Ask);
+        }
+        approval::Policy full;
+        full.global = Global::FullAccess;
+        QCOMPARE(approval::decide(base + "/outside/a.cpp", full, none, {}, {}, project), Decision::Allow);
+        approval::Policy ask;
+        QCOMPARE(approval::decide(proj + "/a.cpp", ask, none, {}, {}, project), Decision::Ask);
+    }
+
+    void approvalProjectRoot() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath();
+        for (const char* d : {"/main/.git/worktrees/wt", "/main/src/deep", "/wt/src", "/notes/sub"})
+            QVERIFY(QDir().mkpath(home + d));
+        QFile dotGit(home + "/wt/.git");
+        QVERIFY(dotGit.open(QIODevice::WriteOnly));
+        dotGit.write("gitdir: " + home.toUtf8() + "/main/.git/worktrees/wt\n");
+        dotGit.close();
+        QVERIFY(QFile::link(home + "/main/src", home + "/src-link"));
+        QCOMPARE(approval::projectRoot(home + "/main/src/deep", home), home + "/main");
+        QCOMPARE(approval::projectRoot(home + "/src-link", home), home + "/main");
+        QCOMPARE(approval::projectRoot(home + "/wt/src", home), home + "/wt");  // the worktree, not the main checkout
+        QCOMPARE(approval::projectRoot(home + "/notes/sub", home), home + "/notes/sub");  // no repository
+        QCOMPARE(approval::projectRoot(home, home), QString());
+        QCOMPARE(approval::projectRoot(home + "/", home), QString());
+        QCOMPARE(approval::projectRoot("/", home), QString());
+        QCOMPARE(approval::projectRoot(QFileInfo(home).path(), home), QString());  // holds the home folder
+        QCOMPARE(approval::projectRoot(QString(), home), QString());
+        // Nor when the home folder is a checkout itself (dotfiles).
+        QVERIFY(QDir().mkpath(home + "/.git"));
+        QCOMPARE(approval::projectRoot(home, home), QString());
+        QCOMPARE(approval::projectRoot(home + "/notes", home), home + "/notes");
+        QCOMPARE(approval::projectRoot(home + "/main/src", home), home + "/main");
+        // A home folder that is a link, and a checkout that holds the home folder.
+        QTemporaryDir other;
+        const QString link = QFileInfo(other.path()).canonicalFilePath() + "/home";
+        QVERIFY(QFile::link(home, link));
+        QCOMPARE(approval::projectRoot(home, link), QString());
+        QCOMPARE(approval::projectRoot(link + "/notes", link), home + "/notes");
+        QCOMPARE(approval::projectRoot(home, home + "/notes"), QString());
+        QCOMPARE(approval::projectRoot(home + "/wt/../notes/sub", home + "/main"), home + "/notes/sub");
+    }
+
+    // Remembering an edit decides the waiting ones again, by the same rule.
+    void approvalDeskRedecidesByTheProject() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        ApprovalDesk desk;
+        QStringList accepted;
+        auto request = [&](const QString& path) {
+            return desk.request("pane", base + path, "", "x", [&accepted, path](bool ok) { if (ok) accepted << path; });
+        };
+        // Waiting since the mode was ask.
+        const int first = request("/out/a.txt");
+        QVERIFY(first > 0);
+        QVERIFY(request("/out/b.txt") > 0);
+        QVERIFY(request("/other/c.txt") > 0);
+        QVERIFY(request("/proj/d.txt") > 0);
+        approval::Policy p;
+        p.global = approval::Global::AutoProject;
+        desk.setPolicy(p);
+        desk.setProjectResolver([&](const QString& paneId) {
+            return paneId == "pane" ? approval::Project{false, {base + "/proj"}} : approval::Project();
+        });
+        QVERIFY(desk.resolve(first, true, "folder"));
+        accepted.sort();
+        QCOMPARE(accepted, (QStringList{"/out/a.txt", "/out/b.txt", "/proj/d.txt"}));
+        QCOMPARE(desk.count(), 1);  // outside both: still waits
+        QCOMPARE(desk.pending().first().toMap().value("path").toString(), base + "/other/c.txt");
+        // No pane: no project.
+        QVERIFY(desk.request({}, base + "/proj/d.txt", "", "x", [](bool) {}) > 0);
     }
 
     void approvalSandboxAutoApprove() {
@@ -10274,8 +10400,11 @@ private slots:
         QVERIFY(desk.resolve(unscoped2, false));
 
         // decision signal carries id and paneId (0 when allowed without parking).
-        p.globalAuto = true;
+        p.global = approval::Global::AutoProject;
         desk.setPolicy(p);
+        desk.setProjectResolver([](const QString& paneId) {
+            return paneId == "pane-2" ? approval::Project{false, {"/repo"}} : approval::Project();
+        });
         QCOMPARE(desk.request("pane-2", "/repo/auto.cpp", "a\n", "b\n", [&](bool ok) { answers << ok; }), 0);
         QCOMPARE(decisions.first().at(0).toInt(), id);
         QCOMPARE(decisions.first().at(1).toString(), QString("pane-1"));
@@ -10456,7 +10585,7 @@ private slots:
         QCOMPARE(envReply.value("accepted").toBool(), false);
 
         // An edit allowed without parking emits a diff event with no id key (not 0).
-        p.globalAuto = true;
+        p.global = approval::Global::FullAccess;
         desk.setPolicy(p);
         const QJsonObject autoReply = sendReq(server.path(), {
             {"action", "show_diff"}, {"pane_id", paneB}, {"path", dir.path() + "/auto.txt"},

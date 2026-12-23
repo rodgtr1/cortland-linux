@@ -177,6 +177,20 @@ void DaemonServer::initStateSubsystem() {
         }
         return {};
     });
+    m_approvalDesk->setProjectResolver([this](const QString& paneId) -> approval::Project {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited) return {};
+        if (s->isSandboxed()) return {true, {}};
+        approval::Project project{false, {approval::projectRoot(s->currentCwd())}};
+        // A queue item's worker and reviewer are told to save evidence in its
+        // folder, in the main checkout. Not through a link: that could lead
+        // anywhere (as when the folder is made).
+        if (const taskboard::Task* t = taskOfWorkerConst(paneId); t && isQueueLead(t->leadPane) && !t->queueItem.isEmpty()) {
+            const QString evidence = queue::evidenceDir(queue::queueDir(queueRootOf(t->leadPane)), t->queueItem);
+            if (!QFileInfo(evidence).isSymLink()) project.roots << evidence;
+        }
+        return project;
+    });
 
     connect(m_approvalDesk, &ApprovalDesk::decision, this,
             [this](int id, const QString& paneId, const QString& path, const QString& dec) {
@@ -239,7 +253,7 @@ void DaemonServer::applyConfig() {
                                    : (m_config ? m_config->approvalMode() : QStringLiteral("ask"));
     const QString mode = ApprovalDesk::effectiveMode(configMode, m_approvalDesk->sessionAutoApprove());
     approval::Policy policy;
-    policy.globalAuto = (mode != QLatin1String("ask"));
+    policy.global = approval::globalFor(mode);
     for (const QVariant& v : a.value(QStringLiteral("auto_allow")).toList()) policy.autoAllow << v.toString();
     for (const QVariant& v : a.value(QStringLiteral("always_ask")).toList()) policy.alwaysAsk << v.toString();
     policy.worktreeAutoApprove = a.value(QStringLiteral("worktree_auto_approve")).toBool();
