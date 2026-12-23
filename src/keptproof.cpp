@@ -93,6 +93,18 @@ bool add(QList<QJsonObject>* list, const QJsonObject& entry) {
     return true;
 }
 
+bool takeResults(QList<QJsonObject>* list, const QString& paneId, const proof::Proof& again) {
+    bool changed = false;
+    for (QJsonObject& e : *list) {
+        if (e.value(QStringLiteral("paneId")).toString() != paneId) continue;
+        proof::Proof p = proof::stored(e.value(QStringLiteral("proof")).toObject());
+        if (!proof::takeResults(&p, again)) continue;
+        e[QStringLiteral("proof")] = proof::toJson(p);
+        changed = true;
+    }
+    return changed;
+}
+
 bool dismiss(QList<QJsonObject>* list, const QString& id) {
     for (int i = 0; i < list->size(); ++i)
         if (list->at(i).value(QStringLiteral("id")).toString() == id) {

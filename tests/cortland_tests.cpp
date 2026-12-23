@@ -2998,6 +2998,259 @@ private slots:
         QCOMPARE(requests.size(), after);
     }
 
+    // Run again, on the card: when it shows and when it can be pressed, what
+    // it sends, and where the results go. (Screenshots of it before, during
+    // and after in CORTLAND_PROOF_SHOT_DIR when it's set.)
+    void proofCardRunsAgain() {
+        proof::Proof p;
+        const QByteArray feed = R"({"summary": "The feed's dates are RFC 822", "parts": [
+            {"asked": "dates in RFC 822", "kind": "command", "run": "curl -s localhost:8000/feed",
+             "expect": {"contains": ["Tue, 01 Dec 2026"]}},
+            {"asked": "old links keep working", "proof": "I checked a few by hand"}]})";
+        QVERIFY(proof::parse(feed, &p, nullptr));
+        p.site = "http://localhost:8000";
+        p.parts[0].ran = proof::Ran{"failed", 7, 40, 60, "curl: (7) Failed to connect to localhost port 8000", {}};
+        QVariantMap row{{"paneId", "p1"}, {"title", "feed worker"}, {"proofLevel", "card"}, {"proofRoot", "/repo"},
+                        {"proof", proof::toJson(p).toVariantMap()}};
+        QHash<QString, QVariantMap> others;
+        QList<QJsonObject> requests;
+        QList<ProofCard::Reply> replies;
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString& pane) { return pane == "p1" ? row : others.value(pane); };
+        env.checks = [](const QString&, const QVariantMap&) { return proofcard::Checks{"passed", 3, 0, 3}; };
+        env.request = [&](const QJsonObject& r, ProofCard::Reply reply) {
+            requests << r;
+            replies << reply;
+        };
+        card.setEnvironment(env);
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQuickView window;
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("proofCard", &card);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(900, 760);
+        window.setSource(QUrl("qrc:/ProofCardView.qml"));
+        QVERIFY(window.rootObject());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        std::function<QQuickItem*(const QString&, QQuickItem*)> find = [&](const QString& name, QQuickItem* in) -> QQuickItem* {
+            if (in->objectName() == name && in->isVisible()) return in;
+            for (QQuickItem* c : in->childItems())
+                if (QQuickItem* hit = find(name, c)) return hit;
+            return nullptr;
+        };
+        auto button = [&](const char* name) { return find(name, window.rootObject()); };
+        auto label = [&] { return button("againButton") ? button("againButton")->property("label").toString() : QString(); };
+        auto shot = [&](const char* name) {
+            const QString dir = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+            if (dir.isEmpty()) return;
+            QTest::qWait(150);
+            QDir().mkpath(dir);
+            QVERIFY(window.grabWindow().save(QDir(dir).filePath(QString::fromLatin1(name))));
+        };
+        const QString running = "Running this proof again…";
+
+        card.show("p1");
+        QTRY_COMPARE(label(), QStringLiteral("Run again"));
+        QVERIFY(button("againButton")->isEnabled());
+        QVERIFY(!button("againButton")->property("primary").toBool());
+        QTRY_VERIFY(button("tryButton")->x() < button("againButton")->x());
+        QVERIFY(button("againButton")->x() < button("sendBackButton")->x());
+        QVERIFY2(card.verdict().startsWith("Doesn't work."), qPrintable(card.verdict()));
+        shot("run-again-1-before.png");
+
+        // Pressed: the proof without its last results.
+        QTest::mouseClick(&window, Qt::LeftButton, {},
+                          button("againButton")->mapToScene(QPointF(button("againButton")->width() / 2, 8)).toPoint());
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests[0].value("action").toString(), QStringLiteral("task_proof_again"));
+        QCOMPARE(requests[0].value("pane_id").toString(), QStringLiteral("p1"));
+        QCOMPARE(requests[0].value("root").toString(), QStringLiteral("/repo"));
+        proof::Proof sent = proof::stored(requests[0].value("proof").toObject());
+        QCOMPARE(sent.at, proof::stored(proof::toJson(p)).at);
+        QCOMPARE(sent.parts[0].run, p.parts[0].run);
+        QCOMPARE(sent.parts[0].ran, proof::Ran{});
+        QTRY_COMPARE(label(), QStringLiteral("Running…"));
+        QVERIFY(!button("againButton")->isEnabled());
+        QVERIFY(!card.canTry());
+        QCOMPARE(card.message(), running);
+        card.runAgain();  // not twice
+        card.tryIt();
+        QCOMPARE(requests.size(), 1);
+        shot("run-again-2-during.png");
+
+        // The results, shown at once; the row has them too.
+        sent.parts[0].ran = proof::Ran{"passed", 0, 40, 60, "<pubDate>Tue, 01 Dec 2026 10:00:00 +0000</pubDate>", {}};
+        sent.site = p.site;
+        const QJsonObject passed{{"proof", proof::toJson(sent)}};
+        row["proof"] = proof::toJson(sent).toVariantMap();
+        replies[0](true, passed, {});
+        QTRY_COMPARE(label(), QStringLiteral("Run again"));
+        QVERIFY2(card.message().startsWith("Run again at ") && card.message().endsWith(", in the checkout as it is now."),
+                 qPrintable(card.message()));
+        QCOMPARE(card.messageKind(), QStringLiteral("ok"));
+        QVERIFY2(!card.verdict().startsWith("Doesn't work."), qPrintable(card.verdict()));
+        QCOMPARE(card.parts()[0].toMap().value("evidence").toString(), QStringLiteral("verified"));
+        QVERIFY(card.canTry());
+        shot("run-again-3-after.png");
+
+        // It can't: why, as an error.
+        card.runAgain();
+        replies[1](false, {}, "the agent's checkout isn't here");
+        QCOMPARE(card.messageKind(), QStringLiteral("error"));
+        QVERIFY(card.message().contains("the agent's checkout isn't here"));
+        QVERIFY(card.canRunAgain());
+
+        // Closed meanwhile: still running when it's opened again, nothing said
+        // on another card, and the next opening has the row's results.
+        card.runAgain();
+        card.close();
+        others["p2"] = row;
+        others["p2"]["paneId"] = "p2";
+        card.show("p2");
+        QVERIFY(!card.runningAgain());
+        QCOMPARE(card.message(), QString());
+        card.show("p1");
+        QVERIFY(card.runningAgain());
+        QCOMPARE(card.message(), running);
+        card.show("p2");
+        replies[2](true, passed, {});
+        QCOMPARE(card.message(), QString());
+        card.show("p1");
+        QVERIFY(!card.runningAgain());
+
+        // While Try it starts or runs, or with something else going: not now.
+        card.tryIt();
+        QCOMPARE(card.tryState(), QStringLiteral("starting"));
+        QVERIFY(!card.canRunAgain());
+        replies.last()(true, {{"url", "http://localhost:8000"}}, {});
+        QCOMPARE(card.tryState(), QStringLiteral("running"));
+        QVERIFY(!card.canRunAgain());
+        card.stopTry();
+        QVERIFY(card.canRunAgain());
+        QVERIFY(card.sendBack("fix it"));  // no pane here: it goes as a request
+        QVERIFY(card.busy());
+        QVERIFY(!card.canRunAgain());
+        replies.last()(true, {}, {});
+        QVERIFY(card.canRunAgain());
+
+        // Out of date: the rest is off, this isn't, and the card gets the
+        // results itself, as no row has them.
+        row.remove("proofLevel");
+        card.refresh();
+        QVERIFY(card.stale());
+        QVERIFY(!card.canTry());
+        QVERIFY(card.canRunAgain());
+        card.runAgain();
+        sent.parts[0].ran.exitCode = 1;
+        replies.last()(true, {{"proof", proof::toJson(sent)}}, {});
+        QVERIFY(card.stale());
+        QCOMPARE(card.parts()[0].toMap().value("evidence").toString(), QStringLiteral("failed"));
+        QVERIFY(card.verdict().startsWith("Doesn't work."));
+
+        // Kept, its pane closed: asked for as that pane's.
+        others["kept:p9@5"] = QVariantMap{{"paneId", "kept:p9@5"}, {"kept", true}, {"keptId", "p9@5"}, {"closedPane", "p9"},
+                                          {"proofLevel", "line"}, {"proofRoot", "/repo"}, {"proof", proof::toJson(p).toVariantMap()}};
+        card.show("kept:p9@5");
+        QVERIFY(card.closed());
+        QVERIFY(card.canRunAgain());
+        card.runAgain();
+        QCOMPARE(requests.last().value("pane_id").toString(), QStringLiteral("p9"));
+        QVERIFY(card.runningAgain());
+        replies.last()(true, passed, {});
+        QCOMPARE(card.messageKind(), QStringLiteral("ok"));
+
+        // No checkout known; and nothing Cortland runs: no button.
+        others["p2"].remove("proofRoot");
+        card.show("p2");
+        QVERIFY(card.againSet());
+        QVERIFY(!card.canRunAgain());
+        proof::Proof words = p;
+        words.parts = {p.parts[1]};
+        others["p2"]["proof"] = proof::toJson(words).toVariantMap();
+        others["p2"]["proofRoot"] = "/repo";
+        card.show("p2");
+        QVERIFY(!card.againSet());
+        QVERIFY(!card.canRunAgain());
+        QTRY_VERIFY(!button("againButton"));
+    }
+
+    // A window with no cortlandd runs proofs itself, and again: open or
+    // closed, as cortlandd does.
+    void windowRunsAProofAgain() {
+        QTemporaryDir dir;
+        const QString repo = QFileInfo(dir.path()).canonicalFilePath() + "/repo", flag = dir.filePath("flag");
+        QVERIFY(QDir().mkpath(repo));
+        IpcServer server(dir.path() + "/c.sock");
+        QVERIFY(server.listen());
+        Automation automation;
+        connect(&server, &IpcServer::request, &automation, &Automation::handle);
+        const QString id = "6f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e21";
+        bool open = true;
+        VerifyModel model(nullptr, dir.filePath("state/verify-trust.json"));
+        VerifyModel::Environment env;
+        env.panes = [&] {
+            VerifyModel::PaneInfo pane;
+            pane.id = id;
+            pane.root = repo;
+            return open ? QList<VerifyModel::PaneInfo>{pane} : QList<VerifyModel::PaneInfo>{};
+        };
+        model.setEnvironment(env);
+        automation.setProofAgain(&model);
+        QObject ctx;
+        auto request = [&](const QJsonObject& r) {
+            QJsonObject out;
+            bool done = false;
+            controlRequest(server.path(), r, &ctx, [&](bool ok, const QJsonObject& result, const QString& error) {
+                out = ok ? result : QJsonObject{{"error", error}};
+                done = true;
+            }, 0);
+            return QTest::qWaitFor([&] { return done; }, 15000) ? out : QJsonObject{{"error", "timed out"}};
+        };
+        proof::Proof p;
+        const QString ready = R"({"summary": "Ready", "parts": [{"asked": "ready", "kind": "command", "run": "cat %1",
+                                 "expect": {"contains": ["all set"]}}]})";
+        QVERIFY(proof::parse(ready.arg(flag).toUtf8(), &p, nullptr));
+        const QJsonObject again{{"action", "task_proof_again"}, {"pane_id", id}, {"root", repo}, {"proof", proof::toJson(p)}};
+        // Nobody is known to have sent it: a sandbox could be missed.
+        QVERIFY(request(again).value("error").toString().contains("no longer knows whether this agent ran in a sandbox"));
+
+        // Its proof, on its task and kept since its pane closed.
+        taskboard::Task t;
+        t.id = "tagan";
+        t.title = "Again";
+        t.leadPane = "lead";
+        t.file = dir.filePath("tagan.md");
+        taskboard::Worker w{"tagan.1", id, "impl", "part", {}, "claude", "reported"};
+        w.proof = proof::toJson(p);
+        t.workers << w;
+        const QJsonObject kept = keptproof::fromPane(proof::toJson(p), keptproof::Pane{id, {}, repo, {}, 5, {}, {}});
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{}}, {"tasks", QJsonArray{taskboard::toJson(t)}},
+                                        {"parentOf", QJsonObject{}}, {"keptProofs", QJsonArray{kept}}});
+        ProofAgain* runner = automation.findChild<ProofAgain*>();
+        QVERIFY(runner);
+        runner->sent(id, p, repo);
+        open = false;
+        auto keptEvidence = [&] {
+            return proof::evidence(proof::stored(automation.keptProofs().value(0).value("proof").toObject()).parts.value(0));
+        };
+        QVERIFY(request(again).contains("proof"));
+        QCOMPARE(keptEvidence(), proof::Evidence::Failed);
+        QFile f(flag);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("all set\n");
+        f.close();
+        const proof::Proof got = proof::stored(request(again).value("proof").toObject());
+        QCOMPARE(proof::evidence(got.parts.value(0)), proof::Evidence::Verified);
+        QCOMPARE(keptEvidence(), proof::Evidence::Verified);
+        QFile log(t.file);
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        QVERIFY(log.readAll().contains("Run again from the proof card."));
+    }
+
     void proofGlobsAndConfig() {
         using proof::matches;
         QVERIFY(matches("*.qml", "src/Main.qml"));

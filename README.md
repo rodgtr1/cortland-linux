@@ -553,12 +553,18 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
 - **Try it**, when the project sets `[proof] serve` and `url`: the site,
   started in the agent's checkout, opens in your browser, and stops when the
   card closes or its proof goes out of date.
+- **Run again**, when the proof has commands or screenshots: Cortland runs them
+  again in the agent's checkout as it is now, under the same rules as the first
+  time (a sandboxed agent's in its sandbox, or not at all), and the card shows
+  the new results. The agent isn't asked anything and no turn starts. If you
+  close the card meanwhile, the results are there when you open it again.
 - **Send it back**, with your note. It's typed into the agent's pane the way
   review comments and failed checks are, with the parts that aren't verified
   (and why) and what you asked for that no part shows listed under it.
 
 Once the agent starts its next turn the card says its proof is out of date, and
-both actions are off. For a task's worker, Send it back also tells its task: the
+only **Run again** still works. It also works for a proof kept after its pane
+closed, as long as the checkout is still there. For a task's worker, Send it back also tells its task: the
 worker is working again and its proof is set aside, so neither the card nor its
 lead takes the old results for the fixed work.
 

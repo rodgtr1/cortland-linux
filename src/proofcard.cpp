@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QLocale>
 #include <QPointer>
 #include <QTimer>
 #include <QUrl>
@@ -280,8 +281,10 @@ void ProofCard::show(const QString& paneId) {
     }
     m_paneId = paneId;
     m_stale = false;
+    m_closedPane.clear();
     const QVariantMap row = m_env.row ? m_env.row(paneId) : QVariantMap();
     load(row);
+    if (runningAgain() && m_message.isEmpty()) m_message = tr("Running this proof again…");
     emit changed();
     emit draftChanged();
 }
@@ -334,6 +337,7 @@ void ProofCard::load(const QVariantMap& row) {
     m_root = row.value(QStringLiteral("proofRoot")).toString();
     m_worker = row.value(QStringLiteral("worker")).toString();
     m_keptId = row.value(QStringLiteral("kept")).toBool() ? row.value(QStringLiteral("keptId")).toString() : QString();
+    m_closedPane = m_keptId.isEmpty() ? QString() : row.value(QStringLiteral("closedPane")).toString();
 
     m_noSite = row.value(QStringLiteral("proofNoSite")).toBool();
 
@@ -346,8 +350,9 @@ void ProofCard::load(const QVariantMap& row) {
         risk.counts = row.value(QStringLiteral("riskCounts")).toBool();
     }
     m_risk = row.value(QStringLiteral("risk")).toString();
-    m_verdict = proofcard::verdict(checks, risk, proofcard::tally(m_proof), proofcard::coverage(m_proof),
-                                   !m_proof.summary.isEmpty());
+    m_checks = checks;
+    m_riskFound = risk;
+    judge();
 
     bool linked = false;
     m_branch.clear();
@@ -355,6 +360,11 @@ void ProofCard::load(const QVariantMap& row) {
     m_way = proofcard::mergeWay(!m_worker.isEmpty(), linked, m_branch);
     // Its pane is gone: nothing left to accept, only a branch to merge.
     if (closed() && m_way == MergeWay::Accept) m_way = MergeWay::None;
+}
+
+void ProofCard::judge() {
+    m_verdict = proofcard::verdict(m_checks, m_riskFound, proofcard::tally(m_proof), proofcard::coverage(m_proof),
+                                   !m_proof.summary.isEmpty());
 }
 
 QString ProofCard::noSiteText() const {
@@ -382,7 +392,8 @@ QString ProofCard::mergeHint() const {
 }
 
 bool ProofCard::canTry() const {
-    return !m_stale && !closed() && !m_paneId.isEmpty() && trySet() && m_tryState != QLatin1String("starting");
+    return !m_stale && !closed() && !m_paneId.isEmpty() && trySet() && m_tryState != QLatin1String("starting") &&
+           !runningAgain();
 }
 
 QString ProofCard::tryHint() const {
@@ -432,6 +443,41 @@ void ProofCard::stopTry() {
     m_tryUrl.clear();
     if (m_env.request) m_env.request(r, [](bool, const QJsonObject&, const QString&) {});
     emit changed();
+}
+
+bool ProofCard::againSet() const {
+    return std::any_of(m_proof.parts.cbegin(), m_proof.parts.cend(),
+                       [](const proof::Part& part) { return proof::runs(part) || proof::shoots(part); });
+}
+
+bool ProofCard::canRunAgain() const {
+    return !m_paneId.isEmpty() && againSet() && !m_root.isEmpty() && !m_busy && !runningAgain() && m_tryState.isEmpty();
+}
+
+void ProofCard::runAgain() {
+    if (!canRunAgain() || !m_env.request) return;
+    const QString pane = sender();
+    // Not the last results: they're replaced, and can be long.
+    proof::Proof sent = m_proof;
+    for (proof::Part& part : sent.parts) part.ran = {};
+    m_again.insert(pane);
+    say(tr("Running this proof again…"), QString());
+    QPointer<ProofCard> self(this);
+    m_env.request({{"action", "task_proof_again"}, {"pane_id", pane}, {"root", m_root}, {"proof", proof::toJson(sent)}},
+                  [self, pane](bool ok, const QJsonObject& result, const QString& error) {
+                      if (!self) return;
+                      self->m_again.remove(pane);
+                      if (self->m_paneId.isEmpty() || self->sender() != pane) return;
+                      if (!ok) return self->say(tr("Couldn't run it again: %1").arg(error), QStringLiteral("error"));
+                      // The row gets them too, unless the proof has gone from it.
+                      const proof::Proof again = proof::stored(result.value(QStringLiteral("proof")).toObject());
+                      if (!proof::takeResults(&self->m_proof, again))
+                          return self->say(QString(), QString());  // another proof is shown by now
+                      self->judge();
+                      self->say(tr("Run again at %1, in the checkout as it is now.")
+                                    .arg(QLocale().toString(QTime::currentTime(), QLocale::ShortFormat)),
+                                QStringLiteral("ok"));
+                  });
 }
 
 void ProofCard::stopTryNow() {
@@ -595,6 +641,6 @@ void controlRequest(const QString& socketPath, const QJsonObject& request, QObje
     QObject::connect(timeout, &QTimer::timeout, sock, [finish] {
         finish(false, {}, QCoreApplication::translate("ProofCard", "Cortland didn't answer in time"));
     });
-    timeout->start(timeoutMs);
+    if (timeoutMs > 0) timeout->start(timeoutMs);
     sock->connectToServer(socketPath);
 }

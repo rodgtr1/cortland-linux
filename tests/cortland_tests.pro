@@ -46,6 +46,7 @@ HEADERS += \
     ../src/proof.h \
     ../src/proofask.h \
     ../src/keptproof.h \
+    ../src/proofagain.h \
     ../src/proofsite.h \
     ../src/proofcard.h \
     ../src/verify.h \
@@ -132,6 +133,7 @@ SOURCES += \
     ../src/proof.cpp \
     ../src/proofask.cpp \
     ../src/keptproof.cpp \
+    ../src/proofagain.cpp \
     ../src/proofsite.cpp \
     ../src/proofcard.cpp \
     ../src/verify.cpp \

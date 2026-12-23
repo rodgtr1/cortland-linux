@@ -898,6 +898,7 @@ void DaemonServer::close() {
     flushDirtyTasks();
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland stopped before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd shutting down"));
     failAllWaiters(QStringLiteral("cortlandd shutting down"));
     stopControlSockets();
@@ -1675,6 +1676,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
     // Killed here; the new daemon starts them again (HandoffState.checks).
+    if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland restarted before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd upgrading"));
     failAllWaiters(QStringLiteral("cortlandd upgrading"));
     stopControlSockets();

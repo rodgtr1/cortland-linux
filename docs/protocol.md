@@ -2392,6 +2392,36 @@ its proof goes out of date (sent back, or a new turn), so the agent's next
 proof can start the site at the same `url`. A site left running is stopped
 after two hours, or when its pane closes or Cortland quits.
 
+`task_proof_again` (`pane_id`, `root`, `proof`) is the proof card's **Run
+again**: it runs the proof's commands and screenshots again in `root`, the
+agent's checkout as it is now, the way the first run does (the same config,
+`[proof]` trust rule, sandbox, timeouts and wait for the checkout's checks). `proof`
+is the one the card shows, as stored but without its results, and is checked as
+one just sent is. The reply comes once everything has run, with `{proof}`: the
+proof and its new results. New screenshots go in a folder of their own. If the
+pane, its task's worker or its kept proof still has the same proof (the same
+`atMs`), its stored results are replaced and the task log gets "Run again from
+the proof card." with the usual result lines. No turn starts or ends. `pane_id`
+may be a pane that has closed. Errors:
+
+- "Only the proof card runs a proof again; an agent sends a new one", from any
+  agent's pane or a sandboxed one
+- "It's already running again", "The agent's proof is still running"
+- "the agent's checkout isn't here", or "That folder isn't this agent's
+  checkout" for one that isn't known as that pane's
+- "Nothing in this proof is run by Cortland"
+- "Cortland no longer knows whether this agent ran in a sandbox, so it can't
+  run its proof again": Cortland remembers who sent the newest 100 proofs, and
+  whether each sender was sandboxed, through its pane closing and a takeover;
+  a proof it doesn't know the sender of is never run
+- "This agent ran in a sandbox that Cortland can't set up again, so its proof
+  can't run again"
+- "The agent sent a new proof", when one from that pane arrives meanwhile; it
+  stops this run
+
+A run going when cortlandd restarts ends, and the results from before it stay.
+Without cortlandd, the window handles it the same way.
+
 A pane that isn't a task's worker keeps only its latest proof, for the turn it
 was sent in: when its next turn starts (working from done or idle, by hooks)
 cortlandd drops it and pushes `proof` with an empty `proof`; the window drops
@@ -2412,8 +2442,9 @@ then shows as not run), until the person dismisses one: `task_proof_dismiss`
 (`id`; only from outside an agent's pane) replies `{dismissed}`. Windows get
 the whole list as the `kept_proofs` state event (`kept`) and in the snapshot
 (`keptProofs`). The Agents panel lists each below the agents, "Closed · proof
-kept": a click opens its proof card, where Send it back and Try it are off
-and Merge it only merges a worktree's branch; Dismiss (or Delete) removes it.
+kept": a click opens its proof card, where Send it back and Try it are off,
+Run again works while its checkout is there (and updates the entry), and Merge
+it only merges a worktree's branch; Dismiss (or Delete) removes it.
 A plain pane's changed files aren't known once it has closed, so its entry
 is a line unless the agent asked for a card. Without cortlandd, the window
 keeps its own panes' the same way, for as long as it runs.

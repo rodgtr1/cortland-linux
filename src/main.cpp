@@ -1072,6 +1072,7 @@ int main(int argc, char* argv[]) {
         verifyModel.startProofSite(paneId, root, config, std::move(done));
     });
     automation.setSiteRefusal([&verifyModel](const QString& root) { return verifyModel.siteRefusal(root); });
+    automation.setProofAgain(&verifyModel);
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;
@@ -1261,8 +1262,11 @@ int main(int argc, char* argv[]) {
         [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
         [&proofCard](const QJsonObject& request, ProofCard::Reply reply) {
             // Try it waits for the site to answer ([proof] serve_timeout, at most 600 s).
-            const bool site = request.value("action").toString() == "task_proof_try" && !request.value("stop").toBool();
-            controlRequest(Automation::socketPath(), request, &proofCard, reply, site ? 620000 : 15000);
+            const QString action = request.value("action").toString();
+            const bool site = action == "task_proof_try" && !request.value("stop").toBool();
+            // Run again answers once everything has run, each part under its own limit.
+            const bool again = action == "task_proof_again";
+            controlRequest(Automation::socketPath(), request, &proofCard, reply, again ? 0 : site ? 620000 : 15000);
         },
         [](const QJsonObject& request) { controlRequestNow(Automation::socketPath(), request); },
         [](const QUrl& url) { QDesktopServices::openUrl(url); },

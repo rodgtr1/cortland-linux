@@ -375,6 +375,9 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
     // Its commands run in the agent's own checkout, as its checks do.
     const DaemonSession* s = findSessionByPaneId(caller);
     const QString root = !s ? QString() : !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
+    // Its last one stops running again; both would start the site at one url.
+    initChecks();
+    m_proofAgain->sent(caller, p, root);
     const proof::Config config = root.isEmpty() ? proof::Config{} : verify::proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
     QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
@@ -1249,6 +1252,26 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
                                      if (!c || c->closed()) return;
                                      c->reply(ok ? ipcOk({{QStringLiteral("url"), url}}) : ipcFail(error));
                                  });
+        return;
+    }
+
+    // Run again, from the proof card: the proof as the card has it, since a
+    // pane's goes at its next turn and when it closes (proofagain.h).
+    if (action == QLatin1String("task_proof_again")) {
+        if (conn->restricted() || !caller.isEmpty()) {
+            conn->reply(ipcFail(ProofAgain::notFromAgentsText()));
+            return;
+        }
+        if (!isUuid(paneId)) return invalid();
+        initChecks();
+        QPointer<IpcConnection> c(conn);
+        m_proofAgain->run(paneId, r.value(QStringLiteral("root")).toString(), r.value(QStringLiteral("proof")).toObject(),
+                          [this, c](bool ok, const proof::Proof& p, const QString& error) {
+                              if (c && !c->closed())
+                                  c->reply(ok ? ipcOk({{QStringLiteral("proof"), proof::toJson(p)}}) : ipcFail(error));
+                              if (!m_shuttingDown) updateIdleTimer();
+                          });
+        updateIdleTimer();
         return;
     }
 
@@ -2347,6 +2370,9 @@ QJsonObject DaemonServer::serializeHandoffState() const {
         obj[QStringLiteral("paneProofs")] = proofs;
     }
     if (!m_keptProofs.isEmpty()) obj[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
+    // Who sent them, for Run again once their panes are gone.
+    if (m_proofAgain)
+        if (const QJsonArray senders = m_proofAgain->save(); !senders.isEmpty()) obj[QStringLiteral("proofSenders")] = senders;
     return obj;
 }
 
@@ -2401,6 +2427,10 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
             proof::abandonRuns(&p);
             m_paneProofs.insert(it.key(), proof::toJson(p));
         }
+    }
+    if (!onlyIfEmpty && state.value(QStringLiteral("proofSenders")).isArray()) {
+        initChecks();
+        m_proofAgain->restore(state.value(QStringLiteral("proofSenders")).toArray());
     }
     if (!onlyIfEmpty && state.value(QStringLiteral("keptProofs")).isArray()) {
         m_keptProofs = keptproof::fromJson(state.value(QStringLiteral("keptProofs")).toArray());

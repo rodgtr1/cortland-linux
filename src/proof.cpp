@@ -1015,6 +1015,26 @@ QString ranText(const Part& part) {
     return tr("not run yet");
 }
 
+bool sameProof(const Proof& a, const Proof& b) {
+    return a.at.isValid() && b.at.isValid() && a.at.toMSecsSinceEpoch() == b.at.toMSecsSinceEpoch() &&
+           std::equal(a.parts.cbegin(), a.parts.cend(), b.parts.cbegin(), b.parts.cend(),
+                      [](const Part& x, const Part& y) { return x.asked == y.asked && x.run == y.run && x.steps == y.steps; });
+}
+
+bool takeResults(Proof* p, const Proof& again) {
+    if (!sameProof(*p, again)) return false;
+    for (qsizetype i = 0; i < p->parts.size(); ++i) p->parts[i].ran = again.parts[i].ran;
+    p->site = again.site;
+    return true;
+}
+
+QString againLog(const Proof& p) {
+    QStringList lines{tr("Run again from the proof card.")};
+    for (const QString& log : {ranLog(p), shotLog(p)})
+        if (!log.isEmpty()) lines << log;
+    return lines.join(QLatin1Char('\n'));
+}
+
 QStringList prepareCommands(Proof* p, const Config& config) {
     QStringList out;
     for (Part& part : p->parts) {
