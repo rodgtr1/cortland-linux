@@ -12715,8 +12715,8 @@ private slots:
     }
 
     // A check failed on the PR: the fix's commits are noticed by themselves,
-    // and Update PR accepts and pushes the ones shown, as often as it makes
-    // more. What was reviewed stays on record.
+    // and Update PR accepts and pushes the ones shown. That ends the fix:
+    // later commits need another one. What was reviewed stays on record.
     void queueStartFixThenUpdatePrAcceptsItsCommits() {
         FixRig r;
         QVERIFY(r.setUp());
@@ -12785,10 +12785,35 @@ private slots:
         QCOMPARE(entry["text"].toString(), queue::fixHistoryText(1, m.a, tip));
         QVERIFY(!r.view().contains("fix"));
 
-        // It commits more: that waits for you again.
-        const QString more = r.commitIn(dir, "code.txt", "fixed again\n");
+        // The fix is over: a commit made by hand after it isn't the fix's, and
+        // Update PR refuses it, whichever commit the card showed.
+        QVERIFY(it.fixStarted.isEmpty());
+        QVERIFY(!it.worktree.isEmpty());
+        const QString byHand = r.commitIn(dir, "code.txt", "by hand\n");
+        QVERIFY(!r.view().contains("fix"));
+        const QString changed = r.updatePr(byHand)["error"].toString();
+        QVERIFY2(changed.contains("the commit to publish changed since the preview"), qPrintable(changed));
+        const QString unaccepted = r.updatePr(tip)["error"].toString();
+        QVERIFY2(unaccepted.contains("has 1 commit(s) that weren't accepted"), qPrintable(unaccepted));
+        QCOMPARE((QStringList{r.item().acceptedCommit, r.item().reviewedCommit}), (QStringList{tip, m.a}));
+        QCOMPARE(r.origin(r.branch), tip);
+        QCOMPARE(r.reviews().size(), 1);
+        r.gitIn(dir, {"reset", "-q", "--hard", tip});
+        QCOMPARE(r.head(dir), tip);
+
+        // Another fix starts as the first did, and its commit waits for you.
+        r.gh->say(7, "OPEN", r.branch, tip, {FakeGitHub::check("build", "FAILURE")});
+        const QString dir2 = r.started();
+        QVERIFY(!dir2.isEmpty());
+        QCOMPARE(r.head(dir2), tip);
+        QVERIFY(!r.item().fixStarted.isEmpty());
+        const QString more = r.commitIn(dir2, "code.txt", "fixed again\n");
         QCOMPARE(r.view()["fix"]["tip"].toString(), more);
-        QVERIFY(r.updatePr(more)["ok"].toBool());
+        QCOMPARE(r.view()["fix"]["text"].toString(), QString("1 new commit from your fix"));
+        const QJsonObject pushedMore = r.updatePr(more);
+        QVERIFY2(pushedMore["ok"].toBool(), qPrintable(pushedMore["error"].toString()));
+        QVERIFY(r.item().fixStarted.isEmpty());
+        QCOMPARE(r.origin(r.branch), more);
         QCOMPARE(r.item().acceptedCommit, more);
         QCOMPARE(r.item().reviewedCommit, m.a);
         QCOMPARE(r.reviews().size(), 2);
