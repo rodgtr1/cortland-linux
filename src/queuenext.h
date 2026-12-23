@@ -13,9 +13,9 @@ namespace queue {
 // {status, headline, tone, reason, pr? {label ("PR #7"), url, branch?, onto?,
 //  state?}, onto?, remains: [{id, kind, title, in, why?, line}], action,
 //  label, enabled, note?, problem?, view_url?, expect_commit?, expect_base?,
-//  ci?, pane?}
+//  ci?, pane?, also?}
 //
-// `action` is the one thing to do, never more:
+// `action` is the one thing to do, never more (but for `also`):
 //   open_pr       Open PR (no PR yet): button "Open PR"
 //   push_to_pr    Push to PR (the recorded PR lacks later accepts): "Push to PR"
 //   preview_push  as push_to_pr, but someone else pushed to the PR's branch:
@@ -24,6 +24,8 @@ namespace queue {
 //                 with its target (`merge`); or its open PR, with everything
 //                 accepted, conflicts or has a check that failed on GitHub:
 //                 "Fix with an agent" (queue_start_fix)
+//   rerun_ci      its open PR has checks GitHub cancelled or couldn't start
+//                 and none that ran and failed: "Re-run CI" (queue_rerun_ci)
 //   go_to_agent   as start_fix, and that fix's agent is open, in `pane` (the
 //                 view's `fix_pane`): "Go to agent"
 //   refresh       what origin or GitHub has isn't known now: "Refresh"
@@ -40,7 +42,10 @@ namespace queue {
 // headline says how many, and open_pr or push_to_pr accepts them.
 // `problem`: the last try's failure, when its caller was gone before it
 // ended (the view's `publish_error`).
-// `enabled` is false for an update without gh (`note` says why); resolve,
+// With rerun_ci it's why GitHub refused the last re-run.
+// `also`: a second button, beside start_fix for a check that failed (it may
+// only be flaky): {action ("rerun_ci"), label, enabled, problem?}.
+// `enabled` is false for an update or re-run without gh (`note` says why); resolve,
 // open_new_pr and retry never get a button: nothing pushes there.
 // `expect_commit` and `expect_base` are what an update must still find
 // (queue_stack_pr's expect_commit and expect_base): the accepted commit
@@ -51,7 +56,7 @@ namespace queue {
 // own action (check, cancel, refresh, start_fix) never publishes; start_fix is
 // go_to_agent here too, with `pane`, while the fix's agent is open.
 // `ci`: GitHub's checks on the open PR's head, {state (none | pending | pass |
-// fail), checks: [{name, state, summary, url?}]}, only while that head is the
+// fail), checks: [{name, state, summary, url?, stopped?, runner?, rerun_error?}]}, only while that head is the
 // accepted commit. The headline says what they came to.
 QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
 

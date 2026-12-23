@@ -17,6 +17,7 @@
 #include "queue.h"
 #include "queuecandidate.h"
 #include "queueoverlap.h"
+#include "queuererun.h"
 #include "queueexplain.h"
 #include "taskboard.h"
 #include "verify.h"
@@ -151,26 +152,23 @@ FixableUnit fixableUnit(const QString& root, const QString& sid, const QString& 
     return u;
 }
 
-// The failing checks of `pr`, the first few with the end of their log, for a
-// fix's brief. Only GitHub Actions jobs of the PR's own repository have
-// one; a log that can't be had is left out.
+// The checks of `pr` that ran and failed, the first few with the end of their
+// log, for a fix's brief. Only GitHub Actions jobs of the PR's own repository
+// have one; a log that can't be had is left out. Those GitHub stopped say
+// nothing of the code.
 QJsonArray failedChecks(const QString& root, const queue::RemotePr& pr) {
     constexpr int kMaxFailed = 10, kMaxLogs = 3;
     constexpr qsizetype kLogBytes = 256 * 1024;  // read of each; the excerpt is far less
-    static const QRegularExpression prUrl(QStringLiteral("\\Ahttps://([A-Za-z0-9.-]+)/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/\\d+/?\\z"));
-    static const QRegularExpression job(QStringLiteral("\\Ahttps://([A-Za-z0-9.-]+)/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/actions/runs/\\d+/job/(\\d+)"));
-    const QRegularExpressionMatch of = prUrl.match(pr.url);
     QJsonArray out;
     int logs = 0;
     QElapsedTimer spent;  // the panel waits for this: no more logs after a while
     spent.start();
     for (const QJsonValue& v : pr.checkList) {
         QJsonObject c = v.toObject();
-        if (c.value(QStringLiteral("state")).toString() != QLatin1String("fail") || out.size() >= kMaxFailed) continue;
-        const QRegularExpressionMatch m = job.match(c.value(QStringLiteral("url")).toString());
-        if (of.hasMatch() && m.hasMatch() && m.captured(1) == of.captured(1) && m.captured(2) == of.captured(2) && logs < kMaxLogs && spent.elapsed() < 20000) {
+        if (c.value(QStringLiteral("state")).toString() != QLatin1String("fail") || queue::isStopped(v) || out.size() >= kMaxFailed) continue;
+        if (const auto job = actionsJob(v, pr); job && logs < kMaxLogs && spent.elapsed() < 20000) {
             ++logs;
-            const QString host = m.captured(1), repo = m.captured(2), id = m.captured(3);
+            const QString host = job->host, repo = job->repo, id = job->id;
             Git log = gh(root, {QStringLiteral("run"), QStringLiteral("view"), QStringLiteral("--job"), id, QStringLiteral("--log-failed"),
                                 QStringLiteral("-R"), host + QLatin1Char('/') + repo}, 10000, kLogBytes);
             // Refused while the run's other jobs go on: this one's own log.
@@ -1059,6 +1057,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     // Start a fix: the worktree, command and brief of its agent (daemonqueue_fix.cpp).
     if (action == QLatin1String("queue_start_fix"))
         return queueStartFix(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());
+    // Re-run CI on a card (daemonqueue_rerun.cpp).
+    if (action == QLatin1String("queue_rerun_ci"))
+        return queueRerunCi(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());
 
     // The landed-work audit (docs/queue.md, "Landed work"): reads only.
     if (action == QLatin1String("queue_audit")) {

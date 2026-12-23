@@ -336,6 +336,7 @@ Rectangle {
     property var prProblems: ({})
     // Why a fix couldn't be started, the same: kept while the card offers one.
     property var fixProblems: ({})
+    property var rerunProblems: ({})  // why Re-run CI didn't, while the card still offers it
     function withKey(map, key, value) {
         const m = Object.assign({}, map)
         if (value) m[key] = value
@@ -346,19 +347,24 @@ Rectangle {
     function setPrProblem(unit, text) {
         prProblems = withKey(prProblems, unit, text)
         if (fixProblems[unit]) fixProblems = withKey(fixProblems, unit, "")
+        if (rerunProblems[unit]) rerunProblems = withKey(rerunProblems, unit, "")
     }
     function prPhase(unit) { return (prWork[unit] || {}).phase || "" }
     function prBusy(unit) { return !!prWork[unit] && prPhase(unit) !== "unsure" }
-    function prLabel(unit, label) {
+    // `action`: what its button does. Re-run CI's work is said on its own
+    // button, whichever that is; the other keeps its label.
+    function prLabel(unit, label, action) {
         const p = prPhase(unit)
+        if (p === "rerunning") return action === "rerun_ci" ? qsTr("Re-running CI\u2026") : label
         return p === "opening" ? qsTr("Opening PR\u2026") : p === "updating" ? qsTr("Updating PR\u2026")
              : p === "unsure" ? qsTr("Check again") : p ? qsTr("Checking\u2026") : label
     }
     // What's beside the button: this panel's failure, else one cortlandd
     // kept as nobody was waiting for it any more.
     function prProblem(unit, next) {
-        if (prProblems[unit] || fixProblems[unit]) return prProblems[unit] || fixProblems[unit]
-        return !prWork[unit] && next && next.problem ? next.problem : ""
+        const mine = prProblems[unit] || fixProblems[unit] || rerunProblems[unit]
+        if (mine) return mine
+        return prWork[unit] || !next ? "" : [next.problem, (next.also || {}).problem].filter(x => x).join("\n")
     }
     // A failure is over once its PR is there, or someone is at it again; and a
     // refused push's once the card itself says it conflicts.
@@ -369,6 +375,7 @@ Rectangle {
             if (prProblems[n.id] && (prOpen(n.next) || n.next.action === "publishing" || n.next.action === "go_to_agent" || fixing))
                 prProblems = withKey(prProblems, n.id, "")
             if (fixProblems[n.id] && !fixing) fixProblems = withKey(fixProblems, n.id, "")
+            if (rerunProblems[n.id] && n.next.action !== "rerun_ci" && !n.next.also) rerunProblems = withKey(rerunProblems, n.id, "")
         }
     }
     // Its PR is there with everything accepted, however that does on GitHub.
@@ -458,6 +465,7 @@ Rectangle {
             openStackPr(stack, expectOf(next), next.action === "push_to_pr")
         else if (next.action === "preview_push") previewPush(stack, next)
         else if (next.action === "start_fix") startFix(stack)
+        else if (next.action === "rerun_ci") rerunCi(stack)
         else if (next.action === "go_to_agent") goToPane(next.pane)
         else if (next.action === "refresh") refreshRemote(stack)
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
@@ -495,6 +503,26 @@ Rectangle {
             const text = err || qsTr("That didn't work.")
             setPrWork(unit, "")
             fixProblems = withKey(fixProblems, unit, text)
+            say(text, true)
+        })
+    }
+    // Re-run CI: cortlandd asks GitHub to run the failed and cancelled jobs
+    // of its PR again. When GitHub refuses, the card keeps saying why.
+    function rerunCi(unit) {
+        if (prBusy(unit)) return
+        setPrWork(unit, "rerunning")
+        setPrProblem(unit, "")
+        act("queue_rerun_ci", unit, {}, (res) => {
+            setPrWork(unit, "")
+            const r = res || {}
+            say((r.runs || []).length ? qsTr("GitHub is running the checks again.")
+                : r.ci === "pending" ? qsTr("Nothing was re-run: CI is running already.")
+                : r.ci === "pass" ? qsTr("Nothing was re-run: all checks passed by now.")
+                : qsTr("Nothing was re-run: no check is failing now."), false)
+        }, (err) => {
+            const text = err || qsTr("That didn't work.")
+            setPrWork(unit, "")
+            rerunProblems = withKey(rerunProblems, unit, text)
             say(text, true)
         })
     }
@@ -2235,10 +2263,23 @@ Rectangle {
                                         enabled: !view.prBusy(card.n.id) && (unsure || !nx || !!nx.enabled)
                                         text: view.prLabel(card.n.id, nx ? nx.label
                                               : opened ? qsTr("View PR")
-                                              : r.pr_url ? qsTr("Update PR") : qsTr("Open PR"))
+                                              : r.pr_url ? qsTr("Update PR") : qsTr("Open PR"), nx ? nx.action : "")
                                         primary: true; size: 32
                                         onClicked: nx || unsure ? view.runNext(card.n.id, nx)
                                                       : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
+                                    }
+                                    // Beside Fix with an agent, for a check that failed.
+                                    QueueButton {
+                                        objectName: "queueStackAlso:" + card.n.id
+                                        qv: view
+                                        maxWidth: parent.width
+                                        readonly property var also: (card.n.next || {}).also || null
+                                        visible: card.n.role === "stack_ready" && !!also
+                                        enabled: !view.prBusy(card.n.id) && !!also && !!also.enabled
+                                        text: !also ? "" : view.prPhase(card.n.id) === "rerunning"
+                                              ? view.prLabel(card.n.id, also.label, also.action) : also.label
+                                        size: 32
+                                        onClicked: view.runNext(card.n.id, also)
                                     }
                                     // After a preview: what's on origin, and the push
                                     // that goes only if it's still there.

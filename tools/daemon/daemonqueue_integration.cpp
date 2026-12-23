@@ -23,6 +23,7 @@
 #include <QThreadPool>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 
@@ -111,6 +112,7 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
         queue::RemotePr p;
         if (v.ok) {
             p = queue::remotePrFromJson(v.out.toUtf8(), at);
+            p.checkList = checksWithReasons(root, p, cache);
         } else {
             p.asked = true;
             p.at = at;
@@ -118,13 +120,25 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
             p.error = QStringLiteral("gh couldn't look it up: %1").arg(why.isEmpty() ? QStringLiteral("gh failed") : why);
         }
         const QMutexLocker lock(&cache.mutex);
-        const queue::RemotePr old = cache.prs.value(prKey(root, url));
+        const QString key = prKey(root, url);
+        const queue::RemotePr old = cache.prs.value(key);
         p.headSince = old.headSince && (!p.ok || old.headRefOid == p.headRefOid) ? old.headSince : at;
         p.failures = p.ok ? 0 : old.failures + 1;
         // GitHub may still answer for the commit before the one origin has.
         const QString onOrigin = cache.heads.value(root).heads.value(p.headRefName);
+        // Or with a job's old result, just after Re-run CI.
+        if (const auto reruns = cache.reruns.find(key); reruns != cache.reruns.end()) {
+            const auto over = [at](QHash<QString, queue::Rerun>::iterator r) { return r.value().error.isEmpty() && at - r.value().at > queue::kRerunSettlingMs; };
+            if (reruns->removeIf(over) > 0) changed = true;
+        }
+        const QHash<QString, queue::Rerun> reruns = cache.reruns.value(key);
+        const bool rerun = std::any_of(p.checkList.cbegin(), p.checkList.cend(), [&reruns](const QJsonValue& v) {
+            const QJsonObject c = v.toObject();
+            const auto r = reruns.constFind(c.value(QStringLiteral("url")).toString());
+            return c.value(QStringLiteral("state")).toString() == QLatin1String("fail") && r != reruns.cend() && r->error.isEmpty();
+        });
         const bool young = (p.checkList.isEmpty() && at - p.headSince < kPrSettlingMs) ||
-                           (!onOrigin.isEmpty() && onOrigin != p.headRefOid);
+                           (!onOrigin.isEmpty() && onOrigin != p.headRefOid) || rerun;
         p.dueAt = at + qint64(double(queue::prRefreshMs(p, young, QRandomGenerator::global()->generateDouble())) * cache.prPace);
         const QLatin1String merged("MERGED");
         if (p.ok && p.state == merged && !(old.ok && old.state == merged)) cache.prMergedAt.insert(root, at);
@@ -134,7 +148,7 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
                   old.mergeCommit != p.mergeCommit || old.crossRepository != p.crossRepository ||
                   old.checks != p.checks || old.checkList != p.checkList || old.mergeState != p.mergeState ||
                   old.mergeable != p.mergeable;
-        cache.prs.insert(prKey(root, url), p);
+        cache.prs.insert(key, p);
     }
     return changed;
 }
@@ -305,8 +319,7 @@ QJsonArray integrationViews(const QString& root, const QList<queue::Item>& items
         f.now = now;
         f.contains = contains;
         if (!u.prUrl.isEmpty()) {
-            const QMutexLocker lock(&cache.mutex);
-            f.pr = cache.prs.value(prKey(root, u.prUrl));
+            f.pr = knownPr(prKey(root, u.prUrl), cache);
             f.freshMs = queue::kPrFreshMs;
         }
         // Where Open PR would aim, from git's record of origin (no network).

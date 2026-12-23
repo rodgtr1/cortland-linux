@@ -1014,7 +1014,8 @@ struct RemotePr : RemoteLook {
     bool crossRepository = false;
     // GitHub's checks on that head: none | pending | pass | fail (empty: it
     // didn't say), and each, those that failed first: [{name, state (pending |
-    // pass | skipped | fail), summary, url?}].
+    // pass | skipped | fail), summary, url?, stopped?, runner?, rerun_error?}];
+    // those GitHub stopped (queuererun.h) after the ones that ran and failed.
     QString checks;
     QJsonArray checkList;
     QString mergeable;   // MERGEABLE | CONFLICTING | UNKNOWN

@@ -201,11 +201,10 @@ FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, Integ
         return f;
     };
     integrationLookUp(root, {true, {unit.prUrl}}, cache);
-    queue::RemotePr pr;
+    const queue::RemotePr pr = knownPr(prKey(root, unit.prUrl), cache);
     queue::RemoteHeads heads;
     {
         const QMutexLocker lock(&cache.mutex);
-        pr = cache.prs.value(prKey(root, unit.prUrl));
         heads = cache.heads.value(root);
     }
     const QString name = QStringLiteral("PR #%1").arg(queue::prNumber(unit.prUrl));
@@ -228,7 +227,11 @@ FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, Integ
         return no(QStringLiteral("GitHub hasn't caught up with the last push to %1. Try again in a moment").arg(name));
     f.checks = pr.checks;
     f.target = pr.baseRefName;
-    if (f.checks == QLatin1String("fail")) f.failed = failedChecks(root, pr);
+    if (f.checks == QLatin1String("fail")) {
+        f.failed = failedChecks(root, pr);
+        if (f.failed.isEmpty())
+            return no(QStringLiteral("GitHub cancelled %1's checks, and none of them failed. Re-run CI instead").arg(name));
+    }
     return f;
 }
 

@@ -557,7 +557,8 @@ conflict that merge made shows at once. The card's one line says:
 | `CI running` | View PR |
 | `All checks passed · Ready to merge` (or what GitHub still holds it for: `GitHub blocks the merge`, `Behind main`, `Draft`) | View PR |
 | `Conflict with main · 2 files` | Fix with an agent, or Go to agent while its tab is open |
-| `CI failed · app-tests` | Fix with an agent, or Go to agent while its tab is open |
+| `CI failed · app-tests` | Fix with an agent, with Re-run CI beside it; or Go to agent alone while its tab is open |
+| `GitHub couldn't find a Linux runner`, `CI was cancelled · app-tests` | Re-run CI |
 
 Checks count only for the accepted commit; until GitHub has caught up with a
 push, or with no checks at all, the line is "PR #12 has everything
@@ -566,10 +567,33 @@ merged into the default branch with everything accepted, the card goes by
 itself, recorded as Close records it. Close hides it sooner, and Cortland
 stops following that PR. Cortland never merges one.
 
+**A check GitHub stopped** (cancelled, or it couldn't start) says nothing of
+the code, so one that ran and failed comes first: `CI failed` counts only
+those. When all of the failing checks were stopped, the card says so instead.
+For each that is a GitHub Actions job of the PR's own repository, cortlandd
+asks GitHub why, once (`actions/jobs/<id>` and its annotations). When no step
+ran because no runner took the job, the line is `GitHub couldn't find a Linux
+runner` (the system from the job's labels, if they name just one), and under
+it "Your tests never started. Nothing is wrong with the code.", or which
+others were cancelled. Any other reason, or none GitHub gives, is just `CI was
+cancelled`.
+
+**Re-run CI** (`queue_rerun_ci`) is yours to click; Cortland never does it by
+itself. It asks origin and GitHub again, then has GitHub run the failed and
+cancelled jobs of each such run again (`gh run rerun <run> --failed`).
+Nothing is re-run when the PR isn't open or isn't at the accepted commit,
+when GitHub Actions didn't run the checks (re-run them where they ran), or
+when nothing fails any more. If GitHub refuses, the card keeps why: "Re-run CI
+failed: This workflow run cannot be retried". GitHub answers with the old
+result for a while after, so for 5 minutes a job it agreed to re-run counts as
+running, and the PR is asked about as often as with checks running. It's kept
+in memory: after a restart of cortlandd the card goes by GitHub's answer alone.
+
 **Fix with an agent** (`queue_start_fix`) is for fixing a PR together with
 an agent, on the PR's own branch, with no fix item and no second review. The
 card and the drawer offer it for a conflict (with or without a PR) and for a
-check that failed on GitHub. It looks for the conflict first, as Open PR does
+check that ran and failed on GitHub (those GitHub stopped are left out, and
+with no other it's refused: re-run CI instead). It looks for the conflict first, as Open PR does
 (GitHub runs no checks on a PR with one), then asks GitHub again for the
 failed checks. It answers with a worktree on the branch at the accepted
 commit (the one the branch is checked out in, else a new one), the `[queue]
@@ -872,7 +896,8 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `refresh` | **Refresh** | what origin or GitHub has isn't known now (missing, stale, offline) |
 | `none` | **View PR** (with a PR) | the PR has everything, or it's merged |
 | `none`, the open PR in conflict | **Fix with an agent** | the PR has everything, and conflicts with its target |
-| `none`, a check failed on GitHub | **Fix with an agent** | the PR has everything, and a check failed on it ("While a PR is open" above) |
+| `none`, a check failed on GitHub | **Fix with an agent**, then **Re-run CI** | the PR has everything, and a check failed on it ("While a PR is open" above) |
+| `none`, GitHub stopped checks and none failed | **Re-run CI** | the PR has everything, and checks on it were cancelled or never started ("A check GitHub stopped" above) |
 | any that offers Fix with an agent, with `fix_pane` | **Go to agent** | that fix's agent is open; once it has commits ready, Open PR or Update PR takes its place |
 | any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
 | `wait` | nothing: the reason says what it waits for | a phase or fix (a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |

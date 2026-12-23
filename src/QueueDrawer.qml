@@ -820,9 +820,20 @@ Rectangle {
                         visible: !!integrationCol.nx && !!integrationCol.nx.label && !confirming
                         enabled: !drawer.v.prBusy(integrationCol.unit)
                                  && (unsure || (!!integrationCol.nx && !!integrationCol.nx.enabled))
-                        text: drawer.v.prLabel(integrationCol.unit, integrationCol.nx ? integrationCol.nx.label : "")
+                        text: drawer.v.prLabel(integrationCol.unit, integrationCol.nx ? integrationCol.nx.label : "",
+                                               integrationCol.nx ? integrationCol.nx.action : "")
                         primary: !!integrationCol.nx && integrationCol.nx.action !== "view_pr"
                         onClicked: drawer.v.runNext(integrationCol.unit, integrationCol.nx)
+                    }
+                    QueueButton {
+                        objectName: "queueDrawerAlso"
+                        qv: drawer.v
+                        readonly property var also: (integrationCol.nx || {}).also || null
+                        visible: !!also
+                        enabled: !drawer.v.prBusy(integrationCol.unit) && !!also && !!also.enabled
+                        text: !also ? "" : drawer.v.prPhase(integrationCol.unit) === "rerunning"
+                              ? drawer.v.prLabel(integrationCol.unit, also.label, also.action) : also.label
+                        onClicked: drawer.v.runNext(integrationCol.unit, also)
                     }
                     QueueButton {
                         objectName: "queueDrawerPushAnyway"

@@ -5,6 +5,8 @@
 #include "queuenext.h"
 
 #include <QJsonArray>
+#include <QList>
+#include <QSet>
 #include <QStringList>
 
 namespace queue {
@@ -25,6 +27,27 @@ QString whereText(const QString& in, bool hasPr) {
     if (in == QLatin1String("unknown")) return QStringLiteral("unknown");
     if (in == QLatin1String("not_accepted")) return QStringLiteral("not accepted yet");
     return in;
+}
+
+// What happened to checks GitHub cancelled or couldn't start, when none
+// failed: a headline, and what more there is to say.
+struct Stopped {
+    QString headline, note;
+};
+Stopped stoppedText(const QList<QJsonObject>& stopped) {
+    QSet<QString> systems;
+    QStringList others;
+    for (const QJsonObject& c : stopped) {
+        if (str(c, "stopped") == QLatin1String("no_runner")) systems.insert(str(c, "runner"));
+        else others << str(c, "name");
+    }
+    if (systems.isEmpty())
+        return {QStringLiteral("CI was cancelled · %1").arg(others.value(0)) +
+                    (others.size() > 1 ? QStringLiteral(" +%1").arg(others.size() - 1) : QString()), {}};
+    const QString system = systems.size() == 1 ? *systems.cbegin() : QString();
+    return {system.isEmpty() ? QStringLiteral("GitHub couldn't find a runner") : QStringLiteral("GitHub couldn't find a %1 runner").arg(system),
+            others.isEmpty() ? QStringLiteral("Your tests never started. Nothing is wrong with the code.")
+                             : QStringLiteral("Also cancelled: %1").arg(others.join(QStringLiteral(", ")))};
 }
 
 }  // namespace
@@ -77,7 +100,8 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     auto accepted = [&](int n) { return n == 1 ? QStringLiteral("1 accepted item") : QStringLiteral("%1 accepted items").arg(n); };
 
     QString headline, tone, action, label, note;
-    bool enabled = false;
+    bool enabled = false, ciFailed = false;
+    QString rerunProblem;  // why GitHub refused to re-run a check
     if (status == QLatin1String("in_progress")) {
         headline = QStringLiteral("In progress");
         tone = QStringLiteral("sub");
@@ -188,17 +212,34 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
             action = QStringLiteral("start_fix");
             label = QStringLiteral("Fix with an agent");
         } else if (ciState == QLatin1String("fail")) {
+            // Those GitHub stopped say nothing of the code: one that failed comes first.
             QStringList failed;
-            for (const QJsonValue& c : ci.value(QStringLiteral("checks")).toArray())
-                if (str(c.toObject(), "state") == QLatin1String("fail")) failed << str(c.toObject(), "name");
-            headline = QStringLiteral("CI failed · %1").arg(failed.value(0));
-            if (failed.size() > 1) headline += QStringLiteral(" +%1").arg(failed.size() - 1);
+            QList<QJsonObject> stopped;
+            for (const QJsonValue& x : ci.value(QStringLiteral("checks")).toArray()) {
+                const QJsonObject c = x.toObject();
+                if (str(c, "state") != QLatin1String("fail")) continue;
+                if (str(c, "stopped").isEmpty()) failed << str(c, "name");
+                else stopped << c;
+                if (rerunProblem.isEmpty() && !str(c, "rerun_error").isEmpty())
+                    rerunProblem = QStringLiteral("Re-run CI failed: %1").arg(str(c, "rerun_error"));
+            }
             tone = QStringLiteral("blocked");
-            action = QStringLiteral("start_fix");
-            label = QStringLiteral("Fix with an agent");
             enabled = gh;
-            if (github == QLatin1String("BEHIND") && !into.isEmpty())
-                note = QStringLiteral("%1 moved since this run — update the PR branch first if %1 already fixed this.").arg(into);
+            if (failed.isEmpty() && !stopped.isEmpty()) {
+                const Stopped s = stoppedText(stopped);
+                headline = s.headline;
+                note = s.note;
+                action = QStringLiteral("rerun_ci");
+                label = QStringLiteral("Re-run CI");
+            } else {
+                ciFailed = true;
+                headline = QStringLiteral("CI failed · %1").arg(failed.value(0));
+                if (failed.size() > 1) headline += QStringLiteral(" +%1").arg(failed.size() - 1);
+                action = QStringLiteral("start_fix");
+                label = QStringLiteral("Fix with an agent");
+                if (github == QLatin1String("BEHIND") && !into.isEmpty())
+                    note = QStringLiteral("%1 moved since this run — update the PR branch first if %1 already fixed this.").arg(into);
+            }
         } else if (ciState == QLatin1String("pending")) {
             headline = QStringLiteral("CI running");
             tone = QStringLiteral("run");
@@ -228,8 +269,10 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     }
     // A conflict needs no gh to be fixed; a failed check does.
     if ((action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
-         action == QLatin1String("preview_push") || (action == QLatin1String("start_fix") && !enabled)) && !gh)
-        note = QStringLiteral("%1 needs the GitHub CLI (gh) on cortlandd's PATH").arg(label);
+         action == QLatin1String("preview_push") || action == QLatin1String("rerun_ci") ||
+         (action == QLatin1String("start_fix") && !enabled)) && !gh)
+        note = (action == QLatin1String("rerun_ci") && !note.isEmpty() ? note + QLatin1Char(' ') : QString()) +
+               QStringLiteral("%1 needs the GitHub CLI (gh) on cortlandd's PATH").arg(label);
     // cortlandd is publishing it now (any window's click): nothing to click
     // until it ends. A failure nobody was told of stays until the next try.
     if (v.value(QStringLiteral("publishing")).toBool()) {
@@ -239,6 +282,18 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
         note = QStringLiteral("Cortland is pushing the branch and asking GitHub. This shows the PR when it's done");
     } else if (enabled && action != QLatin1String("view_pr") && !str(v, "publish_error").isEmpty()) {
         out[QStringLiteral("problem")] = QStringLiteral("The last try failed: %1").arg(str(v, "publish_error"));
+    }
+    if (action == QLatin1String("rerun_ci")) {
+        if (rerunProblem.isEmpty()) out.remove(QStringLiteral("problem"));
+        else out[QStringLiteral("problem")] = rerunProblem;
+    }
+    // A check that failed may only be flaky: you choose, and the fix comes first.
+    if (ciFailed && action == QLatin1String("start_fix")) {
+        QJsonObject also{{QStringLiteral("action"), QStringLiteral("rerun_ci")},
+                         {QStringLiteral("label"), QStringLiteral("Re-run CI")},
+                         {QStringLiteral("enabled"), gh}};
+        if (!rerunProblem.isEmpty()) also[QStringLiteral("problem")] = rerunProblem;
+        out[QStringLiteral("also")] = also;
     }
     // What the update must still find when it runs.
     if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
@@ -330,6 +385,10 @@ QString integrationText(const QJsonObject& v, bool gh) {
     QString nextText;
     if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") || action == QLatin1String("preview_push"))
         nextText = QStringLiteral("%1, from its card in the Queue panel (cortland-ctl doesn't publish)").arg(str(n, "label"));
+    else if (action == QLatin1String("rerun_ci"))
+        nextText = QStringLiteral("Re-run CI, from its card in the Queue panel (cortland-ctl doesn't re-run it)");
+    else if (action == QLatin1String("start_fix") && n.contains(QStringLiteral("also")))
+        nextText = QStringLiteral("Fix with an agent or Re-run CI, from its card in the Queue panel (nothing is pushed)");
     else if (action == QLatin1String("start_fix"))
         nextText = QStringLiteral("Fix with an agent, from its card in the Queue panel (nothing is pushed)");
     else if (action == QLatin1String("go_to_agent"))
@@ -353,6 +412,7 @@ QString integrationText(const QJsonObject& v, bool gh) {
     line(QStringLiteral("Next"), nextText);
     line(QString(), str(n, "note"));
     line(QString(), str(n, "problem"));
+    line(QString(), str(n.value(QStringLiteral("also")).toObject(), "problem"));
     const QJsonObject ev = v.value(QStringLiteral("evidence")).toObject();
     if (!ev.isEmpty()) {
         QString e = str(ev, "state");

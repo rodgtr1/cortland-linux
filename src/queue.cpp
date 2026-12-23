@@ -3427,6 +3427,7 @@ RemotePr remotePrFromJson(const QByteArray& json, qint64 at) {
 QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
     struct Check {
         QString name, state, summary, url, started;
+        bool stopped = false;  // cancelled, or never started (queuererun.h)
     };
     QList<Check> checks;
     QHash<QString, qsizetype> at;  // workflow + name → its place in `checks`
@@ -3448,6 +3449,8 @@ QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
             c.state = QStringLiteral("pending");
             const QString s = str("status").toUpper();
             c.summary = s == QLatin1String("IN_PROGRESS") ? QStringLiteral("running") : QStringLiteral("waiting");
+            // Re-run and still queued, it has no start yet: newer than any that has.
+            if (!ended && (c.started.isEmpty() || c.started.startsWith(QLatin1String("0001-")))) c.started = QStringLiteral("9999");
         } else if (end == QLatin1String("SUCCESS") || end == QLatin1String("NEUTRAL")) {
             c.state = QStringLiteral("pass");
             c.summary = QStringLiteral("passed");
@@ -3455,6 +3458,7 @@ QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
             c.state = c.summary = QStringLiteral("skipped");
         } else {
             c.state = QStringLiteral("fail");
+            c.stopped = !status && (end == QLatin1String("CANCELLED") || end == QLatin1String("STARTUP_FAILURE"));
             c.summary = end == QLatin1String("TIMED_OUT")         ? QStringLiteral("timed out")
                         : end == QLatin1String("CANCELLED")       ? QStringLiteral("cancelled")
                         : end == QLatin1String("ACTION_REQUIRED") ? QStringLiteral("needs an action on GitHub")
@@ -3472,13 +3476,15 @@ QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
     QJsonArray out;
     QSet<QString> seen;
     for (const char* want : {"fail", "pending", "pass", "skipped"})
-        for (const Check& c : std::as_const(checks)) {
-            if (c.state != QLatin1String(want)) continue;
-            seen.insert(c.state);
-            QJsonObject o{{QStringLiteral("name"), c.name}, {QStringLiteral("state"), c.state}, {QStringLiteral("summary"), c.summary}};
-            if (!c.url.isEmpty()) o[QStringLiteral("url")] = c.url;
-            out << o;
-        }
+        for (const bool stopped : {false, true})
+            for (const Check& c : std::as_const(checks)) {
+                if (c.state != QLatin1String(want) || c.stopped != stopped) continue;
+                seen.insert(c.state);
+                QJsonObject o{{QStringLiteral("name"), c.name}, {QStringLiteral("state"), c.state}, {QStringLiteral("summary"), c.summary}};
+                if (!c.url.isEmpty()) o[QStringLiteral("url")] = c.url;
+                if (c.stopped) o[QStringLiteral("stopped")] = QStringLiteral("cancelled");
+                out << o;
+            }
     *state = out.isEmpty()                              ? QStringLiteral("none")
              : seen.contains(QStringLiteral("fail"))    ? QStringLiteral("fail")
              : seen.contains(QStringLiteral("pending")) ? QStringLiteral("pending")

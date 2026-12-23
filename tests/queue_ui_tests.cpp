@@ -6,6 +6,7 @@
 #include "markdowntext.h"
 #include "queue.h"
 #include "queuecandidate.h"
+#include "queuererun.h"
 #include "queuemodel.h"
 #include "theme.h"
 
@@ -1072,6 +1073,147 @@ private slots:
         p.daemon.integ["sone1"] = {{"status", "merged"}, {"next_action", "none"}};
         refresh();
         QVERIFY(!p.find("queueNeedsCard:sone1"));
+    }
+
+    // Checks GitHub stopped: what that means and Re-run CI, which asks once a
+    // click; beside Fix with an agent for one that failed. Why GitHub refused
+    // stays, on the card and in the drawer.
+    void stoppedChecksAreReRun_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1300;
+        QTest::newRow("sidebar") << 360;
+    }
+    void stoppedChecksAreReRun() {
+        QFETCH(int, width);
+        const QString url = "https://github.com/o/r/actions/runs/7/job/%1", why = "This workflow run cannot be retried";
+        auto check = [&](const char* name, const char* conclusion, int id) {
+            return QJsonObject{{"__typename", "CheckRun"}, {"name", name}, {"status", "COMPLETED"}, {"conclusion", conclusion}, {"detailsUrl", url.arg(id)}};
+        };
+        Panel p;
+        auto set = [&](const QJsonArray& rollup, const QHash<QString, queue::Rerun>& reruns = {}) {
+            queue::RemotePr pr;
+            pr.checkList = queue::withStopReasons(queue::prChecksFrom(rollup, &pr.checks), {{url.arg(1), {true, "Linux"}}});
+            pr = queue::withReruns(pr, reruns);
+            QJsonObject v = published(), o = v["pr"].toObject();
+            for (const auto& [k, x] : {std::pair("head", "f00dfeed"), std::pair("base", "main"), std::pair("branch", "queue/qone1")}) o[k] = x;
+            o["ci"] = QJsonObject{{"state", pr.checks}, {"checks", pr.checkList}};
+            v["pr"] = o;
+            v["reason"] = "PR #9 has f00dfee, everything accepted";
+            p.daemon.integ["sone1"] = v;
+        };
+        auto refresh = [&] {
+            const int lists = p.daemon.listsShown;
+            p.daemon.changed();
+            QTRY_VERIFY(p.daemon.listsShown > lists);
+            p.settle();
+        };
+        const QString headline = "queueNextHeadline:sone1", note = "queueNextNote:sone1", button = "queueStackPr:sone1",
+                      also = "queueStackAlso:sone1", problem = "queueStackPrProblem:sone1", rerun = "Re-run CI";
+        p.daemon.ready["sone1"] = {{"phases", QJsonArray{QJsonObject{{"id", "qone1"}, {"label", "1 · tokens"}, {"accepted_by", "you"}}}}};
+        auto shot = [&](const char* name) { p.shot(QString("rerun-%1-%2").arg(name).arg(width)); };
+
+        const QJsonArray unstarted{check("linux", "CANCELLED", 1)};
+        set(unstarted);
+        p.open(width);
+        QCOMPARE(p.text(headline), QString("GitHub couldn't find a Linux runner"));
+        QCOMPARE(p.text(note), QString("Your tests never started. Nothing is wrong with the code."));
+        QVERIFY(!p.find(note)->property("truncated").toBool());
+        QCOMPARE(p.text(button), rerun);
+        QVERIFY(p.find(button)->property("primary").toBool() && !p.shown(also));
+        shot("no-runner");
+        p.tap(button);
+        p.tap(button);
+        QTRY_COMPARE(p.daemon.count("queue_rerun_ci", "sone1"), 1);
+        QCOMPARE(p.text(button), QString("Re-running CI…"));
+        QVERIFY(!p.enabled(button));
+        // Refused: said at once, and still once cortlandd's own record says it.
+        p.daemon.fail(0, "Re-run CI failed: " + why);
+        QTRY_COMPARE(p.text(problem), "Re-run CI failed: " + why);
+        set(unstarted, {{url.arg(1), {1, why}}});
+        refresh();
+        QCOMPARE(p.text(problem), "Re-run CI failed: " + why);
+        QCOMPARE(p.text(button), rerun);
+        shot("refused");
+        p.tap(button);
+        QTRY_COMPARE(p.daemon.count("queue_rerun_ci"), 2);
+        QVERIFY(!p.shown(problem));
+        p.daemon.ok(1, {{"unit", "sone1"}, {"ci", "pending"}, {"runs", QJsonArray{"7"}}});
+        QTRY_COMPARE(p.notice(), QString("GitHub is running the checks again."));
+        set(unstarted, {{url.arg(1), {1, {}}}});
+        refresh();
+        QCOMPARE(p.text(headline), QString("CI running"));
+        QVERIFY(!p.shown(problem) && !p.shown(note) && p.text(button) == "View PR");
+
+        set({check("app", "CANCELLED", 2), check("docs", "CANCELLED", 3)});
+        refresh();
+        QCOMPARE(p.text(headline), QString("CI was cancelled · app +1"));
+        QVERIFY(!p.shown(note));
+        shot("cancelled");
+
+        // One that failed: the fix is the filled button, the re-run beside it.
+        const QJsonArray failed{check("linux", "CANCELLED", 1), check("lint", "FAILURE", 4)};
+        set(failed);
+        refresh();
+        QCOMPARE(p.text(headline), QString("CI failed · lint"));
+        QCOMPARE(p.text(button), kFix);
+        QCOMPARE(p.text(also), rerun);
+        QVERIFY(p.find(button)->property("primary").toBool() && !p.find(also)->property("primary").toBool());
+        const QPoint a = p.at(button), b = p.at(also);
+        QVERIFY(b.y() > a.y() || b.x() > a.x());
+        QVERIFY(p.find(also)->mapToScene(QPointF(p.find(also)->width(), 0)).x() <= width);
+        shot("failed");
+        p.tap(also);
+        QTRY_COMPARE(p.daemon.count("queue_rerun_ci"), 3);
+        QCOMPARE(p.text(also), QString("Re-running CI…"));
+        QCOMPARE(p.text(button), kFix);
+        QVERIFY(!p.enabled(button) && !p.enabled(also));
+        p.daemon.fail(2, "Re-run CI failed: " + why);
+        set(failed, {{url.arg(4), {1, why}}});
+        refresh();
+        QTRY_COMPARE(p.text(problem), "Re-run CI failed: " + why);
+        shot("failed-refused");
+        QCOMPARE(p.daemon.count("queue_start_fix"), 0);
+
+        // The drawer says and offers the same, with why for each check.
+        p.view->setProperty("selected", "qlos1");
+        QTRY_VERIFY(p.view->property("drawerOpen").toBool());
+        p.settle();
+        QJsonObject shown = p.daemon.integ["sone1"];
+        shown["unit"] = "sone1";
+        shown["accepted"] = QJsonObject{{"commit", "f00dfeed"}};
+        p.view->setProperty("detail", QVariantMap{{"id", "qlos1"}, {"integration", shown.toVariantMap()}});
+        QTRY_VERIFY(p.shown("queueDrawerIntegration"));
+        QTest::qWait(350);
+        QQuickItem* drawer = p.find("queueDrawer");
+        QCOMPARE(p.find(headline, drawer)->property("text").toString(), QString("CI failed · lint"));
+        QCOMPARE(p.find("queueCiCheck:0", drawer)->property("text").toString(), QString("• lint: failed"));
+        QCOMPARE(p.find("queueCiCheck:1", drawer)->property("text").toString(), QString("• linux: no Linux runner found"));
+        QCOMPARE(p.text("queueDrawerNext"), kFix);
+        QCOMPARE(p.text("queueDrawerAlso"), rerun);
+        QCOMPARE(p.text("queueDrawerPrProblem"), "Re-run CI failed: " + why);
+        shot("drawer");
+        p.tap("queueDrawerAlso");
+        QTRY_COMPARE(p.daemon.count("queue_rerun_ci", "sone1"), 4);
+        p.daemon.ok(3, {{"unit", "sone1"}, {"ci", "pass"}, {"runs", QJsonArray{}}});
+        QTRY_COMPARE(p.notice(), QString("Nothing was re-run: all checks passed by now."));
+        QMetaObject::invokeMethod(p.view, "closeDrawer");
+        QTest::qWait(350);
+
+        // Its agent's tab is open: that alone.
+        p.daemon.integ["sone1"]["fix_pane"] = "p1";
+        refresh();
+        QCOMPARE(p.text(button), QString("Go to agent"));
+        QVERIFY(!p.shown(also) && !p.shown(problem));
+
+        // No gh: it can't be clicked, and the note says why, whole.
+        p.daemon.gh = false;
+        set(unstarted);
+        p.model()->refresh();
+        refresh();
+        QTRY_VERIFY(p.shown(button) && !p.enabled(button));
+        QVERIFY2(p.text(note).endsWith("Re-run CI needs the GitHub CLI (gh) on cortlandd's PATH"), qPrintable(p.text(note)));
+        QVERIFY(!p.find(note)->property("truncated").toBool());
+        shot("no-gh");
     }
 
     // Ready for a PR and merging cleanly, with all of its target in it: the

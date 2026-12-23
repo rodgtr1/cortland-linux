@@ -1486,12 +1486,33 @@ struct FakeGitHub {
                               "    [ -e \"$f\" ] || f=$(grep -l \"\\\"$3\\\"\" \"$d\"/pr*.json | head -n1)\n"
                               "    [ -n \"$f\" ] && cat \"$f\" || { echo 'no pull requests found' >&2; exit 1; };;\n"
                               "  'run view') cat \"$d/job.log\" 2>/dev/null || exit 1;;\n"
+                              // A recorded answer, by its path; a run is re-run unless there's a refusal for it.
+                              "  'api --hostname') cat \"$d/$(echo \"$4\" | tr / _)\" 2>/dev/null || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; };;\n"
+                              "  'run rerun') [ -e \"$d/refusal-$3\" ] || exit 0; cat \"$d/refusal-$3\" >&2; exit 1;;\n"
                               "  *) exit 1;;\nesac\n");
     }
     static QJsonObject check(const QString& name, const QString& conclusion) {
         return {{"__typename", "CheckRun"}, {"name", name}, {"workflowName", "ci"}, {"conclusion", conclusion},
                 {"status", conclusion.isEmpty() ? "IN_PROGRESS" : "COMPLETED"},
                 {"detailsUrl", "https://github.com/o/r/actions/runs/5/job/77"}};
+    }
+    // One of a run's jobs; with no conclusion, queued.
+    static QJsonObject job(const QString& name, const QString& conclusion, int run, int id, const QString& started = "2026-12-21T10:00:00Z") {
+        QJsonObject c = check(name, conclusion);
+        if (conclusion.isEmpty()) c["status"] = "QUEUED";
+        c["startedAt"] = started;
+        c["detailsUrl"] = QString("https://github.com/o/r/actions/runs/%1/job/%2").arg(run).arg(id);
+        return c;
+    }
+    // Why job 42 was stopped: GitHub had no Mac for it.
+    void noMacFor42(bool annotations = true) {
+        m.rig.write("bin/repos_o_r_actions_jobs_42", R"({"id":42,"conclusion":"cancelled","steps":[],"labels":["macos-26"]})");
+        if (annotations)
+            m.rig.write("bin/repos_o_r_check-runs_42_annotations",
+                        R"([{"message":"The job was not acquired by Runner of type hosted even after multiple attempts"}])");
+    }
+    QStringList calls(const QString& what) {
+        return QString::fromUtf8(m.rig.read("bin/gh.log")).split('\n').filter(QRegularExpression("^" + what));
     }
     void say(int n, const QString& state, const QString& branch, const QString& head, const QJsonArray& checks,
              const QString& mergeCommit = {}) {
@@ -13090,6 +13111,154 @@ private slots:
         QVERIFY(!r.view().contains("fix_pane"));
         QCOMPARE(prNext(m, "ssixt")["action"].toString(), QString("start_fix"));
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // ---- Re-run CI (docs/queue.md, "A check GitHub stopped") ----
+
+    // No runner for its job: said once GitHub was asked why, once, and re-run
+    // only when you ask. Until GitHub shows the new job, it counts as running.
+    void queueNoRunnerIsSaidAndReRunOnlyWhenAsked() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        r.gh->noMacFor42();
+        r.gh->say(7, "OPEN", r.branch, m.a, {FakeGitHub::job("test", "CANCELLED", 5, 42)});
+        for (int i = 0; i < 3; ++i) {
+            const QJsonObject n = queue::nextStep(r.view("ssixt", true));
+            QCOMPARE(n["headline"].toString(), QString("GitHub couldn't find a macOS runner"));
+            QCOMPARE(n["action"].toString(), QString("rerun_ci"));
+        }
+        QCOMPARE(r.gh->calls("api").size(), 2);  // the job and its annotations, once
+        QVERIFY(r.gh->calls("run").isEmpty());
+        if (QFileInfo(QCoreApplication::applicationDirPath() + "/../tools/cortland-ctl").isExecutable()) {
+            const QString text = m.ctl({"queue", "integration", "ssixt"});
+            QVERIFY2(text.contains("Your tests never started. Nothing is wrong with the code.") && text.contains("cortland-ctl doesn't re-run it"),
+                     qPrintable(text));
+        }
+        // None failed, so there's nothing for an agent to fix.
+        QCOMPARE(r.startFix()["error"].toString(),
+                 QString("Nothing was started: GitHub cancelled PR #7's checks, and none of them failed. Re-run CI instead"));
+        QVERIFY(r.item().fixStarted.isEmpty());
+
+        const QJsonObject done = r.ask("queue_rerun_ci", "ssixt");
+        QCOMPARE(done["result"].toObject(), (QJsonObject{{"unit", "ssixt"}, {"ci", "pending"}, {"runs", QJsonArray{"5"}}}));
+        QCOMPARE(r.gh->calls("run"), QStringList{"run rerun 5 --failed -R github.com/o/r"});
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("CI running"));
+        // Asked again meanwhile, it isn't re-run twice.
+        const QJsonObject again = r.ask("queue_rerun_ci", "ssixt");
+        QCOMPARE(again["result"].toObject(), (QJsonObject{{"unit", "ssixt"}, {"ci", "pending"}, {"runs", QJsonArray{}}}));
+        QCOMPARE(r.gh->calls("run").size(), 1);
+
+        r.gh->say(7, "OPEN", r.branch, m.a, {FakeGitHub::job("test", "CANCELLED", 5, 42),
+                                             FakeGitHub::job("test", "SUCCESS", 5, 43, "2026-12-21T11:00:00Z")});
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("All checks passed · Ready to merge"));
+        QCOMPARE(r.ask("queue_rerun_ci", "ssixt")["result"]["ci"].toString(), QString("pass"));
+        QCOMPARE(r.gh->calls("run").size(), 1);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // A check that failed, beside one stopped in the same run, and one of
+    // another run that GitHub won't re-run: each run asked for once, and the
+    // refusal stays on the card. An agent is told only of those that failed.
+    void queueFailedCheckIsReRunAndTheCardSaysWhatCameOfIt() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        r.gh->noMacFor42(false);  // why can't be read
+        const QJsonObject mac = FakeGitHub::job("mac", "CANCELLED", 5, 42);
+        r.gh->say(7, "OPEN", r.branch, m.a, {mac});
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("CI was cancelled · mac"));
+        r.gh->say(7, "OPEN", r.branch, m.a, {mac, FakeGitHub::job("lint", "FAILURE", 5, 41), FakeGitHub::job("docs", "FAILURE", 6, 51)});
+        m.rig.write("bin/refusal-6", "failed to rerun: run 6 cannot be rerun; This workflow run cannot be retried\n");
+        QJsonObject n = queue::nextStep(r.view("ssixt", true));
+        QCOMPARE(n["headline"].toString(), QString("CI failed · lint +1"));
+        QCOMPARE(n.value("also")["action"].toString(), QString("rerun_ci"));
+        QVERIFY(r.gh->calls("run").isEmpty());
+
+        const QString why = "Re-run CI failed: This workflow run cannot be retried";
+        QCOMPARE(r.ask("queue_rerun_ci", "ssixt")["error"].toString(), why);
+        QStringList asked = r.gh->calls("run");
+        asked.sort();
+        QCOMPARE(asked, (QStringList{"run rerun 5 --failed -R github.com/o/r", "run rerun 6 --failed -R github.com/o/r"}));
+        n = queue::nextStep(r.view("ssixt", true));
+        QCOMPARE(n["headline"].toString(), QString("CI failed · docs"));
+        QCOMPARE(n.value("also")["problem"].toString(), why);
+
+        // Only the refused one is asked for again, and GitHub agrees now.
+        m.rig.remove("bin/refusal-6");
+        QCOMPARE(r.ask("queue_rerun_ci", "ssixt")["result"]["runs"].toArray(), QJsonArray{"6"});
+        QCOMPARE(r.gh->calls("run rerun").size(), 3);
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("CI running"));
+
+        r.gh->say(7, "OPEN", r.branch, m.a, {FakeGitHub::job("mac", "CANCELLED", 9, 61), FakeGitHub::job("lint", "FAILURE", 9, 62)});
+        const QJsonObject fix = r.startFix()["result"].toObject();
+        QCOMPARE(fix["failed_checks"].toArray(), QJsonArray{"lint"});
+        QVERIFY2(!fix["brief"].toString().contains("mac"), qPrintable(fix["brief"].toString()));
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // Just after a re-run it's asked about as often as with checks running.
+    void queueReRunPrIsLookedUpAgainSoon() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        m.rig.daemon->setPrPaceForTest(0.02);  // a minute: about 1 s; five: 6
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("CI failed · build"));
+        QVERIFY(r.ask("queue_rerun_ci", "ssixt")["ok"].toBool());
+        const int was = r.gh->asked(7);
+        QTRY_VERIFY_WITH_TIMEOUT(r.gh->asked(7) >= was + 3, 5000);
+        QCOMPARE(r.gh->calls("run rerun").size(), 1);
+    }
+
+    void queueReRunRefusesWithWhy() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        auto refused = [&](const QString& why, const QString& id = "ssixt") {
+            const QString error = r.ask("queue_rerun_ci", id)["error"].toString();
+            if (error != "Nothing was re-run: " + why) qWarning("%s", qPrintable(error));
+            return error == "Nothing was re-run: " + why;
+        };
+        QVERIFY(refused("ssixt has no pull request"));
+        QVERIFY(r.ask("queue_rerun_ci", "nope")["error"].toString().contains("needs a stack id"));
+        QVERIFY(r.openPr());
+        m.rig.write("bin/down", "");
+        QVERIFY(r.ask("queue_rerun_ci", "ssixt")["error"].toString().startsWith("Nothing was re-run: couldn't ask GitHub about PR #7: "));
+        m.rig.remove("bin/down");
+        r.gh->say(7, "CLOSED", r.branch, m.a, {FakeGitHub::check("build", "FAILURE")});
+        QVERIFY(refused("PR #7 is closed, not open"));
+        r.gh->say(7, "OPEN", r.branch, QString(40, 'b'), {FakeGitHub::check("build", "FAILURE")});
+        QVERIFY(refused("PR #7 isn't at the accepted " + m.a.left(7)));
+        // Checks another service ran, and another repository's.
+        for (const char* url : {"https://ci.example.com/7", "https://github.com/x/y/actions/runs/5/job/42"})
+            for (const char* conclusion : {"FAILURE", "CANCELLED"}) {
+                QJsonObject c = FakeGitHub::check("build", conclusion);
+                c["detailsUrl"] = url;
+                r.gh->say(7, "OPEN", r.branch, m.a, {c});
+                QVERIFY(refused(QString("GitHub Actions didn't run these checks. Re-run them where they ran") +
+                                (conclusion == QString("FAILURE") ? ", or choose Fix with an agent" : "")));
+            }
+        // Two at once: the second is told so.
+        r.gh->say(7, "OPEN", r.branch, m.a, {FakeGitHub::check("build", "FAILURE")});
+        m.rig.write("bin/slow", "");
+        const QByteArray gh = m.rig.read("bin/gh");
+        m.rig.write("bin/gh", QByteArray(gh).replace("case \"$1 $2\" in\n", "while [ -e \"$d/slow\" ]; do sleep 0.05; done\ncase \"$1 $2\" in\n"));
+        auto go = qScopeGuard([&] { m.rig.remove("bin/slow"); });
+        QLocalSocket one;
+        one.connectToServer(m.rig.ctrl);
+        QVERIFY(one.waitForConnected(5000));
+        one.write(QJsonDocument(QJsonObject{{"action", "queue_rerun_ci"}, {"id", "ssixt"}, {"cwd", m.root}}).toJson(QJsonDocument::Compact) + "\n");
+        QVERIFY(one.waitForBytesWritten(5000));
+        const qsizetype asked = r.gh->calls("pr view").size();
+        QTRY_VERIFY_WITH_TIMEOUT(r.gh->calls("pr view").size() > asked, 10000);  // at work, held by gh
+        QVERIFY(refused("ssixt's CI is being re-run already"));
+        QVERIFY(r.gh->calls("run").isEmpty() && r.gh->calls("api").isEmpty());
+        m.rig.remove("bin/slow");
+        QTRY_VERIFY_WITH_TIMEOUT(one.canReadLine(), 20000);
+        QCOMPARE(QJsonDocument::fromJson(one.readLine())["result"]["runs"].toArray(), QJsonArray{"5"});
     }
 
     // A window from before Fix with an agent is told what replaced its

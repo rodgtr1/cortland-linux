@@ -6,6 +6,7 @@
 
 #include "gitservice.h"
 #include "queue.h"
+#include "queuererun.h"
 #include "taskboard.h"
 
 #include <QFutureWatcher>
@@ -219,6 +220,12 @@ struct IntegrationCache {
     // seen to have merged, by root: whatever was known before that of origin
     // and the other open PRs is asked again.
     QHash<QString, qint64> prMergedAt;
+    // Checks GitHub stopped (daemonqueue_rerun.cpp): why, by the check's URL,
+    // each job asked about once. Its own lock is held while one is asked.
+    QMutex stopReasonMutex;
+    QHash<QString, queue::StopReason> stopReasons;
+    // What came of Re-run CI: prKey → each job, by its check's URL.
+    QHash<QString, QHash<QString, queue::Rerun>> reruns;
     double prPace = 1;  // of every wait between two lookups (tests: less, or 0: no rounds)
 };
 // A PR's key in IntegrationCache::prs and inFlight.
@@ -293,8 +300,22 @@ struct FoundChecks {
     QJsonArray failed;
 };
 FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, IntegrationCache& cache);
-// The failing checks of `pr`, the first few with the end of their log.
+// The checks of `pr` that ran and failed, the first few with the end of their log.
 QJsonArray failedChecks(const QString& root, const queue::RemotePr& pr);
+
+// ---- Re-run CI (daemonqueue_rerun.cpp; docs/queue.md, "A check GitHub stopped") ----
+
+// The GitHub Actions job a check's URL names, when it's in `pr`'s repository.
+struct ActionsJob {
+    QString host, repo, run, id;
+};
+std::optional<ActionsJob> actionsJob(const QJsonValue& check, const queue::RemotePr& pr);
+// Off the event loop: `pr`'s checks with why GitHub stopped the ones it did.
+// Each job is asked about once, whatever came of it; after 20 seconds the
+// rest wait for the next lookup.
+QJsonArray checksWithReasons(const QString& root, const queue::RemotePr& pr, IntegrationCache& cache);
+// The PR kept under `key` (prKey), with what came of Re-run CI.
+queue::RemotePr knownPr(const QString& key, IntegrationCache& cache);
 // `f`'s fixTip and fixCommits: the unit's branch's tip and its commits on top
 // of the accepted one, when you started a fix there (by `f->contains`).
 void fixCommits(const QString& root, const queue::IntegrationUnit& u, const QList<queue::Item>& items, const Refs& refs,

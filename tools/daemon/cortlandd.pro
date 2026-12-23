@@ -72,6 +72,7 @@ SOURCES += \
     daemonqueue_read.cpp \
     daemonqueue_followup.cpp \
     daemonqueue_fix.cpp \
+    daemonqueue_rerun.cpp \
     daemonchecks.cpp \
     daemongate.cpp \
     daemonbaseline.cpp \
@@ -106,6 +107,7 @@ SOURCES += \
     ../../src/queueoverlap.cpp \
     ../../src/queuefollowup.cpp \
     ../../src/queuecandidate.cpp \
+    ../../src/queuererun.cpp \
     ../../src/queueexplain.cpp \
     ../../src/textdiff.cpp \
     ../../src/turncoordinator.cpp \

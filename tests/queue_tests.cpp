@@ -13,6 +13,7 @@
 #include "queue.h"
 #include "queueaudit.h"
 #include "queuecandidate.h"
+#include "queuererun.h"
 #include "queuenext.h"
 #include "queueoverlap.h"
 #include "queuefollowup.h"
@@ -2454,6 +2455,161 @@ private slots:
         QCOMPARE(nextStep(ready)["label"].toString(), QString("Update PR"));
     }
 
+    // ---- Checks GitHub stopped, and Re-run CI (docs/queue.md, "A check GitHub stopped") ----
+
+private:
+    static constexpr const char* kNotAcquired =
+        R"([{"path":".github","annotation_level":"failure","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}])";
+    static constexpr const char* kNeverStarted = "Your tests never started. Nothing is wrong with the code.";
+    static QByteArray job(const QByteArray& labels, const QByteArray& steps = "[]") {
+        return R"({"id":42,"status":"completed","conclusion":"cancelled","steps":)" + steps + R"(,"labels":)" + labels + "}";
+    }
+    static QString jobUrl(int id) { return QString("https://github.com/o/r/actions/runs/7/job/%1").arg(id); }
+    // A check run; with no conclusion, one still queued.
+    static QJsonObject ran(const char* name, const char* conclusion, int id, const char* started = "2026-12-21T10:00:00Z") {
+        return {{"name", name}, {"workflowName", "CI"}, {"status", *conclusion ? "COMPLETED" : "QUEUED"},
+                {"conclusion", conclusion}, {"startedAt", started}, {"detailsUrl", jobUrl(id)}};
+    }
+    static RemotePr prOf(const QJsonArray& rollup, const QHash<QString, StopReason>& reasons = {}) {
+        RemotePr p;
+        p.ok = true;
+        p.state = "OPEN";
+        p.checkList = withStopReasons(prChecksFrom(rollup, &p.checks), reasons);
+        return p;
+    }
+    static QJsonObject viewOf(const RemotePr& p) {
+        const QString a(40, 'a');
+        QJsonObject v = fixView(a, 0), pr = v["pr"].toObject();
+        pr["head"] = a;
+        pr["ci"] = QJsonObject{{"state", p.checks}, {"checks", p.checkList}};
+        v["pr"] = pr;
+        return v;
+    }
+    static QJsonObject nextOf(const RemotePr& p, bool gh = true) { return nextStep(viewOf(p), gh); }
+
+private slots:
+    void noRunnerNamesTheSystemFromTheJobsLabels() {
+        for (const auto& [labels, system] : {std::pair(R"(["macos-26"])", "macOS"), std::pair(R"(["ubuntu-latest"])", "Linux"),
+                                             std::pair(R"(["windows-2025"])", "Windows"), std::pair(R"(["self-hosted","Linux","ARM64"])", "Linux"),
+                                             std::pair(R"(["big-box"])", ""), std::pair("[]", ""),
+                                             std::pair(R"(["macos-26","ubuntu-latest"])", "")}) {
+            const StopReason r = stopReason(job(labels), kNotAcquired);
+            QVERIFY2(r == (StopReason{true, system}), labels);
+            const RemotePr p = prOf({ran("test", "CANCELLED", 42)}, {{jobUrl(42), r}});
+            const QString named = *system ? QString(system) + " " : QString();
+            QCOMPARE(p.checks, QString("fail"));
+            QCOMPARE(p.checkList[0]["stopped"].toString(), QString("no_runner"));
+            QCOMPARE(p.checkList[0]["runner"].toString(), QString(system));
+            QCOMPARE(p.checkList[0]["summary"].toString(), "no " + named + "runner found");
+            const QJsonObject n = nextOf(p);
+            QCOMPARE(n["headline"].toString(), "GitHub couldn't find a " + named + "runner");
+            QCOMPARE(n["note"].toString(), QString(kNeverStarted));
+            QCOMPARE(n["action"].toString() + "/" + n["label"].toString(), QString("rerun_ci/Re-run CI"));
+            QVERIFY(n["enabled"].toBool() && !n.contains("also") && !n.contains("problem"));
+        }
+        // Two systems at once: no one name fits.
+        const QJsonObject two = nextOf(prOf({ran("mac", "CANCELLED", 1), ran("linux", "CANCELLED", 2)},
+                                            {{jobUrl(1), {true, "macOS"}}, {jobUrl(2), {true, "Linux"}}}));
+        QCOMPARE(two["headline"].toString(), QString("GitHub couldn't find a runner"));
+    }
+
+    void anyOtherStopIsJustCancelled() {
+        const QByteArray mac = R"(["macos-26"])";
+        for (const auto& [j, notes] : {std::pair(job(mac), QByteArray(R"([{"message":"The run was canceled by @someone."}])")),
+                                       std::pair(job(mac), QByteArray("[]")), std::pair(job(mac), QByteArray("Not Found")),
+                                       std::pair(QByteArray(), QByteArray(kNotAcquired)),
+                                       std::pair(job(mac, R"([{"name":"Set up job"}])"), QByteArray(kNotAcquired)),
+                                       std::pair(QByteArray(R"({"message":"Not Found"})"), QByteArray(kNotAcquired))}) {
+            const StopReason r = stopReason(j, notes);
+            QVERIFY2(r == StopReason(), notes.constData());
+            for (const char* conclusion : {"CANCELLED", "STARTUP_FAILURE"}) {
+                const RemotePr p = prOf({ran("test", conclusion, 42)}, {{jobUrl(42), r}});
+                QCOMPARE(p.checkList[0]["state"].toString(), QString("fail"));
+                QCOMPARE(p.checkList[0]["stopped"].toString(), QString("cancelled"));
+                const QJsonObject n = nextOf(p);
+                QCOMPARE(n["headline"].toString(), QString("CI was cancelled · test"));
+                QCOMPARE(n["action"].toString(), QString("rerun_ci"));
+                QVERIFY(!n.contains("note"));
+            }
+        }
+        QCOMPARE(nextOf(prOf({ran("a", "CANCELLED", 1), ran("b", "CANCELLED", 2)}))["headline"].toString(), QString("CI was cancelled · a +1"));
+        // One cancelled beside one with no runner isn't said to have never started.
+        const QJsonObject n = nextOf(prOf({ran("mac", "CANCELLED", 1), ran("linux", "CANCELLED", 2)}, {{jobUrl(1), {true, "macOS"}}}));
+        QCOMPARE(n["headline"].toString(), QString("GitHub couldn't find a macOS runner"));
+        QCOMPARE(n["note"].toString(), QString("Also cancelled: linux"));
+    }
+
+    // One that ran and failed comes first, and is all the headline counts.
+    void aFailedCheckOffersTheFixThenARerun() {
+        const RemotePr both = prOf({ran("mac", "CANCELLED", 1), ran("lint", "FAILURE", 2)}, {{jobUrl(1), {true, "macOS"}}});
+        QCOMPARE(both.checkList[0]["name"].toString(), QString("lint"));
+        QCOMPARE(nextOf(both)["headline"].toString(), QString("CI failed · lint"));
+        for (const char* conclusion : {"TIMED_OUT", "ACTION_REQUIRED", "FAILURE"}) {
+            const RemotePr p = prOf({ran("test", conclusion, 42)});
+            const QJsonObject n = nextOf(p);
+            QCOMPARE(n["action"].toString(), QString("start_fix"));
+            QCOMPARE(n["also"].toObject(), (QJsonObject{{"action", "rerun_ci"}, {"label", "Re-run CI"}, {"enabled", true}}));
+            QVERIFY(!nextOf(p, false).value("also")["enabled"].toBool(true));
+            QVERIFY(integrationText(viewOf(p)).contains("Next:      Fix with an agent or Re-run CI, from its card in the Queue panel"));
+        }
+        // Its agent open: that alone.
+        QJsonObject open = viewOf(both);
+        open["fix_pane"] = "p1";
+        QCOMPARE(nextStep(open)["action"].toString(), QString("go_to_agent"));
+        QVERIFY(!nextStep(open).contains("also"));
+        // Without gh, and why, after what it means.
+        const QJsonObject n = nextOf(prOf({ran("mac", "CANCELLED", 1)}, {{jobUrl(1), {true, "macOS"}}}), false);
+        QVERIFY(!n["enabled"].toBool(true));
+        QCOMPARE(n["note"].toString(), QString(kNeverStarted) + " Re-run CI needs the GitHub CLI (gh) on cortlandd's PATH");
+    }
+
+    void aCheckReRunCountsAsItIsNow() {
+        const QJsonObject old = ran("test", "CANCELLED", 42);
+        QCOMPARE(prOf({old, ran("test", "SUCCESS", 43, "2026-12-21T11:00:00Z")}).checks, QString("pass"));
+        // Queued again it has no start yet, in either order.
+        for (const char* started : {"", "0001-01-01T00:00:00Z"})
+            for (const bool first : {true, false}) {
+                const QJsonObject queued = ran("test", "", 43, started);
+                const RemotePr p = prOf(first ? QJsonArray{queued, old} : QJsonArray{old, queued});
+                QCOMPARE(p.checks, QString("pending"));
+                QCOMPARE(p.checkList.size(), 1);
+            }
+    }
+
+    void aRerunJobIsPendingAndARefusedOneSaysWhy() {
+        const QString why = "This workflow run cannot be retried";
+        const QHash<QString, Rerun> agreed{{jobUrl(42), {1, {}}}}, refused{{jobUrl(42), {1, why}}};
+        for (const char* conclusion : {"CANCELLED", "FAILURE"}) {
+            const bool stopped = conclusion == QString("CANCELLED");
+            const RemotePr p = prOf({ran("test", conclusion, 42), ran("lint", "SUCCESS", 1)}, {{jobUrl(42), {true, "macOS"}}});
+            const RemotePr waiting = withReruns(p, agreed);
+            QCOMPARE(waiting.checks, QString("pending"));
+            QCOMPARE(waiting.checkList[0].toObject(),
+                     (QJsonObject{{"name", "test"}, {"state", "pending"}, {"summary", "waiting"}, {"url", jobUrl(42)}}));
+            QCOMPARE(nextOf(waiting)["headline"].toString(), QString("CI running"));
+            const QJsonObject v = viewOf(withReruns(p, refused)), n = nextStep(v);
+            QCOMPARE(n["headline"].toString(), QString(stopped ? "GitHub couldn't find a macOS runner" : "CI failed · test"));
+            QCOMPARE((stopped ? n["problem"] : n["also"]["problem"]).toString(), "Re-run CI failed: " + why);
+            const QString text = integrationText(v);
+            QVERIFY2(text.contains("Re-run CI failed: " + why), qPrintable(text));
+            if (!stopped) continue;
+            for (const char* says : {"GitHub couldn't find a macOS runner\n", kNeverStarted, "- test: no macOS runner found",
+                                     "Next:      Re-run CI, from its card in the Queue panel (cortland-ctl doesn't re-run it)"})
+                QVERIFY2(text.contains(says), qPrintable(text));
+        }
+        // The job it was re-run as, stopped too, is said afresh; a pass stays one.
+        for (const QJsonObject& check : {ran("test", "CANCELLED", 43), ran("test", "SUCCESS", 42)}) {
+            const RemotePr p = prOf({check});
+            QCOMPARE(withReruns(p, agreed).checkList, p.checkList);
+        }
+        for (const char* text : {"failed to rerun: run 7 cannot be rerun; This workflow run cannot be retried\n",
+                                 "run 7 cannot be rerun; This workflow run cannot be retried",
+                                 "failed to rerun: HTTP 403: This workflow run cannot be retried (https://api.github.com/repos/o/r/actions/runs/7)\n",
+                                 "This workflow run cannot be retried"})
+            QCOMPARE(rerunRefusal(text), why);
+        QCOMPARE(rerunRefusal({}), QString("gh failed"));
+    }
+
     // What builds on a branch a fix is under way on waits for the fix.
     void fixUnderWayHoldsWhatComesNext() {
         const Item dep = fixedItem();
@@ -3690,7 +3846,7 @@ private slots:
                               "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
                               "queue_escalate", "queue_overrule", "queue_proposal_add", "queue_proposal_change",
                               "queue_proposal_discard", "queue_set_lead", "queue_lead_panes",
-                              "queue_start_fix", "queue_stack_pr", "queue_item_diff", "queue_evidence_read"})
+                              "queue_start_fix", "queue_rerun_ci", "queue_stack_pr", "queue_item_diff", "queue_evidence_read"})
             QVERIFY(!agentMay(QLatin1String(a)));
     }
 
