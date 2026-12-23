@@ -10,10 +10,13 @@ import QtQuick.Controls
 // as a chip (verified, seen not checked, the agent's word, not proved,
 // failed, couldn't run), the agent's own words, what Cortland ran (a command
 // with its exit status and output; screenshots of the site, to flip
-// through, captioned) and each expected result it checked. Then Merge it,
-// Send it back with a note, and Try it (the site, started in the agent's
+// through, captioned) and each expected result it checked (the passed ones
+// folded when the command's output is right below). Then Merge it (not there
+// when there's nothing to merge), Send it back with a note, and Try it (the site, started in the agent's
 // checkout, in the person's browser; it stops when the card closes). Escape
-// or ✕ closes it.
+// or ✕ closes it, and so does going to a tab or pane (Main.qml's
+// leaveProof). A note not sent yet is kept with its card (ProofCard::draft)
+// and is back when the card is opened again; Cancel discards it.
 Rectangle {
     id: view
     color: appTheme.background
@@ -44,17 +47,24 @@ Rectangle {
     }
 
     function close() {
-        sendBackBox.visible = false
-        note.text = ""
         proofCard.close()
         closed()
     }
 
-    onVisibleChanged: if (visible) {
-        sendBackBox.visible = false
-        note.text = ""
+    onVisibleChanged: if (visible) forceActiveFocus()
+    // Another agent's card, or the same one opened again: its own unsent note.
+    readonly property string shownPane: proofCard.paneId
+    onShownPaneChanged: {
+        note.text = proofCard.draft
+        sendBackBox.visible = proofCard.draft.length > 0
         flick.contentY = 0
-        forceActiveFocus()
+    }
+    Connections {
+        target: proofCard
+        function onSentBack() {
+            note.text = proofCard.draft
+            sendBackBox.visible = false
+        }
     }
     Keys.onEscapePressed: view.close()
     // Taps on the card don't fall through to the pane under it.
@@ -81,7 +91,13 @@ Rectangle {
             font.weight: btn.primary ? Font.DemiBold : Font.Normal
         }
         HoverHandler { id: btnHover; cursorShape: btn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-        TapHandler { enabled: btn.enabled; onTapped: btn.clicked() }
+        // Takes the tap, so the card's own handler doesn't take the focus back
+        // from the note that Send it back opens.
+        TapHandler {
+            enabled: btn.enabled
+            gesturePolicy: TapHandler.ReleaseWithinBounds
+            onTapped: btn.clicked()
+        }
         ToolTip.visible: btnHover.hovered && tip.length > 0
         ToolTip.delay: 500
         ToolTip.text: tip
@@ -185,9 +201,21 @@ Rectangle {
             }
 
             Text {
+                objectName: "closedNote"
+                visible: proofCard.closed && !proofCard.stale
+                width: page.width
+                text: qsTr("Its pane has closed: this is the proof it left, kept until you dismiss it. Send it back and Try it are off.")
+                color: appTheme.subtext0
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+
+            Text {
                 visible: proofCard.stale
                 width: page.width
-                text: qsTr("This proof is out of date: the agent has started again, or its session closed. Merge it and Send it back are off.")
+                text: proofCard.canMerge
+                      ? qsTr("This proof is out of date: the agent has started again, or its session closed. Merge it and Send it back are off.")
+                      : qsTr("This proof is out of date: the agent has started again, or its session closed. Send it back is off.")
                 color: view.warn
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
@@ -208,7 +236,7 @@ Rectangle {
                 visible: proofCard.asked.length === 0
                 width: page.width
                 text: qsTr("Coverage unknown: the request has no single checklist, so Cortland can't tell whether a part was left out. Compare the parts below with what you asked.")
-                color: view.warn
+                color: appTheme.subtext0
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
             }
@@ -265,6 +293,30 @@ Rectangle {
                 color: appTheme.overlay0
                 font.pixelSize: 11
                 font.weight: Font.DemiBold
+            }
+            // No screenshots because the project isn't set up for them.
+            Column {
+                objectName: "proofNoSite"
+                visible: proofCard.noSiteText.length > 0
+                width: page.width
+                spacing: 2
+                Text {
+                    objectName: "proofNoSiteText"
+                    width: parent.width
+                    text: proofCard.noSiteText
+                    textFormat: Text.PlainText
+                    color: appTheme.subtext0
+                    font.pixelSize: 13
+                    wrapMode: Text.Wrap
+                }
+                Text {
+                    width: parent.width
+                    text: proofCard.noSiteHint
+                    textFormat: Text.PlainText
+                    color: appTheme.overlay0
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                }
             }
             Text {
                 visible: proofCard.parts.length === 0
@@ -356,9 +408,14 @@ Rectangle {
                                 font.weight: partRow.modelData.evidence === "unverified" ? Font.DemiBold : Font.Normal
                                 wrapMode: Text.Wrap
                             }
-                            // What Cortland checked: each expected result and how it went.
+                            // What Cortland checked: each expected result and how it
+                            // went. Passed ones fold into one line when the output
+                            // is right below; any other is always shown in full.
                             Column {
+                                id: assertionsBox
                                 objectName: "proofAssertions"
+                                property bool expanded: false
+                                readonly property int folded: (partRow.modelData.assertions || []).filter(function(a) { return a.folds }).length
                                 visible: (partRow.modelData.assertions || []).length > 0
                                 width: partColumn.width
                                 spacing: 2
@@ -367,6 +424,7 @@ Rectangle {
                                     delegate: Text {
                                         required property var modelData
                                         objectName: "proofAssertion"
+                                        visible: !modelData.folds || assertionsBox.expanded
                                         width: partColumn.width
                                         text: view.assertionMark(modelData.state, modelData.counts) + " " + qsTr("Expected: %1").arg(modelData.what)
                                               + ((modelData.why || "").length > 0 ? " — " + modelData.why : "")
@@ -374,6 +432,28 @@ Rectangle {
                                         color: view.assertionColor(modelData.state, modelData.counts)
                                         font.pixelSize: 12
                                         wrapMode: Text.Wrap
+                                    }
+                                }
+                                Row {
+                                    objectName: "proofAssertionsFold"
+                                    visible: assertionsBox.folded > 0
+                                    spacing: 8
+                                    Text {
+                                        objectName: "proofAssertionsPassed"
+                                        visible: !assertionsBox.expanded
+                                        text: assertionsBox.folded === 1 ? qsTr("✓ 1 expected result passed")
+                                                                         : qsTr("✓ %1 expected results passed").arg(assertionsBox.folded)
+                                        color: view.good
+                                        font.pixelSize: 12
+                                    }
+                                    Text {
+                                        objectName: "showPassed"
+                                        text: assertionsBox.expanded ? qsTr("Hide passed") : qsTr("Show")
+                                        color: appTheme.accent
+                                        font.pixelSize: 12
+                                        font.underline: showPassedHover.hovered
+                                        HoverHandler { id: showPassedHover; cursorShape: Qt.PointingHandCursor }
+                                        TapHandler { onTapped: assertionsBox.expanded = !assertionsBox.expanded }
                                     }
                                 }
                             }
@@ -640,9 +720,10 @@ Rectangle {
                 spacing: 8
                 CardButton {
                     objectName: "mergeButton"
+                    visible: proofCard.canMerge
                     label: proofCard.mergeLabel
                     primary: true
-                    enabled: !proofCard.stale && !proofCard.busy && proofCard.mergeWay !== "none"
+                    enabled: !proofCard.stale && !proofCard.busy
                     tip: proofCard.mergeHint
                     onClicked: proofCard.merge()
                 }
@@ -656,6 +737,14 @@ Rectangle {
                     onClicked: proofCard.tryIt()
                 }
                 CardButton {
+                    objectName: "againButton"
+                    visible: proofCard.againSet
+                    label: proofCard.runningAgain ? qsTr("Running…") : qsTr("Run again")
+                    enabled: proofCard.canRunAgain
+                    tip: qsTr("Runs this proof's commands and screenshots again, in the agent's checkout as it is now")
+                    onClicked: proofCard.runAgain()
+                }
+                CardButton {
                     objectName: "sendBackButton"
                     label: qsTr("Send it back")
                     enabled: proofCard.canSendBack
@@ -664,8 +753,21 @@ Rectangle {
                         if (sendBackBox.visible) note.forceActiveFocus()
                     }
                 }
+                CardButton {
+                    objectName: "dismissKeptButton"
+                    visible: proofCard.closed
+                    label: qsTr("Dismiss")
+                    tip: qsTr("Removes this kept proof from the Agents panel")
+                    onClicked: {
+                        const id = proofCard.keptId
+                        view.close()
+                        automation.dismissKeptProof(id)
+                    }
+                }
             }
             Text {
+                objectName: "mergeHint"
+                visible: proofCard.canMerge
                 width: page.width
                 text: proofCard.mergeHint
                 color: appTheme.overlay0
@@ -690,6 +792,8 @@ Rectangle {
                 spacing: 8
                 ThemedTextArea {
                     id: note
+                    objectName: "sendBackNote"
+                    onTextChanged: if (proofCard.shown) proofCard.draft = text
                     width: page.width
                     implicitHeight: 110
                     placeholderText: proofCard.unproven > 0
@@ -699,17 +803,21 @@ Rectangle {
                 Row {
                     spacing: 8
                     CardButton {
+                        objectName: "sendNoteButton"
                         label: qsTr("Send")
                         primary: true
                         enabled: note.text.trim().length > 0 && proofCard.canSendBack
-                        onClicked: if (proofCard.sendBack(note.text)) {
+                        // The note goes once it's sent (sentBack); one that
+                        // couldn't be stays, to send again.
+                        onClicked: proofCard.sendBack(note.text)
+                    }
+                    CardButton {
+                        objectName: "cancelNoteButton"
+                        label: qsTr("Cancel")
+                        onClicked: {
                             note.text = ""
                             sendBackBox.visible = false
                         }
-                    }
-                    CardButton {
-                        label: qsTr("Cancel")
-                        onClicked: sendBackBox.visible = false
                     }
                 }
             }

@@ -1,16 +1,21 @@
-QT += core gui qml quick quickcontrols2 testlib dbus concurrent sql network
+QT += core gui qml quick quickcontrols2 testlib qmltest dbus concurrent sql network
 CONFIG += c++20 testcase
 include(../cortland_build_id.pri)
 # Tests build structs from just the fields a case is about.
 QMAKE_CXXFLAGS += -Wno-missing-field-initializers
+# Tests that check the docs against install.sh read both from the source tree.
+DEFINES += CORTLAND_SOURCE_DIR=\\\"$$PWD/..\\\"
 TARGET = cortland_tests
 TEMPLATE = app
 
 GHOSTTY = $$PWD/../third_party/ghostty-vt
 INCLUDEPATH += ../src ../tools $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
+# The editor, for closing panes with unsaved edits.
+LIBS += $$PWD/../third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
+    nestedfixstack.h \
     ../src/singleinstance.h \
     ../src/agenthooks.h \
     ../src/agentinstaller.h \
@@ -19,12 +24,14 @@ HEADERS += \
     ../src/approvals.h \
     ../src/automation.h \
     ../src/gitbranch.h \
+    ../src/gitpanelmodel.h \
     ../src/gitwatch.h \
     ../src/searchcore.h \
     ../src/workspacebackend.h \
     ../src/links.h \
     ../src/sessionrecall.h \
     ../src/sessionrecall_p.h \
+    ../src/sessionrecallmodel.h \
     ../src/terminalview.h \
     ../src/multiwindow.h \
     ../src/sizeclaim.h \
@@ -32,10 +39,14 @@ HEADERS += \
     ../src/sandbox.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
+    ../src/serverbanner.h \
     ../src/streamscanner.h \
     ../src/shellintegration.h \
     ../src/config.h \
     ../src/proof.h \
+    ../src/proofask.h \
+    ../src/keptproof.h \
+    ../src/proofagain.h \
     ../src/proofsite.h \
     ../src/proofcard.h \
     ../src/verify.h \
@@ -50,6 +61,11 @@ HEADERS += \
     ../src/queuemodel.h \
     ../src/markdowntext.h \
     ../src/editor/markdownreader.h \
+    ../src/editor/editordocument.h \
+    ../src/editor/formatter.h \
+    ../src/editor/linegutter.h \
+    ../src/editor/syntaxhighlighter.h \
+    ../src/editor/treesitter.h \
     ../src/turnsnapshots.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
@@ -69,10 +85,20 @@ HEADERS += \
     ../src/translator.h \
     ../src/worktrees.h \
     ../src/integrations.h \
+    ../src/doctor.h \
+    ../src/diagnostics.h \
     ../src/sessioncosts.h \
     ../src/editor/editortext.h \
     ../src/reviewcomments.h \
     ../src/gitdiff.h \
+    ../src/changes.h \
+    ../src/changesmodel.h \
+    ../src/mergeconflicts.h \
+    ../src/imagepreview.h \
+    ../src/turncoordinator.h \
+    ../src/riskalarm.h \
+    ../src/riskcenter.h \
+    ../src/riskscan.h \
     ../tools/barstatus.h
 
 SOURCES += \
@@ -85,6 +111,7 @@ SOURCES += \
     ../src/approvals.cpp \
     ../src/automation.cpp \
     ../src/gitbranch.cpp \
+    ../src/gitpanelmodel.cpp \
     ../src/gitwatch.cpp \
     ../src/searchcore.cpp \
     ../src/workspacebackend.cpp \
@@ -92,16 +119,21 @@ SOURCES += \
     ../src/sessionrecall.cpp \
     ../src/sessionrecall_scan.cpp \
     ../src/sessionrecall_search.cpp \
+    ../src/sessionrecallmodel.cpp \
     ../src/terminalview.cpp \
     ../src/multiwindow.cpp \
     ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
+    ../src/serverbanner.cpp \
     ../src/streamscanner.cpp \
     ../src/shellintegration.cpp \
     ../src/config.cpp \
     ../src/proof.cpp \
+    ../src/proofask.cpp \
+    ../src/keptproof.cpp \
+    ../src/proofagain.cpp \
     ../src/proofsite.cpp \
     ../src/proofcard.cpp \
     ../src/verify.cpp \
@@ -113,6 +145,10 @@ SOURCES += \
     ../src/agentinbox.cpp \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
+    ../src/queuenext.cpp \
+    ../src/queuecandidate.cpp \
+    ../src/queueoverlap.cpp \
+    ../src/queueexplain.cpp \
     ../src/queuemodel.cpp \
     ../src/markdowntext.cpp \
     ../src/editor/markdownreader.cpp \
@@ -133,10 +169,25 @@ SOURCES += \
     ../src/worktrees.cpp \
     ../tools/ipcclient.cpp \
     ../src/integrations.cpp \
+    ../src/doctor.cpp \
+    ../src/diagnostics.cpp \
     ../src/sessioncosts.cpp \
     ../src/editor/editortext.cpp \
+    ../src/editor/editordocument.cpp \
+    ../src/editor/formatter.cpp \
+    ../src/editor/linegutter.cpp \
+    ../src/editor/syntaxhighlighter.cpp \
+    ../src/editor/treesitter.cpp \
     ../src/reviewcomments.cpp \
     ../src/gitdiff.cpp \
     ../src/gitservice.cpp \
+    ../src/changes.cpp \
+    ../src/changesmodel.cpp \
+    ../src/mergeconflicts.cpp \
+    ../src/imagepreview.cpp \
+    ../src/turncoordinator.cpp \
+    ../src/riskalarm.cpp \
+    ../src/riskcenter.cpp \
+    ../src/riskscan.cpp \
     ../tools/barstatus.cpp
 RESOURCES += ../src/resources.qrc

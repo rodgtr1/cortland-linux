@@ -54,13 +54,18 @@ HEADERS += \
     ../src/sshhosts.h \
     ../src/taskboard.h \
     ../src/queue.h \
+    ../src/queueaudit.h \
     ../src/textdiff.h \
     ../src/turncoordinator.h \
     ../src/turnsnapshots.h \
     ../src/proof.h \
+    ../src/proofask.h \
+    ../src/keptproof.h \
+    ../src/proofagain.h \
     ../src/proofsite.h \
     ../src/verify.h \
     ../src/worktrees.h \
+    ../tools/agentancestry.h \
     ../tools/telemetrycore.h \
     ../tools/daemon/daemonserver.h \
     ../tools/daemon/daemonqueue_p.h \
@@ -109,13 +114,24 @@ SOURCES += \
     ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
+    ../src/queueaudit.cpp \
+    ../src/queuenext.cpp \
+    ../src/queueoverlap.cpp \
+    ../src/queuefollowup.cpp \
+    ../src/queuecandidate.cpp \
+    ../src/queuererun.cpp \
+    ../src/queueexplain.cpp \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \
     ../src/turnsnapshots.cpp \
     ../src/proof.cpp \
+    ../src/proofask.cpp \
+    ../src/keptproof.cpp \
+    ../src/proofagain.cpp \
     ../src/proofsite.cpp \
     ../src/verify.cpp \
     ../src/worktrees.cpp \
+    ../tools/agentancestry.cpp \
     ../tools/telemetrycore.cpp \
     ../tools/daemon/daemonserver.cpp \
     ../tools/daemon/daemoncontrol.cpp \
@@ -124,7 +140,18 @@ SOURCES += \
     ../tools/daemon/daemonqueue_rpc.cpp \
     ../tools/daemon/daemonqueue_runner.cpp \
     ../tools/daemon/daemonqueue_review.cpp \
+    ../tools/daemon/daemonqueue_integration.cpp \
+    ../tools/daemon/daemonqueue_pr.cpp \
+    ../tools/daemon/daemonqueue_audit.cpp \
+    ../tools/daemon/daemonqueue_read.cpp \
+    ../tools/daemon/daemonqueue_followup.cpp \
+    ../tools/daemon/daemonqueue_fix.cpp \
+    ../tools/daemon/daemonqueue_rerun.cpp \
+    ../tools/daemon/daemonqueue_update.cpp \
     ../tools/daemon/daemonchecks.cpp \
+    ../tools/daemon/daemongate.cpp \
+    ../tools/daemon/daemonbaseline.cpp \
+    ../tools/daemon/daemoncandidate.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \
     ../tools/daemon/headlessvt.cpp

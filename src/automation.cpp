@@ -11,6 +11,7 @@
 #include "agentinbox.h"
 #include "multiwindow.h"
 #include "panelayout.h"
+#include "daemonprotocol.h"
 #include "panenames.h"
 #include "sandbox.h"
 #include "sessioncosts.h"
@@ -61,7 +62,8 @@ bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
                                         "type", "telemetry", "url", "name", "task", "role", "part",
-                                        "done_when", "exec", "log_path", "agent", "remember", "new_tab_title"};
+                                        "done_when", "exec", "log_path", "agent", "remember", "new_tab_title",
+                                        "replaces"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
                                       "raise", "accepted", "wait", "sandbox_trust", "close_tab",
                                       "inherit_sandbox"};
@@ -150,10 +152,7 @@ QString Automation::socketPath() {
 
 void Automation::setSocketPath(const QString& path) { g_socketPath = path; }
 
-QString Automation::sandboxSocketPath() {
-    const QFileInfo main(socketPath());
-    return main.absolutePath() + '/' + main.completeBaseName() + QStringLiteral("-sandbox.sock");
-}
+QString Automation::sandboxSocketPath() { return cortlandd::sandboxControlSocketPath(socketPath()); }
 
 void Automation::registerPane(TerminalView* view) {
     const QString id = view->paneId();
@@ -166,14 +165,20 @@ void Automation::registerPane(TerminalView* view) {
     if (const auto h = m_headless.constFind(id); h != m_headless.cend() && h->startedAt.isValid())
         m_registeredAt.insert(id, h->startedAt);
     // The agent view's pane only shows a headless session: it stays one.
-    if (id != m_agentViewPane && m_headless.remove(id)) {
+    if (id != m_agentViewPane && m_headless.contains(id)) {
+        // A queue worker's checks stay cortlandd's, and on its row.
+        if (const QVariantMap checks = m_headless.take(id).checks; !checks.isEmpty() && checksElsewhere(id))
+            m_tabChecks.insert(id, checks);
         if (m_daemonRunsChecks && m_daemonRunsChecks()) m_fromHeadless.insert(id, QDateTime::currentDateTimeUtc());
         m_headlessOrder.removeAll(id);
         emit agentRowsChanged();
     }
     // (Qt::UniqueConnection can't be used with a lambda; the check above
     // keeps a view from being connected twice.)
-    connect(view, &TerminalView::agentStateChanged, this, [this, view] { onAgentState(view); });
+    connect(view, &TerminalView::agentStateChanged, this, [this, view, id] {
+        if (view->agentState() == "working") m_askedChecks.remove(id);  // its next turn
+        onAgentState(view);
+    });
     connect(view, &TerminalView::runningChanged, this, [this, id] { passOnReleasedChecks(id); });
     connect(view, &TerminalView::commandCompleted, this,
             [this, view](const QString& command, int exitCode, double duration, bool recorded) {
@@ -183,10 +188,18 @@ void Automation::registerPane(TerminalView* view) {
                 if (recorded || !command.isEmpty()) e["command"] = command;
                 if (duration >= 0) e["duration"] = duration;
                 broadcast(e);
-                m_lastExit[view->paneId()] = exitCode;
+                m_lastCommand[view->paneId()] = {exitCode, duration};
                 // The shell got its prompt back, so whatever agent session the
-                // pane was in has ended; its title goes with it.
-                m_paneLog.remove(view->paneId());
+                // pane was in has ended; its title goes with it. Not when it's
+                // an old command, seen again as cortlandd replays the pane: the
+                // log cortlandd gave is of an agent started since.
+                if (!view->replaying()) {
+                    m_paneLog.remove(view->paneId());
+                    if (!view->daemonSessionId().isEmpty()) {
+                        emit shellCommandFinished(view->daemonSessionId());
+                        emit commandEvent(e);
+                    }
+                }
                 // A failure in the pane the person is looking at needs no
                 // reminder; anywhere else it waits for a visit.
                 const bool watched = view->hasActiveFocus() && view->window() && view->window()->isActive();
@@ -210,6 +223,8 @@ void Automation::registerPane(TerminalView* view) {
             emit agentRowsChanged();
             return;
         }
+        // Its finished proof stays reachable (keptproof.h).
+        keepLocally(id);
         m_paneLog.remove(id);
         m_parentOf.remove(id);
         for (auto it = m_parentOf.begin(); it != m_parentOf.end();)
@@ -232,9 +247,11 @@ void Automation::registerPane(TerminalView* view) {
         m_panes.remove(id);
         m_order.removeAll(id);
         m_releasedChecks.remove(id);
+        m_tabChecks.remove(id);
+        m_askedChecks.remove(id);
         m_lastAgentEvent.remove(id);
         m_failedAt.remove(id);
-        m_lastExit.remove(id);
+        m_lastCommand.remove(id);
         m_paneProofs.remove(id);
         emit agentRowsChanged();
     });
@@ -244,6 +261,21 @@ void Automation::registerPane(TerminalView* view) {
     connect(view, &TerminalView::workingDirectoryChanged, this, &Automation::agentRowsChanged);
     emit paneRegistered(view);
     emit agentRowsChanged();
+}
+
+QString Automation::lastCommandSummary(const QString& paneId) const {
+    const auto last = m_lastCommand.constFind(paneId);
+    if (last == m_lastCommand.cend()) return QString();
+    return tr("Last command: %1").arg(commandOutcome(last->exitCode, last->duration));
+}
+
+QString Automation::commandOutcome(int exitCode, double duration) {
+    const QString outcome = (exitCode == 0 ? tr("✓ exit %1") : tr("✗ exit %1")).arg(exitCode);
+    if (duration < 0) return outcome;
+    // In tenths first, so 59.97 s is "1m 0s" and not "60.0s".
+    const qint64 tenths = qRound64(duration * 10);
+    if (tenths < 600) return tr("%1 · %2s").arg(outcome, QString::number(tenths / 10.0, 'f', 1));
+    return tr("%1 · %2m %3s").arg(outcome).arg(tenths / 600).arg(tenths % 600 / 10);
 }
 
 TerminalView* Automation::pane(const QString& id) const { return m_panes.value(id.toLower()).data(); }
@@ -287,24 +319,38 @@ QList<panenames::Pane> Automation::paneDirectory() const {
         QString alias;
         for (const taskboard::Task& t : m_tasks)
             if (const taskboard::Worker* w = t.workerForPane(v->paneId())) alias = w->id;
-        out << panenames::Pane{v->paneId(), v->paneName(), v->tabId(), m_tabTitles.value(v->tabId()), alias};
+        out << panenames::Pane{v->paneId(), v->paneName(), v->tabId(), m_tabTitles.value(v->tabId()), alias,
+                               v->processExited()};
     }
     return out;
 }
 
-QString Automation::renamePane(const QString& paneId, const QString& name) {
+QString Automation::renamePane(const QString& paneId, const QString& name) { return giveName(paneId, name, {}); }
+
+QString Automation::giveName(const QString& paneId, const QString& name, const QString& replaces) {
     TerminalView* v = pane(paneId);
     if (!v) return tr("Pane not found");
     QString error;
     const QString normalized = panenames::normalized(name, &error);
     if (normalized.isNull()) return error;
-    if (!panenames::holderOf(normalized, paneDirectory(), v->paneId()).isEmpty())
-        return tr("Another pane is already named \"%1\"").arg(normalized);
+    const QList<panenames::Pane> dir = paneDirectory();
+    if (const QString holder = panenames::holderOf(normalized, dir, v->paneId(), replaces); !holder.isEmpty())
+        return panenames::takenMessage(normalized, holder, dir);
     for (TerminalView* other : panes())
         if (other != v && shortIdOf(other->paneId()).compare(normalized, Qt::CaseInsensitive) == 0)
             return tr("\"%1\" is pane #%1's short id; pick another name").arg(normalized);
+    // Taken over from an exited pane, or the one this pane replaces: one
+    // pane holds a name.
+    for (const QString& stale : panenames::staleHolders(normalized, dir, v->paneId(), replaces))
+        if (TerminalView* old = pane(stale)) old->setPaneName(QString());
     v->setPaneName(normalized);
     return {};
+}
+
+QString Automation::nameTaken(const QString& name, const QString& replaces) const {
+    const QList<panenames::Pane> dir = paneDirectory();
+    const QString holder = panenames::holderOf(name, dir, {}, replaces);
+    return holder.isEmpty() ? QString() : panenames::takenMessage(name, holder, dir);
 }
 
 int Automation::tabPaneCount(const QString& tabId) const {
@@ -681,6 +727,8 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
     // Its commands run in the agent's own checkout, as its checks do.
     const TerminalView* v = pane(caller);
     const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
+    // Its last one stops running again; both would start the site at one url.
+    if (m_proofAgain) m_proofAgain->sent(caller, p, root);
     const proof::Config config = proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
     QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
@@ -715,7 +763,7 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
     const qint64 at = p.at.toMSecsSinceEpoch();
     auto unable = [this](qsizetype n, std::function<void(const QList<proof::Ran>&)> done) {
         QList<proof::Ran> none;
-        for (qsizetype i = 0; i < n; ++i) none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run them here"};
+        for (qsizetype i = 0; i < n; ++i) none << proof::Ran{.state = "error", .note = "Cortland can't run them here"};
         QTimer::singleShot(0, this, [done, none] { done(none); });
     };
     if (!commands.isEmpty()) {
@@ -738,6 +786,37 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
     return result;
 }
 
+void Automation::setProofAgain(VerifyModel* verify) {
+    delete m_proofAgain;
+    ProofAgain::Environment env;
+    env.stored = [this](const QString& paneId) {
+        taskboard::Worker* w = nullptr;
+        return taskOfWorker(paneId, &w) ? w->proof : m_paneProofs.value(paneId);
+    };
+    env.roots = [this](const QString& paneId) {
+        QStringList out;
+        if (const TerminalView* v = pane(paneId)) out << v->repoRoot() << v->workingDirectory();
+        for (const QJsonObject& e : std::as_const(m_keptProofs))
+            if (e.value("paneId").toString() == paneId) out << e.value("root").toString();
+        return out;
+    };
+    env.store = [this](const QString& paneId, const proof::Proof& again) {
+        keptproof::takeResults(&m_keptProofs, paneId, again);
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = taskOfWorker(paneId, &w);
+        // A newer proof, or none any more: these results aren't for it.
+        if (QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(paneId) ? &m_paneProofs[paneId] : nullptr) {
+            proof::Proof p = proof::stored(*stored);
+            if (proof::takeResults(&p, again)) {
+                *stored = proof::toJson(p);
+                if (t) logToTask(*t, "Cortland", taskboard::label(*w), "note", proof::againLog(p));
+            }
+        }
+        emit agentRowsChanged();
+    };
+    m_proofAgain = new ProofAgain(verify, env, this);
+}
+
 void Automation::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots) {
     taskboard::Worker* w = nullptr;
     taskboard::Task* t = taskOfWorker(caller, &w);
@@ -758,8 +837,56 @@ void Automation::runPaneProof(const QString& paneId, const QStringList& commands
     const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
     if (m_runProof && !commands.isEmpty()) return m_runProof(paneId, root, commands, timeoutSeconds, done, waiting);
     QList<proof::Ran> none;
-    for (qsizetype i = 0; i < commands.size(); ++i) none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run them here"};
+    for (qsizetype i = 0; i < commands.size(); ++i) none << proof::Ran{.state = "error", .note = "Cortland can't run them here"};
     QTimer::singleShot(0, this, [done, none] { done(none); });
+}
+
+bool Automation::forwardedBaseline(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
+                                   std::function<void(int, const QJsonObject&)> answer) {
+    const QString action = req.value(QStringLiteral("action")).toString();
+    // verify_narrow_baseline is its own action, so a window that doesn't know
+    // it refuses instead of running every command.
+    const bool narrowBase = action == QLatin1String("verify_narrow_baseline");
+    const bool narrow = action == QLatin1String("verify_narrow");
+    if (!narrow && !narrowBase && action != QLatin1String("verify_baseline") && action != QLatin1String("verify_baseline_stop"))
+        return false;
+    auto fail = [&](const QString& why) {
+        answer(reqId, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
+        return true;
+    };
+    if (restricted || peerPid != 0) return fail(QStringLiteral("%1 comes only from cortlandd").arg(action));
+    if (narrow) {
+        if (!m_runNarrow) return fail(QStringLiteral("checks aren't available in this window"));
+        m_runNarrow(req.value(QStringLiteral("pane_id")).toString(), req.value(QStringLiteral("base")).toString(),
+                    [answer, reqId](const QVariantMap& result) {
+                        if (!result.value(QStringLiteral("ok")).toBool()) {
+                            answer(reqId, {{QStringLiteral("ok"), false},
+                                           {QStringLiteral("error"), result.value(QStringLiteral("error")).toString()}});
+                            return;
+                        }
+                        answer(reqId, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), verify::resultJson(result)}});
+                    });
+        return true;
+    }
+    if (!m_runBaseline || !m_stopBaseline) return fail(QStringLiteral("checks aren't available in this window"));
+    const QString narrowCheck = narrowBase ? req.value(QStringLiteral("narrow")).toString() : QString();
+    if (narrowBase && narrowCheck.isEmpty()) return fail(QStringLiteral("no narrow check was named"));
+    const QString dir = req.value(QStringLiteral("dir")).toString();
+    if (action == QLatin1String("verify_baseline_stop")) {
+        const bool stopped = m_stopBaseline(dir, req.value(QStringLiteral("why")).toString(QStringLiteral("stopped")));
+        answer(reqId, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{{QStringLiteral("stopped"), stopped}}}});
+        return true;
+    }
+    m_runBaseline(req.value(QStringLiteral("pane_id")).toString(), dir, req.value(QStringLiteral("through")).toInt(),
+                  [answer, reqId](const QVariantMap& result) {
+                      if (!result.value(QStringLiteral("ok")).toBool()) {
+                          answer(reqId, {{QStringLiteral("ok"), false},
+                                         {QStringLiteral("error"), result.value(QStringLiteral("error")).toString()}});
+                          return;
+                      }
+                      answer(reqId, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), verify::baselineJson(result)}});
+                  }, narrowCheck);
+    return true;
 }
 
 bool Automation::forwardedProofRun(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
@@ -833,8 +960,6 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     proof::Proof sent;
     QString report;
     proof::Signals sig;
-    QStringList asked;
-    QString askedFrom;
     // The queue's workers and reviewers: no proof line or card. The queue
     // panel is where their work is checked, reviewed, accepted or sent back.
     if (task && taskboard::isQueueTask(*task)) return;
@@ -847,7 +972,7 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
         // What the person asked for, kept apart from what the agent lists:
         // a sole worker's whole request (and its part's own items), another
         // worker's part.
-        asked = proof::askedFor(task->request, w->part, task->workers.size() == 1, &askedFrom);
+        sent.asked = proof::askedFor(task->request, w->part, task->workers.size() == 1, &sent.askedFrom);
         const QString label = taskboard::label(*w);
         for (auto it = task->log.crbegin(); it != task->log.crend(); ++it)
             if (it->from == label && it->kind == "report") {
@@ -855,17 +980,32 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
                 break;
             }
     } else {
-        // Any other pane: only what it sent, once its turn is over.
+        // Any other pane, once its turn is over: only when it sent proof.
         const QString paneId = row.value("paneId").toString();
-        if (!m_paneProofs.contains(paneId) || row.value("state").toString() != "done") return;
-        sent = proof::stored(m_paneProofs.value(paneId));
+        if (row.value("state").toString() != "done") return;
+        if (!m_paneProofs.contains(paneId)) return;
         if (m_turnFiles) sig.changed = m_turnFiles(paneId);
+        sent = proof::stored(m_paneProofs.value(paneId));
+        sent.asked.clear();
+        sent.askedFrom.clear();
     }
     sig.hasProof = !sent.summary.isEmpty();
     sig.agentWantsCard = sent.wantCard;
-    sent.asked = asked;
-    sent.askedFrom = askedFrom;
     sig.risky = !risk.isEmpty();
+    fillProof(row, sent, sig, report, root, checksText);
+    if (!row.contains("proofLevel")) return;
+    // What keepLocally needs once the pane is gone.
+    keptproof::Pane& p = m_proofPanes[row.value("paneId").toString()];
+    p.paneId = row.value("paneId").toString();
+    p.name = row.value("title").toString();
+    p.root = root;
+    p.branch = row.value("branch").toString();
+    p.changed = sig.changed;
+    p.checksText = checksText;
+}
+
+void Automation::fillProof(QVariantMap& row, const proof::Proof& sent, proof::Signals sig, const QString& report,
+                           const QString& root, const QString& checksText) const {
     sig.config = proofConfig(root);
     const proof::Decision d = proof::decide(sig);
     if (d.level == proof::Level::Nothing) return;
@@ -875,14 +1015,84 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     // For the proof card (proofcard.h): what was sent, and the checkout.
     row["proof"] = proof::toJson(sent).toVariantMap();
     row["proofRoot"] = root;
-    row["proofAsked"] = asked;
-    row["proofAskedFrom"] = askedFrom;
+    row["proofAsked"] = sent.asked;
+    row["proofAskedFrom"] = sent.askedFrom;
+    // A checkout that isn't here (a remote window's, a removed worktree) can't
+    // be read: nothing to say about its setup.
+    row["proofNoSite"] = QFileInfo(root).isDir() && proof::missingSite(sent, sig.changed, sig.config);
     if (d.level == proof::Level::Card) {
         // Skipping proof doesn't lower the level: the card says none came,
         // over what the report and checks say.
         row["proofTitle"] = proof::cardTitle(sig.hasProof);
         row["proofText"] = sig.hasProof ? proof::cardText(sent) : row["proofLine"].toString();
     }
+}
+
+QVariantMap Automation::keptRow(const QJsonObject& e, const QDateTime& now) const {
+    const QString id = e.value("id").toString();
+    const QString root = e.value("root").toString();
+    QString title = e.value("name").toString();
+    if (title.isEmpty()) title = e.value("role").toString();
+    if (title.isEmpty()) title = e.value("worker").toString();
+    if (title.isEmpty()) title = QFileInfo(root).fileName();
+    if (title.isEmpty()) title = tr("Terminal");
+    const QDateTime closed = QDateTime::fromMSecsSinceEpoch(qint64(e.value("closedAtMs").toDouble())).toUTC();
+    const qint64 since = std::max<qint64>(0, closed.secsTo(now));
+    QVariantMap row{{"paneId", QStringLiteral("kept:") + id},
+                    {"kept", true},
+                    {"keptId", id},
+                    {"closedPane", e.value("paneId").toString()},
+                    {"headless", false},
+                    {"state", "done"},
+                    {"bucket", int(agentinbox::Done)},
+                    {"bucketName", agentinbox::bucketName(agentinbox::Done)},
+                    {"title", title},
+                    {"status", tr("Closed · proof kept · %1").arg(elapsed(since))},
+                    {"sinceSeconds", since},
+                    {"repo", QFileInfo(root).fileName()},
+                    {"branch", e.value("branch").toString()},
+                    {"depth", 0},
+                    {"children", 0},
+                    {"groupLast", false}};
+    const QString task = e.value("task").toString(), taskTitle = e.value("taskTitle").toString();
+    if (!task.isEmpty()) {
+        row["task"] = taskTitle.isEmpty() ? task : task + QStringLiteral(" · ") + taskTitle;
+        row["taskTitle"] = taskTitle;
+    }
+    if (!e.value("worker").toString().isEmpty()) row["worker"] = e.value("worker").toString();
+    const keptproof::Facts f = keptproof::facts(e);
+    fillProof(row, f.sent, f.sig, f.report, root, e.value("checksText").toString());
+    if (!row.contains("proofLevel")) {
+        // Kept for its proof: it still opens the card ([proof] may have
+        // changed since).
+        row["proofLevel"] = proof::levelName(proof::Level::Line);
+        row["proofLine"] = proof::line(f.sent, f.report, e.value("checksText").toString());
+        row["proof"] = proof::toJson(f.sent).toVariantMap();
+        row["proofRoot"] = root;
+        row["proofAsked"] = f.sent.asked;
+        row["proofAskedFrom"] = f.sent.askedFrom;
+    }
+    return row;
+}
+
+void Automation::keepLocally(const QString& paneId) {
+    const keptproof::Pane known = m_proofPanes.take(paneId);
+    if (known.paneId.isEmpty() || (m_daemonKeepsProofs && m_daemonKeepsProofs())) return;
+    keptproof::Pane closing = known;
+    closing.closedAtMs = QDateTime::currentMSecsSinceEpoch();
+    QJsonObject entry;
+    taskboard::Worker* w = nullptr;
+    if (const taskboard::Task* t = taskOfWorker(paneId, &w))
+        entry = keptproof::fromWorker(*t, *w, closing, proofConfig(closing.root));
+    else if (m_paneProofs.contains(paneId))
+        entry = keptproof::fromPane(m_paneProofs.value(paneId), closing);
+    if (keptproof::add(&m_keptProofs, entry)) emit agentRowsChanged();
+}
+
+void Automation::dismissKeptProof(const QString& id) {
+    const bool here = keptproof::dismiss(&m_keptProofs, id);
+    if (m_daemonKeepsProofs && m_daemonKeepsProofs() && m_dismissKept) m_dismissKept(id);
+    if (here) emit agentRowsChanged();
 }
 
 QVariantList Automation::agentInbox() const {
@@ -935,6 +1145,8 @@ QVariantList Automation::agentInbox() const {
         const QString checks = h.checks.value("state").toString();
         if (!h.exited && (checks == "fixing" || checks == "running")) beingFixed.insert(h.checks.value("root").toString());
     }
+    for (const QVariantMap& c : m_tabChecks)
+        if (c.value("state") == "fixing" || c.value("state") == "running") beingFixed.insert(c.value("root").toString());
     auto rowFor = [&](const Facts& f) {
         const taskboard::Task* task = nullptr;
         const taskboard::Worker* w = workerOf(f.paneId, &task);
@@ -1084,6 +1296,7 @@ QVariantList Automation::agentInbox() const {
         f.failedAt = m_failedAt.value(id);
         f.changedAt = v->agent() ? v->agent()->changedAt() : QDateTime();
         f.startedAt = m_registeredAt.value(id);
+        if (checksElsewhere(id)) f.checks = m_tabChecks.value(id);
         rows << rowFor(f);
     }
     for (const QString& id : m_headlessOrder) {
@@ -1107,6 +1320,9 @@ QVariantList Automation::agentInbox() const {
         rows << rowFor(f);
     }
     agentinbox::sort(rows);
+    // Then finished proof whose pane has closed, newest first, apart from
+    // the agents still open.
+    for (const QJsonObject& e : m_keptProofs) rows << keptRow(e, now);
     return rows;
 }
 
@@ -1119,6 +1335,29 @@ void Automation::applyHeadlessAgentState(Headless& h, const QJsonObject& st) {
     h.changedAt = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC() : QDateTime::currentDateTimeUtc();
 }
 
+bool Automation::checksElsewhere(const QString& paneId) const {
+    if (m_headless.contains(paneId)) return m_daemonRunsChecks && m_daemonRunsChecks();
+    if (!m_daemonRunsQueueChecks || !m_daemonRunsQueueChecks()) return false;
+    for (const taskboard::Task& t : m_tasks)
+        if (t.workerForPane(paneId)) return !t.queueItem.isEmpty();
+    return false;
+}
+
+void Automation::askAboutChecks(const QString& paneId) {
+    const QVariantMap checks = m_tabChecks.value(paneId);
+    if (checks.value("state") != "approval" || m_askedChecks.contains(paneId)) return;
+    if (m_headless.contains(paneId) || !pane(paneId) || !checksElsewhere(paneId)) return;
+    m_askedChecks.insert(paneId);
+    emit checksNeedAnswer(checks.value("root").toString());
+}
+
+bool Automation::checksElsewhereIn(const QString& root) const {
+    const QString want = QDir::cleanPath(root);
+    for (const TerminalView* v : panes())
+        if (!v->repoRoot().isEmpty() && QDir::cleanPath(v->repoRoot()) == want && checksElsewhere(v->paneId())) return true;
+    return false;
+}
+
 bool Automation::turnBeganElsewhere(const QString& paneId, const QDateTime& startedAt) const {
     if (checksElsewhere(paneId)) return true;
     const QDateTime opened = m_fromHeadless.value(paneId);
@@ -1129,6 +1368,34 @@ QVariantMap Automation::headlessDescriptor(const QString& paneId) const {
     const auto it = m_headless.constFind(paneId);
     if (it == m_headless.cend()) return {};
     return MultiWindowState::descriptorFromMeta(it->sessionId, it->paneId, it->meta);
+}
+
+QString Automation::reportedAgent(const QString& paneId) const {
+    const auto agent = sessionrecall::agentForLog(m_paneLog.value(paneId), sessionrecall::Roots::forHome(QDir::homePath()));
+    return agent ? sessionrecall::agentName(*agent) : QString();
+}
+
+QString Automation::paneRunningSession(const QString& logPath) const {
+    // The file itself, however it's reached; a log not written yet has only a name.
+    auto resolved = [](const QString& path) {
+        if (path.isEmpty()) return QString();
+        const QString real = QFileInfo(path).canonicalFilePath();
+        return real.isEmpty() ? QDir::cleanPath(path) : real;
+    };
+    const QString wanted = resolved(logPath);
+    if (wanted.isEmpty()) return {};
+    QStringList found;
+    for (const TerminalView* v : panes()) {
+        const QString id = v->paneId();
+        // At its shell's prompt, the agent that reported the log is gone, even
+        // if no mark said so (a shell without the integration).
+        if (m_headless.contains(id) || !v->running() || v->processExited() || !v->isBusySession()) continue;
+        if (resolved(m_paneLog.value(id)) == wanted) found << id;
+    }
+    // One shown in the agent view is still a headless worker.
+    for (const Headless& h : m_headless)
+        if (!h.exited && resolved(m_paneLog.value(h.paneId)) == wanted) found << h.paneId;
+    return found.size() == 1 ? found.first() : QString();
 }
 
 TerminalView* Automation::paneHere(const QString& paneId) const {
@@ -1233,24 +1500,29 @@ bool Automation::runsAgent(TerminalView* v) const {
     return acceptsMessages(v) && v->agentState() != "idle" && !v->agent()->heuristicReady();
 }
 
-void Automation::deliver(const QString& paneId, const QString& envelope) {
-    m_outbox[paneId] << envelope;
+void Automation::deliver(const QString& paneId, const QString& envelope, const QJsonObject& event) {
+    m_outbox[paneId] << Mail{envelope, event};
     flushOutbox(paneId);
 }
 
 void Automation::flushOutbox(const QString& paneId) {
     if (m_flushing.contains(paneId)) return;
     TerminalView* v = pane(paneId);
-    if (!v || !v->running()) {
-        m_outbox.remove(paneId);  // nobody left to read it
+    if (!v || !v->running()) {  // nobody left to read it
+        const QList<Mail> gone = m_outbox.take(paneId);
+        for (const Mail& m : gone)
+            if (v && !m.event.isEmpty()) keepChildEvent(paneId, m.event);  // for a wait, if it runs again
         return;
     }
     if (!runsAgent(v)) {  // held until an agent runs there (onAgentState)
         if (m_outbox.value(paneId).isEmpty()) m_outbox.remove(paneId);
         return;
     }
-    QStringList& queue = m_outbox[paneId];
+    static const QString held = tr("Messages from other agents are waiting: send or clear what you've typed "
+                                   "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them.");
+    QList<Mail>& queue = m_outbox[paneId];
     if (queue.isEmpty()) {
+        if (v->notice() == held) v->setNotice({});  // a wait took what waited
         m_outbox.remove(paneId);
         return;
     }
@@ -1258,13 +1530,11 @@ void Automation::flushOutbox(const QString& paneId) {
     // in the middle of their sentence.
     // Unsent text of theirs waits too: a message typed in after it would be
     // glued on and sent with it. The pane says why its messages are waiting.
-    static const QString held = tr("Messages from other agents are waiting: send or clear what you've typed "
-                                   "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them.");
     const qint64 sinceKey = v->msSinceKey();
     const bool typing = (sinceKey >= 0 && sinceKey < 1500) || v->hasUnsentInput();
     if (v->hasUnsentInput() && v->notice().isEmpty()) v->setNotice(held);
     if (!v->hasUnsentInput() && v->notice() == held) v->setNotice({});
-    if (!typing) sendToAgent(paneId, queue.takeFirst());
+    if (!typing) sendToAgent(paneId, queue.takeFirst().envelope);
     if (queue.isEmpty() && !typing) {
         m_outbox.remove(paneId);
         return;
@@ -1277,9 +1547,7 @@ void Automation::flushOutbox(const QString& paneId) {
     });
 }
 
-void Automation::workerEvent(const QString& childId, QJsonObject event) {
-    const QString lead = m_parentOf.value(childId);
-    if (lead.isEmpty()) return;
+QJsonObject Automation::buildChildEvent(const QString& childId, QJsonObject event) {
     event["pane_id"] = childId;
     event["name"] = senderLabel(childId);
     taskboard::Worker* worker = nullptr;
@@ -1288,19 +1556,82 @@ void Automation::workerEvent(const QString& childId, QJsonObject event) {
         event["worker"] = worker->id;
     }
     event["at"] = isoNow();
-    QList<ChildWaiter> waiting;
-    for (int i = m_childWaiters.size() - 1; i >= 0; --i)
-        if (m_childWaiters[i].lead == lead) waiting << m_childWaiters.takeAt(i);
-    if (waiting.isEmpty()) {
-        QList<QJsonObject>& pending = m_childEvents[lead];
-        pending << event;
-        while (pending.size() > 100) pending.removeFirst();
-        return;
-    }
-    for (const ChildWaiter& w : waiting) {
+    return event;
+}
+
+// The oldest wait_children on `lead` whose client is still there, no longer
+// waiting; null when there is none. Ones whose client went away are dropped.
+IpcConnection* Automation::takeChildWaiter(const QString& lead) {
+    for (qsizetype i = 0; i < m_childWaiters.size();) {
+        if (m_childWaiters[i].lead != lead) {
+            ++i;
+            continue;
+        }
+        const ChildWaiter w = m_childWaiters.takeAt(i);
         if (w.timer) w.timer->stop();
-        if (w.connection) w.connection->reply(ok({{"matched", true}, {"events", QJsonArray{event}}}));
+        if (!w.connection) continue;
+        if (!w.connection->peerGone()) return w.connection;
+        w.connection->reply(fail("The client is gone"));  // closes it
     }
+    return nullptr;
+}
+
+void Automation::keepChildEvent(const QString& lead, const QJsonObject& event) {
+    QList<QJsonObject>& pending = m_childEvents[lead];
+    pending << event;
+    while (pending.size() > 100) pending.removeFirst();
+}
+
+void Automation::workerEvent(const QString& childId, QJsonObject event) {
+    const QString lead = m_parentOf.value(childId);
+    if (lead.isEmpty()) return;
+    event = buildChildEvent(childId, event);
+    QList<IpcConnection*> waiting;
+    while (IpcConnection* c = takeChildWaiter(lead)) waiting << c;
+    if (waiting.isEmpty()) return keepChildEvent(lead, event);
+    for (IpcConnection* c : std::as_const(waiting)) c->reply(ok({{"matched", true}, {"events", QJsonArray{event}}}));
+}
+
+// As cortlandd's DaemonServer::tellLead: in a live wait's reply, or typed
+// into the lead's pane, never both.
+bool Automation::tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
+                          const QString& taskId, QJsonObject event) {
+    if (lead.isEmpty()) return false;
+    const QString type = event.value("type").toString();
+    event = buildChildEvent(childId, event);
+    event["from"] = from;
+    event["text"] = agentmail::clean(text);
+    if (!taskId.isEmpty()) event["task"] = taskId;
+    if (IpcConnection* waiter = takeChildWaiter(lead)) {
+        waiter->reply(ok({{"matched", true}, {"events", QJsonArray{event}}}));
+        return true;
+    }
+    const TerminalView* l = pane(lead);
+    if (!l || !l->running()) {
+        keepChildEvent(lead, event);  // no program to type it into
+        return false;
+    }
+    QList<QPair<QString, QString>> attributes{{"task", taskId}};
+    if (type != "message") attributes << qMakePair(QStringLiteral("kind"), type);
+    deliver(lead, agentmail::wrap(from, text, attributes), event);
+    return false;
+}
+
+// What `lead`'s workers sent that hasn't reached it, oldest first: taken out
+// of its mail, so it isn't typed as well.
+QList<QJsonObject> Automation::takeChildEvents(const QString& lead) {
+    QList<QJsonObject> events = m_childEvents.take(lead);
+    if (auto box = m_outbox.find(lead); box != m_outbox.end()) {
+        for (qsizetype i = 0; i < box->size();) {
+            if (box->at(i).event.isEmpty()) ++i;
+            else events << box->takeAt(i).event;
+        }
+        // (An emptied box goes at its next flush, with the pane's notice.)
+    }
+    std::stable_sort(events.begin(), events.end(), [](const QJsonObject& a, const QJsonObject& b) {
+        return a.value("at").toString() < b.value("at").toString();
+    });
+    return events;
 }
 
 void Automation::onPaneFinished(TerminalView* view, int exitCode) {
@@ -1312,23 +1643,24 @@ void Automation::onPaneFinished(TerminalView* view, int exitCode) {
     taskboard::Task* task = taskOfWorker(id, &worker);
     const QString target = worker ? worker->id : name.isEmpty() ? id : name;
     const QString report = agentmail::exitReport(exitCode, view->readVisible(), target);
-    if (TerminalView* l = pane(lead); l && l->running())
-        deliver(lead, agentmail::wrap(senderLabel(id), report, {{"task", task ? task->id : QString()}, {"kind", "exit"}}));
     if (task && worker) {
         if (!worker->status.startsWith("accepted"))
             worker->status = exitCode < 0 ? QStringLiteral("ended") : QStringLiteral("exited %1").arg(exitCode);
         logToTask(*task, taskboard::label(*worker), "lead", "exit", report);
     }
-    workerEvent(id, {{"type", "exit"}, {"exit_code", exitCode}});
+    tellLead(id, lead, senderLabel(id), report, task ? task->id : QString(), {{"type", "exit"}, {"exit_code", exitCode}});
 }
 
 void Automation::waitChildren(IpcConnection* c, const QString& lead, int timeoutMs) {
-    if (QList<QJsonObject> pending = m_childEvents.take(lead); !pending.isEmpty()) {
+    if (c->peerGone()) return c->reply(fail("The client is gone"));  // nobody to take what's pending
+    if (const QList<QJsonObject> pending = takeChildEvents(lead); !pending.isEmpty()) {
         QJsonArray events;
         for (const QJsonObject& e : pending) events << e;
         c->reply(ok({{"matched", true}, {"events", events}}));
         return;
     }
+    if (std::none_of(m_parentOf.cbegin(), m_parentOf.cend(), [&](const QString& p) { return p == lead; }))
+        return c->reply(fail("No workers report to that pane; start them with report (cortland-ctl run)"));
     auto* timer = new QTimer(c);
     timer->setSingleShot(true);
     QPointer<IpcConnection> conn(c);
@@ -1501,12 +1833,14 @@ void Automation::splitDone(int requestId, const QString& newPaneId, const QStrin
     QPointer<IpcConnection> c = m_pendingSplits.take(requestId);
     if (!c) {
         m_pendingNames.remove(requestId);
+        m_pendingReplaces.remove(requestId);
         m_pendingParents.remove(requestId);
         m_pendingWorkers.remove(requestId);
         return;
     }
     if (!error.isEmpty()) {
         m_pendingNames.remove(requestId);
+        m_pendingReplaces.remove(requestId);
         m_pendingParents.remove(requestId);
         if (const QString key = m_pendingWorkers.take(requestId); !key.isEmpty() && m_tasks.contains(key.section(' ', 0, 0))) {
             taskboard::Task& t = m_tasks[key.section(' ', 0, 0)];
@@ -1521,7 +1855,10 @@ void Automation::splitDone(int requestId, const QString& newPaneId, const QStrin
         if (!c) return;
         TerminalView* v = pane(newPaneId);
         const QString name = m_pendingNames.take(requestId);
-        if (v && !name.isEmpty()) renamePane(v->paneId(), name);  // checked when the split was asked for
+        const QString replaces = m_pendingReplaces.take(requestId);
+        // Checked when the split was asked for; taken over from an exited
+        // pane or the one it replaces now.
+        if (v && !name.isEmpty()) giveName(v->paneId(), name, replaces);
         if (const QString parent = m_pendingParents.take(requestId); v && pane(parent))
             m_parentOf.insert(v->paneId(), parent);
         if (const QString key = m_pendingWorkers.take(requestId); !key.isEmpty()) {
@@ -1649,6 +1986,13 @@ QJsonObject Automation::taskJson(const taskboard::Task& t) const {
     for (const taskboard::Worker& w : t.workers) {
         QJsonObject o{{"id", w.id}, {"role", w.role}, {"part", w.part}, {"status", w.status}, {"pane_id", w.paneId}};
         if (!w.doneWhen.isEmpty()) o["done_when"] = w.doneWhen;
+        // Its proof, judged as the card judges it, for the lead to read
+        // before it accepts (never for the queue's workers and reviewers).
+        if (!taskboard::isQueueTask(t)) {
+            if (!w.proof.isEmpty())
+                o["proof"] = proof::workerResults(w.proof, t.request, w.part, t.workers.size() == 1);
+            if (w.proofAsked) o["proof_asked"] = true;
+        }
         if (TerminalView* v = pane(w.paneId)) {
             o["agent_status"] = v->agentState();
             o["running"] = v->running();
@@ -1769,12 +2113,10 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         const QString kind = ask ? QStringLiteral("question") : QStringLiteral("report");
         w->status = ask ? QStringLiteral("waiting on lead") : QStringLiteral("reported");
         TerminalView* leadView = pane(t->leadPane);
-        const bool delivered = runsAgent(leadView);
-        const bool queued = !delivered && leadView && leadView->running();
-        if (delivered || queued)
-            deliver(t->leadPane, agentmail::wrap(taskboard::label(*w), text, {{"task", t->id}, {"kind", kind}}));
         logToTask(*t, taskboard::label(*w), "lead", kind, text);
-        workerEvent(caller, {{"type", kind}});
+        const bool waited = tellLead(caller, t->leadPane, taskboard::label(*w), text, t->id, {{"type", kind}});
+        const bool delivered = waited || runsAgent(leadView);
+        const bool queued = !delivered && leadView && leadView->running();
         if (!ask) lookAtWorkerFiles(caller, true);
         QJsonObject result{{"task", t->id}, {"delivered", delivered}};
         if (queued) {
@@ -1795,11 +2137,13 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
     }
 
     if (action == "task_note") {
-        taskboard::Worker* w = nullptr;
-        taskboard::Task* t = task ? task : taskOfWorker(caller, &w);
+        taskboard::Task* own = taskOfWorker(caller);
+        // Its own task only when it names none: one it can't have isn't swapped for it.
+        taskboard::Task* t = taskId.isEmpty() ? own : task;
         if (!t) return c->reply(fail(taskId.isEmpty() ? QStringLiteral("Name the task") : "No task " + taskId));
+        if (!taskboard::mayNote(*t, caller, own != nullptr)) return c->reply(fail(taskboard::kNoteRefusal));
         if (text.trimmed().isEmpty()) return invalid();
-        if (!w) taskOfWorker(caller, &w);
+        const taskboard::Worker* w = own ? t->workerForPane(caller) : nullptr;
         const QString who = w ? taskboard::label(*w) : caller == t->leadPane ? QStringLiteral("lead") : QStringLiteral("you");
         logToTask(*t, who, QString(), "note", text);
         return c->reply(ok({{"task", t->id}}));
@@ -1835,6 +2179,37 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
             conn->reply(ok(stop ? QJsonObject{{"stopped", true}} : QJsonObject{{"url", url}}));
         });
         return;
+    }
+
+    // Run again, from the proof card: the proof as the card has it, since a
+    // pane's goes at its next turn and when it closes (proofagain.h).
+    if (action == "task_proof_again") {
+        if (c->restricted() || !caller.isEmpty()) return c->reply(fail(ProofAgain::notFromAgentsText()));
+        if (!isUuid(paneId)) return invalid();
+        if (!m_proofAgain) return c->reply(fail("Cortland can't run it here"));
+        QPointer<IpcConnection> conn(c);
+        m_proofAgain->run(paneId, r.value("root").toString(), r.value("proof").toObject(),
+                          [conn](bool done, const proof::Proof& p, const QString& error) {
+                              if (conn) conn->reply(done ? ok({{"proof", proof::toJson(p)}}) : fail(error));
+                          });
+        return;
+    }
+
+    // Send it back, from the proof card: the card has given the worker the
+    // note (pasted, as review comments are); this records it as feedback.
+    if (action == "task_send_back") {
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = isUuid(paneId) ? taskOfWorker(paneId, &w) : nullptr;
+        if (!t) return c->reply(fail("That pane isn't a task's worker"));
+        if (taskboard::isQueueTask(*t)) return c->reply(fail("The queue sends back its own items, from the queue panel"));
+        if (!mayManage(*t)) return c->reply(fail("Only the task's lead, or you, can do that"));
+        if (text.trimmed().isEmpty()) return invalid();
+        const bool setAside = taskboard::sendBack(*w);
+        logToTask(*t, caller == t->leadPane ? QStringLiteral("lead") : QStringLiteral("you"), taskboard::label(*w),
+                  "sent back", text);
+        if (setAside)
+            logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), "note", taskboard::proofSetAsideText());
+        return c->reply(ok(taskJson(*t)));
     }
 
     if (action == "task_accept" || action == "task_close") {
@@ -1964,21 +2339,25 @@ bool Automation::maySee(IpcConnection* c, const TerminalView* target) const {
     return maySeeFrom(sandboxCaller(c), target);
 }
 
+bool Automation::agentDrivesQueueReviewer(const QString& caller, const QString& target) const {
+    const TerminalView* from = pane(caller);
+    if (!from || caller == target) return false;
+    const taskboard::Task* reviewing = nullptr;
+    const taskboard::Worker* reviewer = nullptr;
+    bool callerWorks = false;
+    for (const taskboard::Task& t : m_tasks) {
+        if (const taskboard::Worker* w = t.workerForPane(target); w && !reviewing) {
+            reviewing = &t;
+            reviewer = w;
+        }
+        if (t.workerForPane(caller)) callerWorks = true;
+    }
+    if (!reviewing || !taskboard::isQueueReviewer(*reviewing, *reviewer)) return false;
+    return callerWorks || from->agentState() != "idle";
+}
+
 bool Automation::gitConfigProtected(const TerminalView* caller) const {
-    if (!caller || caller->sandboxRoot().isEmpty()) return false;
-    const QVariantMap scope = caller->sandboxScope();
-    const QString root = scope.value("root").toString();
-    const QString common = scope.value("gitCommonDir").toString();
-    const QString config = QFileInfo(root + "/.git").isDir() ? root + "/.git/config"
-                         : !common.isEmpty()                 ? common + "/config"
-                                                             : QString();
-    if (config.isEmpty()) return false;
-    // Mounted read-only into the pane: it existed when the pane started and
-    // nothing inside could have changed it.
-    const QStringList args = caller->sandboxArgs();
-    for (int i = 0; i + 2 < args.size() && args[i] != "--"; ++i)
-        if (args[i] == "--ro-bind" && args[i + 1] == config && args[i + 2] == config) return true;
-    return false;
+    return caller && !caller->sandboxRoot().isEmpty() && caller->sandboxGitConfigProtected();
 }
 
 QString Automation::confinedDirectory(const TerminalView* caller, const QString& requested, const QString& fallback,
@@ -2026,13 +2405,16 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     if (r.contains("worktree") && !worktree::isValidBranchName(branch)) return c->reply(fail("Invalid arguments for command: pane_split"));
     TerminalView* source = pane(paneId);
     if (!source) return c->reply(fail("Pane not found"));
+    // replaces: the pane the new one stands in for (a queue item's previous
+    // worker, from cortlandd), which gives up its name to it. Never from the
+    // sandbox socket.
+    const QString replaces = c && c->restricted() ? QString() : r.value("replaces").toString();
     QString name;
     if (r.contains("name")) {
         QString error;
         name = panenames::normalized(r.value("name").toString(), &error);
         if (name.isNull()) return c->reply(fail(error));
-        if (!panenames::holderOf(name, paneDirectory()).isEmpty())
-            return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
+        if (const QString taken = nameTaken(name, replaces); !taken.isEmpty()) return c->reply(fail(taken));
     }
     // `report`: the new pane reports to the pane this request came from
     // (its exit, and its messages, wake that pane's wait_children).
@@ -2074,6 +2456,17 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
         pinnedRepo = validatedDirectory(r.value("worktree_repo").toString());
         if (pinnedRepo.isEmpty()) return c->reply(fail("Invalid arguments for command: pane_split"));
     }
+    // Beside a sandboxed pane, whoever asks: never in the folder it's in,
+    // which its agent chooses (a repository of its own, with hooks git would
+    // run out here), but in its workspace, and only where the sandbox
+    // couldn't write the git config.
+    QString sandboxRepo = worktreeRepo;
+    if (r.contains("worktree") && worktreeRepo.isEmpty() && pinnedRepo.isEmpty() && source->sandboxed()) {
+        if (!gitConfigProtected(source))
+            return c->reply(fail("A worktree can be opened beside a sandboxed pane only if that pane was started in a "
+                                 "git repository"));
+        sandboxRepo = source->sandboxRoot();
+    }
     const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
     const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
     const bool focus = r.value("focus").toBool(true);
@@ -2081,15 +2474,18 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     if (r.contains("worktree")) {
         // The repository is the one pinned, else the source pane's, else the
         // request's cwd, else ours; the worktree path overrides cwd.
-        const QString repoDir = !worktreeRepo.isEmpty() ? worktreeRepo
+        const QString repoDir = !sandboxRepo.isEmpty() ? sandboxRepo
                               : !pinnedRepo.isEmpty()  ? pinnedRepo
                               : !sourceDir.isEmpty()   ? sourceDir
                               : !cwd.isEmpty()         ? cwd
                                                        : QDir::currentPath();
         const bool confine = !worktreeRepo.isEmpty();
+        const worktree::Source trust = !sandboxRepo.isEmpty() ? worktree::Source::SandboxWritable
+                                     : !pinnedRepo.isEmpty()  ? worktree::Source::UntrustedBranch
+                                                              : worktree::Source::Trusted;
         QPointer<IpcConnection> conn(c);
         inBackground(this,
-                     [branch, repoDir, confine]() -> worktree::Result<QString> {
+                     [branch, repoDir, confine, trust]() -> worktree::Result<QString> {
                          // From a sandbox, the worktree must be the one Cortland makes for the
                          // branch, beside the repository: `git worktree list` reads entries the
                          // sandbox can write, so a reused path is only trusted when it's that one.
@@ -2099,7 +2495,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                              if (root.isEmpty()) return worktree::Result<QString>::fail("Not a git repository");
                              expected = worktree::pathForBranch(branch, root);
                          }
-                         worktree::Result<QString> res = worktree::ensure(branch, repoDir);
+                         worktree::Result<QString> res = worktree::ensure(branch, repoDir, trust);
                          if (confine && res.value) {
                              const QString got = QFileInfo(*res.value).canonicalFilePath();
                              if (got.isEmpty() || got != QFileInfo(expected).canonicalFilePath())
@@ -2111,7 +2507,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                          }
                          return res;
                      },
-                     [this, conn, paneId, direction, argv, focus, options, name, parent, worker, confine](const worktree::Result<QString>& res) {
+                     [this, conn, paneId, direction, argv, focus, options, name, replaces, parent, worker, confine](const worktree::Result<QString>& res) {
                          if (!conn) return;
                          if (!res.value) return conn->reply(fail(res.error));
                          QVariantMap opts = options;
@@ -2120,6 +2516,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                          const int id = m_nextRequest++;
                          m_pendingSplits.insert(id, conn);
                          if (!name.isEmpty()) m_pendingNames.insert(id, name);
+                         if (!name.isEmpty() && !replaces.isEmpty()) m_pendingReplaces.insert(id, replaces);
                          if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
                          if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
                          emit splitRequested(id, paneId, direction, *res.value, argv, focus, opts);
@@ -2130,6 +2527,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     const int id = m_nextRequest++;
     m_pendingSplits.insert(id, c);
     if (!name.isEmpty()) m_pendingNames.insert(id, name);
+    if (!name.isEmpty() && !replaces.isEmpty()) m_pendingReplaces.insert(id, replaces);
     if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
     if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
     emit splitRequested(id, paneId, direction, cwd, argv, focus, options);
@@ -2148,13 +2546,16 @@ void Automation::newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const
     const QString branch = r.value("worktree").toString();
     if (r.contains("worktree") && !worktree::isValidBranchName(branch))
         return c->reply(fail("Invalid arguments for command: pane_split"));
+    // replaces: the pane the new one stands in for (a queue item's previous
+    // worker, from cortlandd), which gives up its name to it. Never from the
+    // sandbox socket.
+    const QString replaces = c && c->restricted() ? QString() : r.value("replaces").toString();
     QString name;
     if (r.contains("name")) {
         QString error;
         name = panenames::normalized(r.value("name").toString(), &error);
         if (name.isNull()) return c->reply(fail(error));
-        if (!panenames::holderOf(name, paneDirectory()).isEmpty())
-            return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
+        if (const QString taken = nameTaken(name, replaces); !taken.isEmpty()) return c->reply(fail(taken));
     }
     QSet<QString> tabs;
     for (TerminalView* v : panes()) tabs.insert(v->tabId());
@@ -2162,16 +2563,19 @@ void Automation::newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const
     QVariantMap options = sandboxOptions(c, r);
     options["newTabTitle"] = r.value("new_tab_title").toString().left(80);
     QPointer<IpcConnection> conn(c);
-    auto open = [this, conn, argv, options, name, worker](const QString& dir) {
+    auto open = [this, conn, argv, options, name, replaces, worker](const QString& dir) {
         if (!conn) return;
         const int id = m_nextRequest++;
         m_pendingSplits.insert(id, conn);
         if (!name.isEmpty()) m_pendingNames.insert(id, name);
+        if (!name.isEmpty() && !replaces.isEmpty()) m_pendingReplaces.insert(id, replaces);
         if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
         emit splitRequested(id, QString(), "row", dir, argv, false, options);
     };
     if (!r.contains("worktree")) return open(cwd);
-    inBackground(this, [branch, cwd]() { return worktree::ensure(branch, cwd); },
+    const worktree::Source trust =
+        r.contains("worktree_repo") ? worktree::Source::UntrustedBranch : worktree::Source::Trusted;
+    inBackground(this, [branch, cwd, trust]() { return worktree::ensure(branch, cwd, trust); },
                  [conn, open](const worktree::Result<QString>& res) {
                      if (!conn) return;
                      if (!res.value) return conn->reply(fail(res.error));
@@ -2201,7 +2605,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                                          "pane_send_text", "pane_run",  "pane_send_key",     "pane_read",
                                          "pane_rename",  "events",      "wait_agent_status", "wait_output",
                                          "pane_message", "wait_children", "task_accept", "task_close",
-                                         "pane_sandbox_info", "approval_list", "agent_summary", "verify_run"};
+                                         "task_send_back", "pane_sandbox_info", "approval_list", "agent_summary", "verify_run"};
     if (targeted.contains(action) && !(c->restricted() && action == "approval_list") && r.value("pane_id").isString()) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
@@ -2222,6 +2626,18 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         return out >= 1 && out <= 3600000;
     };
 
+    // Confinement follows the caller, not the socket: a request from a
+    // sandboxed pane is restricted on the main socket too, and so is all
+    // this connection does after.
+    const QString callerPaneId = callerPane(c);
+    if (const TerminalView* from = pane(callerPaneId); from && from->sandboxed()) c->setRestricted(true);
+    // A queue reviewer's pane takes no typing or mail from an agent's pane,
+    // its worker's included (cortlandd's agentDrivesQueueReviewer).
+    if ((action == "pane_run" || action == "pane_send_text" || action == "pane_send_key" ||
+         action == "pane_message") &&
+        isUuid(paneId) && agentDrivesQueueReviewer(callerPaneId, paneId))
+        return c->reply(fail(QString::fromLatin1(taskboard::kQueueReviewerRefusal).arg(action)));
+
     // The sandbox socket: a request acts only on panes its own may drive or
     // see (mayDrive, maySee), and never on what's outside its sandbox.
     const bool restricted = c->restricted();
@@ -2231,7 +2647,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         static const QStringList driving = {"pane_focus",     "pane_close",       "pane_send_text",  "pane_run",
                                             "pane_send_key",  "pane_read",        "pane_rename",     "wait_output",
                                             "agent_status",   "report_telemetry", "reset_telemetry", "task_accept",
-                                            "task_close"};
+                                            "task_close",     "task_send_back"};
         static const QStringList seeing = {"pane_message", "wait_agent_status", "pane_sandbox_info"};
         if (driving.contains(action) && isUuid(paneId) && !mayDrive(c, pane(paneId))) return refuse();
         if (seeing.contains(action) && isUuid(paneId) && !maySee(c, pane(paneId))) return refuse();
@@ -2255,7 +2671,9 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             return c->reply(fail("Worktrees can't be removed or pruned from a sandboxed pane"));
     }
 
-    if (action == "ping") return c->reply(ok());
+    // Its build id: cortland-ctl tells an older Cortland that needs a restart
+    // from an unknown command by it.
+    if (action == "ping") return c->reply(ok({{"build_id", cortlandd::buildId()}}));
 
     // Linux addition, for the Omarchy bar widget and Waybar: how many agents
     // are working and how many need the person, with each agent's row.
@@ -2362,25 +2780,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         m_verify(target, r.value("wait").toBool(), [conn](const QVariantMap& result) {
             if (!conn) return;
             if (!result.value("ok").toBool()) return conn->reply(fail(result.value("error").toString()));
-            QJsonObject out{{"root", result.value("root").toString()}, {"status", result.value("status").toString()}};
-            if (result.contains("checks")) {
-                QJsonArray checks;
-                for (const QVariant& v : result.value("checks").toList()) {
-                    const QVariantMap m = v.toMap();
-                    checks << QJsonObject{{"name", m.value("name").toString()},
-                                          {"command", m.value("command").toString()},
-                                          {"state", m.value("state").toString() == "timedOut" ? QStringLiteral("timed_out")
-                                                                                              : m.value("state").toString()},
-                                          {"exit_code", m.value("exitCode").toInt()},
-                                          {"duration_ms", m.value("durationMs").toLongLong()},
-                                          {"output_tail", m.value("outputTail").toString()}};
-                }
-                out["checks"] = checks;
-                if (result.value("reused").toBool()) out["reused"] = true;
-                out["passed"] = result.value("passed").toInt();
-                out["failed"] = result.value("failed").toInt();
-            }
-            conn->reply(ok(out));
+            conn->reply(ok(verify::resultJson(result)));
         });
         return;
     }
@@ -2497,7 +2897,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (!v) return c->reply(fail("Pane not found"));
         const QString sender = callerPane(c);
         if (sender == paneId) return c->reply(fail("A pane can't send a message to itself"));
-        const bool queued = !runsAgent(v);
+        bool queued = !runsAgent(v);
         taskboard::Worker* fromWorker = nullptr;
         taskboard::Task* fromTask = taskOfWorker(sender, &fromWorker);
         taskboard::Worker* toWorker = nullptr;
@@ -2510,21 +2910,30 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         taskboard::Task* task = fromTask ? fromTask : toTask;
         QString label = pane(sender) ? senderLabel(sender) : QStringLiteral("outside Cortland");
         if (task && !sender.isEmpty() && sender == task->leadPane) label = task->id + QStringLiteral(" lead");
-        deliver(paneId, agentmail::wrap(label, text, {{"task", task ? task->id : QString()}}));
+        const QString taskId = task ? task->id : QString();
+        if (sender.isEmpty() || m_parentOf.value(sender) != paneId)
+            deliver(paneId, agentmail::wrap(label, text, {{"task", taskId}}));
+        else if (tellLead(sender, paneId, label, text, taskId, {{"type", "message"}}))
+            queued = false;  // a worker writing to its lead, whose wait took it
         if (task) {
             const QString to = toWorker && toTask == task ? taskboard::label(*toWorker)
                                : paneId == task->leadPane ? QStringLiteral("lead")
                                                           : senderLabel(paneId);
             const QString who = fromWorker ? taskboard::label(*fromWorker) : sender == task->leadPane ? QStringLiteral("lead") : label;
             // The lead's answer to a question, or feedback on a report, sets
-            // the worker going again.
-            if (toWorker && toTask == task && sender == task->leadPane &&
-                (toWorker->status == "waiting on lead" || toWorker->status == "reported"))
-                toWorker->status = "working";
+            // the worker going again. So does the person's (Send it back on
+            // the proof card: no pane of theirs).
+            const bool fromLeadOrYou = sender == task->leadPane || (sender.isEmpty() && !c->restricted());
+            bool setAside = false;
+            if (toWorker && toTask == task && fromLeadOrYou) {
+                if (toWorker->status == "waiting on lead" || toWorker->status == "reported") toWorker->status = "working";
+                setAside = taskboard::feedbackSetsProofAside(*toWorker);
+            }
             logToTask(*task, who, to, "message", text);
+            if (setAside)
+                logToTask(*task, QStringLiteral("Cortland"), taskboard::label(*toWorker), "note",
+                          taskboard::proofSetAsideText());
         }
-        // A worker writing to its lead wakes the lead's wait.
-        if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) workerEvent(sender, {{"type", "message"}});
         QJsonObject result{{"from", label}};
         if (queued) {
             result["queued"] = true;
@@ -2539,10 +2948,6 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         const QString lead = r.contains("pane_id") ? paneId : callerPane(c);
         if (!isUuid(lead) || !pane(lead))
             return c->reply(fail("wait_children needs a pane: run it inside one, or name one"));
-        const bool hasWorkers = std::any_of(m_parentOf.cbegin(), m_parentOf.cend(),
-                                            [&](const QString& p) { return p == lead; });
-        if (!hasWorkers && !m_childEvents.contains(lead))
-            return c->reply(fail("No workers report to that pane; start them with report (cortland-ctl run)"));
         return waitChildren(c, lead, t);
     }
 
@@ -2580,10 +2985,16 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             return invalid();
         TerminalView* v = terminal();
         if (!v) return c->reply(fail("Terminal pane not found"));
-        v->sendText(r.value("text").toString());
-        if (action == "pane_send_text") return c->reply(ok());
-        // TUIs treat a burst of input as a paste and would swallow a carriage
-        // return inside it, so Enter goes separately after a pause.
+        if (action == "pane_send_text") {
+            v->sendText(r.value("text").toString());
+            return c->reply(ok());
+        }
+        // Typed as a paste (bracketed when the program asked for it), as
+        // sendToAgent does: Codex takes fast unbracketed keystrokes for a
+        // paste it can't see the end of, and the Enter after them becomes a
+        // newline in its composer instead of sending. Enter goes separately
+        // after a pause, outside the paste.
+        v->paste(r.value("text").toString());
         QPointer<IpcConnection> conn(c);
         QPointer<TerminalView> view(v);
         QTimer::singleShot(150, this, [conn, view] {
@@ -2665,7 +3076,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         for (const QString& id : m_telemetry.keys())
             if (id != paneId && !pane(id) && !m_headless.contains(id)) m_telemetry.remove(id);
         for (const QString& id : m_paneLog.keys())
-            if (id != paneId && !pane(id)) m_paneLog.remove(id);
+            if (id != paneId && !pane(id) && !m_headless.contains(id)) m_paneLog.remove(id);
         // The session the pane is now in. A SessionStart means a new one even
         // when its log can't be named, so the old title goes either way.
         const QString logPath = r.value("log_path").toString();
@@ -2805,6 +3216,14 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             if (dir.isEmpty()) return invalid();
         } else if (TerminalView* v = restricted ? sandboxed : pane(m_currentPaneId)) {
             dir = v->workingDirectory();
+            // The focused pane's: a sandboxed one's workspace, not the folder
+            // its agent is in (see splitRequest).
+            if (!restricted && v->sandboxed()) {
+                if (!gitConfigProtected(v))
+                    return c->reply(fail("The focused pane is sandboxed and wasn't started in a git repository: name "
+                                         "one with --cwd"));
+                dir = v->sandboxRoot();
+            }
         }
         if (restricted) {
             // Only its own repository's worktrees, and only where the sandbox
@@ -2897,6 +3316,13 @@ void Automation::setApprovalDesk(ApprovalDesk* desk) {
         TerminalView* v = pane(paneId);
         return v ? v->sandboxRoot() : QString();
     });
+    // (A queue item's panes, with their evidence folder, are cortlandd's.)
+    desk->setProjectResolver([this](const QString& paneId) -> approval::Project {
+        TerminalView* v = pane(paneId);
+        if (!v) return {};
+        if (v->sandboxed()) return {true, {}};
+        return {false, {approval::projectRoot(v->workingDirectory())}};
+    });
 }
 
 bool Automation::sandboxAvailable() const { return Sandbox::available(); }
@@ -2917,10 +3343,16 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
     }
     m_headless.clear();
     m_headlessOrder.clear();
+    m_tabChecks.clear();
     for (auto it = sessions.constBegin(); it != sessions.constEnd(); ++it) {
         const QJsonObject st = it.value().toObject();
         const QString paneId = st.value(QStringLiteral("paneId")).toString();
-        if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) continue;
+        if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) {
+            // A queue worker in a tab (whose pane may not be back yet).
+            if (const QJsonObject c = st.value(QStringLiteral("checks")).toObject(); !paneId.isEmpty() && !c.isEmpty())
+                m_tabChecks.insert(paneId, c.toVariantMap());
+            continue;
+        }
         Headless h;
         h.sessionId = it.key();
         h.paneId = paneId;
@@ -2941,6 +3373,9 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it)
             if (it.value().isObject() && !it.value().toObject().isEmpty()) m_paneProofs.insert(it.key(), it.value().toObject());
     }
+    // Finished proof of closed panes, as cortlandd keeps it.
+    if (snapshot.value(QStringLiteral("keptProofs")).isArray())
+        m_keptProofs = keptproof::fromJson(snapshot.value(QStringLiteral("keptProofs")).toArray());
     if (snapshot.contains(QStringLiteral("tasks"))) {
         m_tasks.clear();
         for (const QJsonValue& v : snapshot.value(QStringLiteral("tasks")).toArray()) {
@@ -2992,11 +3427,14 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         return;
     }
     if (kind == QLatin1String("session_exited") || kind == QLatin1String("session_closed")) {
+        if (kind == QLatin1String("session_closed")) m_tabChecks.remove(event.value(QStringLiteral("paneId")).toString());
         const QString sid = event.value(QStringLiteral("sessionId")).toString();
         for (auto it = m_headless.begin(); it != m_headless.end(); ++it) {
             if (it->sessionId != sid) continue;
             if (kind == QLatin1String("session_closed")) {
+                keepLocally(it.key());
                 m_paneProofs.remove(it.key());
+                m_paneLog.remove(it.key());
                 m_headlessOrder.removeAll(it.key());
                 m_headless.erase(it);
             } else {
@@ -3023,6 +3461,12 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         if (auto it = m_headless.find(paneId); it != m_headless.end()) {
             it->checks = event.value(QStringLiteral("checks")).toObject().toVariantMap();
             emit agentRowsChanged();
+        } else if (!paneId.isEmpty()) {
+            const QVariantMap checks = event.value(QStringLiteral("checks")).toObject().toVariantMap();
+            if (checks.isEmpty()) m_tabChecks.remove(paneId);
+            else m_tabChecks.insert(paneId, checks);
+            emit agentRowsChanged();
+            askAboutChecks(paneId);
         }
         return;
     }
@@ -3049,12 +3493,20 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
                 ag && m_titles) {
                 m_titles->request(logPath, *ag);
             }
+        } else if (tel.isEmpty()) {
+            // reset_telemetry: a new session whose log can't be named.
+            m_paneLog.remove(paneId);
         }
         emit telemetryChanged(paneId);
         emit agentRowsChanged();
         return;
     }
-    if (kind == QLatin1String("proof")) {
+    if (kind == QLatin1String("kept_proofs")) {
+        m_keptProofs = keptproof::fromJson(event.value(QStringLiteral("kept")).toArray());
+        emit agentRowsChanged();
+        return;
+    }
+        if (kind == QLatin1String("proof")) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
         const QJsonObject p = event.value(QStringLiteral("proof")).toObject();
         if (paneId.isEmpty()) return;

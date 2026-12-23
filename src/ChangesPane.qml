@@ -82,7 +82,9 @@ FocusScope {
     ChangesModel {
         id: changes
         active: pane.visible
-        onScrollRequested: (row) => { list.scrollRow = row; Qt.callLater(list.settle) }
+        onScrollRequested: (row) => { list.scrollRow = row; list.scrollCentered = false; Qt.callLater(list.settle) }
+        // A risk warning's line: in the middle, so what's around it shows.
+        onLineRequested: (row) => { list.scrollRow = row; list.scrollCentered = true; Qt.callLater(list.settle) }
         onFailed: (title, message) => { failure.title = title; failure.text = message; failure.open() }
     }
 
@@ -382,18 +384,20 @@ FocusScope {
             switch (state) {
             case "passed": return appTheme.success
             case "failed": case "timedOut": return appTheme.error
-            case "running": return appTheme.warning
+            case "running": case "waitTimedOut": return appTheme.warning
             default: return appTheme.overlay0
             }
         }
         function detail(c) {
             const secs = (c.durationMs / 1000).toFixed(c.durationMs < 10000 ? 1 : 0)
             switch (c.state) {
-            case "passed": return qsTr("passed in %1 s").arg(secs)
+            case "passed": return qsTr("passed in %1 s").arg(secs) + (c.reason ? " (" + c.reason + ")" : "")
             case "failed": return c.exitCode >= 0 ? qsTr("failed with exit code %1 after %2 s").arg(c.exitCode).arg(secs)
                                                   : qsTr("failed after %1 s").arg(secs)
-            case "timedOut": return qsTr("timed out after %1 s").arg(vs.timeoutSeconds)
-            case "running": return qsTr("running")
+            case "timedOut": return c.reason || qsTr("timed out after %1 s").arg(vs.timeoutSeconds)
+            case "waitTimedOut": return c.reason
+            case "running": return c.waiting ? qsTr("waiting for %1; its timeout doesn't run meanwhile").arg(c.lockName || qsTr("a lock"))
+                                             : qsTr("running")
             case "queued": return qsTr("waiting to run")
             default: return qsTr("stopped: a newer turn restarted the checks")
             }
@@ -475,7 +479,7 @@ FocusScope {
                             required property var modelData
                             required property int index
                             readonly property bool settled: modelData.state !== "running" && modelData.state !== "queued"
-                            readonly property bool failed: modelData.state === "failed" || modelData.state === "timedOut"
+                            readonly property bool failed: modelData.state === "failed" || modelData.state === "timedOut" || modelData.state === "waitTimedOut"
                             check: modelData
                             open: checksBar.expanded === index
                             chevron: failed ? (open ? "▲" : "▼") : ""
@@ -505,7 +509,9 @@ FocusScope {
                         visible: text.length > 0
                         height: 22
                         verticalAlignment: Text.AlignVCenter
-                        text: checksBar.status === "idle" ? qsTr("not run yet")
+                        text: checksBar.vs.elsewhere && checksBar.status === "idle" ? qsTr("not run here; the worker's own are on its row in Agents")
+                              : checksBar.vs.elsewhere && checksBar.status === "done" ? qsTr("run by you; the worker's own are on its row in Agents")
+                              : checksBar.status === "idle" ? qsTr("not run yet")
                               : checksBar.status === "checking" ? qsTr("checking where .cortland/verify.toml came from…")
                               : checksBar.status === "untrusted" ? (checksBar.vs.asked ? qsTr("waiting for your answer about .cortland/verify.toml")
                                                                                        : qsTr("not run: .cortland/verify.toml needs your OK"))
@@ -536,7 +542,8 @@ FocusScope {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 6
                     BarButton {
-                        visible: checksBar.status === "done" && checksBar.vs.failed > 0
+                        // Not for a check that only gave up waiting for a lock: nothing to fix.
+                        visible: checksBar.status === "done" && (checksBar.vs.repairable || 0) > 0
                         primary: true
                         label: bar.tight ? qsTr("Send failures") : qsTr("Send failures to agent")
                         tip: qsTr("Send each failed command, its exit code and the end of its output to the agent")
@@ -643,7 +650,10 @@ FocusScope {
         height: visible ? 26 : 0
         color: appTheme.surface0
         Text {
+            objectName: "changesNote"
             x: 12
+            width: parent.width - 48
+            elide: Text.ElideRight
             anchors.verticalCenter: parent.verticalCenter
             text: changes.note
             color: appTheme.foreground
@@ -673,6 +683,7 @@ FocusScope {
     // --- the rows --------------------------------------------------------------------
     ListView {
         id: list
+        objectName: "changesList"
         anchors.top: noteBar.bottom
         anchors.left: parent.left
         anchors.right: parent.right
@@ -689,9 +700,10 @@ FocusScope {
         // unless the model asked to show a file, which wins.
         property real keptY: 0
         property int scrollRow: -1
+        property bool scrollCentered: false
         function settle() {
             if (scrollRow >= 0) {
-                positionViewAtIndex(scrollRow, ListView.Beginning)
+                positionViewAtIndex(scrollRow, scrollCentered ? ListView.Center : ListView.Beginning)
                 pane.cursor = scrollRow
                 scrollRow = -1
                 return
@@ -921,6 +933,8 @@ FocusScope {
                     required property int emphasisLength
                     required property var comments
                     required property bool commented
+                    // The line a risk warning's Show change asked for.
+                    required property bool target
                     readonly property bool isAdded: rowKind === "added"
                     readonly property bool isRemoved: rowKind === "removed"
                     readonly property bool isHeader: rowKind === "hunk" || rowKind === "separator"
@@ -935,6 +949,16 @@ FocusScope {
                     height: Math.max(pane.lineHeight, lineText.contentHeight + pane.lineHeight - pane.textHeight)
                     color: isHeader ? Qt.alpha(Qt.color(appTheme.accent), 0.08)
                            : tint.a > 0 ? Qt.rgba(tint.r, tint.g, tint.b, 0.12) : "transparent"
+                    // The line a risk warning points at: outlined in the
+                    // warning's color, so it's found at a glance.
+                    Rectangle {
+                        objectName: "targetLine"
+                        visible: ln.target
+                        anchors.fill: parent
+                        color: Qt.alpha(Qt.color(appTheme.warning), 0.18)
+                        border.color: appTheme.warning
+                        border.width: 1
+                    }
                     // A thin bar beside the change block the cursor is on.
                     Rectangle { visible: pane.cursor === ln.index; width: 3; height: parent.height; color: appTheme.accent }
                     // Lines a comment quotes.

@@ -12,6 +12,8 @@
 #include <functional>
 
 #include "agentinbox.h"
+#include "keptproof.h"
+#include "proofagain.h"
 #include "panenames.h"
 #include "proof.h"
 #include "taskboard.h"
@@ -76,8 +78,8 @@ public:
     static Automation* instance();
     // The control socket's path, exported to panes as CORTLAND_SOCKET_PATH.
     static QString socketPath();
-    // The restricted socket mounted into sandboxed panes (next to the real
-    // one: cortland-sandbox.sock).
+    // The restricted socket mounted into sandboxed panes, in a folder of its
+    // own beside the real one (cortland-sandbox/cortland.sock).
     static QString sandboxSocketPath();
     static void setSocketPath(const QString& path);
 
@@ -123,6 +125,19 @@ public:
                                            int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
                                            std::function<void(bool waiting)> waiting)>;
     void setProofRunner(ProofRunner runner) { m_runProof = std::move(runner); }
+    // A queue item's checks on its pinned base (VerifyModel::runBaseline), and
+    // stopping them; without, verify_baseline says they can't run here.
+    using BaselineRunner = std::function<void(const QString& paneId, const QString& dir, int through,
+                                              std::function<void(const QVariantMap& result)> done, const QString& narrow)>;
+    using BaselineStopper = std::function<bool(const QString& dir, const QString& why)>;
+    void setBaselineRunner(BaselineRunner run, BaselineStopper stop) {
+        m_runBaseline = std::move(run);
+        m_stopBaseline = std::move(stop);
+    }
+    // A queue item's narrowed checks (VerifyModel::runNarrow).
+    using NarrowRunner = std::function<void(const QString& paneId, const QString& base,
+                                            std::function<void(const QVariantMap& result)> done)>;
+    void setNarrowRunner(NarrowRunner run) { m_runNarrow = std::move(run); }
     // A proof's screenshot parts (VerifyModel::runProofShots), and Try it's
     // site (VerifyModel::startProofSite / stopProofSite, `stop`); without
     // them, they can't run, and the parts say so.
@@ -135,6 +150,9 @@ public:
     void setSiteRunner(SiteRunner runner) { m_runSite = std::move(runner); }
     // Why a checkout's [proof] serve may not start yet (VerifyModel::siteRefusal).
     void setSiteRefusal(std::function<QString(const QString& root)> refusal) { m_siteRefusal = std::move(refusal); }
+    // Run again, from the proof card, in a window with no cortlandd
+    // (proofagain.h); without it, it's refused.
+    void setProofAgain(VerifyModel* verify);
     // The pane a worker reports to (it was started with `report`), or empty.
     Q_INVOKABLE QString parentOf(const QString& paneId) const { return m_parentOf.value(paneId); }
 
@@ -154,23 +172,47 @@ public:
     // A headless session's reopen descriptor (as MultiWindowState gives
     // them), for opening it in a pane; empty when there is none.
     Q_INVOKABLE QVariantMap headlessDescriptor(const QString& paneId) const;
+    // The agent ("claude", "codex", "agy", "pi") whose hook last reported the
+    // pane's usage, told from the log it named. Empty when none has, or that
+    // agent's session is over.
+    QString reportedAgent(const QString& paneId) const;
+    // The pane id of the one pane here or headless worker now in the agent
+    // session logged at `logPath`, for Session Recall. Empty when none is, or
+    // more than one.
+    QString paneRunningSession(const QString& logPath) const;
     // Whether `paneId` is a headless session (no pane here, or only the
     // agent view's).
     // Whether the attached cortlandd runs headless sessions' checks (an older
     // one doesn't: the window then does for the one in the agent view).
     void setDaemonRunsChecks(std::function<bool()> answer) { m_daemonRunsChecks = std::move(answer); }
+    // And whether it runs queue workers', in a tab or not.
+    void setDaemonRunsQueueChecks(std::function<bool()> answer) { m_daemonRunsQueueChecks = std::move(answer); }
     // The risky change alarm's warnings for a row (RiskCenter::summary).
     void setRiskSummary(std::function<QVariantMap(const QString& paneId)> summary) { m_riskSummary = std::move(summary); }
     // The files a pane's last turn changed, repository-relative (the
     // TurnCoordinator's), for proof on a pane that isn't a task's worker.
     void setTurnFiles(std::function<QStringList(const QString& paneId)> files) { m_turnFiles = std::move(files); }
+    // Kept proof (keptproof.h): finished proof whose pane closed, listed at
+    // the inbox's end (row "kept", paneId "kept:<id>") until dismissed. With
+    // a cortlandd that keeps it (`daemonKeeps` true), its list is shown and
+    // Dismiss goes to it through `dismiss` (task_proof_dismiss); else this
+    // window keeps its own panes'.
+    void setKeptProofs(std::function<bool()> daemonKeeps, std::function<void(const QString& id)> dismiss) {
+        m_daemonKeepsProofs = std::move(daemonKeeps);
+        m_dismissKept = std::move(dismiss);
+    }
+    Q_INVOKABLE void dismissKeptProof(const QString& id);
+    QList<QJsonObject> keptProofs() const { return m_keptProofs; }
     // A headless session's id in cortlandd, or empty.
     QString headlessSession(const QString& paneId) const { return m_headless.value(paneId).sessionId; }
     // cortlandd, not this window, snapshots and checks this pane's turns: a
-    // headless session shown in the agent view.
-    bool checksElsewhere(const QString& paneId) const {
-        return m_headless.contains(paneId) && m_daemonRunsChecks && m_daemonRunsChecks();
-    }
+    // headless session shown in the agent view, or a queue task's worker.
+    bool checksElsewhere(const QString& paneId) const;
+    // Emits checksNeedAnswer if that's what the pane's checks wait for, once
+    // for each of its turns.
+    void askAboutChecks(const QString& paneId);
+    // Whether a pane here, checked elsewhere, works in the checkout `root`.
+    bool checksElsewhereIn(const QString& root) const;
     // Whether cortlandd snapshotted the turn that began at `startedAt`: the
     // pane is checked elsewhere, or was when that turn began (Keep as tab).
     bool turnBeganElsewhere(const QString& paneId, const QDateTime& startedAt) const;
@@ -191,7 +233,13 @@ public:
     Q_INVOKABLE void recordTabCosts(const QString& tabId);
     Q_INVOKABLE void recordAllCosts();
     // Whether the pane's most recent command exited non-zero, for the tab's ✗.
-    Q_INVOKABLE bool lastCommandFailed(const QString& paneId) const { return m_lastExit.value(paneId, 0) != 0; }
+    Q_INVOKABLE bool lastCommandFailed(const QString& paneId) const { return m_lastCommand.value(paneId).exitCode != 0; }
+    // "Last command: ✓ exit 0 · 4.9s", for the tab's tooltip; empty before the
+    // pane's first command has finished.
+    Q_INVOKABLE QString lastCommandSummary(const QString& paneId) const;
+    // "✗ exit 1 · 2m 5s", worded as on the Mac; no time when `duration`
+    // (seconds) is negative.
+    static QString commandOutcome(int exitCode, double duration);
     // The next pane needing attention after `fromPaneId`: waiting for input
     // first, then a failed command, then finished, then working. Empty when
     // there is none. `fromBar`: the order of the bar widget, which counts those
@@ -221,6 +269,12 @@ public:
 
 signals:
     void currentPaneIdChanged();
+    // A shell command finished in the pane showing this cortlandd session, so
+    // the agent session it was in is over. Not one seen again in its replay.
+    void shellCommandFinished(const QString& sessionId);
+    // The same moment as the `command` event (protocol §4.3), for cortlandd to
+    // pass on to its `events` subscribers.
+    void commandEvent(const QJsonObject& event);
     // A pane joined (or rejoined under a new id), for listeners that follow
     // every pane's agent.
     void paneRegistered(TerminalView* view);
@@ -248,6 +302,9 @@ signals:
     // VerifyModel::savePane gives them, are this window's now that the pane
     // has attached.
     void checksReleased(const QString& paneId, const QVariantMap& checks);
+    // cortlandd can't run the checks of a queue worker in a tab here until
+    // the verify.toml in `root` is allowed.
+    void checksNeedAnswer(const QString& root);
     // A headless session became a pane here with a turn under way: what that
     // turn is scanned against (TurnCoordinator::saveBaseline).
     void turnReleased(const QString& paneId, const QJsonObject& baseline);
@@ -264,6 +321,12 @@ private:
     QJsonObject agentListItem(TerminalView* view, const QDateTime& now) const;
     // Every pane with its name and tab title, for finding one by name.
     QList<panenames::Pane> paneDirectory() const;
+    // Names `paneId`, taking the name over from a pane that doesn't hold it
+    // (exited, or `replaces`): renamePane with the pane it stands in for.
+    QString giveName(const QString& paneId, const QString& name, const QString& replaces);
+    // Why a new pane can't be named `name` (a live pane other than
+    // `replaces` holds it), or an empty string.
+    QString nameTaken(const QString& name, const QString& replaces) const;
     // Whether a pane can take a message: it runs a program (a worker, or
     // something in the foreground), not a bare shell prompt that would run
     // the text as a command.
@@ -271,10 +334,21 @@ private:
     bool runsAgent(TerminalView* view) const;
     // Queues an envelope for a pane; it's typed in, then Enter, once nobody
     // has typed there for a moment, one message at a time.
-    void deliver(const QString& paneId, const QString& envelope);
+    // `event`: what it says as a wait_children event, when a worker's news
+    // for its lead (tellLead).
+    void deliver(const QString& paneId, const QString& envelope, const QJsonObject& event = {});
     void flushOutbox(const QString& paneId);
-    // Something happened to a worker that its lead may be waiting on.
+    // Something happened to a worker that its lead may be waiting on, and that
+    // is never typed (its agent's state): kept for the next wait.
     void workerEvent(const QString& childId, QJsonObject event);
+    // A worker's report, question, message or exit, told to its lead once: in
+    // a live wait_children's reply (true), or typed into the lead's pane.
+    bool tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
+                  const QString& taskId, QJsonObject event);
+    QJsonObject buildChildEvent(const QString& childId, QJsonObject event);
+    IpcConnection* takeChildWaiter(const QString& lead);
+    void keepChildEvent(const QString& lead, const QJsonObject& event);
+    QList<QJsonObject> takeChildEvents(const QString& lead);
     void onPaneFinished(TerminalView* view, int exitCode);
     void waitChildren(IpcConnection* c, const QString& lead, int timeoutMs);
     // pane_split's work, shared with task_spawn (`worker`: "task worker-id"
@@ -302,6 +376,10 @@ private:
     // drive, and its lead (the pane it reports to, or its task's lead).
     bool maySee(IpcConnection* c, const TerminalView* target) const;
     bool maySeeFrom(const TerminalView* caller, const TerminalView* target) const;
+    // Whether `caller` is an agent's pane (an agent running, or a task's
+    // worker) other than `target`, and `target` a queue item's reviewer
+    // (taskboard::isQueueReviewer): then it may not type into or message it.
+    bool agentDrivesQueueReviewer(const QString& caller, const QString& target) const;
     // For a request from a sandboxed pane: the directory a new pane may open
     // in. `requested` (empty for none) must be inside the caller's workspace;
     // otherwise `fallback` if it is, else the workspace (home when the caller
@@ -323,6 +401,13 @@ private:
     // proofWhy), from what Cortland knows (proof::decide).
     void addProof(QVariantMap& row, const taskboard::Task* task, const taskboard::Worker* worker,
                   const QString& root, const QVariantMap& risk, const QString& checksText) const;
+    // The proof fields from what was sent and decided on: addProof's, and a
+    // kept proof's row's.
+    void fillProof(QVariantMap& row, const proof::Proof& sent, proof::Signals sig, const QString& report,
+                   const QString& root, const QString& checksText) const;
+    QVariantMap keptRow(const QJsonObject& entry, const QDateTime& now) const;
+    // A closing pane's finished proof, kept here when cortlandd doesn't keep it.
+    void keepLocally(const QString& paneId);
     proof::Config proofConfig(const QString& root) const;
     QJsonObject taskJson(const taskboard::Task& task) const;
     // A worker's status as its header and the Agents panel show it:
@@ -354,7 +439,11 @@ private:
     QStringList m_order;  // registration order, for stable listings
     QHash<QString, QJsonObject> m_lastAgentEvent;
     QHash<QString, QDateTime> m_failedAt;
-    QHash<QString, int> m_lastExit;
+    struct LastCommand {
+        int exitCode = 0;
+        double duration = -1;  // seconds; negative when unknown
+    };
+    QHash<QString, LastCommand> m_lastCommand;
     QStringList m_tabOrder;
     QHash<QString, QVariantMap> m_telemetry;
     telemetry::RateCard m_rates;
@@ -371,9 +460,13 @@ private:
     QString sessionTitleOf(const QString& tabId, const QList<TerminalView*>& views) const;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     VerifyHandler m_verify;
+    NarrowRunner m_runNarrow;
+    BaselineRunner m_runBaseline;
+    BaselineStopper m_stopBaseline;
     ProofRunner m_runProof;
     ShotRunner m_runShots;
     SiteRunner m_runSite;
+    ProofAgain* m_proofAgain = nullptr;
     std::function<QString(const QString& root)> m_siteRefusal;
     // Stores a proof that arrived, and starts its commands; the reply's
     // {commands, skipped, maxCommands}.
@@ -396,6 +489,12 @@ public:
     // for a pane answers the one before it "A newer proof replaced it".
     // `answer` replies to cortlandd's request; `waiting` gets the
     // proof_waiting window updates. False when `req` isn't a proof_run.
+    // cortlandd's verify_narrow, verify_baseline, verify_narrow_baseline and
+    // verify_baseline_stop, answered through
+    // `answer`; false for any other request. Refused unless it's cortlandd's
+    // own (a client's request it forwards carries a restriction or a pid).
+    bool forwardedBaseline(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
+                           std::function<void(int, const QJsonObject&)> answer);
     bool forwardedProofRun(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
                            std::function<void(int reqId, const QJsonObject& resp)> answer,
                            std::function<void(const QJsonObject& update)> waiting);
@@ -410,9 +509,14 @@ private:
     QHash<QString, int> m_proofForwards;  // cortlandd's proof_run going, by pane
     quint64 m_proofConnection = 0;         // dropProofForwards' count
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
+    QHash<int, QString> m_pendingReplaces;  // the pane it takes that name over from
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
     QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to
-    QHash<QString, QStringList> m_outbox;   // pane -> envelopes waiting to be typed in
+    struct Mail {
+        QString envelope;
+        QJsonObject event;  // a worker's news: the lead's next wait takes it instead, until it's typed
+    };
+    QHash<QString, QList<Mail>> m_outbox;   // pane -> mail waiting to be typed in
     QSet<QString> m_flushing;               // panes with a delivery scheduled
     QHash<QString, QList<QJsonObject>> m_childEvents;  // lead -> events no wait has returned yet
     struct ChildWaiter {
@@ -438,10 +542,20 @@ private:
     // Headless sessions opened in a pane here, and when.
     QHash<QString, QDateTime> m_fromHeadless;
     std::function<bool()> m_daemonRunsChecks;
+    std::function<bool()> m_daemonRunsQueueChecks;
+    // cortlandd's checks of queue workers in a tab here, as Headless::checks.
+    QHash<QString, QVariantMap> m_tabChecks;
+    QSet<QString> m_askedChecks;  // checksNeedAnswer was emitted for their last turn
     std::function<QVariantMap(const QString&)> m_riskSummary;
     std::function<QStringList(const QString&)> m_turnFiles;
     // The last proof each pane that isn't a task's worker sent (proof::toJson).
     QHash<QString, QJsonObject> m_paneProofs;
+    QList<QJsonObject> m_keptProofs;
+    std::function<bool()> m_daemonKeepsProofs;
+    std::function<void(const QString&)> m_dismissKept;
+    // What the inbox last knew of each pane showing proof, for keepLocally
+    // once the pane is gone.
+    mutable QHash<QString, keptproof::Pane> m_proofPanes;
     // `[proof]` by checkout, with the verify.toml's modification time it was read at.
     mutable QHash<QString, std::pair<qint64, proof::Config>> m_proofConfigs;
     QHash<QString, Headless> m_headless;

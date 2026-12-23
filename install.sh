@@ -167,11 +167,53 @@ install_arch() {
     step "Installed. Start Cortland from your launcher or run: cortland"
 }
 
+# Cortland's agent hooks, as Preferences → Agents shows them: one line per
+# agent whose settings run Cortland's helpers. Read only.
+agent_hooks_found() {
+    grep -qs 'cortland-agent-status' "$HOME/.claude/settings.json" && say "    Claude Code: ~/.claude/settings.json"
+    grep -qs 'cortland-agent-status' "$HOME/.codex/config.toml" && say "    Codex: ~/.codex/config.toml"
+    [ -f "$HOME/.pi/agent/extensions/cortland-status.ts" ] && say "    Pi: ~/.pi/agent/extensions/cortland-status.ts"
+    grep -qs '"cortland"' "$HOME/.gemini/config/hooks.json" && say "    Antigravity (Gemini): ~/.gemini/config/hooks.json"
+    return 0
+}
+
+# Said before anything is removed, so there's still a Cortland to remove the
+# hooks with. They're the agents' settings, not Cortland's files, so this
+# script never edits them.
+agent_hooks_note() {
+    found="$(agent_hooks_found)"
+    [ -n "$found" ] || return 0
+    say "Cortland's agent hooks are still installed in:"
+    say "$found"
+    say "Uninstalling leaves them in place, running helpers that will be gone. To remove them first,"
+    say "open Cortland: Preferences → Agents → Remove (it shows what changes before it does anything)."
+    if [ -z "$noconfirm" ] && [ -r /dev/tty ] && (: </dev/tty) 2>/dev/null; then
+        printf 'Uninstall anyway and keep the hooks? [y/N] '
+        read -r answer </dev/tty || answer=""
+        case "$answer" in
+            y|Y|yes|YES) ;;
+            *) say "Nothing removed."; exit 1 ;;
+        esac
+    fi
+}
+
 uninstall_arch() {
     if pacman -Qq cortland >/dev/null 2>&1; then
+        # Preferences → Agents → Install (and the hook refresh at every
+        # start) copies the package's helpers into ~/.local/bin. Decide which
+        # are those copies now, while the package's own are there to compare.
+        PKG_FILES="$(pacman -Qlq cortland 2>/dev/null || true)"
+        sort_helpers
         step "Removing the cortland package (sudo pacman -R cortland)"
         stop_daemon /usr/bin/cortlandd
         tty_in sudo pacman -R $noconfirm cortland
+        PKG_FILES=""
+        if pacman -Qq cortland >/dev/null 2>&1; then
+            say "The cortland package is still installed; helpers in $BIN left as they are."
+            return 0
+        fi
+        # With an AppImage install too, uninstall_appimage reports what stays.
+        if [ -d "$APPS" ]; then remove_helpers quiet; else remove_helpers; fi
     else
         say "The cortland package isn't installed."
     fi
@@ -271,6 +313,90 @@ stop_daemon() {
     done
 }
 
+# --------------------------------------------- helpers in ~/.local/bin ---
+# The app copies its helpers into ~/.local/bin at every start (install.sh
+# links them until then). v0.1.x builds also put cortland-mcp there, which
+# no release ships any more. Uninstall removes only the ones Cortland wrote,
+# each judged on its own: being next to Cortland's helpers proves nothing.
+OLD_HELPERS="cortland-mcp"
+PKG_FILES=""
+HELPERS_OURS=""
+HELPERS_KEPT=""
+HELPERS_PRINTS=""
+
+# True if ~/.local/bin/$1 is Cortland's: a link into its folders, or a file
+# byte-identical to a copy in them, or (Arch) to the package's, listed in
+# PKG_FILES by uninstall_arch before pacman -R.
+cortland_wrote() { # helper name
+    _f="$BIN/$1"
+    if [ -L "$_f" ]; then
+        case "$(readlink "$_f")" in "$ROOT"/*) return 0 ;; esac
+        return 1
+    fi
+    [ -f "$_f" ] || return 1
+    for _r in "$ROOT"/runtime/*/"$1" "$APPS"/*/usr/bin/"$1"; do
+        [ -f "$_r" ] && cmp -s "$_f" "$_r" && return 0
+    done
+    _r="$(printf '%s\n' "$PKG_FILES" | grep -x ".*/bin/$1" | head -n1)"
+    [ -n "$_r" ] && [ -f "$_r" ] && cmp -s "$_f" "$_r"
+}
+
+# What ~/.local/bin/$1 is now: a link's target, or a file's checksum. Taken
+# when it's judged Cortland's and again just before it's removed, so one
+# replaced in between (say while pacman -R waits for an answer) stays.
+helper_print() { # helper name
+    _f="$BIN/$1"
+    if [ -L "$_f" ]; then printf 'link %s' "$(readlink "$_f")"
+    elif [ -f "$_f" ]; then
+        if command -v sha256sum >/dev/null 2>&1; then printf 'file %s' "$(sha256sum <"$_f" | cut -d' ' -f1)"
+        elif command -v shasum >/dev/null 2>&1; then printf 'file %s' "$(shasum -a 256 <"$_f" | cut -d' ' -f1)"
+        else printf 'file %s' "$(cksum <"$_f")"; fi
+    else printf 'gone'; fi
+}
+
+# Splits the helpers present in ~/.local/bin into HELPERS_OURS and
+# HELPERS_KEPT, and notes what each of HELPERS_OURS was.
+sort_helpers() {
+    HELPERS_OURS=""; HELPERS_KEPT=""; HELPERS_PRINTS=""
+    for h in $HELPERS $OLD_HELPERS; do
+        [ -e "$BIN/$h" ] || [ -L "$BIN/$h" ] || continue
+        if cortland_wrote "$h"; then
+            HELPERS_OURS="$HELPERS_OURS $h"
+            HELPERS_PRINTS="$HELPERS_PRINTS
+$h $(helper_print "$h")"
+        else
+            HELPERS_KEPT="$HELPERS_KEPT $h"
+        fi
+    done
+}
+
+# Removes those of HELPERS_OURS that are still what sort_helpers saw; says
+# which stay (unless "quiet": another pass will).
+remove_helpers() {
+    _gone=""; _changed=""
+    for h in $HELPERS_OURS; do
+        if [ "$(printf '%s\n' "$HELPERS_PRINTS" | grep "^$h " | head -n1)" = "$h $(helper_print "$h")" ]; then
+            rm -f "$BIN/$h"; _gone="$_gone $h"
+        else
+            _changed="$_changed $h"
+        fi
+    done
+    [ -n "$_gone" ] && say "    removed from $BIN:$_gone"
+    [ "${1:-}" = quiet ] && return 0
+    for h in $_changed; do
+        [ -e "$BIN/$h" ] || [ -L "$BIN/$h" ] || continue
+        say "    kept $BIN/$h: it changed during the uninstall, so it may not be Cortland's any more (delete it yourself if you don't use it)"
+    done
+    for h in $HELPERS_KEPT; do
+        if [ "$h" = cortland-mcp ]; then
+            say "    kept $BIN/$h: no copy or link Cortland made matches it (v0.1.x builds installed one; delete it yourself if it's that and you don't use it)"
+        else
+            say "    kept $BIN/$h: not a copy or link Cortland made (delete it yourself if you don't use it)"
+        fi
+    done
+    return 0
+}
+
 uninstall_appimage() {
     if [ ! -d "$APPS" ] && [ ! -e "$BIN/cortland" ]; then
         say "No Cortland AppImage install found in $ROOT."
@@ -279,21 +405,25 @@ uninstall_appimage() {
     step "Removing Cortland from $ROOT, $BIN, the launcher and icons"
     stop_daemon "$ROOT/runtime/current/cortlandd" "$APPS/current/usr/bin/cortlandd"
     if grep -q "install.sh" "$BIN/cortland" 2>/dev/null; then rm -f "$BIN/cortland"; fi
-    for h in $HELPERS; do
-        # Only the helpers Cortland put there: links into its folders, or
-        # copies of the bundled ones.
-        f="$BIN/$h"
-        if [ -L "$f" ]; then
-            case "$(readlink "$f")" in "$ROOT"/*) rm -f "$f" ;; esac
-        elif [ -f "$f" ] && [ -f "$ROOT/runtime/current/$h" ] && cmp -s "$f" "$ROOT/runtime/current/$h"; then
-            rm -f "$f"
-        fi
-    done
+    # Before the folders go: they're what the helpers are compared with.
+    sort_helpers
+    remove_helpers
     rm -rf "$APPS" "$ROOT/runtime"
     rm -f "$DESKTOP" "$ICON"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(dirname "$DESKTOP")" 2>/dev/null || true
     step "Removed. Settings and sessions stay in ~/.config/cortland and $ROOT."
-    say "Agent hooks Cortland added (Preferences → Agents) stay too; remove them there first if you want them gone."
+    agent_hooks_left
+}
+
+# After removal: what stayed in the agents' settings, and how to clear it by
+# hand now that there's no Preferences to do it from.
+agent_hooks_left() {
+    found="$(agent_hooks_found)"
+    [ -n "$found" ] || return 0
+    say "Cortland's agent hooks stay in:"
+    say "$found"
+    say "Delete the entries that run cortland-agent-status or cortland-telemetry (Antigravity: the \"cortland\""
+    say "hook set; Pi: that file), or reinstall Cortland and use Preferences → Agents → Remove."
 }
 
 # --------------------------------------------------------------- macOS ---
@@ -458,9 +588,11 @@ fi
 
 if [ "$action" = uninstall ]; then
     if is_arch && pacman -Qq cortland >/dev/null 2>&1; then
+        agent_hooks_note
         uninstall_arch
-        if [ -d "$APPS" ]; then uninstall_appimage; fi
+        if [ -d "$APPS" ]; then uninstall_appimage; else agent_hooks_left; fi
     else
+        if [ -d "$APPS" ] || [ -e "$BIN/cortland" ]; then agent_hooks_note; fi
         uninstall_appimage
     fi
 elif is_arch && [ -z "$url" ]; then

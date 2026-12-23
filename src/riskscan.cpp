@@ -619,6 +619,24 @@ QList<Finding> scan(const QList<turns::Change>& changes, const Options& options,
     return found.all;
 }
 
+QList<Finding> weakenedTests(const QList<turns::Change>& changes, QString* incomplete) {
+    QStringList why;
+    for (const turns::Change& c : changes) {
+        // Code git shows no lines of (a NUL byte makes it "binary") can't be read.
+        const bool unread = c.diff.isEmpty() || (c.diff.contains(QLatin1String("\nBinary files ")) && !c.diff.contains(QLatin1String("\n@@ ")));
+        if (c.status != git::FileStatus::Deleted && isCodeFile(c.path) && unread) {
+            why << QStringLiteral("git doesn't show what changed in %1").arg(c.path);
+            break;
+        }
+    }
+    bool complete = true;
+    QList<Finding> found = scan(changes, {}, &complete);
+    if (!complete) why << QStringLiteral("the change is too big to scan all of it");
+    if (incomplete) *incomplete = why.join(QStringLiteral("; "));
+    found.removeIf([](const Finding& f) { return f.category != Category::WeakenedTest; });
+    return found;
+}
+
 // MARK: - Hooks outside the diff
 
 namespace {

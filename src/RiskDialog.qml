@@ -83,6 +83,7 @@ ThemedDialog {
         spacing: 0
         ListView {
             id: list
+            objectName: "riskList"
             width: parent.width
             height: Math.min(contentHeight, (dialog.parent ? dialog.parent.height : 600) * 0.6)
             clip: true
@@ -130,7 +131,9 @@ ThemedDialog {
                         }
                         Label {
                             Layout.fillWidth: true
-                            text: item.modelData.path
+                            objectName: "riskLocation"
+                            // path:line when the warning is about one line.
+                            text: item.modelData.location || item.modelData.path
                             textFormat: Text.PlainText
                             color: appTheme.subtext0
                             font.pixelSize: 12

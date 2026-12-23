@@ -1,5 +1,7 @@
 #pragma once
 
+#include "proofask.h"
+
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -62,12 +64,12 @@ struct Step {
     QString action;  // open, click, type, wait, shot, reload, expect, gone
     QString value;   // open: a path on the site; click, wait, expect, gone: a
                      // selector; type: the text; shot: the caption
-    QString into;    // type: the field's selector (empty: where the focus is)
+    QString into{};  // type: the field's selector (empty: where the focus is)
     int ms = -1;     // wait: milliseconds, when it's a number rather than a selector
     // expect: what the match must show, beyond being visible: its text
     // contains `text`; a form field's value is exactly `field` (JSON "value").
-    std::optional<QString> text;
-    std::optional<QString> field;
+    std::optional<QString> text{};
+    std::optional<QString> field{};
     bool operator==(const Step&) const = default;
 };
 // A step that checks the page rather than drives it: "expect" and "gone".
@@ -90,16 +92,16 @@ struct Ran {
     int exitCode = -1;
     qint64 durationMs = 0;
     int timeoutSeconds = 0;  // the limit it ran under
-    QString output;  // head and tail, with what was cut marked (capOutput)
+    QString output{};  // head and tail, with what was cut marked (capOutput)
     QString note;    // why it didn't run, or ran only partly; a failed step's error
-    QList<Shot> shots;    // screenshot parts: what was taken, in order
+    QList<Shot> shots{};  // screenshot parts: what was taken, in order
     int failedStep = -1;  // screenshot parts: the step that failed, from 0
     bool cut = false;     // command parts: `output` lost some of the middle (capOutput)
     // Command parts whose output was cut: what the process printed that was
     // kept, its head and its tail apart, without the "[… cut …]" mark that
     // `output` shows between them. Expected texts are looked for in each
     // (never across the two, nor in the mark); none kept means none found.
-    QStringList kept;
+    QStringList kept{};
     bool operator==(const Ran&) const = default;
 };
 
@@ -270,8 +272,8 @@ struct Config {
     QStringList never;   // these don't, even when interfaceGlobs() lists them
     int commandTimeout = kDefaultCommandTimeout;  // command_timeout, seconds per command part
     int maxCommands = kDefaultMaxCommands;        // max_commands, run per proof; the rest are skipped
-    QString serve;  // serve: the command that starts the site, for screenshots and Try it
-    QString url;    // url: where it answers (http or https); empty when not set or not a URL
+    QString serve{};  // serve: the command that starts the site, for screenshots and Try it
+    QString url{};    // url: where it answers (http or https); empty when not set or not a URL
     int serveTimeout = kDefaultServeTimeout;      // serve_timeout: seconds to wait for `url` to answer
     bool operator==(const Config&) const = default;
 };
@@ -281,14 +283,15 @@ struct Config {
 Config configFrom(const QVariantMap& table);
 // The changed files that call for a card under `config`.
 QStringList cardFiles(const QStringList& changed, const Config& config);
+// Why a card for `changed` has no screenshots, when that's the project's
+// setup: interface files changed (cardFiles that are interfaceGlobs, so not
+// ones only `always` lists), none were taken, and `[proof]` lacks `serve` or
+// `url`.
+bool missingSite(const Proof& p, const QStringList& changed, const Config& config);
 // Every changed file is one `never` covers (and `always` doesn't): the
 // repository turned off cards for this change. `never = ["**"]` turns them
 // off for the repository.
 bool cardsOff(const QStringList& changed, const Config& config);
-
-// Whether the request (or a worker's part) asks for proof: "show me it
-// works", "prove it", "with proof", ... (not a bare "show me").
-bool asksForProof(const QString& text);
 
 // A pane's agent began a new turn (`next` is "working", from "done", "idle"
 // or no state yet, and its hooks say so): a plain pane's proof from the turn
@@ -378,6 +381,14 @@ QString restartedText();
 // cortlandd had a window run a pane's commands (where its checks run), and
 // the window went before answering.
 QString windowGoneText();
+// Whether two proofs are the same one, as sent: the same `at` and the same
+// things for Cortland to run, whatever came of them.
+bool sameProof(const Proof& a, const Proof& b);
+// `again`'s results (it was run again from the card) onto `p`. False, with
+// nothing changed, when it isn't the same proof (sameProof).
+bool takeResults(Proof* p, const Proof& again);
+// For the task log: "Run again from the proof card.", then ranLog and shotLog.
+QString againLog(const Proof& p);
 // For the task log once they've run: "Ran its commands: ✓ $ make test → exit 0 …".
 QString ranLog(const Proof& p);
 
@@ -408,6 +419,31 @@ QString shotsDirectory();
 // that has proof could be.
 QStringList hints(const Proof& p);
 
+// What a supervising agent reads of a worker's proof (`workers[].proof` in
+// `task_status`): the same judgments the card shows, as data. With `asked`
+// and `askedFrom` set (as the card's row sets them):
+//   {summary, at (ISO 8601), atMs, site?, outcome, counts: {parts, verified,
+//    observed, reported, unverified, failed, blocked, pending, missing},
+//    coverage ("known"/"unknown"), asked_from, asked: [{requirement, state
+//    (verified|weak|missing), parts: [i]}], parts: [{asked, kind, source
+//    ("agent"/"cortland"), claim, run?, steps?, expect?, outcome
+//    (evidenceName), state? (Ran::state), status? (ranText), exit_code?,
+//    duration_ms?, error?, failed_step?, assertions: [{what, state, counts,
+//    why}], output?, cut?, shots?: [{label, path, failure}], covers: [i]}]}
+// `outcome` is "failed" (a part failed), "pending" (one still runs),
+// "verified" (every part verified, a checklist known and none of it left
+// out), else "needs_a_look": with `coverage` "unknown" nothing says the parts
+// are everything asked, so all of them verified is still "needs_a_look". The checks aren't in it: they're the checkout's.
+QJsonObject results(const Proof& p);
+
+// A task worker's stored proof (proof::toJson) as results(), with the
+// person's checklist from the task (askedFor: its request, the worker's part,
+// and whether it is the task's sole worker), as the card has it.
+QJsonObject workerResults(const QJsonObject& stored, const QString& request, const QString& part, bool soleWorker);
+
+// What makes good proof, in a few sentences: part of a worker's brief
+// (taskboard::brief) and of askText. cortland-panes/SKILL.md says the same.
+QString rulesText();
 // The mail that asks a worker once for proof.
 QString askText();
 // Why `cortland-ctl proof` is refused from a queue item's worker or reviewer

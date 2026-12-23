@@ -17,10 +17,13 @@ Dialog {
     Material.roundedScale: appTheme.radius
     // Fixed sizes: Material's Dialog derives its natural size from its
     // contents, which take theirs from the dialog, a binding loop.
-    implicitWidth: Math.min(780, parent ? parent.width - 60 : 780)
-    implicitHeight: Math.min(640, parent ? parent.height - 60 : 640)
+    implicitWidth: Math.min(920, parent ? parent.width - 60 : 920)
+    implicitHeight: Math.min(760, parent ? parent.height - 60 : 760)
+    // A dark dim over the terminal, as first-run setup has.
+    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
 
     signal editConfigFile()
+    signal showOnboarding()
 
     // Drawn here rather than by Material, whose layered background can
     // leave the page side transparent.
@@ -28,6 +31,22 @@ Dialog {
         color: dialog.Material.dialogColor
         radius: Math.min(10, appTheme.radius)
         border.color: appTheme.surface0
+    }
+
+    // A secondary action, outlined so it reads as a button: Material's flat
+    // one is bare text.
+    component OutlinedButton: Button {
+        id: outlined
+        flat: true
+        background: Rectangle {
+            implicitWidth: 64
+            implicitHeight: 36
+            radius: Math.min(8, appTheme.radius)
+            color: Qt.alpha(appTheme.foreground, outlined.down ? 0.2 : outlined.hovered ? 0.1 : 0)
+            border.width: outlined.visualFocus ? 2 : 1
+            border.color: outlined.visualFocus ? appTheme.accent
+                                               : Qt.alpha(appTheme.foreground, outlined.enabled ? 0.4 : 0.15)
+        }
     }
 
     property int page: 0
@@ -46,9 +65,104 @@ Dialog {
         { title: qsTr("Approvals"), icon: '<path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>' },
         { title: qsTr("Notifications"), icon: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>' },
         { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' },
-        { title: qsTr("Remote"), icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>' }
+        { title: qsTr("Remote"), icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>' },
+        { title: qsTr("About"), icon: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>' }
     ]
+    // The agent whose removal preview is open, and that preview
+    // (AgentInstaller.removalPreview: ok, error, changes, keeps).
+    property string removingAgent: ""
+    property var removal: ({})
+    // What the last Install or Reinstall did, by agent id: {ok, text}. Kept
+    // here because the rows are rebuilt when the installer changes.
+    property var installResults: ({})
+    function setInstallResult(id, result) {
+        const all = Object.assign({}, installResults)
+        if (result) all[id] = result
+        else delete all[id]
+        installResults = all
+    }
+    function installAgent(id, again) {
+        const done = agentInstaller.install(id)
+        const skillError = agentInstaller.skillError
+        // The time tells a second click from the first.
+        const at = Qt.formatTime(new Date(), "hh:mm:ss")
+        setInstallResult(id, !done
+            ? { ok: false, text: again ? qsTr("Reinstall failed: %1").arg(agentInstaller.lastError)
+                                       : qsTr("Install failed: %1").arg(agentInstaller.lastError) }
+            : skillError.length > 0
+              ? { ok: false, text: qsTr("The hooks are installed, but not every skill: %1").arg(skillError) }
+              : { ok: true, text: again ? qsTr("Reinstalled at %1. Hooks and skills are up to date.").arg(at)
+                                        : qsTr("Installed at %1. Hooks and skills are up to date.").arg(at) })
+    }
+    function previewRemoval(id) {
+        removal = agentInstaller.removalPreview(id)
+        removingAgent = id
+    }
+    function confirmRemoval(id) {
+        // Read again: the files may have changed since the preview opened,
+        // and remove() refuses on the same terms the preview shows.
+        setInstallResult(id, null)
+        if (agentInstaller.remove(id)) {
+            removingAgent = ""
+        } else {
+            removal = agentInstaller.removalPreview(id)
+        }
+    }
+    onClosed: { removingAgent = ""; terminalAction = ""; installResults = ({}) }
+    // The default-terminal preview that is open ("default" or "restore"),
+    // and what it says (Integrations.defaultTerminalPreview: ok, error,
+    // changes, keeps, result, write).
+    property string terminalAction: ""
+    property var terminalPlan: ({})
+    function terminalPreviewFor(action) {
+        return action === "restore" ? integrations.restoreTerminalPreview() : integrations.defaultTerminalPreview()
+    }
+    function previewTerminal(action) {
+        integrations.refresh()
+        terminalPlan = terminalPreviewFor(action)
+        terminalAction = action
+    }
+    function confirmTerminal() {
+        // Planned again from the list as it is now, refusing on the same
+        // terms the preview shows.
+        const ok = terminalAction === "restore" ? integrations.restoreTerminal() : integrations.makeDefaultTerminal()
+        if (ok) terminalAction = ""
+        else terminalPlan = terminalPreviewFor(terminalAction)
+    }
+    Connections {
+        target: agentInstaller
+        function onChanged() {
+            if (dialog.removingAgent.length > 0) dialog.removal = agentInstaller.removalPreview(dialog.removingAgent)
+        }
+    }
+
+    // Pages others open directly (their places in `pages`).
+    readonly property int agentsPage: 3
+    readonly property int integrationsPage: 6
+    readonly property int aboutPage: 8
     onAboutToShow: { integrations.refresh(); ollama.refresh(); riskCenter.refreshIgnored() }
+
+    // About: the doctor report runs only while its page is shown, once per
+    // visit (diagnostics ignores a refresh while one is running), never in
+    // the background. The window passed in tells it the renderer in use.
+    function refreshDiagnostics() {
+        copyFeedback = ""
+        diagnostics.refresh(contentItem.Window.window)
+    }
+    onOpened: if (page === aboutPage) refreshDiagnostics()
+    onPageChanged: if (opened && page === aboutPage) refreshDiagnostics()
+    // What the Copy diagnostics button last said; cleared after a while.
+    property string copyFeedback: ""
+    function copyDiagnostics() {
+        copyFeedback = diagnostics.copy()
+            ? qsTr("Copied the report above (%1 lines) to the clipboard. Nothing was sent anywhere.")
+                  .arg(diagnostics.report.split("\n").length - 1)
+            : qsTr("Couldn't copy: the clipboard didn't take it. Select the text above and copy it instead.")
+        copyFeedbackTimer.restart()
+    }
+    Timer { id: copyFeedbackTimer; interval: 6000; onTriggered: dialog.copyFeedback = "" }
+    // The installer line for each channel, as install.sh takes it.
+    readonly property string installCommand: "curl -fsSL https://cortland.app/install.sh | sh"
 
     OllamaModels { id: ollama }
 
@@ -307,7 +421,32 @@ Dialog {
                             color: navItem.current ? appTheme.foreground : appTheme.subtext0
                         }
                         HoverHandler { id: navHover; cursorShape: Qt.PointingHandCursor }
-                        TapHandler { onTapped: { dialog.page = navItem.index; pageScroll.contentItem.contentY = 0 } }
+                        TapHandler { onTapped: navItem.choose() }
+                        // Keyboard: Tab reaches the list, Up/Down move through
+                        // it and open each page, Enter or Space opens the one
+                        // focused.
+                        objectName: "prefsNav-" + index
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.PageTab
+                        Accessible.name: modelData.title
+                        Accessible.onPressAction: choose()
+                        border.width: activeFocus ? 1 : 0
+                        border.color: appTheme.accent
+                        function choose() { dialog.page = navItem.index; pageScroll.contentItem.contentY = 0 }
+                        function step(by) {
+                            const next = (navItem.index + by + dialog.pages.length) % dialog.pages.length
+                            dialog.page = next
+                            pageScroll.contentItem.contentY = 0
+                            for (let i = 0; i < parent.children.length; ++i) {
+                                const c = parent.children[i]
+                                if (c.objectName === "prefsNav-" + next) { c.forceActiveFocus(Qt.TabFocusReason); break }
+                            }
+                        }
+                        Keys.onUpPressed: step(-1)
+                        Keys.onDownPressed: step(1)
+                        Keys.onReturnPressed: choose()
+                        Keys.onEnterPressed: choose()
+                        Keys.onSpacePressed: choose()
                     }
                 }
             }
@@ -358,8 +497,8 @@ Dialog {
 
                         Heading { text: qsTr("Behavior") }
                         Check {
-                            section: "behavior"; key: "restore_session"; fallback: true
-                            text: qsTr("Reopen previous tabs on launch (off starts with one tab at ~/)")
+                            section: "behavior"; key: "restore_session"; fallback: false
+                            text: qsTr("Reopen all previous tabs on launch, idle shells too (sessions kept running come back either way)")
                         }
                         Check {
                             section: "behavior"; key: "confirm_close"; fallback: true
@@ -376,6 +515,14 @@ Dialog {
                         Button {
                             text: qsTr("Edit config.toml…")
                             onClicked: { dialog.close(); dialog.editConfigFile() }
+                        }
+
+                        Heading { text: qsTr("First-run setup") }
+                        Help { text: qsTr("Connect agents, see the desktop options that apply here, and ways to start. Nothing changes until you choose it.") }
+                        Button {
+                            text: qsTr("Show first-run setup…")
+                            enabled: !remoteHelper.isRemote
+                            onClicked: dialog.showOnboarding()
                         }
                     }
 
@@ -529,36 +676,183 @@ Dialog {
                     ColumnLayout {
                         spacing: 6
                         Heading { text: qsTr("Agent integrations") }
-                        Help { text: qsTr("Installing adds Cortland's hooks to the agent's own settings, so its state, context usage, and cost show up live, and Claude Code's and agy's file edits can go through Cortland. The hooks stay silent when Cortland isn't running. Safe to run more than once.") }
+                        Help { text: qsTr("Installing adds Cortland's hooks to the agent's own settings, so its state, context usage, and cost show up live, and Claude Code's and agy's file edits can go through Cortland. The hooks stay silent when Cortland isn't running. Safe to run more than once. Remove takes out only what Cortland added, and shows what it will change first.") }
                         Repeater {
                             model: agentInstaller.agents
-                            delegate: RowLayout {
+                            delegate: ColumnLayout {
+                                id: agentRow
                                 required property var modelData
+                                readonly property bool previewing: dialog.removingAgent === modelData.id
                                 Layout.fillWidth: true
                                 Layout.topMargin: 6
-                                spacing: 12
-                                ColumnLayout {
+                                spacing: 6
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 2
-                                    Label { text: modelData.name; font.weight: Font.Medium }
-                                    Label {
-                                        opacity: 0.6
-                                        font.pixelSize: 12
-                                        text: modelData.installed ? qsTr("Integration installed.")
-                                            : modelData.detected ? qsTr("Detected. Integration not installed.")
-                                            : qsTr("Not detected on this machine.")
+                                    spacing: 12
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+                                        Label { text: modelData.name; font.weight: Font.Medium }
+                                        // Three facts, kept apart: the command on
+                                        // PATH, the settings folder, the hooks.
+                                        Label {
+                                            objectName: "agentFacts-" + modelData.id
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            opacity: 0.6
+                                            font.pixelSize: 12
+                                            text: [
+                                                modelData.onPath ? qsTr("%1 on PATH").arg(modelData.command)
+                                                                 : qsTr("No %1 on PATH").arg(modelData.command),
+                                                modelData.detected ? qsTr("%1 found").arg(modelData.configDir)
+                                                : modelData.onPath ? qsTr("%1 not created yet (made on first run)").arg(modelData.configDir)
+                                                                   : qsTr("No %1").arg(modelData.configDir),
+                                                modelData.installed ? qsTr("Hooks installed") : qsTr("No hooks")
+                                            ].concat(!modelData.installed ? []
+                                                     : [modelData.skills ? qsTr("Skills installed") : qsTr("Skills missing")])
+                                             .join("  ·  ")
+                                        }
+                                        Label {
+                                            objectName: "agentGuidance-" + modelData.id
+                                            visible: modelData.status !== "connected" && text.length > 0
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            opacity: 0.8
+                                            font.pixelSize: 12
+                                            color: modelData.status === "stale" ? appTheme.warning : appTheme.foreground
+                                            text: modelData.guidance || ""
+                                        }
+                                        Label {
+                                            objectName: "agentInstallResult-" + modelData.id
+                                            readonly property var result: dialog.installResults[modelData.id]
+                                            visible: result !== undefined
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: 12
+                                            color: result && !result.ok ? appTheme.error : appTheme.success
+                                            text: result ? result.text : ""
+                                        }
+                                    }
+                                    Button {
+                                        objectName: "agentInstall-" + modelData.id
+                                        Layout.alignment: Qt.AlignTop
+                                        visible: !modelData.installed
+                                        text: qsTr("Install")
+                                        // On PATH is enough: an agent that has never run gets its
+                                        // settings file created, as first-run setup does.
+                                        enabled: modelData.detected || modelData.onPath
+                                        onClicked: dialog.installAgent(modelData.id, false)
+                                    }
+                                    OutlinedButton {
+                                        objectName: "agentReinstall-" + modelData.id
+                                        Layout.alignment: Qt.AlignTop
+                                        visible: modelData.installed
+                                        text: qsTr("Reinstall")
+                                        enabled: modelData.detected || modelData.onPath || modelData.installed
+                                        onClicked: dialog.installAgent(modelData.id, true)
+                                    }
+                                    // Opens a preview below; nothing changes
+                                    // until its own Remove is pressed.
+                                    OutlinedButton {
+                                        objectName: "agentRemove-" + modelData.id
+                                        Layout.alignment: Qt.AlignTop
+                                        visible: modelData.removable
+                                        text: qsTr("Remove…")
+                                        enabled: !agentRow.previewing
+                                        onClicked: dialog.previewRemoval(modelData.id)
                                     }
                                 }
-                                Button {
-                                    text: modelData.installed ? qsTr("Reinstall") : qsTr("Install")
-                                    enabled: modelData.detected
-                                    flat: modelData.installed
-                                    onClicked: agentInstaller.install(modelData.id)
+                                // What Remove will change and keep, read from
+                                // the files as they are now.
+                                Rectangle {
+                                    objectName: "agentRemovalPreview-" + modelData.id
+                                    visible: agentRow.previewing
+                                    Layout.fillWidth: true
+                                    implicitHeight: previewColumn.implicitHeight + 16
+                                    radius: Math.min(8, appTheme.radius)
+                                    color: "transparent"
+                                    border.color: dialog.removal.ok ? appTheme.surface0 : appTheme.warning
+                                    ColumnLayout {
+                                        id: previewColumn
+                                        anchors.fill: parent
+                                        anchors.margins: 12
+                                        spacing: 4
+                                        Label {
+                                            objectName: "agentRemovalTitle-" + modelData.id
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            font.weight: Font.Medium
+                                            text: !dialog.removal.ok
+                                                  ? qsTr("Can't remove %1's integration safely").arg(modelData.name)
+                                                  : (dialog.removal.changes || []).length > 0
+                                                    ? qsTr("Removing %1's integration will:").arg(modelData.name)
+                                                    : qsTr("Nothing of Cortland's is left for %1.").arg(modelData.name)
+                                        }
+                                        Label {
+                                            objectName: "agentRemovalError-" + modelData.id
+                                            visible: !dialog.removal.ok
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: 12
+                                            color: appTheme.warning
+                                            text: dialog.removal.error || ""
+                                        }
+                                        Repeater {
+                                            model: agentRow.previewing ? (dialog.removal.changes || []) : []
+                                            delegate: Label {
+                                                required property string modelData
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: 12
+                                                text: "–  " + modelData
+                                            }
+                                        }
+                                        Label {
+                                            visible: (dialog.removal.keeps || []).length > 0
+                                            Layout.topMargin: 4
+                                            font.pixelSize: 12
+                                            opacity: 0.6
+                                            text: qsTr("It keeps:")
+                                        }
+                                        Repeater {
+                                            model: agentRow.previewing ? (dialog.removal.keeps || []) : []
+                                            delegate: Label {
+                                                required property string modelData
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: 12
+                                                opacity: 0.6
+                                                text: "–  " + modelData
+                                            }
+                                        }
+                                        RowLayout {
+                                            Layout.topMargin: 4
+                                            Layout.alignment: Qt.AlignRight
+                                            spacing: 8
+                                            Button {
+                                                objectName: "agentRemovalCancel-" + modelData.id
+                                                flat: true
+                                                text: qsTr("Cancel")
+                                                onClicked: dialog.removingAgent = ""
+                                            }
+                                            Button {
+                                                objectName: "agentRemovalConfirm-" + modelData.id
+                                                visible: dialog.removal.ok === true && (dialog.removal.changes || []).length > 0
+                                                text: qsTr("Remove")
+                                                flat: true
+                                                highlighted: true
+                                                Material.accent: appTheme.error
+                                                onClicked: dialog.confirmRemoval(modelData.id)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                         Label {
+                            // An install's error shows in its own row.
                             visible: agentInstaller.lastError.length > 0
+                                     && !Object.values(dialog.installResults).some(r => r.text.endsWith(agentInstaller.lastError))
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
                             color: appTheme.error
@@ -579,7 +873,7 @@ Dialog {
                         Heading { text: qsTr("Work queue") }
                         Check {
                             objectName: "queueEnabledCheck"
-                            section: "queue"; key: "enabled"; fallback: false
+                            section: "queue"; key: "enabled"; fallback: true
                             text: qsTr("Run queued specs as agent tasks, checked and reviewed by another model")
                             // Wrapped, not elided, in a narrow window.
                             Component.onCompleted: {
@@ -587,7 +881,7 @@ Dialog {
                                 contentItem.elide = Text.ElideNone
                             }
                         }
-                        Help { text: qsTr("New in this version. Queue items live in .cortland/queue/ in each repository. Nothing is merged or pushed automatically: each item waits for you to accept it. Once it's on, the queue panel appears in the sidebar.") }
+                        Help { text: qsTr("Queue items live in .cortland/queue/ in each repository. Nothing is merged or pushed automatically: each item waits for you to accept it. Uncheck to hide the queue panel.") }
 
                         Heading { text: qsTr("When an agent finishes a turn that changed files") }
                         Choice {
@@ -692,7 +986,7 @@ Dialog {
                                 { mode: "auto", title: qsTr("Auto-approve edits inside the workspace"),
                                   detail: qsTr("Edits inside the project directory apply without asking. Anything outside it still asks.") },
                                 { mode: "review", title: qsTr("Auto inside the workspace, safety-reviewed"),
-                                  detail: qsTr("The same, with requests that cross the workspace boundary going to the agent's own reviewer instead of you.") },
+                                  detail: qsTr("The same, with other requests that cross the workspace boundary going to the agent's own reviewer instead of you.") },
                                 { mode: "bypass", title: qsTr("Full access (no prompts, no sandbox)"),
                                   detail: qsTr("No boundary and no prompts anywhere.") }
                             ]
@@ -867,21 +1161,154 @@ Dialog {
 
                         Heading { visible: integrations.terminalChooser; text: qsTr("Default terminal") }
                         Help {
+                            objectName: "terminalStatus"
                             visible: integrations.terminalChooser
-                            text: integrations.isDefaultTerminal
-                                ? qsTr("Cortland is the default terminal: Super+Return and anything else that asks xdg-terminal-exec opens it.")
-                                : qsTr("The default terminal is %1. Making Cortland the default puts it first in ~/.config/xdg-terminals.list (keeping the others below it; a stowed file is written through its link). Running \"omarchy default terminal\" later switches it back.")
-                                      .arg(integrations.defaultTerminal.length > 0 ? integrations.defaultTerminal.replace(/\.desktop$/, "") : qsTr("not set"))
+                            text: (integrations.isDefaultTerminal
+                                ? (integrations.omarchyShell
+                                   ? qsTr("Cortland is the default terminal: Super+Return and anything else that asks xdg-terminal-exec opens it.")
+                                   : qsTr("Cortland is the default terminal: anything that asks xdg-terminal-exec opens it."))
+                                : qsTr("The default terminal is %1. Making Cortland the default puts it first in ~/.config/xdg-terminals.list, keeping the others below it in order (a stowed file is written through its link). Cortland records the list first, so Restore can undo it later.")
+                                      .arg(integrations.defaultTerminal.length > 0 ? integrations.defaultTerminal.replace(/\.desktop$/, "") : qsTr("not set")))
+                                + (integrations.omarchyShell
+                                   ? " " + qsTr("\"omarchy default terminal\" also switches terminals, but it rewrites the whole list with one entry.")
+                                   : "")
+                        }
+                        Help {
+                            objectName: "terminalDesktopLists"
+                            visible: integrations.terminalChooser && integrations.desktopTerminalLists.length > 0
+                            color: appTheme.warning
+                            text: qsTr("xdg-terminal-exec reads %1 before ~/.config/xdg-terminals.list. Cortland only changes xdg-terminals.list, so a terminal listed there still wins.")
+                                  .arg(integrations.desktopTerminalLists.join(", "))
                         }
                         Help {
                             visible: integrations.terminalChooser && !integrations.desktopFileInstalled
                             text: qsTr("Install Cortland first (bin/install, or the package): xdg-terminal-exec needs its cortland.desktop.")
                         }
-                        Button {
-                            visible: integrations.terminalChooser && !integrations.isDefaultTerminal
-                            enabled: integrations.desktopFileInstalled
-                            text: qsTr("Make Cortland the Default Terminal")
-                            onClicked: integrations.makeDefaultTerminal()
+                        Help {
+                            objectName: "terminalLegacy"
+                            visible: integrations.terminalChooser && integrations.terminalUndo === "legacy"
+                            text: qsTr("Cortland is first in ~/.config/xdg-terminals.list, but it has no record of the list from before (an older build made that change), so it can't say what you used before and won't guess. To switch back, move or delete the cortland.desktop line in that file.")
+                        }
+                        RowLayout {
+                            visible: integrations.terminalChooser
+                            spacing: 8
+                            // Each opens a preview below; nothing changes
+                            // until the preview's own button is pressed.
+                            Button {
+                                objectName: "terminalMakeDefault"
+                                visible: !integrations.isDefaultTerminal
+                                enabled: integrations.desktopFileInstalled && dialog.terminalAction === ""
+                                text: qsTr("Make Cortland the Default Terminal…")
+                                onClicked: dialog.previewTerminal("default")
+                            }
+                            Button {
+                                objectName: "terminalRestore"
+                                visible: integrations.terminalUndo === "history"
+                                enabled: dialog.terminalAction === ""
+                                flat: true
+                                text: integrations.previousTerminal.length > 0
+                                      ? qsTr("Restore %1…").arg(integrations.previousTerminal.replace(/\.desktop$/, ""))
+                                      : qsTr("Restore Previous Terminal…")
+                                onClicked: dialog.previewTerminal("restore")
+                            }
+                        }
+                        // What the button will change and keep, read from the
+                        // list as it is now.
+                        Rectangle {
+                            objectName: "terminalPreview"
+                            visible: dialog.terminalAction !== ""
+                            Layout.fillWidth: true
+                            implicitHeight: terminalPreviewColumn.implicitHeight + 16
+                            radius: Math.min(8, appTheme.radius)
+                            color: "transparent"
+                            border.color: dialog.terminalPlan.ok ? appTheme.surface0 : appTheme.warning
+                            ColumnLayout {
+                                id: terminalPreviewColumn
+                                anchors.fill: parent
+                                anchors.margins: 12
+                                spacing: 4
+                                Label {
+                                    objectName: "terminalPreviewTitle"
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    font.weight: Font.Medium
+                                    text: !dialog.terminalPlan.ok
+                                          ? (dialog.terminalAction === "restore" ? qsTr("Can't restore safely") : qsTr("Can't make Cortland the default safely"))
+                                          : !dialog.terminalPlan.write
+                                            ? qsTr("Nothing to change")
+                                            : dialog.terminalAction === "restore" ? qsTr("Restoring will:") : qsTr("Making Cortland the default will:")
+                                }
+                                Label {
+                                    objectName: "terminalPreviewError"
+                                    visible: !dialog.terminalPlan.ok
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 12
+                                    color: appTheme.warning
+                                    text: dialog.terminalPlan.error || ""
+                                }
+                                Repeater {
+                                    model: dialog.terminalPlan.changes || []
+                                    delegate: Label {
+                                        required property string modelData
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        font.pixelSize: 12
+                                        text: "–  " + modelData
+                                    }
+                                }
+                                Label {
+                                    visible: (dialog.terminalPlan.keeps || []).length > 0
+                                    Layout.topMargin: 4
+                                    font.pixelSize: 12
+                                    opacity: 0.6
+                                    text: qsTr("It keeps:")
+                                }
+                                Repeater {
+                                    model: dialog.terminalPlan.keeps || []
+                                    delegate: Label {
+                                        required property string modelData
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        font.pixelSize: 12
+                                        opacity: 0.6
+                                        text: "–  " + modelData
+                                    }
+                                }
+                                Label {
+                                    objectName: "terminalPreviewResult"
+                                    visible: text.length > 0
+                                    Layout.topMargin: 4
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 12
+                                    text: dialog.terminalPlan.result || ""
+                                }
+                                RowLayout {
+                                    Layout.topMargin: 4
+                                    Layout.alignment: Qt.AlignRight
+                                    spacing: 8
+                                    Button {
+                                        objectName: "terminalPreviewCancel"
+                                        flat: true
+                                        text: dialog.terminalPlan.ok && dialog.terminalPlan.write ? qsTr("Cancel") : qsTr("Close")
+                                        onClicked: dialog.terminalAction = ""
+                                    }
+                                    Button {
+                                        objectName: "terminalPreviewConfirm"
+                                        // "Nothing to change" with a record
+                                        // left over: Restore clears it.
+                                        visible: dialog.terminalPlan.ok === true
+                                                 && (dialog.terminalPlan.write === true || dialog.terminalAction === "restore")
+                                        text: dialog.terminalAction === "restore"
+                                              ? (dialog.terminalPlan.write ? qsTr("Restore") : qsTr("Forget the Record"))
+                                              : qsTr("Make Default")
+                                        flat: true
+                                        highlighted: true
+                                        onClicked: dialog.confirmTerminal()
+                                    }
+                                }
+                            }
                         }
 
                         Label {
@@ -891,6 +1318,47 @@ Dialog {
                             wrapMode: Text.WordWrap
                             color: integrations.lastError.length > 0 ? appTheme.error : appTheme.foreground
                             text: integrations.lastError.length > 0 ? integrations.lastError : integrations.message
+                        }
+
+                        // install.sh --uninstall takes out Cortland's own
+                        // files, not what it added elsewhere: each is undone
+                        // where it was made.
+                        Heading { text: qsTr("Before you uninstall") }
+                        Help {
+                            objectName: "uninstallGuidance"
+                            text: qsTr("Uninstalling removes Cortland's own files. What it added to your desktop and your agents stays until you undo it here:")
+                        }
+                        Help {
+                            visible: integrations.omarchyShell
+                            text: integrations.barWidgetInstalled
+                                  ? qsTr("–  Bar widget: press Remove under Omarchy bar above.")
+                                  : qsTr("–  Bar widget: not installed.")
+                        }
+                        Help {
+                            visible: integrations.terminalChooser
+                            text: integrations.terminalUndo === "history"
+                                  ? qsTr("–  Default terminal: press Restore under Default terminal above.")
+                                  : integrations.terminalUndo === "legacy"
+                                    ? qsTr("–  Default terminal: edit ~/.config/xdg-terminals.list as described above.")
+                                    : qsTr("–  Default terminal: nothing of Cortland's to undo.")
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Help {
+                                Layout.fillWidth: true
+                                text: qsTr("–  Agent hooks: Preferences → Agents, each agent's Remove…, which shows what it will change first.")
+                            }
+                            Button {
+                                objectName: "uninstallOpenAgents"
+                                flat: true
+                                text: qsTr("Open Agents")
+                                onClicked: { dialog.page = dialog.agentsPage; pageScroll.contentItem.contentY = 0 }
+                            }
+                        }
+                        Help {
+                            visible: integrations.waybar || integrations.hyprland
+                            text: qsTr("–  The Waybar module and keyboard shortcut you pasted: delete them from your own config.")
                         }
                     }
 
@@ -932,6 +1400,16 @@ Dialog {
                         Snippet {
                             readonly property string runtimeDir: desktop.runtimeDir()
                             text: "sudo tailscale serve --bg --https=8443 unix:" + (runtimeDir.length > 0 ? runtimeDir : "$XDG_RUNTIME_DIR") + "/cortland/api.sock"
+                        }
+
+                        Heading { text: qsTr("Pair a device") }
+                        Help {
+                            objectName: "remotePairHelp"
+                            text: qsTr("Every request must carry this machine's API token as \"Authorization: Bearer <token>\". Run this in a terminal outside any sandbox to print it, then paste it into the app or script. It's kept in ~/.local/state/cortland/api-token, which no sandboxed pane can read. Requests from this machine itself are refused, token or not. Run cortland-api --rotate-token to unpair every device.")
+                        }
+                        Snippet {
+                            objectName: "remotePairCommand"
+                            text: "cortland-api --print-token"
                         }
 
                         Heading { text: qsTr("Allowed logins") }
@@ -977,6 +1455,226 @@ Dialog {
                                 }
                             }
                         }
+                    }
+
+                    // --- About -----------------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Heading { text: qsTr("Build") }
+                        Label {
+                            objectName: "aboutVersion"
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            text: qsTr("Cortland %1, build %2").arg(diagnostics.version).arg(diagnostics.buildId)
+                        }
+                        Label {
+                            objectName: "aboutInstall"
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: 12
+                            text: diagnostics.installKind === "appimage"
+                                  ? qsTr("Installed as: AppImage (in ~/.local/share/cortland/app)")
+                                  : diagnostics.installKind === "package"
+                                    ? qsTr("Installed as: Arch package (pacman)")
+                                    : qsTr("Installed as: a build directory or a copy made by hand")
+                        }
+                        Label {
+                            objectName: "aboutRenderer"
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: 12
+                            text: diagnostics.renderer.length > 0
+                                  ? qsTr("Renderer: %1 (in use by this window)").arg(diagnostics.renderer)
+                                  : qsTr("Renderer: not known yet")
+                        }
+                        Help { text: qsTr("In a terminal, cortland --version prints the version, and cortland doctor prints the report below.") }
+
+                        Heading { text: qsTr("Diagnostics") }
+                        Help {
+                            text: qsTr("A read-only report of what Cortland can see: versions, what's installed, and whether cortlandd answers. It leaves out paths, user names, keys, settings and pane text, so it's safe to paste into a bug report. Nothing is sent anywhere; Copy diagnostics puts exactly this text on the clipboard.")
+                        }
+                        // The report as a table, in the app's own font, as tall as it
+                        // needs (the page scrolls). `text` is exactly what Copy
+                        // diagnostics copies.
+                        Rectangle {
+                            id: reportView
+                            objectName: "aboutReport"
+                            readonly property string text: diagnostics.report
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            implicitHeight: reportRows.implicitHeight + 24
+                            radius: Math.min(6, appTheme.radius)
+                            color: appTheme.mantle
+                            border.color: appTheme.surface0
+                            Accessible.name: qsTr("Diagnostics report")
+                            Label {
+                                anchors.centerIn: parent
+                                visible: diagnostics.checks.length === 0
+                                text: diagnostics.running ? qsTr("Checking…") : ""
+                                opacity: 0.7
+                            }
+                            ColumnLayout {
+                                id: reportRows
+                                x: 14
+                                y: 12
+                                width: parent.width - 28
+                                spacing: 0
+                                Repeater {
+                                    model: diagnostics.checks
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        required property int index
+                                        readonly property color tone: modelData.status === "ok" ? appTheme.success
+                                            : modelData.status === "warn" ? appTheme.warning
+                                            : modelData.status === "FAIL" ? appTheme.error : appTheme.overlay0
+                                        Layout.fillWidth: true
+                                        Layout.topMargin: index === 0 ? 0 : 7
+                                        spacing: 12
+                                        Rectangle {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 1
+                                            Layout.preferredWidth: 84
+                                            implicitHeight: statusText.implicitHeight + 4
+                                            radius: height / 2
+                                            color: Qt.rgba(parent.tone.r, parent.tone.g, parent.tone.b, 0.16)
+                                            Label {
+                                                id: statusText
+                                                anchors.centerIn: parent
+                                                text: modelData.status === "FAIL" ? qsTr("failed") : modelData.status
+                                                color: parent.parent.tone
+                                                font.pixelSize: 11
+                                                font.weight: Font.Medium
+                                            }
+                                        }
+                                        Label {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.preferredWidth: 170
+                                            text: modelData.label
+                                            font.weight: Font.Medium
+                                            elide: Text.ElideRight
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.alignment: Qt.AlignTop
+                                            spacing: 2
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: modelData.detail
+                                                wrapMode: Text.WordWrap
+                                                opacity: 0.85
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: modelData.remedy.length > 0
+                                                text: "→ " + modelData.remedy
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: 12
+                                                color: parent.parent.tone
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Button {
+                                objectName: "aboutCopy"
+                                text: qsTr("Copy diagnostics")
+                                // Not while a run may replace the text shown.
+                                enabled: diagnostics.report.length > 0 && !diagnostics.running
+                                highlighted: true
+                                onClicked: dialog.copyDiagnostics()
+                                Keys.onReturnPressed: dialog.copyDiagnostics()
+                                Keys.onEnterPressed: dialog.copyDiagnostics()
+                            }
+                            Button {
+                                objectName: "aboutRefresh"
+                                text: diagnostics.running ? qsTr("Checking…") : qsTr("Check again")
+                                enabled: !diagnostics.running
+                                flat: true
+                                onClicked: dialog.refreshDiagnostics()
+                                Keys.onReturnPressed: dialog.refreshDiagnostics()
+                                Keys.onEnterPressed: dialog.refreshDiagnostics()
+                            }
+                            Label {
+                                objectName: "aboutSummary"
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                font.pixelSize: 12
+                                opacity: 0.7
+                                visible: !diagnostics.running && diagnostics.report.length > 0
+                                text: qsTr("%1 failed, %2 to look at").arg(diagnostics.failures).arg(diagnostics.warnings)
+                            }
+                        }
+                        Label {
+                            objectName: "aboutCopied"
+                            Layout.fillWidth: true
+                            visible: dialog.copyFeedback.length > 0
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: 12
+                            color: appTheme.accent
+                            text: dialog.copyFeedback
+                            Accessible.role: Accessible.AlertMessage
+                            Accessible.name: text
+                        }
+
+                        Heading { text: qsTr("Upgrade and roll back") }
+                        Help {
+                            objectName: "aboutUpgradeIntro"
+                            text: qsTr("Upgrade the way you installed, so you keep one copy. install.sh chooses the channel itself: on Arch (pacman and makepkg found) it builds the Arch package; anywhere else, or with --appimage, it installs the AppImage. An AppImage install on Arch needs --appimage every time, or the next run adds the package beside it.")
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: diagnostics.installKind === "package" ? qsTr("Arch package (this copy)") : qsTr("Arch package")
+                        }
+                        Help { text: qsTr("Upgrade to the latest release (makepkg builds it, then asks for sudo to install):") }
+                        Snippet { text: dialog.installCommand }
+                        Help { text: qsTr("Roll back, or install a given release, with --version and that release's tag. If the installer says there's no PKGBUILD for it, that release can't be built as a package this way.") }
+                        Snippet { text: dialog.installCommand + " -s -- --version vX.Y.Z" }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: diagnostics.installKind === "appimage" ? qsTr("AppImage (this copy)") : qsTr("AppImage")
+                        }
+                        Help { text: qsTr("Upgrade (downloads the release, checks its SHA-256 and unpacks it into ~/.local/share/cortland/app):") }
+                        Snippet { text: dialog.installCommand + " -s -- --appimage" }
+                        Help { text: qsTr("Roll back with --version. Older builds are deleted once nothing runs from them, so rolling back downloads that release again.") }
+                        Snippet { text: dialog.installCommand + " -s -- --appimage --version vX.Y.Z" }
+                        Help {
+                            visible: diagnostics.installKind === "build"
+                            text: qsTr("Running from a checkout: check out the release tag (git checkout vX.Y.Z) and run bin/install again.")
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: qsTr("Sessions and cortlandd")
+                        }
+                        Help {
+                            objectName: "aboutSessions"
+                            text: qsTr("Installing while Cortland is open is safe; quit and reopen it to switch builds. On reopening, the new build takes over cortlandd and keeps your panes. If the hand-over fails, Cortland keeps the cortlandd that is running and this report shows it as a different build. A cortlandd from before protocol v2 asks whether to keep or end its sessions. Rolling back to a release with an older cortlandd protocol may not keep panes: finish or save the work in them first.")
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: qsTr("Before you switch")
+                        }
+                        Help {
+                            objectName: "aboutBackup"
+                            text: qsTr("Back up your settings first: an older build may not understand settings a newer one added. Settings live in ~/.config/cortland and the saved layout in ~/.local/state/cortland; --uninstall keeps both. Agent hooks stay in each agent's own settings.")
+                        }
+                        Snippet { text: "cp -a ~/.config/cortland ~/.config/cortland.bak" }
                     }
                 }
             }

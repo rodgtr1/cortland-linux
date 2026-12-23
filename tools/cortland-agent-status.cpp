@@ -1,21 +1,25 @@
 // cortland-agent-status: called by agent hooks (Claude Code, Codex, Pi, agy)
 // to tell Cortland what the agent is doing, and (`edit-gate`) to route a Claude
-// Code or agy file edit through Cortland's approval desk. docs/protocol.md
-// §5–7.
+// Code or agy file edit through Cortland's approval desk. `busy` also tells an
+// agent whose person asked for proof how to send it. docs/protocol.md §5–7.
 //
 // A hook must never disrupt the agent: every failure exits 0 silently, and
 // the edit gate prints nothing when it can't get a decision, so the agent
 // falls back to its own permission prompt.
 
 #include "../src/pathutil.h"
+#include "../src/proofask.h"
+#include "agentancestry.h"
 #include "ipcclient.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringDecoder>
+#include <csignal>
 #include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
@@ -23,6 +27,7 @@
 namespace {
 
 constexpr int kProtocolVersion = 2;
+constexpr int kProofAskMs = 1000;  // for Cortland's answers about the pane, all told
 constexpr qsizetype kMaxBodyBytes = 4 * 1024 * 1024;
 
 QByteArray readStdin() {
@@ -69,20 +74,20 @@ QByteArray procFile(pid_t pid, const char* name) {
 }
 
 pid_t parentOf(pid_t pid) {
-    // /proc/<pid>/stat: "pid (comm) state ppid ..."; comm may hold spaces or
-    // parentheses, so read from after the last ')'.
-    const QByteArray stat = procFile(pid, "stat");
-    const qsizetype close = stat.lastIndexOf(')');
-    if (close < 0) return 0;
-    const QList<QByteArray> fields = stat.mid(close + 2).split(' ');
-    return fields.size() > 1 ? pid_t(fields[1].toInt()) : 0;
+    const auto process = agentancestry::readProcess(pid);
+    return process ? process->parent : 0;
 }
+
+// Run by another agent in the pane, which then speaks for it.
+bool isNested() { return agentancestry::isNested(getppid(), qgetenv("CORTLAND_PANE_ID")); }
 
 // Claude Code's Stop with a background command still going (a Bash call run
 // in the background, a Monitor): the turn ended, but Claude wakes again when
 // that command exits, so the agent isn't done. Each Bash call is a child of
 // the agent process that sources one of Claude's shell snapshots; a
-// foreground one has already returned by the time Stop fires.
+// foreground one has already returned by the time Stop fires. A turn that
+// ended on an API error (StopFailure) is done all the same: it needs the
+// person, whatever still runs.
 bool claudeHasBackgroundShell() {
     // The hook may run under `sh -c`: the agent is the first ancestor that
     // isn't a shell.
@@ -106,16 +111,59 @@ bool claudeHasBackgroundShell() {
     return false;
 }
 
+void printLine(const QJsonObject& reply) {
+    const QByteArray out = QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n';
+    fwrite(out.constData(), 1, size_t(out.size()), stdout);
+}
+
+// Whether Cortland says the pane takes proof: it refuses a queue item's worker
+// or reviewer (taskboard::isQueueTask), whose task task_status names. False
+// when it can't tell, or Cortland doesn't answer in time.
+bool paneTakesProof(const QString& pane) {
+    QElapsedTimer clock;
+    clock.start();
+    const auto ask = [&](const QJsonObject& request) {
+        QJsonObject reply;
+        ipc::waitForLine(request, int(qMax<qint64>(0, kProofAskMs - clock.elapsed())), [&](const QByteArray& line) {
+            reply = QJsonDocument::fromJson(line).object();
+            return true;
+        });
+        return reply.value("ok").toBool() ? reply.value("result").toObject() : QJsonObject();
+    };
+    const QJsonObject info = ask({{"action", "pane_current"}, {"pane_id", pane}}).value("pane").toObject();
+    if (info.isEmpty()) return false;
+    const QString task = info.value("task").toString();
+    if (task.isEmpty()) return true;  // nobody's worker
+    const QJsonObject status = ask({{"action", "task_status"}, {"task", task}});
+    return !status.isEmpty() && !status.contains("queue_item") && !status.contains("queue_root");
+}
+
+// The person asked for proof ("prove it"): tells the agent to send a proof
+// card, as context for this turn. Claude Code and Codex take the same reply.
+void noteProofAsk(const QJsonObject& payload) {
+    if (payload.value("hook_event_name").toString() != "UserPromptSubmit") return;
+    const QString prompt = payload.value("prompt").toString();
+    if (!proof::personAsksForProof(prompt)) return;
+    const QString pane = qEnvironmentVariable("CORTLAND_PANE_ID");
+    if (pane.isEmpty() || !paneTakesProof(pane)) return;
+    printLine({{"hookSpecificOutput",
+                QJsonObject{{"hookEventName", "UserPromptSubmit"}, {"additionalContext", proof::cardNote()}}}});
+}
+
 int runStatus(const QString& arg) {
     QString status = canonical(arg);
     if (status.isEmpty()) {
         fputs("usage: cortland-agent-status busy|ready|done|idle|edit-gate\n", stderr);
         return 2;
     }
+    // Read even when nothing is sent: the agent is writing it.
     const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
+    if (isNested()) return 0;
     // agy has no notification hook, but a question it puts to the user is a
     // tool call, so the any-tool `busy` hook sees it first (protocol §7.5).
-    if (status == "busy" && payload.value("toolCall").toObject().value("name").toString() == "ask_question")
+    // PostToolUse has the same payload once it's answered: agy works again.
+    if (status == "busy" && payload.value("hookEventName").toString() != "PostToolUse" &&
+        payload.value("toolCall").toObject().value("name").toString() == "ask_question")
         status = "ready";
     // agy's Stop: with background work still going (a background command, a
     // subagent) the turn isn't over; agy resumes and stops again once that
@@ -125,7 +173,8 @@ int runStatus(const QString& arg) {
         const QString reason = payload.value("terminationReason").toString();
         if (payload.value("fullyIdle") == false) status = "busy";
         else if (reason == "ERROR" || reason.startsWith("MAX_")) status = "ready";
-    } else if (status == "done" && payload.contains("transcript_path") && claudeHasBackgroundShell()) {
+    } else if (status == "done" && payload.contains("transcript_path") &&
+               payload.value("hook_event_name").toString() != "StopFailure" && claudeHasBackgroundShell()) {
         status = "busy";
     }
     // Claude Code's idle reminder ("waiting for your input") is a
@@ -138,6 +187,7 @@ int runStatus(const QString& arg) {
         if (qEnvironmentVariable("CORTLAND_ACTIVE_APPROVAL_REVIEWER") == "auto_review") status = "gated";
     }
     if (!reportOverTty(status)) reportOverSocket(status);
+    if (status == "busy") noteProofAsk(payload);
     return 0;
 }
 
@@ -208,9 +258,7 @@ void printDecision(bool agy, bool accepted, const QString& reason) {
             : QJsonObject{{"hookSpecificOutput", QJsonObject{{"hookEventName", "PreToolUse"},
                                                              {"permissionDecision", accepted ? "allow" : "deny"},
                                                              {"permissionDecisionReason", reason}}}};
-    const QByteArray out = QJsonDocument(decision).toJson(QJsonDocument::Compact);
-    fwrite(out.constData(), 1, size_t(out.size()), stdout);
-    fputc('\n', stdout);
+    printLine(decision);
 }
 
 int runEditGate() {
@@ -272,7 +320,14 @@ int runEditGate() {
 } // namespace
 
 int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);  // an agent that stopped reading: exit 0 all the same
     const QString arg = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
+    // A nested agent's edits are gated too: only its status isn't the pane's.
     if (arg == "edit-gate") return runEditGate();
+    // For Pi's extension, which writes its status to the terminal itself.
+    if (arg == "nested") {
+        fputs(isNested() ? "yes\n" : "no\n", stdout);
+        return 0;
+    }
     return runStatus(arg);
 }

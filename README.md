@@ -31,8 +31,9 @@ and building from source.
   you, with a task's workers grouped under its lead (see [Agent
   inbox](#agent-inbox)). It shows each agent's state (working,
   waiting for you, done), context usage, and cost, under a title for the
-  session: the agent's own, or one made by your local Ollama (never a cloud
-  model). `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
+  session: the agent's own (Claude Code and Antigravity write one), or, when
+  it has none, one made by your local Ollama (never a cloud model).
+  `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
   notification focuses that pane when you click it. A command that fails in a
   pane you aren't looking at joins the same cycle. What each closed tab's
   agents cost is kept in `~/.config/cortland/session-costs.jsonl`.
@@ -56,7 +57,7 @@ and building from source.
   [Configuration](#configuration) to turn it on. Agents can start and drive other panes through `cortland-ctl`
   (`run`, `wait`, `pane read`), and the `cortland-panes` skill teaches them
   how. `run` and `task` are primitives for agents and scripts, not workflows
-  you pick between; the `delegate` skill and the experimental work queue build
+  you pick between; the `delegate` skill and the work queue build
   on them. A worker started with `run` reports back to the pane that started it,
   and agents can message each other with `send`; Cortland writes the sender on
   each message, so it can be trusted. `task …` goes further: a lead pane
@@ -88,6 +89,13 @@ and building from source.
   `~/.ssh`, `~/.aws`, or the rest of your files. It can also run offline.
   Agent and git settings that could run code later on your machine are
   read-only inside it. Needs `bwrap` (the `bubblewrap` package).
+  One limit: those settings files sit in folders the sandbox can write to
+  (`.git`, `~/.claude`, `~/.codex`, and the like), and each is kept read-only
+  by its own mount. A program outside the sandbox that replaces such a file
+  rather than editing it in place (as `git config`, `git push -u` and many
+  editors do) removes that mount in sandboxes already running, so the new
+  file is writable in them until they restart. Cortland's own pushes leave
+  `.git/config` alone when the branch already tracks the right place.
 - **The rest of an editor's sidebar.** Files (with git status), Search
   (ripgrep), quick open (`Ctrl+Shift+O`), and a command palette
   (`Ctrl+Shift+P`) that also runs your tagged skills.
@@ -99,7 +107,10 @@ and building from source.
 - **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
   Antigravity sessions, most recently used first. Each shows the last thing
   you asked; arrow through them to read their last few exchanges beside the
-  list, and resume one in the right directory.
+  list, and resume one in the right directory, or go to it where it's still
+  running. A session is listed under the agent's own title; one without (Codex
+  never writes one, and Pi has only the name you give it) gets a short title from your local Ollama if it is
+  installed, and otherwise shows its first prompt.
 
 `Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
 `Ctrl+Shift` here, since Hyprland owns Super; plain `Ctrl` keys go to the
@@ -148,7 +159,7 @@ always_update = false
 
 Quitting with something running asks whether to **keep** the sessions or **end**
 them, background workers included. **End All Sessions** in the command palette
-ends them without quitting.
+asks first, then ends them without quitting and closes their panes.
 
 The service's socket is `$XDG_RUNTIME_DIR/cortland/cortlandd.sock` (mode `0600`)
 and its log is `~/.local/state/cortland/cortlandd.log`. The macOS app has
@@ -216,6 +227,14 @@ commands = [
   goes to the one whose turn started it. Start them with `--worktree` for
   separate results. Click **checks need
   approval** to answer. How they ended is also in the task's log.
+- **A queue worker** is checked by `cortlandd` too, though it has a tab, so
+  closing the window doesn't stop its checks. Its row shows the result, and
+  `auto_send` decides about sending, as for any pane, also once its window is
+  closed; what the queue itself sends back is separate. The Changes panel
+  shows only the checks you run there yourself, which wait for a run already
+  going in that checkout. A `verify.toml` that needs your OK is asked about
+  after its turn, with **Always allow** or **Don't run**: **Allow once** is
+  only for checks you run yourself.
 - **Send failures to agent** sends each failed command with its exit code and
   the end of its output. Set `auto_send = true` to send a pane's without asking,
   at most `max_auto_rounds` times in a row (2 by default).
@@ -227,8 +246,57 @@ commands = [
 - **Agents can run them too:** `cortland-ctl verify --wait` prints the results
   as JSON and exits 1 when a check fails.
 
-Each command has `timeout_seconds` (600 by default). Panes on a remote host
+Each command has `timeout_seconds` (600 by default). A command that waits for
+another build in the same checkout (this repository's `bin/build` and
+`bin/test` share `build/.lock`) can say so on `CORTLAND_LOCK_FD`
+(`bin/checkout-lock` shows how; see `docs/protocol.md`): the wait shows on the
+check, doesn't count against its timeout, and is bounded by
+`lock_wait_seconds` (1800 by default). A check that gives up waiting is shown
+as **lock busy** and isn't sent to the agent to fix. Panes on a remote host
 don't run checks; workers there with no pane do.
+
+A repository with a part that stands alone can name the one check that covers
+it, so a [queue](docs/queue.md) item that changes nothing else skips the rest:
+
+```toml
+commands = ["make test"]
+narrow = [{ paths = ["docs/site"], check = "docs/site/check" }]
+```
+
+`check` is an executable file of the repository, run from its root. It runs
+instead of `commands`, without waiting for the queue's heavy checks, only when
+everything the item changed since its pinned base commit is inside `paths`
+and the check itself is unchanged. In any other case, or when that can't be
+shown, all of `commands` run. It applies only to a queue item's report and its
+worker's `cortland-ctl verify`; `cortland-ctl verify --full`, **Run checks**
+and **Recheck** always run everything. `docs/queue.md`, "Narrowed checks", has
+the rules.
+
+A command can say how to replay a failing test on its own, to tell a flaky
+test from a real failure:
+
+```toml
+commands = [{ name = "daemon", run = "bin/test daemon", tests = "qtest",
+              replay = "cd build/daemon-tests && ./daemon_tests \"${CORTLAND_REPLAY_TEST##*::}\"" }]
+```
+
+`tests` is the output format failing tests are read in (`qtest`: QtTest's
+`FAIL!  : Class::function()` lines, named `Class::function`; QtTest itself
+takes the function alone, hence `##*::`). When the command fails with exactly one
+such test, `replay` runs once, in the same sandbox, environment, timeout and
+lock budget, with the test's name in `CORTLAND_REPLAY_TEST` (a plain
+identifier, never put into the command line; nothing else from the output is
+used). If it passes, the check is a **suspected intermittent** failure: it
+still failed, and it isn't sent to the agent to fix. Otherwise each failed
+check says why it wasn't replayed. Each run also records what it ran on: the
+commit, the working tree before and after (a run whose files changed under it
+is stale, never a pass, and sent nowhere), and fingerprints of the commands and environment.
+Output is kept with secrets masked.
+
+A queue item's failing checks are also run on the commit its branch started
+from, in a throwaway worktree, the same way: only a test that passes there is
+sent back to its worker; one that fails there too, or that can't be compared,
+is left for you (docs/queue.md, "The base").
 
 ## Proof
 
@@ -245,9 +313,17 @@ on the agent's row in the Agents panel:
   ("show me it works", "prove it"), the risky change alarm flagged it, or the agent
   asked for it. The agent can raise the level, never lower it.
 
+When an agent's pane closes (a lead accepting a worker often closes it seconds
+after), its proof stays at the bottom of the Agents panel, "Closed · proof
+kept", and still opens its card, until you dismiss it.
+
 A task's worker that changed files and reports without proof is asked once to
 send it; if it still doesn't, its row gets the line from its report and the
-checks, as a "Proof ready — no proof sent" card when Cortland called for one. Which files call for a card is set per repository in
+checks, as a "Proof ready — no proof sent" card when Cortland called for one.
+An agent in a plain pane (one you talk to yourself) is never asked, and shows
+no card unless it sends proof: ask it ("prove it", "show me it works") when
+you want one. In Claude Code and Codex, Cortland's prompt hook then tells the
+agent to send a card. Which files call for a card is set per repository in
 `.cortland/verify.toml`; `always` beats `never`, and `never = ["**"]` turns
 cards off for changed files and risky changes alike:
 
@@ -430,8 +506,9 @@ listed under it. Up to 5 screenshot parts run per proof.
 
 **Try it.** When the project has `serve` and `url`, the card has a **Try it**
 button. It starts the site in the agent's checkout the same way and opens
-`url` in your own browser. The site keeps running until you close the card
-(or open another one).
+`url` in your own browser. The site keeps running until you close the card,
+open another one, or its proof goes out of date (Send it back, or the agent's
+next turn), so the agent's next proof can start the site again.
 
 Pages behind a login need a test account the steps can log in with (`type`
 into the login form, `click` its button). Cortland has no login handling of
@@ -463,21 +540,52 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   (`command · verified`, `screenshot · seen, not checked`, `note · the agent's
   word`, …), the agent's own words, what Cortland ran (a command's exit status
   and output, see Command proof; screenshots, see Screenshot proof), and each
-  expected result with ✓ or ✗. A part with no proof says **No proof**, in red.
+  expected result with ✓ or ✗. When a command's output is right below, the
+  results that passed fold into one line (**Show** lists them); failed and
+  unchecked ones are always shown in full. A part with no proof says **No proof**, in red.
+  When interface files changed, no screenshots were taken and the project has
+  no `[proof] serve` and `url`, a note says so and how to set them.
 - **Merge it**, by the path that already finishes that agent's work: a linked
   worktree opens the Changes panel's Merge dialog for its branch (and a task's
   worker is accepted once the merge lands); a task's worker in the main
   checkout is accepted (`cortland-ctl task accept`). An agent in the main
-  checkout that isn't a worker has nothing to merge.
+  checkout that isn't a worker has nothing to merge, so there's no **Merge it**.
 - **Try it**, when the project sets `[proof] serve` and `url`: the site,
   started in the agent's checkout, opens in your browser, and stops when the
-  card closes.
+  card closes or its proof goes out of date.
+- **Run again**, when the proof has commands or screenshots: Cortland runs them
+  again in the agent's checkout as it is now, under the same rules as the first
+  time (a sandboxed agent's in its sandbox, or not at all), and the card shows
+  the new results. The agent isn't asked anything and no turn starts. If you
+  close the card meanwhile, the results are there when you open it again.
 - **Send it back**, with your note. It's typed into the agent's pane the way
   review comments and failed checks are, with the parts that aren't verified
   (and why) and what you asked for that no part shows listed under it.
 
 Once the agent starts its next turn the card says its proof is out of date, and
-both actions are off.
+only **Run again** still works. It also works for a proof kept after its pane
+closed, as long as the checkout is still there. For a task's worker, Send it back also tells its task: the
+worker is working again and its proof is set aside, so neither the card nor its
+lead takes the old results for the fixed work.
+
+### Proof for the lead
+
+A lead agent sees what you see. `cortland-ctl task status <task>` gives each
+worker that sent proof a `proof` object with the same judgments as the card:
+an overall `outcome` (`verified`, `needs_a_look`, `failed`, `pending`), each
+requirement from your request and whether a verified part covers it, and each
+part with its source (the agent's word, or what Cortland ran), its outcome,
+errors, expected results and screenshot files. The delegate and
+cortland-panes skills tell leads to read it before `task accept` and to send
+the worker back with what's wrong otherwise. The lead's feedback, like your
+Send it back, sets that proof aside until the worker sends proof for the fixed
+work; a new attempt replaces the old, and the task file keeps them all.
+
+The standalone flow, then: a lead starts workers (`task spawn`, or "delegate
+this"), each sends `cortland-ctl proof` before it reports, Cortland runs and
+judges it, the lead reads `task status` and accepts or sends feedback, and you
+get the card. Queue items don't take part: the queue checks, reviews,
+accepts and sends back its own items in the queue panel (docs/queue.md).
 
 What this can't tell: Cortland checks what the agent's `expect` says to
 check, not whether that is the right thing to check (a toast still proves only
@@ -512,7 +620,10 @@ could fake to hide the other kinds of change: this catches mistakes, not an
 agent set on getting around it.
 
 - **Click the line** (or press `W` in the inbox) to list the warnings, with
-  **Show change** and **Ignore**.
+  **Show change** and **Ignore**. Each says its file and line; **Show change**
+  (or `S`, `Enter`) opens that turn's changes at the line and highlights it.
+  For a warning about a whole file, a line the diff doesn't show, or a file
+  that isn't changed any more, the changes pane says so instead.
 - **Ignore** this one, the rule in this file, or the rule in this project.
   **Preferences > Agents** lists what you ignore, and **Remove** undoes it.
   Agents can't ignore a warning.
@@ -568,8 +679,9 @@ to install the package). Everywhere else (Ubuntu 22.04+, Debian 12+, Fedora,
 into `~/.local/share/cortland/app/`, with `cortland` in `~/.local/bin` and an
 entry in the app launcher. No root and no FUSE needed; Qt is bundled.
 
-Run it again to upgrade. `sh -s -- --version v0.1.5` installs a given
-release, `--uninstall` removes Cortland (settings stay), `--appimage` uses
+Run it again to upgrade. `sh -s -- --version v1.0.0` installs a given
+release, `--uninstall` removes Cortland (settings stay; so do agent hooks,
+which it lists first: remove them in Preferences → Agents → Remove), `--appimage` uses
 the AppImage on Arch too, and `--help` lists the rest. The AppImage also runs
 on its own (`chmod +x Cortland-*.AppImage`, then open it); x86_64 only for
 now.
@@ -589,12 +701,12 @@ font. `bin/install` installs whatever is still missing (typically
 Omarchy it's just:
 
 ```sh
-git clone --branch v0.1.5 https://github.com/rodgtr1/cortland-linux
+git clone --branch v1.0.0 https://github.com/rodgtr1/cortland-linux
 cd cortland-linux
 bin/install        # installs missing packages, builds, and installs Cortland (asks for sudo)
 ```
 
-`v0.1.5` is the latest [release](https://github.com/rodgtr1/cortland-linux/releases).
+`v1.0.0` is the latest [release](https://github.com/rodgtr1/cortland-linux/releases).
 At a release tag, `bin/install` also downloads that release's `cortlandd`
 package, which Cortland installs on remote hosts for `cortland --remote HOST`
 (see [Persistent sessions](#persistent-sessions)). To update, fetch the next
@@ -660,11 +772,54 @@ is safe; quit and reopen it to switch to the new build. One Cortland runs at a
 time: launching it again (the launcher, Super+Return, `cortland -d DIR -e
 CMD`) opens a new tab in the running window instead.
 
-Then hook up your agents in Preferences (`Ctrl+,`) → Agents, or run
-`cortland --install-agent-hooks`. That installs the status hooks and the
-`cortland-panes` skill for each agent CLI it finds (claude, codex, pi, agy),
-leaving the rest of their settings alone. Installed hooks are refreshed every
-time Cortland starts.
+Run each agent once to create its settings folder. In first-run setup or
+**Preferences → Agents** (`Ctrl+,`), check the command, settings folder and
+hook status separately. Choose the agents to connect, or run
+`cortland --install-agent-hooks` for all supported agents with settings
+folders (Claude Code, Codex, Pi and Antigravity).
+
+Connecting installs status hooks and the [shipped skills](#shipped-skills).
+Cortland refreshes installed hooks and skills at startup. Use
+**Preferences → Agents → Remove…** to preview removal before uninstalling.
+See the [Linux walkthrough](docs/linux-first-run.md) for details.
+
+### Upgrade and roll back
+
+Upgrade the way you installed, so you keep one copy. `install.sh` picks the
+channel itself: on Arch (pacman and makepkg found) it builds the Arch
+package, anywhere else (or with `--appimage`) it installs the AppImage. An
+AppImage install on Arch needs `--appimage` every time, or the next run adds
+the package beside it. **Preferences → About** shows which one you have.
+
+| | Upgrade to the latest | Roll back to a release |
+|---|---|---|
+| Arch package | `curl -fsSL https://cortland.app/install.sh \| sh` | `… \| sh -s -- --version vX.Y.Z` |
+| AppImage | `… \| sh -s -- --appimage` | `… \| sh -s -- --appimage --version vX.Y.Z` |
+| `bin/install` checkout | `git fetch --tags && git checkout vX.Y.Z`, then `bin/install` | the same, with the older tag |
+
+- **Arch:** `--version` builds that release's PKGBUILD. If the installer says
+  there's no PKGBUILD for it, that release can't be built as a package this
+  way.
+- **AppImage:** older builds in `~/.local/share/cortland/app/` are deleted
+  once nothing runs from them, so rolling back downloads that release again.
+- **Which version you have:** `cortland --version`, or `cortland doctor` and
+  **Preferences → About**, which add the build id.
+- **Sessions:** installing while Cortland is open is safe; quit and reopen it
+  to switch. On reopening, the new build takes over `cortlandd` and keeps
+  your panes. If the hand-over fails, Cortland keeps the running `cortlandd`
+  and `cortland doctor` reports it as a different build. A `cortlandd` from
+  before protocol v2 asks whether to keep or end its sessions. Rolling back
+  to a release with an older `cortlandd` protocol may not keep panes: finish
+  or save the work in them first.
+- **Back up first:** an older build may not understand settings a newer one
+  added. Settings are in `~/.config/cortland` and the saved layout in
+  `~/.local/state/cortland`; `--uninstall` keeps both, and agent hooks stay
+  in each agent's own settings.
+  `cp -a ~/.config/cortland ~/.config/cortland.bak` is enough for settings.
+
+Something wrong after an upgrade? **Preferences → About → Copy diagnostics**
+(or `cortland doctor`) gives a report that's safe to paste into an issue: no
+paths, names, keys or logs, and nothing is sent anywhere.
 
 ### Shipped skills
 
@@ -672,19 +827,48 @@ time Cortland starts.
   the agent to open and read panes, run workers, and coordinate tasks through
   `cortland-ctl`. These are the low-level primitives (`pane`, `run`, `task`).
 - **`delegate`** (on by default, installed beside `cortland-panes`; turn off in
-  Preferences → Agents or with `[skills] delegate = false`): quick, in-place handoff: hands a task to one worker agent in a split pane
-  as a Cortland task, working in your current checkout, then independently reviews the diff and checks before
-  accepting. The worker runs the lead's own model unless you say "cheap" or
-  name another Claude, Codex or Gemini model (looked up in each CLI's model
-  list). Only runs when you ask; each delegation starts a second agent
-  session. Cortland marks the copies it installs and never overwrites or
-  removes a `delegate` skill directory you already have. For isolated
-  worktree/branch work, see the experimental [work queue](docs/queue.md).
+  Preferences → Agents or with `[skills] delegate = false`): quick, in-place
+  handoff: hands a task to one worker agent in a split pane as a Cortland
+  task, working in your current checkout, then independently reviews the diff
+  and checks before accepting. The worker runs the lead's own model unless you
+  say "cheap" or name another Claude, Codex or Gemini model (looked up in each
+  CLI's model list). Only runs when you ask; each delegation starts a second
+  agent session. Cortland marks the copies it installs and never overwrites or
+  removes a `delegate` skill directory you already have.
+- **`cortland-queue`** (always installed beside `cortland-panes`; it has no
+  switch of its own): drives the [work queue](docs/queue.md).
+  It teaches a planning agent to turn a discussion into specs and stacked
+  phases and `cortland-ctl queue propose` them for your preview in the queue
+  panel ("add it to my queue", or **Plan work with an agent** from the panel),
+  answers queue workers' questions as the stack's lead. Queue workers and
+  reviewers don't load it: their briefs say when to ask and when to add a fix
+  item. Cortland keeps it up to date
+  on every start; point the skill directory at your own copy with a symlink
+  and Cortland leaves it alone.
+
+  It differs from `delegate` in where and how the work runs. `delegate` is a
+  quick one-off in your current checkout, supervised and reviewed by the agent
+  you are talking to. The queue is tracked, isolated and asynchronous: each
+  item gets its own worktree and branch. Queue runs the repository's
+  configured checks and can request an independent review. By default,
+  you decide whether to accept each item. With `review: accept`, the
+  reviewer can accept work automatically, including in **Agent signs off**
+  and **Overnight** plans. Work that deletes, skips or thins out tests still
+  comes to you, unless you allow it (`weakened_tests: allow`). Acceptance can unblock the next phase. Pushing
+  and merging still require your explicit action.
+
+  The work queue is on by default. To hide it, uncheck Preferences → Agents →
+  Work queue, or set `[queue] enabled = false` in `config.toml`; it takes
+  effect at once. While it is off, every queue request fails with "The queue
+  is off", so the skill can plan but not propose.
 
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
-`bubblewrap` (sandboxed panes), `ollama` (local session titles), `qt6-svg`
-and `qt6-imageformats` (more image types in diffs), and Prettier, ruff,
-gofmt, or rustfmt for Format Document.
+`bubblewrap` (sandboxed panes), `ollama` (local titles in the Agents panel
+and Session Recall for sessions the agent didn't title; it uses
+`gemma4:12b` or the model picked in Preferences → Agents if installed, else
+the first installed model, and never downloads one), `qt6-svg` and
+`qt6-imageformats` (more image types in diffs), and Prettier, ruff, gofmt,
+or rustfmt for Format Document.
 
 ### Building without installing
 
@@ -693,7 +877,26 @@ bin/build          # fetches libghostty-vt and the tree-sitter grammars on first
 build/cortland
 bin/test           # the test suites, offscreen (bin/test git app for some;
                    # --changed-only skips a suite unchanged since it passed)
+bin/pre-publish    # both, in full: run it before opening a pull request
 ```
+
+`bin/pre-publish` runs `bin/build` and then every suite in `bin/test`, as the
+build and test job on GitHub does, and ends with each suite's result, the
+skipped tests with their reasons, and the time taken. It stops at the first
+failure with that command's exit code, and never commits, pushes or opens
+anything. Every suite runs each time; `bin/pre-publish --changed-only` reuses
+the last pass of suites that haven't changed, and lists those as `reused`, not
+`ran`. It compiles on top of what's in `build/`; delete that folder first to
+build from nothing, as GitHub does. It takes far longer than a check after a
+turn should, so keep it out of `.cortland/verify.toml`.
+
+`bin/test` splits its large suites (`app`, `daemon`) over parallel processes: a
+third of the CPUs, rounded up, and at most 4. `CORTLAND_TEST_JOBS=<n>` sets how
+many; `1` runs each suite in one process.
+
+With `ccache` installed, `bin/build` and `bin/test` use it automatically, so
+a new git worktree reuses what another one compiled (`CCACHE_DISABLE=1` turns
+it off).
 
 A build started while the installed Cortland is running hands its tab to that
 one. To run it on its own, give it its own socket:
@@ -714,7 +917,8 @@ launch):
 - **A global shortcut** to the agent needing you, as a line to add to your
   Hyprland bindings (Super+Shift+J, say). Cortland doesn't edit your config.
 - **Default terminal.** Makes Super+Return open Cortland, through
-  `~/.config/xdg-terminals.list`.
+  `~/.config/xdg-terminals.list`. It records the list first, and
+  **Restore …** undoes only Cortland's line, keeping your later edits.
 
 Off Omarchy, the same page offers a Waybar module (`cortland-ctl status
 --follow`) and the Hyprland shortcut where they apply.
@@ -760,27 +964,57 @@ the numbered choices and what it's asking to run. Answer it with
 `pane_send_key` or `pane_send_text`, and answer edit approvals with
 `approval_list` and `approval_resolve`.
 
-There are no tokens; Tailscale handles identity. The API listens only on
-`$XDG_RUNTIME_DIR/cortland/api.sock` (mode `0600`, out of reach of sandboxed
-panes), accepts connections only from root (`tailscaled`), and answers only
-the Tailscale logins in `[remote] allowed_logins`, by default the desktop's
-own. Browser requests must come from an origin in `[remote] allowed_origins`.
+A request has to pass all of these:
+
+- **Socket.** The API listens only on `$XDG_RUNTIME_DIR/cortland/api.sock`
+  (mode `0600`, never mounted into a sandboxed pane) and accepts connections
+  only from root (`tailscaled`).
+- **Login.** Tailscale's `Tailscale-User-Login` must be one of
+  `[remote] allowed_logins`, by default the desktop's own.
+- **Where it came from.** `X-Forwarded-For`, which `tailscale serve` sets to
+  the client's tailnet address, must be there and must not be loopback or any
+  of this machine's own addresses (its Tailscale and LAN ones included). A
+  sandboxed pane can still reach your machine's tailnet name over the
+  network, and Tailscale would vouch for it as you; this refuses it.
+- **Device token.** `Authorization: Bearer <token>`, compared in constant
+  time. The token is made the first time `cortland-api` starts and kept in
+  `~/.local/state/cortland/api-token` (mode `0600`), a folder no sandboxed
+  pane mounts, so an agent in one can't read it. Print it to pair a
+  phone or script, and replace it to unpair every device at once (the running
+  service picks up the new one):
+
+  ```sh
+  cortland-api --print-token
+  cortland-api --rotate-token
+  ```
+
+- **Origin.** Browser requests must come from an origin in
+  `[remote] allowed_origins`. CORS preflights (`OPTIONS`) need no token, and
+  allow the `Authorization` header.
+
 Every command is logged to `~/.local/state/cortland/api.log`.
 
 To turn it on, switch it on in Preferences → Remote (that starts the
-`cortland-api` systemd user service), then publish it on your tailnet once,
-with the command that page shows (the package installs the service; on a
+`cortland-api` systemd user service), then publish it on your tailnet once
+and print the token, with the commands that page shows (the package installs the service; on a
 source build, copy `pkgbuild/cortland-api.service` to
 `~/.config/systemd/user/` and point its `ExecStart` at `build/tools/cortland-api`):
 
 ```sh
 sudo tailscale serve --bg --https=8443 unix:/run/user/1000/cortland/api.sock
-curl https://<your-machine>.<tailnet>.ts.net:8443/v1/health
+cortland-api --print-token
 ```
 
-Any device signed in to Tailscale as you can then run commands, which
-includes starting programs, so keep those devices locked. `docs/protocol.md`
-§13.5 and §13.6 have the details.
+Then, from another device on your tailnet (from the machine itself it's
+refused), with the token it printed:
+
+```sh
+curl -H "Authorization: Bearer <token>" https://<your-machine>.<tailnet>.ts.net:8443/v1/health
+```
+
+Any device signed in to Tailscale as you that has the token can then run
+commands, which includes starting programs, so keep those devices locked.
+`docs/protocol.md` §13.5 and §13.6 have the details.
 
 ## Credits
 

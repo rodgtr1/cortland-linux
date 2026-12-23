@@ -176,11 +176,11 @@ Rectangle {
                     Text {
                         id: chipText
                         objectName: "queueChipText"
-                        // A command Cortland doesn't list is shown whole, in
-                        // the terminal font, wrapping rather than eliding.
-                        readonly property real room: chips.width - card.qv.px(40)
-                        width: chip.modelData.unlisted && implicitWidth > room ? room : implicitWidth
-                        wrapMode: chip.modelData.unlisted ? Text.WrapAnywhere : Text.NoWrap
+                        // Keep long chip labels inside narrow sidebars instead
+                        // of overflowing past the card edge.
+                        readonly property real room: Math.max(0, chips.width - card.qv.px(24))
+                        width: room > 0 && implicitWidth > room ? room : implicitWidth
+                        wrapMode: chip.modelData.unlisted ? Text.WrapAnywhere : Text.WordWrap
                         anchors.verticalCenter: parent.verticalCenter
                         text: chip.modelData.text
                         textFormat: Text.PlainText
@@ -200,7 +200,7 @@ Rectangle {
                 HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
                 TapHandler {
                     gesturePolicy: TapHandler.ReleaseWithinBounds
-                    onPressedChanged: if (pressed) card.qv.activated()
+                    onPressedChanged: card.qv.press(pressed)
                     onTapped: chips.picked(chip.modelData.value)
                 }
                 ToolTip.visible: chipHover.hovered && (chip.fromAgent || !!chip.modelData.tip)
@@ -390,6 +390,35 @@ Rectangle {
                           + qv.esc(phase.modelData.done_when === "verify" ? qsTr("the checks pass and the work is committed")
                                                                           : phase.modelData.done_when)
                     color: qv.cSub
+                    font.pixelSize: qv.px(12)
+                }
+                Text {
+                    objectName: "queueProposalPaths:" + phase.index
+                    visible: (phase.modelData.paths || []).length > 0
+                    width: parent.width
+                    textFormat: Text.StyledText
+                    wrapMode: Text.Wrap
+                    text: "<font color='" + qv.cText + "'>" + qsTr("Plans to change:") + "</font> "
+                          + qv.esc((phase.modelData.paths || []).join(", "))
+                    color: qv.cSub
+                    font.pixelSize: qv.px(12)
+                }
+                Text {
+                    objectName: "queueProposalMerged"
+                    visible: phase.modelData.after_mode === "merged"
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Starts once what it's after is merged, whichever hands-off mode you choose.")
+                    color: qv.cSub
+                    font.pixelSize: qv.px(12)
+                }
+                Text {
+                    objectName: "queueProposalWeakened:" + phase.index
+                    visible: phase.sug.weakened_tests === "allow"
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: qsTr("The agent asks for weakened_tests: allow, so an agent could accept deleted or skipped tests. Adding it leaves that out: to allow it, add it to the item's file, then mark it ready.")
+                    color: qv.cNeeds
                     font.pixelSize: qv.px(12)
                 }
                 Grid {

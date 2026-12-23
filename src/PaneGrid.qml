@@ -17,6 +17,10 @@ Item {
     // Its pane attaches without making the session a pane (keepHeadless),
     // takes no splits, and the tab is never saved.
     property bool agentView: false
+    // The proof card is over the tabs: the panes, out of sight, take no keys,
+    // clicks or drops until it closes.
+    property bool covered: false
+    enabled: !covered
     // Room above the panes (the agent view's bar).
     property int topInset: 0
     // Pane views by id, filled as delegates are created. Always replaced,
@@ -49,6 +53,10 @@ Item {
         const name = dir.split("/").filter(s => s.length > 0).pop() || "~"
         return v.branch.length > 0 ? name + " (" + v.branch + ")" : name
     }
+    // The title on the tab, which marks unsaved edits itself: without the ●
+    // that an editor puts before its own.
+    readonly property string tabTitle: customTitle.length === 0 && activeView && activeView.isEditorPane
+                                       ? activeView.document.fileName : title
 
     signal emptied(bool userInitiated)
     signal paneFinished(string paneId, bool userInitiated)
@@ -59,14 +67,15 @@ Item {
     signal closePaneRequested(string paneId)
     // A link from a pane that isn't a web or mail link: the window asks first.
     signal confirmLink(string url)
-    // The queue pane's Go to pane and Open diff.
+    // The queue pane's Go to pane, Open and Open diff.
     signal queueGoToPane(string paneId)
+    signal queueOpenWorkers(string title, var paneIds, var done)
     signal queueOpenDiff(string worktree, string base)
-    // The queue pane's Plan work with an agent: a new agent pane.
+    // The queue pane's Plan work with an agent or Fix with an agent: a new agent pane.
     signal queueOpenAgent(string directory, var argv, string title)
 
     ListModel { id: panes }
-    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, scope, closeWhenGone}
+    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, focusLine, scope, closeWhenGone}
     ListModel { id: changePanes }
     // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
@@ -94,14 +103,15 @@ Item {
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
-    // followedPane, focusPath, scope, closeWhenGone}. closeWhenGone: the
+    // followedPane, focusPath, focusLine, scope, closeWhenGone}. closeWhenGone: the
     // pane closes once its folder is removed (a queue item's worktree, which
     // Accept, Retry and Drop remove), instead of saying so.
     function addChangesPane(paneId, root, opts) {
         opts = opts || {}
         changePanes.append({ entryId: paneId, root: root, sourceKind: opts.sourceKind || "uncommitted",
                              defaultBranch: opts.defaultBranch || "", followedPane: opts.followedPane || "",
-                             focusPath: opts.focusPath || "", scope: opts.scope === undefined ? -1 : opts.scope,
+                             focusPath: opts.focusPath || "",
+                             focusLine: opts.focusLine === undefined ? -1 : opts.focusLine, scope: opts.scope === undefined ? -1 : opts.scope,
                              closeWhenGone: !!opts.closeWhenGone })
     }
 
@@ -140,9 +150,10 @@ Item {
         return out
     }
 
-    // The names of files with unsaved edits in this tab's editors.
+    // This tab's editors with unsaved edits, and the names of their files.
+    function unsavedEditors() { return editors().filter(v => v.modified) }
     function unsavedFiles() {
-        return editors().filter(v => v.modified).map(v => v.document.fileName)
+        return unsavedEditors().map(v => v.document.fileName)
     }
 
     // The queue full width on `root` (any directory in the repository).
@@ -179,7 +190,7 @@ Item {
         const v = views[paneId]
         if (!v) return
         activePane = paneId
-        v.forceActiveFocus()
+        if (!covered) v.forceActiveFocus()
     }
     function focusActivePane() { focusPane(activePane) }
 
@@ -202,6 +213,16 @@ Item {
         addPane(newId, cwd || (from ? from.workingDirectory : ""), "", argv, "", sandbox)
         tree = paneLayout.split(tree, target, direction, newId)
         if (focus !== false) Qt.callLater(focusPane, newId)
+        return true
+    }
+
+    // Splits `target` with a pane attached to the running cortlandd session
+    // `state` names (Main.qml's sessionPaneState); false at the pane limit.
+    function splitWithSession(target, direction, newId, state) {
+        if (agentView) return false
+        if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
+        addPane(newId, state.cwd, state.command, state.argv, state.name, state.sandbox, state.sessionId)
+        tree = paneLayout.split(tree, target, direction, newId)
         return true
     }
 
@@ -355,7 +376,15 @@ Item {
                  title: customTitle, sessions: sessions }
     }
 
-    onCurrentChanged: if (current) Qt.callLater(focusPane, activePane)
+    onCurrentChanged: if (current) Qt.callLater(focusOnShow)
+    // Not from a dialog that came up as the tab did, such as a question about
+    // one of its files: Enter would reach the pane behind it. Only one with
+    // the keys counts, as a tooltip is in the overlay too.
+    function focusOnShow() {
+        for (let i = grid.Window.activeFocusItem; i; i = i.parent)
+            if (i === grid.Overlay.overlay) return
+        focusActivePane()
+    }
     onTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
     onCustomTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
     onTabIdChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
@@ -736,6 +765,7 @@ Item {
 
             // A notice from Cortland about this pane (a stale hook helper).
             Rectangle {
+                id: noticeBar
                 visible: view.notice.length > 0
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -759,6 +789,62 @@ Item {
                     text: "×"
                     color: appTheme.foreground
                     TapHandler { onTapped: view.dismissNotice() }
+                }
+            }
+
+            // A local server that just started in this pane, offered in the
+            // notice's look: at the left, short of the corner's buttons, and
+            // under a notice. MouseAreas, so that a click stays out of the
+            // terminal below, which would take the keys.
+            Rectangle {
+                id: serverBar
+                objectName: "serverBar"
+                visible: view.serverUrl.length > 0
+                anchors.left: parent.left
+                anchors.top: noticeBar.visible ? noticeBar.bottom : parent.top
+                readonly property real cornerWidth: sandboxBadge.visible ? sandboxBadge.width + sandboxBadge.anchors.rightMargin + 6
+                                                  : noticeBar.visible || view.tag ? 0
+                                                  : cornerClose.width + cornerClose.anchors.rightMargin + 6
+                width: Math.min(Math.ceil(serverText.implicitWidth) + 34, Math.max(0, parent.width - cornerWidth))
+                height: serverText.implicitHeight + 12
+                color: appTheme.surface
+                Text {
+                    id: serverText
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    anchors.rightMargin: 28
+                    text: qsTr("Open %1 in browser").arg(view.serverLabel)
+                    textFormat: Text.PlainText
+                    color: appTheme.foreground
+                    font.pixelSize: 12
+                    font.underline: serverOpen.containsMouse
+                    elide: Text.ElideRight
+                }
+                MouseArea {
+                    id: serverOpen
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        const url = view.serverUrl
+                        view.dismissServer()
+                        Qt.openUrlExternally(url)
+                    }
+                }
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "×"
+                    color: appTheme.foreground
+                }
+                MouseArea {
+                    objectName: "serverBarClose"
+                    anchors.right: parent.right
+                    width: 28
+                    height: parent.height
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: view.dismissServer()
                 }
             }
 
@@ -855,6 +941,7 @@ Item {
             required property string defaultBranch
             required property string followedPane
             required property string focusPath
+            required property int focusLine
             required property int scope
             required property bool closeWhenGone
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
@@ -876,11 +963,8 @@ Item {
                 model.sourceKind = sourceKind
                 model.defaultBranch = defaultBranch
                 model.tabPanes = paneLayout.panes(grid.tree)
-                if (followedPane.length > 0) {
-                    model.showTurn(followedPane, focusPath)
-                    if (scope >= 0) model.scope = scope
-                }
-                else if (focusPath.length > 0) model.focusFile(focusPath)
+                if (followedPane.length > 0) model.showTurn(followedPane, focusPath, focusLine, scope)
+                else if (focusPath.length > 0) model.focusFile(focusPath, focusLine)
                 model.repositoryRoot = root
                 grid.setView(entryId, changesView)
                 if (grid.activePane.length === 0) grid.activePane = entryId
@@ -950,6 +1034,7 @@ Item {
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
             onOpenFile: (path) => grid.openFile(path, 0, 0)
             onGoToPane: (id) => grid.queueGoToPane(id)
+            onOpenWorkers: (title, paneIds, done) => grid.queueOpenWorkers(title, paneIds, done)
             onOpenDiff: (worktree, base) => grid.queueOpenDiff(worktree, base)
             onOpenAgent: (directory, argv, title) => grid.queueOpenAgent(directory, argv, title)
             onCloseRequested: Qt.callLater(grid.removePane, entryId)

@@ -93,6 +93,18 @@ QString brief(const Task& task, const Worker& worker);
 // wait meanwhile, as it builds and tests in the same checkout (VerifyModel).
 bool atWork(const Worker& worker);
 
+// A message from the lead, or from the person, to a worker that hasn't been
+// accepted starts a new round: its proof was for the work before, so it's
+// set aside (cleared; the task log keeps it) and the card and `task_status`
+// show none until the worker sends proof again. True when there was proof.
+bool feedbackSetsProofAside(Worker& worker);
+// Send it back (the proof card's, or `task_send_back`): a worker that reported,
+// asked, or was accepted goes back to "working", and its proof is set aside
+// as above, whatever its status. True when there was proof.
+bool sendBack(Worker& worker);
+// The task log's note when proof is set aside.
+QString proofSetAsideText();
+
 // How a worker or lead is shown in envelopes and the log: "tk3f9.2 reviewer".
 QString label(const Worker& worker);
 
@@ -106,6 +118,20 @@ QString queueRoot(const Task& task);
 // may happen to share ("Queue q1a2b: …"). Proof (proof.h) leaves these out:
 // the queue has its own checks, review, Accept and Send back.
 bool isQueueTask(const Task& task);
+
+// A queue item's reviewer: no agent's pane may type into it or send it mail
+// (pane_run, pane_send_text, pane_send_key, pane_message), not even its
+// worker's, which shares its worktree and sandbox. Its verdict is its own.
+bool isQueueReviewer(const Task& task, const Worker& worker);
+inline const char* const kQueueReviewerRefusal =
+    "Not allowed: %1 into a queue reviewer's pane from an agent's pane (the reviewer judges the work on its own)";
+
+// Whether `caller` (a pane id, empty when the request came from no pane) may
+// add notes to `task`: its lead, its own workers, and a caller that is no
+// task's worker (the person) may; another task's worker may not.
+// `isWorker`: whether `caller` works on any task.
+bool mayNote(const Task& task, const QString& caller, bool isWorker);
+inline const char* const kNoteRefusal = "Only the task's lead, its workers, or you can add notes to it";
 
 // Serialization for daemon/window sync, task file persistence, and live takeover handoff.
 QJsonObject toJson(const Task& task);

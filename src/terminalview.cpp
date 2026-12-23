@@ -180,6 +180,10 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     connect(&m_outputFrameTimer, &QTimer::timeout, this, [this] { if (m_frameDirty) polish(); });
     m_fallbackStartTimer.setSingleShot(true);
     connect(&m_fallbackStartTimer, &QTimer::timeout, this, &TerminalView::startAtFallbackSize);
+    m_serverTimer.setSingleShot(true);
+    m_serverTimer.setInterval(20000);
+    m_serverTimer.setObjectName(QStringLiteral("serverTimer"));
+    connect(&m_serverTimer, &QTimer::timeout, this, &TerminalView::dismissServer);
     m_blinkTimer.setInterval(600);
     connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
         m_blinkOn = !m_blinkOn;
@@ -388,7 +392,16 @@ void TerminalView::setSandboxAllowNetwork(bool on) {
 
 QVariantMap TerminalView::sandboxScope() const {
     if (!m_sandboxed || !m_started) return {};
-    return {{QStringLiteral("root"), m_sandboxRoot}, {QStringLiteral("gitCommonDir"), m_sandboxGitCommonDir}};
+    return {{QStringLiteral("root"), m_sandboxRoot},
+            {QStringLiteral("gitCommonDir"), m_sandboxGitCommonDir},
+            // For this session attached again; a pane started with this scope
+            // works out its own.
+            {QStringLiteral("gitConfigProtected"), m_sandboxGitConfigProtected}};
+}
+
+QString TerminalView::gitDirectory() const {
+    if (!m_sandboxed) return workingDirectory();
+    return m_sandboxGitConfigProtected ? m_sandboxRoot : QString();
 }
 
 bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList& env, QString& dir) {
@@ -615,6 +628,7 @@ void TerminalView::attachBackend(PtyBackend* backend) {
     connect(m_pty, &PtyBackend::output, this, &TerminalView::handleOutput);
     connect(m_pty, &PtyBackend::finished, this, [this](int code) {
         m_running = false;
+        m_exited = true;
         m_agent->processExited(isWorker());
         emit runningChanged();
         emit finished(code);
@@ -622,6 +636,8 @@ void TerminalView::attachBackend(PtyBackend* backend) {
 }
 
 bool TerminalView::daemonBacked() const { return m_pty && m_pty->isDaemonBacked(); }
+
+bool TerminalView::replaying() const { return m_pty && m_pty->isReplaying(); }
 
 void TerminalView::closeSession() {
     const bool wasConnecting = m_connecting;
@@ -708,6 +724,7 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     m_reattachedExited = daemon->attachedExited();
     m_attachFailed = false;
     m_running = true;
+    m_exited = false;
     const QJsonObject agentObj = daemon->attachedAgentState();
     m_attachedTurn = agentObj.value(QStringLiteral("turn")).toObject();
     restoreAgentState(agentObj);
@@ -719,6 +736,7 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {
         m_sandboxRoot = m_sandboxConfine.value(QStringLiteral("root")).toString();
         m_sandboxGitCommonDir = m_sandboxConfine.value(QStringLiteral("gitCommonDir")).toString();
+        m_sandboxGitConfigProtected = m_sandboxConfine.value(QStringLiteral("gitConfigProtected")).toBool();
         rebuildSandboxArgs();
         emit sandboxedChanged();
     }
@@ -756,6 +774,7 @@ void TerminalView::onDaemonStarted(DaemonPty* daemon) {
     const QString dir = m_pendingLaunch ? m_pendingLaunch->dir : m_startDirectory;
     m_pendingLaunch.reset();
     m_running = true;
+    m_exited = false;
     if (m_daemonSessionId != daemon->sessionId()) {
         m_daemonSessionId = daemon->sessionId();
         emit daemonSessionIdChanged();
@@ -805,6 +824,7 @@ void TerminalView::onDaemonStartFailed(DaemonPty* daemon, QString err) {
     local->setScopedToSelf(m_scopedToSelf);
     attachBackend(local);
     m_running = local->start(pending.program, pending.args, pending.dir, pending.env, m_viewCols, m_viewRows, pxW, pxH);
+    m_exited = false;
     if (m_running && !queuedInput.isEmpty()) local->write(queuedInput);
 
     emit runningChanged();
@@ -924,6 +944,7 @@ void TerminalView::start() {
         m_scopedToSelf = launch.scopedToSelf;
         m_sandboxRoot = launch.sandboxRoot;
         m_sandboxGitCommonDir = launch.sandboxGitCommonDir;
+        m_sandboxGitConfigProtected = launch.sandboxGitConfigProtected;
         m_claudeStateCopy = launch.claudeStateCopy;
         emit sandboxedChanged();
         if (!launch.notice.isEmpty()) setNotice(launch.notice);
@@ -1519,6 +1540,8 @@ bool TerminalView::reportMouse(GhosttyMouseAction action, Qt::MouseButton button
     // Hover isn't sent, only a drag: a program that re-renders on every
     // pixel of pointer motion flickers.
     if (action == GHOSTTY_MOUSE_ACTION_MOTION && held == Qt::NoButton) return true;
+    // The click that switched to this pane only does that, as on the Mac.
+    if (m_focusClick & (action == GHOSTTY_MOUSE_ACTION_MOTION ? held : Qt::MouseButtons(button))) return true;
     const QByteArray bytes =
         m_core->encodeMouse(action, toGhostty(button), keymap::mods(mods), pos * m_dpr, held != Qt::NoButton);
     if (!bytes.isEmpty() && m_pty) m_pty->write(bytes);
@@ -1549,6 +1572,10 @@ std::optional<links::Target> TerminalView::linkTargetAt(QPoint cell) const {
 }
 
 void TerminalView::mousePressEvent(QMouseEvent* e) {
+    // Before the focus moves here. Every press decides anew for its button, so
+    // a release that never came can't cost a later click. A double-click event
+    // follows a press of its own, which has decided.
+    if (e->type() == QEvent::MouseButtonPress) m_focusClick.setFlag(e->button(), m_dimmed);
     forceActiveFocus(Qt::MouseFocusReason);
     e->accept();
     const QPoint cell = cellAt(e->position());
@@ -1920,6 +1947,8 @@ void TerminalView::handleOutput(const QByteArray& data) {
         m_raw.remove(0, cut);
     }
 
+    offerServer(text);
+
     // Walk the marks in order, so a command's output is exactly the bytes
     // between its C and D marks, even when both arrive in one chunk.
     qsizetype pos = 0;
@@ -1943,7 +1972,10 @@ void TerminalView::handleOutput(const QByteArray& data) {
             m_current = CommandRecord{};
             m_outputDecoder.resetState();
             m_current.command = QString::fromUtf8(QByteArray::fromBase64(ev.param.toLatin1())).trimmed();
-            m_commandClock.start();
+            // Seen again as cortlandd replays the pane: when it really started
+            // isn't known, so neither is how long it takes.
+            if (replaying()) m_commandClock.invalidate();
+            else m_commandClock.start();
         } else if (ev.value == "D") {
             bool ok = false;
             const int code = ev.param.section(';', 0, 0).toInt(&ok);
@@ -1970,7 +2002,7 @@ void TerminalView::finishRecord(int exitCode) {
     if (m_recording) {
         m_recording = false;
         m_current.exitCode = exitCode;
-        m_current.duration = m_commandClock.elapsed() / 1000.0;
+        m_current.duration = m_commandClock.isValid() ? m_commandClock.elapsed() / 1000.0 : -1;
         m_current.output = StreamScanner::stripCsi(StreamScanner::stripOsc(m_current.output))
                                .replace(QStringLiteral("\r\n"), QStringLiteral("\n"))
                                .trimmed();
@@ -2094,6 +2126,21 @@ void TerminalView::reportAgentStatus(const QString& token, int protocolVersion) 
         emit noticeChanged();
     }
     m_agent->handleToken(token);
+}
+
+void TerminalView::setServerUrl(const QString& url) {
+    if (url.isEmpty()) m_serverTimer.stop();
+    else m_serverTimer.start();
+    if (url == m_serverUrl) return;
+    m_serverUrl = url;
+    emit serverUrlChanged();
+}
+
+void TerminalView::offerServer(const QString& output) {
+    // Old output says nothing about now, and in a remote window or a sandbox
+    // without network, localhost isn't this computer's.
+    if (replaying() || DaemonPty::isRemoteMode() || (m_sandboxed && !m_sandboxAllowNetwork)) return;
+    if (const QString url = m_serverBanner.feed(output); !url.isEmpty()) setServerUrl(url);
 }
 
 void TerminalView::dismissNotice() {

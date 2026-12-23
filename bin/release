@@ -1,0 +1,205 @@
+#!/bin/sh
+# Prepares a release: sets the version everywhere it is written down, and
+# turns CHANGELOG.md's Unreleased section into that version's.
+#
+#   bin/release --changes      list the "Changelog: " lines in the commits since
+#                              the last release, to write CHANGELOG.md from
+#   bin/release 1.0.1          edit the files, then say what to do next
+#   bin/release --notes 1.0.1  print the GitHub release notes for a version,
+#                              from its CHANGELOG.md section
+#   bin/release --checksums    after publishing: put the release files'
+#                              checksums in aur/cortland (needs makepkg)
+#
+# It only edits files: it never commits, tags, pushes or publishes. If anything
+# is wrong (no changes listed, a version it can't find), it stops before the
+# first edit.
+#
+# A new place that holds the version goes in the list under "The version",
+# below. The old version anywhere else is reported at the end.
+# docs/release.md has the whole process. tests/release_test.sh covers this script.
+set -eu
+export LC_ALL=C
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT"
+AUR=aur/cortland/PKGBUILD
+DOWNLOADS="${CORTLAND_RELEASE_URL:-https://github.com/rodgtr1/cortland-linux/releases/download}"
+
+die() { echo "bin/release: $*" >&2; exit 1; }
+usage() { echo "usage: bin/release --changes | X.Y.Z | --notes X.Y.Z | --checksums" >&2; exit 2; }
+is_version() { printf '%s\n' "$1" | grep -qxE '(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}'; }
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# A version's section of the changelog (or Unreleased), without its heading.
+section() {
+    awk -v want="$1" '
+        /^## / { on = ($2 == want); next }
+        on && (seen || NF) { seen = 1; print }' CHANGELOG.md
+}
+
+# The "Changelog: " lines in the commits since a tag, oldest first, one list
+# entry each. A wrapped one goes on until a blank line.
+changes() {
+    git log --reverse --format='%B%n' "$1..HEAD" | awk '
+        /^Changelog: / { if (on) print line; on = 1; line = "- " substr($0, 12); next }
+        !NF { if (on) print line; on = 0 }
+        on { sub(/^[ \t]+/, ""); line = line " " $0 }
+        END { if (on) print line }'
+}
+
+# The PKGBUILD with the checksum of each file from our own release (a source
+# with $_release/ in it) replaced by the next line of a file, or by SKIP.
+with_sums() {  # PKGBUILD [checksums]
+    awk -v sums="${2:-}" '
+        /^source=\(/ { list = "source"; n = 0; print; next }
+        /^sha256sums=\(/ { list = "sums"; n = 0; print; next }
+        /^\)/ { list = "" }
+        list != "" { n++ }
+        list == "source" && index($0, "$_release/") { ours[n] = 1 }
+        list == "sums" && (n in ours) {
+            sum = "SKIP"
+            if (sums != "" && (getline sum < sums) <= 0) exit 1
+            print "  \047" sum "\047"; next
+        }
+        { print }' "$1"
+}
+
+case "$#:${1:-}" in
+    2:--notes) mode=notes new="${2#v}" ;;
+    1:--changes) mode=changes new=0.0.0 ;;
+    1:--checksums) mode=checksums new="$(sed -n 's/^pkgver=//p' "$AUR")" ;;
+    1:*) mode=bump new="${1#v}" ;;
+    *) usage ;;
+esac
+is_version "$new" || usage
+
+if [ "$mode" = notes ]; then
+    body="$(section "$new")"
+    [ -n "$body" ] || die "CHANGELOG.md has no section for $new"
+    cat <<'NOTES'
+Install on any distro with one line:
+
+```sh
+curl -fsSL https://cortland.app/install.sh | sh
+```
+
+On Arch it builds the package with makepkg; everywhere else it installs the AppImage (Qt included, no root, no FUSE) into ~/.local. Run it again to update.
+
+NOTES
+    printf '%s\n' "$body"
+    exit 0
+fi
+
+if [ "$mode" = checksums ]; then
+    command -v makepkg >/dev/null 2>&1 || die "--checksums needs makepkg (Arch), for .SRCINFO"
+    # The release's files, in the order source=() lists them.
+    sed -n '/^source=(/,/^)/s|.*\$_release/\([^"]*\)".*|\1|p' "$AUR" | sed "s/\$pkgver/$new/g" > "$work/files"
+    [ -s "$work/files" ] || die "found no release files in $AUR"
+    while read -r file; do
+        curl -fsSL -o "$work/download" "$DOWNLOADS/v$new/$file" ||
+            die "can't download $file from v$new: is the release published?"
+        sha256sum < "$work/download" | cut -d' ' -f1 >> "$work/sums"
+    done < "$work/files"
+    with_sums "$AUR" "$work/sums" > "$work/PKGBUILD" || die "couldn't put the checksums in $AUR"
+    cp "$(dirname "$AUR")/cortland.install" "$work/"  # makepkg looks for it
+    (cd "$work" && makepkg --printsrcinfo > SRCINFO) || die "makepkg --printsrcinfo failed"
+    cat "$work/PKGBUILD" > "$AUR"
+    cat "$work/SRCINFO" > "$(dirname "$AUR")/.SRCINFO"
+    echo "aur/cortland has v$new's checksums. Look over git diff, then commit it to main."
+    exit 0
+fi
+
+old="$(sed -n 's/.*kAppVersion = "\([^"]*\)".*/\1/p' src/doctor.h)"
+is_version "$old" || die "can't read the current version from src/doctor.h"
+tagged=1
+git rev-parse -q --verify "refs/tags/v$old" >/dev/null || tagged=0
+
+if [ "$mode" = changes ]; then
+    [ "$tagged" = 1 ] || die "the tag v$old isn't here: run git fetch --tags"
+    changes "v$old"
+    exit 0
+fi
+
+[ "$new" != "$old" ] || die "the version is already $old"
+[ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$new" ] ||
+    die "$new is older than the current version, $old"
+! git rev-parse -q --verify "refs/tags/v$new" >/dev/null || die "the tag v$new already exists"
+[ -f CHANGELOG.md ] || die "CHANGELOG.md is missing"
+grep -qx '## Unreleased' CHANGELOG.md || die "CHANGELOG.md has no '## Unreleased' heading"
+section Unreleased | grep -q '^[-*] ' ||
+    die "nothing is listed under Unreleased in CHANGELOG.md: write it from bin/release --changes"
+
+# Edits go to copies first, so a problem leaves the checkout as it was.
+files=''
+bump() {  # file, how many lines have it, the text around it (@ is the version)
+    [ -f "$1" ] || die "$1 is missing"
+    from="$(printf '%s' "$3" | sed "s/@/$(printf '%s' "$old" | sed 's/\./\\\\./g')/")"
+    to="$(printf '%s' "$3" | sed "s/@/$new/; s/^^//; s/\$\$//")"
+    found="$(grep -c -- "$from" "$1" || true)"
+    [ "$found" = "$2" ] || die "expected $old on $2 line(s) of $1, found $found: update the list in bin/release"
+    mkdir -p "$work/$(dirname "$1")"
+    sed "s|$from|$to|g" "$1" > "$work/$1"
+    files="$files $1"
+}
+
+# The version.
+bump src/doctor.h             1 'kAppVersion = "@"'
+bump src/remoteinstaller.cpp  1 'QStringLiteral("@") : tarball.version'
+bump tools/daemon/main.cpp    1 'setApplicationVersion(QStringLiteral("@"))'
+bump bin/build-id             1 '^VERSION="${1:-@}"$'
+bump bin/package-cortlandd    1 '^VERSION="@"$'
+bump pkgbuild/PKGBUILD        1 '^pkgver=@$'
+bump "$AUR"                   1 '^pkgver=@$'
+# The --version example, the clone command and "is the latest release".
+bump README.md                3 'v@'
+
+sed -i 's/^pkgrel=.*/pkgrel=1/' "$work/pkgbuild/PKGBUILD" "$work/$AUR"
+# The old release's checksums would fail the new one's Arch install, and the
+# new files don't exist yet: --checksums fills them in.
+with_sums "$work/$AUR" > "$work/aur.new"
+mv "$work/aur.new" "$work/$AUR"
+
+awk -v heading="## $new ($(date +%Y-%m-%d))" '
+    { print }
+    $0 == "## Unreleased" { print ""; print heading }' CHANGELOG.md > "$work/CHANGELOG.md"
+files="$files CHANGELOG.md"
+
+dirty="$(git status --porcelain -- $files)"
+[ -z "$dirty" ] || die "commit or undo these changes first:
+$dirty"
+# cat, not mv: the scripts stay executable.
+for f in $files; do cat "$work/$f" > "$f"; done
+
+echo "Version $old -> $new in:"
+printf '  %s\n' $files
+# Fixtures, protocol examples and old changelog entries may hold it by chance,
+# and .SRCINFO waits for --checksums.
+left="$(git grep -nF -- "$old" -- . ':!CHANGELOG.md' ':!docs' ':!tests' ':!third_party' ':!aur/cortland/.SRCINFO' \
+    ':!src/integrations/omarchy/manifest.json' | grep -E "(^|[^0-9.])$(printf '%s' "$old" | sed 's/\./\\./g')([^0-9.]|\$)" || true)"
+if [ -n "$left" ]; then
+    echo
+    echo "$old is still here. Check that none of these is Cortland's version:"
+    printf '%s\n' "$left" | cut -c1-160 | sed 's/^/  /'
+fi
+echo
+if [ "$tagged" = 0 ]; then
+    echo "The tag v$old isn't here, so the commits' Changelog lines weren't checked."
+elif listed="$(changes "v$old")" && [ -n "$listed" ]; then
+    echo "Changes the commits since v$old name. Check that CHANGELOG.md has each:"
+    printf '%s\n' "$listed" | sed 's/^/  /'
+fi
+cat <<NEXT
+
+Next:
+  1. Look over git diff, commit it, and get it onto main.
+  2. Tag that commit and push the tag. GitHub builds a draft release:
+       git tag v$new && git push origin v$new
+  3. When both tag builds have passed, add the notes:
+       bin/release --notes $new | gh release edit v$new --notes-file -
+  4. Read the draft on GitHub, then publish it. That is when people get it:
+       gh release edit v$new --draft=false --latest
+  5. bin/release --checksums, then commit that to main.
+NEXT

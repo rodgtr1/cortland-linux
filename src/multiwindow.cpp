@@ -210,6 +210,8 @@ QVariantMap MultiWindowState::descriptorFromMeta(const QString& sessionId, const
                 sandbox[QStringLiteral("confine")] = QVariantMap{
                     {QStringLiteral("root"), meta.value(QStringLiteral("sandboxRoot")).toString()},
                     {QStringLiteral("gitCommonDir"), meta.value(QStringLiteral("sandboxGitCommonDir")).toString()},
+                    {QStringLiteral("gitConfigProtected"),
+                     meta.value(QStringLiteral("sandboxGitConfigProtected")).toBool()},
                 };
             }
         }

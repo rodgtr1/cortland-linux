@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QLocale>
 #include <QPointer>
 #include <QTimer>
 #include <QUrl>
@@ -95,7 +96,7 @@ Verdict verdict(const Checks& c, const Risk& risk, const Tally& t, const Coverag
     if (cover.known && cover.missing == 1 && cover.asked == 1) clauses << tr("the one thing asked for has no part");
     else if (cover.known && cover.missing == 1) clauses << tr("1 of %1 things asked for has no part").arg(cover.asked);
     else if (cover.known && cover.missing > 1) clauses << tr("%1 of %2 things asked for have no part").arg(cover.missing).arg(cover.asked);
-    else if (!cover.known) clauses << tr("coverage unknown: the request has no single checklist");
+    // With no checklist, the card's "What was asked" says coverage is unknown.
 
     Verdict v;
     QString lead;
@@ -136,12 +137,14 @@ QVariantList checklist(const proof::Proof& p) {
         const QString text = part.proof.trimmed();
         const proof::Evidence e = proof::evidence(part);
         const bool cortland = proof::runs(part) || proof::shoots(part);
+        const bool outputShown = proof::runs(part) && !part.ran.output.isEmpty();
         QVariantList assertions;
         for (const proof::Assertion& a : proof::assertions(part))
             assertions << QVariantMap{{QStringLiteral("what"), a.what},
                                       {QStringLiteral("state"), a.state},
                                       {QStringLiteral("counts"), a.counts},
-                                      {QStringLiteral("why"), a.why}};
+                                      {QStringLiteral("why"), a.why},
+                                      {QStringLiteral("folds"), outputShown && a.counts && a.state == QLatin1String("held")}};
         QVariantList covers;
         for (int r : coverBy[i]) covers << r;
         QVariantMap m{{QStringLiteral("asked"), part.asked.trimmed()},
@@ -221,7 +224,7 @@ int unproven(const proof::Proof& p) {
 }
 
 QString sendBackText(const QString& note, const proof::Proof& p) {
-    QStringList lines{tr("Sent back from the proof card:"), note.trimmed()};
+    QStringList lines{proof::sentBackStart(), note.trimmed()};
     QStringList missing;
     for (const proof::Part& part : p.parts) {
         const proof::Evidence e = proof::evidence(part);
@@ -278,9 +281,12 @@ void ProofCard::show(const QString& paneId) {
     }
     m_paneId = paneId;
     m_stale = false;
+    m_closedPane.clear();
     const QVariantMap row = m_env.row ? m_env.row(paneId) : QVariantMap();
     load(row);
+    if (runningAgain() && m_message.isEmpty()) m_message = tr("Running this proof again…");
     emit changed();
+    emit draftChanged();
 }
 
 void ProofCard::close() {
@@ -292,16 +298,19 @@ void ProofCard::close() {
     m_message.clear();
     m_messageKind.clear();
     emit changed();
+    emit draftChanged();
 }
 
 void ProofCard::refresh() {
     if (m_paneId.isEmpty()) return;
     const QVariantMap row = m_env.row ? m_env.row(m_paneId) : QVariantMap();
     if (row.value(QStringLiteral("proofLevel")).toString().isEmpty()) {
-        // The proof went (a new turn began, or the row closed): keep what was
-        // shown, and say so.
+        // The proof went (a new turn began, it was sent back, or the row
+        // closed): keep what was shown, and say so. Its site stops, so the
+        // agent's next proof can start its own at the same url.
         if (!m_stale) {
             m_stale = true;
+            stopTry();
             emit changed();
         }
         return;
@@ -327,6 +336,10 @@ void ProofCard::load(const QVariantMap& row) {
     m_why = row.value(QStringLiteral("proofWhy")).toString();
     m_root = row.value(QStringLiteral("proofRoot")).toString();
     m_worker = row.value(QStringLiteral("worker")).toString();
+    m_keptId = row.value(QStringLiteral("kept")).toBool() ? row.value(QStringLiteral("keptId")).toString() : QString();
+    m_closedPane = m_keptId.isEmpty() ? QString() : row.value(QStringLiteral("closedPane")).toString();
+
+    m_noSite = row.value(QStringLiteral("proofNoSite")).toBool();
 
     Checks checks = m_env.checks ? m_env.checks(m_paneId, row) : Checks{};
     if (checks.state.isEmpty()) checks.state = row.value(QStringLiteral("checks")).toString();
@@ -337,13 +350,31 @@ void ProofCard::load(const QVariantMap& row) {
         risk.counts = row.value(QStringLiteral("riskCounts")).toBool();
     }
     m_risk = row.value(QStringLiteral("risk")).toString();
-    m_verdict = proofcard::verdict(checks, risk, proofcard::tally(m_proof), proofcard::coverage(m_proof),
-                                   !m_proof.summary.isEmpty());
+    m_checks = checks;
+    m_riskFound = risk;
+    judge();
 
     bool linked = false;
     m_branch.clear();
     if (m_env.head && !m_root.isEmpty()) m_env.head(m_root, &linked, &m_branch);
     m_way = proofcard::mergeWay(!m_worker.isEmpty(), linked, m_branch);
+    // Its pane is gone: nothing left to accept, only a branch to merge.
+    if (closed() && m_way == MergeWay::Accept) m_way = MergeWay::None;
+}
+
+void ProofCard::judge() {
+    m_verdict = proofcard::verdict(m_checks, m_riskFound, proofcard::tally(m_proof), proofcard::coverage(m_proof),
+                                   !m_proof.summary.isEmpty());
+}
+
+QString ProofCard::noSiteText() const {
+    return m_noSite ? tr("No screenshots: Cortland doesn't know how to start this site") : QString();
+}
+
+QString ProofCard::noSiteHint() const {
+    return m_noSite ? tr("To have them, add [proof] with serve (the command that starts it) and url (where it "
+                         "answers) to .cortland/verify.toml.")
+                    : QString();
 }
 
 QString ProofCard::mergeLabel() const { return tr("Merge it"); }
@@ -351,17 +382,18 @@ QString ProofCard::mergeLabel() const { return tr("Merge it"); }
 QString ProofCard::mergeHint() const {
     switch (m_way) {
     case MergeWay::Worktree:
-        return m_worker.isEmpty() ? tr("Merges '%1' into the main checkout's branch.").arg(m_branch)
+        return m_worker.isEmpty() || closed() ? tr("Merges '%1' into the main checkout's branch.").arg(m_branch)
                                   : tr("Merges '%1' into the main checkout's branch, then accepts %2.")
                                         .arg(m_branch, m_worker);
     case MergeWay::Accept: return tr("Accepts %1's work; it's in the main checkout, so there's nothing to merge.").arg(m_worker);
     case MergeWay::None: break;
     }
-    return tr("Nothing to merge: this agent works in the main checkout.");
+    return {};
 }
 
 bool ProofCard::canTry() const {
-    return !m_stale && !m_paneId.isEmpty() && trySet() && m_tryState != QLatin1String("starting");
+    return !m_stale && !closed() && !m_paneId.isEmpty() && trySet() && m_tryState != QLatin1String("starting") &&
+           !runningAgain();
 }
 
 QString ProofCard::tryHint() const {
@@ -413,6 +445,41 @@ void ProofCard::stopTry() {
     emit changed();
 }
 
+bool ProofCard::againSet() const {
+    return std::any_of(m_proof.parts.cbegin(), m_proof.parts.cend(),
+                       [](const proof::Part& part) { return proof::runs(part) || proof::shoots(part); });
+}
+
+bool ProofCard::canRunAgain() const {
+    return !m_paneId.isEmpty() && againSet() && !m_root.isEmpty() && !m_busy && !runningAgain() && m_tryState.isEmpty();
+}
+
+void ProofCard::runAgain() {
+    if (!canRunAgain() || !m_env.request) return;
+    const QString pane = sender();
+    // Not the last results: they're replaced, and can be long.
+    proof::Proof sent = m_proof;
+    for (proof::Part& part : sent.parts) part.ran = {};
+    m_again.insert(pane);
+    say(tr("Running this proof again…"), QString());
+    QPointer<ProofCard> self(this);
+    m_env.request({{"action", "task_proof_again"}, {"pane_id", pane}, {"root", m_root}, {"proof", proof::toJson(sent)}},
+                  [self, pane](bool ok, const QJsonObject& result, const QString& error) {
+                      if (!self) return;
+                      self->m_again.remove(pane);
+                      if (self->m_paneId.isEmpty() || self->sender() != pane) return;
+                      if (!ok) return self->say(tr("Couldn't run it again: %1").arg(error), QStringLiteral("error"));
+                      // The row gets them too, unless the proof has gone from it.
+                      const proof::Proof again = proof::stored(result.value(QStringLiteral("proof")).toObject());
+                      if (!proof::takeResults(&self->m_proof, again))
+                          return self->say(QString(), QString());  // another proof is shown by now
+                      self->judge();
+                      self->say(tr("Run again at %1, in the checkout as it is now.")
+                                    .arg(QLocale().toString(QTime::currentTime(), QLocale::ShortFormat)),
+                                QStringLiteral("ok"));
+                  });
+}
+
 void ProofCard::stopTryNow() {
     if (m_tryState.isEmpty() || m_tryPane.isEmpty()) return;
     const QJsonObject r{{"action", "task_proof_try"}, {"pane_id", m_tryPane}, {"stop", true}};
@@ -443,7 +510,7 @@ void ProofCard::merge() {
 void ProofCard::worktreeMerged(const QString& path) {
     if (!m_awaitingMerge || path != m_root) return;
     m_awaitingMerge = false;
-    if (m_worker.isEmpty()) say(tr("Merged '%1'.").arg(m_branch), QStringLiteral("ok"));
+    if (m_worker.isEmpty() || closed()) say(tr("Merged '%1'.").arg(m_branch), QStringLiteral("ok"));
     else accept(tr("Merged '%1' from the proof card.").arg(m_branch));
 }
 
@@ -464,12 +531,42 @@ void ProofCard::accept(const QString& note) {
     });
 }
 
+void ProofCard::setDraft(const QString& note) {
+    if (m_paneId.isEmpty() || note == draft()) return;
+    if (note.isEmpty()) m_drafts.remove(m_paneId);
+    else m_drafts.insert(m_paneId, note);
+    emit draftChanged();
+}
+
+void ProofCard::noteSent(const QString& paneId, const QString& note) {
+    // One edited while it was on its way is a new note: kept.
+    if (m_drafts.value(paneId) == note) m_drafts.remove(paneId);
+    if (paneId != m_paneId) return;
+    emit draftChanged();
+    if (draft().isEmpty()) emit sentBack();
+}
+
 bool ProofCard::sendBack(const QString& note) {
-    if (m_paneId.isEmpty() || m_stale || m_busy || note.trimmed().isEmpty()) return false;
+    if (m_paneId.isEmpty() || m_stale || closed() || m_busy || note.trimmed().isEmpty()) return false;
     const QString text = sendBackText(note, m_proof);
     // As review comments and check failures go: pasted to the agent's pane.
     if (m_env.sendToAgent && m_env.sendToAgent(m_paneId, text)) {
+        noteSent(m_paneId, note);
         say(tr("Sent back to %1.").arg(m_agent.isEmpty() ? tr("the agent") : m_agent), QStringLiteral("ok"));
+        // A task's worker: its task records it as feedback (task_send_back),
+        // so it's working again and the proof shown here, now out of date,
+        // is set aside for the lead and this card alike.
+        if (!m_worker.isEmpty() && m_env.request) {
+            QPointer<ProofCard> self(this);
+            const QString pane = m_paneId;
+            m_env.request({{"action", "task_send_back"}, {"pane_id", m_paneId}, {"text", note.trimmed()}},
+                          [self, pane](bool ok, const QJsonObject&, const QString& error) {
+                              if (!self || self->m_paneId != pane) return;
+                              if (!ok) self->say(tr("Sent back, but its task didn't record it: %1").arg(error),
+                                                 QStringLiteral("error"));
+                              self->refresh();
+                          });
+        }
         return true;
     }
     // No pane here (a headless worker): cortlandd delivers it.
@@ -482,12 +579,16 @@ bool ProofCard::sendBack(const QString& note) {
     const QString pane = m_paneId, agent = m_agent;
     QPointer<ProofCard> self(this);
     m_env.request({{"action", "pane_message"}, {"pane_id", m_paneId}, {"text", text}},
-                  [self, pane, agent](bool ok, const QJsonObject&, const QString& error) {
-                      if (!self || self->m_paneId != pane) return;
+                  [self, pane, agent, note](bool ok, const QJsonObject&, const QString& error) {
+                      if (!self) return;
+                      // Sent, whichever card shows by now.
+                      if (ok) self->noteSent(pane, note);
+                      if (self->m_paneId != pane) return;
                       self->m_busy = false;
                       if (ok) self->say(tr("Sent back to %1.").arg(agent.isEmpty() ? tr("the agent") : agent),
                                         QStringLiteral("ok"));
                       else self->say(tr("Couldn't send it back: %1").arg(error), QStringLiteral("error"));
+                      self->refresh();
                   });
     return true;
 }
@@ -540,6 +641,6 @@ void controlRequest(const QString& socketPath, const QJsonObject& request, QObje
     QObject::connect(timeout, &QTimer::timeout, sock, [finish] {
         finish(false, {}, QCoreApplication::translate("ProofCard", "Cortland didn't answer in time"));
     });
-    timeout->start(timeoutMs);
+    if (timeoutMs > 0) timeout->start(timeoutMs);
     sock->connectToServer(socketPath);
 }

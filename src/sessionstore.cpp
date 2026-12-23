@@ -65,6 +65,23 @@ bool SessionStore::stopAllDaemonSessions() {
     return DaemonPty::killAllSessions();
 }
 
+int SessionStore::runningDaemonSessionCount() {
+    QJsonArray listed;
+    if (!DaemonPty::listSessions(listed)) return -1;
+    return int(std::count_if(listed.begin(), listed.end(), [](const QJsonValue& s) {
+        return !s.toObject().value(QStringLiteral("exited")).toBool();
+    }));
+}
+
+QString SessionStore::endAllDaemonSessions() {
+    switch (DaemonPty::endAllSessions()) {
+    case DaemonPty::KillAllResult::Ended: return QStringLiteral("ended");
+    case DaemonPty::KillAllResult::Unreachable: return QStringLiteral("unreachable");
+    case DaemonPty::KillAllResult::Unconfirmed: break;
+    }
+    return QStringLiteral("unconfirmed");
+}
+
 QString SessionStore::reopenedNoticeText(int count) {
     if (count <= 0) return {};
     if (count == 1) return tr("1 session was reopened");
@@ -338,6 +355,8 @@ QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSess
                 sandbox[QStringLiteral("confine")] = QVariantMap{
                     {QStringLiteral("root"), meta.value(QStringLiteral("sandboxRoot")).toString()},
                     {QStringLiteral("gitCommonDir"), meta.value(QStringLiteral("sandboxGitCommonDir")).toString()},
+                    {QStringLiteral("gitConfigProtected"),
+                     meta.value(QStringLiteral("sandboxGitConfigProtected")).toBool()},
                 };
             }
         } else {

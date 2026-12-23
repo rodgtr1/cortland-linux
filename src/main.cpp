@@ -12,6 +12,7 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QLoggingCategory>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -24,7 +25,9 @@
 #include <QtGui/private/qhighdpiscaling_p.h>
 #include <QResizeEvent>
 #include <csignal>
+#include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <memory>
 #include <unistd.h>
 
@@ -33,6 +36,7 @@
 #include "automation.h"
 #include "changesmodel.h"
 #include "config.h"
+#include "pathutil.h"
 #include "daemoncontrolclient.h"
 #include "multiwindow.h"
 #include "sizeclaim.h"
@@ -41,6 +45,8 @@
 #include "remotetransport.h"
 #include "remoteworkspacebackend.h"
 #include "desktop.h"
+#include "diagnostics.h"
+#include "doctor.h"
 #include "droppaths.h"
 #include "editor/editordocument.h"
 #include "editor/linegutter.h"
@@ -64,7 +70,6 @@
 #include "palette.h"
 #include "queuemodel.h"
 #include "markdowntext.h"
-#include "panelaunch.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
 #include "sessionstore.h"
@@ -89,6 +94,20 @@ static void writeApprovalModeFile(const QString& mode, const QString& name = QSt
     existing.close();
     if (QFileInfo(path).isSymLink()) QFile::remove(path);
     QDir().mkpath(QFileInfo(path).absolutePath());
+    // The sandbox's is mounted into sandboxed panes on its own (never its
+    // folder, which holds the control socket: Sandbox::buildArgs), so it's
+    // rewritten in place: a new file would leave a pane started before the
+    // change reading the old one. A read in between finds it empty and falls
+    // back to ask.
+    if (name == QLatin1String("approval-mode-sandbox") && QFileInfo(path).isFile()) {
+        const int fd = ::open(QFile::encodeName(path).constData(), O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            const QByteArray line = mode.toUtf8() + "\n";
+            const bool ok = ::fchmod(fd, 0600) == 0 && ::write(fd, line.constData(), size_t(line.size())) == line.size();
+            ::close(fd);
+            if (ok) return;
+        }
+    }
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) return;
     f.write(mode.toUtf8() + "\n");
@@ -111,6 +130,20 @@ int main(int argc, char* argv[]) {
     // Before anything starts a process: the AppImage runtime's variables
     // must not reach the shells in panes.
     portableruntime::captureEnvironment();
+    // `cortland doctor`, exactly: a read-only report (doctor.h), before any
+    // GUI so it runs with no display, no window and no daemon started.
+    // `cortland -e doctor` still runs a program named doctor in a pane.
+    if (argc == 2 && std::strcmp(argv[1], "doctor") == 0) {
+        QCoreApplication doctorApp(argc, argv);
+        doctorApp.setApplicationName("cortland");
+        doctorApp.setApplicationVersion(doctor::kAppVersion);
+        return doctor::runCommand();
+    }
+    // `cortland --version`, likewise: over SSH there's no display to start on.
+    if (argc == 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-v") == 0)) {
+        printf("cortland %s\n", doctor::kAppVersion);
+        return 0;
+    }
     // GTK's accessibility bridge, loaded with the desktop's platform theme,
     // warns on every launch when no accessibility bus is running. Off while Qt
     // starts, then removed again so pane shells inherit a normal environment.
@@ -122,7 +155,7 @@ int main(int argc, char* argv[]) {
     // nothing depends on it, so the warning is just noise.
     QLoggingCategory::setFilterRules(QStringLiteral("qt.qpa.services.warning=false"));
     app.setApplicationName("cortland");
-    app.setApplicationVersion("0.1.5");
+    app.setApplicationVersion(doctor::kAppVersion);
 
     // Matches the window to cortland.desktop, so the compositor (Wayland
     // app_id) and the launcher pick up the installed icon.
@@ -187,7 +220,13 @@ int main(int argc, char* argv[]) {
         int failures = 0;
         for (const QString& agent : AgentInstaller::agentIds()) {
             if (!agentInstaller.detected(agent)) {
-                printf("%s: not detected, skipped\n", qPrintable(agent));
+                // Never launched: the CLI is here, its settings folder isn't yet.
+                if (agentInstaller.onPath(agent))
+                    printf("%s: not detected, skipped (%s is on PATH but %s doesn't exist yet: run it once)\n",
+                           qPrintable(agent), qPrintable(AgentInstaller::command(agent)),
+                           qPrintable(AgentInstaller::configDirectory(agent)));
+                else
+                    printf("%s: not detected, skipped\n", qPrintable(agent));
                 continue;
             }
             const bool ok = agentInstaller.install(agent);
@@ -271,7 +310,11 @@ int main(int argc, char* argv[]) {
     Theme theme;
     shellintegration::install();
     // Tests point these at temporary files so they never touch the real ones.
-    Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
+    // No config.toml yet (Config writes one now) is a first run: Main.qml
+    // offers its setup (Onboarding.qml).
+    const QString configFile = qEnvironmentVariable("CORTLAND_CONFIG_FILE");
+    const bool firstRun = !QFileInfo::exists(configFile.isEmpty() ? pathutil::configPath() : configFile);
+    Config config(configFile);
     // At launch, bring existing integrations up to this build (never create one)
     // and keep optional skills in sync with [skills] in config.toml.
     // CORTLAND_SKIP_AGENT_REFRESH=1: test runs with the real HOME write nothing under ~/.claude.
@@ -511,6 +554,13 @@ int main(int argc, char* argv[]) {
 
     const QVariantMap daemonCheck =
         remotePendingConsent ? QVariantMap{} : session.checkDaemonOnStartup(isRemote ? QString() : daemonSock);
+    if (!isRemote && daemonCheck.value(QStringLiteral("upgraded")).toBool()) {
+        // Keep cortland-api on the same build when cortlandd upgrades; try-restart
+        // is a no-op when the user service is not running.
+        QProcess::startDetached(QStringLiteral("systemctl"),
+                                {QStringLiteral("--user"), QStringLiteral("try-restart"),
+                                 QStringLiteral("cortland-api.service")});
+    }
     bool daemonOwnsControl = false;
     const bool cliTakeover = parser.isSet(takeoverOpt);
     // Step 4b: side-by-side attach without a prompt (the Attach alongside /
@@ -658,6 +708,10 @@ int main(int argc, char* argv[]) {
                                    ev.value(QStringLiteral("decision")).toString());
                 return;
             }
+            if (kind == QLatin1String("queue_merge_line")) {
+                QueueEvents::instance()->notifyMergeLine(ev.value(QStringLiteral("root")).toString(), ev.toVariantMap());
+                return;
+            }
             if (kind == QLatin1String("queue")) {
                 QueueEvents::instance()->notify(ev.value(QStringLiteral("root")).toString(),
                                                 ev.value(QStringLiteral("renamed")).toArray().toVariantList());
@@ -684,6 +738,13 @@ int main(int argc, char* argv[]) {
                          [&] { automation.dropProofForwards(); });
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
                          [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
+                             // cortlandd's: a queue item's checks on its pinned
+                             // base, run here where its own checks ran.
+                             if (automation.forwardedBaseline(reqId, restricted, peerPid, req,
+                                                              [&daemonControl](int id, const QJsonObject& resp) {
+                                                                  daemonControl.sendForwardResponse(id, resp);
+                                                              }))
+                                 return;
                              // cortlandd's: a pane's proof commands, run here where
                              // its checks run so the two take turns (VerifyModel).
                              if (automation.forwardedProofRun(
@@ -708,6 +769,14 @@ int main(int argc, char* argv[]) {
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")},
                                             {QStringLiteral("paneId"), automation.property("currentPaneId").toString()}});
         });
+        QObject::connect(&automation, &Automation::shellCommandFinished, &daemonControl, [&](const QString& sessionId) {
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("command_finished")},
+                                            {QStringLiteral("sessionId"), sessionId}});
+        });
+        QObject::connect(&automation, &Automation::commandEvent, &daemonControl, [&](const QJsonObject& event) {
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("ipc_event")},
+                                            {QStringLiteral("event"), event}});
+        });
         QObject::connect(&automation, &Automation::paneRegistered, &daemonControl, [&](TerminalView* view) {
             auto pushMeta = [&daemonControl, view] {
                 if (!view || view->daemonSessionId().isEmpty()) return;
@@ -717,12 +786,6 @@ int main(int argc, char* argv[]) {
                 if (!view->paneName().isEmpty()) meta[QStringLiteral("name")] = view->paneName();
                 if (!view->title().isEmpty()) meta[QStringLiteral("title")] = view->title();
                 if (!view->repoRoot().isEmpty()) meta[QStringLiteral("repoRoot")] = view->repoRoot();
-                if (view->sandboxed()) {
-                    const QVariantMap scope = view->sandboxScope();
-                    meta[QStringLiteral("sandboxGitConfigProtected")] = panelaunch::isGitConfigProtected(
-                        scope.value(QStringLiteral("root")).toString(),
-                        scope.value(QStringLiteral("gitCommonDir")).toString(), view->sandboxArgs());
-                }
                 daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("pane_meta")},
                                                 {QStringLiteral("sessionId"), view->daemonSessionId()},
                                                 {QStringLiteral("paneId"), view->paneId()},
@@ -770,6 +833,9 @@ int main(int argc, char* argv[]) {
     automation.setDaemonRunsChecks([&daemonControl] {
         return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("headless_checks"));
     });
+    automation.setDaemonRunsQueueChecks([&daemonControl] {
+        return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("queue_checks"));
+    });
     if (!isRemote) {
         QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator, &automation, &riskCenter](TerminalView* view) {
             const QString id = view->paneId();
@@ -778,14 +844,15 @@ int main(int argc, char* argv[]) {
                                  // Reopened during a turn: go on with it.
                                  if (QJsonObject turn = view->attachedTurn(); !turn.isEmpty() && !automation.checksElsewhere(id)) {
                                      turn[QStringLiteral("state")] = int(state);
-                                     turn[QStringLiteral("directory")] = view->workingDirectory();
+                                     turn[QStringLiteral("directory")] = view->gitDirectory();
                                      turnCoordinator.restorePane(id, turn);
                                      return;
                                  }
                                  const QDateTime at = view->agent()->changedAt();
                                  turnCoordinator.agentStateChanged(id, turns::AgentState(int(state)),
                                                                    view->agent()->hookAuthoritative(),
-                                                                   view->workingDirectory(),
+                                                                   // Its snapshots run git out here.
+                                                                   view->gitDirectory(),
                                                                    automation.turnBeganElsewhere(id, at) ? at : QDateTime());
                              });
             QObject::connect(view, &QObject::destroyed, &turnCoordinator,
@@ -813,7 +880,7 @@ int main(int argc, char* argv[]) {
         const QVariantMap a = config.section("approval");
         const QString mode = ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove());
         approval::Policy policy;
-        policy.globalAuto = mode != "ask";
+        policy.global = approval::globalFor(mode);
         for (const QVariant& v : a.value("auto_allow").toList()) policy.autoAllow << v.toString();
         for (const QVariant& v : a.value("always_ask").toList()) policy.alwaysAsk << v.toString();
         policy.worktreeAutoApprove = a.value("worktree_auto_approve").toBool();
@@ -853,6 +920,7 @@ int main(int argc, char* argv[]) {
     HandoffCoordinator handoffs(&automation);
     // CORTLAND_RECALL_HOME points Session Recall at another home's logs (tests).
     SessionRecallModel recall(qEnvironmentVariable("CORTLAND_RECALL_HOME"));
+    recall.setRunningPane([&automation](const QString& logPath) { return automation.paneRunningSession(logPath); });
     auto applyHandoff = [&] { handoffs.setConfiguredPrompt(config.value("handoff", "prompt").toString()); };
     QObject::connect(&config, &Config::changed, &handoffs, applyHandoff);
     applyHandoff();
@@ -902,7 +970,7 @@ int main(int argc, char* argv[]) {
 
     // Per-project checks after a turn that changed files (verify.h).
     VerifyModel verifyModel;
-    verifyModel.setEnvironment({
+    VerifyModel::Environment verifyEnv{
         [&config] { return config.section("verify"); },
         [&automation] {
             QHash<QString, QString> labels;
@@ -936,25 +1004,51 @@ int main(int argc, char* argv[]) {
             const auto tree = turns::SnapshotService().writeWorkingTree(root);
             return tree.ok() ? *tree : QString();
         },
-    });
+    };
+    verifyEnv.elsewhere = [&automation](const QString& root) { return automation.checksElsewhereIn(root); };
+    verifyModel.setEnvironment(verifyEnv);
     QObject::connect(&config, &Config::changed, &verifyModel, &VerifyModel::reloadAll);
     if (!isRemote) {
         QObject::connect(&turnCoordinator, &TurnCoordinator::turnFinishedWithChanges, &verifyModel,
                          [&verifyModel, &automation](const QString& paneId, const QString& root, const QStringList&) {
-                             // cortlandd checks a headless worker, shown in the agent view or not.
-                             if (!automation.checksElsewhere(paneId)) verifyModel.turnFinished(paneId, root);
+                             // cortlandd checks a headless worker, shown in the agent
+                             // view or not, and a queue worker.
+                             if (!automation.checksElsewhere(paneId)) return verifyModel.turnFinished(paneId, root);
+                             verifyModel.turnFinishedElsewhere(root);
+                             // Still waiting for an answer: asked again after this turn.
+                             automation.askAboutChecks(paneId);
                          });
         QObject::connect(&turnCoordinator, &TurnCoordinator::turnChecked, &verifyModel, &VerifyModel::releaseHeld);
         // Kept as a tab: what cortlandd knew and hadn't run yet is ours.
         QObject::connect(&automation, &Automation::checksReleased, &verifyModel, &VerifyModel::restorePane);
+        // A queue worker's in a tab here wait for an answer: asked as for
+        // any pane's, and cortlandd runs them once it's saved.
+        QObject::connect(&automation, &Automation::checksNeedAnswer, &verifyModel,
+                         [&verifyModel](const QString& root) { verifyModel.review(root, true); });
         // cortlandd may have checks waiting for this answer.
         QObject::connect(&verifyModel, &VerifyModel::trustAnswered, &daemonControl, [&daemonControl] {
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("verify_answered")}});
         });
+        // A queue item's checks on its base run for the cortlandd that asked:
+        // with it gone (restarted, replaced), nobody waits for them, and the
+        // next removes their worktree.
+        QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &verifyModel,
+                         [&verifyModel] { verifyModel.stopBaselines(QStringLiteral("cortlandd went away")); });
+        QObject::connect(&daemonControl, &DaemonControlClient::reattached, &verifyModel,
+                         [&verifyModel] { verifyModel.stopBaselines(QStringLiteral("cortlandd went away")); });
     }
     automation.setVerifyHandler([&verifyModel](const QString& paneId, bool wait,
                                                std::function<void(const QVariantMap&)> done) {
         verifyModel.runForPane(paneId, wait, std::move(done));
+    });
+    // A queue item's checks on its pinned base (verify_baseline, from cortlandd).
+    automation.setBaselineRunner([&verifyModel](const QString& paneId, const QString& dir, int through,
+                                                std::function<void(const QVariantMap&)> done, const QString& narrow) {
+        verifyModel.runBaseline(paneId, dir, through, std::move(done), narrow);
+    }, [&verifyModel](const QString& dir, const QString& why) { return verifyModel.stopBaseline(dir, why); });
+    automation.setNarrowRunner([&verifyModel](const QString& paneId, const QString& base,
+                                              std::function<void(const QVariantMap&)> done) {
+        verifyModel.runNarrow(paneId, base, std::move(done));
     });
     // A proof's "command" parts run as the checks do (proof.h).
     automation.setProofRunner([&verifyModel](const QString& paneId, const QString& root, const QStringList& commands,
@@ -978,12 +1072,14 @@ int main(int argc, char* argv[]) {
         verifyModel.startProofSite(paneId, root, config, std::move(done));
     });
     automation.setSiteRefusal([&verifyModel](const QString& root) { return verifyModel.siteRefusal(root); });
+    automation.setProofAgain(&verifyModel);
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;
     launch["command"] = command;
     launch["directory"] = parser.value(dirOpt);
     launch["scripted"] = parser.isSet(scriptOpt);
+    launch["firstRun"] = firstRun;
     // A scripted run saves and restores sessions only when given its own file.
     launch["sessionTest"] = qEnvironmentVariableIsSet("CORTLAND_SESSION_FILE");
     launch["daemonCheck"] = daemonCheck;
@@ -1013,6 +1109,19 @@ int main(int argc, char* argv[]) {
     GitPanelModel gitModel;
     // Which worktree the Changes panel shows, and these models follow.
     ChangesSelection changesSelection(&gitModel, &worktreeModel);
+    // A repository nested in a workspace a sandboxed pane can write is never
+    // shown there, nor is git run in it: its config is the sandbox's.
+    const auto sandboxRoots = [&automation] {
+        worktree::SandboxRoots out;
+        for (TerminalView* v : automation.panes()) {
+            if (!v || v->sandboxRoot().isEmpty()) continue;
+            out.all << v->sandboxRoot();
+            if (!v->sandboxGitConfigProtected()) out.unprotected << v->sandboxRoot();
+        }
+        return out;
+    };
+    gitModel.setSandboxRoots(sandboxRoots);
+    worktreeModel.setSandboxRoots(sandboxRoots);
     // The Changes panel's PR section follows the panel's repository and
     // branch, and refreshes after the panel's own push or commit.
     PullRequestModel prModel;
@@ -1111,6 +1220,7 @@ int main(int argc, char* argv[]) {
     // Preferences → Integrations. An installed Omarchy bar widget follows
     // this build, as the agent hooks do (never installed from here).
     Integrations integrations;
+    Diagnostics diagnostics;
     if (!parser.isSet(scriptOpt)) integrations.refreshBarWidget();
     // `[editor] show_hidden_files`, as on the Mac; the palette toggles it.
     auto applyEditor = [&] { fileTree.setShowHidden(config.value("editor", "show_hidden_files", false).toBool()); };
@@ -1152,12 +1262,23 @@ int main(int argc, char* argv[]) {
         [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
         [&proofCard](const QJsonObject& request, ProofCard::Reply reply) {
             // Try it waits for the site to answer ([proof] serve_timeout, at most 600 s).
-            const bool site = request.value("action").toString() == "task_proof_try" && !request.value("stop").toBool();
-            controlRequest(Automation::socketPath(), request, &proofCard, reply, site ? 620000 : 15000);
+            const QString action = request.value("action").toString();
+            const bool site = action == "task_proof_try" && !request.value("stop").toBool();
+            // Run again answers once everything has run, each part under its own limit.
+            const bool again = action == "task_proof_again";
+            controlRequest(Automation::socketPath(), request, &proofCard, reply, again ? 0 : site ? 620000 : 15000);
         },
         [](const QJsonObject& request) { controlRequestNow(Automation::socketPath(), request); },
         [](const QUrl& url) { QDesktopServices::openUrl(url); },
     });
+    // Finished proof whose pane closed (keptproof.h): cortlandd keeps it for
+    // every window; Dismiss goes to it.
+    automation.setKeptProofs(
+        [&daemonControl] { return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("kept_proofs")); },
+        [&automation](const QString& id) {
+            controlRequest(Automation::socketPath(), {{"action", "task_proof_dismiss"}, {"id", id}}, &automation,
+                           [](bool, const QJsonObject&, const QString&) {});
+        });
     // Try it's site doesn't outlive the window.
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &proofCard, &ProofCard::stopTryNow);
     QObject::connect(&automation, &Automation::agentRowsChanged, &proofCard, &ProofCard::refresh);
@@ -1195,6 +1316,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("multiWindow", &multiWindow);
     engine.rootContext()->setContextProperty("queueEvents", QueueEvents::instance());
     engine.rootContext()->setContextProperty("integrations", &integrations);
+    engine.rootContext()->setContextProperty("diagnostics", &diagnostics);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
@@ -1210,7 +1332,8 @@ int main(int argc, char* argv[]) {
             const QString paneId = automation.property("currentPaneId").toString();
             if (paneId.isEmpty()) return;
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")},
-                                            {QStringLiteral("paneId"), paneId}});
+                                            {QStringLiteral("paneId"), paneId},
+                                            {QStringLiteral("activated"), true}});
         });
     }
 

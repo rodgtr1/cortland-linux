@@ -93,7 +93,7 @@ Build to the approved tracks mock: https://claude.ai/artifact/33Mqj3RX37fQ9bdjgn
 ## 4. Blocked flow and limits
 
 - [x] agy's "this folder is safe" prompt on every queue worktree: agy trusts folders by exact path (`trustedWorkspaces` in ~/.gemini/antigravity-cli/settings.json; a trusted parent like the home folder doesn't count), and each queue item gets a new worktree, so a Neon reviewer or agy worker stops at the prompt every time; it would stop an overnight run. The list here already holds many old Cortland worktrees. Fix: before launching agy in a worktree Cortland made (queue worker or reviewer, `task spawn --worktree`), Cortland adds that path, but only when the main checkout is already trusted there (same repository, so no new trust; an untrusted repo still prompts). Remove the entry when the worktree goes (Accept, Drop). Cortland writes it itself, outside the sandbox, never the agent. Not by answering the prompt with keys (breaks when its wording changes). Check the same for Codex (projects trust in its config.toml) and Claude (~/.claude.json); Claude workers haven't prompted, so it may already be handled there.
-- [ ] Security (predates the queue): `pane split` / `task spawn --worktree` beside a sandboxed pane, by a person or an unsandboxed agent, runs `git worktree add` (and its hooks) outside the sandbox in that pane's current folder, which the sandboxed agent controls (it can cd into a subfolder with a planted `.git`, hooks or config). Both ensure paths: `tools/daemon/daemontasks.cpp` headless (repoDir = sourceDir) and `src/automation.cpp` splitRequest. The queue's own spawns are pinned to the queue root (`worktree_repo`). Fix: when the source pane is sandboxed, use its sandbox root (only when its git config is protected, as `daemonchecks.cpp` does) or refuse.
+- [x] Security (predates the queue): `pane split` / `task spawn --worktree` beside a sandboxed pane, by a person or an unsandboxed agent, runs `git worktree add` (and its hooks) outside the sandbox in that pane's current folder, which the sandboxed agent controls (it can cd into a subfolder with a planted `.git`, hooks or config). Both ensure paths: `tools/daemon/daemontasks.cpp` headless (repoDir = sourceDir) and `src/automation.cpp` splitRequest. The queue's own spawns are pinned to the queue root (`worktree_repo`). Fix: when the source pane is sandboxed, use its sandbox root (only when its git config is protected, as `daemonchecks.cpp` does) or refuse.
 - [x] Worker questions → `blocked`, shown inline in the panel and in the agent inbox, plus a desktop notification; answer field sends it.
 - [x] Stuck at an approval prompt → `blocked` with "waiting on a prompt in pane N".
 - [x] `queue add --fix-of` from worker panes (draft only), in the worker brief.
@@ -158,7 +158,9 @@ From the first real run (proof cards, 2026-12-10): the queue saved the work but 
 
 From the Shopify Rust rewrite post; see queue.md phase 6. Decide scope and order before starting.
 
-- [ ] Declared files: `touch:` / `dont_touch:` checked against the diff; no two items with overlapping patterns run at once.
+- [x] Planned paths (`paths:`) compared with what other open items plan and change: advice in the panel, the drawer and `queue overlap`; both still run (queue.md, "Overlapping work").
+- [x] A fix item compared with the queue and the default branch before an agent adds it: held with what has it until its finder narrows it or says why (queue.md, "Before a fix item is added").
+- [ ] Declared files: `touch:` / `dont_touch:` checked against the diff.
 - [ ] Failing test as done-when (fails on base, passes after, test unchanged); "test first" stack template.
 - [ ] Tests-not-weakened check (deleted/changed tests, new skips).
 - [ ] "Find work" items that produce drafts.

@@ -19,6 +19,7 @@
 #include "agentstate.h"
 #include "gitbranch.h"
 #include <QFutureWatcher>
+#include "serverbanner.h"
 #include "streamscanner.h"
 #include "terminalcore.h"
 
@@ -110,6 +111,10 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(QString branch READ branch NOTIFY branchChanged)
     Q_PROPERTY(bool inWorktree READ inWorktree NOTIFY branchChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
+    // A local server that just started here, offered for a while: its URL, and
+    // how to name it. Empty when there is none to offer.
+    Q_PROPERTY(QString serverUrl READ serverUrl NOTIFY serverUrlChanged)
+    Q_PROPERTY(QString serverLabel READ serverLabel NOTIFY serverUrlChanged)
     // Sandboxed panes (sandbox.h): set before the pane starts. Without bwrap
     // a sandboxed pane refuses to start rather than run unsandboxed;
     // sandboxRoot is the workspace mounted read-write once it has started.
@@ -205,7 +210,13 @@ public:
         emit daemonSessionIdChanged();
     }
     bool daemonBacked() const;
+    // Showing its session's past output again, on attaching to it.
+    bool replaying() const;
     bool reattachedExited() const { return m_reattachedExited; }
+    // Its process has ended (or its session was gone when it reattached),
+    // though the pane may stay on screen. Such a pane holds no name: a new
+    // pane can take it over (panenames::holderOf).
+    bool processExited() const { return m_exited || m_reattachedExited || m_attachFailed; }
     bool attachFailed() const { return m_attachFailed; }
     Q_INVOKABLE void closeSession();
     void pauseForDisplacement();
@@ -227,6 +238,14 @@ public:
     QVariantMap sandboxConfine() const { return m_sandboxConfine; }
     void setSandboxConfine(const QVariantMap& confine) { if (!m_started) m_sandboxConfine = confine; }
     // bwrap's arguments once a sandboxed pane has started (pane_sandbox_info).
+    // Its repository's git config was mounted read-only when it started, so
+    // git may run on the workspace out here. As of the start, also after
+    // reattaching (from the session's metadata): never worked out again from
+    // what the sandbox has since put there.
+    bool sandboxGitConfigProtected() const { return m_sandboxed && m_sandboxGitConfigProtected; }
+    // Where Cortland may run git for this pane by itself: its folder, or a
+    // sandboxed pane's workspace if its git config is protected, else empty.
+    QString gitDirectory() const;
     QStringList sandboxArgs() const { return m_sandboxed ? m_sandboxArgs : QStringList(); }
     // What a check run for this pane's agent is sandboxed with: the pane's own
     // arguments or, for one reattached to, the same sandbox built again.
@@ -273,6 +292,9 @@ public:
     // An agent_status report from the socket.
     void reportAgentStatus(const QString& token, int protocolVersion);
     Q_INVOKABLE void dismissNotice();
+    QString serverUrl() const { return m_serverUrl; }
+    QString serverLabel() const { return ServerBannerDetector::label(m_serverUrl); }
+    Q_INVOKABLE void dismissServer() { setServerUrl({}); }
     PtyBackend* pty() const { return m_pty; }
 
     Q_INVOKABLE void sendText(const QString& text);
@@ -328,6 +350,7 @@ signals:
     void agentStateChanged();
     void branchChanged();
     void noticeChanged();
+    void serverUrlChanged();
     void sandboxedChanged();
     // A shell command finished (OSC 133 D). `recorded` is false when no C
     // mark preceded it, so `command` is the previous record's or empty.
@@ -447,6 +470,7 @@ private:
     };
     std::optional<PendingLaunch> m_pendingLaunch;
     bool m_running = false;
+    bool m_exited = false;  // its process finished
     bool m_connecting = false;
     bool m_started = false;
     bool m_hasSelection = false;
@@ -455,6 +479,9 @@ private:
     qreal m_wheelAccumulator = 0;
 
     bool m_selecting = false;
+    // Buttons whose last press switched to this pane from another one of the
+    // window: that click isn't reported to the program.
+    Qt::MouseButtons m_focusClick;
     // A Ctrl+click that opened a link: its motion and release go nowhere.
     bool m_linkClick = false;
     // The last hover's answer, so holding Ctrl over one cell doesn't stat a
@@ -474,7 +501,7 @@ private:
     QSet<int> m_pressedKeys;
     QString m_cursorShape = "block";
     qreal m_opacity = 1.0;
-    bool m_dimmed = false;
+    bool m_dimmed = false;  // another pane of the tab is the focused one
     bool m_clipboardWrite = true;
     bool m_scrollOnOutput = false;
     bool m_scrollOnKeystroke = true;
@@ -507,11 +534,17 @@ private:
     bool m_unsent = false;
     QStringList m_argv;
     QString m_notice;
+    ServerBannerDetector m_serverBanner;
+    QString m_serverUrl;
+    QTimer m_serverTimer{this};  // takes the offer away
+    void setServerUrl(const QString& url);
+    void offerServer(const QString& output);
     bool m_staleWarned = false;
     bool m_sandboxed = false;
     bool m_sandboxAllowNetwork = true;
     QString m_sandboxRoot;
     QString m_sandboxGitCommonDir;
+    bool m_sandboxGitConfigProtected = false;
     QVariantMap m_sandboxConfine;
     QStringList m_sandboxExtraRw;
     QStringList m_sandboxExtraRo;

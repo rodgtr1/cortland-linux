@@ -2,8 +2,10 @@
 
 #include "proof.h"
 
+#include <QHash>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QUrl>
 #include <QString>
 #include <QVariantList>
@@ -70,7 +72,8 @@ struct Verdict {
 // failed part or check is "Doesn't work."; anything still running "Not
 // checked yet."; anything else — a note, a command or screenshots nothing
 // was checked against, a part that couldn't run, one asked for and left out
-// — "Needs a look.".
+// — "Needs a look.". That coverage is unknown isn't in the text: the card
+// says it once, under "What was asked".
 Verdict verdict(const Checks& checks, const Risk& risk, const Tally& tally, const Coverage& coverage, bool proofSent);
 
 // Each part the agent listed, with where its proof comes from, what Cortland
@@ -78,7 +81,8 @@ Verdict verdict(const Checks& checks, const Risk& risk, const Tally& tally, cons
 // when it has none and nothing ran), claim (the agent's words, possibly
 // empty), source ("agent" or "cortland"), evidence (proof::evidenceName),
 // evidenceText, proved (verified), run, assertions [{what, state, counts,
-// why}], covers [indices into the request's checklist]}].
+// why, folds (it passed, and the command's output is shown right below: the
+// card folds it)}], covers [indices into the request's checklist]}].
 // A screenshot part Cortland ran also has {ranState, status, steps (as
 // text), shots [{label, source (a file URL), failure}], error, failedStep,
 // output (errors on the page)}.
@@ -100,7 +104,8 @@ QString sendBackText(const QString& note, const proof::Proof& p);
 //   Worktree - a linked worktree with a branch: the Changes panel's Merge
 //              dialog for it; a task's worker is then accepted (task_accept).
 //   Accept   - a task's worker in the main checkout: task_accept.
-//   None     - a plain pane in the main checkout: nothing to merge.
+//   None     - a plain pane in the main checkout: nothing to merge, so the
+//              card has no Merge it.
 // The queue's workers and reviewers never get a card (taskboard::isQueueTask):
 // the queue panel accepts and sends back its items.
 enum class MergeWay { None, Accept, Worktree };
@@ -114,8 +119,13 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString paneId READ paneId NOTIFY changed)
     Q_PROPERTY(bool shown READ shown NOTIFY changed)
     // The row is gone or its proof was dropped (a new turn began): what's
-    // shown is the last proof, and the actions are off.
+    // shown is the last proof, and the actions are off, but for Run again.
     Q_PROPERTY(bool stale READ stale NOTIFY changed)
+    // Kept proof (keptproof.h): the agent's pane has closed and this is the
+    // proof it left, until dismissed (`keptId`). Send it back and Try it
+    // are off (Run again isn't); Merge it merges a worktree's branch, accepting nothing.
+    Q_PROPERTY(bool closed READ closed NOTIFY changed)
+    Q_PROPERTY(QString keptId READ keptId NOTIFY changed)
     Q_PROPERTY(QString title READ title NOTIFY changed)
     Q_PROPERTY(QString agent READ agent NOTIFY changed)
     Q_PROPERTY(QString summary READ summary NOTIFY changed)
@@ -124,6 +134,11 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString why READ why NOTIFY changed)
     Q_PROPERTY(QString checksText READ checksText NOTIFY changed)
     Q_PROPERTY(QString risk READ risk NOTIFY changed)
+    // Why there are no screenshots, when interface files changed and the
+    // project has no [proof] serve and url (proof::missingSite), and how to
+    // have them; empty otherwise.
+    Q_PROPERTY(QString noSiteText READ noSiteText NOTIFY changed)
+    Q_PROPERTY(QString noSiteHint READ noSiteHint NOTIFY changed)
     Q_PROPERTY(QVariantList parts READ parts NOTIFY changed)
     Q_PROPERTY(int unproven READ unproven NOTIFY changed)
     // The request's checklist, when it had one (proofcard::askedList), and
@@ -132,9 +147,15 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString askedFrom READ askedFrom NOTIFY changed)
     Q_PROPERTY(bool proofSent READ proofSent NOTIFY changed)
     Q_PROPERTY(QString mergeWay READ mergeWayName NOTIFY changed)
+    // False when there's nothing to merge or accept (MergeWay::None): Merge it
+    // is hidden, and mergeHint is empty.
+    Q_PROPERTY(bool canMerge READ canMerge NOTIFY changed)
     Q_PROPERTY(QString mergeLabel READ mergeLabel NOTIFY changed)
     Q_PROPERTY(QString mergeHint READ mergeHint NOTIFY changed)
     Q_PROPERTY(bool canSendBack READ canSendBack NOTIFY changed)
+    // The shown card's Send it back note, as typed so far. Kept by pane while
+    // Cortland runs, so closing the card doesn't lose it; gone once it's sent.
+    Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY draftChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     // What the last action did: `messageKind` "ok" or "error".
     Q_PROPERTY(QString message READ message NOTIFY changed)
@@ -145,6 +166,11 @@ class ProofCard : public QObject {
     Q_PROPERTY(bool trySet READ trySet NOTIFY changed)
     Q_PROPERTY(QString tryState READ tryState NOTIFY changed)
     Q_PROPERTY(QString tryHint READ tryHint NOTIFY changed)
+    // Run again: what Cortland ran for the proof, once more, in the checkout
+    // as it is now. `againSet`: it has a part Cortland runs or screenshots.
+    Q_PROPERTY(bool againSet READ againSet NOTIFY changed)
+    Q_PROPERTY(bool canRunAgain READ canRunAgain NOTIFY changed)
+    Q_PROPERTY(bool runningAgain READ runningAgain NOTIFY changed)
 
 public:
     using Reply = std::function<void(bool ok, const QJsonObject& result, const QString& error)>;
@@ -172,6 +198,8 @@ public:
     QString paneId() const { return m_paneId; }
     bool shown() const { return !m_paneId.isEmpty(); }
     bool stale() const { return m_stale; }
+    bool closed() const { return !m_keptId.isEmpty(); }
+    QString keptId() const { return m_keptId; }
     QString title() const { return m_title; }
     QString agent() const { return m_agent; }
     QString summary() const { return m_proof.summary; }
@@ -180,6 +208,8 @@ public:
     QString why() const { return m_why; }
     QString checksText() const { return m_checksText; }
     QString risk() const { return m_risk; }
+    QString noSiteText() const;
+    QString noSiteHint() const;
     QVariantList parts() const { return proofcard::checklist(m_proof); }
     int unproven() const { return proofcard::unproven(m_proof); }
     QVariantList asked() const { return proofcard::askedList(m_proof); }
@@ -187,9 +217,12 @@ public:
     bool proofSent() const { return !m_proof.summary.isEmpty(); }
     QString mergeWayName() const { return proofcard::mergeWayName(m_way); }
     proofcard::MergeWay mergeWayValue() const { return m_way; }
+    bool canMerge() const { return m_way != proofcard::MergeWay::None; }
     QString mergeLabel() const;
     QString mergeHint() const;
-    bool canSendBack() const { return !m_stale && !m_busy; }
+    bool canSendBack() const { return !m_stale && !m_busy && !closed(); }
+    QString draft() const { return m_drafts.value(m_paneId); }
+    void setDraft(const QString& note);
     bool busy() const { return m_busy; }
     QString message() const { return m_message; }
     QString messageKind() const { return m_messageKind; }
@@ -200,6 +233,9 @@ public:
     bool trySet() const { return !m_proof.site.isEmpty(); }
     QString tryState() const { return m_tryState; }
     QString tryHint() const;
+    bool againSet() const;
+    bool canRunAgain() const;
+    bool runningAgain() const { return m_again.contains(sender()); }
 
     // Opens the card for a row's proof.
     Q_INVOKABLE void show(const QString& paneId);
@@ -211,39 +247,58 @@ public:
     Q_INVOKABLE void merge();
     // The Changes panel's merge of `path` landed (WorktreeModel::mergeSucceeded).
     Q_INVOKABLE void worktreeMerged(const QString& path);
-    // Send it back with `note`; false when there's no note.
+    // Send it back with `note`; false when there's no note. sentBack once the
+    // agent has it, which is later for a headless worker.
     Q_INVOKABLE bool sendBack(const QString& note);
     // Try it: asks whoever runs the agent (task_proof_try) to start its site,
     // then opens it; again while it runs, opens it again. Closing the card,
     // or showing another, stops it.
     Q_INVOKABLE void tryIt();
     Q_INVOKABLE void stopTry();
+    // Run again: asks whoever runs proofs (task_proof_again). It goes on when
+    // the card closes; the row has the new results when it's next opened.
+    Q_INVOKABLE void runAgain();
     // Cortland is quitting: stops the site without waiting for an answer.
     void stopTryNow();
 
 signals:
     void changed();
+    // Apart from `changed`, which every key typed would otherwise send.
+    void draftChanged();
     // Open the Changes panel's Merge dialog for this worktree.
     void mergeWorktree(const QString& path, const QString& branch);
+    // The shown card's note reached its agent.
+    void sentBack();
 
 private:
     void load(const QVariantMap& row);
+    void judge();
+    // The pane the shown proof came from: a kept proof's row has its own id.
+    QString sender() const { return m_closedPane.isEmpty() ? m_paneId : m_closedPane; }
     void accept(const QString& note);
     void say(const QString& text, const QString& kind);
+    void noteSent(const QString& paneId, const QString& note);
 
     Environment m_env;
     QString m_paneId;
     bool m_stale = false;
+    QHash<QString, QString> m_drafts;  // unsent notes, by pane id
     QString m_title;
     QString m_agent;
     proof::Proof m_proof;
+    proofcard::Checks m_checks;
+    proofcard::Risk m_riskFound;
     proofcard::Verdict m_verdict;
     QString m_why;
     QString m_checksText;
     QString m_risk;
+    bool m_noSite = false;
     QString m_root;
     QString m_branch;
     QString m_worker;      // the task's worker id, empty for a plain pane
+    QString m_keptId;      // a kept proof's id, empty for an open pane's
+    QString m_closedPane;  // the pane a kept proof came from
+    QSet<QString> m_again;  // panes whose proof is being run again
     proofcard::MergeWay m_way = proofcard::MergeWay::None;
     bool m_busy = false;
     bool m_awaitingMerge = false;
@@ -255,7 +310,8 @@ private:
 };
 
 // One request on Cortland's control socket, off the GUI thread's way: the
-// reply goes to `reply` (ok, result, error). Used by ProofCard in the app.
+// reply goes to `reply` (ok, result, error), after `timeoutMs` at the latest
+// (0: however long it takes). Used by ProofCard in the app.
 void controlRequest(const QString& socketPath, const QJsonObject& request, QObject* context,
                     const ProofCard::Reply& reply, int timeoutMs = 15000);
 // One request sent at once, blocking briefly, without waiting for the reply

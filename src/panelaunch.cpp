@@ -194,9 +194,24 @@ Result prepare(const Spec& spec) {
             }
         }
 
+        // The pane's own variables (the request's env) never reach bwrap's
+        // own environment, where something like LD_PRELOAD would act on bwrap
+        // itself: they're handed in with --setenv, after the unsets, so they
+        // take effect only inside. Cortland's own variables win over them, as
+        // they do outside a sandbox.
+        const QStringList cortlandEnv = env.mid(spec.extraEnv.size());
+        QStringList reserved = envKeys(cortlandEnv);
+        reserved << QStringLiteral("CORTLAND_SANDBOX") << QStringLiteral("CORTLAND_SANDBOX_ROOT")
+                 << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE");
+        for (const QString& e : spec.extraEnv) {
+            const qsizetype eq = e.indexOf(QLatin1Char('='));
+            if (eq > 0 && !reserved.contains(e.left(eq))) opts.setEnv << e;
+        }
+        env = cortlandEnv;
+
         const QStringList names = envKeys(baseEnv);
         QStringList keep = spec.sandboxEnv + (profile ? profile->env : QStringList{});
-        for (const QString& e : env) keep << e.section(QLatin1Char('='), 0, 0);
+        keep += envKeys(env);
         opts.unsetEnv = Sandbox::envToUnset(names, keep);
 
         Sandbox::ensureProtectedPlaceholders(opts);

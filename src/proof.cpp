@@ -227,6 +227,8 @@ const QStringList& interfaceGlobs() {
         QStringLiteral("*.html"),     QStringLiteral("*.htm"),      QStringLiteral("*.css"),
         QStringLiteral("*.scss"),     QStringLiteral("*.tsx"),      QStringLiteral("*.jsx"),
         QStringLiteral("*.vue"),      QStringLiteral("*.svelte"),   QStringLiteral("*.qml"),
+        QStringLiteral("*.astro"),    QStringLiteral("*.mdx"),      QStringLiteral("*.sass"),
+        QStringLiteral("*.less"),
         // templates
         QStringLiteral("**/templates/**"), QStringLiteral("*.erb"), QStringLiteral("*.hbs"),
         QStringLiteral("*.handlebars"), QStringLiteral("*.mustache"), QStringLiteral("*.ejs"),
@@ -299,7 +301,7 @@ Config configFrom(const QVariantMap& table) {
             if (x.typeId() == QMetaType::QString && !x.toString().trimmed().isEmpty()) out << x.toString().trimmed();
         return out;
     };
-    Config c{strings(table.value(QStringLiteral("always"))), strings(table.value(QStringLiteral("never")))};
+    Config c{.always = strings(table.value(QStringLiteral("always"))), .never = strings(table.value(QStringLiteral("never")))};
     auto number = [&](const char* key, int lo, int hi, int* out) {
         const QVariant v = table.value(QLatin1String(key));
         bool ok = false;
@@ -329,19 +331,20 @@ QStringList cardFiles(const QStringList& changed, const Config& config) {
     return out;
 }
 
+bool missingSite(const Proof& p, const QStringList& changed, const Config& config) {
+    if (!config.serve.isEmpty() && !config.url.isEmpty()) return false;
+    for (const Part& part : p.parts)
+        if (!part.ran.shots.isEmpty()) return false;
+    for (const QString& f : cardFiles(changed, config))
+        if (matchesAny(interfaceGlobs(), f)) return true;
+    return false;
+}
+
 bool cardsOff(const QStringList& changed, const Config& config) {
     if (config.never.isEmpty() || changed.isEmpty()) return false;
     for (const QString& f : changed)
         if (matchesAny(config.always, f) || !matchesAny(config.never, f)) return false;
     return true;
-}
-
-bool asksForProof(const QString& text) {
-    static const QRegularExpression re(
-        QStringLiteral("\\b(show me (that )?(it|this|they|that) (works?|passes|pass)|prove (it|that|to me|this)|"
-                       "proof that|with proof|show (me )?(the )?proof|demonstrate (it|that))\\b"),
-        QRegularExpression::CaseInsensitiveOption);
-    return re.match(text).hasMatch();
 }
 
 Decision decide(const Signals& s) {
@@ -1012,6 +1015,26 @@ QString ranText(const Part& part) {
     return tr("not run yet");
 }
 
+bool sameProof(const Proof& a, const Proof& b) {
+    return a.at.isValid() && b.at.isValid() && a.at.toMSecsSinceEpoch() == b.at.toMSecsSinceEpoch() &&
+           std::equal(a.parts.cbegin(), a.parts.cend(), b.parts.cbegin(), b.parts.cend(),
+                      [](const Part& x, const Part& y) { return x.asked == y.asked && x.run == y.run && x.steps == y.steps; });
+}
+
+bool takeResults(Proof* p, const Proof& again) {
+    if (!sameProof(*p, again)) return false;
+    for (qsizetype i = 0; i < p->parts.size(); ++i) p->parts[i].ran = again.parts[i].ran;
+    p->site = again.site;
+    return true;
+}
+
+QString againLog(const Proof& p) {
+    QStringList lines{tr("Run again from the proof card.")};
+    for (const QString& log : {ranLog(p), shotLog(p)})
+        if (!log.isEmpty()) lines << log;
+    return lines.join(QLatin1Char('\n'));
+}
+
 QStringList prepareCommands(Proof* p, const Config& config) {
     QStringList out;
     for (Part& part : p->parts) {
@@ -1421,6 +1444,119 @@ QStringList hints(const Proof& p) {
     return out;
 }
 
+QJsonObject results(const Proof& p) {
+    QJsonObject counts{{QStringLiteral("parts"), int(p.parts.size())}};
+    for (const char* k : {"verified", "observed", "reported", "unverified", "failed", "blocked", "pending"})
+        counts[QLatin1String(k)] = 0;
+    const QList<QList<int>> cover = coverage(p.asked, p.parts);
+    QList<QJsonArray> coversOf(p.parts.size());
+    QJsonArray asked;
+    int missing = 0;
+    for (qsizetype r = 0; r < p.asked.size(); ++r) {
+        QString state = QStringLiteral("missing");
+        QJsonArray by;
+        for (int i : cover.value(r)) {
+            by << i;
+            coversOf[i] << int(r);
+            if (proved(p.parts[i])) state = QStringLiteral("verified");
+            else if (state == QLatin1String("missing")) state = QStringLiteral("weak");
+        }
+        if (by.isEmpty()) ++missing;
+        asked << QJsonObject{{QStringLiteral("requirement"), p.asked[r]},
+                             {QStringLiteral("state"), state},
+                             {QStringLiteral("parts"), by}};
+    }
+    counts[QStringLiteral("missing")] = missing;
+
+    QJsonArray parts;
+    bool anyFailed = false, anyPending = false, allVerified = !p.parts.isEmpty();
+    for (qsizetype i = 0; i < p.parts.size(); ++i) {
+        const Part& part = p.parts[i];
+        const Evidence e = evidence(part);
+        const QString name = evidenceName(e);
+        counts[name] = counts.value(name).toInt() + 1;
+        anyFailed = anyFailed || e == Evidence::Failed;
+        anyPending = anyPending || e == Evidence::Pending;
+        allVerified = allVerified && e == Evidence::Verified;
+        const bool cortland = runs(part) || shoots(part);
+        QJsonObject o{{QStringLiteral("asked"), part.asked.trimmed()},
+                      {QStringLiteral("kind"), part.kind.isEmpty() ? QStringLiteral("note") : part.kind},
+                      {QStringLiteral("source"), cortland ? QStringLiteral("cortland") : QStringLiteral("agent")},
+                      {QStringLiteral("claim"), part.proof.trimmed()},
+                      {QStringLiteral("outcome"), name},
+                      {QStringLiteral("covers"), coversOf[i]}};
+        if (runs(part)) {
+            o[QStringLiteral("run")] = part.run;
+            if (part.expect.set) o[QStringLiteral("expect")] = expectToJson(part.expect);
+        }
+        if (shoots(part)) {
+            QJsonArray steps;
+            for (const Step& s : part.steps) steps << stepText(s);
+            o[QStringLiteral("steps")] = steps;
+        }
+        if (cortland) {
+            const Ran& ran = part.ran;
+            o[QStringLiteral("state")] = ran.state;
+            o[QStringLiteral("status")] = ranText(part);
+            if (runs(part) && ran.exitCode >= 0) o[QStringLiteral("exit_code")] = ran.exitCode;
+            if (ran.durationMs > 0) o[QStringLiteral("duration_ms")] = ran.durationMs;
+            if (!ran.note.isEmpty()) o[QStringLiteral("error")] = ran.note;
+            if (ran.failedStep >= 0) o[QStringLiteral("failed_step")] = ran.failedStep;
+            if (!ran.output.isEmpty()) o[QStringLiteral("output")] = ran.output;
+            if (ran.cut) o[QStringLiteral("cut")] = true;
+            if (!ran.shots.isEmpty()) {
+                QJsonArray shots;
+                for (const Shot& s : ran.shots)
+                    shots << QJsonObject{{QStringLiteral("label"), s.label},
+                                         {QStringLiteral("path"), s.path},
+                                         {QStringLiteral("failure"), s.failure}};
+                o[QStringLiteral("shots")] = shots;
+            }
+        }
+        QJsonArray checks;
+        for (const Assertion& a : assertions(part))
+            checks << QJsonObject{{QStringLiteral("what"), a.what},
+                                  {QStringLiteral("state"), a.state},
+                                  {QStringLiteral("counts"), a.counts},
+                                  {QStringLiteral("why"), a.why}};
+        o[QStringLiteral("assertions")] = checks;
+        parts << o;
+    }
+    // With no checklist nothing says the parts are everything asked, so all
+    // of them verified is still only "as far as shown": needs_a_look.
+    const QString outcome = anyFailed                    ? QStringLiteral("failed")
+                            : anyPending                 ? QStringLiteral("pending")
+                            : allVerified && missing == 0 && !p.asked.isEmpty() ? QStringLiteral("verified")
+                                                                                : QStringLiteral("needs_a_look");
+    QJsonObject out{{QStringLiteral("summary"), p.summary},
+                    {QStringLiteral("outcome"), outcome},
+                    {QStringLiteral("counts"), counts},
+                    {QStringLiteral("coverage"), p.asked.isEmpty() ? QStringLiteral("unknown") : QStringLiteral("known")},
+                    {QStringLiteral("asked_from"), p.askedFrom},
+                    {QStringLiteral("asked"), asked},
+                    {QStringLiteral("parts"), parts}};
+    if (p.at.isValid()) {
+        out[QStringLiteral("at")] = p.at.toUTC().toString(Qt::ISODateWithMs);
+        out[QStringLiteral("atMs")] = p.at.toMSecsSinceEpoch();
+    }
+    if (!p.site.isEmpty()) out[QStringLiteral("site")] = p.site;
+    return out;
+}
+
+QJsonObject workerResults(const QJsonObject& o, const QString& request, const QString& part, bool soleWorker) {
+    Proof p = stored(o);
+    p.asked = askedFor(request, part, soleWorker, &p.askedFrom);
+    return results(p);
+}
+
+QString rulesText() {
+    return QStringLiteral(
+        "Prove the outcome, not that you did the work: run what you changed and show what it does now. If people "
+        "use it in a browser, use screenshot steps with an expect. If you changed a value, config or copy, show the "
+        "new value and where it came from. Every claim in the summary needs a part that supports it. Searching the "
+        "source (grep), git status or git diff --stat alone doesn't prove that anything works.");
+}
+
 QString askText() {
     return QStringLiteral(
         "You changed files and sent no proof. Run cortland-ctl proof once, with JSON on stdin: "
@@ -1433,7 +1569,8 @@ QString askText() {
         "{\"shot\": \"Saved\"}] and Cortland starts the site, runs them and checks each expect. Only a part whose "
         "expected result Cortland checked counts as verified; a note, a command without expect or a screenshot "
         "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
-        "prove. This is the only time Cortland asks.");
+        "prove. ") +
+        rulesText() + QStringLiteral(" This is the only time Cortland asks.");
 }
 
 QString queueRefusalText() {

@@ -325,6 +325,14 @@ ctl queue drop "$li" >/dev/null
 ctl queue start >/dev/null
 check "start clears the pause" '[ -z "$(ctl queue status | jq -r ".paused_why // empty")" ]'
 
+ae=$(add "Hits an API error." --title "Unreachable" --worker "$fake api-error $ctl_bin" --ready)
+check "an API error blocks the item at once; the runner stays on" \
+    'wait_state "$ae" blocked && [ "$(field "$ae" blocked_kind)" = api_error ] && [[ "$(field "$ae" reason)" == "API error in pane "*": API Error: Can'"'"'t reach the API server" ]] &&
+     [ "$(ctl queue status | jq -r .running)" = true ]'
+ctl send "$(worker_pane "$ae")" "Go on." >/dev/null
+check "answered, it goes on to review" 'wait_state "$ae" review'
+ctl queue drop "$ae" >/dev/null
+
 dn=$(add "Needs a folder outside its worktree." --title "Denied" --worker "$fake denied:$scratch/allowed $ctl_bin" --ready)
 check "a sandbox denial blocks the item, never silently" \
     'wait_state "$dn" blocked && [ "$(field "$dn" blocked_kind)" = sandbox ] && [[ "$(field "$dn" reason)" == "sandbox denied: "*"Read-only file system"* ]]'

@@ -55,8 +55,9 @@ ApplicationWindow {
         else { sidebarPanel = id; sidebarVisible = true }
     }
 
-    // Per-tab facts for the strip: title, agent state, a failed last command
-    // in the active pane, and whether that pane is in a linked worktree.
+    // Per-tab facts for the strip: title, agent state, the active pane's last
+    // command, unsaved edits in any of its editors, and whether the active
+    // pane is in a linked worktree.
     readonly property var tabsInfo: {
         automation.agentRows
         win.tabOrder
@@ -65,9 +66,11 @@ ApplicationWindow {
             const g = grids.itemAt(i)
             const v = g ? g.activeView : null
             out.push({
-                title: g ? g.title : "",
+                title: g ? g.tabTitle : "",
                 state: g ? automation.tabState(g.tabId) : "idle",
                 failed: v ? automation.lastCommandFailed(g.activePane) : false,
+                lastCommand: v ? automation.lastCommandSummary(g.activePane) : "",
+                unsaved: g ? g.unsavedEditors().length > 0 : false,
                 worktree: v ? v.inWorktree : false,
                 // A tab with one pane shows that pane's short id; a split
                 // tab's panes show theirs in their headers.
@@ -156,7 +159,48 @@ ApplicationWindow {
             tabs.insert(at, { entryTabId: tabId })
             tabOrder++
             stack.currentIndex = at
+            leaveProof()
         }
+    }
+
+    // A fresh tab in place of the last one, which closed on its own: nobody
+    // went to it, so a proof card over the tabs stays.
+    function openFallbackTab() {
+        openTab(null, expandHome(config.defaultCwd), "", false)
+        tabOrder++
+        stack.currentIndex = 0
+    }
+
+    // The proof card covers the tabs, so going to a tab or a pane closes it
+    // and gives the pane showing the keys. Only for going somewhere: tabs
+    // opened, closed or moved in the background leave the card up.
+    function leaveProof() {
+        if (!proofCard.shown) return
+        proofCard.close()
+        focusShown()
+    }
+    // The keys to what the main area shows: the proof card, or the tab's pane.
+    function focusShown() {
+        if (proofCard.shown) proofCardView.forceActiveFocus()
+        else if (currentGrid) currentGrid.focusActivePane()
+    }
+    // Keyboard moves and splits within the tab showing.
+    function movePaneFocus(direction) {
+        leaveProof()
+        if (currentGrid) currentGrid.moveFocus(direction)
+    }
+    function cyclePaneFocus(step) {
+        leaveProof()
+        if (currentGrid) currentGrid.cycleFocus(step)
+    }
+    function splitCurrent(direction, sandbox) {
+        if (!currentGrid) return
+        leaveProof()
+        currentGrid.splitPane(currentGrid.activePane, direction, newPaneId(), "", [], true, sandbox)
+    }
+    function findInPane() {
+        leaveProof()
+        if (currentGrid) currentGrid.openFind()
     }
 
     // `sandbox` as for openTab.
@@ -184,8 +228,11 @@ ApplicationWindow {
             if (tabs.get(i).entryTabId === selected) stack.currentIndex = i
     }
 
+    // Goes to a tab, also when it's the current one behind the proof card.
     function selectTab(i) {
-        if (i >= 0 && i < tabs.count) stack.currentIndex = i
+        if (i < 0 || i >= tabs.count) return
+        stack.currentIndex = i
+        leaveProof()
     }
 
     function removeTab(i, userInitiated) {
@@ -198,6 +245,11 @@ ApplicationWindow {
         // Its agents' spending goes in the cost history before it's gone
         // (the last tab's at quit, which follows).
         const closing = grids.itemAt(i)
+        // The tab showing stays shown, by identity, when another closes (a
+        // queue worker's, closed by cortlandd after Accept in the background):
+        // only closing the tab showing falls back to its neighbour.
+        const shown = i === stack.currentIndex ? "" : tabs.get(stack.currentIndex).entryTabId
+        const focused = shown.length > 0 ? win.activeFocusItem : null
         if (closing && win.recordsCosts && tabs.count > 1) automation.recordTabCosts(closing.tabId)
         if (closing) {
             closing.closeAllSessions()
@@ -212,30 +264,47 @@ ApplicationWindow {
             }
             // Never quit silently when the last tab closed on its own:
             // keep a fresh tab open instead.
-            openTab(null, expandHome(config.defaultCwd), "")
+            openFallbackTab()
             return
         }
-        stack.currentIndex = Math.min(i, tabs.count - 1)
+        const back = shown.length > 0 ? tabIndexOf(shown) : -1
+        stack.currentIndex = back >= 0 ? back : Math.min(i, tabs.count - 1)
+        // The keys stay where they were (the full Queue's Open PR, a pane).
+        if (back >= 0 && focused && focused.activeFocus === false) focused.forceActiveFocus()
     }
 
     // Asks first when closing would interrupt something running, or lose
-    // an editor's unsaved edits (asked whatever confirm_close says).
-    // `message` names the processes (%1); `unsavedMessage` the files when
-    // nothing is running.
-    function confirmThen(processes, message, action, unsaved, unsavedMessage) {
-        unsaved = unsaved || []
+    // an editor's unsaved edits (asked whatever confirm_close says), which it
+    // offers to save. `message` names the processes (%1); `unsavedMessage` the
+    // files when nothing is running. `unsavedEditors()`: the editors with
+    // edits in what's closing.
+    function confirmThen(processes, message, action, unsavedEditors, unsavedMessage) {
+        const files = unsavedEditors().map(v => v.document.fileName).join(", ")
         const running = config.confirmClose && processes.length > 0
-        if (!running && unsaved.length === 0) {
+        if (!running && files.length === 0) {
             action()
             return
         }
-        const files = unsaved.join(", ")
-        confirm.title = unsaved.length > 0 ? qsTr("Unsaved changes") : qsTr("Still running")
-        confirm.message = running && unsaved.length > 0
+        saveBeforeClose.stop()
+        if (files.length === 0) {
+            confirm.title = qsTr("Still running")
+            confirm.message = message.arg(processes.join(", "))
+            confirm.action = action
+            confirm.open()
+            return
+        }
+        unsavedDialog.message = running
             ? message.arg(processes.join(", ")) + " " + qsTr("Unsaved changes to %1 will be lost.").arg(files)
-            : running ? message.arg(processes.join(", ")) : unsavedMessage.arg(files)
-        confirm.action = action
-        confirm.open()
+            : unsavedMessage.arg(files)
+        unsavedDialog.unsavedEditors = unsavedEditors
+        unsavedDialog.action = action
+        unsavedDialog.open()
+    }
+    // The save a close waits for. A question or an error is shown over the
+    // file it's about.
+    SaveBeforeClose {
+        id: saveBeforeClose
+        onAttention: (editor) => win.focusPaneAnywhere(editor.paneId)
     }
     // Asks before `action`, always.
     function askThen(title, message, action) {
@@ -261,9 +330,10 @@ ApplicationWindow {
         // The tab by id: while the dialog is up, tabs can be moved or closed,
         // and the index would then name another tab.
         const tabId = g.tabId
+        const unsaved = () => { const at = tabIndexOf(tabId); return at >= 0 ? grids.itemAt(at).unsavedEditors() : [] }
         confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."),
                     () => { const at = tabIndexOf(tabId); if (at >= 0) removeTab(at, true) },
-                    g.unsavedFiles(), qsTr("Close this tab? Unsaved changes to %1 will be lost."))
+                    unsaved, qsTr("Close this tab? Unsaved changes to %1 will be lost."))
     }
 
     function closePane() {
@@ -279,10 +349,14 @@ ApplicationWindow {
             closeAgentView()
             return
         }
+        // Looked up again when it closes: a save can take a while, and the
+        // pane or its tab be gone by then.
+        const tabId = g.tabId
+        const grid = () => { const at = tabIndexOf(tabId); return at >= 0 ? grids.itemAt(at) : null }
+        const unsaved = () => { const at = grid(); return at ? at.unsavedEditors().filter(e => e.paneId === id) : [] }
         confirmThen(v.hasRunningProcess() ? [v.foregroundProcess()] : [],
-                    qsTr("Close this pane? It is still running %1."), () => g.removePane(id, true),
-                    v.isEditorPane && v.modified ? [v.document.fileName] : [],
-                    qsTr("Close this pane? Unsaved changes to %1 will be lost."))
+                    qsTr("Close this pane? It is still running %1."), () => { const at = grid(); if (at && at.hasPane(id)) at.removePane(id, true) },
+                    unsaved, qsTr("Close this pane? Unsaved changes to %1 will be lost."))
     }
 
     function sessionState() {
@@ -328,8 +402,59 @@ ApplicationWindow {
         }
     }
 
+    // For quitting: the quit dialog has asked, so this doesn't.
     function stopAllSessions() {
         session.stopAllDaemonSessions()
+    }
+
+    // The command palette's End All Sessions: asks first, and says why when
+    // there's nothing to end or it couldn't.
+    function askEndAllSessions() {
+        const count = session.runningDaemonSessionCount()
+        if (count > 0) {
+            endSessionsDialog.count = count
+            endSessionsDialog.open()
+        } else {
+            sayEndAllSessions(count < 0 ? "unreachable" : "none")
+        }
+    }
+
+    function endAllSessions() {
+        const result = session.endAllDaemonSessions()
+        if (result === "ended") closeEndedPanes()
+        else sayEndAllSessions(result)
+    }
+
+    function sayEndAllSessions(result) {
+        alertDialog.title = qsTr("End All Sessions")
+        alertDialog.text = result === "none" ? qsTr("No sessions are running in cortlandd.")
+            : result === "unreachable" ? qsTr("Cortland couldn't reach cortlandd, so nothing was stopped.")
+            : qsTr("cortlandd didn't answer, so sessions may still be running.")
+        alertDialog.open()
+    }
+
+    // After cortlandd ended every session: closes the panes that showed one
+    // (cortlandd doesn't tell them it's gone). Editors, changes and the queue
+    // stay, as do panes whose process had already exited, kept open for their
+    // final output, and shells running outside cortlandd.
+    function closeEndedPanes() {
+        const ended = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            for (const id of paneLayout.panes(g.tree)) {
+                const v = g.views[id]
+                if (v && v.isTerminal && v.daemonBacked && (v.running || v.connecting))
+                    ended.push({ tabId: g.tabId, paneId: id })
+            }
+        }
+        // By id: closing a tab's last pane closes the tab, moving the others,
+        // and the window's last tab is replaced by a fresh one.
+        for (const e of ended) {
+            const at = tabIndexOf(e.tabId)
+            if (at >= 0) grids.itemAt(at).removePane(e.paneId, false)
+        }
+        focusShown()
     }
 
     function closeIdleSessions() {
@@ -435,6 +560,34 @@ ApplicationWindow {
         scheduleSaveSession()
     }
 
+    // The queue's Open: an item's worker and reviewer (`paneIds`, the worker
+    // first) side by side in a tab. One already in a tab stays there, and one
+    // with no pane joins it, attaching to its running session; with neither in
+    // a tab they get one of their own, "Queue · <title>". False when none
+    // could be opened here (another window has them, or they just ended).
+    function openQueueWorkers(title, paneIds) {
+        if (paneIds.indexOf(automation.agentViewPane) >= 0) closeAgentView(true)
+        let beside = paneIds.find(id => gridIndexFor(id) >= 0) || ""
+        for (const id of paneIds) {
+            if (gridIndexFor(id) >= 0) continue
+            const s = automation.headlessDescriptor(id)
+            if (!s.sessionId) continue
+            const g = beside ? grids.itemAt(gridIndexFor(beside)) : null
+            // Side by side, or one below the other where that doesn't fit.
+            if (!g || !["row", "column"].some(d => g.splitWithSession(beside, d, id, sessionPaneState(s)))) {
+                s.title = qsTr("Queue \u00b7 %1").arg(title).slice(0, 80)
+                // Its own id stays its own: a closing agent view's pane doesn't take it.
+                openSessionTab(s, allPaneIds().filter(p => p !== id), true)
+            }
+            beside = beside || id
+            scheduleSaveSession()
+        }
+        const first = paneIds.find(id => gridIndexFor(id) >= 0)
+        if (!first) return false
+        focusPaneAnywhere(first)
+        return true
+    }
+
     // A headless worker's tab title: its inbox row's ("t5vzc.1 impl"),
     // else its own name, else the session's title.
     function workerTitle(paneId, s) {
@@ -489,7 +642,7 @@ ApplicationWindow {
         tabs.remove(at)
         tabOrder++
         if (tabs.count === 0) {
-            openTab(null, expandHome(config.defaultCwd), "")
+            openFallbackTab()
             return
         }
         const back = tabIndexOf(keep)
@@ -535,14 +688,45 @@ ApplicationWindow {
             openTab(null, launch.directory.length > 0 ? launch.directory : expandHome(config.defaultCwd), launch.command)
         if (!win.legacyDaemonDetected)
             reopenOrphanSessions(claimed)
+        // Sessions came back (saved tabs or cortlandd's): not a fresh start.
+        const restored = tabs.count > (explicitFresh ? 1 : 0)
         if (tabs.count === 0)
             openTab(null,
                     launch.directory.length > 0 ? launch.directory
                                                 : (remoteHelper.isRemote ? "" : expandHome(config.defaultCwd)),
                     launch.command)
+        return restored
+    }
+
+    // First run (Onboarding.qml). `[onboarding] done = false` is written on
+    // the launch that created config.toml, so the setup waits for a launch it
+    // can show on, and true once it's put away; an existing config without the
+    // key is an existing user, never shown it. Not over a scripted run, a
+    // remote window or a launch with a command. Sessions that came back (from
+    // a cortlandd already running) don't count as having been set up: a
+    // config that never finished setup gets it, so it is never skipped
+    // without a word.
+    property bool onboardingShown: false
+    function maybeShowOnboarding() {
+        if (launch.scripted) return
+        if (config.value("onboarding", "done", true) !== false) return
+        // Cortland was set up here before (its hooks or bar widget are in place).
+        if (agentInstaller.agents.some(a => a.installed) || integrations.barWidgetInstalled) {
+            config.setBool("onboarding", "done", true)
+            return
+        }
+        if (remoteHelper.isRemote || launch.command.length > 0) return
+        showOnboarding()
+    }
+    function showOnboarding() {
+        win.onboardingShown = true
+        onboarding.show()
     }
 
     Component.onCompleted: {
+        // Before any early return below (a remote consent, a takeover): the
+        // first-run setup then waits for a launch it can show on.
+        if (launch.firstRun && !launch.scripted) config.setBool("onboarding", "done", false)
         const daemonCheck = launch.daemonCheck || {}
         if (daemonCheck.legacyDaemon) {
             win.legacyDaemonDetected = true
@@ -570,44 +754,11 @@ ApplicationWindow {
             return
         }
         openInitialSessions()
+        maybeShowOnboarding()
     }
 
-    // What's running, for SessionStore.quitPromptText, with `sessions`: how
-    // many sessions the quit dialog can keep or end.
-    function runningForQuit() {
-        const r = { needsYou: 0, working: 0, idle: 0, headless: 0, programs: [], local: [], unsaved: [],
-                    otherWindows: multiWindow.otherWindowCount > 0, sessions: 0 }
-        if (remoteHelper.isRemote || daemonControl.displaced || daemonControl.pendingTakeover) return r
-        const inbox = automation.agentInbox
-        const waiting = {}  // an edit of its waits for review
-        for (const row of inbox) if (row.approvalWaiting) waiting[row.paneId] = true
-        // "ready" is stopped for input, as the Agents inbox has it.
-        const addAgent = a => {
-            if (a.state === "ready" || waiting[a.paneId]) ++r.needsYou
-            else if (a.state === "working") ++r.working
-            else ++r.idle
-        }
-        for (let i = 0; i < grids.count; ++i) {
-            const g = grids.itemAt(i)
-            // The agent view's worker is counted with the headless ones.
-            if (!g || g.agentView) continue
-            r.unsaved = r.unsaved.concat(g.unsavedFiles())
-            if (!config.confirmClose) continue
-            const s = g.runningSessions()
-            s.agents.forEach(addAgent)
-            r.programs = r.programs.concat(s.programs)
-            r.local = r.local.concat(g.runningProcesses(true))
-        }
-        if (config.confirmClose) {
-            for (const row of inbox) {
-                if (!row.headless || row.exited) continue
-                addAgent(row)
-                ++r.headless
-            }
-        }
-        r.sessions = r.needsYou + r.working + r.idle + r.programs.length
-        return r
-    }
+    // What's running, for SessionStore.quitPromptText (QuitGuard.qml).
+    function runningForQuit() { return quitGuard.running() }
 
     // Set by the quit dialog, over keep_running_on_quit: "keep", "end" or "".
     property string quitChoice: ""
@@ -619,21 +770,25 @@ ApplicationWindow {
         close()
     }
 
-    onClosing: (close) => {
-        if (closingConfirmed) {
-            saveSession()
-            return
-        }
-        const running = runningForQuit()
-        const prompt = session.quitPromptText(running)
-        if (prompt.length > 0) {
-            close.accepted = false
-            quitDialog.message = prompt
-            quitDialog.hasSessions = running.sessions > 0
+    // The quit dialog's Save. With sessions to keep or end, closing then asks
+    // that alone; otherwise the person has answered everything.
+    function saveThenQuit(hasSessions) {
+        saveBeforeClose.start(quitGuard.unsavedEditors, () => { if (hasSessions) close(); else quitWith("") })
+    }
+
+    // Closing asks first when it would interrupt or lose something.
+    QuitGuard {
+        id: quitGuard
+        window: win
+        tabGrids: grids
+        onAsk: (message, hasSessions, hasUnsaved) => {
+            saveBeforeClose.stop()
+            quitDialog.message = message
+            quitDialog.hasSessions = hasSessions
+            quitDialog.hasUnsaved = hasUnsaved
             quitDialog.open()
-            return
         }
-        saveSession()
+        onAccepted: win.saveSession()
     }
 
     // --- shortcuts ---------------------------------------------------------------
@@ -641,23 +796,22 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+Alt+T"; context: Qt.ApplicationShortcut; enabled: automation.sandboxAvailable; onActivated: win.newTab({ sandbox: true }) }
     Shortcut { sequence: "Ctrl+Shift+W"; context: Qt.ApplicationShortcut; onActivated: win.closeTab(stack.currentIndex) }
     Shortcut { sequence: "Ctrl+Shift+Alt+W"; context: Qt.ApplicationShortcut; onActivated: win.closePane() }
-    Shortcut { sequence: "Ctrl+Shift+D"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.split("row", win.newPaneId()) }
-    Shortcut { sequence: "Ctrl+Shift+Alt+D"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) }
+    Shortcut { sequence: "Ctrl+Shift+D"; context: Qt.ApplicationShortcut; onActivated: win.splitCurrent("row") }
+    Shortcut { sequence: "Ctrl+Shift+Alt+D"; context: Qt.ApplicationShortcut; onActivated: win.splitCurrent("column") }
     Shortcut {
         sequence: "Ctrl+Shift+Alt+S"
         context: Qt.ApplicationShortcut
         enabled: automation.sandboxAvailable
-        onActivated: if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row",
-                                                                    win.newPaneId(), "", [], true, { sandbox: true })
+        onActivated: win.splitCurrent("row", { sandbox: true })
     }
     Shortcut { sequences: ["Ctrl+Tab", "Ctrl+PgDown"]; context: Qt.ApplicationShortcut; onActivated: win.selectTab((stack.currentIndex + 1) % tabs.count) }
     Shortcut { sequences: ["Ctrl+Shift+Tab", "Ctrl+Shift+Backtab", "Ctrl+PgUp"]; context: Qt.ApplicationShortcut; onActivated: win.selectTab((stack.currentIndex - 1 + tabs.count) % tabs.count) }
-    Shortcut { sequences: ["Ctrl+Shift+]", "Ctrl+}"]; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.cycleFocus(1) }
-    Shortcut { sequences: ["Ctrl+Shift+[", "Ctrl+{"]; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.cycleFocus(-1) }
-    Shortcut { sequence: "Ctrl+Alt+Left"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("left") }
-    Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("right") }
-    Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("up") }
-    Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("down") }
+    Shortcut { sequences: ["Ctrl+Shift+]", "Ctrl+}"]; context: Qt.ApplicationShortcut; onActivated: win.cyclePaneFocus(1) }
+    Shortcut { sequences: ["Ctrl+Shift+[", "Ctrl+{"]; context: Qt.ApplicationShortcut; onActivated: win.cyclePaneFocus(-1) }
+    Shortcut { sequence: "Ctrl+Alt+Left"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("left") }
+    Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("right") }
+    Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("up") }
+    Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("down") }
     // The oldest waiting edit: accept or reject from the keyboard.
     Shortcut { sequence: "Ctrl+Shift+Return"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(true) }
     Shortcut { sequence: "Ctrl+Shift+Backspace"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(false) }
@@ -665,7 +819,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+O"; context: Qt.ApplicationShortcut; onActivated: win.showQuickOpen() }
     Shortcut { sequence: "Ctrl+Shift+P"; context: Qt.ApplicationShortcut; onActivated: commandPalette.show(win.paletteCommands()) }
     Shortcut { sequence: "Ctrl+Shift+K"; context: Qt.ApplicationShortcut; onActivated: shortcutsOverlay.open() }
-    Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.openFind() }
+    Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: win.findInPane() }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("agents"); if (win.sidebarVisible) sidebar.focusPanel() } }
@@ -945,6 +1099,7 @@ ApplicationWindow {
                 onShowChanges: (root, sourceKind, defaultBranch, path) =>
                     win.openChanges(root, { sourceKind: sourceKind, defaultBranch: defaultBranch, focusPath: path })
                 onOpenQueue: (root) => win.openQueue(root)
+                onQueueOpenWorkers: (title, paneIds, done) => done(win.openQueueWorkers(title, paneIds))
                 onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base, closeWhenGone: true })
                 onQueueOpenAgent: (directory, argv, title) => win.openWorkerTab(directory, argv, title)
 
@@ -992,6 +1147,7 @@ ApplicationWindow {
                         width: stack.width
                         height: stack.height
                         topInset: agentView ? agentViewBar.height : 0
+                        covered: proofCard.shown
 
                         // The agent view's bar: what it shows, and the way
                         // to keep it as a tab or close it.
@@ -1071,6 +1227,7 @@ ApplicationWindow {
                         onOpenFile: (path, line, column) => win.openInEditor(path, line, column)
                         onClosePaneRequested: (paneId) => win.closePaneIn(grid, paneId)
                         onQueueGoToPane: (paneId) => win.focusPaneAnywhere(paneId)
+                        onQueueOpenWorkers: (title, paneIds, done) => done(win.openQueueWorkers(title, paneIds))
                         onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base, closeWhenGone: true })
                         onQueueOpenAgent: (directory, argv, title) => win.openWorkerTab(directory, argv, title)
                         onConfirmLink: (url) => win.askThen(qsTr("Open this link?"),
@@ -1084,7 +1241,12 @@ ApplicationWindow {
                 id: proofCardView
                 anchors.fill: parent
                 visible: proofCard.shown
-                onClosed: if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
+                // The keys go back to the inbox it was opened from, else to
+                // the tab now showing.
+                onClosed: {
+                    if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
+                    else win.focusShown()
+                }
             }
             }
         }
@@ -1095,7 +1257,8 @@ ApplicationWindow {
         sessions.open()
     }
     function nextAttention() {
-        const next = automation.nextAttentionPane(automation.currentPaneId)
+        // The current pane counts too while the proof card hides it.
+        const next = automation.nextAttentionPane(proofCard.shown ? "" : automation.currentPaneId)
         if (next.length > 0) win.focusPaneAnywhere(next)
     }
     function showPanel(id) {
@@ -1162,22 +1325,20 @@ ApplicationWindow {
             { title: qsTr("New Tab"), shortcut: "Ctrl+Shift+T", icon: icon.plus, run: () => win.newTab() },
             { title: qsTr("Close Tab"), shortcut: "Ctrl+Shift+W", icon: icon.close, run: () => win.closeTab(stack.currentIndex) },
             { title: qsTr("Split Pane Right"), shortcut: "Ctrl+Shift+D", icon: icon.splitRight,
-              run: () => { if (win.currentGrid) win.currentGrid.split("row", win.newPaneId()) } },
+              run: () => win.splitCurrent("row") },
             { title: qsTr("Split Pane Down"), shortcut: "Ctrl+Shift+Alt+D", icon: icon.splitDown,
-              run: () => { if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) } },
+              run: () => win.splitCurrent("column") },
             { title: qsTr("New Sandboxed Pane"), shortcut: "Ctrl+Shift+Alt+S", icon: icon.splitRight,
-              run: () => { if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row",
-                                                                         win.newPaneId(), "", [], true, { sandbox: true }) } },
+              run: () => win.splitCurrent("row", { sandbox: true }) },
             { title: qsTr("New Sandboxed Tab"), shortcut: "Ctrl+Shift+Alt+T", icon: icon.plus, run: () => win.newTab({ sandbox: true }) },
             { title: qsTr("New Offline Sandboxed Pane"), icon: icon.splitRight,
-              run: () => { if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row", win.newPaneId(), "",
-                                                                         [], true, { sandbox: true, sandboxNetwork: false }) } },
+              run: () => win.splitCurrent("row", { sandbox: true, sandboxNetwork: false }) },
             { title: qsTr("New Offline Sandboxed Tab"), icon: icon.plus,
               run: () => win.newTab({ sandbox: true, sandboxNetwork: false }) },
             { title: qsTr("Close Pane"), shortcut: "Ctrl+Shift+Alt+W", icon: icon.close, run: () => win.closePane() },
             { title: qsTr("Rename Pane"), shortcut: "", icon: icon.config, run: () => win.renamePane(stack.currentIndex) },
             { title: qsTr("Find in Terminal"), shortcut: "Ctrl+Shift+F", icon: icon.find,
-              run: () => { if (win.currentGrid) win.currentGrid.openFind() } },
+              run: () => win.findInPane() },
             { title: qsTr("Jump to Previous Prompt"), shortcut: "Ctrl+Shift+Up", icon: icon.up,
               run: () => { if (term) term.jumpToPrompt(-1) } },
             { title: qsTr("Jump to Next Prompt"), shortcut: "Ctrl+Shift+Down", icon: icon.down,
@@ -1193,6 +1354,8 @@ ApplicationWindow {
             { title: qsTr("Zoom Out"), shortcut: "Ctrl+-", icon: icon.zoomOut, run: () => { if (term) term.zoom(-1) } },
             { title: qsTr("Reset Zoom"), shortcut: "Ctrl+0", icon: icon.zoomReset, run: () => { if (term) term.resetZoom() } },
             { title: qsTr("Preferences"), shortcut: "Ctrl+,", icon: icon.gear, run: () => preferences.open() },
+            { title: qsTr("About Cortland and Diagnostics"), shortcut: "", icon: icon.gear,
+              run: () => { preferences.page = preferences.aboutPage; preferences.open() } },
             { title: qsTr("Keyboard Shortcuts"), shortcut: "Ctrl+Shift+K", icon: icon.config, run: () => shortcutsOverlay.open() },
             { title: qsTr("Show Files Panel"), shortcut: "Ctrl+Shift+E", icon: icon.folder, run: () => win.showPanel("files") },
             { title: qsTr("Show Changes Panel"), shortcut: "Ctrl+Shift+G", icon: icon.git, run: () => win.showPanel("changes") },
@@ -1208,7 +1371,7 @@ ApplicationWindow {
             { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
               run: () => win.continueInFreshSession(stack.currentIndex) },
             { title: qsTr("End All Sessions"), shortcut: "", icon: icon.close,
-              run: () => win.stopAllSessions() }
+              run: () => win.askEndAllSessions() }
         ]
         // The queue (experimental), for the focused pane's repository.
         if (config.queueEnabled && !remoteHelper.isRemote) {
@@ -1239,6 +1402,9 @@ ApplicationWindow {
                             } })
             }
         }
+        if (!remoteHelper.isRemote)
+            list.push({ title: qsTr("Show First-Run Setup"), shortcut: "", icon: icon.sparkle,
+                        run: () => win.showOnboarding() })
         // Linux addition: the desktop integrations, where any apply.
         if (integrations.anyAvailable)
             list.push({ title: qsTr("Set Up Desktop Integrations"), shortcut: "", icon: icon.gear,
@@ -1301,8 +1467,10 @@ ApplicationWindow {
             }
         }
         const g = currentGrid
-        if (g && g.activePane.length > 0 && g.splitWithEditor(g.activePane, "row", newPaneId(), path, line, column, true, term))
+        if (g && g.activePane.length > 0 && g.splitWithEditor(g.activePane, "row", newPaneId(), path, line, column, true, term)) {
+            leaveProof()
             return
+        }
         const paneId = newPaneId()
         const panes = {}
         panes[paneId] = { editor: { path: path, line: line, column: column, term: term } }
@@ -1310,8 +1478,11 @@ ApplicationWindow {
     }
 
     // A changes pane on `root` ({sourceKind, defaultBranch, focusPath,
-    // followedPane}): the one already open for that checkout and source, or
-    // a new tab beside the current one.
+    // focusLine, followedPane, scope}): the one already open for that
+    // checkout and source, or a new tab beside the current one. focusLine:
+    // one-based in the file as it is now (a risk warning's), 0 for the whole
+    // file; it's revealed and highlighted once the pane has loaded.
+    // Returns the pane's id.
     function openChanges(root, opts) {
         opts = opts || {}
         const kind = opts.sourceKind || "uncommitted"
@@ -1324,17 +1495,18 @@ ApplicationWindow {
                         || (kind === "branch" && m.defaultBranch !== (opts.defaultBranch || ""))) continue
                 win.selectTab(i)
                 g.focusPane(v.paneId)
-                if (opts.followedPane) {
-                    m.showTurn(opts.followedPane, opts.focusPath || "")
-                    if (opts.scope !== undefined) m.scope = opts.scope
-                } else if (opts.focusPath) m.focusFile(opts.focusPath)
-                return
+                const line = opts.focusLine === undefined ? -1 : opts.focusLine
+                if (opts.followedPane)
+                    m.showTurn(opts.followedPane, opts.focusPath || "", line, opts.scope === undefined ? -1 : opts.scope)
+                else if (opts.focusPath) m.focusFile(opts.focusPath, line)
+                return v.paneId
             }
         }
         const paneId = newPaneId()
         const panes = {}
         panes[paneId] = { changes: Object.assign({ root: root }, opts) }
         openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
+        return paneId
     }
 
     // The queue full width for the repository holding `root` (docs/queue.md):
@@ -1490,8 +1662,7 @@ ApplicationWindow {
         onRejected: error = ""
         // Only a close that isn't followed by a reopen returns focus.
         onClosed: Qt.callLater(() => {
-            if (!paneRenameDialog.visible && error.length === 0 && win.currentGrid)
-                win.currentGrid.focusPane(win.currentGrid.activePane)
+            if (!paneRenameDialog.visible && error.length === 0) win.focusShown()
         })
         Column {
             width: paneRenameDialog.availableWidth
@@ -1530,7 +1701,7 @@ ApplicationWindow {
         Material.roundedScale: appTheme.radius
         onOpened: { renameField.forceActiveFocus(); renameField.selectAll() }
         onAccepted: if (grid) grid.customTitle = renameField.text.trim()
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
         Column {
             width: renameDialog.availableWidth
             spacing: 8
@@ -1554,8 +1725,7 @@ ApplicationWindow {
         id: verifyDialog
         onOpenFile: (path) => win.openInEditor(path)
         onClosed: Qt.callLater(() => {
-            if (!verifyDialog.visible && !alertDialog.visible && win.currentGrid)
-                win.currentGrid.focusPane(win.currentGrid.activePane)
+            if (!verifyDialog.visible && !alertDialog.visible) win.focusShown()
         })
     }
     // An agent's risky changes (riskcenter.h).
@@ -1563,7 +1733,8 @@ ApplicationWindow {
         id: riskDialog
         onShowChange: (w) => {
             close()
-            win.openChanges(w.root, { followedPane: paneId, focusPath: w.file, scope: w.lastTurn ? 1 : 2 })
+            win.openChanges(w.root, { followedPane: paneId, focusPath: w.file, focusLine: w.line || 0,
+                                      scope: w.lastTurn ? 1 : 2 })
         }
         // The keys go back to the inbox it was opened from.
         onClosed: if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
@@ -1601,7 +1772,10 @@ ApplicationWindow {
             wrapMode: Text.WordWrap
             width: alertDialog.availableWidth
         }
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        // Escape closes it, also over a palette that is still closing.
+        focus: true
+        onOpened: forceActiveFocus()
+        onClosed: win.focusShown()
     }
 
     FilterList {
@@ -1615,21 +1789,21 @@ ApplicationWindow {
                    : quickOpenModel.searching ? "" : qsTr("No matching files")
         onQueryChanged: quickOpenModel.query = query
         onActivated: (i) => win.openInEditor(quickOpenModel.pathAt(i))
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     ShortcutsOverlay {
         id: shortcutsOverlay
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     CommandPalette {
         id: commandPalette
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     function showIntegrations() {
-        preferences.page = preferences.pages.length - 1
+        preferences.page = preferences.integrationsPage
         preferences.open()
     }
 
@@ -1682,6 +1856,7 @@ ApplicationWindow {
     // Step 4a: Explicit takeover prompt (or unsupported-daemon message) when another window is attached.
     Dialog {
         id: takeoverDialog
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
         anchors.centerIn: parent
         modal: true
         closePolicy: Popup.NoAutoClose
@@ -1781,6 +1956,7 @@ ApplicationWindow {
     // Step 3c: Consent dialog for first-connect install or managed update.
     Dialog {
         id: remoteConsentDialog
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
         anchors.centerIn: parent
         modal: true
         closePolicy: Popup.NoAutoClose
@@ -2029,6 +2205,7 @@ ApplicationWindow {
     // Step 3c: One-step uninstall dialog with running-session warning.
     Dialog {
         id: remoteUninstallDialog
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
         anchors.centerIn: parent
         modal: true
         width: Math.min(460, win.width - 48)
@@ -2103,76 +2280,14 @@ ApplicationWindow {
         }
     }
 
-    Rectangle {
+    PausedBanner {
         id: displacedBanner
+        window: win
         visible: daemonControl.displaced
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
         anchors.topMargin: 44
         z: 65
-        width: Math.min(displacedBannerRow.implicitWidth + 28, win.width - 32)
-        height: displacedBannerRow.implicitHeight + 16
-        radius: Math.min(8, appTheme.radius)
-        color: appTheme.mantle
-        border.color: appTheme.warning
-        Row {
-            id: displacedBannerRow
-            anchors.centerIn: parent
-            spacing: 10
-            Label {
-                text: qsTr("Sessions moved to %1. This window is paused; keystrokes are ignored.")
-                          .arg(daemonControl.displacedByLabel)
-                color: appTheme.foreground
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
-                width: Math.min(implicitWidth, win.width - 280)
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Rectangle {
-                width: takeBackBtnLabel.implicitWidth + 16
-                height: 24
-                radius: 4
-                color: appTheme.accent
-                opacity: daemonControl.takeoverBusy ? 0.6 : 1.0
-                anchors.verticalCenter: parent.verticalCenter
-                Text {
-                    id: takeBackBtnLabel
-                    anchors.centerIn: parent
-                    text: daemonControl.takeoverBusy ? qsTr("Taking back...") : qsTr("Take back here")
-                    color: appTheme.accentForeground
-                    font.pixelSize: 11
-                    font.weight: Font.DemiBold
-                }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler {
-                    enabled: !daemonControl.takeoverBusy
-                    onTapped: daemonControl.requestTakeover()
-                }
-            }
-            Rectangle {
-                width: closeDisplacedBtnLabel.implicitWidth + 16
-                height: 24
-                radius: 4
-                color: appTheme.surface0
-                border.color: appTheme.surface1
-                anchors.verticalCenter: parent.verticalCenter
-                Text {
-                    id: closeDisplacedBtnLabel
-                    anchors.centerIn: parent
-                    text: qsTr("Close window")
-                    color: appTheme.foreground
-                    font.pixelSize: 11
-                    font.weight: Font.DemiBold
-                }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler {
-                    onTapped: {
-                        win.closingConfirmed = true
-                        win.close()
-                    }
-                }
-            }
-        }
     }
 
     Rectangle {
@@ -2261,63 +2376,141 @@ ApplicationWindow {
     }
 
     // Once, on Omarchy: what Cortland can do for the desktop. Either answer
-    // puts it away for good; nothing is set up from here.
+    // puts it away for good; nothing is set up from here. In the middle of
+    // the window over a dimmed terminal, so it isn't missed.
     Rectangle {
         id: integrationsCard
         property bool due: false
-        visible: due && integrations.offerPending && !launch.scripted
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: 16
+        // Not beside (or after) the first-run setup, which covers the same.
+        visible: due && integrations.offerPending && !launch.scripted && !win.onboardingShown
+        anchors.fill: parent
         z: 50
-        width: Math.min(380, win.width - 32)
-        height: cardColumn.implicitHeight + 28
-        radius: Math.min(8, appTheme.radius)
-        color: appTheme.mantle
-        border.color: appTheme.surface1
+        color: Qt.rgba(0, 0, 0, 0.45)
+        opacity: visible ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
         Timer { running: true; interval: 2500; onTriggered: integrationsCard.due = true }
-        Column {
-            id: cardColumn
-            x: 16
-            y: 14
-            width: parent.width - 32
-            spacing: 8
-            Label {
-                width: parent.width
-                text: qsTr("Cortland works with your Omarchy desktop")
-                font.pixelSize: 14
-                font.weight: Font.DemiBold
-                wrapMode: Text.WordWrap
+        // The terminal underneath takes no clicks while this is up.
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: (w) => w.accepted = true }
+
+        component CardButton: Button {
+            id: cb
+            property bool primary: false
+            flat: true
+            font.pixelSize: 15
+            font.weight: primary ? Font.DemiBold : Font.Normal
+            leftPadding: 20
+            rightPadding: 20
+            contentItem: Text {
+                text: cb.text
+                font: cb.font
+                color: cb.primary ? appTheme.accentForeground : appTheme.foreground
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
             }
-            Label {
-                width: parent.width
-                text: qsTr("Show agents that need you in the bar, jump to them from any workspace with Super+Shift+J, and make Cortland your default terminal. Each is optional, and nothing changes until you choose it.")
-                opacity: 0.75
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
+            background: Rectangle {
+                implicitHeight: 42
+                radius: Math.min(6, appTheme.radius)
+                color: cb.primary ? (cb.down ? Qt.darker(appTheme.accent, 1.15) : cb.hovered ? Qt.lighter(appTheme.accent, 1.08) : appTheme.accent)
+                                  : (cb.hovered || cb.down ? appTheme.surface0 : "transparent")
+                border.width: cb.visualFocus ? 2 : (cb.primary ? 0 : 1)
+                border.color: cb.visualFocus ? appTheme.foreground : appTheme.surface1
             }
-            Row {
-                anchors.right: parent.right
-                spacing: 4
-                Button {
-                    flat: true
-                    text: qsTr("Not now")
-                    onClicked: integrations.dismissOffer()
+            Keys.onReturnPressed: cb.clicked()
+            Keys.onEnterPressed: cb.clicked()
+        }
+
+        Rectangle {
+            id: cardBox
+            anchors.centerIn: parent
+            width: Math.min(560, win.width - 48)
+            height: cardColumn.implicitHeight + 64
+            radius: Math.min(12, appTheme.radius)
+            color: appTheme.mantle
+            border.color: appTheme.surface1
+            scale: integrationsCard.visible ? 1 : 0.96
+            Behavior on scale { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+            Column {
+                id: cardColumn
+                x: 32
+                y: 32
+                width: parent.width - 64
+                spacing: 16
+                Label {
+                    width: parent.width
+                    text: qsTr("Cortland works with your Omarchy desktop")
+                    font.pixelSize: 22
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.WordWrap
                 }
-                Button {
-                    highlighted: true
-                    text: qsTr("Set Up…")
-                    onClicked: { integrations.dismissOffer(); win.showIntegrations() }
+                Label {
+                    width: parent.width
+                    text: qsTr("Show agents that need you in the bar, jump to them from any workspace with Super+Shift+J, and make Cortland your default terminal. Each is optional, and nothing changes until you choose it.")
+                    opacity: 0.8
+                    font.pixelSize: 15
+                    lineHeight: 1.2
+                    wrapMode: Text.WordWrap
+                }
+                Row {
+                    anchors.right: parent.right
+                    spacing: 10
+                    topPadding: 4
+                    CardButton {
+                        text: qsTr("Not now")
+                        onClicked: integrations.dismissOffer()
+                    }
+                    CardButton {
+                        id: cardSetUp
+                        primary: true
+                        text: qsTr("Set Up…")
+                        onClicked: { integrations.dismissOffer(); win.showIntegrations() }
+                    }
                 }
             }
         }
+        onVisibleChanged: if (visible) cardSetUp.forceActiveFocus(Qt.TabFocusReason)
     }
 
     PreferencesDialog {
         id: preferences
         anchors.centerIn: parent
         onEditConfigFile: win.openInEditor(config.path)
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onShowOnboarding: { preferences.close(); win.showOnboarding() }
+        onClosed: {
+            // Opened from the first-run setup: back to it.
+            if (onboarding.opened) {
+                onboarding.reloadAgents()
+                onboarding.focusStep()
+            }
+            else win.focusShown()
+        }
+    }
+
+    Onboarding {
+        id: onboarding
+        anchors.centerIn: parent
+        onOpenPreferences: (page) => {
+            preferences.page = ({ general: 0, terminal: 1, integrations: preferences.integrationsPage })[page]
+                               ?? preferences.agentsPage
+            preferences.open()
+            // Keys (Esc) go to Preferences, on top, not the setup beneath.
+            preferences.forceActiveFocus()
+        }
+        // These take the focus somewhere else: closing leaves it there.
+        property bool handedOff: false
+        onAboutToShow: handedOff = false
+        onOpenFiles: { handedOff = true; win.showPanel("files") }
+        onRecallSession: { handedOff = true; win.showSessions() }
+        onStartAgent: (command) => {
+            const v = win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView : null
+            win.openTab(null, (v && v.workingDirectory) || win.expandHome(config.defaultCwd), command)
+        }
+        onDismissed: (finished) => {
+            config.setBool("onboarding", "done", true)
+            // Its last page points at Preferences → Integrations, which
+            // stands in for the integrations card: no second prompt later.
+            if (finished && integrations.anyAvailable && integrations.offerPending) integrations.dismissOffer()
+        }
+        onClosed: if (!handedOff) win.focusShown()
     }
 
     ThemedDialog {
@@ -2336,7 +2529,123 @@ ApplicationWindow {
             width: confirm.availableWidth
         }
         onAccepted: if (action) action()
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
+    }
+
+    ThemedDialog {
+        id: endSessionsDialog
+        objectName: "endSessionsDialog"
+        property int count: 0
+        anchors.centerIn: parent
+        modal: true
+        focus: true
+        title: count === 1 ? qsTr("End 1 session?") : qsTr("End all %1 sessions?").arg(count)
+        implicitWidth: Math.min(460, win.width - 80)
+        Label {
+            text: qsTr("This ends every agent and command running in cortlandd, including any that no pane shows.")
+            wrapMode: Text.WordWrap
+            width: endSessionsDialog.availableWidth
+        }
+        footer: DialogButtonBox {
+            Button {
+                id: endSessionsCancel
+                objectName: "endSessionsCancel"
+                text: qsTr("Cancel")
+                flat: true
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                objectName: "endSessionsConfirm"
+                text: endSessionsDialog.count === 1 ? qsTr("End Session") : qsTr("End All Sessions")
+                flat: true
+                Material.foreground: appTheme.error
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+        }
+        // Once open, as the palette it was picked in gives the keys back to
+        // the pane when it has closed. Cancel, so no stray key ends anything.
+        onOpened: endSessionsCancel.forceActiveFocus()
+        onAccepted: win.endAllSessions()
+        onClosed: if (!alertDialog.visible) win.focusShown()
+    }
+
+    // A dialog's button; the default one is filled.
+    component DialogButton: Button {
+        id: qb
+        property color textColor: appTheme.foreground
+        property bool isDefault: false
+        flat: true
+        leftPadding: 14
+        rightPadding: 14
+        contentItem: Text {
+            text: qb.text
+            font: qb.font
+            color: qb.isDefault ? appTheme.accentForeground : qb.textColor
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            implicitHeight: 36
+            radius: Math.min(6, appTheme.radius)
+            color: qb.isDefault ? appTheme.accent : qb.hovered ? appTheme.surface0 : "transparent"
+            border.width: qb.activeFocus ? 2 : 0
+            border.color: qb.isDefault ? appTheme.foreground : appTheme.accent
+        }
+        Keys.onReturnPressed: clicked()
+        Keys.onEnterPressed: clicked()
+    }
+
+    // Closing a pane or tab with unsaved edits. Without any, `confirm` asks.
+    ThemedDialog {
+        id: unsavedDialog
+        objectName: "unsavedDialog"
+        property string message: ""
+        property var action: null
+        property var unsavedEditors: null
+        property bool saving: false
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Unsaved changes")
+        implicitWidth: Math.min(460, win.width - 80)
+        onAboutToShow: saving = false
+        onOpened: unsavedSave.forceActiveFocus()
+        onAccepted: if (action) action()
+        onClosed: {
+            win.focusShown()
+            if (saving) saveBeforeClose.start(unsavedEditors, action)
+        }
+        Label {
+            text: unsavedDialog.message
+            wrapMode: Text.WordWrap
+            width: unsavedDialog.availableWidth
+        }
+        footer: Item {
+            implicitHeight: unsavedButtons.implicitHeight + 24
+            Flow {
+                id: unsavedButtons
+                anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 16; rightMargin: 16 }
+                layoutDirection: Qt.RightToLeft
+                spacing: 8
+                DialogButton {
+                    id: unsavedSave
+                    objectName: "unsavedSave"
+                    isDefault: true
+                    text: qsTr("Save")
+                    onClicked: { unsavedDialog.saving = true; unsavedDialog.close() }
+                }
+                DialogButton {
+                    objectName: "unsavedOk"
+                    text: qsTr("OK")
+                    onClicked: unsavedDialog.accept()
+                }
+                DialogButton {
+                    objectName: "unsavedCancel"
+                    text: qsTr("Cancel")
+                    onClicked: unsavedDialog.reject()
+                }
+            }
+        }
     }
 
     ThemedDialog {
@@ -2346,38 +2655,25 @@ ApplicationWindow {
         // Sessions that can be kept or ended, not only unsaved files or
         // programs that end with the window.
         property bool hasSessions: false
-        readonly property Item defaultButton: !hasSessions ? quitButton : config.keepRunningOnQuit ? keepButton : endButton
+        // Files with edits: Save comes before the rest.
+        property bool hasUnsaved: false
+        property bool saving: false
+        readonly property Item defaultButton: hasUnsaved ? quitSaveButton : !hasSessions ? quitButton : config.keepRunningOnQuit ? keepButton : endButton
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
         title: qsTr("Quit Cortland?")
         implicitWidth: Math.min(580, win.width - 80)
+        onAboutToShow: saving = false
         onOpened: defaultButton.forceActiveFocus()
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: {
+            win.focusShown()
+            if (saving) win.saveThenQuit(hasSessions)
+        }
 
-        component QuitButton: Button {
-            id: qb
-            property color textColor: appTheme.foreground
-            readonly property bool isDefault: quitDialog.defaultButton === qb
-            flat: true
-            leftPadding: 14
-            rightPadding: 14
-            contentItem: Text {
-                text: qb.text
-                font: qb.font
-                color: qb.isDefault ? appTheme.accentForeground : qb.textColor
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Rectangle {
-                implicitHeight: 36
-                radius: Math.min(6, appTheme.radius)
-                color: qb.isDefault ? appTheme.accent : qb.hovered ? appTheme.surface0 : "transparent"
-                border.width: qb.activeFocus ? 2 : 0
-                border.color: qb.isDefault ? appTheme.foreground : appTheme.accent
-            }
-            Keys.onReturnPressed: clicked()
-            Keys.onEnterPressed: clicked()
+        component QuitButton: DialogButton {
+            id: quitChoiceButton
+            isDefault: quitDialog.defaultButton === quitChoiceButton
         }
 
         Label {
@@ -2394,6 +2690,13 @@ ApplicationWindow {
                 spacing: 8
                 // Right to left, the default first in the corner; Tab goes on
                 // from it.
+                QuitButton {
+                    id: quitSaveButton
+                    objectName: "quitSave"
+                    visible: quitDialog.hasUnsaved
+                    text: qsTr("Save")
+                    onClicked: { quitDialog.saving = true; quitDialog.close() }
+                }
                 QuitButton {
                     id: keepButton
                     visible: quitDialog.hasSessions
@@ -2455,6 +2758,12 @@ ApplicationWindow {
         if (i < 0) return
         selectTab(i)
         grids.itemAt(i).focusPane(paneId)
+    }
+
+    // The pane, or the agent view for a worker with no pane.
+    function showAgent(paneId) {
+        if (gridIndexFor(paneId) >= 0) focusPaneAnywhere(paneId)
+        else if (paneId.length > 0) showAgentView(paneId)
     }
 
     // Whether `directory` is in the worktree at `path`, and not in another kept
@@ -2533,12 +2842,13 @@ ApplicationWindow {
 
     SessionsPanel {
         id: sessions
-        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        onClosed: win.focusShown()
     }
 
     Connections {
         target: recall
         function onResumeRequested(cwd, argv, title) { win.openWorkerTab(cwd, argv, title) }
+        function onShowRequested(paneId) { win.showAgent(paneId) }
     }
 
     Connections {
@@ -2601,8 +2911,7 @@ ApplicationWindow {
         // cortland-ctl attention, from the bar widget or a global keybinding.
         function onAttentionRequested(paneId, approvals) {
             desktop.raise(win)
-            if (win.gridIndexFor(paneId) >= 0) win.focusPaneAnywhere(paneId)
-            else if (paneId.length > 0) win.showAgentView(paneId)  // a worker with no pane
+            win.showAgent(paneId)
             if (approvals) win.showPanel("agents")
         }
         // Cortland closing a pane. With its tab (a queue item's run ending,

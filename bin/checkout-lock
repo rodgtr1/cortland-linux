@@ -1,0 +1,30 @@
+# Sourced by bin/build and bin/test: one build at a time per checkout. They
+# share build/.lock, so checks after a turn never run make in the same tree as
+# an agent's own build.
+#
+# Run by Cortland's checks (or a proof's commands), CORTLAND_LOCK_FD names a
+# pipe Cortland reads: "waiting <lock>" when this starts to wait and
+# "acquired <lock>" once it has it. Cortland stops the check's timeout while
+# it waits and bounds the wait on its own (lock_wait_seconds), so time spent
+# behind another build never counts as the check running slow. Run anywhere
+# else, it waits as long as it takes, as it always has.
+
+checkout_lock_say() {  # what lock
+    _lock_fd=${CORTLAND_LOCK_FD:-}
+    case $_lock_fd in '' | *[!0-9]*) return 0 ;; esac
+    # Only Cortland's pipe: an fd number inherited from elsewhere might be
+    # some other file by now.
+    [ -p "/dev/fd/$_lock_fd" ] || return 0
+    printf '%s %s\n' "$1" "$2" 2>/dev/null >>"/dev/fd/$_lock_fd" || true
+}
+
+checkout_lock() {  # root
+    mkdir -p "$1/build"
+    exec 9>"$1/build/.lock"
+    if ! flock -n 9; then
+        echo "Waiting for another build in this checkout…"
+        checkout_lock_say waiting build/.lock
+        flock 9
+        checkout_lock_say acquired build/.lock
+    fi
+}

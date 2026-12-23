@@ -3,22 +3,31 @@
 #
 #   bin/test                     every suite
 #   bin/test git app             only these (app, telemetry, sessionrecall,
-#                                git, editor, api, daemon, queue)
+#                                git, editor, api, daemon, queue,
+#                                queueui)
 #   bin/test --changed-only git  skip a suite whose test binary (and the test
 #                                fixtures) haven't changed since it last passed,
 #                                as after a turn that only edited docs
+#
+# The large suites (app, daemon) are split over parallel shards: a third of the
+# CPUs, rounded up, and at most 4. CORTLAND_TEST_JOBS=<n> sets how many; 1 runs
+# every suite in one process, its output shown as it comes.
+#
+# Every suite asked for is built before the first one runs; one that fails to
+# build stops it there. tests/bin_test.sh covers this script with stub tools.
 #
 # .cortland/verify.toml runs it after agent turns; see the README's Checks.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+. "$ROOT/bin/ccache-env"
 
 changed_only=0
 if [ "${1:-}" = "--changed-only" ]; then
     changed_only=1
     shift
 fi
-all="app telemetry sessionrecall git editor api daemon queue"
+all="app telemetry sessionrecall git editor api daemon queue queueui"
 suites="${*:-$all}"
 for s in $suites; do
     case " $all " in
@@ -26,6 +35,17 @@ for s in $suites; do
         *) echo "bin/test: unknown suite '$s' (one of: $all)" >&2; exit 2 ;;
     esac
 done
+
+jobs="${CORTLAND_TEST_JOBS:-}"
+if [ -z "$jobs" ]; then
+    jobs=$((($(nproc) + 2) / 3))
+    [ "$jobs" -le 4 ] || jobs=4
+fi
+case $jobs in
+    0* | *[!0-9]* | ????*)
+        echo "bin/test: CORTLAND_TEST_JOBS must be a number from 1 to 999, not '$jobs'" >&2
+        exit 2 ;;
+esac
 
 # Run from a Cortland pane, these would point the tests at the real running
 # Cortland and its cortlandd.
@@ -41,15 +61,14 @@ fi
 if [ ! -f "$ROOT/third_party/tree-sitter-grammars/libgrammars.a" ]; then
     "$ROOT/bin/fetch-tree-sitter-grammars"
 fi
+case " $suites " in
+    *" queue "*)
+        [ -f "$ROOT/third_party/rapidcheck/librapidcheck.a" ] || "$ROOT/bin/fetch-rapidcheck" ;;
+esac
 
-# One build at a time per checkout: bin/build and bin/test share this lock, so
-# checks after a turn never run make in the same tree as an agent's own build.
-mkdir -p "$ROOT/build"
-exec 9>"$ROOT/build/.lock"
-if ! flock -n 9; then
-    echo "Waiting for another build in this checkout…"
-    flock 9
-fi
+# One build at a time per checkout (shared with bin/build).
+. "$ROOT/bin/checkout-lock"
+checkout_lock "$ROOT"
 # A build killed outright leaves empty object files, which make takes for done.
 find "$ROOT/build" -name '*.o' -empty -delete
 
@@ -57,37 +76,156 @@ find "$ROOT/build" -name '*.o' -empty -delete
 inputs() {
     find "$ROOT/tests/fixtures" -type f 2>/dev/null | sort | xargs cat 2>/dev/null
     if [ "$1" = daemon ]; then
-        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl; do
+        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl \
+            "$ROOT"/build/tools/cortland-agent-status "$ROOT"/build/tools/cortland-telemetry "$ROOT"/bin/build-id; do
             [ -f "$f" ] && cat "$f"
         done
     fi
 }
 
-run() {  # suite dir pro binary
-    suite=$1 dir="$ROOT/build/$2" pro=$3 bin=$4
+# The one place a suite's files are named: sets dir, pro and bin. $all above
+# gives the order.
+target() {  # suite
+    case $1 in
+        app) dir=tests bin=cortland_tests ;;
+        telemetry) dir=telemetry-tests bin=telemetry_tests ;;
+        sessionrecall) dir=sessionrecall-tests bin=sessionrecall_tests ;;
+        git) dir=git-tests bin=git_tests ;;
+        editor) dir=editor-tests bin=editor_tests ;;
+        api) dir=api-tests bin=api_tests ;;
+        daemon) dir=daemon-tests bin=daemon_tests ;;
+        queue) dir=queue-tests bin=queue_tests ;;
+        queueui) dir=queue-ui-tests bin=queue_ui_tests ;;
+        *) echo "bin/test: no target for suite '$1'" >&2; exit 2 ;;
+    esac
+    dir="$ROOT/build/$dir" pro="$ROOT/tests/$bin.pro"
+}
+
+failed() {  # exit-code what
+    echo "bin/test: $2 (exit $1)" >&2
+    exit "$1"
+}
+
+build() {  # suite
+    target "$1"
     mkdir -p "$dir"
     cd "$dir"
-    qmake6 "$ROOT/tests/$pro"
-    make -j"$(nproc)"
-    stamp="$( (cat "./$bin"; inputs "$suite") | sha256sum | cut -d' ' -f1)"
+    qmake6 "$pro" || failed $? "$1 tests ($bin) failed to build: qmake6; no tests were run"
+    make -j"$(nproc)" || failed $? "$1 tests ($bin) failed to build; no tests were run"
+}
+
+# The suites worth splitting, whose tests don't get in each other's way. Not
+# git: many of its tests pick a free port and listen on it only later, so two
+# shards could pick the same one (two of daemon's do, unlikely to meet).
+large() {  # suite
+    case $1 in app | daemon) ;; *) return 1 ;; esac
+}
+
+# Sets names to the test functions of ./$bin, one a line. Fails if it doesn't
+# list them as QtTest does ("name()").
+functions() {
+    names="$("./$bin" -functions 2>/dev/null 9>&-)" || return 1
+    [ -n "$names" ] || return 1
+    ! printf '%s\n' "$names" | grep -qvE '^[A-Za-z_][A-Za-z0-9_]*\(\)$' || return 1
+    names="$(printf '%s\n' "$names" | sed 's/()$//')"
+}
+
+# The shards' logs as the one run they stand for, the failed shards last:
+# bin/pre-publish and Cortland's checks read QtTest's lines from it. Each shard
+# runs initTestCase and cleanupTestCase, which count once here. Without every
+# shard's totals there are none, as when a suite in one process dies.
+merged() {  # suite
+    for want in passed failed; do
+        i=0
+        for code in $codes; do
+            i=$((i + 1))
+            if [ "$code" = 0 ]; then got=passed; else got=failed; fi
+            [ "$got" = "$want" ] || continue
+            printf '\n== %s tests, shard %s of %s: %s (exit %s)\n' "$1" "$i" "$count" "$got" "$code"
+            cat "$scratch/$i.log"
+        done
+    done | LC_ALL=C awk -v count="$count" '
+        /^\*+ Start testing of / { if (!started++) print; next }
+        /^\*+ Finished testing of / { finished = $0; next }
+        /^Config: / { if (!config++) print; next }
+        /^PASS   : [^ ]+::(initTestCase|cleanupTestCase)\(\)$/ { if (seen[$0]++) { again++; next } }
+        /^Totals: / {
+            totals++
+            passed += $2; failed += $4; skipped += $6; blacklisted += $8
+            if ($10 + 0 > ms) ms = $10 + 0
+            next
+        }
+        { print }
+        END {
+            print ""
+            if (totals != count) exit
+            printf "Totals: %d passed, %d failed, %d skipped, %d blacklisted, %dms\n", \
+                passed - again, failed, skipped, blacklisted, ms
+            if (finished != "") print finished
+        }'
+}
+
+# Runs ./$bin as up to $jobs processes at once, its functions dealt out in
+# turn, and returns the first failed one's exit code. Each has its own TMPDIR
+# and XDG_RUNTIME_DIR, with short paths (a socket's is at most 107 bytes) and
+# neither inside the other, as the app's tests expect.
+run_shards() {  # suite
+    count="$(printf '%s\n' "$names" | wc -l)"
+    [ "$count" -le "$jobs" ] || count=$jobs
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/ct.XXXXXX")" || return 1
+    pids=''
+    trap 'kill $pids 2>/dev/null || true; rm -rf "$scratch"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    echo "$1 tests: running as $count shards (CORTLAND_TEST_JOBS=1 for one); their output follows when all are done"
+    i=0
+    while [ "$i" -lt "$count" ]; do
+        i=$((i + 1))
+        mkdir -m 700 "$scratch/t$i" "$scratch/r$i"
+        part="$(printf '%s\n' "$names" | awk -v n="$count" -v i="$i" 'NR % n == i % n')"
+        # sh has a background command ignore SIGINT and SIGQUIT, which the
+        # shells the tests start would inherit.
+        TMPDIR="$scratch/t$i" XDG_RUNTIME_DIR="$scratch/r$i" \
+            env --default-signal=INT,QUIT "./$bin" $part > "$scratch/$i.log" 2>&1 9>&- &
+        pids="$pids $!"
+    done
+    codes='' first=0
+    for pid in $pids; do
+        code=0
+        wait "$pid" || code=$?
+        codes="$codes $code"
+        [ "$first" != 0 ] || first=$code
+    done
+    pids=''
+    merged "$1"
+    rm -rf "$scratch" || true
+    trap - EXIT HUP INT TERM
+    return "$first"
+}
+
+run() {  # suite
+    target "$1"
+    cd "$dir"
+    stamp="$( (cat "./$bin"; inputs "$1") | sha256sum | cut -d' ' -f1)"
     if [ "$changed_only" = 1 ] && [ -f .last-pass ] && [ "$(cat .last-pass)" = "$stamp" ]; then
-        echo "$suite tests: unchanged since they last passed, skipped"
+        echo "$1 tests: unchanged since they last passed, skipped"
         return
     fi
     rm -f .last-pass
-    "./$bin"
+    # Without the lock (fd 9): this script holds it while the suite runs, but a
+    # process a killed suite leaves behind must not keep it.
+    code=0
+    if [ "$jobs" != 1 ] && large "$1" && functions; then
+        run_shards "$1" || code=$?
+    else
+        "./$bin" 9>&- || code=$?
+    fi
+    [ "$code" = 0 ] || failed "$code" "$1 tests ($bin) failed"
     echo "$stamp" > .last-pass
 }
 
-for s in $suites; do
-    case $s in
-        app) run app tests cortland_tests.pro cortland_tests ;;
-        telemetry) run telemetry telemetry-tests telemetry_tests.pro telemetry_tests ;;
-        sessionrecall) run sessionrecall sessionrecall-tests sessionrecall_tests.pro sessionrecall_tests ;;
-        git) run git git-tests git_tests.pro git_tests ;;
-        editor) run editor editor-tests editor_tests.pro editor_tests ;;
-        api) run api api-tests api_tests.pro api_tests ;;
-        daemon) run daemon daemon-tests daemon_tests.pro daemon_tests ;;
-        queue) run queue queue-tests queue_tests.pro queue_tests ;;
-    esac
-done
+# Build everything first, so a suite that doesn't compile or link is reported
+# before any time goes into running the others.
+for s in $suites; do build "$s"; done
+for s in $suites; do run "$s"; done

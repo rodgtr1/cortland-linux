@@ -22,7 +22,7 @@ void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
     case handoff::StartCheck::NoAgent:
         return emit alert(tr("No agent is running in this pane"),
                           tr("Continue in Fresh Session hands an agent's work to a new session. Start Claude Code, "
-                             "Codex, or agy in the pane first."));
+                             "Codex, agy, or Pi in the pane first."));
     case handoff::StartCheck::AgentBusy:
         return emit alert(tr("The agent is still working"),
                           tr("Wait for the agent to finish its current turn, then try again. The original session is "
@@ -41,7 +41,7 @@ void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
                           handoff::path(cwd, now),
                           cwd,
                           handoff::agentFor(m_automation->telemetry(paneId).value("model").toString(),
-                                            view->foregroundProcess()),
+                                            view->foregroundProcess(), m_automation->reportedAgent(paneId)),
                           tabTitle,
                           handoff::WaitMachine(now),
                           new QTimer(this)};

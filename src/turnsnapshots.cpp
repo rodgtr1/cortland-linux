@@ -46,6 +46,19 @@ struct TempIndex {
     QMap<QString, QString> env() const { return {{"GIT_INDEX_FILE", path}}; }
 };
 
+// Copies the index with its modification time. Git compares a file's contents
+// only when its recorded time isn't older than the index's: with a newer time
+// on the copy, an edit of the same size made in the second the index was
+// written would pass for unchanged.
+bool copyIndex(const QString& from, const QString& to) {
+    // Read first: should git replace the index meanwhile, an older time only
+    // makes it compare more files.
+    const QDateTime written = QFileInfo(from).lastModified();
+    if (!written.isValid() || !QFile::copy(from, to)) return false;
+    QFile copy(to);
+    return copy.open(QIODevice::ReadWrite) && copy.setFileTime(written, QFileDevice::FileModificationTime);
+}
+
 // lstat: whether `path` exists (a dangling symlink counts) and is a real directory.
 bool statNoFollow(const QString& path, bool& isDirectory) {
     struct stat st {};
@@ -312,8 +325,12 @@ git::ProcessResult SnapshotService::runGit(const QString& root, const QStringLis
     git::RunOptions o;
     o.env = env;
     // Nothing here refreshes or locks the real index the agent is about to
-    // `git add` into.
+    // `git add` into, and internal temp-index operations never run repo hooks
+    // (such as .githooks/post-index-change).
     o.optionalLocks = false;
+    o.env.insert(QStringLiteral("GIT_CONFIG_COUNT"), QStringLiteral("1"));
+    o.env.insert(QStringLiteral("GIT_CONFIG_KEY_0"), QStringLiteral("core.hooksPath"));
+    o.env.insert(QStringLiteral("GIT_CONFIG_VALUE_0"), QStringLiteral("/dev/null"));
     return m_runner(root, args, o);
 }
 
@@ -342,7 +359,7 @@ git::Result<QString> SnapshotService::writeWorkingTree(const QString& root) cons
     // Seeding from the real index keeps `add -A` fast: unchanged files keep
     // their cached stat data and are not rehashed. A repository that never
     // staged anything has no index yet, and git builds one from scratch.
-    if (QFileInfo::exists(realIndex) && !QFile::copy(realIndex, temp.path))
+    if (QFileInfo::exists(realIndex) && !copyIndex(realIndex, temp.path))
         return R::failure(git::Error::io(QStringLiteral("Could not copy the index to %1.").arg(temp.path)));
 
     // The copy keeps skip-worktree and assume-unchanged bits, and `add -A`

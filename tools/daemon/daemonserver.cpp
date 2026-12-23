@@ -1,4 +1,6 @@
 #include "daemonserver.h"
+
+#include "agentmail.h"
 #include "shellintegration.h"
 
 #include "agentstate.h"
@@ -391,6 +393,12 @@ QString DaemonSession::currentCwd() const {
 
 bool DaemonSession::isWorker() const { return !meta.value(QStringLiteral("argv")).toArray().isEmpty(); }
 
+QStringList DaemonSession::launchArgv() const {
+    QStringList argv;
+    for (const QJsonValue& v : meta.value(QStringLiteral("argv")).toArray()) argv << v.toString();
+    return argv;
+}
+
 QString DaemonSession::repoRoot() const { return meta.value(QStringLiteral("repoRoot")).toString(); }
 
 bool DaemonSession::acceptsMessages() const {
@@ -428,6 +436,8 @@ QJsonObject DaemonSession::agentStateJson() const {
         obj[QStringLiteral("hookAuthoritative")] = false;
     }
     obj[QStringLiteral("staleHelper")] = staleHelper;
+    // Survives a takeover: mail must not land on text nobody sent.
+    if (inputBox.draft()) obj[QStringLiteral("inputDraft")] = true;
     if (!name().isEmpty()) obj[QStringLiteral("name")] = name();
     if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
     if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
@@ -448,6 +458,7 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
         }
     }
     staleHelper = obj.value(QStringLiteral("staleHelper")).toBool(false);
+    if (obj.value(QStringLiteral("inputDraft")).toBool()) inputBox.setUnknown();
     if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
     if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
     if (obj.contains(QStringLiteral("tabTitle")))
@@ -830,7 +841,10 @@ bool DaemonServer::takeoverAndListen() {
         session->exitedAtMs = st.exitedAtMs;
         session->initialPid = st.initialPid > 0 ? st.initialPid : st.pid;
         session->handoffSizeOwnerToken = st.sizeOwnerWindowToken;
-        if (!st.replayData.isEmpty()) session->replay.append(st.replayData);
+        if (!st.replayData.isEmpty()) {
+            session->replay.append(st.replayData);
+            session->pasteMode.feed(st.replayData);
+        }
         session->totalOutputBytes = std::max<quint64>(st.totalOutputBytes, quint64(st.replayData.size()));
 
         if (!st.exited && st.masterFd >= 0 && st.pid > 0) {
@@ -884,6 +898,7 @@ void DaemonServer::close() {
     flushDirtyTasks();
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland stopped before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd shutting down"));
     failAllWaiters(QStringLiteral("cortlandd shutting down"));
     stopControlSockets();
@@ -976,6 +991,7 @@ void DaemonServer::onClientDisconnected(DaemonClient* client) {
     }
 
     detachPtyClient(client);
+    if (windowRemoved) takeUpTurns();  // it may have checked panes that are ours now
     client->deleteLater();
     updateIdleTimer();
 }
@@ -1277,6 +1293,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
             if (other && other->attachedSessionId() == sessionId) other->setAttachedSessionId({});
         }
     }
+    const bool ours = ownsChecks(session);
     leaveTurn(session);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (PtyAttachment* existing = session->findAttachment(client)) {
@@ -1296,41 +1313,46 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     // Not when the window only shows it for a while (the Agents inbox's
     // agent view, keepHeadless): it stays headless, listed in the inbox and
     // not reopened in a tab, once that view detaches.
+    const bool wasPaneless = session->paneless;
     if (!obj.value(QStringLiteral("keepHeadless")).toBool(false)) {
         session->meta.remove(QStringLiteral("headless"));
-        if (std::exchange(session->paneless, false)) {
-            // A turn under way ends in the window, which scans it.
-            if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_turns) {
-                if (const QJsonObject baseline = m_turns->saveBaseline(session->paneId()); !baseline.isEmpty()) {
-                    w->client->sendJson(FrameType::StateEvent, {
-                        {QStringLiteral("kind"), QStringLiteral("turn_released")},
-                        {QStringLiteral("sessionId"), session->id},
-                        {QStringLiteral("paneId"), session->paneId()},
-                        {QStringLiteral("baseline"), baseline},
-                    });
-                }
-            }
-            if (m_turns) {
-                QJsonObject turn = m_turns->savePane(session->paneId());
-                turn.remove(QStringLiteral("finishedFrom"));
-                if (!turn.isEmpty()) m_windowTurns.insert(session->paneId(), turn);
-            }
-            // Its checks are the window's from here on.
-            if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_verify) {
-                const QVariantMap saved = m_verify->savePane(session->paneId());
-                if (!saved.isEmpty() && !session->exited) {
-                    w->client->sendJson(FrameType::StateEvent, {
-                        {QStringLiteral("kind"), QStringLiteral("checks_released")},
-                        {QStringLiteral("sessionId"), session->id},
-                        {QStringLiteral("paneId"), session->paneId()},
-                        {QStringLiteral("checks"), QJsonObject::fromVariantMap(saved)},
-                    });
-                }
-            }
-            dropChecks(session, false);
-        }
-    } else if (session->paneless && !ownsChecks(session)) {
+        session->paneless = false;
+    }
+    if (ownsChecks(session)) {
+        // A queue worker's stay here, in a tab too: a run goes on.
+        if (!session->turnsHere) takeUpTurns();
+    } else if (session->paneless) {
         dropChecks(session, false);  // an older window checks what it shows
+    } else if (wasPaneless || ours) {
+        // A turn under way ends in the window, which scans it.
+        if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_turns) {
+            if (const QJsonObject baseline = m_turns->saveBaseline(session->paneId()); !baseline.isEmpty()) {
+                w->client->sendJson(FrameType::StateEvent, {
+                    {QStringLiteral("kind"), QStringLiteral("turn_released")},
+                    {QStringLiteral("sessionId"), session->id},
+                    {QStringLiteral("paneId"), session->paneId()},
+                    {QStringLiteral("baseline"), baseline},
+                });
+            }
+        }
+        if (m_turns) {
+            QJsonObject turn = m_turns->savePane(session->paneId());
+            turn.remove(QStringLiteral("finishedFrom"));
+            if (!turn.isEmpty()) m_windowTurns.insert(session->paneId(), turn);
+        }
+        // Its checks are the window's from here on.
+        if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_verify) {
+            const QVariantMap saved = m_verify->savePane(session->paneId());
+            if (!saved.isEmpty() && !session->exited) {
+                w->client->sendJson(FrameType::StateEvent, {
+                    {QStringLiteral("kind"), QStringLiteral("checks_released")},
+                    {QStringLiteral("sessionId"), session->id},
+                    {QStringLiteral("paneId"), session->paneId()},
+                    {QStringLiteral("checks"), QJsonObject::fromVariantMap(saved)},
+                });
+            }
+        }
+        dropChecks(session, false);
     }
 
     const bool sendReplay = obj.value(QStringLiteral("replay")).toBool(true);
@@ -1415,7 +1437,9 @@ void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) 
     if (sid.isEmpty() || payload.isEmpty()) return;
     if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) {
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        s->lastUserInputMs = nowMs;
+        // What the window's terminal sends by itself (focus and mouse
+        // reports, replies to the program's queries) isn't someone typing.
+        if (s->feedInputBox(payload)) s->lastUserInputMs = nowMs;
         if (s->agent) s->agent->handleInput(payload);
         s->pty->write(payload);
         if (PtyAttachment* att = s->findAttachment(client)) {
@@ -1595,7 +1619,14 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         if (!s->meta.isEmpty()) sObj[QStringLiteral("meta")] = s->meta;
         if (s->paneless) sObj[QStringLiteral("paneless")] = true;
         if (!s->sizeOwnerWindowToken.isEmpty()) sObj[QStringLiteral("sizeOwnerWindowToken")] = s->sizeOwnerWindowToken;
-        sObj[QStringLiteral("agentState")] = s->agentStateJson();
+        QJsonObject agentState = s->agentStateJson();
+        // Mail typed there and not yet taken may sit in its input box: the
+        // next cortlandd holds the pane's mail from the start, before any key
+        // the person presses can clear it.
+        if (const auto mail = m_outbox.constFind(s->paneId());
+            mail != m_outbox.cend() && !mail->isEmpty() && mail->first().stage != OutMail::Queued)
+            agentState[QStringLiteral("inputDraft")] = true;
+        sObj[QStringLiteral("agentState")] = agentState;
 
         const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);
         if (!writeAllFd(hfd, sFrame.constData(), sFrame.size(), 5000)) {
@@ -1617,6 +1648,10 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     }
 
     flushDirtyTasks();  // the new daemon may reload tasks from their files
+    // It doesn't know the waits in line for checks: what they've waited so
+    // far goes in the items now. (An aborted handoff counts on from here.)
+    const QList<CheckWait> waits = m_checkWaits.values();
+    for (const CheckWait& w : waits) checkWaitsSave(w.root, w.item);
     const QByteArray stateFrame = encodeJsonFrame(FrameType::HandoffState, serializeHandoffState());
     if (!writeAllFd(hfd, stateFrame.constData(), stateFrame.size(), 5000)) {
         abortHandoff(QStringLiteral("failed to send HandoffState"));
@@ -1641,11 +1676,13 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
     // Killed here; the new daemon starts them again (HandoffState.checks).
+    if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland restarted before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd upgrading"));
     failAllWaiters(QStringLiteral("cortlandd upgrading"));
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd upgrading"), false);
+    m_checkWaits.clear();  // the items' files are the new daemon's from here
     m_windows.clear();
     m_lastActiveWindowToken.clear();
     if (m_acceptNotifier) {
@@ -1695,7 +1732,9 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s || data.isEmpty()) return;
     s->replay.append(data);
+    s->pasteMode.feed(data);
     s->totalOutputBytes += quint64(data.size());
+    s->lastOutputMs = QDateTime::currentMSecsSinceEpoch();
     for (const StreamScanner::Event& ev : s->scanner.feed(data)) {
         if (ev.kind == StreamScanner::Event::AgentToken && s->agent) s->agent->handleToken(ev.value);
     }
@@ -1759,6 +1798,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
         delete s->pty;
         s->pty = nullptr;
     }
+    queueDrafterGone(s->paneId());
     pruneExitedSessions();
     scheduleExitedPrune();
     updateIdleTimer();
@@ -1826,8 +1866,12 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     // no exit event, so a queue item it worked on is told here (before its
     // task's pane mapping is forgotten).
     const bool silent = !s->exited && !m_shuttingDown;
+    if (!m_shuttingDown) keepProofOf(s);
     delete s;
-    if (silent) queueWorkerSessionGone(pid);
+    if (silent) {
+        queueWorkerSessionGone(pid);
+        queueDrafterGone(pid);
+    }
     forgetPaneTaskState(pid);
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},
                     {QStringLiteral("sessionId"), sid},
@@ -1844,6 +1888,7 @@ void DaemonServer::detachPtyClient(DaemonClient* client) {
     if (!s) return;
     const QString tok = client->windowToken();
     if (!s->removeAttachment(client)) return;
+    if (!s->turnsHere && ownsChecks(s)) takeUpTurns();
     if (s->attachments.isEmpty()) {
         s->sizeOwnerWindowToken.clear();
         return;

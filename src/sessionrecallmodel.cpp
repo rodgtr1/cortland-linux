@@ -154,6 +154,12 @@ void SessionRecallModel::runDeepSearch() {
 void SessionRecallModel::resume(int row, const QString& fallbackCwd) {
     if (row < 0 || row >= m_shown.size()) return;
     const Record& r = m_shown[row].record;
+    if (m_runningPane && !r.logPath.isEmpty()) {
+        if (const QString pane = m_runningPane(r.logPath); !pane.isEmpty()) {
+            emit showRequested(pane);
+            return;
+        }
+    }
     const ResumeCommand c = SessionIndex::resumeCommand(r);
     if (c.argv.isEmpty()) return;  // an id that can't be resumed safely
     const QString cwd = c.workingDirectory.isEmpty() ? fallbackCwd : c.workingDirectory;

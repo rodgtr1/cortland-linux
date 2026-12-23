@@ -1,5 +1,7 @@
 #include "taskboard.h"
 
+#include "proof.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -37,6 +39,10 @@ const Worker* Task::workerForPane(const QString& paneId) const {
     for (const Worker& w : workers)
         if (w.paneId == paneId) return &w;
     return nullptr;
+}
+
+bool mayNote(const Task& task, const QString& caller, bool isWorker) {
+    return !isWorker || caller == task.leadPane || task.workerForPane(caller);
 }
 
 QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random,
@@ -82,7 +88,30 @@ bool createNew(const QString& path, const QString& contents, QString* error, boo
                                                     : QStringLiteral("Couldn't write %1").arg(path);
         return false;
     }
-    f.write(contents.toUtf8());
+    // A full disk can fail any of these: the write (some of it may go in
+    // first), the flush, or the close.
+    const QByteArray data = contents.toUtf8();
+    qint64 written = 0;
+    while (written < data.size()) {
+        const qint64 n = f.write(data.constData() + written, data.size() - written);
+        if (n <= 0) break;
+        written += n;
+    }
+    bool ok = written == data.size() && f.flush();
+    QString why = f.errorString();
+    if (ok) {
+        f.close();
+        ok = f.error() == QFileDevice::NoError;
+        why = f.errorString();
+    }
+    if (!ok) {
+        // Ours: NewOnly made it just now. Not f.remove(), which gives up when
+        // the close fails, as it does with unwritten data.
+        f.close();
+        QFile::remove(path);
+        if (error) *error = QStringLiteral("Couldn't write %1: %2").arg(path, why);
+        return false;
+    }
     return true;
 }
 
@@ -162,6 +191,25 @@ bool atWork(const Worker& w) {
            w.status == QLatin1String("waiting on lead");
 }
 
+bool feedbackSetsProofAside(Worker& w) {
+    if (w.proof.isEmpty() || !(atWork(w) || w.status == QLatin1String("reported"))) return false;
+    w.proof = QJsonObject();
+    return true;
+}
+
+bool sendBack(Worker& w) {
+    if (w.status == QLatin1String("reported") || w.status == QLatin1String("waiting on lead") ||
+        w.status == QLatin1String("accepted"))
+        w.status = QStringLiteral("working");
+    if (w.proof.isEmpty()) return false;
+    w.proof = QJsonObject();
+    return true;
+}
+
+QString proofSetAsideText() {
+    return QStringLiteral("Set its proof aside: it was for the work before this message. It needs to send proof again.");
+}
+
 QString brief(const Task& t, const Worker& w) {
     QString out;
     out += QStringLiteral("You are worker %1%2 on task %3, started by its lead agent in Cortland.\n\n")
@@ -198,7 +246,8 @@ QString brief(const Task& t, const Worker& w) {
                "{\"type\": \"Ada\", \"into\": \"#name\"}, {\"click\": \"text=Save\"}, {\"reload\": true}, "
                "{\"expect\": \"#name\", \"value\": \"Ada\"}, {\"shot\": \"Saved\"}]: Cortland starts the site, "
                "runs them and checks each expect. Only a part whose expected result Cortland checked counts as "
-               "verified: a note, or a command or screenshots without expect, is shown but not trusted.\n");
+               "verified: a note, or a command or screenshots without expect, is shown but not trusted.\n") +
+               proof::rulesText() + QLatin1Char('\n');
     out += QStringLiteral(
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
                "person.\n");
@@ -211,6 +260,10 @@ QString queueRoot(const Task& task) {
 }
 
 bool isQueueTask(const Task& task) { return !queueRoot(task).isEmpty() || !task.queueItem.isEmpty(); }
+
+bool isQueueReviewer(const Task& task, const Worker& worker) {
+    return isQueueTask(task) && worker.role == QLatin1String("reviewer");
+}
 
 QJsonObject toJson(const Task& task) {
     QJsonArray workers;

@@ -2,20 +2,16 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+. "$ROOT/bin/ccache-env"
 if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
     "$ROOT/bin/fetch-ghostty-vt"
 fi
 if [ ! -f "$ROOT/third_party/tree-sitter-grammars/libgrammars.a" ]; then
     "$ROOT/bin/fetch-tree-sitter-grammars"
 fi
-mkdir -p "$ROOT/build"
-# One build at a time per checkout (shared with bin/test): checks after an
-# agent's turn and the agent's own build never run make in the same tree.
-exec 9>"$ROOT/build/.lock"
-if ! flock -n 9; then
-    echo "Waiting for another build in this checkout…"
-    flock 9
-fi
+# One build at a time per checkout (shared with bin/test).
+. "$ROOT/bin/checkout-lock"
+checkout_lock "$ROOT"
 # A build killed outright leaves empty object files, which make takes for done.
 find "$ROOT/build" -name '*.o' -empty -delete
 cd "$ROOT/build"

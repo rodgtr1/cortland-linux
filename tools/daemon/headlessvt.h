@@ -38,5 +38,23 @@ QList<CommandRecord> commandRecords(const QByteArray& replay, int lines = 0);
 // True when `match` appears in the replay transcript or rendered visible screen.
 bool outputContains(const QByteArray& replay, int cols, int rows, const QString& match);
 
+// Follows DECSET/DECRST 2004 (bracketed paste) in a session's output, a
+// chunk at a time, so pane_run can paste the way the program asked for even
+// after the sequence has scrolled out of the replay buffer.
+class BracketedPasteTracker {
+public:
+    void feed(const QByteArray& chunk);
+    bool enabled() const { return m_enabled; }
+
+private:
+    bool m_enabled = false;
+    QByteArray m_carry;
+};
+
+// `text` as a terminal paste: wrapped in ESC[200~ … ESC[201~ when
+// `bracketed`, with what would end the paste early taken out (libghostty-vt's
+// paste encoding, as TerminalCore::encodePaste).
+QByteArray encodePaste(const QString& text, bool bracketed);
+
 } // namespace headlessvt
 } // namespace cortlandd

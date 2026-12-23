@@ -1,5 +1,7 @@
 #include "daemonserver.h"
+#include "daemonqueue_p.h"
 #include "proof.h"
+#include "keptproof.h"
 
 #include "riskalarm.h"
 
@@ -175,6 +177,20 @@ void DaemonServer::initStateSubsystem() {
         }
         return {};
     });
+    m_approvalDesk->setProjectResolver([this](const QString& paneId) -> approval::Project {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited) return {};
+        if (s->isSandboxed()) return {true, {}};
+        approval::Project project{false, {approval::projectRoot(s->currentCwd())}};
+        // A queue item's worker and reviewer are told to save evidence in its
+        // folder, in the main checkout. Not through a link: that could lead
+        // anywhere (as when the folder is made).
+        if (const taskboard::Task* t = taskOfWorkerConst(paneId); t && isQueueLead(t->leadPane) && !t->queueItem.isEmpty()) {
+            const QString evidence = queue::evidenceDir(queue::queueDir(queueRootOf(t->leadPane)), t->queueItem);
+            if (!QFileInfo(evidence).isSymLink()) project.roots << evidence;
+        }
+        return project;
+    });
 
     connect(m_approvalDesk, &ApprovalDesk::decision, this,
             [this](int id, const QString& paneId, const QString& path, const QString& dec) {
@@ -183,7 +199,9 @@ void DaemonServer::initStateSubsystem() {
                                {QStringLiteral("decision"), dec},
                                {QStringLiteral("at"), isoNow()}};
                 if (id > 0) ev[QStringLiteral("id")] = id;
-                if (!paneId.isEmpty()) ev[QStringLiteral("pane_id")] = paneId;
+                // Not pane_id: a pane-filtered subscriber gets no diff events
+                // (protocol §4.1).
+                if (!paneId.isEmpty()) ev[QStringLiteral("approval_pane_id")] = paneId;
                 broadcastIpcEvent(ev);
                 QJsonObject stateEv{{QStringLiteral("kind"), QStringLiteral("diff")},
                                     {QStringLiteral("id"), id},
@@ -237,7 +255,7 @@ void DaemonServer::applyConfig() {
                                    : (m_config ? m_config->approvalMode() : QStringLiteral("ask"));
     const QString mode = ApprovalDesk::effectiveMode(configMode, m_approvalDesk->sessionAutoApprove());
     approval::Policy policy;
-    policy.globalAuto = (mode != QLatin1String("ask"));
+    policy.global = approval::globalFor(mode);
     for (const QVariant& v : a.value(QStringLiteral("auto_allow")).toList()) policy.autoAllow << v.toString();
     for (const QVariant& v : a.value(QStringLiteral("always_ask")).toList()) policy.alwaysAsk << v.toString();
     policy.worktreeAutoApprove = a.value(QStringLiteral("worktree_auto_approve")).toBool();
@@ -278,6 +296,7 @@ bool DaemonServer::startControlSockets() {
         m_config = new Config(m_configPath, this, /*createIfMissing=*/!m_remoteManaged);
         connect(m_config, &Config::changed, this, &DaemonServer::applyConfig);
         connect(m_config, &Config::changed, m_verify, &VerifyModel::reloadAll);
+        connect(m_config, &Config::changed, this, &DaemonServer::queueConfigChanged);
         if (m_remoteManaged) {
             if (m_remoteApprovalMode.isEmpty()) {
                 m_remoteApprovalMode = readManagedApprovalModeFile(QStringLiteral("approval-mode"));
@@ -341,10 +360,9 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     if (!s || !s->agent) return;
     const QString pid = s->paneId();
     const QString state = s->agent->stateName();
+    const QString previous = m_lastAgentEvent.value(pid).value(QStringLiteral("state")).toString();
     // A new turn: a plain pane's proof was for the one before.
-    if (m_paneProofs.contains(pid) &&
-        proof::startsTurn(m_lastAgentEvent.value(pid).value(QStringLiteral("state")).toString(), state,
-                          s->agent->hookAuthoritative())) {
+    if (m_paneProofs.contains(pid) && proof::startsTurn(previous, state, s->agent->hookAuthoritative())) {
         m_paneProofs.remove(pid);
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
                         {QStringLiteral("paneId"), pid},
@@ -369,7 +387,18 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
                     {QStringLiteral("sessionId"), sessionId},
                     {QStringLiteral("paneId"), pid},
                     {QStringLiteral("agentState"), s->agentStateJson()}});
-    // Mail held while no agent ran here goes now that one does.
+    // No agent any more (its program ended): whatever its box held went with it.
+    if (s->agent->state() == AgentStateDetector::Idle) s->inputBox.clear();
+    // Mail Cortland just pressed Enter on: the agent starting its turn is
+    // what says it was sent. Noted now, as the turn may be over by the
+    // outbox's next look.
+    if (auto box = m_outbox.find(pid); box != m_outbox.end() && !box->isEmpty()) {
+        OutMail& head = box->first();
+        if (head.stage == OutMail::Entered && head.sessionId == sessionId &&
+            s->agent->state() == AgentStateDetector::Working)
+            head.started = true;
+    }
+    // Mail held while no agent ran here, or while it was busy, goes now.
     // Deferred: delivery feeds the detector, which must not re-enter here.
     if (s->agent->state() != AgentStateDetector::Idle && m_outbox.contains(pid)) {
         QTimer::singleShot(0, this, [this, pid] { flushOutbox(pid); });
@@ -662,6 +691,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     client->setWindowToken(assignedToken);
     if (WindowAttachment* w = findWindowByToken(assignedToken)) {
         w->headlessChecks = obj.value(QStringLiteral("headlessChecks")).toBool(false);
+        w->queueChecks = obj.value(QStringLiteral("queueChecks")).toBool(false);
         w->proofRuns = obj.value(QStringLiteral("proofRuns")).toBool(false);
     }
 
@@ -700,6 +730,9 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         applyHandoffState(initState, true);
     }
     reloadOpenTasksFromSessions();
+    // Queue work that waits on a window (a gone worker's resume, a gone
+    // reviewer's replacement) goes on once this one's settled in.
+    QTimer::singleShot(1000, this, [this] { queueWindowAttached(); });
 
     QJsonObject ack{
         {QStringLiteral("ok"), true},
@@ -731,7 +764,9 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         caps.append(QStringLiteral("multi_window"));
     }
     caps.append(QStringLiteral("headless_checks"));
+    caps.append(QStringLiteral("queue_checks"));
     caps.append(QStringLiteral("risk_alarm"));
+    caps.append(QStringLiteral("kept_proofs"));
     if (!caps.isEmpty()) {
         ack[QStringLiteral("capabilities")] = caps;
     }
@@ -870,6 +905,8 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         win->lastActiveMs = nowMs;
         m_lastActiveWindowToken = win->windowToken;
         m_focusedPaneId = paneId;
+        // The window itself came to the front, not just another pane in it.
+        if (obj.value(QStringLiteral("activated")).toBool()) queuePrWatchAll();
         if (DaemonSession* s = findSessionByPaneId(paneId)) {
             if (PtyAttachment* att = s->findAttachmentByWindow(win->windowToken)) {
                 att->lastActiveMs = nowMs;
@@ -914,7 +951,19 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         const QString sid = obj.value(QStringLiteral("sessionId")).toString();
         const QString pid = obj.value(QStringLiteral("paneId")).toString();
         DaemonSession* s = !sid.isEmpty() ? m_sessions.value(sid, nullptr) : findSessionByPaneId(pid);
-        if (s && s->agent) s->agent->commandFinished();
+        // The agent session it was in is over. Its status is left to the hooks
+        // and heuristic_state: waits, checks and the queue follow that.
+        if (s) s->logPath.clear();
+        return;
+    }
+
+    // An event only a window can tell, for the `events` stream (protocol §4):
+    // a shell command that finished, which it reads from the pane's output.
+    if (kind == QLatin1String("ipc_event")) {
+        const QJsonObject event = obj.value(QStringLiteral("event")).toObject();
+        if (event.value(QStringLiteral("type")).toString() != QLatin1String("command")) return;
+        const DaemonSession* s = findSessionByPaneId(event.value(QStringLiteral("pane_id")).toString());
+        if (s && reportsCommands(s, win->windowToken)) broadcastIpcEvent(event);
         return;
     }
 
@@ -1073,12 +1122,13 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         if (s->meta.value(QStringLiteral("headless")).toBool()) {
             entry[QStringLiteral("headless")] = true;
             entry[QStringLiteral("meta")] = s->meta;
-            if (const auto c = m_checks.constFind(s->paneId()); c != m_checks.cend()) entry[QStringLiteral("checks")] = *c;
             if (s->exited) {
                 entry[QStringLiteral("exited")] = true;
                 entry[QStringLiteral("exitCode")] = s->exitCode;
             }
         }
+        // A queue worker's in a tab too.
+        if (const auto c = m_checks.constFind(s->paneId()); c != m_checks.cend()) entry[QStringLiteral("checks")] = *c;
         if (m_risk && m_risk->knows(s->id)) entry[QStringLiteral("risk")] = m_risk->save(s->id);
         sessionsObj[s->id] = entry;
     }
@@ -1097,6 +1147,8 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
     QJsonObject proofs;
     for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
     snap[QStringLiteral("proofs")] = proofs;
+    // Finished proof of panes that have closed, until dismissed (keptproof.h).
+    snap[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
     return snap;
 }
 
@@ -1200,10 +1252,24 @@ QJsonObject DaemonServer::sessionAgentListItem(const DaemonSession* s, const QDa
     return item;
 }
 
+// Each window showing a session sees its commands finish and says so; only one
+// of them is passed on. That's the window that has shown it longest, not the
+// size owner: a window that joined since may have seen the command only in its
+// replay, and the size owner changes whenever another window is used.
+bool DaemonServer::reportsCommands(const DaemonSession* session, const QString& windowToken) const {
+    for (const PtyAttachment& a : session->attachments)
+        if (findWindowByTokenConst(a.windowToken)) return a.windowToken == windowToken;
+    return false;
+}
+
 void DaemonServer::broadcastIpcEvent(const QJsonObject& event) {
     const QString evType = event.value(QStringLiteral("type")).toString();
     const QString evPane = event.value(QStringLiteral("pane_id")).toString();
-    const DaemonSession* target = !evPane.isEmpty() ? findSessionByPaneId(evPane) : nullptr;
+    // The pane it's about, which a sandboxed subscriber must be allowed to
+    // see. An edit whose pane is unknown or gone isn't shown to one either.
+    const bool isDiff = evType == QLatin1String("diff");
+    const QString about = isDiff ? event.value(QStringLiteral("approval_pane_id")).toString() : evPane;
+    const DaemonSession* target = findSessionByPaneId(about);
     for (int i = m_subscribers.size() - 1; i >= 0; --i) {
         const EventSubscriber& sub = m_subscribers[i];
         if (!sub.connection || sub.connection->closed()) {
@@ -1212,20 +1278,31 @@ void DaemonServer::broadcastIpcEvent(const QJsonObject& event) {
         }
         if (!sub.type.isEmpty() && sub.type != evType) continue;
         if (!sub.paneId.isEmpty() && sub.paneId != evPane) continue;
-        if (sub.restricted && target) {
+        if (sub.restricted && (isDiff || !about.isEmpty())) {
             const DaemonSession* caller = findSessionByPaneId(sub.callerPane);
-            if (!caller || !maySee(sub.connection, target, caller)) continue;
+            if (!caller || !target || !maySee(sub.connection, target, caller)) continue;
         }
         if (!sub.connection->streamLine(event)) m_subscribers.removeAt(i);
     }
 }
 
+int DaemonServer::liveEventSubscribersForTest() const {
+    return int(std::count_if(m_subscribers.cbegin(), m_subscribers.cend(), [](const EventSubscriber& sub) {
+        return sub.connection && !sub.connection->closed();
+    }));
+}
+
 void DaemonServer::handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane) {
+    // Followers that hung up are otherwise only swept when an event goes out,
+    // so in a quiet spell re-subscribing clients (status --follow) would fill
+    // every slot. Sweep them first, as Automation::subscribe does.
+    m_subscribers.removeIf(
+        [](const EventSubscriber& sub) { return !sub.connection || sub.connection->closed(); });
     if (m_subscribers.size() >= 64) {
         conn->reply(ipcFail(QStringLiteral("Too many event subscribers")));
         return;
     }
-    const QString paneFilter = request.value(QStringLiteral("pane_id")).toString();
+    const QString paneFilter = request.value(QStringLiteral("pane_id")).toString().toLower();
     const QString typeFilter = request.value(QStringLiteral("type")).toString();
     if (!paneFilter.isEmpty() && !isUuid(paneFilter)) {
         conn->reply(ipcFail(QStringLiteral("Invalid arguments for command: events")));
@@ -1235,8 +1312,15 @@ void DaemonServer::handleEventsSubscribe(IpcConnection* conn, const QJsonObject&
 
     const bool restricted = conn->restricted();
     const DaemonSession* caller = restricted ? findSessionByPaneId(callerPane) : nullptr;
-    if (request.value(QStringLiteral("backlog")).toBool(false)) {
-        for (const DaemonSession* s : orderedSessions()) {
+    // hello and the backlog go out before any live event can interleave:
+    // everything here runs on one thread.
+    const QString now = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss.zzz'Z'"));
+    if (!conn->streamLine({{QStringLiteral("type"), QStringLiteral("hello")}, {QStringLiteral("at"), now}})) return;
+    if (request.value(QStringLiteral("backlog")).toBool(true)) {
+        auto sessions = orderedSessions();
+        std::sort(sessions.begin(), sessions.end(),
+                  [](const DaemonSession* a, const DaemonSession* b) { return a->paneId() < b->paneId(); });
+        for (const DaemonSession* s : sessions) {
             const QString pid = s->paneId();
             if (!paneFilter.isEmpty() && paneFilter != pid) continue;
             if (!typeFilter.isEmpty() && typeFilter != QLatin1String("agent_state")) continue;
@@ -1313,15 +1397,24 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     auto invalid = [&] { conn->reply(ipcFail(QStringLiteral("Invalid arguments for command: %1").arg(action))); };
     auto refuse = [&] { conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: %1").arg(action))); };
+    auto refuseReviewer = [&] {
+        conn->reply(ipcFail(QString::fromLatin1(taskboard::kQueueReviewerRefusal).arg(action)));
+    };
 
-    const bool restricted = conn->restricted();
-    const bool needsCaller = restricted || action.startsWith(QLatin1String("task_")) ||
-                             action.startsWith(QLatin1String("queue_")) ||
-                             action == QLatin1String("pane_message") || action == QLatin1String("wait_children") ||
-                             action == QLatin1String("pane_split") || action == QLatin1String("approval_resolve") ||
-                             action == QLatin1String("verify_run");
-    const QString callerPaneId = needsCaller ? callerPaneForConnection(conn) : QString();
+    // Confinement follows the caller, not the socket: a request from a
+    // sandboxed pane is restricted on either socket (a takeover, or a mount
+    // the person added, could hand it the real one), and so is everything
+    // this connection does after (conn->restricted(), as forwarded to the
+    // window too). One on the sandbox socket whose pane can't be found is
+    // refused outright.
+    const QString callerPaneId = callerPaneForConnection(conn);
     const DaemonSession* callerSession = !callerPaneId.isEmpty() ? findSessionByPaneId(callerPaneId) : nullptr;
+    if (callerSession && callerSession->isSandboxed()) conn->setRestricted(true);
+    const bool restricted = conn->restricted();
+    if (restricted && !callerSession) {
+        conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane Cortland can't find: %1").arg(action)));
+        return;
+    }
 
     if (restricted) {
         if (action == QLatin1String("focus_attention") || action == QLatin1String("approval_list") ||
@@ -1340,7 +1433,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("approval_list"),    QStringLiteral("agent_summary"),    QStringLiteral("pane_split"),
         QStringLiteral("pane_focus"),       QStringLiteral("pane_read"),        QStringLiteral("wait_output"),
         QStringLiteral("pane_message"),     QStringLiteral("wait_children"),    QStringLiteral("task_accept"),
-        QStringLiteral("task_close"),       QStringLiteral("verify_run"),
+        QStringLiteral("task_close"),       QStringLiteral("verify_run"),       QStringLiteral("task_send_back"),
     };
     if (kNamedTargetActions.contains(action) && req.value(QStringLiteral("pane_id")).isString() && !paneId.isEmpty()) {
         if (isUuid(paneId)) {
@@ -1382,7 +1475,9 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     // --- Direct daemon-handled actions (work with or without a window) ---
 
     if (action == QLatin1String("ping")) {
-        conn->reply(ipcOk());
+        // Its build id: cortland-ctl tells an older Cortland that needs a
+        // restart from an unknown command by it.
+        conn->reply(ipcOk({{QStringLiteral("build_id"), m_buildId}}));
         return;
     }
 
@@ -1512,7 +1607,12 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
-        const QString newName = r.value(QStringLiteral("name")).toString().trimmed();
+        QString newName;
+        if (const QString error = renameError(s, r.value(QStringLiteral("name")).toString(), &newName); !error.isEmpty()) {
+            conn->reply(ipcFail(error));
+            return;
+        }
+        releaseName(newName, {}, s->paneId());
         s->meta[QStringLiteral("name")] = newName;
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("pane_renamed")},
                         {QStringLiteral("sessionId"), s->id},
@@ -1532,9 +1632,17 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
-        const QByteArray bytes = text.toUtf8();
-        if (s->agent) s->agent->handleInput(bytes);
-        s->pty->write(bytes);
+        if (agentDrivesQueueReviewer(callerSession, s)) return refuseReviewer();
+        // pane_run types the text as a paste, as the window's does: Codex
+        // takes fast unbracketed keystrokes for a paste and turns the Enter
+        // after them into a newline instead of sending.
+        const QByteArray bytes = action == QLatin1String("pane_run")
+                                     ? headlessvt::encodePaste(text, s->pasteMode.enabled())
+                                     : text.toUtf8();
+        // Text typed into its box: agent mail never joins it (agentmail.h).
+        s->feedInputBox(bytes);
+        if (s->agent && !bytes.isEmpty()) s->agent->handleInput(bytes);
+        if (!bytes.isEmpty()) s->pty->write(bytes);
         if (action == QLatin1String("pane_send_text")) {
             conn->reply(ipcOk());
             return;
@@ -1543,6 +1651,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         const QString sid = s->id;
         QTimer::singleShot(150, this, [this, cptr, sid] {
             if (DaemonSession* target = m_sessions.value(sid, nullptr); target && !target->exited && target->pty) {
+                target->feedInputBox(QByteArrayLiteral("\r"));
                 if (target->agent) target->agent->handleInput(QByteArrayLiteral("\r"));
                 target->pty->write(QByteArrayLiteral("\r"));
             }
@@ -1561,13 +1670,17 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        if (agentDrivesQueueReviewer(callerSession, s)) return refuseReviewer();
         const QByteArray bytes = keyBytes(key);
         if (bytes.isEmpty()) {
             conn->reply(ipcFail(QStringLiteral("Unsupported key: %1").arg(key)));
             return;
         }
+        const bool hadDraft = s->inputBox.draft();
+        s->feedInputBox(bytes);
         if (s->agent) s->agent->handleInput(bytes);
         s->pty->write(bytes);
+        if (hadDraft && !s->inputBox.draft()) scheduleFlush(paneId, 0);  // its box cleared: held mail can go
         conn->reply(ipcOk());
         return;
     }
@@ -1629,6 +1742,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (s) {
             if (!logPath.isEmpty() && logPath.size() <= 4096) s->logPath = logPath;
             else if (action == QLatin1String("reset_telemetry")) s->logPath.clear();
+            // A queue worker's or reviewer's conversation, once its transcript says (docs/queue.md, "Resume").
+            if (!s->logPath.isEmpty() && isQueueLead(m_parentOf.value(paneId))) queueRecordConversation(paneId);
         }
         QJsonObject ev{{QStringLiteral("type"), QStringLiteral("telemetry")},
                        {QStringLiteral("pane_id"), paneId},
@@ -1807,7 +1922,14 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_stack_dismiss"), QStringLiteral("queue_stack_diff"), QStringLiteral("queue_stack_pr"),
         QStringLiteral("queue_decide"), QStringLiteral("queue_propose"), QStringLiteral("queue_proposal_add"),
         QStringLiteral("queue_proposal_change"), QStringLiteral("queue_proposal_discard"),
-        QStringLiteral("queue_ask_agent"), QStringLiteral("queue_draft"),
+        QStringLiteral("queue_ask_agent"), QStringLiteral("queue_draft"), QStringLiteral("queue_resume"),
+        QStringLiteral("queue_set_lead"), QStringLiteral("queue_lead_panes"), QStringLiteral("queue_recheck"),
+        QStringLiteral("queue_update_base"), QStringLiteral("queue_unready"), QStringLiteral("queue_unsent_clear"),
+        QStringLiteral("queue_merge_check"), QStringLiteral("queue_merge_output"), QStringLiteral("queue_audit"),
+        QStringLiteral("queue_item_diff"), QStringLiteral("queue_evidence_read"),
+        QStringLiteral("queue_fix_conflicts"),
+        QStringLiteral("queue_repair_pr"), QStringLiteral("queue_start_fix"), QStringLiteral("queue_rerun_ci"),
+        QStringLiteral("queue_update_branch"),
     };
     if (kQueueActions.contains(action)) {
         handleQueue(conn, action, req, callerPaneId, callerSession);
@@ -1863,7 +1985,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     // --- Window-owned actions (forwarded when attached, no_window otherwise) ---
 
     // The per-project checks run in the window that shows the pane (here for a
-    // session with none), for the caller's pane unless one is named.
+    // session with none, and a queue worker), for the caller's pane unless one is named.
     if (action == QLatin1String("verify_run")) {
         if (paneId.isEmpty()) paneId = callerPaneId;
         if (paneId.isEmpty()) {
@@ -1874,10 +1996,80 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         req[QStringLiteral("pane_id")] = paneId;
         DaemonSession* s = findSessionByPaneId(paneId);
         if (s && restricted && !mayDrive(conn, s, callerSession)) return refuse();
-        if (ownsChecks(s)) return runChecksFor(conn, s, req.value(QStringLiteral("wait")).toBool());
-        DaemonClient* targetWin = s ? windowForSession(s, false) : nullptr;
-        if (!targetWin) targetWin = activeWindowClient(false);
-        forwardToWindow(conn, req, callerPaneId, {}, targetWin);
+        if (!s) {
+            // The window that has it says what it is.
+            forwardToWindow(conn, req, callerPaneId, {}, activeWindowClient(false));
+            return;
+        }
+        // Once its repository's heavy-check permit is free (gatedChecks):
+        // joining checks already running in its worktree, as before.
+        const bool wait = req.value(QStringLiteral("wait")).toBool();
+        QPointer<IpcConnection> c(conn);
+        QString label = senderLabel(paneId);
+        // The queue item whose worker's pane this is, if any.
+        std::optional<queue::Item> workersItem;
+        GateCall call;
+        call.pane = paneId;
+        {
+            const taskboard::Worker* w = nullptr;
+            const taskboard::Task* t = taskOfWorkerConst(paneId, &w);
+            if (t && w && isQueueLead(t->leadPane)) {
+                label = w->role;
+                const QString queueRoot = queueRootOf(t->leadPane);
+                if (!t->queueItem.isEmpty()) workersItem = queue::loadItem(queue::queueDir(queueRoot), t->queueItem);
+                if (workersItem && workersItem->workerId != w->id) workersItem.reset();
+                // The worker itself waits for them: its time in line isn't running time.
+                if (workersItem && wait && callerPaneId == paneId) {
+                    call.waiterRoot = queueRoot;
+                    call.waiterItem = workersItem->id;
+                    call.waiterTask = workersItem->task;
+                    call.waiterId = w->id;
+                }
+            }
+        }
+        // Without --wait the run was asked for, whoever stays to hear about it.
+        if (wait) call.alive = [c] { return c && !c->closed() && !c->peerGone(); };
+        call.done = [c, wait](const QJsonObject& resp, qint64 waitedMs) {
+            if (!wait || !c || c->closed()) return;
+            QJsonObject out = resp;
+            if (out.value(QStringLiteral("ok")).toBool()) {
+                QJsonObject result = out.value(QStringLiteral("result")).toObject();
+                result[QStringLiteral("checks_wait_ms")] = waitedMs;
+                out[QStringLiteral("result")] = result;
+            }
+            c->reply(out);
+        };
+        auto full = [this, call, label, c, wait, paneId](const QString&) {
+            gatedChecks(call, label, true, [this, c, wait, paneId](bool granted, const QString& reason) {
+                if (wait || !c || c->closed()) return;
+                if (!granted) {
+                    // Answered now: they start when their turn comes.
+                    c->reply({{QStringLiteral("ok"), true},
+                              {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("waiting")},
+                                                                     {QStringLiteral("reason"), reason}}}});
+                    return;
+                }
+                // Started (or starting) now. Run here: answered as before, from
+                // the run. In a window: the run the permit waits on is the one
+                // asked of it, so it's said here that it runs (one request there).
+                const DaemonSession* now = findSessionByPaneId(paneId);
+                if (now && ownsChecks(now)) return runChecksFor(c, now, false);
+                QJsonObject result{{QStringLiteral("status"), QStringLiteral("running")}};
+                if (now && !now->repoRoot().isEmpty()) result[QStringLiteral("root")] = now->repoRoot();
+                c->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), result}});
+            });
+        };
+        // A queue item's own worker, not asking for every check: narrowed as
+        // its report's checks would be.
+        if (workersItem && !req.value(QStringLiteral("full")).toBool())
+            return narrowOr(call, workersItem->baseCommit, workersItem->worktree,
+                            [c, wait, where = workersItem->worktree](const QString&) {
+                if (wait || !c || c->closed()) return;
+                c->reply({{QStringLiteral("ok"), true},
+                          {QStringLiteral("result"), QJsonObject{{QStringLiteral("status"), QStringLiteral("running")},
+                                                                 {QStringLiteral("root"), where}}}});
+            }, full);
+        full({});
         return;
     }
 

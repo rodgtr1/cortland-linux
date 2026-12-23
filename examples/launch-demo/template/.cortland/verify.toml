@@ -1,0 +1,11 @@
+# The checks Cortland runs after each agent turn that changes files.
+commands = [
+  { name = "times", run = "python3 -m unittest discover -s tests -p 'test_times*.py'" },
+  { name = "page", run = "python3 -m unittest discover -s tests -p 'test_page*.py'" },
+]
+timeout_seconds = 30
+
+# Lets Cortland start the site for screenshots and Try it.
+[proof]
+serve = "python3 app.py"
+url = "http://127.0.0.1:8765"

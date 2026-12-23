@@ -203,12 +203,17 @@ capacity, earlier scrollback and terminal mode transitions are not replayed.
   and daemon-backed or headless sessions running, quitting says what is running
   and offers **Quit and keep sessions** or **Quit and end sessions** (which
   sends `KillAll`, so headless workers and other windows' sessions end too);
-  `keep_running_on_quit` picks the default button, and what happens unasked. By default
+  `keep_running_on_quit` picks the default button, and what happens unasked.
+  With unsaved edits it also offers **Save**, the default then, which saves them
+  and asks again about the sessions alone. By default
   (`keep_running_on_quit = true`), closing the window kills idle bare shells at
   their prompt while leaving busy panes (anything running in the foreground, or
   a command pane started with `argv`/`command`) alive in `cortlandd`. With
   `keep_running_on_quit = false`, quitting kills all sessions. **End All
-  Sessions** in the command palette sends `KillAll` to `cortlandd`.
+  Sessions** in the command palette counts the running sessions, asks, then
+  sends `KillAll` to `cortlandd` and closes the panes whose sessions it ended,
+  worker and restored panes included. Editors stay, as do panes that had
+  already exited.
 - **Reopening unattached sessions on launch (never auto-kill):** On every
   launch, regardless of `restore_session`, Cortland first probes `cortlandd`
   (upgrading a stale v2+ daemon via `--takeover`, or surfacing the legacy v1
@@ -291,7 +296,7 @@ from the daemon.
 | `new_tab`, `pane_split`, `pane_focus`, `focus_attention`, `show_diff` (open file: empty `old` & `new`), `agent_ready`/`busy`/`done`/`idle` (legacy tab badge) | Window (forwarded via `ForwardRequest`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `pane_read`, `wait_output`, non-hook text heuristics & `gated` screen polling | Window (VT grid lives in `TerminalView`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `task_*`, `pane_message`, `wait_children`, `worktree_*`, `extension_*` | Window in Step 2a (forwarded); tasks/mail/worktrees move to `cortlandd` in Step 2b | Replies `"No window attached"` in Step 2a |
-| `TurnCoordinator` and checks (`VerifyModel`, `verify_run`) | Window for its panes; `cortlandd` for sessions with no pane | Run for headless workers ([below](#checks-for-headless-workers)) |
+| `TurnCoordinator` and checks (`VerifyModel`, `verify_run`) | Window for its panes; `cortlandd` for sessions with no pane and queue workers | Run for headless workers and queue workers ([below](#checks-for-headless-workers)) |
 | Risky change alarm (`RiskAlarm`) | Scanning: as for checks. Warnings and the ignore list: `cortlandd` | Headless turns are scanned; every session's warnings are kept ([below](#risky-change-alarm)) |
 | `ChangesModel`, `EditorDocument`, `FileTreeModel`, `GitPanelModel`, `Notifier`, `SessionRecallModel`, `PaneLayout` | Window | Window-local UI state; `Notifier` reacts to daemon `StateEvent` pushes |
 
@@ -300,18 +305,26 @@ from the daemon.
 - **Ownership:** `cortlandd` accepts `--control-socket <path>` (default:
   `$CORTLAND_SOCKET_PATH` if set, else `~/.config/cortland/cortland.sock`; pass
   `--no-control-socket` to disable in isolated PTY-only tests). When enabled,
-  `cortlandd` binds both `<control-socket>` and its restricted sibling
-  `cortland-sandbox.sock` in the same directory (`0700` dir, `0600` socket,
-  `SO_PEERCRED` uid check).
+  `cortlandd` binds both `<control-socket>` and its restricted counterpart
+  in a folder of its own beside it (`cortland-sandbox/cortland.sock`; `0700`
+  dirs, `0600` sockets, `SO_PEERCRED` uid check).
 - **Auto-start from the GUI:** When the GUI auto-starts `cortlandd`, it passes
   `--socket <daemonSock> --control-socket <controlSock>` (and `--config
   <configPath>` when `CORTLAND_CONFIG_FILE` is set).
-- **Sandbox isolation (unchanged):** Sandboxed panes still get
-  `cortland-sandbox.sock` bind-mounted at `CORTLAND_SOCKET_PATH` and
-  `cortlandd.sock` masked with `--ro-bind /dev/null <daemonSocketPath>`, with
-  `CORTLAND_DAEMON_SOCKET` / `CORTLAND_DAEMON_BIN` unset. `cortlandd` enforces
-  the same `SO_PEERCRED` → `/proc/<pid>/stat` caller lookup and
-  `Sandbox::mayDrive` / `maySee` checks on restricted connections.
+- **Sandbox isolation:** Sandboxed panes get the restricted socket's folder
+  (`cortland-sandbox/`) mounted read-only, with `CORTLAND_SOCKET_PATH` a link
+  into it, never `~/.config/cortland` itself: a takeover binds both sockets
+  again, and a mount of the real socket's folder would then uncover the real
+  one. Of `~/.config/cortland` only `shell-integration/`, `shims/` and
+  `approval-mode-sandbox` are mounted, read-only. `cortlandd.sock` is masked
+  with `--ro-bind /dev/null <daemonSocketPath>`, with `CORTLAND_DAEMON_SOCKET`
+  / `CORTLAND_DAEMON_BIN` unset. `cortlandd` finds the calling pane on every
+  request (`SO_PEERCRED` → `/proc/<pid>/stat`) and treats one from a
+  sandboxed pane as restricted on either socket (`Sandbox::mayDrive` /
+  `maySee`); a request on the sandbox socket whose pane it can't find is
+  refused. An agent's pane can't type into or message a queue reviewer's pane
+  (`pane_run`, `pane_send_text`, `pane_send_key`, `pane_message`), its
+  worker's included.
 - **Single-instance relaunch (`singleinstance::forwardNewTab`):** When a user
   closes the window while `cortlandd` stays alive, `cortland.sock` is still
   listening. A subsequent `cortland` launch sends `{"action":"new_tab","raise":true}`:
@@ -358,17 +371,17 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
 
 | Type | Code | Direction | Payload |
 |---|---|---|---|
-| `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?, headlessChecks?}` |
+| `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?, headlessChecks?, queueChecks?}` |
 | `WindowAttachAck` | `0x21` | S → W | UTF-8 JSON: `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}` |
-| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released"\|"risk_warnings"\|"risk_ignores"\|"risk_answer"\|"turn_released"\|"proof", ...}`. `proof` (`paneId`, `proof`) carries what a pane that is not a task's worker sent with `task_proof` (a worker's is on the worker, in `tasks`); an empty `proof` clears it when that pane's next turn starts. The WindowAttachAck snapshot has `proofs` (`{paneId: proof}`). A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
-| `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"approval_resolve"\|"session_auto_approve"\|"config_reload"\|"verify_answered"\|"risk_warnings"\|"risk_ignore"\|"risk_unignore"\|"risk_ignores"\|"risk_ignores_changed"\|"risk_recheck", ...}` |
+| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released"\|"risk_warnings"\|"risk_ignores"\|"risk_answer"\|"turn_released"\|"proof"\|"kept_proofs", ...}`. `proof` (`paneId`, `proof`) carries what a pane that is not a task's worker sent with `task_proof` (a worker's is on the worker, in `tasks`); an empty `proof` clears it when that pane's next turn starts. The WindowAttachAck snapshot has `proofs` (`{paneId: proof}`). `kept_proofs` (`kept`: the whole list) carries the finished proof of panes that have closed, until the person dismisses it (protocol.md, "Kept proof"); the snapshot has it as `keptProofs`, and a cortlandd that keeps it lists the capability `kept_proofs`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
+| `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"ipc_event"\|"approval_resolve"\|"session_auto_approve"\|"config_reload"\|"verify_answered"\|"risk_warnings"\|"risk_ignore"\|"risk_unignore"\|"risk_ignores"\|"risk_ignores_changed"\|"risk_recheck", ...}`. `command_finished` (`sessionId`): a shell command finished in the pane showing the session, so `cortlandd` forgets the agent log reported there (`logPath`); its agent status doesn't change. A window never sends it for output `cortlandd` replays. `ipc_event` (`event`): sent at the same moment, a whole `command` event (protocol.md §4.3) for `cortlandd` to pass to its `events` subscribers under their filters and sandbox rules. It takes only `type: "command"`, only for a pane the window shows, and only from the window that has shown the session longest, so one command is one event when several windows show it. |
 | `ForwardRequest` | `0x24` | S → W | UTF-8 JSON: `{reqId, restricted, peerPid, callerPane?, request: <IPC JSON object>}` |
 | `ForwardResponse` | `0x25` | W → S | UTF-8 JSON: `{reqId, response: <IPC JSON object>}` |
 
 ## Checks for Headless Workers
 
 `cortlandd` runs the project's checks (README, "Checks") for a session that no
-window has as a pane, using the window's own `VerifyModel` and
+window has as a pane, and for a queue worker in a tab or not, using the window's own `VerifyModel` and
 `TurnCoordinator` (`tools/daemon/daemonchecks.cpp`).
 
 - **One owner.** A session started with no pane belongs to `cortlandd`, window
@@ -379,6 +392,21 @@ window has as a pane, using the window's own `VerifyModel` and
   doesn't send `headlessChecks: true` in `WindowAttach` is older and checks
   what it shows, so `cortlandd` stands back while such a window has the
   session attached.
+- **Queue workers.** A live session that is the worker of a task with a queue
+  item is `cortlandd`'s too, in a tab, with that tab closed, or with no window
+  open. A window whose `capabilities` include `queue_checks` neither snapshots
+  nor checks it, and shows `cortlandd`'s result on its row. Keep as tab hands
+  nothing over, and closing the window neither stops nor restarts a run. A
+  window that doesn't send `queueChecks: true` is older and checks the tabs it
+  shows: `cortlandd` stands back, and takes over when that window goes, with
+  the turn under way and any run the queue had asked that window for. Once the
+  worker's program has ended, a window runs its checks, as for any other pane.
+  The window isn't sent each check's output: its Changes panel shows only the
+  runs the person starts there.
+- **One run per checkout, across processes.** A run holds a lock on
+  `$XDG_STATE_HOME/cortland/check-locks/<hash of the root>`; checks run from the
+  Changes panel wait for `cortlandd`'s in that checkout, and the other way
+  round. A proof's commands share the lock among themselves.
 - **When.** After a turn that changed files; a task's worker's wait until it
   reports, and again after feedback from its lead.
 - **Sharing a checkout.** One run per root. Every worker whose reported turn it
@@ -387,12 +415,16 @@ window has as a pane, using the window's own `VerifyModel` and
   counts as that turn's run.
 - **Sending back.** `[verify] headless_auto_send` (default true; `verify.toml`
   beats `config.toml`) types a failure into the worker as mail, at most
-  `max_auto_rounds` times in a row. `auto_send` is for panes only.
+  `max_auto_rounds` times in a row. `auto_send` is for panes, a queue worker
+  in a tab among them, also after its window closed or `cortlandd` was
+  upgraded: what the queue sends back is its own.
 - **Trust.** As in a window: a fetched `verify.toml` runs only with a saved
   "Always allow". Until then the state is `approval`. A window that saves an
   answer sends `WindowUpdate` `{kind: "verify_answered"}`; `cortlandd` reads
   the trust file again and runs what waited, or after "Don't run" drops it.
-  The message itself grants nothing. A remote window can't answer for a file on the remote host.
+  The message itself grants nothing. For a queue worker in a tab, the window
+  opens the question by itself, without "Allow once", at most once for each of
+  its turns. A remote window can't answer for a file on the remote host.
 - **Sandbox.** A sandboxed worker's checks run in its sandbox or not at all.
 - **Result.** `StateEvent` `{kind: "headless_checks", sessionId, paneId,
   checks}` on each change, and `checks` in the snapshot's session entries:
@@ -401,11 +433,11 @@ window has as a pane, using the window's own `VerifyModel` and
   more is sent), `approval`, `error` (`reason` says why they can't run) or
   `stopped` (the worker ended first). `tries` counts the runs after turns
   since they last passed. The task's log gets the outcome.
-- **Keep as tab.** `StateEvent` `{kind: "checks_released", sessionId, paneId,
+- **Keep as tab**, for a worker that isn't the queue's: `StateEvent` `{kind: "checks_released", sessionId, paneId,
   checks}` goes to the attaching window with the counts so far and, if a run
   was due, `due: true` and its `root`; the window runs it once the pane has
   attached, unless a newer turn's checks got there first.
-- **`verify_run`** for such a session is answered by `cortlandd`.
+- **`verify_run`** for a session whose checks are `cortlandd`'s is answered by `cortlandd`.
 - **Lifetime.** Checks run off the event loop in their own process groups,
   killed when the session or daemon ends. The daemon doesn't idle-exit while
   one runs.
@@ -523,7 +555,7 @@ itself. Older windows ignore the new `StateEvent`s.
      `WindowAttach` / PTY clients on `cortlandd.sock`, the idle timer runs and
      `cortlandd` exits cleanly when it expires (draining any parked approvals
      if shutting down via signal, closing control-socket followers, and
-     unlinking `cortland.sock` / `cortland-sandbox.sock`).
+     unlinking `cortland.sock` / `cortland-sandbox/cortland.sock`).
 
 ## Fallback When `cortlandd` Is Unavailable or Legacy
 
@@ -604,8 +636,8 @@ headless worker spawning, and replay-backed `pane_read` / `wait_output` into
 
 | Component / Command | Owner in Step 2b | Behavior with No Window Attached |
 |---|---|---|
-| `task_new`, `task_spawn`, `task_ask`, `task_report`, `task_proof`, `task_note`, `task_status`, `task_accept`, `task_close`, `task_done` | `cortlandd` | Full lifecycle works headlessly; task `.md` files in `.cortland/tasks/` keep the same format |
-| `pane_message`, `wait_children`, worker exit reports (`onSessionExited`) | `cortlandd` | Envelopes delivered to PTY via per-pane outbox; `wait_children` wakes on message/question/report/exit |
+| `task_new`, `task_spawn`, `task_ask`, `task_report`, `task_proof`, `task_proof_again`, `task_note`, `task_status`, `task_accept`, `task_close`, `task_done` | `cortlandd` | Full lifecycle works headlessly; task `.md` files in `.cortland/tasks/` keep the same format |
+| `pane_message`, `wait_children`, worker exit reports (`onSessionExited`) | `cortlandd` | Each reaches the lead once: in a live `wait_children`'s reply, else as an envelope typed via the per-pane outbox (the lead's next wait takes one not typed yet) |
 | `worktree_list`, `worktree_remove`, `worktree_prune` | `cortlandd` (background thread) | Runs git off the daemon event loop; enforces sandbox `gitConfigProtected` and confinement rules |
 | `pane_split` (headless fallback) & `task_spawn` | `cortlandd` (forwards visual split when window attached) | Spawns a daemon session directly with no tab yet; when a window attaches it reopens as a tab |
 | `pane_read`, `wait_output` | `cortlandd` (forwards attached panes when window attached) | Served from daemon's replay buffer + on-demand `libghostty-vt` rendering and live `StreamScanner` transcript matching |
@@ -708,16 +740,58 @@ frames (`kProtocolVersion` remains `2`):
   `repoRoot` and `sandboxGitConfigProtected` so daemon-side `task_new` and
   sandboxed `worktree_*` have exact repository metadata for window-spawned
   panes.
-- **Outbox delivery:** `cortlandd` maintains the per-pane mail outbox, pausing
-  briefly when `handleInput` saw recent user keystrokes, and writes envelopes +
-  150 ms `\r` directly to the target session's PTY. Mail is typed into the
-  pane, so it goes only to a pane the agent detector says runs an agent (a
-  running program in any state but `idle`): never into a shell prompt or a
-  program such as `python` or `psql`, which would run it line by line.
-  Otherwise it stays queued (and survives `--takeover`) and goes when the
-  detector next sees an agent there; `pane_message`, `task_ask` and
-  `task_report` answer `{queued: true, note}` so the sender knows. Mail for a
-  pane that closes is dropped.
+- **Outbox delivery:** `cortlandd` maintains the per-pane mail outbox. Mail is
+  typed into the agent's own input box, which is the person's too, so one
+  message at a time goes through three checked steps (`flushOutbox`):
+  1. **Typed** only when the pane runs an agent (never a shell prompt or a
+     program such as `python` or `psql`, which would run it line by line),
+     that agent is at its prompt (`done`, or `ready` from a hook with no
+     permission prompt or menu on screen: typed text would answer one), no
+     one typed there in the last 1.5 s, and its input box holds nothing
+     unsent. The last is `DaemonSession::inputBox` (`agentmail::InputBox`),
+     told from the keys `handleInput` and `pane_send_text`/`pane_run`/
+     `pane_send_key` pass on; Cortland never reads the box itself. Text leaves
+     a draft. Enter clears it, and so do Ctrl-C (unless the agent is working,
+     when it stops the turn and leaves the box), Ctrl-U on a single line, and
+     deleting as many characters as were typed. Keys whose effect isn't
+     certain (a cursor move, a completion, a word deleted, Escape) leave it a
+     draft, so it can stand over a box that looks empty. Keys pressed at a
+     permission prompt or menu are the prompt's, and what the window's
+     terminal sends by itself (focus and mouse reports, replies to queries)
+     is neither text nor typing. Both key encodings count (legacy, and the
+     kitty protocol's `CSI … u`). Whether there's a draft is kept across
+     `--takeover`. Cortland's own paste sets it too, until the agent takes
+     the message.
+     The envelope goes as one write, inside bracketed paste when the agent
+     turned it on, so none of its newlines submits early. While the agent
+     works it waits: it goes when the turn ends.
+  2. **Enter** only once the pane has printed since the paste and gone quiet
+     (120 ms), within 3 s, and only if nothing changed meanwhile: the same
+     session, the same agent state, no keys typed, and (a lead's question)
+     still the lead's. Otherwise no Enter.
+  3. **Confirmed** when the agent starts its turn (`working`, from its
+     `UserPromptSubmit` hook or the detector) within 5 s of Enter, before
+     anyone types there.
+  Nothing is retried. A paste never pressed or an Enter never confirmed may
+  sit in the box, so the pane goes on holding a draft (no more mail goes
+  until someone presses Enter or Ctrl-C there, or says it's empty from the
+  Queue; a key pressed there meanwhile already settled it). The agent starting
+  a turn later doesn't settle it: something else may have started that turn.
+  Mail tied to a queue item (a lead's question, an answer,
+  feedback, a proposal's notice) marks the item `unsent` with the pane and
+  why: a Needs you card in Queue, with Go to pane. Mail never typed that waits
+  20 s on the person marks it too, as `held` rather than `unconfirmed`
+  (`unsent_stage`); that note goes by itself once the mail waits only on the
+  agent, or is typed. `queue_unsent_clear` says the box is empty: refused when
+  text may have come in since the person looked (`look`, `seen`), saved before
+  any mail goes, and never applied to a message being typed. A question that can't go
+  (waiting 20 s on the person's draft, typing or prompt, or unconfirmed)
+  falls back to the person at once, so its lead never answers a stale copy;
+  one settled while it waits is never typed. Mail waiting on the agent
+  stays queued (and survives `--takeover`; one already typed when
+  `cortlandd` restarts counts as unconfirmed and is never entered).
+  `pane_message`, `task_ask` and `task_report` answer `{queued: true, note}`
+  while no agent runs there. Mail for a pane that closes is dropped.
 - **Task file writes:** a log entry (`task_note`, messages, questions,
   reports, exits, acceptances) marks the task dirty, and every dirty task file
   is written once, 250 ms after the first entry of a burst, instead of being
@@ -742,7 +816,9 @@ frames (`kProtocolVersion` remains `2`):
   `initialParentOf`, those are adopted when the daemon has none.)
 - **Between Step-2b+ daemons:**
   - Adds optional `HandoffState` frame (`0x18`, Old → New, sent right before
-    `HandoffEnd`) carrying `{tasks, parentOf, childEvents, outbox, windowEnv}`.
+    `HandoffEnd`) carrying `{tasks, parentOf, childEvents, outbox, windowEnv}`,
+    and `proofSenders`: who sent each recent proof and its sandbox, for
+    `task_proof_again`.
   - `HandoffSession` adds optional `totalOutputBytes` so `pane_read` `since`
     cursors survive takeover.
   - **In-flight waiters:** Control-socket connections (`wait_children`,
@@ -812,10 +888,9 @@ local Cortland window (`RemoteTransport`) and a remote stdio bridge
    30 s idle timeout.
 4. **Zero local listening sockets:** the client uses anonymous `socketpair()`
    fds internally, so local sandboxed panes have nothing to reach.
-5. **Ready for a future paid relay (`monetization.md`):** a future Cortland
-   Remote relay (or Tailscale-free E2E-encrypted transport) simply provides the
-   same bidirectional byte stream to `RemoteTransport` (via a helper command or
-   in-process E2E-encrypted stream) without changing `cortlandd`, `DaemonPty`,
+5. **Open to other transports:** anything that provides the same bidirectional
+   byte stream to `RemoteTransport` (via a helper command or an in-process
+   encrypted stream) works without changing `cortlandd`, `DaemonPty`,
    `DaemonControlClient`, or the wire protocol.
 
 ### Stdio Mux Framing (`cortlandd --bridge`)
@@ -1056,7 +1131,7 @@ Remote panes are spawned on the remote host using `Spawn` with
 - **Step 3b (follow-up):**
   - Remote filesystem/git RPCs for File Tree, Search, Git Panel, Changes/Diffs,
     and built-in Editor.
-  - E2E-encrypted relay transport (for Cortland Remote).
+  - Other transports, such as an end-to-end encrypted one.
 - **Step 3c (below):**
   - Visible, consent-gated remote install, update (with remote-side takeover),
     and one-step uninstall of a self-contained `cortlandd` tarball.
@@ -1271,13 +1346,15 @@ build ID, and `dist/` file ownership as the invoking user via `--user
 - **Base image & glibc baseline:** `ubuntu:22.04` (**glibc 2.35**), which runs
   on Ubuntu 22.04 / 24.04 / 26.04, Debian 12+ (glibc 2.36), Fedora 36+, and
   Arch Linux.
-- **Qt 6 Core without ICU:** built from Qt 6 `qtbase` source inside a cached
-  Docker layer (`cortland-qt6core-noicu:<arch>`) with `-no-icu`, `-no-gui`,
-  `-no-widgets`, `-no-sql`, `-no-network`, `-no-dbus`, `-no-opengl`,
-  `-no-openssl`, `-release`, and `-static` (or shared `libQt6Core.so.6` +
-  `libQt6Concurrent.so.6` with `$ORIGIN/lib` RPATH—preferring static Qt if
-  size is smaller and build is clean, else shared + `$ORIGIN/lib`). The Qt
-  builder layer is cached in Docker so rebuilding `cortlandd` takes seconds.
+- **Qt 6 Core, Concurrent and Network without ICU:** built statically from
+  Qt 6 `qtbase` source inside a cached Docker layer
+  (`packaging/Dockerfile.cortlandd-builder`) with ICU, GUI, widgets, SQL,
+  D-Bus, XML and OpenGL off. Network is on because `cortlandd` waits for a
+  proof site's URL with `QNetworkAccessManager`; its TLS backend loads OpenSSL
+  at run time (not linked), and GSSAPI, brotli and libproxy are off, so no
+  Qt, ICU or OpenSSL library is needed at run time (`bin/package-cortlandd`
+  checks `ldd`). The Qt builder layer is cached in Docker so rebuilding
+  `cortlandd` takes seconds.
 - **Size budget:** ~5 MB gzipped download, ~12 MB unpacked on disk (avoiding
   ICU's ~39 MB of locale tables).
 - **Outputs:**
@@ -1431,7 +1508,8 @@ All additions are **additive on protocol v2** (`kProtocolVersion` stays `2`):
   `src/filetreemodel.cpp`, `src/turnsnapshots.cpp`): `rev-parse`, `rev-list`,
   `status`, `diff`, `ls-files`, `symbolic-ref`, `for-each-ref`, `add`, `reset`,
   `rm`, `clean`, `checkout`, `commit`, `push`, `pull`, `fetch`, `worktree`,
-  `merge`, and `update-index`. The internal `-c core.fsmonitor=false` form is
+  `merge`, and `update-index`. The one `config` command allowed is the exact
+  read-only query Pull makes (`git::pullConfigArgs`). The internal `-c core.fsmonitor=false` form is
   permitted; arbitrary `-c`, `--exec-path`, `--git-dir`, `--work-tree`,
   `--upload-pack`, and unknown subcommands are rejected with an error.
 - **Notifications (`FsWatch` / `FsEvent`):** Replaces local
@@ -1559,7 +1637,7 @@ shell rc files on the remote host).
 ### 1. Remote Package (`bin/package-cortlandd` & `Dockerfile.cortlandd-builder`)
 
 - `bin/package-cortlandd` builds all four pure-Qt-Core helpers alongside
-  `cortlandd` using the same cached static ICU-free Qt 6 Core builder image
+  `cortlandd` using the same cached static ICU-free Qt 6 builder image
   (`packaging/Dockerfile.cortlandd-builder`):
   - `cortland-agent-status`
   - `cortland-ctl`
@@ -1593,7 +1671,7 @@ shell rc files on the remote host).
     the exact `hooks` object produced by `agenthooks::addClaudeHooks`
     (`UserPromptSubmit`, `Stop`, `PreToolUse` status + `Edit|Write` `edit-gate`
     with 600 s timeout, `PermissionRequest`, `Notification`, `PostToolUse`,
-    `PostToolUseFailure`, `SessionEnd`, plus `SessionStart`/`Stop` telemetry).
+    `PostToolUseFailure`, `SessionEnd`, `StopFailure`, plus `SessionStart`/`Stop` telemetry).
     The remote `claude` shim injects `--settings <claude-settings.json>` (which
     Claude Code merges on top of user/project/local settings) unless:
     - `$HOME/.claude/settings.json` already references `cortland-agent-status`

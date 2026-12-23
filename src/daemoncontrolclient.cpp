@@ -193,6 +193,8 @@ struct ControlAttachResult {
     QString error;
 };
 
+std::atomic<bool> g_checksAllForTesting{false};
+
 ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, const QString& controlSocketPath,
                                                bool sessionAutoApprove, const QStringList& windowEnv,
                                                const QJsonObject& initialTasks, const QString& windowToken,
@@ -252,10 +254,14 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
 
     // 2. WindowAttach with bounded timeout.
     QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove},
-                    // Leaves a headless session's checks to cortlandd, even while showing it.
-                    {QStringLiteral("headlessChecks"), true},
                     // Runs its panes' proof commands where their checks run (proof_run).
                     {QStringLiteral("proofRuns"), true}};
+    if (!g_checksAllForTesting) {
+        // Leaves a headless session's checks to cortlandd, even while showing
+        // it, and a queue worker's in a tab too.
+        req[QStringLiteral("headlessChecks")] = true;
+        req[QStringLiteral("queueChecks")] = true;
+    }
     if (remote) {
         req[QStringLiteral("remote")] = true;
         if (!approvalMode.isEmpty()) req[QStringLiteral("approvalMode")] = approvalMode;
@@ -1082,3 +1088,5 @@ void DaemonControlClient::attemptReconnect() {
                                           remote ? 2000 : 500, cancel.get());
     }));
 }
+
+void DaemonControlClient::setChecksAllForTesting(bool on) { g_checksAllForTesting = on; }

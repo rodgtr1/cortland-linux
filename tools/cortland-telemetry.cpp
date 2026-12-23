@@ -12,6 +12,7 @@
 //
 // A hook must never disrupt the agent: every failure exits 0 silently.
 
+#include "agentancestry.h"
 #include "ipcclient.h"
 #include "telemetrycore.h"
 
@@ -77,6 +78,8 @@ int main(int argc, char** argv) {
 
     const auto payload = hookPayload();
     if (!payload) return 0;
+    // The pane's usage is its outermost agent's, not that of one it runs.
+    if (agentancestry::isNested(getppid(), pane.toUtf8())) return 0;
     // agy names the event in camelCase, as it does every payload key.
     const QJsonValue event = payload->contains("hook_event_name") ? payload->value("hook_event_name")
                                                                   : payload->value("hookEventName");

@@ -114,16 +114,21 @@ public:
 
     // Probes the daemon at `socketPathOverride` (or default socketPath()) without
     // starting or modifying it. For a legacy v1 daemon, performs a read-only v1
-    // List to populate legacySessionCount.
-    static DaemonProbeResult probeDaemon(const QString& socketPathOverride = {});
+    // List to populate legacySessionCount. `quiet` (cortland doctor) skips
+    // that List and the log line, so the probe is only a connect and a Hello.
+    static DaemonProbeResult probeDaemon(const QString& socketPathOverride = {}, bool quiet = false);
     // Launches `cortlandd --socket <path> --takeover` and waits for the new
     // daemon to finish taking over on the socket.
     static bool takeoverDaemon(const QString& socketPathOverride = {}, QString* error = nullptr);
     static void resetTakeoverStateForTest();
 
-    // Sends KillAll to cortlandd (used by "Stop All Sessions" and quit when
-    // keep_running_on_quit is false). Returns true if the daemon answered OK
-    // or was not running.
+    // Sends KillAll to cortlandd and says how far it got: Unreachable stopped
+    // nothing; Unconfirmed was sent but not answered, so it may have.
+    enum class KillAllResult { Ended, Unreachable, Unconfirmed };
+    static KillAllResult endAllSessions(const QString& socketPathOverride = {}, QString* error = nullptr,
+                                        bool* notRunning = nullptr);
+    // endAllSessions for quitting: true if the daemon answered OK or was not
+    // running.
     static bool killAllSessions(const QString& socketPathOverride = {}, QString* error = nullptr);
     // Sends Kill for a specific sessionId without attaching to it.
     static bool killSession(const QString& sessionId, const QString& socketPathOverride = {}, QString* error = nullptr);

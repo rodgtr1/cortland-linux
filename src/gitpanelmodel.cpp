@@ -1,6 +1,5 @@
 #include "gitpanelmodel.h"
 #include "workspacebackend.h"
-#include "worktrees.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -243,8 +242,28 @@ void GitPanelModel::onPromptReturned(const QString& directory) {
     resolveDirectory(m_directory, /*bypassCache=*/true);
 }
 
-void GitPanelModel::rootResolved(const QString& directory, const QString& root) {
+QString GitPanelModel::sandboxWorkspaceHolding(const QString& root) const {
+    return worktree::sandboxWorkspaceHolding(root, m_sandboxRoots ? m_sandboxRoots() : worktree::SandboxRoots());
+}
+
+void GitPanelModel::rootResolved(const QString& directory, const QString& resolved) {
     Q_UNUSED(directory);
+    QString root = resolved;
+    QString refusal;
+    if (const QString workspace = sandboxWorkspaceHolding(root); !workspace.isEmpty()) {
+        refusal = QFileInfo(root).canonicalFilePath() == workspace
+                      ? tr("%1 isn't shown: a sandboxed pane can write its git settings, which could run programs "
+                           "outside the sandbox.")
+                            .arg(root)
+                      : tr("%1 isn't shown: it's a repository inside %2, which a sandboxed pane can write, so its git "
+                           "settings could run programs outside the sandbox.")
+                            .arg(root, workspace);
+        root.clear();
+    }
+    if (refusal != m_refusal) {
+        m_refusal = refusal;
+        if (root == m_root) emit changed();
+    }
     if (root == m_root) return;
     m_root = root;
     ++m_generation;  // a refresh of the old repository is dropped when it lands
@@ -292,6 +311,8 @@ void GitPanelModel::watcherFired() {
 
 void GitPanelModel::requestRefresh() {
     if (m_root.isEmpty()) return;
+    // A sandboxed pane started in a workspace holding it since it was picked.
+    if (!sandboxWorkspaceHolding(m_root).isEmpty()) return rootResolved(m_directory, m_root);
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
         m_watcher.stop();
         m_fallback.stop();
@@ -375,6 +396,7 @@ const git::StatusEntry* GitPanelModel::entry(const QString& path) const {
 void GitPanelModel::runMutation(const QString& root, const QString& title, std::function<git::VoidResult()> work,
                                 std::function<void()> onSuccess) {
     if (root.isEmpty()) return;
+    if (!sandboxWorkspaceHolding(root).isEmpty()) return;  // a menu opened before a sandbox started there
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && !b->isConnected()) {
         emit operationFinished(title, false, b->disconnectedMessage(title.toLower()), root);
         return;
@@ -463,6 +485,7 @@ void GitPanelModel::runUserOperation(const QString& name, const QString& title,
                                      std::function<git::Result<QString>()> work, std::function<void()> onSuccess) {
     if (m_root.isEmpty() || !operation().isEmpty()) return;
     const QString root = m_root;
+    if (!sandboxWorkspaceHolding(root).isEmpty()) return rootResolved(m_directory, root);
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && !b->isConnected()) {
         emit operationFinished(title, false, b->disconnectedMessage(title.toLower()), root);
         return;

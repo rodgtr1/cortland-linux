@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Downloads, verifies, and builds RapidCheck into third_party/rapidcheck. Only
+# the queue tests use it (property_ tests); nothing that ships links it.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TP="$ROOT/third_party"
+DL="${CORTLAND_DOWNLOAD_DIR:-$TP/download}"
+OUT="$TP/rapidcheck"
+
+# The revision, and the sha256 of GitHub's archive of it.
+REV=2c3c4365aca21ef4e612768fdc95b1ce8b39a651
+SUM=d7c87d2a728b9cd7adec09aed44f34938cd1b0928b373f9b490c5b2f6d5ab9dc
+
+mkdir -p "$DL"
+rm -rf "$OUT"
+mkdir -p "$OUT/src" "$OUT/obj"
+archive="$DL/rapidcheck-$REV.tar.gz"
+if [ ! -f "$archive" ]; then
+  curl -fsSL -o "$archive.tmp" "https://github.com/emil-e/rapidcheck/archive/$REV.tar.gz"
+  mv -f "$archive.tmp" "$archive"
+fi
+echo "$SUM  $archive" | sha256sum -c --quiet
+tar -xzf "$archive" -C "$OUT/src" --strip-components=1
+
+cd "$OUT/src"
+find src -name '*.cpp' -print0 |
+  xargs -0 -P "$(nproc)" -I{} sh -c \
+    '"$1" -O2 -std=c++14 -w -Iinclude -Isrc -c "$2" -o "$3/$(echo "$2" | tr / -).o"' _ "${CXX:-c++}" {} "$OUT/obj"
+mv include "$OUT/include"
+cp LICENSE.md "$OUT/"
+ar rcs "$OUT/librapidcheck.a" "$OUT"/obj/*.o
+rm -rf "$OUT/src" "$OUT/obj"
+echo "RapidCheck built into $OUT/librapidcheck.a"

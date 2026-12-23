@@ -20,10 +20,12 @@
         <file alias="QueueReviewBox.qml">QueueReviewBox.qml</file>
         <file alias="QueueButton.qml">QueueButton.qml</file>
         <file alias="QueueVerdict.qml">QueueVerdict.qml</file>
+        <file alias="QueueNext.qml">QueueNext.qml</file>
         <file alias="QueueMarkdown.qml">QueueMarkdown.qml</file>
         <file alias="QueuePane.qml">QueuePane.qml</file>
         <file alias="QueueProposal.qml">QueueProposal.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
+        <file alias="Onboarding.qml">Onboarding.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>
         <file alias="agents/cortland-panes/SKILL.md">agents/cortland-panes/SKILL.md</file>
         <file alias="agents/cortland-panes/agents/openai.yaml">agents/cortland-panes/agents/openai.yaml</file>
@@ -35,6 +37,9 @@
         <file alias="FindBar.qml">FindBar.qml</file>
         <file alias="ActivityRail.qml">ActivityRail.qml</file>
         <file alias="QueueShortcut.qml">QueueShortcut.qml</file>
+        <file alias="QuitGuard.qml">QuitGuard.qml</file>
+        <file alias="SaveBeforeClose.qml">SaveBeforeClose.qml</file>
+        <file alias="PausedBanner.qml">PausedBanner.qml</file>
         <file alias="SessionsPanel.qml">SessionsPanel.qml</file>
         <file alias="EditorPane.qml">EditorPane.qml</file>
         <file alias="ThemedDialog.qml">ThemedDialog.qml</file>

@@ -98,7 +98,7 @@ public:
     qint64 scrollbackLines() const { return qint64(num("behavior", "scrollback_lines", 10000)); }
     bool allowHyperlinks() const { return flag("behavior", "allow_hyperlinks", true); }
     bool clipboardWrite() const { return flag("behavior", "clipboard_write", true); }
-    bool restoreSession() const { return flag("behavior", "restore_session", true); }
+    bool restoreSession() const { return flag("behavior", "restore_session", false); }
     // [sessions] keep_running_on_quit: leave cortlandd PTY sessions alive when
     // the window quits so the next launch reattaches.
     bool keepRunningOnQuit() const { return flag("sessions", "keep_running_on_quit", true); }
@@ -130,8 +130,15 @@ public:
     // [queue] (experimental, docs/queue.md): a per-repository backlog of specs
     // that Cortland runs as tasks. enabled: off by default; nothing of the
     // queue is reachable without it. max_running: workers at once per repo.
-    bool queueEnabled() const { return flag("queue", "enabled", false); }
+    bool queueEnabled() const { return flag("queue", "enabled", true); }
     int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
+    // [queue] heavy_checks: the checks (cortland-ctl verify, and the queue's
+    // on a report) that run at once per repository, its worktrees together;
+    // the rest wait their turn (queue::CheckGate). Not max_running: a worker
+    // whose checks wait holds no slot. check_wait: how long a turn may be
+    // waited for before the checks give up ("1h"; "0" or "off": no limit).
+    int queueHeavyChecks() const { return qBound(1, int(num("queue", "heavy_checks", 1)), 16); }
+    QString queueCheckWait() const { return span("queue", "check_wait", QStringLiteral("1h")); }
     // [queue] worker: the command an item without `worker:` runs.
     QString queueWorker() const { return str("queue", "worker", QStringLiteral("claude")); }
     // [queue] reviewer: the command that reviews an item once its checks
@@ -155,14 +162,19 @@ public:
     // A bare number is seconds (idle_timeout = 0 is off).
     QString queueIdleTimeout() const { return span("queue", "idle_timeout", QStringLiteral("15m")); }
     // [queue] timeout: the timeout of an item whose file sets no `timeout:`
-    // (its own wins): past it since it started, the worker is stopped and the
-    // item goes to review. Blocked items don't time out. "0" or "off": none.
+    // (its own wins): past it in a run's running time (not checks, review or
+    // blocked; each run starts at 0), the worker is stopped and the item goes
+    // to review, paused for Resume. "0" or "off": none.
     QString queueTimeout() const { return span("queue", "timeout", QStringLiteral("3h")); }
     // [queue] retain_days: cortlandd removes a finished run (a stack whose
     // items are all done or dropped, or a loose item done or dropped) once
     // every item of it finished more than this many days ago, with its
     // reports and evidence; never a branch. 0 keeps them forever.
-    int queueRetainDays() const { return qBound(0, int(num("queue", "retain_days", 90)), 36500); }
+    int queueRetainDays() const { return qBound(0, int(num("queue", "retain_days", 14)), 36500); }
+    // [queue] auto_resume: times a running item's gone worker (its pane
+    // closed, Cortland restarted) is resumed in its conversation by itself
+    // each run before the item goes to review instead; 0 turns it off.
+    int queueAutoResume() const { return qBound(0, int(num("queue", "auto_resume", 2)), 20); }
     int queueMaxReviewRounds() const { return qBound(0, int(num("queue", "max_review_rounds", 2)), 20); }
     bool queueFollowupsReady() const {
         return str("queue", "followups", QStringLiteral("draft")).trimmed().toLower() == QLatin1String("ready");

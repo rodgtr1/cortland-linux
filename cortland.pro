@@ -38,6 +38,8 @@ HEADERS += \
     src/workspacebackend.h \
     src/remoteworkspacebackend.h \
     src/desktop.h \
+    src/doctor.h \
+    src/diagnostics.h \
     src/palette.h \
     src/links.h \
     src/sshhosts.h \
@@ -49,6 +51,9 @@ HEADERS += \
     src/riskcenter.h \
     src/riskscan.h \
     src/proof.h \
+    src/proofask.h \
+    src/keptproof.h \
+    src/proofagain.h \
     src/proofsite.h \
     src/proofcard.h \
     src/verify.h \
@@ -65,6 +70,7 @@ HEADERS += \
     src/sessionrecallmodel.h \
     src/handoffcoordinator.h \
     src/ipcserver.h \
+    src/serverbanner.h \
     src/streamscanner.h \
     src/config.h \
     src/panelayout.h \
@@ -75,6 +81,9 @@ HEADERS += \
     src/agentinbox.h \
     src/taskboard.h \
     src/queue.h \
+    src/queuenext.h \
+    src/queueoverlap.h \
+    src/queueexplain.h \
     src/queuemodel.h \
     src/markdowntext.h \
     src/sessionstore.h \
@@ -143,6 +152,9 @@ SOURCES += \
     src/riskcenter.cpp \
     src/riskscan.cpp \
     src/proof.cpp \
+    src/proofask.cpp \
+    src/keptproof.cpp \
+    src/proofagain.cpp \
     src/proofsite.cpp \
     src/proofcard.cpp \
     src/verify.cpp \
@@ -160,6 +172,7 @@ SOURCES += \
     src/sessionrecallmodel.cpp \
     src/handoffcoordinator.cpp \
     src/ipcserver.cpp \
+    src/serverbanner.cpp \
     src/streamscanner.cpp \
     src/config.cpp \
     src/panelayout.cpp \
@@ -169,6 +182,9 @@ SOURCES += \
     src/agentinbox.cpp \
     src/taskboard.cpp \
     src/queue.cpp \
+    src/queuenext.cpp \
+    src/queueoverlap.cpp \
+    src/queueexplain.cpp \
     src/queuemodel.cpp \
     src/markdowntext.cpp \
     src/sessionstore.cpp \
@@ -191,6 +207,8 @@ SOURCES += \
     src/translator.cpp \
     src/worktrees.cpp \
     src/integrations.cpp \
+    src/doctor.cpp \
+    src/diagnostics.cpp \
     src/sessioncosts.cpp \
     src/editor/treesitter.cpp \
     src/editor/syntaxhighlighter.cpp \

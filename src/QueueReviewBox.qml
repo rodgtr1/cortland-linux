@@ -50,7 +50,7 @@ Item {
         HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
         TapHandler {
             gesturePolicy: TapHandler.ReleaseWithinBounds
-            onPressedChanged: if (pressed) box.v.activated()
+            onPressedChanged: box.v.press(pressed)
             onTapped: link.tapped()
         }
     }
@@ -69,8 +69,15 @@ Item {
     property string prefilledFor: ""
     function prefill() {
         const key = (it.id || "") + ":" + (it.review_round || 0)
+        // Feedback a Send back couldn't deliver (no worker, none resumed):
+        // kept on the item, and filled in to try again with.
+        if (it.state === "review" && d.id === it.id && d.unsent_feedback && prefilledFor !== key + ":unsent") {
+            prefilledFor = key + ":unsent"
+            if (!feedback.text.trim()) feedback.text = d.unsent_feedback
+            return
+        }
         // With the item's detail: its reviews hold the whole feedback.
-        if (it.state !== "review" || it.verdict !== "send_back" || prefilledFor === key || d.id !== it.id) return
+        if (it.state !== "review" || it.verdict !== "send_back" || prefilledFor === key || prefilledFor === key + ":unsent" || d.id !== it.id) return
         const text = v.verdictText(it, d)
         if (!text) return
         prefilledFor = key
@@ -146,7 +153,7 @@ Item {
                             elide: Text.ElideRight
                             textFormat: Text.StyledText
                             text: qsTr("Review") + "<font color='" + box.v.cSub + "'> · "
-                                  + box.v.esc(box.it.id || "") + (box.it.where ? " · " + box.v.esc(box.it.where) : "") + "</font>"
+                                  + box.v.esc(box.v.placeOf(box.it)) + "</font>"
                             color: box.v.cNeeds
                             font.pixelSize: box.v.px(12)
                             font.weight: Font.Medium
@@ -154,7 +161,8 @@ Item {
                         Text {
                             objectName: "queueReviewTitle"
                             width: parent.width
-                            text: box.it.title || ""
+                            text: box.v.titleOf(box.it)
+                            textFormat: Text.PlainText
                             color: box.v.cText
                             wrapMode: Text.Wrap
                             font.pixelSize: box.v.px(box.v.narrow ? 16 : 18)
@@ -177,7 +185,7 @@ Item {
                         HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
                         TapHandler {  // as QueueView's Tap
                             gesturePolicy: TapHandler.ReleaseWithinBounds
-                            onPressedChanged: if (pressed) box.v.activated()
+                            onPressedChanged: box.v.press(pressed)
                             onTapped: box.v.closeDrawer()
                         }
                     }
@@ -218,15 +226,35 @@ Item {
                             onTapped: box.showOutput = !box.showOutput
                         }
                     }
+                    // Failing, or a pass that isn't cleared: why, and the
+                    // next step (queueexplain.h), with each check; Check
+                    // output adds what each printed.
                     QueueChecks {
                         objectName: "queueReviewCheckList"
-                        visible: box.showOutput
+                        visible: box.showOutput || ((box.it.checks === "fail" || box.it.checks === "pass")
+                                                    && !!explain && !explain.cleared)
                         width: parent.width
                         qv: box.v
                         item: box.it
+                        explain: (box.d.id === box.it.id && box.d.checks_explain) || box.it.checks_explain || null
+                        attempts: box.d.check_attempts || []
+                        showHeadline: false
                         checks: box.checks
-                        showOutput: true
+                        showOutput: box.showOutput
                     }
+                }
+
+                // Weakened tests in its change, unless the verdict below says
+                // them (an agent's accept held for you).
+                Text {
+                    objectName: "queueReviewWeakened"
+                    visible: text.length > 0 && !box.v.verdictText(box.it, box.d).includes(text)
+                    width: parent.width
+                    text: box.it.weakened_text || ""
+                    textFormat: Text.PlainText
+                    color: box.v.cNeeds
+                    wrapMode: Text.Wrap
+                    font.pixelSize: box.v.px(13)
                 }
 
                 // The agent review: running, then its verdict and sign-off,

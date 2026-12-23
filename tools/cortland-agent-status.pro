@@ -6,5 +6,5 @@ TEMPLATE = app
 DESTDIR = $$OUT_PWD
 OBJECTS_DIR = obj/status
 MOC_DIR = moc/status
-HEADERS += ipcclient.h
-SOURCES += cortland-agent-status.cpp ipcclient.cpp
+HEADERS += ipcclient.h agentancestry.h ../src/proofask.h
+SOURCES += cortland-agent-status.cpp ipcclient.cpp agentancestry.cpp ../src/proofask.cpp

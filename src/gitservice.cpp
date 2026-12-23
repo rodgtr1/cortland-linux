@@ -16,7 +16,10 @@ namespace {
 // Pins the patch format splitDiffByFile and gitdiff::parse read, whatever the
 // user's config says (diff.noprefix, diff.mnemonicPrefix, color.ui=always),
 // and keeps a repository's external diff or textconv driver from running.
-const QStringList kPatchFlags{"--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"};
+// --ignore-submodules=dirty: a nested repository's work tree is never
+// looked at, so its config (a clean filter) never runs from here.
+const QStringList kPatchFlags{"--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--src-prefix=a/",
+                              "--dst-prefix=b/"};
 // --name-status prints no a/ b/ headers, so only color and drivers matter.
 const QStringList kNameStatusFlags{"--no-color", "--no-ext-diff"};
 
@@ -509,8 +512,11 @@ bool Service::hasHead(const QString& root) const {
 Result<QList<StatusEntry>> Service::status(const QString& root) const {
     // --untracked-files=all lists each untracked file instead of collapsing a
     // new directory into one "?? dir/" entry (nested repositories still come
-    // back as one entry; git will not recurse into them).
-    const QStringList args{"status", "--porcelain", "--untracked-files=all"};
+    // back as one entry; git will not recurse into them). A nested
+    // repository committed as a gitlink is not recursed into either: only a
+    // changed commit shows, so its config (a clean filter, an fsmonitor a
+    // sandboxed pane wrote) never runs out here.
+    const QStringList args{"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"};
     const ProcessResult r = exec(root, args, kDefaultTimeoutMs, false);
     // A non-zero exit (not a repository, a deleted root) must not read as a
     // clean tree.
@@ -522,6 +528,21 @@ Result<StatusSummary> Service::statusSummary(const QString& root) const {
     const auto s = status(root);
     if (!s.ok()) return Result<StatusSummary>::failure(s.error);
     return Result<StatusSummary>::success(StatusSummary::of(*s));
+}
+
+QStringList pullConfigArgs() {
+    return {"config", "--get-regexp", R"(^(pull\.(rebase|ff)|branch\..*\.rebase)$)"};
+}
+
+bool pullIsConfigured(const QString& configOutput, const QString& branch) {
+    // Lines are "<key> <value>", or just the key for a setting with no value.
+    // git lowercases a key except for the branch name in it.
+    const QString branchKey = "branch." + branch + ".rebase";
+    for (const QString& line : configOutput.split('\n', Qt::SkipEmptyParts)) {
+        const QString key = line.section(' ', 0, 0);
+        if (key == QLatin1String("pull.rebase") || key == QLatin1String("pull.ff") || key == branchKey) return true;
+    }
+    return false;
 }
 
 Result<QString> Service::currentBranch(const QString& root) const {
@@ -846,7 +867,24 @@ Result<QString> Service::commit(const QString& root, const QString& message) con
 }
 
 Result<QString> Service::push(const QString& root) const { return userOperation(root, {"push"}); }
-Result<QString> Service::pull(const QString& root) const { return userOperation(root, {"pull"}); }
+
+Result<QString> Service::pull(const QString& root) const {
+    const QStringList plain{"pull"};
+    const ProcessResult config = exec(root, pullConfigArgs(), kDefaultTimeoutMs, false);
+    // git config exits 1 when nothing matches. Any other failure (a broken
+    // config, a cortlandd too old to allow the query) leaves the choice to git.
+    const bool noneSet = config.started && !config.timedOut && config.exitCode == 1;
+    if (!config.succeeded() && !noneSet) return userOperation(root, plain);
+    // The full ref: --short says "heads/x" when a tag is also called x.
+    const ProcessResult head = exec(root, {"symbolic-ref", "--quiet", "HEAD"}, kDefaultTimeoutMs, false);
+    const QString prefix = QStringLiteral("refs/heads/");
+    QString branch = head.succeeded() ? head.out() : QString();
+    if (branch.endsWith('\n')) branch.chop(1);
+    branch = branch.startsWith(prefix) ? branch.mid(prefix.size()) : QString();
+    if (branch.isEmpty() || pullIsConfigured(config.out(), branch)) return userOperation(root, plain);
+    return userOperation(root, {"pull", "--no-rebase"});
+}
+
 Result<QString> Service::fetch(const QString& root) const { return userOperation(root, {"fetch"}); }
 
 } // namespace git

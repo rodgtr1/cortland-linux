@@ -8,6 +8,8 @@ TEMPLATE = app
 INCLUDEPATH += ../src
 # The fake gh and its JSON answers for the pull request tests.
 DEFINES += GH_FIXTURES=\\\"$$PWD/fixtures/gh\\\"
+# bin/checkout-lock, which the lock wait tests run as bin/build and bin/test do.
+DEFINES += CORTLAND_SOURCE_DIR=\\\"$$PWD/..\\\"
 
 HEADERS += \
     ../src/changes.h \
@@ -37,6 +39,7 @@ HEADERS += \
     ../src/turncoordinator.h \
     ../src/config.h \
     ../src/proof.h \
+    ../src/proofask.h \
     ../src/proofsite.h \
     ../src/proofcard.h \
     ../src/verify.h \
@@ -72,6 +75,7 @@ SOURCES += \
     ../src/turncoordinator.cpp \
     ../src/config.cpp \
     ../src/proof.cpp \
+    ../src/proofask.cpp \
     ../src/proofsite.cpp \
     ../src/proofcard.cpp \
     ../src/verify.cpp \

@@ -790,7 +790,7 @@ QString DaemonPty::daemonBinaryPath() {
     return QStandardPaths::findExecutable(QStringLiteral("cortlandd"));
 }
 
-DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride) {
+DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride, bool quiet) {
     DaemonProbeResult res;
     const bool remote = isRemoteMode();
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
@@ -815,6 +815,7 @@ DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride) {
     res.legacyV1 = hs.legacyDaemon;
     res.error = hs.error;
     if (hs.legacyDaemon) {
+        if (quiet) return res;
         if (!remote) res.legacySessionCount = queryLegacyV1SessionCount(sock);
         cortlandd::logMessage(QStringLiteral("cortland"),
                               QStringLiteral("detected legacy v1 cortlandd on %1 with %2 sessions")
@@ -843,37 +844,47 @@ bool DaemonPty::takeoverDaemon(const QString& socketPathOverride, QString* error
                               nullptr);
 }
 
-bool DaemonPty::killAllSessions(const QString& socketPathOverride, QString* error) {
+DaemonPty::KillAllResult DaemonPty::endAllSessions(const QString& socketPathOverride, QString* error,
+                                                   bool* notRunning) {
+    if (notRunning) *notRunning = false;
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
     int err = 0;
     QString remoteErr;
     const int fd = connectDaemonFd(sock, err, 2000, nullptr, &remoteErr);
     if (fd < 0) {
-        // Daemon not running: nothing to kill.
-        if (!isRemoteMode() && (err == ENOENT || err == ECONNREFUSED)) return true;
+        if (notRunning) *notRunning = !isRemoteMode() && (err == ENOENT || err == ECONNREFUSED);
         if (error)
             *error = !remoteErr.isEmpty()
                          ? remoteErr
                          : QStringLiteral("cannot connect to cortlandd: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
-        return false;
+        return KillAllResult::Unreachable;
     }
     QByteArray inbuf;
     const HandshakeInfo hs = performHandshake(fd, inbuf, cortlandd::kProtocolVersion);
     if (!hs.ok) {
         ::close(fd);
         if (error) *error = hs.error;
-        return false;
+        return KillAllResult::Unreachable;
     }
     if (!writeAllSyncFd(fd, cortlandd::encodeFrame(cortlandd::FrameType::KillAll), 2000)) {
         ::close(fd);
         if (error) *error = QStringLiteral("failed to send KillAll");
-        return false;
+        return KillAllResult::Unconfirmed;
     }
     cortlandd::Frame reply;
     const bool ok = readFrameSyncFd(fd, inbuf, reply, 3000) && reply.type == cortlandd::FrameType::Ack;
     ::close(fd);
     if (!ok && error) *error = QStringLiteral("no Ack for KillAll");
-    return ok;
+    return ok ? KillAllResult::Ended : KillAllResult::Unconfirmed;
+}
+
+bool DaemonPty::killAllSessions(const QString& socketPathOverride, QString* error) {
+    bool notRunning = false;
+    QString why;
+    if (endAllSessions(socketPathOverride, &why, &notRunning) == KillAllResult::Ended) return true;
+    if (notRunning) return true;  // nothing to kill
+    if (error) *error = why;
+    return false;
 }
 
 bool DaemonPty::killSession(const QString& sessionId, const QString& socketPathOverride, QString* error) {

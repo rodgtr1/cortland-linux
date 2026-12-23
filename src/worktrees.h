@@ -5,6 +5,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
+#include <functional>
 #include <optional>
 
 // Git worktrees for parallel agents (docs/protocol.md §3.12, §3.21–3.23).
@@ -34,6 +35,20 @@ inline const QString kNotARepository =
     QStringLiteral("Not a git repository — worktree commands need a directory inside one");
 
 QString repositoryRoot(const QString& directory);
+// The workspace among `sandboxRoots` (those sandboxed panes can write) that
+// holds the repository at `root` without being it, or empty. Such a nested
+// repository's .git (config, hooks) is the sandbox's to write, so no git runs
+// in it from out here: a clean filter or hook it chose would run unsandboxed.
+// The workspace itself counts only when it's among `unprotected`: there the
+// sandbox could write its git config (it became a repository after the pane
+// started, say), elsewhere that's mounted read-only. A gitlink to the nested
+// one is never recursed into.
+struct SandboxRoots {
+    SandboxRoots(const QStringList& all = {}, const QStringList& unprotected = {}) : all(all), unprotected(unprotected) {}
+    QStringList all;
+    QStringList unprotected;  // of `all`
+};
+QString sandboxWorkspaceHolding(const QString& root, const SandboxRoots& sandboxRoots);
 // The main checkout of the repository holding `directory`, a worktree's too
 // (canonical), or empty.
 QString mainCheckout(const QString& directory);
@@ -45,12 +60,33 @@ QString pathForBranch(const QString& branch, const QString& repoRoot);
 Result<QList<Info>> list(const QString& directory);
 // The worktree for `branch`, created (with the branch, if it doesn't exist)
 // when there isn't one yet.
-Result<QString> ensure(const QString& branch, const QString& directory);
+// - Trusted: the person's own checkout and branch; hooks and links work as git
+//   and .worktreeinclude normally do.
+// - UntrustedBranch: the repository at `directory` is the person's own, but the
+//   branch or worktree may hold content a sandboxed agent wrote (the queue's
+//   worktrees). Hooks from inside the checkout or worktrees are skipped
+//   (.git/hooks and an absolute core.hooksPath outside the checkout still run),
+//   and .worktreeinclude never writes through a link the branch has.
+// - SandboxWritable: a sandboxed agent can write the files at `directory`, and
+//   git and the copying here run outside its sandbox. No hook runs at all, and
+//   no link .worktreeinclude names is followed (it may lead to ~/.ssh).
+enum class Source { Trusted, UntrustedBranch, SandboxWritable };
+Result<QString> ensure(const QString& branch, const QString& directory, Source source = Source::Trusted);
+// Extra git arguments (`-c core.hooksPath=/dev/null`, or empty) for running
+// hook-executing git commands (rebase, worktree add) on a branch or worktree an
+// agent can write: keeps .git/hooks and an absolute core.hooksPath outside the
+// checkout and its worktrees working, and disables any hooksPath that resolves
+// into content an agent can write.
+QStringList safeHookArgs(const QString& repoRoot, const QString& worktreePath = {});
 Result<QString> remove(const QString& branch, const QString& directory, bool force);
 Result<QString> prune(const QString& directory);
 // Merges `branch` into the primary checkout, which must be clean; a failed
-// merge is aborted so the primary checkout is left as it was.
-Result<QString> merge(const QString& branch, const QString& directory);
+// merge is aborted so the primary checkout is left as it was. One at a time
+// per repository, whichever window or process asks (a lock file in its git
+// folder, let go if its holder dies): a second one waits up to `waitMs`, then
+// looks at the checkout as the first left it.
+Result<QString> merge(const QString& branch, const QString& directory, int waitMs = 60000);
+QString mergeLockPath(const QString& directory);  // that lock file; empty for a repository on another host
 // Stages all changes in `path` (`git add -A`) and commits with `message`.
 Result<QString> commitAll(const QString& path, const QString& message);
 // Commits on `branch` not yet reachable from `target` (0 on error or equal).
@@ -110,6 +146,9 @@ public:
 
     QString repositoryRoot() const { return m_root; }
     QVariantList worktrees() const { return m_items; }
+    // The workspaces sandboxed panes can write, asked at each refresh: a
+    // repository nested in one is never listed (worktree::sandboxWorkspaceHolding).
+    void setSandboxRoots(std::function<worktree::SandboxRoots()> roots) { m_sandboxRoots = std::move(roots); }
     bool busy() const { return m_busy > 0; }
     QString message() const { return m_message; }
     QString messageDetail() const { return m_messageDetail; }
@@ -167,6 +206,7 @@ private:
 
     QString m_directory;
     QString m_root;
+    std::function<worktree::SandboxRoots()> m_sandboxRoots;
     QVariantList m_items;
     int m_busy = 0;
     int m_refreshGeneration = 0;

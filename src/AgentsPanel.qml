@@ -12,7 +12,9 @@ import QtQuick.Controls
 // context bar of those. A hollow dot marks a worker with no pane. A click or
 // Enter brings the agent into the main area at full size: its pane, or for a
 // headless worker the agent view (Main.qml), which detaches again when you
-// leave it; Ctrl+Enter keeps a headless worker in a tab of its own. A session total sits at the bottom.
+// leave it; Ctrl+Enter keeps a headless worker in a tab of its own. Below
+// the agents, the proof of panes that have closed (keptproof.h): a click
+// opens its proof card, Dismiss (or Delete) removes it. A session total sits at the bottom.
 Rectangle {
     id: panel
     color: appTheme.mantle
@@ -40,6 +42,11 @@ Rectangle {
     function openAgent(row, keep) {
         if (!row || !row.paneId) return
         list.selectedPane = row.paneId
+        // Kept proof (its pane has closed): its proof card is all there is.
+        if (row.kept) {
+            win.showProof(row.paneId)
+            return
+        }
         proofCard.close()
         if (row.headless) {
             if (keep) win.openHeadlessSession(row.paneId)
@@ -207,6 +214,10 @@ Rectangle {
             if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                 panel.openAgent(row, (event.modifiers & Qt.ControlModifier) !== 0)
                 event.accepted = true
+            } else if (event.key === Qt.Key_Delete && row.kept) {
+                if (proofCard.paneId === row.paneId) proofCard.close()
+                automation.dismissKeptProof(row.keptId)
+                event.accepted = true
             } else if (event.key === Qt.Key_W && event.modifiers === Qt.NoModifier && row.risk) {
                 win.showRisks(row.paneId, row.title)
                 event.accepted = true
@@ -297,8 +308,8 @@ Rectangle {
                 id: dot
                 x: 10 + rowItem.indent
                 y: rowItem.nested ? 5 : 7
-                // Hollow for a worker with no pane.
-                text: rowItem.row.headless ? "○" : "●"
+                // Hollow for a worker with no pane; a tick for kept proof.
+                text: rowItem.row.kept ? "✓" : rowItem.row.headless ? "○" : "●"
                 color: rowItem.tone
                 font.pixelSize: Math.round((rowItem.nested ? 9 : 10) * config.sidebarTextScale)
             }
@@ -352,14 +363,31 @@ Rectangle {
                             }
                         }
                     }
+                    // Its time running; on kept proof, Dismiss.
                     Text {
                         id: runningText
+                        objectName: rowItem.row.kept ? "dismissKept" : "runningText"
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        text: rowItem.row.running || ""
-                        color: appTheme.overlay0
+                        text: rowItem.row.kept ? qsTr("Dismiss") : (rowItem.row.running || "")
+                        color: rowItem.row.kept && dismissHover.hovered ? appTheme.accent : appTheme.overlay0
                         font.pixelSize: Math.round(10 * config.sidebarTextScale)
+                        font.underline: rowItem.row.kept && dismissHover.hovered
                         font.features: { "tnum": 1 }
+                        HoverHandler {
+                            id: dismissHover
+                            enabled: rowItem.row.kept === true
+                            cursorShape: Qt.PointingHandCursor
+                        }
+                        // Takes the tap, so the row's own handler doesn't fire too.
+                        TapHandler {
+                            enabled: rowItem.row.kept === true
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onTapped: {
+                                if (proofCard.paneId === rowItem.paneId) proofCard.close()
+                                automation.dismissKeptProof(rowItem.row.keptId)
+                            }
+                        }
                     }
                 }
                 // The live one-line status, then the task: once, on its lead
@@ -473,7 +501,8 @@ Rectangle {
                     // Its checks (verify.h), after the count: "1 check failed"
                     // in red, "checks running" in amber, "checks passed" in the
                     // line's own muted colour.
-                    readonly property string checks: verifyModel.paneChecks[rowItem.paneId] || ""
+                    // None when cortlandd checks it: checksLine has those.
+                    readonly property string checks: rowItem.row.checksText ? "" : verifyModel.paneChecks[rowItem.paneId] || ""
                     readonly property int failedCount: {
                         if (checks !== "failed" || !files.repositoryRoot) return 0
                         const vs = (verifyModel.revision, verifyModel.stateFor(files.repositoryRoot))
@@ -501,7 +530,7 @@ Rectangle {
                                                   { followedPane: filesLine.files.paneId })
                     }
                 }
-                // A headless worker's checks, which cortlandd runs: their result,
+                // A headless or queue worker's checks, which cortlandd runs: their result,
                 // or what keeps them from running.
                 Text {
                     id: checksLine

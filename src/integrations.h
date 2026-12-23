@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QVariantMap>
 #include <functional>
 
 // Preferences → Integrations: the optional desktop pieces, each offered only
@@ -17,7 +18,10 @@
 //   hyprland.conf's), running `cortland-ctl attention`.
 // - Default terminal: cortland.desktop first in ~/.config/xdg-terminals.list,
 //   which xdg-terminal-exec (Omarchy's Super+Return) reads. Other entries are
-//   kept below it, and a symlinked (stowed) list is written through.
+//   kept below it, and a symlinked (stowed) list is written through. The
+//   list as it was before Cortland first changed it is recorded in
+//   ~/.local/state/cortland/default-terminal.json, so Restore can undo only
+//   Cortland's own edit, keeping whatever was changed in the list since.
 class Integrations : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool omarchyShell READ omarchyShell NOTIFY changed)
@@ -28,6 +32,16 @@ class Integrations : public QObject {
     Q_PROPERTY(bool desktopFileInstalled READ desktopFileInstalled NOTIFY changed)
     Q_PROPERTY(bool isDefaultTerminal READ isDefaultTerminal NOTIFY changed)
     Q_PROPERTY(QString defaultTerminal READ defaultTerminal NOTIFY changed)
+    // What Restore can do: "history" (Cortland recorded the list before its
+    // change), "legacy" (Cortland is first but there is no record, from an
+    // older build: only guidance, never a guess) or "none".
+    Q_PROPERTY(QString terminalUndo READ terminalUndo NOTIFY changed)
+    // xdg-terminal-exec's choice when Cortland first made itself the default
+    // (empty when unknown).
+    Q_PROPERTY(QString previousTerminal READ previousTerminal NOTIFY changed)
+    // ~/.config/<desktop>-xdg-terminals.list files for the running desktop:
+    // xdg-terminal-exec reads them before xdg-terminals.list.
+    Q_PROPERTY(QStringList desktopTerminalLists READ desktopTerminalLists NOTIFY changed)
     Q_PROPERTY(QString lastError READ lastError NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)
     // The one-time first-launch card: on Omarchy, with something not yet set
@@ -51,6 +65,9 @@ public:
     bool desktopFileInstalled() const { return m_desktopFile; }
     bool isDefaultTerminal() const { return m_defaultTerminal == kDesktopId; }
     QString defaultTerminal() const { return m_defaultTerminal; }
+    QString terminalUndo() const { return m_terminalUndo; }
+    QString previousTerminal() const { return m_previousTerminal; }
+    QStringList desktopTerminalLists() const { return m_desktopTerminalLists; }
     QString lastError() const { return m_lastError; }
     QString message() const { return m_message; }
     bool offerPending() const;
@@ -62,6 +79,7 @@ public:
 
     QString pluginDirectory() const;
     QString terminalListPath() const;
+    QString terminalHistoryPath() const;
 
     // Looks again at what is installed and running.
     Q_INVOKABLE void refresh();
@@ -85,7 +103,17 @@ public:
     int commandTimeout() const { return m_commandTimeoutMs; }
     static constexpr int kEnableAttempts = 20;
     static constexpr int kEnableRetryMs = 250;
+    // What Make Default and Restore would change, read from the files as
+    // they are now: {ok, error, changes, keeps, result, write}. Nothing is
+    // written; the actions below plan again and refuse on the same terms.
+    Q_INVOKABLE QVariantMap defaultTerminalPreview() const;
+    Q_INVOKABLE QVariantMap restoreTerminalPreview() const;
     Q_INVOKABLE bool makeDefaultTerminal();
+    // Undoes Cortland's edit to the list: takes its line off the top, puts
+    // back a cortland.desktop line that was there before, and removes the
+    // header or the file Cortland created. Refuses (changing nothing) when
+    // the list moved to another file or the old place is ambiguous.
+    Q_INVOKABLE bool restoreTerminal();
     // Remembers that the card was answered, so it never comes back.
     Q_INVOKABLE void dismissOffer();
     QString offeredMarkerPath() const;
@@ -94,8 +122,10 @@ public:
     Q_INVOKABLE QString keybinding() const;
 
     // xdg-terminals.list's lines with `id` first and no other copy of it;
-    // comments and other entries stay in order.
+    // comments, blank lines and other entries stay in order. A list with
+    // nothing in it gets xdg-terminal-exec's usual header.
     static QStringList withFirst(const QStringList& lines, const QString& id);
+    static const QStringList& terminalListHeader();
 
 signals:
     void changed();
@@ -113,6 +143,11 @@ private:
     void tryEnable(int attempt);
     void finishBarWidget(bool ok, const QString& error, const QString& message);
     void setResult(const QString& error, const QString& message);
+    QString tilde(const QString& path) const;
+    struct TerminalPlan;
+    TerminalPlan planDefaultTerminal() const;
+    TerminalPlan planRestoreTerminal() const;
+    static QVariantMap previewOf(const TerminalPlan& plan);
 
     QString m_home;
     QString m_ctl;
@@ -127,6 +162,9 @@ private:
     bool m_terminalChooser = false;
     bool m_desktopFile = false;
     QString m_defaultTerminal;
+    QString m_terminalUndo = QStringLiteral("none");
+    QString m_previousTerminal;
+    QStringList m_desktopTerminalLists;
     QString m_lastError;
     QString m_message;
 };

@@ -20,7 +20,8 @@ implementation; you own the spec and the verdict.
 It runs as a Cortland **task** with one worker (see the `cortland-panes`
 skill, "Tasks"). Cortland writes the worker's prompt from the user's request
 word for word, its part, and "done when"; the worker asks and reports with
-`cortland-ctl ask` / `report`, and those arrive in your input. Nothing is
+`cortland-ctl ask` / `report`, and each reaches you once: in the output of your
+`cortland-ctl wait children` if you're waiting, else in your input. Nothing is
 scraped from the screen.
 
 ## Preconditions
@@ -142,8 +143,12 @@ Don't end your turn after spawning. Block until the worker has something:
 cortland-ctl wait children --timeout 900000
 ```
 
-It returns events as they happen. Each one also arrives in your input as
-`<cortland from="tk3f9.1 impl" task="tk3f9" kind="…">`.
+It returns events as they happen. A question, report, message or exit comes
+with its whole text in the event's `text` (and who sent it in `from`): act on
+it from there, since it isn't typed into your input as well. One sent while
+you aren't waiting arrives once in your input instead, as
+`<cortland from="tk3f9.1 impl" task="tk3f9" kind="…">`, or from your next wait
+if it hadn't been typed yet. Either way, don't wait for a second copy.
 
 - **`question`**: answer it with `cortland-ctl send tk3f9.1 "<answer>"`, then
   wait again. If it's a real decision the user should make, ask the user.
@@ -155,7 +160,7 @@ It returns events as they happen. Each one also arrives in your input as
 - **`agent_state` "done" with no report**: its turn ended without reporting.
   Read the pane, then `send` it: "Report against done-when with cortland-ctl
   report."
-- **`exit`**: the worker's program ended. Read the last lines in the event and
+- **`exit`**: the worker's program ended. Read the last lines in `text` and
   report what happened.
 - **Timeout (exit 1)**: check `pane read tk3f9.1 --source visible --lines 20`;
   if it's still working, wait again.
@@ -177,12 +182,26 @@ review against what the user asked, then:
   any done-when commands the checks don't cover, or all of them if there are
   no checks.
 - Check for scope creep: files or behavior the part didn't call for.
+- Read its proof: `cortland-ctl task status tk3f9` (JSON). The worker's
+  `proof` is judged as the person's proof card judges it: `outcome` is
+  `verified` only when Cortland itself checked every part and no requirement
+  of the request is `missing`; `failed`, `pending` or `needs_a_look`
+  otherwise. Look at each `parts[]` entry's `outcome`, `source` (`agent` is
+  its word only), `error`, `assertions` and `shots` (screenshot files you can
+  open), and at `asked[]` for requirements no part covers. No `proof` means it
+  sent none (or none since your last feedback). Don't accept a `failed` part,
+  a `missing` requirement or results you can't check: put them in your
+  feedback and ask for proof again.
 
 **If it fails**, send one consolidated round of feedback, not a drip:
 
 ```sh
 cortland-ctl send tk3f9.1 "Review feedback: <specific defects, file:line>. Fix these, rerun <checks>, and report again."
 ```
+
+Your message sets its proof aside (so does the person's Send it back on the
+proof card): `task status` shows none until it sends proof for the fixed
+work, so a stale pass can't be mistaken for the new one.
 
 Then wait again (step 4). **Two feedback rounds at most.** If it still fails,
 stop and tell the user honestly what's wrong rather than looping.

@@ -3,19 +3,21 @@
 #include <QObject>
 #include <QTimer>
 #include <QVariantList>
+#include <functional>
 #include <memory>
 
 #include "sessionrecall.h"
 
-// What the Session Recall panel binds to: past Claude Code, Codex, and agy
-// sessions, filtered as the person types, with a read-only preview and a
-// resume that opens a new tab. All reading of logs happens off the GUI
-// thread; a result that arrives after the query moved on is dropped.
+// What the Session Recall panel binds to: past Claude Code, Codex, agy, and
+// Pi sessions, filtered as the person types, with a read-only preview and a
+// resume that opens a new tab, or goes to the session where it still runs.
+// All reading of logs happens off the GUI thread; a result that arrives after
+// the query moved on is dropped.
 class SessionRecallModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
     Q_PROPERTY(bool deep READ deep WRITE setDeep NOTIFY deepChanged)
-    // "" for every agent, or "claude" / "codex" / "agy".
+    // "" for every agent, or "claude" / "codex" / "agy" / "pi".
     Q_PROPERTY(QString agentFilter READ agentFilter WRITE setAgentFilter NOTIFY agentFilterChanged)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rowsChanged)
     Q_PROPERTY(QString footer READ footer NOTIFY rowsChanged)
@@ -48,8 +50,12 @@ public:
 
     // Re-reads the logs (cheap when the cache is warm); call when the panel opens.
     Q_INVOKABLE void reload();
-    // Opens row `row` in a new tab, in the session's directory or, when the
-    // log never recorded one, in `fallbackCwd`.
+    // Names the pane or headless worker a session runs in now, by its log
+    // (Automation::paneRunningSession); empty when it isn't in exactly one.
+    void setRunningPane(std::function<QString(const QString& logPath)> find) { m_runningPane = std::move(find); }
+    // Goes to row `row`'s session where it runs now; else opens it in a new
+    // tab, in the session's directory or, when the log never recorded one, in
+    // `fallbackCwd`.
     Q_INVOKABLE void resume(int row, const QString& fallbackCwd);
     Q_INVOKABLE void preview(int row);
     // Loads tailTurns for row `row` once the selection has rested there a
@@ -67,6 +73,8 @@ signals:
     void previewChanged();
     void tailChanged();
     void resumeRequested(const QString& cwd, const QStringList& argv, const QString& title);
+    // The session picked is running in this pane or headless worker.
+    void showRequested(const QString& paneId);
 
 private:
     void refilter();
@@ -76,6 +84,7 @@ private:
     void setLoading(bool loading);
     void loadTail();
 
+    std::function<QString(const QString&)> m_runningPane;
     sessionrecall::SessionIndex m_index;
     sessionrecall::SessionTitleQueue* m_titles;
     QList<sessionrecall::Record> m_records;

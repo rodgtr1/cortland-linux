@@ -43,10 +43,14 @@ HEADERS += \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
     ../../src/queue.h \
+    ../../src/queueaudit.h \
     ../../src/textdiff.h \
     ../../src/turncoordinator.h \
     ../../src/turnsnapshots.h \
     ../../src/proof.h \
+    ../../src/proofask.h \
+    ../../src/keptproof.h \
+    ../../src/proofagain.h \
     ../../src/proofsite.h \
     ../../src/verify.h \
     ../../src/worktrees.h \
@@ -63,7 +67,18 @@ SOURCES += \
     daemonqueue_rpc.cpp \
     daemonqueue_runner.cpp \
     daemonqueue_review.cpp \
+    daemonqueue_integration.cpp \
+    daemonqueue_pr.cpp \
+    daemonqueue_audit.cpp \
+    daemonqueue_read.cpp \
+    daemonqueue_followup.cpp \
+    daemonqueue_fix.cpp \
+    daemonqueue_rerun.cpp \
+    daemonqueue_update.cpp \
     daemonchecks.cpp \
+    daemongate.cpp \
+    daemonbaseline.cpp \
+    daemoncandidate.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
     headlessvt.cpp \
@@ -89,10 +104,20 @@ SOURCES += \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \
     ../../src/queue.cpp \
+    ../../src/queueaudit.cpp \
+    ../../src/queuenext.cpp \
+    ../../src/queueoverlap.cpp \
+    ../../src/queuefollowup.cpp \
+    ../../src/queuecandidate.cpp \
+    ../../src/queuererun.cpp \
+    ../../src/queueexplain.cpp \
     ../../src/textdiff.cpp \
     ../../src/turncoordinator.cpp \
     ../../src/turnsnapshots.cpp \
     ../../src/proof.cpp \
+    ../../src/proofask.cpp \
+    ../../src/keptproof.cpp \
+    ../../src/proofagain.cpp \
     ../../src/proofsite.cpp \
     ../../src/verify.cpp \
     ../../src/worktrees.cpp \

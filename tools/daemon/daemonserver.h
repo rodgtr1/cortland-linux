@@ -1,7 +1,10 @@
 #pragma once
 
+#include "agentmail.h"
 #include "daemonprotocol.h"
+#include "headlessvt.h"
 #include "proof.h"
+#include "proofagain.h"
 #include "panenames.h"
 #include "queue.h"
 #include "streamscanner.h"
@@ -38,11 +41,20 @@ class RiskAlarm;
 class QSocketNotifier;
 class TurnCoordinator;
 class VerifyModel;
+namespace verify { class LineThrottle; }
 namespace gitwatch { class RepositoryWatcher; }
 
 namespace cortlandd {
 
+namespace daemonqueue {
+struct WeakenedScan;
+}
+
 class DaemonServer;
+namespace daemonqueue {
+struct IntegrationCache;
+struct IntegrationLookups;
+}  // namespace daemonqueue
 
 class DaemonClient : public QObject {
     Q_OBJECT
@@ -114,6 +126,8 @@ struct WindowAttachment {
     QStringList capabilities;
     // Leaves headless sessions' checks to cortlandd while it shows one.
     bool headlessChecks = false;
+    // Leaves queue workers' checks to cortlandd too, when it has them in a tab.
+    bool queueChecks = false;
     // Runs its panes' proof commands, where their checks run (proof_run).
     bool proofRuns = false;
     // False between WindowAttach and its WindowAttachAck: the window reads the
@@ -130,6 +144,8 @@ struct DaemonSession {
     // than over the socket, and only cortlandd's state reaches agent_list,
     // agent_summary and pane_list.
     StreamScanner scanner;
+    // Whether the program asked for bracketed paste, for pane_run.
+    headlessvt::BracketedPasteTracker pasteMode;
     ReplayBuffer replay;
     QList<PtyAttachment> attachments;
     QString sizeOwnerWindowToken;
@@ -142,6 +158,10 @@ struct DaemonSession {
     // Started with no pane and none has opened it since (meta.headless says
     // so only when it was asked for): cortlandd runs its checks.
     bool paneless = false;
+    // Its program ended: nobody checks it any more, and its last result stays.
+    bool checksOver = false;
+    // m_turns follows its turns because its checks are cortlandd's.
+    bool turnsHere = false;
     // bwrap's arguments, to run a sandboxed session's checks in its sandbox.
     QStringList sandboxArgs;
     qint64 createdAtMs = 0;
@@ -154,6 +174,16 @@ struct DaemonSession {
     qint64 exitedAtMs = 0;
     quint64 totalOutputBytes = 0;
     qint64 lastUserInputMs = 0;
+    // When the pane last printed anything (agent mail waits for its paste
+    // to show before it presses Enter).
+    qint64 lastOutputMs = 0;
+    // What the pane's input box may hold that nobody sent, from the keys sent
+    // there: the person typed without Enter, or Cortland's mail went
+    // unconfirmed. Mail waits rather than land on it (daemontasks.cpp).
+    agentmail::InputBox inputBox;
+    // Keys on their way to the pane, before the agent's state hears of them.
+    // Returns whether any was pressed (InputBox::feed).
+    bool feedInputBox(const QByteArray& bytes);
     pid_t initialPid = 0;
 
     explicit DaemonSession(qsizetype replayCap);
@@ -173,6 +203,7 @@ struct DaemonSession {
     QString currentCwd() const;
     QString repoRoot() const;
     bool isWorker() const;
+    QStringList launchArgv() const;  // what its pane was opened to run
     bool acceptsMessages() const;
     // A program is running and the agent detector says it is an agent (any
     // state but idle): the only kind of pane mail is typed into.
@@ -226,12 +257,26 @@ public:
     void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
     void setDisableTakeoverForTest(bool on) { m_disableTakeover = on; }
     QJsonObject checksForTest(const QString& paneId) const { return m_checks.value(paneId); }
+    const queue::CheckGate& checkGateForTest() const { return m_gate; }
     QJsonObject riskForTest(const QString& sessionId) const;
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
+    // Event subscribers whose connection is still open.
+    int liveEventSubscribersForTest() const;
     // The queue's worktree snapshots (a review's start, a verdict's check)
     // take this long more; and how many a review's start has taken.
     void setQueueSnapDelayForTest(int ms) { m_queueSnapDelayMs = ms; }
+    // How long agent mail waits on the person before the Queue hears, and
+    // on the agent to start its turn after Enter (daemontasks.cpp).
+    void setMailWaitsForTest(int humanMs, int confirmMs) {
+        m_mailHumanMs = humanMs;
+        m_mailConfirmMs = confirmMs;
+    }
+    // Mail for a queue item, as its lead's answer or Send back types it.
+    void deliverMailForTest(const QString& paneId, const QString& envelope, const QString& root, const QString& item,
+                            const QString& kind) {
+        deliverMail(paneId, envelope, {root, item, kind, {}});
+    }
     int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
     // As if a pane were opening the queue tab `tab` (queueTabKey) of root's
     // queue (on), or had opened it (off).
@@ -239,6 +284,13 @@ public:
         if (on) m_queues[root].openingTabs.insert(tab);
         else queueTabOpened(root, tab, QString());
     }
+    // Runs on the event loop once an item is claimed, before its launch looks
+    // again at what it was picked on (queueStart).
+    void setQueueLaunchHookForTest(std::function<void(const QString& item)> hook) { m_queueLaunchHook = std::move(hook); }
+    // How long an integration operation waits for its branch.
+    void setRefWaitForTest(qint64 ms) { m_refGate.setMaxWaitMs(ms); }
+    // How long Open PR's and Update PR's pushes may take (0: kGitPushTimeoutMs).
+    void setQueuePushTimeoutForTest(int ms) { m_queuePushTimeoutMs = ms; }
     void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
     bool paneLiveForTest(const QString& paneId) const {
         const DaemonSession* s = findSessionByPaneId(paneId);
@@ -267,6 +319,13 @@ public:
     // How many git processes the queue has run with this subcommand
     // (rev-list, for-each-ref, …) since the daemon process started.
     static int queueGitRunsForTest(const QString& subcommand);
+    // Open PRs are asked about sooner than usual: every wait times `pace`. 0:
+    // nobody follows them, so only what a test asks for happens.
+    void setPrPaceForTest(double pace);
+    // When `root`'s open PRs are asked about next (0: never, as none is open).
+    qint64 prWatchDueForTest(const QString& root) const { return m_queues.value(root).prWatch.nextMs; }
+    // How long each gh run may take (0: as usual).
+    static void setQueueGhTimeoutForTest(int ms);
 
 signals:
     void idleTimeout();
@@ -344,6 +403,10 @@ private:
     void evictTaskIfFinished(const QString& taskId);
     // A pane is gone for good: forget it in parentOf and its child events.
     void forgetPaneTaskState(const QString& paneId);
+    // Keeps the finished proof of `s`, closing (keptproof.h), and tells the
+    // windows.
+    void keepProofOf(const DaemonSession* s);
+    void pushKeptProofs();
     // Done tasks evicted from m_tasks (newest last, at most
     // kMaxEvictedTasks), so asking about one says it is done, not missing.
     struct EvictedTask {
@@ -360,6 +423,9 @@ private:
     void replyEvictedTask(IpcConnection* conn, const QString& action, const EvictedTask& t) const;
     QJsonObject buildStateSnapshot() const;
     void broadcastIpcEvent(const QJsonObject& event);
+    // Whether this window is the one whose word on the session's finished
+    // commands counts (several may show it).
+    bool reportsCommands(const DaemonSession* session, const QString& windowToken) const;
     void handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);
     void handleWaitAgentStatus(IpcConnection* conn, DaemonSession* session, const QString& status, int timeoutMs);
     void resolveStatusWaiters(const QString& sessionId, const QString& newState, bool closed);
@@ -374,9 +440,19 @@ private:
     // Step 2b: tasks, agent mail, worktrees, headless spawn, pane_read, wait_output (daemontasks.cpp).
     QList<panenames::Pane> paneDirectory(IpcConnection* conn, const DaemonSession* caller) const;
     QString shortIdOf(const QString& paneId) const;
+    // Why `raw` can't be the name of `s`, as the window's Automation::giveName
+    // decides it, or empty with `name` set to what will be stored.
+    QString renameError(const DaemonSession* s, const QString& raw, QString* name) const;
+    // Clears `name` from the sessions that don't hold it (exited, or
+    // `replaces`), once another pane has taken it over (panenames::staleHolders).
+    void releaseName(const QString& name, const QString& replaces, const QString& keepId);
     QString senderLabel(const QString& paneId) const;
     taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);
     const taskboard::Task* taskOfWorkerConst(const QString& paneId, const taskboard::Worker** worker = nullptr) const;
+    // Whether `caller` is an agent's pane (an agent running, or a task's
+    // worker) other than `target`, and `target` a queue item's reviewer
+    // (taskboard::isQueueReviewer): then it may not type into or message it.
+    bool agentDrivesQueueReviewer(const DaemonSession* caller, const DaemonSession* target) const;
     void logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
                    const QString& text);
     void saveTask(const taskboard::Task& task);
@@ -384,9 +460,32 @@ private:
     void writeTaskFile(const taskboard::Task& task);
     QJsonObject taskJson(const taskboard::Task& task) const;
     QString closeBlocker(const taskboard::Worker& worker) const;
-    void deliverMail(const QString& paneId, const QString& envelope);
+    // Agent mail (daemontasks.cpp, "Agent mail outbox"). `tag` ties it to a
+    // queue item, so the Queue shows mail Cortland couldn't confirm.
+    struct MailTag {
+        QString root;   // the queue's repository
+        QString item;   // its item id
+        QString kind;   // question, answer, feedback, proposal
+        QString stamp;  // a question's lead_asked: a newer ask makes it stale
+    };
+    // `event`: what it says as a wait_children event, when a worker's news for
+    // its lead (tellLead).
+    void deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag = {},
+                     const QJsonObject& event = {});
     void flushOutbox(const QString& paneId);
-    void workerEvent(const QString& childId, QJsonObject event);
+    // Held: never typed, it waits on the person. Released: it no longer
+    // does (it waits on the agent). Delivering: it's being typed now.
+    enum class MailOutcome { Confirmed, Unconfirmed, Held, Released, Delivering };
+    void mailOutcome(const QString& paneId, const MailTag& tag, MailOutcome outcome, const QString& why);
+    bool mailStillWanted(const QString& paneId, const MailTag& tag) const;
+    void scheduleFlush(const QString& paneId, int ms);
+    // A queue worker's pane: its item, for mail to it (empty: not one).
+    MailTag workerMailTag(const QString& paneId, const QString& kind);
+    bool tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
+                  const QString& taskId, QJsonObject event, const MailTag& tag = {});
+    IpcConnection* takeChildWaiter(const QString& lead);
+    void keepChildEvent(const QString& lead, const QJsonObject& event);
+    QList<QJsonObject> takeChildEvents(const QString& lead);
     void onWorkerSessionExited(DaemonSession* session, int exitCode);
     void handleTask(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& paneId,
                     const QString& callerPane, const DaemonSession* callerSession);
@@ -469,8 +568,56 @@ private:
         bool ticking = false;
         bool tickAgain = false;
         QSet<QString> starting;  // items being started (worktree, task, pane)
-        QSet<QString> checking;  // items whose checks are running
+        QSet<QString> checking;  // items whose checks are running (or waiting for their permit)
+        // Each checking item's current checks: a generation, and the report
+        // they're for. A result from older checks is dropped, never published.
+        struct CheckRun {
+            quint64 generation = 0;
+            QString reported;
+            QString trigger;  // "recheck", "update", or empty (a report)
+        };
+        QHash<QString, CheckRun> checkRuns;
+        quint64 checkGeneration = 0;
+        bool restored = false;  // runner.json was read (queueRestoreRunner)
+        bool checksRecovered = false;  // items left checking by an earlier cortlandd were picked up
+        // Checking items whose failures are being compared with their pinned
+        // base (queueCompareWithBase): the checks' generation, the base's
+        // disposable worktree and the worker's pane it runs as.
+        struct Baseline {
+            quint64 generation = 0;
+            QString dir;
+            QString pane;
+        };
+        QHash<QString, Baseline> baselines;
+        // Merge checks under way (daemoncandidate.cpp), by stack or loose
+        // item: the disposable worktree, the two commits, and who waits.
+        struct Candidate {
+            QString dir;
+            QString head;
+            QString target;
+            QList<std::function<void(const QJsonObject& resp)>> waiters;
+            // Once its checks start (after the heavy-check wait): when, and
+            // the command running, its 1-based place and how many there are.
+            QString started;
+            QString step;
+            int stepIndex = 0;
+            int steps = 0;
+            // That command's last line of output, as last sent (at most
+            // once a second: `throttle`).
+            QString line;
+            std::shared_ptr<verify::LineThrottle> throttle;
+        };
+        QHash<QString, Candidate> candidates;
         QSet<QString> committing;  // items whose report is being checked for uncommitted changes
+        // Items being updated onto their base branch (queue_update_base), and
+        // why each item's next checks run when it isn't a report ("recheck",
+        // "update"), kept on their attempt as `trigger`.
+        QSet<QString> updating;
+        QHash<QString, QString> checkTrigger;
+        // Checking items whose checks couldn't start because no window was
+        // open to run them, and their trigger: they start once one attaches
+        // (queueRunHeldChecks).
+        QHash<QString, QString> windowWaiting;
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
         QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict
@@ -478,9 +625,15 @@ private:
         QHash<QString, int> reports;   // the worker's reports, by item: one since a snapshot makes it stale
         QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
         bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
+        bool waitsOnGit = false;  // a ready item waits on a branch only git changes: the clock looks again
+        qint64 mergeTickMs = 0;  // when the clock last ticked it for items waiting on a merge (queueCheckLimits)
         qint64 prunedMs = 0;  // when [queue] retain_days last pruned its finished runs (queuePrune)
         QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
         QSet<QString> workerGoing;  // items whose gone worker is being sent to review (queueWorkerGone)
+        QSet<QString> resuming;     // items whose gone worker is being resumed (queueResumeItem)
+        // Running items whose gone worker resumes by itself once a window is
+        // open to show its pane ([queue] auto_resume), with why it's gone.
+        QHash<QString, QString> resumeWaiting;
         // Workers whose turn ended without a report, by worker id: their idle
         // clock and whether they've been nudged ([queue] idle_timeout). In
         // memory only: a restart starts each clock over at the next turn.
@@ -488,7 +641,45 @@ private:
         // Running items whose worker's turn ended with background shells
         // still running (Claude Code's footer), by item: queue_list's "shells".
         QHash<QString, int> shells;
+        // Open PR / Push to PR at work, by unit (stack or loose item): never
+        // two at once for one unit, whichever window or click asks. And the
+        // failure of one whose caller was gone before it ended (a window
+        // gives up waiting after a minute), until the next try or accept.
+        struct Publish {
+            bool working = false;
+            QString commit;
+            QString error;
+        };
+        QHash<QString, Publish> publishes;
+        // Watching its open PRs (queuePrWatch): one round at a time, and one
+        // more after it for what was asked meanwhile.
+        struct PrWatch {
+            bool working = false;
+            bool again = false;
+            qint64 againOlderThan = -1;
+            qint64 nextMs = 0;  // when the next round is due (0: no PR is open)
+        };
+        PrWatch prWatch;
+        // Each unit's integration status, as queue_list or queue_show last
+        // read it (queueViewsRead).
+        QHash<QString, QString> viewStatus;
+        // Fixes being started, by unit; and the branches with one started,
+        // each as last looked at (queueWatchFixes).
+        QSet<QString> fixStarting;
+        QSet<QString> rerunning;  // units whose CI is being re-run (queueRerunCi)
+        QSet<QString> branchUpdating;  // units whose PR's branch GitHub is asked to update (queueUpdateBranch)
+        struct FixWatch {
+            QString unit;
+            queue::Item item;  // whose branch it is
+            QString mark;      // its commit's
+            QString pane;      // the open one of the fix's agent
+        };
+        QHash<QString, FixWatch> fixBranches;
+        bool fixWatching = false;
     };
+    // The unit's integration view (queue_list, queue_show) with `publishing`
+    // or `publish_error` from that, and `fix_pane`, its fix's agent's.
+    QJsonObject withPublish(const QString& root, QJsonObject integration) const;
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
     void handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
@@ -508,6 +699,11 @@ private:
     };
     QJsonObject queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped = false,
                          const QString& adder = {}, bool restricted = false, const QueueAddAs& as = {});
+    // A fix item (docs/queue.md, "Before a fix item is added"): compared with
+    // what the queue and the default branch have, then queueAdd. An agent's
+    // that may be known already is refused until it says why it isn't.
+    void queueAddFix(IpcConnection* conn, const QJsonObject& r, const QString& root, bool agent, const QString& adder,
+                     bool restricted);
     // Proposed plans (docs/queue.md, "Proposed plans"): queue_propose from an
     // agent's pane, and the person's Add, Change and Discard from the panel.
     void queueProposal(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root,
@@ -523,11 +719,56 @@ private:
     // folder (queue::pruneQueue; never a branch), at most once per
     // kQueuePruneEveryMs per repository. From queueWatch.
     void queuePrune(const QString& root);
+    static constexpr qint64 kMergeTickEveryMs = 10 * 1000;  // how often a merge or pull is looked for (queueCheckLimits)
     static constexpr qint64 kQueuePruneEveryMs = 60 * 60 * 1000;
+    // How long the queue folder settles before queueFolderChanged, and how
+    // long while a dropped file's item can't be saved (a full disk).
+    static constexpr int kQueueFolderDebounceMs = 250;
+    static constexpr int kQueueSaveRetryMs = 5000;
     void queueFolderChanged(const QString& root);
     // `needs`: an item that just came to need you ({id, title, kind, reason,
     // pane}), for the window's desktop notification.
     void queueChanged(const QString& root, const QJsonArray& renamed = {}, const QJsonObject& needs = {});
+    // Integration views were read: queueChanged when git now finds a unit
+    // merged that was last read as something else.
+    void queueViewsRead(const QString& root, const QJsonArray& views);
+    // The integration view's lookups (daemonqueue_integration.cpp): what
+    // origin and GitHub said, kept for every repository; and a lookup of
+    // what's due, in the background, a few at a time, queueChanged once it
+    // tells something new.
+    std::shared_ptr<daemonqueue::IntegrationCache> queueIntegrationCache();
+    void queueIntegrationLookUp(const QString& root, const daemonqueue::IntegrationLookups& what);
+    // Open PRs (daemonqueue_pr.cpp; docs/queue.md, "While a PR is open"):
+    // asks in the background about those that are due, or (from 0 up) whose
+    // answer is older than olderThanMs, records the units they merged, and
+    // sets m_prClock for the next that's due. With no PR open it's off.
+    void queuePrWatch(const QString& root, qint64 olderThanMs = -1);
+    // Every repository's, as a window comes to the front or attaches.
+    void queuePrWatchAll();
+    void queuePrSchedule();
+    // A unit's work is all merged: its card goes, as Close has it go.
+    void queuePrMerged(const QString& root, const QString& def, const QString& unit, const QString& commit);
+    // Fix with an agent (daemonqueue_fix.cpp; docs/queue.md): finds
+    // what's wrong with the unit's PR (a conflict, else failed checks) and
+    // answers with the worktree to open the agent in, its argv and its
+    // brief; or with the pane it's open in already.
+    void queueStartFix(IpcConnection* conn, const QString& root, const QString& id);
+    // Re-run CI (daemonqueue_rerun.cpp; docs/queue.md, "A check GitHub
+    // stopped"): asks GitHub to run the failed and cancelled jobs of the
+    // unit's PR again, as you click it.
+    void queueRerunCi(IpcConnection* conn, const QString& root, const QString& id);
+    void queueUpdateBranch(IpcConnection* conn, const QString& root, const QString& id);
+    // The open pane of the agent `unit`'s fix was started with, if any.
+    QString queueFixPane(const QString& root, const QString& unit, const queue::Item& item) const;
+    // A fix's commits, `from` (accepted) to `to`, accepted by you: why not, or empty.
+    QString queueAcceptFix(const QString& root, const QString& id, int commits, const QString& from, const QString& to);
+    // The branches with a fix started, watched for new commits, and for the
+    // agent's pane opening or closing, until their card is gone; and the next
+    // look at them.
+    void queueWatchFixes(const QString& root);
+    void queueFixWatchNext(const QString& root);
+    static constexpr int kQueueFixWatchMs = 2000;
+    QTimer* m_prClock = nullptr;
     // `kind` and `reason` override the item's (a review's: "review" and the
     // verdict).
     void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId, const QString& kind = {},
@@ -544,9 +785,16 @@ private:
     };
     QueueStackSnap queueStackSnap(const QString& root, const QString& stack);
     void queueStackReadyCheck(const QString& root, const QString& stack, const QueueStackSnap& before);
+    // A loose item's Ready for PR card, likewise: the items as they stood
+    // before an accept or drop of it or any fix in its chain (a fix of a fix
+    // included), then the needs event {kind: "loose_ready", …} once the card
+    // is ready (no fix of it open, a draft included) at a branch and commit it wasn't before and isn't dismissed:
+    // Open PR, or Push to PR when its PR lacks that commit. `item` is any
+    // item of the chain; nothing for one in a stack.
+    void queueLooseReadyCheck(const QString& root, const QString& item, const QList<queue::Item>& before);
     // A worker's turn ended without a report: a usage limit pauses the
-    // runner, a sandbox denial blocks the item (never silent); else its idle
-    // clock starts, and the footer's background shells go on the item.
+    // runner, a sandbox denial or an API error blocks the item (never
+    // silent); else its idle clock starts, and the footer's background shells go on the item.
     void queueTurnEnded(const QString& root, queue::Item& item, const QString& paneId);
     // The worker works again, reported, asked or exited: no idle clock and no
     // background shells on its item (`workerId` and `itemId`).
@@ -556,23 +804,46 @@ private:
     void queueCheckIdle(const QString& root, queue::Item& item, qint64 nowMs);
     // Stops a running item's worker (its process; the pane stays to read)
     // and sends the item to review with `reason`: timeout and budget_usd.
-    void queueStopWorker(const QString& root, queue::Item& item, const QString& reason);
+    // `timedOutAfter`: the limit a timeout stopped it at (a pause Resume carries on).
+    void queueStopWorker(const QString& root, queue::Item& item, const QString& reason, const QString& timedOutAfter = {});
     // Every few seconds while items run: their timeouts, idle workers
     // (queueCheckIdle), and workers whose session is gone without an exit
     // (queueSweepGoneWorkers).
     void queueCheckLimits();
     // A running item whose worker's pane or session is gone
     // without the worker reporting (a closed pane or tab, task close, a
-    // cortlandd restart) goes to review with `why`, as an exit does. Its
-    // worktree is left as it is; uncommitted changes there are named in the
-    // reason.
+    // cortlandd restart) is resumed in its conversation by itself, up to
+    // [queue] auto_resume times a run, once a window is open to show it.
+    // Past that, without a conversation, or if the resume fails, it goes to
+    // review with `why`, as an exit does. Its worktree is left as it is;
+    // uncommitted changes there are named in the reason.
     void queueWorkerGone(const QString& root, const QString& id, const QString& why);
+    // queueWorkerGone's end: the item to review with `reason`.
+    void queueWorkerToReview(const QString& root, const QString& id, const QString& reason);
+    // A window can show panes: localWindowClient or activeWindowClient.
+    bool queueHasWindow() const;
+    // A window attached: items waiting on one (a resume, a gone reviewer)
+    // go on, as the runner's starts do.
+    void queueWindowAttached();
+    // A reviewing item whose reviewer is gone before its verdict (it exited,
+    // its pane closed, Cortland restarted): a fresh reviewer on the same
+    // review, once a review and once a window is open; else (its replacement
+    // gone too, or no reviewer can start) it's yours, with `verdictText`
+    // and `forYou` as queueApplyVerdict takes them.
+    // `yours` (what you can do about it) ends the text only when it's yours.
+    void queueReviewerGone(const QString& root, queue::Item& item, const QString& verdictText, const QString& forYou,
+                           const QString& yours = {});
+    // The sweep for reviewers: reviewing items whose reviewer's session is
+    // gone (or from before this cortlandd and not live).
+    void queueSweepGoneReviewers(const QString& root);
     // The sweep: items in `root` whose worker this cortlandd saw live and is
     // gone now, started before this cortlandd (a restart), or never seen
     // within a minute of starting.
     void queueSweepGoneWorkers(const QString& root);
     // destroySession's hook: `paneId`'s session went without an exit event.
     void queueWorkerSessionGone(const QString& paneId);
+    // A pane asked to draft an answer closed (or its program ended) without one.
+    void queueDrafterGone(const QString& paneId);
     // A worker's cost from its telemetry: budget_usd.
     void queueWorkerCost(const QString& paneId, double costUsd);
     QTimer* m_queueClock = nullptr;
@@ -582,9 +853,62 @@ private:
     // A message reached a worker pane: a blocked item's answer.
     void queueMessaged(const QString& paneId);
     void queueTick(const QString& root);
+    void queueConfigChanged();
+    // `deps`: the items it's after, as it was picked on them. Looked at again
+    // before its branch is made and before its pane opens; moved, it isn't
+    // started and the runner picks again.
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
-                    const QStringList& handoffReports);
+                    const QStringList& handoffReports, const QList<queue::Item>& deps);
     void queueRunChecks(const QString& root, const QString& id);
+    // Its checks never started, for want of a window: the item stays
+    // checking (and holds no slot) until one attaches.
+    void queueHoldChecks(const QString& root, const QString& id);
+    // A window attached: the held checks run, oldest report first, each once
+    // a window has its worker's pane back. `tries` more looks, then anyway.
+    void queueRunHeldChecks(int tries);
+    // The checks' result for the report `reported`, taken: published, kept
+    // as an attempt, and to review or back to the worker. `base`: how its
+    // failures compared with the pinned base (null: nothing was compared).
+    void queueSettleChecks(const QString& root, const QString& id, quint64 generation, const QString& reported,
+                           const QJsonObject& resp, qint64 waitedMs, const queue::BaseComparison* base);
+    // Failures the worker could fix are compared with the item's pinned base
+    // first (daemonbaseline.cpp, docs/queue.md "The base"): true when that's
+    // under way or done, and queueSettleChecks follows from it.
+    bool queueCompareWithBase(const QString& root, const QString& id, quint64 generation, const QString& reported,
+                              const QJsonObject& resp, qint64 waitedMs);
+    // The item's comparison isn't wanted any more: its run stops, its
+    // worktree goes.
+    void queueBaselineCancel(const QString& root, const QString& id);
+    // Removes a disposable base worktree (off the event loop).
+    void queueBaselineRemove(const QString& root, const QString& dir);
+    // Base worktrees an earlier cortlandd left: removed.
+    void queueBaselineSweep(const QString& root);
+    // --- Merge readiness (daemoncandidate.cpp, docs/queue.md) ---
+    // queue_merge_check: the checks of `id`'s accepted commit combined with
+    // its target, both as they are now; `wait`: answered once they end.
+    void queueCandidateCheck(IpcConnection* conn, const QString& root, const QString& id, bool wait);
+    void queueCandidateStart(const QString& root, const QString& unit, const QString& head, const QString& target,
+                             const QString& targetBranch, bool sandboxed);
+    // What the views say of a check under way ("checking", "waiting"; empty: none).
+    void queueCandidateState(const QString& root, const QString& unit, const QString& state, const QString& reason = {});
+    // The running command printed more: its last line goes to the views at
+    // most once a second (a queue_merge_line event, not a whole refresh).
+    void queueCandidatePrinted(const QString& root, const QString& unit, const QString& dir);
+    void queueCandidateLineDue(const QString& root, const QString& unit, const QString& dir);
+    void queueCandidateLine(const QString& root, const QString& unit);
+    // queue_merge_output: what the running command has printed so far.
+    QJsonObject queueCandidateOutput(const QString& root, const QString& unit) const;
+    // Stops it: nothing is kept, and its worktree goes. False when none ran.
+    bool queueCandidateCancel(const QString& root, const QString& unit, const QString& why);
+    // An item was accepted, dropped or retried: its unit's check is for what was.
+    void queueCandidateItemMoved(const QString& root, const queue::Item& item);
+    // The checks under way, unit → worktree; and, with those as they were when
+    // `view` was asked for, stops one whose commits the view no longer has.
+    QHash<QString, QString> queueCandidateRuns(const QString& root) const;
+    void queueCandidateViewed(const QString& root, const QHash<QString, QString>& before, const QJsonObject& view);
+    void queueCandidateRemove(const QString& root, const QString& dir);
+    // Worktrees an earlier cortlandd's checks left: removed.
+    void queueCandidateSweep(const QString& root);
     // A worker's report: its uncommitted changes go back to it, else its checks run.
     void queueReportCommitted(const QString& root, const QString& id, const QString& task, const QString& report);
     // The queue tab `tab` was opened (its first pane `opened`, or none: it
@@ -605,15 +929,59 @@ private:
     // not in the item). Saves the item.
     void queueEndRun(const QString& root, const queue::Item& run, bool removeWorktree, bool force);
     // Items started on `id`'s work go stale (it was retried or dropped).
-    void queueMarkStale(const QString& root, const QString& id);
+    // `only`: just that one of them.
+    void queueMarkStale(const QString& root, const QString& id, const QString& only = {});
     // Accept and send back, as you (queue_accept, queue_send_back) or the
     // reviewer (its verdict, as far as [queue] review lets it): the item is
     // saved, its task logged, and the worker's run ended or messaged. Empty
     // when done, else why not (the item is left as it was).
-    QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    // `commit` is the commit its branch has as it's accepted (resolved off
+    // the event loop by the caller): kept as accepted_commit, what a PR of
+    // it publishes. Empty: the branch couldn't be read, so none is kept.
+    QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text,
+                            const QString& commit);
     // Why send back can't go now (not in review, or its worker has ended), if it can't.
-    QString queueSendBackError(const queue::Item& item) const;
-    QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    QString queueSendBackError(const QString& root, const queue::Item& item) const;
+    // `done`, when given, hears how it went once it has: at once, or once a
+    // gone worker is resumed to take the feedback (empty: sent).
+    // Keeps Send back's undelivered feedback for the next try
+    // (unsentFeedbackPath), and returns `why` saying so.
+    QString queueKeepFeedback(const QString& root, const QString& id, const QString& text, const QString& why);
+    QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text,
+                              std::function<void(const QString&)> done = {});
+    // Resume (docs/queue.md, "Resume"): why `item`'s worker can't be resumed
+    // now (it's live, its conversation is unknown, its worktree or task is
+    // gone), else empty; and the resume itself: a new worker of its task, in
+    // its role, launched with its agent's resume command in its worktree and
+    // branch with the same sandbox, in the queue's tab. The item runs again
+    // once its pane is open; then `feedback` (a send back's), if any, is
+    // delivered from `by`. `done` hears the error, or empty once it runs.
+    // `automatic` (queueWorkerGone's): a running item whose worker is gone,
+    // resumed without leaving running; `gone` says why, for its prompt.
+    QString queueResumeError(const QString& root, const queue::Item& item, bool automatic = false) const;
+    // Move to draft (docs/queue.md, "Move to draft"): why `item`, as it is
+    // now, can't go back to draft, or empty. queue::unreadyBlocker, then what
+    // only this cortlandd knows: the runner starting it (its launch has won),
+    // or anything of a run of it still live (checks, a review, a task).
+    QString queueUnreadyError(const QString& root, const queue::Item& item) const;
+    // Why `item`'s branch can't be rewritten: an item started on it, or is
+    // starting after it. Empty when none.
+    QString queueBuiltOnError(const QString& root, const queue::Item& item) const;
+    QString queueUnreadyLiveError(const QString& root, const QString& id) const;
+    // An item's task, as the queue left it: this cortlandd's, else read back
+    // from its task file in `root`'s tasks folder (it started before a
+    // restart) and taken in. Null when the file's missing, not that task's,
+    // done, or not the queue's; `file` says where it looked.
+    taskboard::Task* queueTaskOf(const QString& root, const QString& taskId, QString* file = nullptr);
+    void queueResumeItem(const QString& root, const QString& id, const QString& by, const QString& feedback,
+                         std::function<void(const QString&)> done, const QString& gone = {});
+    // A queue worker's or reviewer's pane: its agent conversation (as the
+    // lead's, from its launch argv, else its transcript) and, sandboxed, its
+    // workspace, recorded on its item once known.
+    void queueRecordConversation(const QString& paneId);
+    // The spawn request for an item's worker in its task (queueStart, resume).
+    QJsonObject queueWorkerSpawn(const QString& root, const queue::Item& item, const QString& taskId,
+                                 const QStringList& argv, bool brief, const QStringList& identity) const;
     // Closes a queue pane (a worker's or reviewer's) in its window, its tab
     // too when it's the last there.
     void queueClosePane(const QString& paneId);
@@ -635,21 +1003,32 @@ private:
     // review, its reason saying why.
     bool queueReviewTrusted(const QString& root, queue::Item& item);
     void queueSpawnReviewer(const QString& root, const QString& id, const QString& head, const QString& tree);
+    // Weakened tests (docs/queue.md): keeps a scan on the item it's of, and
+    // scans one that went to review with no agent to review it.
+    void queueRecordWeakened(const QString& root, queue::Item& item, int reported, const daemonqueue::WeakenedScan& scan);
+    void queueScanWeakened(const QString& root, const QString& id);
     // Reviews started before this cortlandd whose reviewer is gone become
     // the person's ("the reviewer stopped: Cortland restarted"). Once per
     // repository, from queueWatch.
     // Also a question asked of a lead before it, whose lead's pane is gone.
     void queueRecoverReviews(const QString& root);
+    // A runner's on/off and why it paused itself, kept across restarts
+    // (queue::RunnerState, queue::RunnerStore): written whenever they change,
+    // read once per repository, from queueWatch.
+    void queueSaveRunner(const QString& root);
+    void queueRestoreRunner(const QString& root);
     // After a restart: the queues open queue tasks name are loaded, so
-    // their timeouts and lead_timeout run before any queue action.
+    // their timeouts and lead_timeout run before any queue action, and those
+    // whose runner was on, so it goes on.
     void queueLoadTaskRoots();
     void queueVerdict(IpcConnection* conn, const QJsonObject& r, const QString& callerPane);
     // Records `verdict` (and its whole text) on the item, in its reviews
     // file and its task, closes the reviewer's pane, and acts on it.
     // `forYou`: not acted on whatever the mode, for this reason (the
     // reviewer changed the worktree, or it stopped).
+    // `head`: the branch's commit as the verdict came, which an accept keeps.
     QJsonObject queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict, const QString& text,
-                                  const QString& by, const QString& forYou = QString());
+                                  const QString& by, const QString& forYou = QString(), const QString& head = QString());
     // What the item's reviewer sends its lead: a report or question isn't a
     // verdict, an exit or a second turn without one hands it to you.
     void queueReviewerEvent(const QString& root, taskboard::Task& task, taskboard::Worker& reviewer,
@@ -663,14 +1042,16 @@ private:
     // `question` is the whole question.
     void queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane, const QString& question);
     // The lead's question is yours now (it didn't answer in time, its pane
-    // closed, or it escalated): `note` shows above the question.
+    // closed, or it escalated): `note` shows above the question. An
+    // escalation may come with the `reply` the lead proposes you send.
     void queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,
-                           const QString& by, const QString& text = {});
+                           const QString& by, const QString& text = {}, const QString& reply = {});
     // queue_answer and queue_escalate, from the item's lead's pane only.
     void queueLeadReply(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane);
     // The rest, once the item and its repository are found (and loaded).
+    // `key` (--for): the question it replies to; refused once it's another.
     void queueLeadReplyIn(IpcConnection* conn, const QString& action, const QString& id, const QString& text,
-                          const QString& root, queue::Item item);
+                          const QString& reply, const QString& key, const QString& root, queue::Item item);
     // The item's worker's pane, if it's open.
     QString queueWorkerPane(const queue::Item& item) const;
     // The lead's agent conversation (docs/queue.md, "The lead"): recorded from
@@ -679,18 +1060,34 @@ private:
     void queueRecordLeadConversation(const QString& leadPane, QString& conversation, QString& workspace) const;
     QStringList queueSameConversation(const queue::Item& item, const QString& workerPane) const;
     void queueMoveLead(const QString& root, queue::Item& item, const QString& to, const QString& question);
+    // Change lead (docs/queue.md, "Change the lead"): yours, never an agent's.
+    // `want` is anything pane commands take, or "none". The pane must be live,
+    // run an agent, and not be a worker's or reviewer's of any task; sets *pane
+    // (kNoLead for none) or returns why not.
+    QString queueLeadPaneError(const QString& want, QString* pane) const;
+    // Moves lead: on the stack and its unfinished items (a loose item: itself)
+    // to `to`, with its conversation; a question waiting on the old lead is
+    // asked of the new one (none: it's yours). queue_set_lead's reply.
+    QJsonObject queueSetLead(const QString& root, const QString& id, const QString& to);
+    // The panes that may lead (queue_lead_panes): live, an agent, no task's worker or reviewer.
+    QJsonArray queueLeadCandidates() const;
     // Ask an agent (docs/queue.md, "Ask an agent"): a draft of your answer to
     // a question that's yours, from the lead's pane (or the one its
     // conversation moved to) or a pane opened for it. queue_ask_agent is
     // yours (the drawer's button); queue_draft only from the pane asked, while
     // the item still waits on that question. Neither reaches the worker.
-    void queueAskAgent(IpcConnection* conn, const QString& root, queue::Item item);
+    // `another`: a second opinion, so not the lead but a pane opened for it.
+    void queueAskAgent(IpcConnection* conn, const QString& root, queue::Item item, bool another = false);
     void queueDraft(IpcConnection* conn, const QJsonObject& r, const QString& callerPane, bool restricted);
     void queueDraftIn(IpcConnection* conn, const QJsonObject& r, const QString& root, queue::Item item,
                       QJsonObject record);
     // The worker's latest question (its task log's) and when it was asked:
-    // what a draft is for. Empty when the task's log has none.
-    QPair<QString, QString> queueOpenQuestion(const queue::Item& item) const;
+    // what a draft is for. Empty when the task's log has none. With `qdir`, a
+    // task not loaded (after a restart) is read from its file.
+    QPair<QString, QString> queueOpenQuestion(const queue::Item& item, const QString& qdir = {}) const;
+    // The lead's escalation of the question the item waits on now, while it's
+    // yours (else empty): queue_show's lead_advice.
+    QJsonObject queueLeadAdvice(const QString& qdir, const queue::Item& item) const;
     // The item's draft request, while it's for the question it waits on now
     // (else empty), and as queue_show shows it (state asking | in | gone).
     QJsonObject queueCurrentDraft(const QString& qdir, const queue::Item& item) const;
@@ -699,17 +1096,26 @@ private:
     // a pane Cortland opened for it closes.
     void queueEndDraft(const QString& qdir, const queue::Item& item);
     // Your Send with a draft in the box (pane_message's queue_draft): logged
-    // in the answers as yours, drafted by the agent.
-    void queueDraftSent(const QString& workerPane, const QString& id, const QString& text);
+    // in the answers as yours, drafted by the agent (`from`: whose text it
+    // was, when more than one offered some; empty: the draft in now).
+    void queueDraftSent(const QString& workerPane, const QString& id, const QString& text, const QString& from);
     QHash<QString, QueueRunner> m_queues;
+    std::shared_ptr<daemonqueue::IntegrationCache> m_integration;
     const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 
-    // Checks for sessions with no pane (daemonchecks.cpp): the project's
-    // commands after a turn that changed files, as a window runs them for its
+    // Checks for sessions with no pane, and for queue workers in a tab or not
+    // (daemonchecks.cpp): the project's commands after a turn that changed files, as a window runs them for its
     // panes, with the same VerifyModel and TurnCoordinator.
     void initChecks();
+    void initProofAgain();
     // Whether cortlandd, not a window, runs this session's checks.
     bool ownsChecks(const DaemonSession* s) const;
+    // The worker of a task with a queue item: its checks stay cortlandd's in a tab.
+    bool isQueueWorker(const DaemonSession* s) const;
+    // Follows the turns of sessions whose checks have become cortlandd's: a
+    // window that checked them went, or their queue task was set up.
+    void takeUpTurns();
+    void takeUpTurn(DaemonSession* s);
     // Follows a session's turns: one it checks, or a pane's with no window.
     void feedTurn(DaemonSession* s);
     // The session is no longer cortlandd's to check: a window has it now, or
@@ -719,6 +1125,145 @@ private:
     void updateChecks();
     QStringList checkSandboxArgs(DaemonSession* s);
     void runChecksFor(IpcConnection* conn, const DaemonSession* s, bool wait);
+
+    // --- Heavy checks across worktrees (daemongate.cpp) ---
+    // cortland-ctl verify and the queue's checks on a report run once their
+    // repository (every worktree of it together, queue::repositoryIdentity)
+    // has a free heavy-check permit ([queue] heavy_checks, 1 by default):
+    // queue::CheckGate decides who goes next, fairly, and how long one may
+    // wait ([queue] check_wait). One caller of a ticket:
+    struct GateCall {
+        QString pane;   // whose checks: they run as cortland-ctl verify --wait from it
+        QString item;   // a queue item's checks (its id), or empty
+        QString queueRoot;
+        // Still wants them (its client is still there); unset: always.
+        std::function<bool()> alive;
+        // The result, as cortland-ctl verify --wait gets it, and how long
+        // it waited for the permit.
+        std::function<void(const QJsonObject& resp, qint64 waitedMs)> done;
+        // Runs something else than the pane's checks under the permit (a
+        // queue item's checks on its base): `answer` gets what `done` would.
+        std::function<void(std::function<void(const QJsonObject& resp)> answer)> launch = {};
+        // `launch` needs no pane (a merge check: its work is accepted, so its
+        // worker's is gone).
+        bool paneless = false;
+        // Set for `verify --wait` from a queue item's worker's own pane: its
+        // time in line isn't the item's running time (CheckWait).
+        QString waiterRoot, waiterItem, waiterTask, waiterId;  // the queue, the item, its task and worker
+        quint64 wait = 0;  // its CheckWait while it's in line (gateEnter)
+    };
+    struct GateTicket {
+        QList<GateCall> calls;  // waiting for the permit, or running
+        int running = 0;        // calls whose checks were started and haven't answered
+        bool started = false;
+        QString loggedWait;     // a queue item's task was told it waits
+    };
+    // Asks for `pane`'s permit. `entered(granted, reason)` says at once (once
+    // its checkout is known) whether the checks start now or wait, and why.
+    // `joinRunning`: join checks already running in that worktree (cortland-ctl
+    // verify) rather than wait for a run of its own after them (a report).
+    void gatedChecks(GateCall call, const QString& label, bool joinRunning,
+                     std::function<void(bool granted, const QString& reason)> entered = {});
+    void gateEnter(GateCall call, const QString& worktree, const QString& label, bool joinRunning,
+                   std::function<void(bool granted, const QString& reason)> entered);
+    // A queue item's checks, narrowed when its whole change since `base` (its
+    // pinned commit) is shown to be covered by one `narrow` check of its
+    // verify.toml (verify::narrowFor): that check runs now, with no permit,
+    // and `call.done` gets its result. `started(what)` says so as it starts.
+    // `full(why)` for anything else, including a run that was refused when
+    // it came to start: the caller asks for the full checks (gatedChecks).
+    // `why` is empty when the repository narrows nothing. `worktree` is the
+    // item's: the pane must be in it.
+    void narrowOr(GateCall call, const QString& base, const QString& worktree,
+                  std::function<void(const QString& what)> started, std::function<void(const QString& why)> full);
+    // Runs a granted ticket's calls that haven't started.
+    void gateStart(quint64 ticket);
+    void gateLaunch(quint64 ticket, const GateCall& call, qint64 waitedMs);
+    // A call's checks answered: the permit goes once none of its calls run.
+    void gateCallEnded(quint64 ticket);
+    void gateGranted(const QList<quint64>& tickets);
+    // Gives up waits past check_wait; timed by m_gateClock.
+    void gateExpire();
+    void gateArm();
+    // A queue item's checks aren't wanted any more (it left checking): its
+    // waiting calls go; a run already going finishes, and its result is
+    // dropped (queueRunChecks's generation).
+    void gateCancelItem(const QString& queueRoot, const QString& item);
+    // [queue] heavy_checks and check_wait, read again.
+    void gateConfigure();
+    // Checking items whose checks wait for a permit or a window, by queue root.
+    QSet<QString> gateWaitingItems(const QString& queueRoot) const;
+    // Why each of them waits, by item id.
+    QHash<QString, QString> gateWaitReasons(const QString& queueRoot) const;
+    // queue_status's heavy_checks: the permit's use for root's repository.
+    QJsonObject gateStatus(const QString& queueRoot) const;
+    queue::CheckGate m_gate;
+
+    // A queue item's worker in line for the permit (docs/queue.md, "Limits"):
+    // the time from sinceMs isn't out of the item's run clock yet.
+    struct CheckWait {
+        QString root, item, task, worker;
+        qint64 sinceMs = 0;
+        qint64 seenMs = 0;  // when its caller was last seen waiting
+        std::function<bool()> alive;
+        bool of(const QString& r, const queue::Item& it) const {
+            return root == r && item == it.id && task == it.task && worker == it.workerId;
+        }
+    };
+    QHash<quint64, CheckWait> m_checkWaits;
+    quint64 m_checkWaitNext = 0;
+    // Takes `item`'s waits so far out of its clock, in memory only.
+    bool checkWaitsSkip(const QString& root, queue::Item& item, qint64 nowMs) const;
+    // Its waits so far are out of its clock: the ones going on start again
+    // from now, and those whose caller went are forgotten.
+    void checkWaitsRestart(const QString& root, const queue::Item& item, qint64 nowMs);
+    // Both, on the item's file.
+    void checkWaitsSave(const QString& root, const QString& id);
+    // A call left the line (granted, or given up).
+    void checkWaitEnd(const GateCall& call);
+    // From the queue's clock: notes the callers still waiting, and ends the
+    // waits of those that went.
+    void checkWaitsLook();
+    // queue::apply, for an event that can take an item out of running: its
+    // waits so far come out of its clock first. The caller saves the item.
+    bool queueApply(const QString& root, queue::Item& item, queue::Event event, QString* error = nullptr,
+                    const QString& reason = {});
+
+    // --- One integration operation per branch (daemongate.cpp) ---
+    // Open PR, Push to PR and Update onto its base each change one branch
+    // (origin's copy of it, or this repository's). Whichever client asks, one
+    // at a time per repository and branch; another branch doesn't wait for it.
+    // The rest wait in line as callbacks (no thread, no runner slot), by the
+    // rules of the heavy checks' permits. Held by a RefHold: let go when the
+    // last copy goes, however the operation ended. In memory only, so a
+    // restart holds nothing.
+    struct RefHold {
+        QPointer<DaemonServer> server;
+        quint64 ticket = 0;
+        QString branch;
+        ~RefHold() { if (server) server->refLeave(ticket); }
+    };
+    using RefHeld = std::shared_ptr<RefHold>;
+    struct RefWaiter {
+        std::function<bool()> alive;  // its client is still there
+        std::function<void(const RefHeld& held, const QString& error)> go;
+    };
+    // `go` is called once, later, on the event loop: with the hold, or with
+    // none and why (it waited too long). Never, when `alive` says no by then.
+    void refEnter(const QString& root, const QString& branch, const QString& label, std::function<bool()> alive,
+                  std::function<void(const RefHeld& held, const QString& error)> go);
+    void refLeave(quint64 ticket);
+    void refGranted(const QList<quint64>& tickets);
+    void refArm();
+    // queue_status's integrating: who holds and who waits, by branch.
+    QJsonArray refStatus(const QString& root) const;
+    static constexpr qint64 kRefWaitMs = 10 * 60 * 1000;
+    queue::CheckGate m_refGate{1, kRefWaitMs};
+    QHash<quint64, RefWaiter> m_refWaiters;
+    quint64 m_refAsked = 0;
+    QTimer* m_refClock = nullptr;
+    QHash<quint64, GateTicket> m_gateTickets;
+    QTimer* m_gateClock = nullptr;
     // Nothing is running or waiting to run. (A failure waiting to be delivered
     // has a session, which keeps the daemon by itself.)
     bool checksIdle() const;
@@ -853,13 +1398,37 @@ private:
     // The last proof each pane that isn't a task's worker sent (proof::toJson);
     // windows get it as a `proof` state event.
     QHash<QString, QJsonObject> m_paneProofs;
-    QHash<QString, QStringList> m_outbox;
+    // Finished proof whose pane has closed, newest first, until the person
+    // dismisses it (keptproof.h); windows get it as `kept_proofs`.
+    QList<QJsonObject> m_keptProofs;
+    // One message on its way into a pane: typed only while its agent sits at
+    // its prompt with an empty input box, then Enter, then confirmed by the
+    // agent starting its turn (docs/protocol.md, "Agent mail").
+    struct OutMail {
+        QString envelope;
+        MailTag tag;
+        enum Stage { Queued, Pasted, Entered } stage = Queued;
+        QString sessionId;      // the session it was typed into
+        qint64 stageMs = 0;     // when it reached its stage
+        quint64 outputAt = 0;   // the pane's output bytes then
+        qint64 heldSinceMs = 0; // waiting on the person since
+        QString held;           // why it waits
+        bool heldReported = false;
+        bool started = false;   // the agent started its turn after Enter
+        QJsonObject event;      // a worker's news: the lead's next wait takes it instead, until it's typed
+    };
+    QHash<QString, QList<OutMail>> m_outbox;
     QSet<QString> m_flushing;
+    int m_mailHumanMs = 20000;   // waiting on the person: the Queue hears
+    int m_mailConfirmMs = 5000;  // the agent must start its turn by then
+    // Workers' news for a lead with no running session to type it into.
     QHash<QString, QList<QJsonObject>> m_childEvents;
     QList<ChildWaiter> m_childWaiters;
     QStringList m_windowEnv;
     TurnCoordinator* m_turns = nullptr;
     VerifyModel* m_verify = nullptr;
+    // Run again, from the proof card.
+    ProofAgain* m_proofAgain = nullptr;
     RiskAlarm* m_risk = nullptr;  // by session id
     int m_riskScans = 0;
     QHash<QString, QSet<QString>> m_riskRoots;  // by session id, the checkouts it was scanned in here
@@ -877,6 +1446,8 @@ private:
     QSet<QString> m_dirtyTasks;
     int m_taskFileWrites = 0;
     int m_queueSnapDelayMs = 0;
+    int m_queuePushTimeoutMs = 0;  // 0: kGitPushTimeoutMs (setQueuePushTimeoutForTest)
+    std::function<void(const QString&)> m_queueLaunchHook;
     int m_queueReviewSnaps = 0;
     QString m_lastError;
 };

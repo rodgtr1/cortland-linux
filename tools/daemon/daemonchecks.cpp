@@ -1,5 +1,5 @@
-// Checks for sessions with no pane: what a window does for its panes
-// (src/main.cpp), here for the workers no window has. docs/cortlandd.md,
+// Checks for sessions with no pane, and for queue workers wherever they are:
+// what a window does for its other panes (src/main.cpp). docs/cortlandd.md,
 // "Checks for Headless Workers".
 
 #include "daemonserver.h"
@@ -8,6 +8,7 @@
 #include "agentstate.h"
 #include "config.h"
 #include "ipcserver.h"
+#include "keptproof.h"
 #include "panelaunch.h"
 #include "ptyprocess.h"
 #include "sandbox.h"
@@ -68,7 +69,12 @@ void DaemonServer::initChecks() {
         const auto tree = turns::SnapshotService().writeWorkingTree(root);
         return tree.ok() ? *tree : QString();
     };
+    env.inTab = [this](const QString& paneId) {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s && !s->paneless;
+    };
     m_verify->setEnvironment(env);
+    initProofAgain();
 
     connect(m_turns, &TurnCoordinator::turnFinishedWithChanges, this,
             [this](const QString& paneId, const QString& root, const QStringList&) {
@@ -82,21 +88,91 @@ void DaemonServer::initChecks() {
     initRisk();
 }
 
+void DaemonServer::initProofAgain() {
+    ProofAgain::Environment env;
+    env.stored = [this](const QString& paneId) {
+        const taskboard::Worker* w = nullptr;
+        return taskOfWorkerConst(paneId, &w) ? w->proof : m_paneProofs.value(paneId);
+    };
+    env.roots = [this](const QString& paneId) {
+        QStringList out;
+        if (const DaemonSession* s = findSessionByPaneId(paneId)) out << s->repoRoot() << s->currentCwd();
+        for (const QJsonObject& e : std::as_const(m_keptProofs))
+            if (e.value(QStringLiteral("paneId")).toString() == paneId) out << e.value(QStringLiteral("root")).toString();
+        return out;
+    };
+    env.sameSession = [this](const QString& paneId, qint64 atMs) {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s && s->createdAtMs > 0 && s->createdAtMs <= atMs;
+    };
+    env.store = [this](const QString& paneId, const proof::Proof& again) {
+        if (keptproof::takeResults(&m_keptProofs, paneId, again)) pushKeptProofs();
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = taskOfWorker(paneId, &w);
+        QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(paneId) ? &m_paneProofs[paneId] : nullptr;
+        if (!stored) return;
+        // A newer proof, or none any more: these results aren't for it.
+        proof::Proof p = proof::stored(*stored);
+        if (!proof::takeResults(&p, again)) return;
+        *stored = proof::toJson(p);
+        if (t) {
+            logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"), proof::againLog(p));
+            return;
+        }
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                        {QStringLiteral("paneId"), paneId},
+                        {QStringLiteral("proof"), *stored}});
+    };
+    m_proofAgain = new ProofAgain(m_verify, env, this);
+}
+
 bool DaemonServer::ownsChecks(const DaemonSession* s) const {
-    if (!m_verify || !s || !s->paneless || s->exited) return false;
+    if (!m_verify || !s || s->exited || s->checksOver) return false;
+    if (!s->paneless && !isQueueWorker(s)) return false;
     for (const PtyAttachment& a : s->attachments) {
         // A window from before this shows the session and checks it itself.
-        if (const WindowAttachment* w = findWindowByTokenConst(a.windowToken); w && !w->headlessChecks) return false;
+        const WindowAttachment* w = findWindowByTokenConst(a.windowToken);
+        if (w && (!w->headlessChecks || (!s->paneless && !w->queueChecks))) return false;
     }
     return true;
+}
+
+bool DaemonServer::isQueueWorker(const DaemonSession* s) const {
+    const taskboard::Task* t = s ? taskOfWorkerConst(s->paneId()) : nullptr;
+    return t && !t->queueItem.isEmpty();
+}
+
+void DaemonServer::takeUpTurns() {
+    for (DaemonSession* s : orderedSessions()) {
+        if (s->turnsHere || !s->agent || !ownsChecks(s)) continue;
+        const auto state = s->agent->state();
+        const bool underWay = state == AgentStateDetector::Working || state == AgentStateDetector::Ready;
+        // A turn under way whose start nobody told us counts from now.
+        if (underWay && !m_aloneTurns.contains(s->paneId()) &&
+            !m_windowTurns.value(s->paneId()).contains(QStringLiteral("startedAtMs"))) {
+            m_windowTurns.remove(s->paneId());
+            feedTurn(s);
+        } else {
+            takeUpTurn(s);
+        }
+    }
+}
+
+void DaemonServer::takeUpTurn(DaemonSession* s) {
+    s->turnsHere = true;
+    const QJsonObject turn = m_windowTurns.take(s->paneId());
+    if (m_aloneTurns.remove(s->paneId())) return;  // m_turns has it
+    if (!turn.isEmpty()) m_turns->restorePane(s->paneId(), turn);
 }
 
 void DaemonServer::feedTurn(DaemonSession* s) {
     if (!s || !s->agent || s->exited) return;
     const QString pane = s->paneId();
     const auto state = turns::AgentState(int(s->agent->state()));
-    const bool alone = scansAlone(s);
-    if (!ownsChecks(s) && !alone) {
+    const bool owned = ownsChecks(s);
+    const bool alone = !owned && scansAlone(s);
+    if (owned && !s->turnsHere) takeUpTurn(s);
+    if (!owned && !alone) {
         if (s->paneless || pane.isEmpty()) return;
         // A window follows it. Keep up, in case the window goes.
         if (state == turns::AgentState::Done || state == turns::AgentState::Idle) m_windowTurns.remove(pane);
@@ -125,9 +201,20 @@ void DaemonServer::dropChecks(DaemonSession* s, bool ended) {
     const QString shown = m_checks.value(pane).value(QStringLiteral("state")).toString();
     m_turns->paneClosed(pane);
     m_aloneTurns.remove(pane);
-    if (ended) s->paneless = false;  // not ours any more: updateChecks leaves its last result
-    if (!ended) m_checks.remove(pane);
-    else if (due || shown == QLatin1String("running")) {
+    s->turnsHere = false;
+    if (ended) {
+        // Not ours any more: updateChecks leaves its last result.
+        s->paneless = false;
+        s->checksOver = true;
+    }
+    if (!ended) {
+        // A queue worker in a tab: the other windows' rows say nothing old.
+        if (m_checks.remove(pane) && isQueueWorker(s))
+            pushStateEvent({{QStringLiteral("kind"), QStringLiteral("headless_checks")},
+                            {QStringLiteral("sessionId"), s->id},
+                            {QStringLiteral("paneId"), pane},
+                            {QStringLiteral("checks"), QJsonObject()}});
+    } else if (due || shown == QLatin1String("running")) {
         // Nobody is left to fix anything; the row and the log say it stopped.
         const QJsonObject stopped{{QStringLiteral("state"), QStringLiteral("stopped")}};
         m_checks.insert(pane, stopped);
@@ -223,28 +310,7 @@ void DaemonServer::runChecksFor(IpcConnection* connection, const DaemonSession* 
                              {QStringLiteral("error"), result.value(QStringLiteral("error")).toString()}});
                 return;
             }
-            QJsonObject out{{QStringLiteral("root"), result.value(QStringLiteral("root")).toString()},
-                            {QStringLiteral("status"), result.value(QStringLiteral("status")).toString()}};
-            if (result.contains(QStringLiteral("checks"))) {
-                QJsonArray checks;
-                for (const QVariant& v : result.value(QStringLiteral("checks")).toList()) {
-                    const QVariantMap m = v.toMap();
-                    const QString state = m.value(QStringLiteral("state")).toString();
-                    checks << QJsonObject{
-                        {QStringLiteral("name"), m.value(QStringLiteral("name")).toString()},
-                        {QStringLiteral("command"), m.value(QStringLiteral("command")).toString()},
-                        {QStringLiteral("state"),
-                         state == QLatin1String("timedOut") ? QStringLiteral("timed_out") : state},
-                        {QStringLiteral("exit_code"), m.value(QStringLiteral("exitCode")).toInt()},
-                        {QStringLiteral("duration_ms"), m.value(QStringLiteral("durationMs")).toLongLong()},
-                        {QStringLiteral("output_tail"), m.value(QStringLiteral("outputTail")).toString()}};
-                }
-                out[QStringLiteral("checks")] = checks;
-                if (result.value(QStringLiteral("reused")).toBool()) out[QStringLiteral("reused")] = true;
-                out[QStringLiteral("passed")] = result.value(QStringLiteral("passed")).toInt();
-                out[QStringLiteral("failed")] = result.value(QStringLiteral("failed")).toInt();
-            }
-            conn->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), out}});
+            conn->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), verify::resultJson(result)}});
         });
     };
     if (!s->repoRoot().isEmpty()) return run();
@@ -262,7 +328,7 @@ void DaemonServer::runChecksFor(IpcConnection* connection, const DaemonSession* 
 }
 
 bool DaemonServer::checksIdle() const {
-    return (!m_verify || !m_verify->busy()) && (!m_turns || !m_turns->checking());
+    return (!m_verify || !m_verify->busy()) && (!m_proofAgain || !m_proofAgain->busy()) && (!m_turns || !m_turns->checking());
 }
 
 // --- takeover ----------------------------------------------------------------------
@@ -298,8 +364,12 @@ void DaemonServer::restoreChecks(const QJsonObject& saved) {
         if (!ownsChecks(s)) continue;
         const QJsonObject turn = o.value(QStringLiteral("turn")).toObject();
         // From a daemon without this: a turn under way counts from now.
-        if (turn.isEmpty()) feedTurn(s);
-        else m_turns->restorePane(pane, turn);
+        if (turn.isEmpty()) {
+            takeUpTurns();
+        } else {
+            s->turnsHere = true;
+            m_turns->restorePane(pane, turn);
+        }
     }
     for (auto it = saved.begin(); it != saved.end(); ++it) {
         if (ownsChecks(findSessionByPaneId(it.key())))

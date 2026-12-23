@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QHash>
 #include <QList>
 #include <QPair>
@@ -48,5 +49,93 @@ QString paneForPid(qint64 pid, const QHash<qint64, QString>& panePids, const std
 
 // A process's parent from /proc/<pid>/stat; 0 when unknown.
 qint64 procParent(qint64 pid);
+
+// --- Typing mail into an agent's input box --------------------------------
+//
+// Mail is typed into the receiving agent's own input box, which is also the
+// person's. It goes only when nothing else is there and the agent can take a
+// prompt, and it counts as sent only once the agent starts on it.
+
+// What a pane's input box may hold, told from the keys sent to the pane:
+// Cortland never reads the box itself. Keys it can't follow for certain (a
+// cursor move, a completion, a word deleted) leave it holding text, so it can
+// say "draft" over an empty box, until Enter, Ctrl-C or the person says
+// otherwise; mail waits then rather than land on real words.
+class InputBox {
+public:
+    // Where the keys go. Busy: Ctrl-C stops the agent's turn and leaves the
+    // box as it is. AtMenu: a permission prompt or menu is over the box, so
+    // an answer neither types there nor sends what's there.
+    enum Where { AtPrompt, Busy, AtMenu };
+
+    // Bytes sent to the pane as the person's (or pane_send_text's). Sequences
+    // and pastes may be split over several calls. Returns whether a key was
+    // pressed or text pasted: not for what the terminal sends by itself
+    // (focus and mouse reports, replies to the program's queries).
+    bool feed(const QByteArray& input, Where where = AtPrompt);
+
+    // It may hold text nobody sent.
+    bool draft() const { return m_below || m_text != Empty; }
+    // The person's own typing may be part of it.
+    bool typed() const { return m_typed && draft(); }
+    // Counts up whenever text may have come into the box: the same number
+    // later means none did.
+    quint64 changes() const { return m_changes; }
+
+    void clear();       // known empty
+    void setUnknown();  // holds text whose length isn't known (Cortland's paste, a draft kept over a restart)
+    // Cortland pressed Enter on its own paste: until the agent takes it,
+    // it's below whatever is typed next.
+    void entered();
+    void taken() { m_below = false; }
+
+private:
+    enum Text { Empty, Counted, Unknown };
+    void key(int code, int mods, Where where);
+    void csi(const QByteArray& params, char final, Where where, bool& pressed);
+    void addText(int chars = 1);
+    void sentOrCleared(Where where);
+    void edited();  // by a key whose effect on the text isn't known
+
+    Text m_text = Empty;
+    int m_chars = 0;           // Counted: at most this many are left
+    bool m_newline = false;    // more than one line: Ctrl-U clears only one
+    bool m_backslash = false;  // ends in a backslash: Enter adds a line
+    bool m_below = false;      // text under m_text: not its to clear
+    bool m_typed = false;
+    bool m_atMenu = false;
+    bool m_paste = false;      // inside a bracketed paste
+    QByteArray m_pending;      // an escape sequence still coming in
+    quint64 m_changes = 0;
+};
+
+// The box after `input`, at the agent's prompt (InputBox, in one go).
+bool inputLeavesDraft(const QByteArray& input, bool draftBefore);
+
+// The pane as Cortland sees it just before typing mail into it.
+struct MailGate {
+    bool agent = false;             // an agent runs there (DaemonSession::runsAgent)
+    QString state;                  // its state: idle, working, ready, done
+    bool hookAuthoritative = false; // its hooks report that state
+    bool promptOnScreen = false;    // a question (permission, menu) shows on screen
+    bool draft = false;             // its input box may hold unsent text
+    qint64 msSinceInput = -1;       // since the person last typed there (-1: never)
+};
+
+// Why mail can't be typed into the pane yet (empty: it can). `human` says
+// whether it waits on the person (their text in the box, their typing, a
+// prompt only they can answer) rather than on the agent finishing its turn.
+struct MailHold {
+    QString why;
+    bool human = false;
+};
+MailHold mailHold(const MailGate& gate);
+
+// The bytes that type `envelope` into an agent: inside bracketed paste when
+// the agent asked for it, so none of its newlines can submit early.
+QByteArray pasteBytes(const QString& envelope, bool bracketed);
+
+// Whether a pane's output last turned bracketed paste on (CSI ? 2004 h).
+bool bracketedPasteOn(const QByteArray& output);
 
 }  // namespace agentmail
