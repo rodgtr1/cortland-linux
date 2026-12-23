@@ -153,7 +153,7 @@ Item {
                             elide: Text.ElideRight
                             textFormat: Text.StyledText
                             text: qsTr("Review") + "<font color='" + box.v.cSub + "'> · "
-                                  + box.v.esc(box.it.id || "") + (box.it.where ? " · " + box.v.esc(box.it.where) : "") + "</font>"
+                                  + box.v.esc(box.v.placeOf(box.it)) + "</font>"
                             color: box.v.cNeeds
                             font.pixelSize: box.v.px(12)
                             font.weight: Font.Medium

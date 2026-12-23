@@ -886,8 +886,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 }
                 if (!c || c->closed()) return;
                 if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
-                // The worker's pane, for the panel's Go to pane; and the
-                // background shells its turn ended with, while it runs.
+                // The worker's and its reviewer's panes, for the panel's Open;
+                // and the background shells its turn ended with, while it runs.
                 auto withPane = [this, root](QJsonObject o) {
                     if (const auto q = m_queues.constFind(root);
                         q != m_queues.cend() && o.value(QStringLiteral("state")).toString() == QLatin1String("running"))
@@ -897,6 +897,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     const taskboard::Worker* w =
                         m_tasks.contains(task) ? m_tasks[task].worker(o.value(QStringLiteral("worker_id")).toString()) : nullptr;
                     if (w && !w->paneId.isEmpty() && findSessionByPaneId(w->paneId)) o[QStringLiteral("pane")] = w->paneId;
+                    const QString reviewer = o.value(QStringLiteral("reviewer")).toString();
+                    const taskboard::Worker* rw =
+                        !reviewer.isEmpty() && m_tasks.contains(task) ? m_tasks[task].worker(reviewer) : nullptr;
+                    if (rw && !rw->paneId.isEmpty() && findSessionByPaneId(rw->paneId))
+                        o[QStringLiteral("reviewer_pane")] = rw->paneId;
                     // Why its checks came to what they did, and what to do next:
                     // one object the panel and cortland-ctl both say (queueexplain.h).
                     if (o.contains(QStringLiteral("_checks_facts"))) {

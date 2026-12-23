@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QJSValue>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -69,6 +70,11 @@ class QueueModel : public QObject {
     // queue_status: running, busy, max_running, has_checks, why, default_worker.
     Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
     Q_PROPERTY(QStringList errors READ errors NOTIFY changed)
+    // Agents' drafts of your answers (docs/queue.md, "Ask an agent"), by item:
+    // queue_show's `draft` with its `question_at`, for the questions that are
+    // yours in the list shown. queue_list doesn't have them, so they come a
+    // moment after it.
+    Q_PROPERTY(QVariantMap drafts READ drafts NOTIFY draftsChanged)
     // Plans agents proposed, for the preview (queue_list's proposals, each
     // with its phases, suggestions, defaults, modes and pickers' choices).
     Q_PROPERTY(QVariantList proposals READ proposals NOTIFY changed)
@@ -109,6 +115,7 @@ public:
     QVariantMap view() const { return m_view; }
     QVariantMap status() const { return m_status; }
     QStringList errors() const { return m_errors; }
+    QVariantMap drafts() const { return m_drafts; }
     QVariantList proposals() const { return m_proposals; }
     QString revision() const { return m_revision; }
     QString error() const { return m_error; }
@@ -171,6 +178,7 @@ signals:
     void countingChanged();
     void attentionChanged();
     void changed();
+    void draftsChanged();
     void loadingChanged();
     void heldChanged();
     // This queue's merge check printed a new last line, as QueueEvents says;
@@ -193,6 +201,11 @@ private:
     QString refreshKey() const { return askDirectory() + QLatin1Char('\n') + m_paneId; }
     void callBack(const QList<QJSValue>& callbacks, bool ok);
     void reshape();
+    // queue_show for each question of yours in the list just shown.
+    void askDrafts();
+    void setDrafts(const QVariantMap& drafts);
+    // Which question of yours an item in the list waits on; empty for none.
+    QString questionOf(const QString& id) const;
     // Not shown but counting: queue_list alone, for `attention`.
     void refreshCount();
     void setAttention(int n);
@@ -220,6 +233,11 @@ private:
     QVariantMap m_view;
     QVariantMap m_status;
     QStringList m_errors;
+    QVariantMap m_drafts;
+    QVariantMap m_nextDrafts;         // m_drafts, plus what came while held
+    QHash<QString, QString> m_draftQuestions;  // the question each in m_nextDrafts is for
+    QHash<QString, int> m_draftsShown;         // the newest answer taken, by item
+    int m_draftAsks = 0;
     QVariantList m_proposals;
     QString m_revision;
     QString m_error;

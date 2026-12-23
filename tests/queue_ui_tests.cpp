@@ -204,8 +204,18 @@ private:
     int m_age = 0;
 };
 
+// The risky change alarm with nothing to warn about.
+class NoRisks : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(int revision READ revision CONSTANT)
+public:
+    int revision() const { return 0; }
+    Q_INVOKABLE QVariantList warnings(const QString&) const { return {}; }
+};
+
 // The panel in a window over a FakeDaemon.
 struct Panel {
+    NoRisks risks;
     QTemporaryDir dir, themeDir;
     FakeDaemon daemon{dir.path()};
     Theme theme{themeDir.path()};
@@ -232,6 +242,7 @@ struct Panel {
         window.rootContext()->setContextProperty("appTheme", &theme);
         window.rootContext()->setContextProperty("config", &config);
         window.rootContext()->setContextProperty("desktop", &desktop);
+        window.rootContext()->setContextProperty("riskCenter", &risks);
         window.setResizeMode(QQuickView::SizeRootObjectToView);
         window.resize(width, height);
         window.setSource(QUrl("qrc:/QueueView.qml"));
@@ -779,7 +790,7 @@ private slots:
         p.daemon.integ["sone1"] = {{"status", "outstanding"}, {"next_action", "push_to_pr"}, {"pr", pr},
                                    {"reason", why}, {"outstanding", left}};
         p.open(width);
-        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("PR #9 is missing 1 accepted item"));
+        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("PR is missing 1 accepted item"));
         QCOMPARE(p.text("queueStackPr:sone1"), QString("Update PR"));
         QCOMPARE(p.text("queueNextWhy:sone1"), brief ? QString() : why);
         QCOMPARE(p.shown("queueNextRemains:qone1"), !brief);

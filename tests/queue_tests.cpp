@@ -4156,10 +4156,10 @@ private slots:
         QCOMPARE(needs.size(), 3);
         QCOMPARE(needs[0].toObject()["id"].toString(), QStringLiteral("qbbbb"));  // review first, in panel order
         QCOMPARE(needs[0].toObject()["kind"].toString(), QStringLiteral("Review"));
-        QCOMPARE(needs[0].toObject()["where"].toString(), QStringLiteral("Queue feature"));
+        QCOMPARE(needs[0].toObject()["where"].toString(), QStringLiteral("qbbbb · Queue feature"));
         QCOMPARE(needs[0].toObject()["meta"].toString(), QStringLiteral("Checks pass · +412 \u221238 · opus"));
         QCOMPARE(needs[1].toObject()["id"].toString(), QStringLiteral("qgggg"));
-        QCOMPARE(needs[1].toObject()["where"].toString(), QStringLiteral("Loose item"));
+        QCOMPARE(needs[1].toObject()["where"].toString(), QStringLiteral("qgggg · Loose item"));
         QCOMPARE(needs[1].toObject()["meta"].toString(), QStringLiteral("Checks failing · claude"));
         QCOMPARE(needs[2].toObject()["kind"].toString(), QStringLiteral("Blocked"));
         QCOMPARE(needs[2].toObject()["meta"].toString(), QStringLiteral("Which socket?"));
@@ -5191,9 +5191,9 @@ private slots:
         QCOMPARE(card["role"].toString(), QStringLiteral("stack_held"));
         QCOMPARE(card["id"].toString(), st.id);
         QCOMPARE(card["kind"].toString(), QStringLiteral("Stack not ready"));
-        QCOMPARE(card["where"].toString(), QStringLiteral("a draft fix waits for you"));
+        QCOMPARE(card["where"].toString(), st.id + QStringLiteral(" · PR #7 · a draft fix waits for you"));
         QCOMPARE(card["meta"].toString(),
-                 QStringLiteral("5 phases accepted · 0 of 1 fix accepted · 4 evidence files · PR #7 stays as it is until then"));
+                 QStringLiteral("5 phases accepted · 0 of 1 fix accepted · 4 evidence files · its PR stays as it is until then"));
         QVERIFY(!card.contains("next"));  // no Open PR or Push to PR from it
         QJsonArray drafts = card["drafts"].toArray();
         QCOMPARE(drafts.size(), 1);
@@ -5227,7 +5227,7 @@ private slots:
         v = panel(r);
         QCOMPARE(v["counts"].toObject()["stack_held"].toInt(), 2);
         card = v["needs"].toArray()[0].toObject();
-        QCOMPARE(card["where"].toString(), QStringLiteral("2 draft fixes wait for you"));
+        QCOMPARE(card["where"].toString(), st.id + QStringLiteral(" · PR #7 · 2 draft fixes wait for you"));
         QCOMPARE(card["drafts"].toArray().size(), 2);
         // Running, in review, blocked: held, still no Stack ready.
         for (State in : {State::Running, State::Review, State::Blocked, State::Ready}) {
@@ -5460,7 +5460,7 @@ private slots:
         QCOMPARE(r.pendingDrafts, QStringList{late.id});
         card = panel()["needs"].toArray()[0].toObject();
         QCOMPARE(card["held"].toObject()["pr_url"].toString(), items[0].prUrl);
-        QCOMPARE(card["meta"].toString(), QStringLiteral("Accepted · 1 of 2 fixes accepted · PR #83 stays as it is until then"));
+        QCOMPARE(card["meta"].toString(), QStringLiteral("Accepted · 1 of 2 fixes accepted · its PR stays as it is until then"));
         // Dropped: as it was before it, dismissed and on its PR. Accepted: past it.
         items[2].state = State::Dropped;
         r = looseReady(items[0], items, "main");
@@ -5537,7 +5537,7 @@ private slots:
         QCOMPARE(card["id"].toString(), QStringLiteral("sstak"));
         QCOMPARE(card["kind"].toString(), QStringLiteral("Stack ready"));
         QCOMPARE(card["title"].toString(), QStringLiteral("Parser"));
-        QCOMPARE(card["where"].toString(), QStringLiteral("one PR onto main"));
+        QCOMPARE(card["where"].toString(), QStringLiteral("sstak · one PR onto main"));
         QCOMPARE(card["meta"].toString(), QStringLiteral("2 phases accepted · 1 fix (1 open) · 3 evidence files"));
         QCOMPARE(card["ready"].toObject()["branch"].toString(), QStringLiteral("queue/qbbbb-b"));
         QCOMPARE(needs[1].toObject()["id"].toString(), QStringLiteral("qrevw"));
@@ -7461,13 +7461,88 @@ private slots:
         QCOMPARE(card["next"].toObject()["action"].toString(), QString("push_to_pr"));
         QVERIFY(!card["next"].toObject()["enabled"].toBool());  // gh false
         QCOMPARE(card["integration"].toObject()["status"].toString(), QString("outstanding"));
-        QCOMPARE(card["meta"].toString(), QString("1 phase accepted · PR #7 is missing 1 accepted item"));
+        QCOMPARE(card["meta"].toString(), QString("1 phase accepted · PR is missing 1 accepted item"));
+        QCOMPARE(card["where"].toString(), QString("sabcd · PR #7 onto main"));
         // Without a view (an older cortlandd): as before.
         QJsonObject old = stacks[0].toObject();
         old.remove("integration");
         const QJsonObject oldCard = panelView(items, QJsonArray{old}, 0)["needs"].toArray()[0].toObject();
         QVERIFY(!oldCard.contains("next"));
-        QCOMPARE(oldCard["meta"].toString(), QString("1 phase accepted · PR #7 opened, branch changed since"));
+        QCOMPARE(oldCard["meta"].toString(), QString("1 phase accepted · PR opened, branch changed since"));
+    }
+
+    // Cards and stations have their PR's number: the integration view's, else
+    // ready's, held's, or the PR's URL's. A card's first line has it, so its
+    // meta doesn't; titles never change.
+    void cardsAndStationsHaveTheirPrsNumber() {
+        const QString url = "https://github.com/o/r/pull/";
+        const QJsonObject base{{"onto", "main"}};
+        auto integ = [&](const QString& status, const QString& next, int n) {
+            return QJsonObject{{"status", status}, {"next_action", next}, {"unit", "s1abc"}, {"base", base},
+                               {"pr", QJsonObject{{"number", n}, {"url", url + QString::number(n)}, {"base", "main"}, {"state", "OPEN"}}}};
+        };
+        auto first = [](const QJsonObject& v, const char* list) { return v[QLatin1String(list)].toArray()[0].toObject(); };
+        auto stationOf = [&](const QJsonObject& stack, const QJsonObject& more = {}) {
+            QJsonObject item{{"id", "q9z7u"}, {"title", "Ids"}, {"state", "review"}, {"checks", "pass"}, {"stack", "s1abc"}};
+            for (auto i = more.begin(); i != more.end(); ++i) item[i.key()] = i.value();
+            QJsonObject st = stack;
+            st["id"] = "s1abc";
+            st["title"] = "Short ids";
+            st["items"] = QJsonArray{"q9z7u"};
+            return panelView({item}, {st}, 0);
+        };
+        // Where the number comes from, first to last.
+        const QJsonObject held{{"pr_number", 9}}, ready{{"pr_number", 8}, {"dismissed", true}};
+        QJsonObject stack{{"pr_url", url + "10"}};
+        auto label = [&] { return first(first(stationOf(stack), "tracks"), "stations")["pr_label"].toString(); };
+        QCOMPARE(label(), QString("PR #10"));
+        stack["held"] = held;
+        QCOMPARE(label(), QString("PR #9"));
+        stack["ready"] = ready;
+        QCOMPARE(label(), QString("PR #8"));
+        stack["integration"] = integ("published", "none", 7);
+        QCOMPARE(label(), QString("PR #7"));
+        // An item's card has it; its station's place, which the drawer shows, doesn't.
+        const QJsonObject v = stationOf(stack);
+        const QJsonObject review = v["needs"].toArray().last().toObject();
+        QCOMPARE(review["where"].toString(), QString("q9z7u · PR #7 · Short ids"));
+        QCOMPARE(review["title"].toString(), QString("Ids"));
+        QCOMPARE(first(first(v, "tracks"), "stations")["where"].toString(), QString("Short ids"));
+        // No PR: absent, on the station and on the card.
+        const QJsonObject none = stationOf({});
+        QVERIFY(!first(first(none, "tracks"), "stations").contains("pr_label"));
+        QCOMPARE(first(none, "needs")["where"].toString(), QString("q9z7u · Short ids"));
+
+        // A loose item's own PR, on the fixes under it too, and in Past runs.
+        const QJsonObject loose{{"id", "qloo1"}, {"title", "Alone"}, {"state", "done"}, {"pr_url", url + "12"}};
+        const QJsonObject fix{{"id", "qfix1"}, {"title", "Patch"}, {"state", "review"}, {"fix_of", "qloo1"}};
+        const QJsonObject l = panelView({loose, fix}, {}, 0);
+        QCOMPARE(first(l, "loose")["pr_label"].toString(), QString("PR #12"));
+        QCOMPARE(first(first(l, "loose"), "fixes")["pr_label"].toString(), QString("PR #12"));
+        QCOMPARE(first(l, "needs")["where"].toString(), QString("qfix1 · PR #12 · Loose item"));
+        QCOMPARE(first(first(panelView({loose}, {}, 0), "past"), "stations")["pr_label"].toString(), QString("PR #12"));
+
+        // A stack's own card.
+        auto card = [&](const QJsonObject& more, const QJsonObject& integration = {}) {
+            QJsonObject r{{"branch", "queue/x"}, {"base", "main"}, {"phases", QJsonArray{QJsonObject{{"id", "q9z7u"}}}}};
+            for (auto i = more.begin(); i != more.end(); ++i) r[i.key()] = i.value();
+            QJsonObject st{{"ready", r}};
+            if (!integration.isEmpty()) st["integration"] = integration;
+            return first(stationOf(st, {{"state", "done"}}), "needs");
+        };
+        QJsonObject c = card({}, integ("published", "none", 7));
+        QCOMPARE(c["kind"].toString(), QString("PR #7 open"));
+        QCOMPARE(c["where"].toString(), QString("s1abc · onto main"));
+        QCOMPARE(c["title"].toString(), QString("Short ids"));
+        QCOMPARE(c["meta"].toString(), QString("1 phase accepted · PR has everything accepted"));
+        QCOMPARE(c["next"].toObject()["headline"].toString(), QString("PR has everything accepted"));
+        c = card({});
+        QCOMPARE(c["kind"].toString(), QString("Stack ready"));
+        QCOMPARE(c["where"].toString(), QString("s1abc · one PR onto main"));
+        const QJsonObject opened{{"pr_url", url + "7"}, {"pr_number", 7}, {"pr_current", true}};
+        c = card(opened);
+        QCOMPARE(c["where"].toString(), QString("s1abc · PR #7 onto main"));
+        QCOMPARE(c["meta"].toString(), QString("1 phase accepted · PR opened"));
     }
 
     // git merge-tree's answer, read: clean, each file in conflict once with

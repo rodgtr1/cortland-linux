@@ -1167,7 +1167,10 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //           order: [{id, other, files, tip}]; not those accepted already both
 //   counts: {review, reviewing, blocked, stale, running, open, stack_ready, pr_open (a card whose PR has
 //           everything accepted, not in stack_ready), stack_held, past}
-// A station is its item plus label, status, role (done | review | blocked |
+// A card's `where` starts with its id, then its PR ("q9z7u · PR #7 · Search sort";
+// a stack's "s1abc · one PR onto main"); a station's is only where it is.
+// A station is its item plus label, pr_label? ("PR #7": its stack's PR, or the
+// loose item's), status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
 // a stack's and a loose item's stations carry their fix items as `fixes`. A fix
 // also has `fix_label`, its name in a row, and a stack's draft fix `timing`, when
@@ -1178,7 +1181,8 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 // (an item's `startable`, from cortlandd's queue::readyButWaiting).
 // A stack's card (role stack_ready) also has, when its stack entry has an
 // `integration` view, that view and its `next` (queuenext.h's nextStep,
-// with `gh`: cortlandd has the GitHub CLI), and its meta says next.headline.
+// with `gh`: cortlandd has the GitHub CLI), and its meta says next.headline,
+// without the PR's number ("PR has everything accepted"), which `where` or `kind` has.
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
                       const QString& defaultWorker = {}, bool runnerOn = true, bool gh = true);
 // "claude --model opus" → "opus"; "codex -m gpt-6" → "gpt-6"; else the program.

@@ -10761,6 +10761,9 @@ private slots:
                                          .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
                                          .toArray().at(1).toObject().value(QStringLiteral("pane_id")).toString();
         QVERIFY(!reviewerPane.isEmpty());
+        // Both panes, for the panel's Open.
+        QCOMPARE(r.show(QStringLiteral("qrev5")).value(QStringLiteral("reviewer_pane")).toString(), reviewerPane);
+        QVERIFY(!r.show(QStringLiteral("qrev5")).value(QStringLiteral("pane")).toString().isEmpty());
         auto closed = [&] {
             for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
                 if (c.value(QStringLiteral("pane_id")).toString() == reviewerPane) return true;
@@ -10781,6 +10784,7 @@ private slots:
         }
         const QJsonObject shown = r.show(QStringLiteral("qrev5"));
         QVERIFY(!shown.contains(QStringLiteral("agent_review")));
+        QVERIFY(!shown.contains(QStringLiteral("reviewer_pane")));
         // Its history says why there's no verdict, and whose review it was.
         const QJsonArray reviews = shown.value(QStringLiteral("reviews")).toArray();
         QCOMPARE(reviews.size(), 1);
@@ -18186,6 +18190,46 @@ private slots:
         QVERIFY2(late.value(QStringLiteral("error")).toString().contains(QStringLiteral("isn't waiting on a question")),
                  qPrintable(late.value(QStringLiteral("error")).toString()));
         QVERIFY(r.show(id).value(QStringLiteral("draft")).isUndefined());
+    }
+
+    // The pane asked to draft closes without one: the window hears the queue
+    // changed, so its card can say so, whether it was the lead's or one
+    // Cortland opened (its program ending counts too).
+    void queueDraftersPaneClosingTellsTheWindow() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-reply"), "escalate\nA product choice.");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        for (const bool another : {false, true}) {
+            auto asking = std::async(std::launch::async, [&] {
+                return sendIpcSync(r.q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("queue_ask_agent")},
+                                                  {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root},
+                                                  {QStringLiteral("another"), another}}, 15000);
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(asking.wait_for(std::chrono::seconds(0)) == std::future_status::ready, 15000);
+            const QJsonObject asked = asking.get();
+            QVERIFY2(asked.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(asked).toJson()));
+            const QString pane = asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toString();
+            QCOMPARE(pane == r.leadPane, !another);
+            auto state = [&] { return r.show(id).value(QStringLiteral("draft")).toObject().value(QStringLiteral("state")).toString(); };
+            QCOMPARE(state(), QStringLiteral("asking"));
+            QTest::qWait(500);
+            r.events.clear();
+            qint64 pid = 0;
+            QJsonArray panes;
+            QVERIFY(DaemonPty::listSessions(panes, r.q.rig.sock));
+            for (const QJsonValue& v : std::as_const(panes))
+                if (v[QStringLiteral("meta")][QStringLiteral("paneId")].toString() == pane) pid = v[QStringLiteral("pid")].toInteger();
+            QVERIFY2(pid > 1, qPrintable(QJsonDocument(panes).toJson()));
+            QCOMPARE(::kill(pid_t(pid), SIGKILL), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(state(), QStringLiteral("gone"), 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 3000);
+        }
     }
 
     // A new pane in another conversation doesn't get the question: it's

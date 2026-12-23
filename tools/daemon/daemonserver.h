@@ -835,6 +835,8 @@ private:
     void queueSweepGoneWorkers(const QString& root);
     // destroySession's hook: `paneId`'s session went without an exit event.
     void queueWorkerSessionGone(const QString& paneId);
+    // A pane asked to draft an answer closed (or its program ended) without one.
+    void queueDrafterGone(const QString& paneId);
     // A worker's cost from its telemetry: budget_usd.
     void queueWorkerCost(const QString& paneId, double costUsd);
     QTimer* m_queueClock = nullptr;

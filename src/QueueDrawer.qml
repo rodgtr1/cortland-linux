@@ -186,6 +186,24 @@ Rectangle {
         boxFilled = b.filled || {}
         boxItem = id
     }
+    // The draft a card showed as you pressed its Answer: {item, question, key}.
+    // It goes in the box rather than the first offer, once this item's detail
+    // has it, but never over what you wrote or edited.
+    property var wanted: null
+    function answerFrom(id, question, key) {
+        wanted = { item: id, question: question, key: key }
+        focusAnswer()
+        Qt.callLater(syncBox)
+    }
+    function takeWanted() {
+        if (!wanted || wanted.item !== it.id) return
+        if (wanted.question !== questionKey) { wanted = null; return }
+        const o = offers.find(x => x.key === wanted.key)
+        if (!o) return  // the card is ahead of this detail
+        wanted = null
+        const mine = answer.text.trim() && !(boxFrom && answer.text === boxFrom.text)
+        if (!mine && !boxSent && !(boxFrom && boxFrom.key === o.key)) writeBox(o.text, offered(o))
+    }
     // The item's detail came: a new question starts over (an offer you didn't
     // touch goes with its question; what you wrote stays, and says so), and
     // the first offer goes into a box you haven't touched, once.
@@ -201,6 +219,7 @@ Rectangle {
             boxSent = false
             boxQuestion = questionKey
         }
+        takeWanted()
         for (const o of offers) {
             if (boxFilled[o.key]) continue
             const filled = Object.assign({}, boxFilled)
@@ -246,6 +265,7 @@ Rectangle {
         function onSelectedChanged() {
             feedback.text = ""
             drawer.prefilledFor = ""
+            drawer.wanted = null
             drawer.keepBox()
             drawer.openBox(drawer.v.selected)
             drawer.askingNow = false
@@ -413,7 +433,7 @@ Rectangle {
             anchors.rightMargin: drawer.v.px(8)
             anchors.verticalCenter: parent.verticalCenter
             elide: Text.ElideRight
-            text: (drawer.it.id || "") + " · " + (drawer.it.where || "")
+            text: drawer.v.placeOf(drawer.it)
             color: drawer.v.cSub
             font.family: drawer.v.mono
             font.pixelSize: drawer.v.px(12)
@@ -1303,6 +1323,7 @@ Rectangle {
                         function onTextChanged() {
                             if (drawer.boxWriting) return
                             drawer.boxTouched = true
+                            drawer.wanted = null
                             if (!answer.text.trim()) { drawer.boxFrom = null; drawer.boxStale = false }
                         }
                     }
@@ -1539,6 +1560,31 @@ Rectangle {
                         qv: drawer.v
                         text: qsTr("Cancel")
                         onClicked: { overruleText.text = ""; drawer.overruling = false }
+                    }
+                }
+            }
+
+            // What the risky change alarm has for its worker (riskcenter.h),
+            // as the Agents panel shows it: ignoring one is done there.
+            Column {
+                objectName: "queueDrawerRisks"
+                readonly property var warnings: drawer.it.pane && !drawer.readOnly
+                    ? (riskCenter.revision, riskCenter.warnings(drawer.it.pane)) : []
+                visible: warnings.length > 0
+                width: parent.width
+                spacing: drawer.v.px(6)
+                Heading { text: qsTr("Risk warnings") }
+                Repeater {
+                    model: parent.warnings
+                    delegate: Text {
+                        required property var modelData
+                        objectName: "queueDrawerRisk"
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: "\u26a0 " + modelData.message
+                        color: modelData.counts ? appTheme.error : appTheme.warning
+                        font.pixelSize: drawer.v.px(13)
                     }
                 }
             }
@@ -1810,26 +1856,19 @@ Rectangle {
                     QueueButton { qv: drawer.v; text: drawer.showOutput ? qsTr("Hide check output") : qsTr("Check output")
                         shown: drawer.checks.some(c => (c.output_tail || "").length > 0)
                         onClicked: drawer.showOutput = !drawer.showOutput }
-                    QueueButton { qv: drawer.v; text: qsTr("Go to pane")
-                        shown: !!drawer.it.pane
-                        onClicked: drawer.v.goToPane(drawer.it.pane) }
-                    // Its worker's session is gone, or stopped at its time
-                    // limit (its ended pane still shown), but its conversation
-                    // is known: the same worker again, where it left off.
-                    QueueButton { objectName: "queueDrawerResume"; qv: drawer.v; text: qsTr("Resume")
-                        shown: !drawer.readOnly && !!drawer.it.resumable && (!drawer.it.pane || !!drawer.it.timed_out)
-                               && (drawer.state_ === "review" || drawer.state_ === "blocked")
-                        primary: !!drawer.it.timed_out
-                        onClicked: {
-                            const id = drawer.it.id
-                            drawer.v.say(qsTr("Resuming %1's worker\u2026").arg(id), false)
-                            drawer.v.act("queue_resume", id, {}, () => drawer.v.say(qsTr("Resumed %1's worker in its conversation.").arg(id), false))
-                        }
+                    QueueButton { objectName: "queueDrawerOpen"; qv: drawer.v; text: qsTr("Open")
+                        shown: drawer.v.hasWorkers(drawer.it)
+                        onClicked: drawer.v.openItem(drawer.it.id)
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
-                        ToolTip.text: drawer.it.timed_out
-                                      ? qsTr("Stopped at its time limit: carry on in its own conversation, worktree and sandbox, with a new limit")
-                                      : qsTr("Its worker's session ended: start it again in its own conversation, worktree and sandbox") }
+                        ToolTip.text: drawer.v.openTip }
+                    QueueButton { objectName: "queueDrawerResume"; qv: drawer.v; text: qsTr("Resume")
+                        shown: !drawer.readOnly && drawer.v.canResume(drawer.it)
+                        primary: !!drawer.it.timed_out
+                        onClicked: drawer.v.resume(drawer.it.id)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: drawer.v.resumeTip(drawer.it) }
                     QueueButton { qv: drawer.v; text: qsTr("Retry")
                         shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "blocked")
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }

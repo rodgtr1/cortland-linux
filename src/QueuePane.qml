@@ -26,6 +26,7 @@ FocusScope {
 
     signal openFile(string path)
     signal goToPane(string paneId)
+    signal openWorkers(string title, var paneIds, var done)
     signal openDiff(string worktree, string base)
     signal openAgent(string directory, var argv, string title)
     signal closeRequested()
@@ -38,6 +39,7 @@ FocusScope {
         focus: true
         onOpenFile: (path) => pane.openFile(path)
         onGoToPane: (id) => pane.goToPane(id)
+        onOpenWorkers: (title, paneIds, done) => pane.openWorkers(title, paneIds, done)
         onOpenDiff: (worktree, base) => pane.openDiff(worktree, base)
         onOpenAgent: (directory, argv, title) => pane.openAgent(directory, argv, title)
         // Its buttons, dots and drawer keep their press from the TapHandler below.

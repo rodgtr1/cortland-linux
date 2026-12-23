@@ -23,6 +23,7 @@ Rectangle {
     signal openTerminal(string directory)
     signal showChanges(string root, string sourceKind, string defaultBranch, string path)
     signal openQueue(string root)
+    signal queueOpenWorkers(string title, var paneIds, var done)
     signal queueOpenDiff(string worktree, string base)
     signal queueOpenAgent(string directory, var argv, string title)
 
@@ -192,6 +193,7 @@ Rectangle {
             counting: config.queueEnabled && !remoteHelper.isRemote
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onGoToPane: (paneId) => sidebar.activated(paneId)
+            onOpenWorkers: (title, paneIds, done) => sidebar.queueOpenWorkers(title, paneIds, done)
             onOpenDiff: (worktree, base) => sidebar.queueOpenDiff(worktree, base)
             onOpenAgent: (directory, argv, title) => sidebar.queueOpenAgent(directory, argv, title)
         }
