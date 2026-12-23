@@ -15,9 +15,10 @@ StartCheck startCheck(const QString& state) {
     return state == "working" ? StartCheck::AgentBusy : StartCheck::Ok;
 }
 
-QString agentFor(const QString& model, const QString& program) {
+QString agentFor(const QString& model, const QString& program, const QString& reported) {
+    if (!reported.isEmpty()) return reported;
     if (program == "agy" || program == "antigravity") return QStringLiteral("agy");
-    if (program == "codex" || program == "claude") return program;
+    if (program == "codex" || program == "claude" || program == "pi") return program;
     const QString m = model.toLower();
     if (m.startsWith("gemini")) return QStringLiteral("agy");
     return m.isEmpty() || m.startsWith("claude") ? QStringLiteral("claude") : QStringLiteral("codex");
@@ -37,7 +38,7 @@ QString prompt(const QString& path, const QString& configured) {
 }
 
 QStringList continuationArgv(const QString& agent, const QString& path) {
-    return {agent == "codex" || agent == "agy" ? agent : QStringLiteral("claude"),
+    return {agent == "codex" || agent == "agy" || agent == "pi" ? agent : QStringLiteral("claude"),
             QStringLiteral("This is a fresh session continuing earlier work. Read %1 first, then continue from its next "
                            "steps. Do not repeat work it says is finished. Confirm in one line what you are picking up "
                            "before you start.")

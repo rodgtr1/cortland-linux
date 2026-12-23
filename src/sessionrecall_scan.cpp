@@ -138,6 +138,12 @@ QString typedPrompt(const QJsonObject& object, Agent agent) {
             object.value(QLatin1String("source")).toString() == QLatin1String("USER_EXPLICIT"))
             add(agyUserText(object.value(QLatin1String("content")).toString()));
         break;
+    case Agent::Pi: {
+        const QJsonObject message = object.value(QLatin1String("message")).toObject();
+        if (type == QLatin1String("message") && message.value(QLatin1String("role")).toString() == QLatin1String("user"))
+            addContent(message.value(QLatin1String("content")));
+        break;
+    }
     }
     const QString text = pieces.join(QLatin1Char('\n'));
     // "/compact", "/model opus"; not "/home/me/shot.png what is this?".
@@ -157,6 +163,17 @@ QString agentName(Agent agent) {
     case Agent::Claude: return QStringLiteral("claude");
     case Agent::Codex: return QStringLiteral("codex");
     case Agent::Agy: return QStringLiteral("agy");
+    case Agent::Pi: return QStringLiteral("pi");
+    }
+    return {};
+}
+
+QString agentLabel(Agent agent) {
+    switch (agent) {
+    case Agent::Claude: return QStringLiteral("Claude");
+    case Agent::Codex: return QStringLiteral("Codex");
+    case Agent::Agy: return QStringLiteral("Antigravity");
+    case Agent::Pi: return QStringLiteral("Pi");
     }
     return {};
 }
@@ -165,6 +182,7 @@ std::optional<Agent> agentFromName(const QString& name) {
     if (name == QLatin1String("claude")) return Agent::Claude;
     if (name == QLatin1String("codex")) return Agent::Codex;
     if (name == QLatin1String("agy")) return Agent::Agy;
+    if (name == QLatin1String("pi")) return Agent::Pi;
     return std::nullopt;
 }
 
@@ -186,10 +204,14 @@ QStringList Record::resumeArgv() const {
     // An id read from a session file that looks like an option would be
     // parsed as one (`--dangerously-skip-permissions`, say): none is run.
     if (resumeId.isEmpty() || resumeId.startsWith(QLatin1Char('-'))) return {};
-    // The verbs differ: Claude and agy take a flag, Codex a subcommand.
-    if (agent == Agent::Claude) return {QStringLiteral("claude"), QStringLiteral("--resume"), resumeId};
-    if (agent == Agent::Agy) return {QStringLiteral("agy"), QStringLiteral("--conversation"), resumeId};
-    return {QStringLiteral("codex"), QStringLiteral("resume"), resumeId};
+    // The verbs differ: Codex takes a subcommand, the rest a flag.
+    switch (agent) {
+    case Agent::Claude: return {QStringLiteral("claude"), QStringLiteral("--resume"), resumeId};
+    case Agent::Codex: return {QStringLiteral("codex"), QStringLiteral("resume"), resumeId};
+    case Agent::Agy: return {QStringLiteral("agy"), QStringLiteral("--conversation"), resumeId};
+    case Agent::Pi: return {QStringLiteral("pi"), QStringLiteral("--session"), resumeId};
+    }
+    return {};
 }
 
 QStringList SessionIndex::claudeAttachArgv(const QByteArray& agentsJson, const QString& sessionId) {
@@ -211,9 +233,7 @@ QStringList SessionIndex::claudeAttachArgv(const QByteArray& agentsJson, const Q
 QVariantMap Record::toVariantMap() const {
     QVariantMap m{
         {QStringLiteral("agent"), agentName(agent)},
-        {QStringLiteral("agentName"), agent == Agent::Claude  ? QStringLiteral("Claude")
-                                      : agent == Agent::Codex ? QStringLiteral("Codex")
-                                                              : QStringLiteral("Antigravity")},
+        {QStringLiteral("agentName"), agentLabel(agent)},
         {QStringLiteral("cwd"), cwd},
         {QStringLiteral("repo"), repo},
         {QStringLiteral("sessionId"), sessionId},
@@ -235,22 +255,28 @@ QVariantMap Record::toVariantMap() const {
 
 Roots Roots::forHome(const QString& home) {
     return {home + QStringLiteral("/.claude/projects"), home + QStringLiteral("/.codex/sessions"),
-            home + QStringLiteral("/.gemini/antigravity-cli")};
+            home + QStringLiteral("/.gemini/antigravity-cli"), home + QStringLiteral("/.pi/agent/sessions")};
 }
 
-bool isAgentLog(const QString& path, const Roots& roots) {
-    if (!path.startsWith(QLatin1Char('/')) || !path.endsWith(QStringLiteral(".jsonl"))) return false;
+std::optional<Agent> agentForLog(const QString& path, const Roots& roots) {
+    if (!path.startsWith(QLatin1Char('/')) || !path.endsWith(QStringLiteral(".jsonl"))) return std::nullopt;
     const QFileInfo file(path);
     // The log may not be written yet at SessionStart; its directory must be.
     const QString dir = QFileInfo(file.absolutePath()).canonicalFilePath();
-    if (dir.isEmpty()) return false;
+    if (dir.isEmpty()) return std::nullopt;
     const QString resolved = file.exists() ? file.canonicalFilePath() : dir + QLatin1Char('/') + file.fileName();
-    for (const QString& root : {roots.claudeProjects, roots.codexSessions, roots.agyRoot}) {
+    const std::pair<QString, Agent> all[] = {{roots.claudeProjects, Agent::Claude},
+                                             {roots.codexSessions, Agent::Codex},
+                                             {roots.agyRoot, Agent::Agy},
+                                             {roots.piSessions, Agent::Pi}};
+    for (const auto& [root, agent] : all) {
         const QString r = QFileInfo(root).canonicalFilePath();
-        if (!r.isEmpty() && resolved.startsWith(r + QLatin1Char('/'))) return true;
+        if (!r.isEmpty() && resolved.startsWith(r + QLatin1Char('/'))) return agent;
     }
-    return false;
+    return std::nullopt;
 }
+
+bool isAgentLog(const QString& path, const Roots& roots) { return agentForLog(path, roots).has_value(); }
 
 QString defaultCacheDirectory(const QString& home) {
     // XDG_CACHE_HOME is honoured only for the real home: a test that injects a
@@ -389,7 +415,7 @@ namespace scanner {
 namespace {
 
 // Text from a message's `content`: a bare string, or the text-bearing parts of
-// a list (`text` for Claude, `input_text` for Codex), so tool results, tool
+// a list (`text` for Claude and Pi, `input_text` for Codex), so tool results, tool
 // calls and images never become a title.
 QString textFromContent(const QJsonValue& content) {
     if (content.isString()) return content.toString();
@@ -450,6 +476,7 @@ bool mayHoldPrompt(const QByteArray& line, Agent agent) {
         return (line.contains("\"user\"") && !line.contains("\"tool_result\"")) || line.contains("\"queued_command\"");
     case Agent::Codex: return line.contains("\"user_message\"") || line.contains("\"user\"");
     case Agent::Agy: return line.contains("\"USER_EXPLICIT\"");
+    case Agent::Pi: return line.contains("\"user\"");
     }
     return true;
 }
@@ -607,9 +634,13 @@ QString buildResumeCommand(Agent agent, const QString& resumeId, const QString& 
     // The cwd and id come from session files on disk: pasted into a shell,
     // neither may run anything or pass as an option.
     if (resumeId.isEmpty() || resumeId.startsWith(QLatin1Char('-'))) return {};
-    const QString verb = agent == Agent::Claude ? QStringLiteral("claude --resume")
-                         : agent == Agent::Agy  ? QStringLiteral("agy --conversation")
-                                                : QStringLiteral("codex resume");
+    QString verb;
+    switch (agent) {
+    case Agent::Claude: verb = QStringLiteral("claude --resume"); break;
+    case Agent::Codex: verb = QStringLiteral("codex resume"); break;
+    case Agent::Agy: verb = QStringLiteral("agy --conversation"); break;
+    case Agent::Pi: verb = QStringLiteral("pi --session"); break;
+    }
     const QString command = verb + QLatin1Char(' ') + shellQuoted(resumeId);
     // With no known cwd the person has to cd there themselves.
     if (cwd.isEmpty()) return command;
@@ -754,23 +785,72 @@ std::optional<Record> parseAgyTranscript(const QString& path) {
     return r;
 }
 
+std::optional<Record> parsePiSession(const QString& path) {
+    std::optional<QString> cwd, title;
+    QString sessionId;
+    QDateTime timestamp;
+
+    const bool opened = forEachRecord(path, [&](const QJsonObject& record) {
+        const QString type = record.value(QLatin1String("type")).toString();
+        if (type == QLatin1String("session")) {
+            if (sessionId.isEmpty()) sessionId = record.value(QLatin1String("id")).toString();
+            if (const QJsonValue v = record.value(QLatin1String("cwd")); !cwd && v.isString()) cwd = v.toString();
+        }
+        if (!timestamp.isValid()) timestamp = timestampFrom(record.value(QLatin1String("timestamp")));
+        if (!title && type == QLatin1String("message")) {
+            const QJsonObject message = record.value(QLatin1String("message")).toObject();
+            if (message.value(QLatin1String("role")).toString() == QLatin1String("user")) {
+                const QString candidate = collapse(textFromContent(message.value(QLatin1String("content"))));
+                if (!isWrapper(candidate)) title = candidate;
+            }
+        }
+        return sessionId.isEmpty() || !cwd || !timestamp.isValid() || !title;
+    });
+    if (!opened) return std::nullopt;
+
+    // The session can be named at any time, and again: the last name counts,
+    // so it is looked for from the end, past the lines read above.
+    QString name;
+    forEachLineFromEnd(path, kMaxBytesPerLine, kMaxLastPromptBytes, [&](const QByteArray& line) {
+        if (!line.contains("\"session_info\"")) return true;
+        const auto object = detail::jsonObject(line);
+        if (!object || object->value(QLatin1String("type")).toString() != QLatin1String("session_info")) return true;
+        const QJsonValue v = object->value(QLatin1String("name"));
+        if (!v.isString()) return true;
+        name = collapse(v.toString());
+        return false;
+    });
+
+    // <timestamp>_<id>.jsonl
+    if (sessionId.isEmpty()) sessionId = QFileInfo(path).completeBaseName().section(QLatin1Char('_'), -1);
+    if (!timestamp.isValid()) timestamp = fileModificationDate(path);
+    Record r = makeRecord(Agent::Pi, cwd.value_or(QString()), sessionId, sessionId, timestamp, title, name, path);
+    findLastPrompt(r);
+    return r;
+}
+
 std::optional<Record> parse(const DiscoveredLog& log) {
     switch (log.agent) {
     case Agent::Claude: return parseClaudeSession(log.path);
     case Agent::Codex: return parseCodexRollout(log.path);
     case Agent::Agy: return parseAgyTranscript(log.path);
+    case Agent::Pi: return parsePiSession(log.path);
     }
     return std::nullopt;
 }
 
 QList<DiscoveredLog> discoverLogs(const Roots& roots) {
     QList<DiscoveredLog> logs;
-    for (const QString& project : visibleEntries(roots.claudeProjects, QDir::Dirs)) {
-        const QString dir = roots.claudeProjects + QLatin1Char('/') + project;
-        for (const QString& name : visibleEntries(dir, QDir::Files)) {
-            if (name.endsWith(QLatin1String(".jsonl"))) logs.append({dir + QLatin1Char('/') + name, Agent::Claude});
+    // Claude and Pi: a folder for each working directory, a file for each session.
+    auto addFolders = [&logs](const QString& root, Agent agent) {
+        if (root.isEmpty()) return;
+        for (const QString& folder : visibleEntries(root, QDir::Dirs)) {
+            const QString dir = root + QLatin1Char('/') + folder;
+            for (const QString& name : visibleEntries(dir, QDir::Files))
+                if (name.endsWith(QLatin1String(".jsonl"))) logs.append({dir + QLatin1Char('/') + name, agent});
         }
-    }
+    };
+    addFolders(roots.claudeProjects, Agent::Claude);
     QStringList codex;
     collectCodexLogs(roots.codexSessions, codex);
     for (const QString& p : codex) logs.append({p, Agent::Codex});
@@ -783,6 +863,7 @@ QList<DiscoveredLog> discoverLogs(const Roots& roots) {
             if (QFileInfo(p).isFile()) logs.append({p, Agent::Agy});
         }
     }
+    addFolders(roots.piSessions, Agent::Pi);
     return logs;
 }
 
@@ -1052,7 +1133,7 @@ void append(const Entry& e, const QString& path) {
 QString agentNameForCommand(const QStringList& argv) {
     if (argv.isEmpty() || argv.first().isEmpty()) return {};
     const QString base = argv.first().section(QLatin1Char('/'), -1);
-    if (base == QLatin1String("claude") || base == QLatin1String("codex") || base == QLatin1String("agy")) return base;
+    if (agentFromName(base)) return base;
     return base == QLatin1String("antigravity") ? QStringLiteral("agy") : QString();
 }
 

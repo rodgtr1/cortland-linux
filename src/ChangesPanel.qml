@@ -463,7 +463,7 @@ Item {
                 Repeater {
                     id: agentChoice
                     property string value: ""
-                    model: [{ id: "", label: qsTr("a shell") }, { id: "claude", label: "claude" }, { id: "codex", label: "codex" }]
+                    model: [{ id: "", label: qsTr("a shell") }, { id: "claude", label: "claude" }, { id: "codex", label: "codex" }, { id: "pi", label: "pi" }]
                     delegate: Text {
                         required property var modelData
                         height: createButton.implicitHeight

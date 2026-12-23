@@ -729,8 +729,8 @@ struct RecallRig {
         recall.setRunningPane([this](const QString& log) { return w.automation.paneRunningSession(log); });
     }
     // What the agent's hook in `pane` reports; no log for a new session that has none yet.
-    bool report(const QString& pane, const QString& log) {
-        QJsonObject r{{"action", "reset_telemetry"}, {"pane_id", pane}, {"agent", "codex"}};
+    bool report(const QString& pane, const QString& log, const QString& agent = "codex") {
+        QJsonObject r{{"action", "reset_telemetry"}, {"pane_id", pane}, {"agent", agent}};
         if (!log.isEmpty()) r["log_path"] = log;
         QLocalSocket s;
         s.connectToServer(w.server.path());
@@ -5457,6 +5457,61 @@ private slots:
         QCOMPARE(r.home.started(), QStringList());
     }
 
+    // Ctrl+5 lists Pi's sessions alone. One running in a pane goes there, and
+    // one that isn't is resumed. The agents and Deep fit in the narrowest window.
+    void recallListsPiSessions() {
+        RecallRig r;
+        r.home.write("bin/pi", "#!/bin/sh\necho \"pi $@\" >> \"" + QFile::encodeName(r.home.dir.path()) + "/started\"\nexec cat\n");
+        QFile::setPermissions(r.home.dir.filePath("bin/pi"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        for (const char* name : {"delta", "epsilon"}) {
+            const auto line = [](const QJsonObject& o) { return QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n"; };
+            r.home.write(QString(".pi/agent/sessions/--tmp--/2026-12-03T16-23-41-172Z_%1.jsonl").arg(name),
+                         line({{"type", "session"}, {"version", 3}, {"id", name}, {"cwd", "/tmp"},
+                               {"timestamp", "2026-12-03T16:23:41.172Z"}}) +
+                             line({{"type", "message"}, {"timestamp", "2026-12-03T16:23:54.000Z"},
+                                   {"message", QJsonObject{{"role", "user"}, {"content", QString(name) + " work"}}}}));
+        }
+        const QString delta = r.home.dir.filePath(".pi/agent/sessions/--tmp--/2026-12-03T16-23-41-172Z_delta.jsonl");
+        QVERIFY(r.w.ready());
+        const QString first = r.w.pane(0);
+        QVERIFY(!r.newTab().isEmpty());
+        QCOMPARE(r.w.automation.reportedAgent(first), QString());
+        QVERIFY(r.report(first, delta, "pi"));
+        QCOMPARE(r.w.automation.reportedAgent(first), QString("pi"));
+
+        QTest::keyClick(r.w.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(r.w.eval("sessions.opened").toBool() && !r.recall.loading());
+        QTRY_COMPARE(r.recall.rows().size(), 5);
+        QTest::keyClick(r.w.window, Qt::Key_5, Qt::ControlModifier);
+        QCOMPARE(r.recall.agentFilter(), QString("pi"));
+        QCOMPARE(r.recall.rows().size(), 2);
+        const QSize size = r.w.window->size();
+        for (const int width : {800, 560, 400}) {
+            r.w.window->resize(width, 500);
+            QTRY_COMPARE(r.w.window->contentItem()->width(), qreal(width));
+            r.w.shot(QString("pi-filter-%1").arg(width));
+            QTest::qWait(50);
+            const qreal right = r.w.eval("sessions.contentItem.mapToItem(null, sessions.contentItem.width, 0).x").toReal();
+            QQuickItem *agents = r.w.find("agentFilter"), *deep = r.w.find("deepCheck");
+            QVERIFY(agents && deep);
+            const qreal agentsEnd = agents->mapToScene(QPointF(agents->implicitWidth(), 0)).x();
+            const qreal deepStart = deep->mapToScene(QPointF(0, 0)).x();
+            const qreal deepEnd = deep->mapToScene(QPointF(deep->implicitWidth(), 0)).x();
+            QVERIFY2(agentsEnd <= deepStart && deepEnd <= right,
+                     qPrintable(QString("at %1: %2 > %3 or %4 > %5").arg(width).arg(agentsEnd).arg(deepStart).arg(deepEnd).arg(right)));
+        }
+        r.w.window->resize(size);
+        QTest::keyClick(r.w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!r.w.eval("sessions.visible").toBool());
+
+        r.pick("delta");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.pane(r.w.current()), first);
+        QCOMPARE(r.home.started(), QStringList());
+        r.pick("epsilon");
+        QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"pi --session epsilon"}, 15000);
+    }
+
     // Going to a pane in another tab gives it the keys, also when the split's
     // other half was the last one used there. Switching to the tab doesn't
     // change which half that is.
@@ -6333,6 +6388,101 @@ private slots:
         QQmlExpression okEnabled(qmlContext(dialog), dialog, "standardButton(0x00000400).enabled");
         QCOMPARE(okEnabled.evaluate().toBool(), true);
         QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+    }
+
+    // The new worktree form can start each agent it offers, Pi among them.
+    void newWorktreeFormStartsPi() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        const QString repo = QFileInfo(dir.path()).canonicalFilePath() + "/proj";
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        QVERIFY(QDir().mkpath(repo));
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        QVERIFY(git({"commit", "-q", "--allow-empty", "-m", "start"}));
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQmlPropertyMap config, remote, automation, stub;
+        config.insert("fontFamily", QString());
+        config.insert("sidebarTextScale", 1.0);
+        config.insert("padding", 8);
+        config.insert("sandboxEnabled", false);
+        config.insert("sandboxAutoApprove", false);
+        config.insert("sandboxAllowNetwork", true);
+        automation.insert("sandboxAvailable", false);
+        remote.insert("isRemote", false);
+        remote.insert("fsSupported", true);
+        WorktreeModel worktrees;
+        GitPanelModel gitModel;
+        QQuickView window;
+        for (const char* name : {"approvals", "fileTree", "searchModel", "changesSelection", "prModel",
+                                 "verifyModel", "paletteHelper", "queueEvents"})
+            window.rootContext()->setContextProperty(name, &stub);
+        window.rootContext()->setContextProperty("automation", &automation);
+        window.rootContext()->setContextProperty("gitModel", &gitModel);
+        window.rootContext()->setContextProperty("worktreeModel", &worktrees);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("remoteHelper", &remote);
+        const QUrl url("qrc:/ChangesPanelFormHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\n"
+                   "Rectangle { id: win; width: 260; height: 500; color: appTheme.surface\n"
+                   "  function paneStatesInside(path) { return [] }\n"
+                   "  function showPanel(id) {}\n"
+                   "  ChangesPanel { id: panel; objectName: \"panel\"; anchors.fill: parent }\n"
+                   "}",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(260, 500);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        gitModel.setDirectory(repo);
+        worktrees.refresh(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(!gitModel.repositoryRoot().isEmpty() && !worktrees.repositoryRoot().isEmpty() &&
+                                     !worktrees.busy(), 10000);
+        QObject* panel = root->findChild<QObject*>("panel");
+        QVERIFY(panel);
+        panel->setProperty("formOpen", true);
+
+        // Delegates belong to the scene, not to findChildren's tree.
+        const std::function<QQuickItem*(QQuickItem*, const QString&)> showing = [&](QQuickItem* in, const QString& text) -> QQuickItem* {
+            if (!in->isVisible()) return nullptr;
+            if (in->property("text").toString() == text) return in;
+            for (QQuickItem* child : in->childItems())
+                if (QQuickItem* hit = showing(child, text)) return hit;
+            return nullptr;
+        };
+        const auto click = [&](const QString& text) {
+            QQuickItem* item = showing(window.contentItem(), text);
+            if (!item) return false;
+            QTest::mouseClick(&window, Qt::LeftButton, {},
+                              item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+            return true;
+        };
+        QTRY_VERIFY(showing(window.contentItem(), "pi"));
+        for (const char* choice : {"a shell", "claude", "codex"}) QVERIFY2(showing(window.contentItem(), choice), choice);
+        QTest::qWait(50);  // laid out in the window's next polish
+        QVERIFY(click("New branch, e.g. feature/login"));
+        for (const char ch : QByteArray("with-pi")) QTest::keyClick(&window, ch);
+        QVERIFY(click("pi"));
+        if (const QString shots = qEnvironmentVariable("CORTLAND_CHANGES_SHOT_DIR"); !shots.isEmpty()) {
+            QDir().mkpath(shots);
+            QTest::qWait(200);
+            QVERIFY(window.grabWindow().save(shots + "/new-worktree-form.png"));
+        }
+        QSignalSpy opened(&worktrees, &WorktreeModel::openRequested);
+        QVERIFY(click("Create"));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 15000);
+        QCOMPARE(opened.first().at(1).toString(), QString("pi"));
     }
 
     // A repository nested in a sandboxed pane's workspace: the Changes panel
@@ -11095,6 +11245,17 @@ private slots:
         QCOMPARE(handoff::agentFor("claude-opus-4-6-thinking", "agy"), QString("agy"));
         QCOMPARE(handoff::agentFor("", "codex"), QString("codex"));
         QCOMPARE(handoff::agentFor("gpt-5.5", "node"), QString("codex")); // not an agent: the model decides
+        // Pi's model can be anyone's, so the program is asked first.
+        QCOMPARE(handoff::agentFor("claude-opus-5-5", "pi"), QString("pi"));
+        QCOMPARE(handoff::agentFor("gpt-5.5", "pi"), QString("pi"));
+        QCOMPARE(handoff::agentFor("", "pi"), QString("pi"));
+        // The agent that reported the pane's usage comes before both.
+        QCOMPARE(handoff::agentFor("claude-opus-5-5", "node", "pi"), QString("pi"));
+        QCOMPARE(handoff::agentFor("gpt-5.5", "", "agy"), QString("agy"));
+        const QStringList pi = handoff::continuationArgv("pi", "/x.md");
+        QCOMPARE(pi.size(), 2);
+        QCOMPARE(pi.first(), QString("pi"));
+        QVERIFY(pi.last().contains("Read /x.md first"));
         QCOMPARE(handoff::continuationArgv("agy", "/x.md").first(), QString("agy"));
         QVERIFY(handoff::prompt("/x.md", "").startsWith("Write a handoff document to /x.md"));
         QCOMPARE(handoff::prompt("/x.md", "Dump to {path} now."), QString("Dump to /x.md now."));

@@ -109,7 +109,7 @@ and building from source.
   you asked; arrow through them to read their last few exchanges beside the
   list, and resume one in the right directory, or go to it where it's still
   running. A session is listed under the agent's own title; one without (Codex
-  never writes one) gets a short title from your local Ollama if it is
+  never writes one, and Pi has only the name you give it) gets a short title from your local Ollama if it is
   installed, and otherwise shows its first prompt.
 
 `Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
