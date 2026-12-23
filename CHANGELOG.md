@@ -7,6 +7,8 @@ other changes. Headings: "New features", "Changes and fixes", "Removed".
 
 ## Unreleased
 
+## 1.1.0 (2026-12-23)
+
 ### New features
 
 - Fix with an agent: when a pull request conflicts with its target or its CI fails, its Queue card opens an agent on the pull request's branch in a new tab to fix it with you. It replaces Fix conflicts and Repair PR
