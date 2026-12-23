@@ -3427,6 +3427,7 @@ RemotePr remotePrFromJson(const QByteArray& json, qint64 at) {
 QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
     struct Check {
         QString name, state, summary, url, started;
+        bool stopped = false;  // cancelled, or never started (queuererun.h)
     };
     QList<Check> checks;
     QHash<QString, qsizetype> at;  // workflow + name → its place in `checks`
@@ -3448,6 +3449,8 @@ QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
             c.state = QStringLiteral("pending");
             const QString s = str("status").toUpper();
             c.summary = s == QLatin1String("IN_PROGRESS") ? QStringLiteral("running") : QStringLiteral("waiting");
+            // Re-run and still queued, it has no start yet: newer than any that has.
+            if (!ended && (c.started.isEmpty() || c.started.startsWith(QLatin1String("0001-")))) c.started = QStringLiteral("9999");
         } else if (end == QLatin1String("SUCCESS") || end == QLatin1String("NEUTRAL")) {
             c.state = QStringLiteral("pass");
             c.summary = QStringLiteral("passed");
@@ -3455,6 +3458,7 @@ QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
             c.state = c.summary = QStringLiteral("skipped");
         } else {
             c.state = QStringLiteral("fail");
+            c.stopped = !status && (end == QLatin1String("CANCELLED") || end == QLatin1String("STARTUP_FAILURE"));
             c.summary = end == QLatin1String("TIMED_OUT")         ? QStringLiteral("timed out")
                         : end == QLatin1String("CANCELLED")       ? QStringLiteral("cancelled")
                         : end == QLatin1String("ACTION_REQUIRED") ? QStringLiteral("needs an action on GitHub")
@@ -3472,13 +3476,15 @@ QJsonArray prChecksFrom(const QJsonArray& rollup, QString* state) {
     QJsonArray out;
     QSet<QString> seen;
     for (const char* want : {"fail", "pending", "pass", "skipped"})
-        for (const Check& c : std::as_const(checks)) {
-            if (c.state != QLatin1String(want)) continue;
-            seen.insert(c.state);
-            QJsonObject o{{QStringLiteral("name"), c.name}, {QStringLiteral("state"), c.state}, {QStringLiteral("summary"), c.summary}};
-            if (!c.url.isEmpty()) o[QStringLiteral("url")] = c.url;
-            out << o;
-        }
+        for (const bool stopped : {false, true})
+            for (const Check& c : std::as_const(checks)) {
+                if (c.state != QLatin1String(want) || c.stopped != stopped) continue;
+                seen.insert(c.state);
+                QJsonObject o{{QStringLiteral("name"), c.name}, {QStringLiteral("state"), c.state}, {QStringLiteral("summary"), c.summary}};
+                if (!c.url.isEmpty()) o[QStringLiteral("url")] = c.url;
+                if (c.stopped) o[QStringLiteral("stopped")] = QStringLiteral("cancelled");
+                out << o;
+            }
     *state = out.isEmpty()                              ? QStringLiteral("none")
              : seen.contains(QStringLiteral("fail"))    ? QStringLiteral("fail")
              : seen.contains(QStringLiteral("pending")) ? QStringLiteral("pending")
@@ -3626,6 +3632,8 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             if (!f.pr.headRefOid.isEmpty()) p[QStringLiteral("head")] = f.pr.headRefOid;
             if (!f.pr.mergeable.isEmpty()) p[QStringLiteral("mergeable")] = f.pr.mergeable;
             if (!f.pr.mergeState.isEmpty()) p[QStringLiteral("merge_state")] = f.pr.mergeState;
+            if (f.pr.updating) p[QStringLiteral("updating")] = true;
+            if (!f.pr.updateError.isEmpty()) p[QStringLiteral("update_error")] = f.pr.updateError;
             if (!f.pr.checks.isEmpty())
                 p[QStringLiteral("ci")] = QJsonObject{{QStringLiteral("state"), f.pr.checks}, {QStringLiteral("checks"), f.pr.checkList}};
         }
@@ -3893,9 +3901,11 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     if (remoteHead.isEmpty())
         return set(QStringLiteral("diverged"), QStringLiteral("origin has no %1 (%2's head branch)").arg(u.prBranch, prName),
                    QStringLiteral("resolve"));
-    // One that already has the fix is what Update PR would push.
+    // One that already has the fix is what Update PR would push. And Update
+    // branch, here or on GitHub, only merged the base in.
+    auto onlyBaseMerges = [&](const QString& from) { return f.onlyBaseMerges && f.onlyBaseMerges(from, remoteHead); };
     const bool external = !u.publishedCommit.isEmpty() && remoteHead != u.publishedCommit &&
-                          !(f.fixCommits > 0 && remoteHead == f.fixTip);
+                          !(f.fixCommits > 0 && remoteHead == f.fixTip) && !onlyBaseMerges(u.publishedCommit);
     if (external) out[QStringLiteral("external_push")] = true;
     if (f.fixCommits > 0) {
         const std::optional<bool> forward = contains(remoteHead, f.fixTip);
@@ -3917,6 +3927,13 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
         if (remoteHead == acceptedCommit)
             return set(QStringLiteral("published"), QStringLiteral("%1 has %2, everything accepted").arg(prName, sha7(acceptedCommit)),
                        QStringLiteral("none"));
+        if (onlyBaseMerges(acceptedCommit)) {
+            out[QStringLiteral("updated_head")] = remoteHead;
+            return set(QStringLiteral("published"),
+                       QStringLiteral("%1 has %2, everything accepted, with %3 merged in (%4)")
+                           .arg(prName, sha7(acceptedCommit), f.pr.baseRefName, sha7(remoteHead)),
+                       QStringLiteral("none"));
+        }
         // More than was accepted is on it.
         return set(QStringLiteral("diverged"),
                    QStringLiteral("origin's %1 is at %2, with commits that weren't accepted (pushed from elsewhere; "

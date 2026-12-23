@@ -127,9 +127,12 @@ Column {
         width: parent.width
         visible: text.length > 0
         text: box.previewed ? box.qv.confirmPush.note : (box.n.note || "")
-        color: box.qv.cBlocked
+        // Checks GitHub stopped: what that means, all of it, and no warning
+        // while Re-run CI can be clicked.
+        readonly property bool stopped: box.n.action === "rerun_ci" && !box.previewed
+        color: stopped && box.n.enabled ? box.qv.cText : box.qv.cBlocked
         wrapMode: Text.WordWrap
-        maximumLineCount: box.brief && !box.previewed ? 2 : 100
+        maximumLineCount: box.brief && !box.previewed && !stopped ? 2 : 100
         elide: Text.ElideRight
         font.pixelSize: box.qv.px(12)
         HoverHandler { id: noteHover }

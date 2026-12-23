@@ -653,6 +653,8 @@ private:
         // Fixes being started, by unit; and the branches with one started,
         // each as last looked at (queueWatchFixes).
         QSet<QString> fixStarting;
+        QSet<QString> rerunning;  // units whose CI is being re-run (queueRerunCi)
+        QSet<QString> branchUpdating;  // units whose PR's branch GitHub is asked to update (queueUpdateBranch)
         struct FixWatch {
             QString unit;
             queue::Item item;  // whose branch it is
@@ -738,6 +740,11 @@ private:
     // answers with the worktree to open the agent in, its argv and its
     // brief; or with the pane it's open in already.
     void queueStartFix(IpcConnection* conn, const QString& root, const QString& id);
+    // Re-run CI (daemonqueue_rerun.cpp; docs/queue.md, "A check GitHub
+    // stopped"): asks GitHub to run the failed and cancelled jobs of the
+    // unit's PR again, as you click it.
+    void queueRerunCi(IpcConnection* conn, const QString& root, const QString& id);
+    void queueUpdateBranch(IpcConnection* conn, const QString& root, const QString& id);
     // The open pane of the agent `unit`'s fix was started with, if any.
     QString queueFixPane(const QString& root, const QString& unit, const queue::Item& item) const;
     // A fix's commits, `from` (accepted) to `to`, accepted by you: why not, or empty.

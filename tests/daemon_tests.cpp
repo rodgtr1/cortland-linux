@@ -51,6 +51,7 @@
 #include <QTcpSocket>
 #include "daemonpty.h"
 #include "daemonserver.h"
+#include "daemonqueue_p.h"
 #include "multiwindow.h"
 #include "filetreemodel.h"
 #include "gitbranch.h"
@@ -1486,6 +1487,11 @@ struct FakeGitHub {
                               "    [ -e \"$f\" ] || f=$(grep -l \"\\\"$3\\\"\" \"$d\"/pr*.json | head -n1)\n"
                               "    [ -n \"$f\" ] && cat \"$f\" || { echo 'no pull requests found' >&2; exit 1; };;\n"
                               "  'run view') cat \"$d/job.log\" 2>/dev/null || exit 1;;\n"
+                              // A recorded answer, by its path; a run is re-run unless there's a refusal for it.
+                              "  'api --hostname') case \"$4\" in */update-branch)\n"
+                              "      [ -e \"$d/refusal-update\" ] || exit 0; cat \"$d/refusal-update\" >&2; exit 1;; esac\n"
+                              "    cat \"$d/$(echo \"$4\" | tr / _)\" 2>/dev/null || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; };;\n"
+                              "  'run rerun') [ -e \"$d/refusal-$3\" ] || exit 0; cat \"$d/refusal-$3\" >&2; exit 1;;\n"
                               "  *) exit 1;;\nesac\n");
     }
     static QJsonObject check(const QString& name, const QString& conclusion) {
@@ -1493,11 +1499,29 @@ struct FakeGitHub {
                 {"status", conclusion.isEmpty() ? "IN_PROGRESS" : "COMPLETED"},
                 {"detailsUrl", "https://github.com/o/r/actions/runs/5/job/77"}};
     }
+    // One of a run's jobs; with no conclusion, queued.
+    static QJsonObject job(const QString& name, const QString& conclusion, int run, int id, const QString& started = "2026-12-21T10:00:00Z") {
+        QJsonObject c = check(name, conclusion);
+        if (conclusion.isEmpty()) c["status"] = "QUEUED";
+        c["startedAt"] = started;
+        c["detailsUrl"] = QString("https://github.com/o/r/actions/runs/%1/job/%2").arg(run).arg(id);
+        return c;
+    }
+    // Why job 42 was stopped: GitHub had no Mac for it.
+    void noMacFor42(bool annotations = true) {
+        m.rig.write("bin/repos_o_r_actions_jobs_42", R"({"id":42,"conclusion":"cancelled","steps":[],"labels":["macos-26"]})");
+        if (annotations)
+            m.rig.write("bin/repos_o_r_check-runs_42_annotations",
+                        R"([{"message":"The job was not acquired by Runner of type hosted even after multiple attempts"}])");
+    }
+    QStringList calls(const QString& what) {
+        return QString::fromUtf8(m.rig.read("bin/gh.log")).split('\n').filter(QRegularExpression("^" + what));
+    }
     void say(int n, const QString& state, const QString& branch, const QString& head, const QJsonArray& checks,
-             const QString& mergeCommit = {}) {
+             const QString& mergeCommit = {}, const QString& mergeState = "UNKNOWN") {
         QJsonObject o{{"url", QString("https://github.com/o/r/pull/%1").arg(n)}, {"number", n}, {"state", state},
                       {"headRefName", branch}, {"headRefOid", head}, {"baseRefName", "main"}, {"isCrossRepository", false},
-                      {"mergeable", "UNKNOWN"}, {"mergeStateStatus", "UNKNOWN"}, {"statusCheckRollup", checks}};
+                      {"mergeable", "UNKNOWN"}, {"mergeStateStatus", mergeState}, {"statusCheckRollup", checks}};
         if (!mergeCommit.isEmpty()) o["mergeCommit"] = QJsonObject{{"oid", mergeCommit}};
         // Whole at once: it may be read meanwhile.
         m.rig.write("bin/next.json", QJsonDocument(o).toJson());
@@ -12866,6 +12890,28 @@ private:
             gitIn(dir, {"push", "-q", "origin", "HEAD:" + b});
             return sha;
         }
+        // GitHub's Update branch: origin's main merged into its branch `b`, in
+        // a clone of its own, so nothing of it is here. `edit` changes files
+        // of the merge by hand; `from` merges another branch, made there.
+        QString updateOnGitHub(const std::function<void(const QString&)>& edit = {}, const QString& from = "origin/main") {
+            const QString dir = m.rig.dir.filePath("update-" + QUuid::createUuid().toString(QUuid::Id128).left(8));
+            m.rig.git({"clone", "-q", "-b", branch, m.origin, dir});
+            if (from != "origin/main") {
+                gitIn(dir, {"checkout", "-q", "-b", from, "origin/main"});
+                commitIn(dir, from + ".txt", "x\n");
+                gitIn(dir, {"checkout", "-q", branch});
+            }
+            gitIn(dir, {"merge", "-q", "--no-ff", "-m", "Merge branch 'main'", from});
+            if (edit) {
+                edit(dir);
+                gitIn(dir, {"add", "-A"});
+                gitIn(dir, {"commit", "-q", "--amend", "--no-edit"});
+            }
+            gitIn(dir, {"push", "-q", "origin", branch});
+            return head(dir);
+        }
+        // What GitHub says of the PR, at origin's head.
+        void sayPr(const char* mergeState, const QJsonArray& checks) { gh->say(7, "OPEN", branch, origin(branch), checks, {}, mergeState); }
         queue::Item item(const QString& id = "qsixt") { return queue::loadItem(m.qdir, id).value_or(queue::Item{}); }
         const QJsonObject view(const QString& unit = "ssixt", bool refresh = false) {
             const QJsonObject r = m.rig.ipc({{"action", "queue_list"}, {"cwd", m.root}, {"refresh", refresh}});
@@ -13237,6 +13283,8 @@ private slots:
         r.panes.push_back(std::move(pty));
         QTRY_VERIFY_WITH_TIMEOUT(events.lines().size() > heard, 8000);
         QCOMPARE(r.view()["fix_pane"].toString(), pane);
+        QCOMPARE(r.ask("queue_update_branch", "ssixt")["error"].toString(),
+                 QString("Nothing was updated: a fix of ssixt is under way, which couldn't be pushed after it"));
         const QJsonObject next = prNext(m, "ssixt");
         QCOMPARE(next["headline"].toString(), QString("CI failed · build"));
         QCOMPARE(next["action"].toString(), QString("go_to_agent"));
@@ -13255,6 +13303,396 @@ private slots:
         QVERIFY(!r.view().contains("fix_pane"));
         QCOMPARE(prNext(m, "ssixt")["action"].toString(), QString("start_fix"));
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // ---- Re-run CI (docs/queue.md, "A check GitHub stopped") ----
+
+    // No runner for its job: said once GitHub was asked why, once, and re-run
+    // only when you ask. Until GitHub shows the new job, it counts as running.
+    void queueNoRunnerIsSaidAndReRunOnlyWhenAsked() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        r.gh->noMacFor42();
+        r.gh->say(7, "OPEN", r.branch, m.a, {FakeGitHub::job("test", "CANCELLED", 5, 42)});
+        for (int i = 0; i < 3; ++i) {
+            const QJsonObject n = queue::nextStep(r.view("ssixt", true));
+            QCOMPARE(n["headline"].toString(), QString("GitHub couldn't find a macOS runner"));
+            QCOMPARE(n["action"].toString(), QString("rerun_ci"));
+        }
+        QCOMPARE(r.gh->calls("api").size(), 2);  // the job and its annotations, once
+        QVERIFY(r.gh->calls("run").isEmpty());
+        if (QFileInfo(QCoreApplication::applicationDirPath() + "/../tools/cortland-ctl").isExecutable()) {
+            const QString text = m.ctl({"queue", "integration", "ssixt"});
+            QVERIFY2(text.contains("Your tests never started. Nothing is wrong with the code.") && text.contains("cortland-ctl doesn't re-run it"),
+                     qPrintable(text));
+        }
+        // None failed, so there's nothing for an agent to fix.
+        QCOMPARE(r.startFix()["error"].toString(),
+                 QString("Nothing was started: GitHub cancelled PR #7's checks, and none of them failed. Re-run CI instead"));
+        QVERIFY(r.item().fixStarted.isEmpty());
+
+        const QJsonObject done = r.ask("queue_rerun_ci", "ssixt");
+        QCOMPARE(done["result"].toObject(), (QJsonObject{{"unit", "ssixt"}, {"ci", "pending"}, {"runs", QJsonArray{"5"}}}));
+        QCOMPARE(r.gh->calls("run"), QStringList{"run rerun 5 --failed -R github.com/o/r"});
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("CI running"));
+        // Asked again meanwhile, it isn't re-run twice.
+        const QJsonObject again = r.ask("queue_rerun_ci", "ssixt");
+        QCOMPARE(again["result"].toObject(), (QJsonObject{{"unit", "ssixt"}, {"ci", "pending"}, {"runs", QJsonArray{}}}));
+        QCOMPARE(r.gh->calls("run").size(), 1);
+
+        r.gh->say(7, "OPEN", r.branch, m.a, {FakeGitHub::job("test", "CANCELLED", 5, 42),
+                                             FakeGitHub::job("test", "SUCCESS", 5, 43, "2026-12-21T11:00:00Z")});
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("All checks passed · Ready to merge"));
+        QCOMPARE(r.ask("queue_rerun_ci", "ssixt")["result"]["ci"].toString(), QString("pass"));
+        QCOMPARE(r.gh->calls("run").size(), 1);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // A check that failed, beside one stopped in the same run, and one of
+    // another run that GitHub won't re-run: each run asked for once, and the
+    // refusal stays on the card. An agent is told only of those that failed.
+    void queueFailedCheckIsReRunAndTheCardSaysWhatCameOfIt() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        r.gh->noMacFor42(false);  // why can't be read
+        const QJsonObject mac = FakeGitHub::job("mac", "CANCELLED", 5, 42);
+        r.gh->say(7, "OPEN", r.branch, m.a, {mac});
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("CI was cancelled · mac"));
+        r.gh->say(7, "OPEN", r.branch, m.a, {mac, FakeGitHub::job("lint", "FAILURE", 5, 41), FakeGitHub::job("docs", "FAILURE", 6, 51)});
+        m.rig.write("bin/refusal-6", "failed to rerun: run 6 cannot be rerun; This workflow run cannot be retried\n");
+        QJsonObject n = queue::nextStep(r.view("ssixt", true));
+        QCOMPARE(n["headline"].toString(), QString("CI failed · lint +1"));
+        QCOMPARE(n.value("also")["action"].toString(), QString("rerun_ci"));
+        QVERIFY(r.gh->calls("run").isEmpty());
+
+        const QString why = "Re-run CI failed: This workflow run cannot be retried";
+        QCOMPARE(r.ask("queue_rerun_ci", "ssixt")["error"].toString(), why);
+        QStringList asked = r.gh->calls("run");
+        asked.sort();
+        QCOMPARE(asked, (QStringList{"run rerun 5 --failed -R github.com/o/r", "run rerun 6 --failed -R github.com/o/r"}));
+        n = queue::nextStep(r.view("ssixt", true));
+        QCOMPARE(n["headline"].toString(), QString("CI failed · docs"));
+        QCOMPARE(n.value("also")["problem"].toString(), why);
+
+        // Only the refused one is asked for again, and GitHub agrees now.
+        m.rig.remove("bin/refusal-6");
+        QCOMPARE(r.ask("queue_rerun_ci", "ssixt")["result"]["runs"].toArray(), QJsonArray{"6"});
+        QCOMPARE(r.gh->calls("run rerun").size(), 3);
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("CI running"));
+
+        r.gh->say(7, "OPEN", r.branch, m.a, {FakeGitHub::job("mac", "CANCELLED", 9, 61), FakeGitHub::job("lint", "FAILURE", 9, 62)});
+        const QJsonObject fix = r.startFix()["result"].toObject();
+        QCOMPARE(fix["failed_checks"].toArray(), QJsonArray{"lint"});
+        QVERIFY2(!fix["brief"].toString().contains("mac"), qPrintable(fix["brief"].toString()));
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // Just after a re-run it's asked about as often as with checks running.
+    void queueReRunPrIsLookedUpAgainSoon() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        m.rig.daemon->setPrPaceForTest(0.02);  // a minute: about 1 s; five: 6
+        QCOMPARE(queue::nextStep(r.view("ssixt", true))["headline"].toString(), QString("CI failed · build"));
+        QVERIFY(r.ask("queue_rerun_ci", "ssixt")["ok"].toBool());
+        const int was = r.gh->asked(7);
+        QTRY_VERIFY_WITH_TIMEOUT(r.gh->asked(7) >= was + 3, 5000);
+        QCOMPARE(r.gh->calls("run rerun").size(), 1);
+    }
+
+    void queueReRunRefusesWithWhy() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        auto refused = [&](const QString& why, const QString& id = "ssixt") {
+            const QString error = r.ask("queue_rerun_ci", id)["error"].toString();
+            if (error != "Nothing was re-run: " + why) qWarning("%s", qPrintable(error));
+            return error == "Nothing was re-run: " + why;
+        };
+        QVERIFY(refused("ssixt has no pull request"));
+        QVERIFY(r.ask("queue_rerun_ci", "nope")["error"].toString().contains("needs a stack id"));
+        QVERIFY(r.openPr());
+        m.rig.write("bin/down", "");
+        QVERIFY(r.ask("queue_rerun_ci", "ssixt")["error"].toString().startsWith("Nothing was re-run: couldn't ask GitHub about PR #7: "));
+        m.rig.remove("bin/down");
+        r.gh->say(7, "CLOSED", r.branch, m.a, {FakeGitHub::check("build", "FAILURE")});
+        QVERIFY(refused("PR #7 is closed, not open"));
+        r.gh->say(7, "OPEN", r.branch, QString(40, 'b'), {FakeGitHub::check("build", "FAILURE")});
+        QVERIFY(refused("PR #7 isn't at the accepted " + m.a.left(7)));
+        // Checks another service ran, and another repository's.
+        for (const char* url : {"https://ci.example.com/7", "https://github.com/x/y/actions/runs/5/job/42"})
+            for (const char* conclusion : {"FAILURE", "CANCELLED"}) {
+                QJsonObject c = FakeGitHub::check("build", conclusion);
+                c["detailsUrl"] = url;
+                r.gh->say(7, "OPEN", r.branch, m.a, {c});
+                QVERIFY(refused(QString("GitHub Actions didn't run these checks. Re-run them where they ran") +
+                                (conclusion == QString("FAILURE") ? ", or choose Fix with an agent" : "")));
+            }
+        // Two at once: the second is told so.
+        r.gh->say(7, "OPEN", r.branch, m.a, {FakeGitHub::check("build", "FAILURE")});
+        m.rig.write("bin/slow", "");
+        const QByteArray gh = m.rig.read("bin/gh");
+        m.rig.write("bin/gh", QByteArray(gh).replace("case \"$1 $2\" in\n", "while [ -e \"$d/slow\" ]; do sleep 0.05; done\ncase \"$1 $2\" in\n"));
+        auto go = qScopeGuard([&] { m.rig.remove("bin/slow"); });
+        QLocalSocket one;
+        one.connectToServer(m.rig.ctrl);
+        QVERIFY(one.waitForConnected(5000));
+        one.write(QJsonDocument(QJsonObject{{"action", "queue_rerun_ci"}, {"id", "ssixt"}, {"cwd", m.root}}).toJson(QJsonDocument::Compact) + "\n");
+        QVERIFY(one.waitForBytesWritten(5000));
+        const qsizetype asked = r.gh->calls("pr view").size();
+        QTRY_VERIFY_WITH_TIMEOUT(r.gh->calls("pr view").size() > asked, 10000);  // at work, held by gh
+        QVERIFY(refused("ssixt's CI is being re-run already"));
+        QVERIFY(r.gh->calls("run").isEmpty() && r.gh->calls("api").isEmpty());
+        m.rig.remove("bin/slow");
+        QTRY_VERIFY_WITH_TIMEOUT(one.canReadLine(), 20000);
+        QCOMPARE(QJsonDocument::fromJson(one.readLine())["result"]["runs"].toArray(), QJsonArray{"5"});
+    }
+
+    // ---- Update branch (docs/queue.md, "Update branch") ----
+
+    void queueUpdateBranchAsksGitHubAndItsMergeIsNotSomeoneElses() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr("SUCCESS"));
+        const QJsonArray passed{FakeGitHub::check("build", "SUCCESS")};
+        const QString why = "Update branch failed: merge conflict between base and head";
+        auto update = [&] { return r.ask("queue_update_branch", "ssixt"); };
+        auto offered = [&] { return queue::nextStep(r.view("ssixt", true))["update"].toObject(); };
+        auto updates = [&] { return r.gh->calls("api .*/update-branch"); };
+        r.sayPr("CLEAN", passed);
+        QVERIFY(offered().isEmpty());
+        QCOMPARE(update()["error"].toString(), QString("Nothing was updated: GitHub doesn't say PR #7 is behind main any more"));
+
+        r.elsewhere("main", "other.txt", "x\n");
+        r.sayPr("BEHIND", passed);
+        QVERIFY(offered()["enabled"].toBool());
+        QVERIFY(updates().isEmpty());  // only when it's behind, and never by itself
+
+        // GitHub refuses: its message is on the card.
+        m.rig.write("bin/refusal-update", "gh: merge conflict between base and head (HTTP 422)\n");
+        QCOMPARE(update()["error"].toString(), why);
+        QCOMPARE(offered()["problem"].toString(), why);
+        QVERIFY(offered()["enabled"].toBool());
+        m.rig.remove("bin/refusal-update");
+
+        QCOMPARE(update()["result"].toObject(), (QJsonObject{{"unit", "ssixt"}, {"updating", true}}));
+        QCOMPARE(updates(), (QStringList(2, "api --hostname github.com repos/o/r/pulls/7/update-branch -X PUT")));
+        QCOMPARE(offered()["label"].toString(), QString("Updating branch…"));
+        QVERIFY(!offered()["enabled"].toBool(true) && !offered().contains("problem"));
+        QCOMPARE(update()["error"].toString(), QString("Nothing was updated: GitHub is updating PR #7's branch already"));
+        // A fix from the commit before that merge couldn't be pushed.
+        r.sayPr("BEHIND", {FakeGitHub::check("build", "FAILURE")});
+        QVERIFY(r.startFix()["error"].toString().startsWith("Nothing was started: GitHub is updating PR #7's branch"));
+        QCOMPARE(updates().size(), 2);
+
+        // Its merge is there, and nobody fetched it here.
+        const QString head = r.updateOnGitHub();
+        r.sayPr("CLEAN", passed);
+        QJsonObject v = r.view("ssixt", true);
+        QVERIFY2(str(v, "status") == "published", QJsonDocument(v).toJson());
+        QCOMPARE(str(v, "updated_head"), head);
+        QVERIFY(!v.contains("external_push"));
+        QCOMPARE(queue::nextStep(v)["headline"].toString(), QString("All checks passed · Ready to merge"));
+        QVERIFY(!queue::nextStep(v).contains("update"));
+
+        // main moves on, and once more after a second update.
+        r.elsewhere("main", "more.txt", "x\n");
+        QCOMPARE(str(r.view("ssixt", true), "status"), QString("published"));
+        const QString second = r.updateOnGitHub();
+        r.elsewhere("main", "last.txt", "x\n");
+        r.sayPr("BEHIND", {FakeGitHub::check("build", "FAILURE")});
+        v = r.view("ssixt", true);
+        QCOMPARE(str(v, "status") + " " + str(v, "updated_head"), "published " + second);
+        QVERIFY(offered()["enabled"].toBool());
+        QCOMPARE(r.item().acceptedCommit, m.a);
+        QCOMPARE(m.sha(r.branch), m.a);  // no branch of yours moved
+
+        // A failed check there can be re-run.
+        QVERIFY(r.ask("queue_rerun_ci", "ssixt")["ok"].toBool());
+
+        // Someone's own commit on top of the merges.
+        r.elsewhere(r.branch, "theirs.txt", "x\n");
+        r.sayPr("BEHIND", passed);
+        v = r.view("ssixt", true);
+        QCOMPARE(str(v, "status"), QString("diverged"));
+        QVERIFY(v["external_push"].toBool() && !v.contains("updated_head"));
+        QCOMPARE(update()["error"].toString(), "Nothing was updated: PR #7 isn't at the accepted " + m.a.left(7));
+        QCOMPARE(updates().size(), 2);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // Origin's heads are often asked without GitHub: the merge isn't taken
+    // for someone's push for want of its commits then either.
+    void queueUpdatedHeadIsFetchedWithTheHeads() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        QVERIFY(r.openPr("SUCCESS"));
+        QCOMPARE(str(r.view("ssixt", true), "status"), QString("published"));
+        r.elsewhere("main", "other.txt", "x\n");
+        const QString head = r.updateOnGitHub();
+        namespace dq = cortlandd::daemonqueue;
+        const QString root = r.m.root, a = r.m.a, url = "https://github.com/o/r/pull/7", gone(40, 'e');
+        dq::IntegrationCache cache;
+        // Off the event loop, as cortlandd does it.
+        const QStringList wrong = std::async(std::launch::async, [&] {
+            QStringList out;
+            dq::integrationLookUp(root, {false, {url}}, cache);
+            if (!cache.prs.value(dq::prKey(root, url)).open()) out << "the PR wasn't looked up";
+            if (!dq::branchCommit(root, head).isEmpty()) out << "its head is here already";
+            dq::integrationLookUp(root, {true, {}}, cache);
+            if (dq::branchCommit(root, head) != head) out << "its head wasn't fetched";
+            if (!dq::onlyBaseMerges(root, a, head, "main", cache)) out << "not taken for GitHub's merge";
+            // git can't tell without a commit: no, and not for good.
+            if (dq::onlyBaseMerges(root, a, gone, "main", cache)) out << "yes, without the commit";
+            return out;
+        }).get();
+        QCOMPARE(wrong, QStringList());
+        QVERIFY(std::none_of(cache.ancestry.keyBegin(), cache.ancestry.keyEnd(), [&](const QString& k) { return k.contains(gone); }));
+    }
+
+    void queueAnyOtherCommitOnThePrStillDiverges_data() {
+        QTest::addColumn<QString>("what");
+        for (const char* what : {"a commit", "a commit under the merge", "a merge changed by hand", "a file added to the merge",
+                                 "a conflict settled", "a merge of another branch", "a merge with a third parent", "a squash of the merge"})
+            QTest::newRow(what) << what;
+    }
+    void queueAnyOtherCommitOnThePrStillDiverges() {
+        QFETCH(QString, what);
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr("SUCCESS"));
+        QCOMPARE(str(r.view("ssixt", true), "status"), QString("published"));
+        if (what.startsWith("a commit")) r.elsewhere(r.branch, "theirs.txt", "x\n");
+        const bool conflict = what == "a conflict settled";
+        if (what != "a commit")
+            r.elsewhere("main", conflict ? "daemoncontrol.cpp" : "other.txt", conflict ? MergeRig::dispatch(MergeRig::unready()) : QByteArray("x\n"));
+        QString head;
+        if (what == "a commit under the merge") head = r.updateOnGitHub();
+        if (what == "a merge changed by hand") head = r.updateOnGitHub([](const QString& d) { FixRig::put(d + "/other.txt", "by hand\n"); });
+        if (what == "a file added to the merge") head = r.updateOnGitHub([](const QString& d) { FixRig::put(d + "/new.txt", "x\n"); });
+        if (what == "a merge of another branch") head = r.updateOnGitHub({}, "side");
+        if (conflict) {
+            const QString dir = m.rig.dir.filePath("settled");
+            m.rig.git({"clone", "-q", "-b", r.branch, m.origin, dir});
+            QProcess merge;  // fails, as it conflicts
+            merge.start("git", {"-C", dir, "merge", "-q", "--no-commit", "origin/main"});
+            QVERIFY(merge.waitForFinished(20000) && merge.exitCode() == 1);
+            FixRig::put(dir + "/daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unsent() + MergeRig::unready()));
+            r.gitIn(dir, {"commit", "-qam", "Merge main"});
+            r.gitIn(dir, {"push", "-q", "origin", r.branch});
+            head = r.head(dir);
+        }
+        if (what == "a merge with a third parent" || what == "a squash of the merge") {
+            m.rig.git({"fetch", "-q", "origin"});
+            const QString main = m.sha("origin/main"), tree = QString::fromUtf8(m.rig.git({"merge-tree", "--write-tree", m.a, main})).trimmed();
+            QStringList args{"commit-tree", tree, "-m", "x", "-p", m.a};
+            if (what != "a squash of the merge") args << "-p" << main << "-p" << m.sha("main");
+            head = QString::fromUtf8(m.rig.git(args)).trimmed();
+            m.rig.git({"push", "-q", "origin", head + ":refs/heads/" + r.branch});
+        }
+        if (!head.isEmpty()) QCOMPARE(r.origin(r.branch), head);
+        r.sayPr("CLEAN", {FakeGitHub::check("build", "SUCCESS")});
+        const QJsonObject v = r.view("ssixt", true);
+        QVERIFY2(str(v, "status") == "diverged", QJsonDocument(v).toJson());
+        QVERIFY(v["external_push"].toBool() && !v.contains("updated_head"));
+        QVERIFY(!queue::nextStep(v).contains("ci"));
+    }
+
+    void queueFixAfterUpdateBranchStartsFromItAndIsPushed() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        const QJsonArray failed{FakeGitHub::check("build", "FAILURE")};
+        r.elsewhere("main", "other.txt", "x\n");
+        const QString head = r.updateOnGitHub();
+        r.sayPr("CLEAN", failed);
+
+        const QJsonObject res = r.startFix(), out = res["result"].toObject();
+        QVERIFY2(res["ok"].toBool(), qPrintable(res["error"].toString()));
+        QCOMPARE(out["problem"].toString(), QString("checks"));
+        QCOMPARE(out["commit"].toString(), head);
+        QVERIFY2(out["brief"].toString().contains("at `" + head + "`, which is the accepted work with `main` merged in on GitHub."),
+                 qPrintable(out["brief"].toString()));
+        const QString dir = out["worktree"].toString();
+        QCOMPARE(r.head(dir), head);
+        // Nothing is fixed yet, the branch isn't new work, and starting again is fine.
+        QJsonObject v = r.view("ssixt", true);
+        QCOMPARE(str(v, "status"), QString("published"));
+        QVERIFY(!v.contains("fix"));
+        QVERIFY2(v.value("candidate")["state"].toString() == "unchecked", QJsonDocument(v["candidate"].toObject()).toJson());
+        // Updated once more meanwhile: the fix starts from there.
+        r.elsewhere("main", "more.txt", "x\n");
+        const QString second = r.updateOnGitHub();
+        r.sayPr("CLEAN", failed);
+        QCOMPARE(str(r.view("ssixt", true), "status"), QString("published"));
+        QCOMPARE(r.startFix()["result"]["commit"].toString(), second);
+        QCOMPARE(r.head(dir), second);
+
+        const QString tip = r.commitIn(dir, "greet.txt", "hello\n");
+        v = r.view("ssixt", true);
+        QCOMPARE(v.value("fix")["text"].toString(), QString("1 new commit from your fix"));
+        QVERIFY(!v.contains("external_push"));
+        QVERIFY(r.startFix()["error"].toString().contains("has 1 new commit from your fix already. Update PR accepts it"));
+        const QJsonObject n = queue::nextStep(v);
+        QCOMPARE(n["action"].toString() + " " + n["expect_commit"].toString(), "push_to_pr " + tip);
+        const QJsonObject pushed = r.updatePr(tip);
+        QVERIFY2(pushed["ok"].toBool(), qPrintable(pushed["error"].toString()));
+        QCOMPARE(pushed["result"]["fix_commits"].toInt(), 1);
+        QCOMPARE(r.origin(r.branch), tip);
+        QCOMPARE(r.item().acceptedCommit, tip);
+        QVERIFY(r.reviews().last()["text"].toString().contains("1 commit from a fix"));
+        r.sayPr("CLEAN", failed);
+        QCOMPARE(str(r.view("ssixt", true), "status"), QString("published"));
+        QVERIFY(m.a != tip);
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    void queueFixIsRefusedOverACommitThatWasntAccepted() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        QVERIFY(r.openPr());
+        r.elsewhere("main", "other.txt", "x\n");
+        r.updateOnGitHub();
+        r.elsewhere(r.branch, "theirs.txt", "x\n");
+        r.sayPr("CLEAN", {FakeGitHub::check("build", "FAILURE")});
+        const QString no = r.startFix()["error"].toString();
+        QVERIFY2(no.contains("someone else pushed to it"), qPrintable(no));
+        QCOMPARE(r.m.sha(r.branch), r.m.a);  // the branch stays
+        QVERIFY(r.item().fixStarted.isEmpty());
+    }
+
+    void queueUpdateBranchRefusesWithWhy() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        auto refusal = [&] { return r.ask("queue_update_branch", "ssixt")["error"].toString(); };
+        const QString no = "Nothing was updated: ";
+        QVERIFY(r.ask("queue_update_branch", "nope")["error"].toString().contains("needs a stack id"));
+        QCOMPARE(refusal(), no + "ssixt has no pull request");
+        QVERIFY(r.openPr());
+        m.rig.write("bin/down", "");
+        QVERIFY(refusal().startsWith(no + "couldn't ask GitHub about PR #7: "));
+        m.rig.remove("bin/down");
+        r.gh->say(7, "CLOSED", r.branch, m.a, {}, {}, "BEHIND");
+        QCOMPARE(refusal(), no + "PR #7 is closed, not open");
+        r.gh->say(7, "OPEN", r.branch, QString(40, 'b'), {}, {}, "BEHIND");
+        QCOMPARE(refusal(), no + "PR #7 isn't at the accepted " + m.a.left(7));
+        QVERIFY(r.gh->calls("api").isEmpty());
+        // Just after it, the PR is asked about as often as with checks running.
+        r.sayPr("BEHIND", {FakeGitHub::check("build", "SUCCESS")});
+        m.rig.daemon->setPrPaceForTest(0.02);  // a minute: about 1 s; five: 6
+        QVERIFY(r.ask("queue_update_branch", "ssixt")["ok"].toBool());
+        const int was = r.gh->asked(7);
+        QTRY_VERIFY_WITH_TIMEOUT(r.gh->asked(7) >= was + 3, 5000);
+        QCOMPARE(r.gh->calls("api").size(), 1);
     }
 
     // A window from before Fix with an agent is told what replaced its

@@ -118,6 +118,7 @@ SOURCES += \
     ../src/queueoverlap.cpp \
     ../src/queuefollowup.cpp \
     ../src/queuecandidate.cpp \
+    ../src/queuererun.cpp \
     ../src/queueexplain.cpp \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \
@@ -143,6 +144,8 @@ SOURCES += \
     ../tools/daemon/daemonqueue_read.cpp \
     ../tools/daemon/daemonqueue_followup.cpp \
     ../tools/daemon/daemonqueue_fix.cpp \
+    ../tools/daemon/daemonqueue_rerun.cpp \
+    ../tools/daemon/daemonqueue_update.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemongate.cpp \
     ../tools/daemon/daemonbaseline.cpp \

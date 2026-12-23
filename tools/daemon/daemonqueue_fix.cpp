@@ -72,6 +72,9 @@ void forgetGoneWorktree(const QString& root, const QString& branch) {
 // What's wrong with a unit's PR, for its fix, and the worktree to fix it in.
 struct FixStart {
     QString error, target, targetCommit, worktree;
+    // What the fix builds on: the accepted commit, or the PR's head when
+    // that's it with its base (`updatedWith`) merged in (Update branch).
+    QString start, updatedWith;
     QStringList files;
     QJsonArray failed;
     bool hasCI = false;
@@ -84,15 +87,35 @@ FixStart fixProblem(const QString& root, const QString& sid, const FixableUnit& 
     const queue::StackReady& rd = unit.rd;
     const QString start = QStringLiteral("Nothing was started: ");
     const QString tip = branchCommit(root, QStringLiteral("refs/heads/") + rd.branch);
-    if (!item.fixStarted.isEmpty() && !rd.commit.isEmpty() && !tip.isEmpty() && tip != rd.commit && ancestor(root, rd.commit, tip)) {
-        const int n = countCommits(root, rd.commit, tip);
+    p.start = rd.commit;
+    if (!unit.prUrl.isEmpty()) {
+        integrationLookUp(root, {true, {unit.prUrl}}, cache);
+        const queue::RemotePr pr = knownPr(prKey(root, unit.prUrl), cache);
+        QString head;
+        {
+            const QMutexLocker lock(&cache.mutex);
+            head = cache.heads.value(root).heads.value(unit.prBranch);
+        }
+        const bool ours = pr.open() && !pr.crossRepository && pr.headRefName == unit.prBranch;
+        if (ours && onlyBaseMerges(root, rd.commit, head, pr.baseRefName, cache)) {
+            p.start = head;
+            p.updatedWith = pr.baseRefName;
+        } else if (ours && pr.updating) {
+            // A fix from the commit before GitHub's merge couldn't be pushed.
+            p.error = start + QStringLiteral("GitHub is updating PR #%1's branch. Try again once it has").arg(pr.number);
+            return p;
+        }
+    }
+    const bool updated = atUpdate(root, tip, rd.commit, p.start);
+    if (!item.fixStarted.isEmpty() && !updated && !rd.commit.isEmpty() && !tip.isEmpty() && tip != rd.commit && ancestor(root, rd.commit, tip)) {
+        const int n = countCommits(root, ancestor(root, p.start, tip) ? p.start : rd.commit, tip);
         p.error = start + QStringLiteral("%1 has %2 already. %3 accepts %4")
                               .arg(rd.branch, queue::fixCommitsText(n),
                                    unit.prUrl.isEmpty() ? QStringLiteral("Open PR") : QStringLiteral("Update PR"),
                                    n == 1 ? QStringLiteral("it") : QStringLiteral("them"));
         return p;
     }
-    p.error = pinnedHolds(root, rd.branch, rd.commit, rd.commitOf, rd.accepted);
+    p.error = pinnedHolds(root, rd.branch, rd.commit, rd.commitOf, rd.accepted, updated ? tip : QString());
     p.error.replace(QStringLiteral("Nothing was pushed: "), start);
     if (!p.error.isEmpty()) return p;
     if (const QString left = uncommitted(root, rd.branch, item.worktree); !left.isEmpty()) {
@@ -106,7 +129,6 @@ FixStart fixProblem(const QString& root, const QString& sid, const FixableUnit& 
         p.targetCommit = c.conflicts.target;
         p.files = c.conflicts.files;
         if (!unit.prUrl.isEmpty()) {
-            integrationLookUp(root, {false, {unit.prUrl}}, cache);
             const QMutexLocker lock(&cache.mutex);
             p.hasCI = !cache.prs.value(prKey(root, unit.prUrl)).checkList.isEmpty();
         }
@@ -116,7 +138,7 @@ FixStart fixProblem(const QString& root, const QString& sid, const FixableUnit& 
         p.error = start + (why.isEmpty() ? QStringLiteral("%1 has no conflicts with %2, and no pull request yet").arg(sid, c.onto) : why);
         return p;
     }
-    const FoundChecks f = findFailedChecks(root, unit, cache);
+    const FoundChecks f = findFailedChecks(root, unit, p.start, cache);
     if (!f.error.isEmpty())
         p.error = start + f.error;
     else if (f.failed.isEmpty())
@@ -153,7 +175,7 @@ int countCommits(const QString& root, const QString& from, const QString& to) {
 }
 
 void fixCommits(const QString& root, const queue::IntegrationUnit& u, const QList<queue::Item>& items, const Refs& refs,
-                queue::IntegrationFacts* f) {
+                const QString& prHead, queue::IntegrationFacts* f) {
     const queue::Item* newest = nullptr;  // accepted, as queue::integration has it
     for (const QString& id : u.order)
         for (const queue::Item& it : items)
@@ -161,8 +183,13 @@ void fixCommits(const QString& root, const queue::IntegrationUnit& u, const QLis
     if (!newest || newest->fixStarted.isEmpty() || newest->acceptedCommit.isEmpty()) return;
     const QString tip = refs.commits.value(QStringLiteral("refs/heads/") + newest->branch);
     if (tip.isEmpty() || tip == newest->acceptedCommit || !f->contains(newest->acceptedCommit, tip).value_or(false)) return;
+    QString from = newest->acceptedCommit;
+    if (f->onlyBaseMerges && f->onlyBaseMerges(from, prHead)) {
+        if (f->contains(tip, prHead).value_or(false)) return;  // nothing of the fix's yet
+        if (f->contains(prHead, tip).value_or(false)) from = prHead;
+    }
     f->fixTip = tip;
-    f->fixCommits = countCommits(root, newest->acceptedCommit, tip);
+    f->fixCommits = countCommits(root, from, tip);
 }
 
 QString fixRefusal(const QString& root, const QString& branch, const QString& from, const QString& tip, const QString& worktree) {
@@ -193,19 +220,17 @@ FoundConflicts findConflicts(const QString& root, const queue::StackReady& rd, c
     return f;
 }
 
-FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, IntegrationCache& cache) {
+FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, const QString& start, IntegrationCache& cache) {
     FoundChecks f;
     const QString commit = unit.rd.commit;
     auto no = [&f](const QString& why) {
         f.error = why;
         return f;
     };
-    integrationLookUp(root, {true, {unit.prUrl}}, cache);
-    queue::RemotePr pr;
+    const queue::RemotePr pr = knownPr(prKey(root, unit.prUrl), cache);
     queue::RemoteHeads heads;
     {
         const QMutexLocker lock(&cache.mutex);
-        pr = cache.prs.value(prKey(root, unit.prUrl));
         heads = cache.heads.value(root);
     }
     const QString name = QStringLiteral("PR #%1").arg(queue::prNumber(unit.prUrl));
@@ -218,17 +243,21 @@ FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, Integ
     // the PR: somebody else's commits are never built over, and Update PR
     // refuses to replace them too.
     const QString head = heads.heads.value(unit.prBranch);
-    if (head != commit) {
+    if (head != start) {
         if (!head.isEmpty() && ancestor(root, head, commit))
             return no(QStringLiteral("%1 doesn't have everything accepted yet. Update PR first, and GitHub checks that").arg(name));
         return no(QStringLiteral("origin's %1 is at %2, not at the accepted %3: someone else pushed to it. Look at %4 yourself")
                       .arg(unit.prBranch, shortSha(head), shortSha(commit), name));
     }
-    if (pr.headRefOid != commit)
+    if (pr.headRefOid != start)
         return no(QStringLiteral("GitHub hasn't caught up with the last push to %1. Try again in a moment").arg(name));
     f.checks = pr.checks;
     f.target = pr.baseRefName;
-    if (f.checks == QLatin1String("fail")) f.failed = failedChecks(root, pr);
+    if (f.checks == QLatin1String("fail")) {
+        f.failed = failedChecks(root, pr);
+        if (f.failed.isEmpty())
+            return no(QStringLiteral("GitHub cancelled %1's checks, and none of them failed. Re-run CI instead").arg(name));
+    }
     return f;
 }
 
@@ -280,6 +309,8 @@ void DaemonServer::queueStartFix(IpcConnection* conn, const QString& root, const
         else if (l.error.isEmpty()) l.error = QStringLiteral("Nothing was started: %1 has no accepted work ready for a PR").arg(sid);
         if (l.error.isEmpty() && m_queues[root].publishes.value(sid).working)
             l.error = QStringLiteral("Nothing was started: %1's pull request is being opened or updated now").arg(sid);
+        if (l.error.isEmpty() && m_queues[root].branchUpdating.contains(sid))
+            l.error = QStringLiteral("Nothing was started: %1's branch is being updated now").arg(sid);
         return l;
     };
     inBackground(this, [root] { return defaultBranch(root); }, [this, root, sid, look, finish](const QString& def) {
@@ -304,10 +335,21 @@ void DaemonServer::queueStartFix(IpcConnection* conn, const QString& root, const
                     return p;
                 }
                 p.worktree = *wt.value;
-                const QString left = branchCommit(p.worktree, QStringLiteral("HEAD")) == commit
+                const QString head = branchCommit(p.worktree, QStringLiteral("HEAD"));
+                const QString left = head == commit || atUpdate(root, head, commit, p.start)
                                          ? uncommitted(root, branch, p.worktree)
                                          : QStringLiteral("%1 isn't at the accepted %2").arg(p.worktree, shortSha(commit));
-                if (!left.isEmpty()) p.error = QStringLiteral("Nothing was started: ") + left;
+                if (!left.isEmpty()) {
+                    p.error = QStringLiteral("Nothing was started: ") + left;
+                } else if (head != p.start) {
+                    // On top of what's on the PR, so Update PR can push the fix.
+                    const Git ff = git(p.worktree, worktree::safeHookArgs(root, p.worktree) +
+                                                       QStringList{QStringLiteral("merge"), QStringLiteral("--quiet"),
+                                                                   QStringLiteral("--ff-only"), p.start});
+                    if (!ff.ok)
+                        p.error = QStringLiteral("Nothing was started: couldn't fast-forward %1 to origin's: %2")
+                                      .arg(branch, lastLine(ff.err, QStringLiteral("git merge failed")));
+                }
                 return p;
             },
             [this, root, sid, def, was, look, finish](const FixStart& p) {
@@ -333,7 +375,8 @@ void DaemonServer::queueStartFix(IpcConnection* conn, const QString& root, const
                 b.title = now.unit.title;
                 b.prUrl = now.unit.prUrl;
                 b.branch = rd.branch;
-                b.commit = rd.commit;
+                b.commit = p.start;
+                b.updatedWith = p.updatedWith;
                 b.target = p.target;
                 b.targetCommit = p.targetCommit;
                 b.files = p.files;
@@ -345,7 +388,7 @@ void DaemonServer::queueStartFix(IpcConnection* conn, const QString& root, const
                                 {QStringLiteral("existing"), false},
                                 {QStringLiteral("worktree"), p.worktree},
                                 {QStringLiteral("branch"), rd.branch},
-                                {QStringLiteral("commit"), rd.commit},
+                                {QStringLiteral("commit"), p.start},
                                 {QStringLiteral("command"), worker},
                                 {QStringLiteral("argv"), QJsonArray::fromStringList(queue::agentArgv(worker, brief))},
                                 {QStringLiteral("brief"), brief},

@@ -46,7 +46,8 @@ struct FixBrief {
     QString title;
     QString prUrl;
     QString branch;
-    QString commit;  // the accepted one, where its worktree is
+    QString commit;  // where its worktree is: the accepted one,
+    QString updatedWith;  // with this branch merged in on GitHub (Update branch), when there's one
     QString target;
     QString targetCommit;
     QStringList files;

@@ -1,11 +1,13 @@
 // Private to tools/daemon/daemonqueue*.cpp: the helpers the queue's runner,
 // requests and reviewer share (git and gh off the event loop, the item's
 // report files, the reviewer's snapshot). Defined in daemonqueue.cpp; not
-// part of daemonserver.h, and nothing else includes it.
+// part of daemonserver.h, and nothing else but the daemon's tests includes it.
 #pragma once
 
 #include "gitservice.h"
 #include "queue.h"
+#include "queuecandidate.h"
+#include "queuererun.h"
 #include "taskboard.h"
 
 #include <QFutureWatcher>
@@ -176,9 +178,10 @@ QString shortSha(const QString& sha);
 // What a PR publishes is the accepted commit (`commit`, of item `of`), never
 // the branch as it is later (daemonqueue_rpc.cpp): why it doesn't hold any
 // more, empty when it does. missingAccepted: only whether every other
-// accepted phase and fix is in it.
+// accepted phase and fix is in it. `updated`: a tip that's fine too, as it
+// only has the PR's base merged in (atUpdate).
 QString pinnedHolds(const QString& root, const QString& branch, const QString& commit, const QString& of,
-                    const QHash<QString, QString>& accepted);
+                    const QHash<QString, QString>& accepted, const QString& updated = {});
 QString missingAccepted(const QString& root, const QString& branch, const QString& commit, const QString& of,
                         const QHash<QString, QString>& accepted);
 QString heldText(const QString& sid, const queue::StackReady& rd);
@@ -219,6 +222,14 @@ struct IntegrationCache {
     // seen to have merged, by root: whatever was known before that of origin
     // and the other open PRs is asked again.
     QHash<QString, qint64> prMergedAt;
+    // Checks GitHub stopped (daemonqueue_rerun.cpp): why, by the check's URL,
+    // each job asked about once. Its own lock is held while one is asked.
+    QMutex stopReasonMutex;
+    QHash<QString, queue::StopReason> stopReasons;
+    // What came of Re-run CI: prKey → each job, by its check's URL.
+    QHash<QString, QHash<QString, queue::Rerun>> reruns;
+    // What came of Update branch: prKey → the last one.
+    QHash<QString, queue::BranchUpdate> branchUpdates;
     double prPace = 1;  // of every wait between two lookups (tests: less, or 0: no rounds)
 };
 // A PR's key in IntegrationCache::prs and inFlight.
@@ -276,6 +287,30 @@ struct TargetConflicts {
     QStringList files;  // in conflict (none: it merges)
 };
 TargetConflicts targetConflicts(const QString& root, const QString& head, const QString& branch, IntegrationCache& cache);
+// Off the event loop: merges `head` into `target` on paper. The answer is for
+// two commits, so it's kept; one git couldn't give isn't.
+queue::MergeTrial tryMerge(const QString& root, const QString& head, const QString& target, IntegrationCache& cache);
+
+// ---- Update branch (daemonqueue_update.cpp; docs/queue.md, "Update branch") ----
+// All off the event loop.
+
+// Whether commit `to` is `from` with nothing on top but merges of `base`:
+// going down first parents from `to` to `from`, each commit has two parents,
+// the second in origin's `base`, and exactly the tree git's own merge of the
+// two gives. So nobody changed anything by hand, whoever clicked. False, and
+// not remembered, when git can't tell.
+bool onlyBaseMerges(const QString& root, const QString& from, const QString& to, const QString& base, IntegrationCache& cache);
+// Whether the PR's head is the accepted commit, or that with only its base
+// merged in, and origin's branch is there too.
+bool isCurrent(const QString& root, const queue::RemotePr& pr, const QString& accepted, IntegrationCache& cache);
+// Whether `tip` is `updated` (the accepted commit with only its base merged
+// in: onlyBaseMerges), or one of the merges on the way there.
+bool atUpdate(const QString& root, const QString& tip, const QString& accepted, const QString& updated);
+// Fetches the PR's branch and its base when their commits, by GitHub's answer
+// and origin's (`heads`), aren't here, so a merge GitHub made can be told
+// from someone's commits. Not for a PR from a fork. True when one was fetched.
+bool fetchPrBranches(const QString& root, const queue::RemotePr& pr, const queue::RemoteHeads& heads);
+
 // ---- Start a fix (daemonqueue_fix.cpp; docs/queue.md, "Fix with an agent") ----
 // All off the event loop.
 
@@ -287,18 +322,35 @@ struct FoundConflicts {
 };
 FoundConflicts findConflicts(const QString& root, const queue::StackReady& rd, const QString& def, IntegrationCache& cache);
 // The checks that failed on a unit's PR at the accepted commit, as origin and
-// GitHub have it now. `error`: why they can't be fixed from there.
+// GitHub had it just now (the caller asks). `start`: the accepted commit, or
+// that with its base merged in. `error`: why they can't be fixed from there.
 struct FoundChecks {
     QString error, checks, target;  // `target`: the branch the PR goes onto
     QJsonArray failed;
 };
-FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, IntegrationCache& cache);
-// The failing checks of `pr`, the first few with the end of their log.
+FoundChecks findFailedChecks(const QString& root, const FixableUnit& unit, const QString& start, IntegrationCache& cache);
+// The checks of `pr` that ran and failed, the first few with the end of their log.
 QJsonArray failedChecks(const QString& root, const queue::RemotePr& pr);
+
+// ---- Re-run CI (daemonqueue_rerun.cpp; docs/queue.md, "A check GitHub stopped") ----
+
+// The GitHub Actions job a check's URL names, when it's in `pr`'s repository.
+struct ActionsJob {
+    QString host, repo, run, id;
+};
+std::optional<ActionsJob> actionsJob(const QJsonValue& check, const queue::RemotePr& pr);
+// Off the event loop: `pr`'s checks with why GitHub stopped the ones it did.
+// Each job is asked about once, whatever came of it; after 20 seconds the
+// rest wait for the next lookup.
+QJsonArray checksWithReasons(const QString& root, const queue::RemotePr& pr, IntegrationCache& cache);
+// The PR kept under `key` (prKey), with what came of Re-run CI and Update branch.
+queue::RemotePr knownPr(const QString& key, IntegrationCache& cache);
 // `f`'s fixTip and fixCommits: the unit's branch's tip and its commits on top
-// of the accepted one, when you started a fix there (by `f->contains`).
+// of the accepted one, when you started a fix there (by `f->contains`), but
+// for the merges of its base the PR's head on origin (`prHead`) has already
+// (`f->onlyBaseMerges`), which it started from.
 void fixCommits(const QString& root, const queue::IntegrationUnit& u, const QList<queue::Item>& items, const Refs& refs,
-                queue::IntegrationFacts* f);
+                const QString& prHead, queue::IntegrationFacts* f);
 // Commits from `from` to `to`, counted along the branch: a merge is one.
 int countCommits(const QString& root, const QString& from, const QString& to);
 // Why Update PR can't accept a fix's commits, `from` (accepted) to `tip` (as

@@ -104,40 +104,6 @@ queue::MergeTrial trialFrom(const QJsonObject& o) {
     return t;
 }
 
-// Merges `head` into `target` on paper. The answer is for two commits, so
-// it's kept; one git couldn't give isn't.
-queue::MergeTrial tryMerge(const QString& root, const QString& head, const QString& target, IntegrationCache& cache) {
-    const QString key = root + QLatin1Char('\n') + head + QLatin1Char('\n') + target;
-    {
-        const QMutexLocker lock(&cache.mutex);
-        if (const auto i = cache.trials.constFind(key); i != cache.trials.cend()) return trialFrom(*i);
-    }
-    const Git g = git(root, {QStringLiteral("merge-tree"), QStringLiteral("--write-tree"), QStringLiteral("--name-only"),
-                             QStringLiteral("-z"), QStringLiteral("--messages"), target, head});
-    queue::MergeTrial t = queue::mergeTrialFrom(g.out, g.code, g.err);
-    if (!t.ok) return t;
-    // Who changed each file in conflict, on either side since they parted.
-    auto commits = [&](const QString& in, const QString& notIn, const QString& path) {
-        const Git log = git(root, {QStringLiteral("log"), QStringLiteral("--format=%h %s"), QStringLiteral("-n"),
-                                   QString::number(kCommitsPerSide), in, QStringLiteral("--not"), notIn, QStringLiteral("--"),
-                                   QStringLiteral(":(top,literal)") + path});
-        QJsonArray out;
-        for (const QString& line : log.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) out << line.left(120);
-        return out;
-    };
-    for (qsizetype i = 0; i < t.files.size() && i < kMaxExplained; ++i) {
-        QJsonObject f = t.files[i].toObject();
-        const QString path = f.value(QStringLiteral("path")).toString();
-        f[QStringLiteral("target")] = commits(target, head, path);
-        f[QStringLiteral("accepted")] = commits(head, target, path);
-        t.files[i] = f;
-    }
-    const QMutexLocker lock(&cache.mutex);
-    if (cache.trials.size() > kMaxTrials) cache.trials.clear();
-    cache.trials.insert(key, {{QStringLiteral("clean"), t.clean}, {QStringLiteral("tree"), t.tree}, {QStringLiteral("files"), t.files}});
-    return t;
-}
-
 // `dir` is one of the queue's candidate worktrees (nothing else is ever
 // removed from here).
 bool isCandidateDir(const QString& root, const QString& dir) {
@@ -185,6 +151,8 @@ void addCandidate(const QString& root, const Refs& refs, const queue::RemoteHead
     const QString unit = view.value(QStringLiteral("unit")).toString();
     f.branch = accepted.value(QStringLiteral("branch")).toString();
     f.branchTip = refs.commits.value(QStringLiteral("refs/heads/") + f.branch);
+    // Fast-forwarded to what Update branch made, for a fix: no work of its own.
+    if (atUpdate(root, f.branchTip, f.head, view.value(QStringLiteral("updated_head")).toString())) f.branchTip = f.head;
     // Where it goes: its PR's base, else where Open PR aims.
     f.targetBranch = pr.value(QStringLiteral("base")).toString();
     if (f.targetBranch.isEmpty()) f.targetBranch = view.value(QStringLiteral("base")).toObject().value(QStringLiteral("onto")).toString();
@@ -221,6 +189,38 @@ void addCandidate(const QString& root, const Refs& refs, const queue::RemoteHead
 }
 
 QJsonObject candidateResults(const QString& root) { return loadResults(root); }
+
+queue::MergeTrial tryMerge(const QString& root, const QString& head, const QString& target, IntegrationCache& cache) {
+    const QString key = root + QLatin1Char('\n') + head + QLatin1Char('\n') + target;
+    {
+        const QMutexLocker lock(&cache.mutex);
+        if (const auto i = cache.trials.constFind(key); i != cache.trials.cend()) return trialFrom(*i);
+    }
+    const Git g = git(root, {QStringLiteral("merge-tree"), QStringLiteral("--write-tree"), QStringLiteral("--name-only"),
+                             QStringLiteral("-z"), QStringLiteral("--messages"), target, head});
+    queue::MergeTrial t = queue::mergeTrialFrom(g.out, g.code, g.err);
+    if (!t.ok) return t;
+    // Who changed each file in conflict, on either side since they parted.
+    auto commits = [&](const QString& in, const QString& notIn, const QString& path) {
+        const Git log = git(root, {QStringLiteral("log"), QStringLiteral("--format=%h %s"), QStringLiteral("-n"),
+                                   QString::number(kCommitsPerSide), in, QStringLiteral("--not"), notIn, QStringLiteral("--"),
+                                   QStringLiteral(":(top,literal)") + path});
+        QJsonArray out;
+        for (const QString& line : log.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) out << line.left(120);
+        return out;
+    };
+    for (qsizetype i = 0; i < t.files.size() && i < kMaxExplained; ++i) {
+        QJsonObject f = t.files[i].toObject();
+        const QString path = f.value(QStringLiteral("path")).toString();
+        f[QStringLiteral("target")] = commits(target, head, path);
+        f[QStringLiteral("accepted")] = commits(head, target, path);
+        t.files[i] = f;
+    }
+    const QMutexLocker lock(&cache.mutex);
+    if (cache.trials.size() > kMaxTrials) cache.trials.clear();
+    cache.trials.insert(key, {{QStringLiteral("clean"), t.clean}, {QStringLiteral("tree"), t.tree}, {QStringLiteral("files"), t.files}});
+    return t;
+}
 
 QString fetchTarget(const QString& root, const QString& branch, const QString& commit, bool* moved) {
     const QString tracking = QStringLiteral("refs/remotes/origin/") + branch;
