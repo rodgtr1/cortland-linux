@@ -3077,8 +3077,11 @@ Rectangle {
                                     Text {
                                         id: count
                                         objectName: line.isStack ? "queueTrackCount:" + line.r.t.stack : ""
-                                        // On its own line, under the title or as far left as it needs to fit.
-                                        x: line.footed ? Math.max(0, Math.min(chevron.width, line.width - view.px(4) - implicitWidth))
+                                        // On its own line, under the title or as far left as it needs to fit;
+                                        // wider than the whole line, it wraps.
+                                        width: Math.min(implicitWidth, line.width - view.px(4))
+                                        wrapMode: Text.WordWrap
+                                        x: line.footed ? Math.max(0, Math.min(chevron.width, line.width - view.px(4) - width))
                                             : line.tight && !line.packed ? chevron.width + dots.width + view.px(8)
                                                                          : parent.width - line.rightReserve - implicitWidth
                                         y: line.countMid - height / 2
