@@ -1446,6 +1446,47 @@ private slots:
         QVERIFY(f.rows_[0].hash != f.rows_[1].hash);
     }
 
+    // Reading the screen and painting it each see every change, whichever
+    // comes first.
+    void coreReadsAndPaintsDontHideChanges() {
+        TerminalCore core(20, 3);
+        Frame f;
+        auto painted = [&] {
+            QString line;
+            for (const FrameCell& c : f.rows_[0].cells) line += c.text;
+            return line;
+        };
+        core.feed("typ");
+        QVERIFY(core.snapshot(f));
+        QCOMPARE(core.visibleText(), QString("typ"));
+
+        // Painted first, then read.
+        core.feed("ed");
+        QVERIFY(core.snapshot(f));
+        QCOMPARE(painted(), QString("typed"));
+        QCOMPARE(core.visibleText(), QString("typed"));
+        QCOMPARE(core.visibleLines(true).first(), QString("typed"));
+
+        // Read first, then painted.
+        core.feed("1");
+        QCOMPARE(core.visibleText(), QString("typed1"));
+        QVERIFY(core.snapshot(f));
+        QCOMPARE(painted(), QString("typed1"));
+        core.feed("x");
+        QCOMPARE(core.visibleLines(true).first(), QString("typed1x"));
+        QVERIFY(core.snapshot(f));
+        QCOMPARE(painted(), QString("typed1x"));
+
+        // A setting that repaints everything still does after a read.
+        core.feed("\r\x1b[1;31mred");
+        QVERIFY(core.snapshot(f));
+        const quint32 normal = f.rows_[0].cells[0].fg;
+        core.setBoldIsBright(true);
+        core.visibleText();
+        QVERIFY(core.snapshot(f));
+        QVERIFY(f.rows_[0].cells[0].fg != normal);
+    }
+
     void coreClustersEmoji() {
         TerminalCore core(20, 2);
         core.feed("\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD!");  // thumbs up + skin tone, then "!"

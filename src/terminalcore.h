@@ -170,12 +170,15 @@ private:
     static void onNotification(GhosttyTerminal, void* self, const GhosttyTerminalDesktopNotification* n);
 
     bool gridRef(QPoint cell, GhosttyGridRef& out) const;
-    bool snapshotInto(GhosttyRenderState state, Frame& frame, bool incremental);
+    // forPaint: copies only what changed since the last paint, and marks it
+    // painted. Otherwise copies everything and leaves the marks alone.
+    bool copyScreen(Frame& frame, bool forPaint);
     QString format(const GhosttySelection* selection) const;
 
     GhosttyTerminal m_term = nullptr;
+    // The only one: an update clears the terminal's own changed-row marks, so
+    // with a second, each would miss the rows the other took.
     GhosttyRenderState m_render = nullptr;
-    GhosttyRenderState m_readState = nullptr;
     GhosttyRenderStateRowIterator m_rows = nullptr;
     GhosttyRenderStateRowCells m_cells = nullptr;
     GhosttyKeyEncoder m_keys = nullptr;
