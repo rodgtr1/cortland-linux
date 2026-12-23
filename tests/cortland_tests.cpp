@@ -6137,6 +6137,171 @@ private slots:
         QVERIFY(rig.gone("unsavedDialog"));
     }
 
+    void lastCommandIsWordedAsOnTheMac() {
+        QCOMPARE(Automation::commandOutcome(0, 4.91), QString("✓ exit 0 · 4.9s"));
+        QCOMPARE(Automation::commandOutcome(1, 125.7), QString("✗ exit 1 · 2m 5s"));
+        QCOMPARE(Automation::commandOutcome(0, 0), QString("✓ exit 0 · 0.0s"));
+        QCOMPARE(Automation::commandOutcome(130, 59.94), QString("✗ exit 130 · 59.9s"));
+        QCOMPARE(Automation::commandOutcome(0, 59.97), QString("✓ exit 0 · 1m 0s"));
+        QCOMPARE(Automation::commandOutcome(0, -1), QString("✓ exit 0"));
+        QCOMPARE(Automation::commandOutcome(2, -1), QString("✗ exit 2"));
+    }
+
+    // A command that started before a reattach is seen again in the replay, so
+    // how long it took isn't known; the next one's time is.
+    void aReplayedCommandHasNoTime() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        QString session;
+        {
+            TestTerminalView view;
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setProperty("argv", QStringList{"/bin/sh", "-c",
+                "printf '\\033]133;C;bHM=\\033\\\\STARTED'; read x; printf '\\033]133;D;3\\033\\\\';"
+                " printf '\\033]133;C;bHM=\\033\\\\'; printf '\\033]133;D;0\\033\\\\'; exec cat"});
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("STARTED"), 15000);
+            session = view.daemonSessionId();
+            QVERIFY(!session.isEmpty());
+        }
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setDaemonSessionId(session);
+        QSignalSpy finished(&view, &TerminalView::commandCompleted);
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("STARTED") && !view.replaying(), 15000);
+        QCOMPARE(finished.count(), 0);
+        view.sendText("\n");
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 15000);
+        QCOMPARE(finished[0][1].toInt(), 3);
+        QCOMPARE(finished[0][2].toDouble(), -1.0);
+        QVERIFY(finished[1][2].toDouble() >= 0);
+        view.closeSession();
+    }
+
+    // The tab's ● for unsaved edits, and its tooltip's last command.
+    void aTabShowsUnsavedEditsAndItsLastCommand() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.newTab();
+        const QString shell = rig.pane(1);
+        auto* view = rig.eval("grids.itemAt(1).activeView").value<TerminalView*>();
+        QVERIFY(view);
+        QQuickItem* strip = rig.find("TabStrip");
+        QVERIFY(strip);
+        // Tab `i`'s item in the strip, found as the one in its slot.
+        const auto tab = [&](int i) -> QQuickItem* {
+            const qreal x = i * (strip->property("tabWidth").toReal() + 1);
+            QList<QQuickItem*> todo{strip};
+            while (!todo.isEmpty()) {
+                QQuickItem* item = todo.takeFirst();
+                if (item->property("info").isValid() && qAbs(item->x() - x) < 1) return item;
+                todo << item->childItems();
+            }
+            return nullptr;
+        };
+        const auto in = [&](int i, const QString& js) {
+            QQuickItem* item = tab(i);
+            if (!item) return QVariant();
+            QQmlExpression e(qmlContext(item), item, js);
+            const QVariant v = e.evaluate();
+            if (e.hasError()) qWarning() << js << e.error().toString();
+            return v;
+        };
+        const auto marked = [&](int i) { return in(i, "unsavedMark.visible").toBool(); };
+        const auto tip = [&](int i) { return in(i, "ToolTip.text").toString(); };
+        const auto tipShown = [&](int i) { return in(i, "ToolTip.visible").toBool(); };
+        const auto hover = [&](int i) {
+            const QPoint at = strip->mapToScene(QPointF(i * (strip->property("tabWidth").toReal() + 1) + 30, strip->height() - 14)).toPoint();
+            QTest::mouseMove(rig.window, QPoint(at.x(), 400));
+            QTest::qWait(50);
+            QTest::mouseMove(rig.window, at);
+            QTest::mouseMove(rig.window, at + QPoint(1, 0));
+        };
+
+        // Neither applies: no mark, all the title's room, no tooltip.
+        QVERIFY(tab(1));
+        rig.eval("grids.itemAt(1).customTitle = 'short'");
+        QTRY_COMPARE(in(1, "title.text").toString(), QString("short"));
+        QVERIFY(!marked(1));
+        QCOMPARE(in(1, "label.prefixWidth").toReal(), 0.0);
+        hover(1);
+        QTRY_VERIFY(in(1, "tabHover.hovered").toBool());
+        QTest::qWait(1000);  // past the tooltip's delay
+        QVERIFY(!tipShown(1));
+
+        // A last command: the title, then how it went.
+        emit view->commandCompleted("make", 0, 4.91, true);
+        QTRY_COMPARE(tip(1), QString("short\nLast command: ✓ exit 0 · 4.9s"));
+        QTRY_VERIFY(tipShown(1));
+        emit view->commandCompleted("make", 1, 125.7, true);
+        QTRY_COMPARE(tip(1), QString("short\nLast command: ✗ exit 1 · 2m 5s"));
+        emit view->commandCompleted("", 1, -1, false);
+        QTRY_COMPARE(tip(1), QString("short\nLast command: ✗ exit 1"));
+        QVERIFY(!tipShown(0) && !tip(0).contains("Last command"));
+        emit view->commandCompleted("make", 1, 125.7, true);
+
+        // Edits in either editor mark the tab, after the ✗ and before the title.
+        rig.edit(1, "a.txt");
+        QTRY_VERIFY(marked(1));
+        QVERIFY(!marked(0));
+        QTRY_COMPARE(rig.pane(1), QString("a.txt"));  // the editor takes the focus once it's open
+        rig.eval(QString("grids.itemAt(1).focusPane('%1')").arg(shell));
+        QTRY_VERIFY(in(1, "label.children[1].visible && label.children[1].text === '✗'"
+                          " && label.children[1].x < unsavedMark.x && unsavedMark.x < title.x").toBool());
+        hover(1);
+        QTRY_VERIFY(rig.eval("win.Overlay.overlay.visible").toBool());
+        rig.shot("tab-tooltip-failed");
+        rig.edit(1, "b.txt");
+        rig.eval("grids.itemAt(1).views['a.txt'].save(true, false)");
+        QTRY_VERIFY(!rig.doc(1, "a.txt")->modified());
+        QVERIFY(marked(1));
+
+        // Undone: gone. Typed again: back. Saved: gone.
+        QTextDocument* b = rig.doc(1, "b.txt")->textDocument()->textDocument();
+        b->undo();
+        QTRY_VERIFY(!marked(1));
+        rig.type(rig.doc(1, "b.txt"), "again ");
+        QTRY_VERIFY(marked(1));
+
+        // With that editor active the tab still says ● once, and the last
+        // command isn't its own.
+        rig.eval("grids.itemAt(1).customTitle = ''");
+        rig.eval("grids.itemAt(1).focusPane('b.txt')");
+        QTRY_COMPARE(in(1, "title.text").toString(), QString("b.txt"));
+        QVERIFY(marked(1));
+        QCOMPARE(tip(1), QString("b.txt"));
+        rig.shot("tab-unsaved-editor-active");
+        rig.eval("grids.itemAt(1).views['b.txt'].save(true, false)");
+        QTRY_VERIFY(!marked(1));
+
+        // Closing the pane with the edits takes the mark with it.
+        rig.type(rig.doc(1, "b.txt"), "more ");
+        QTRY_VERIFY(marked(1));
+        rig.eval("grids.itemAt(1).removePane('b.txt', true)");
+        QTRY_VERIFY(!marked(1));
+
+        // A title cut short, with all the marks.
+        rig.eval(QString("grids.itemAt(1).focusPane('%1')").arg(shell));
+        rig.eval("grids.itemAt(1).customTitle = 'a title too long for its tab, however wide the tab gets'");
+        rig.type(rig.doc(1, "a.txt"), "more ");
+        emit view->commandCompleted("make", 0, 4.91, true);
+        QTRY_VERIFY(marked(1) && in(1, "title.truncated").toBool());
+        QTRY_VERIFY(in(1, "label.x + label.width <= width - 24").toBool());
+        QTest::mouseMove(rig.window, QPoint(400, 400));
+        QTRY_VERIFY(!rig.eval("win.Overlay.overlay.visible").toBool());
+        hover(1);
+        QTRY_VERIFY(rig.eval("win.Overlay.overlay.visible").toBool());
+        rig.shot("tab-tooltip-long-title");
+    }
+
     // Both of a tab's files are saved. Cancelling the second one's question
     // keeps the tab, with the first file saved.
     void closingATabSavesEveryFile() {

@@ -1972,7 +1972,10 @@ void TerminalView::handleOutput(const QByteArray& data) {
             m_current = CommandRecord{};
             m_outputDecoder.resetState();
             m_current.command = QString::fromUtf8(QByteArray::fromBase64(ev.param.toLatin1())).trimmed();
-            m_commandClock.start();
+            // Seen again as cortlandd replays the pane: when it really started
+            // isn't known, so neither is how long it takes.
+            if (replaying()) m_commandClock.invalidate();
+            else m_commandClock.start();
         } else if (ev.value == "D") {
             bool ok = false;
             const int code = ev.param.section(';', 0, 0).toInt(&ok);
@@ -1999,7 +2002,7 @@ void TerminalView::finishRecord(int exitCode) {
     if (m_recording) {
         m_recording = false;
         m_current.exitCode = exitCode;
-        m_current.duration = m_commandClock.elapsed() / 1000.0;
+        m_current.duration = m_commandClock.isValid() ? m_commandClock.elapsed() / 1000.0 : -1;
         m_current.output = StreamScanner::stripCsi(StreamScanner::stripOsc(m_current.output))
                                .replace(QStringLiteral("\r\n"), QStringLiteral("\n"))
                                .trimmed();

@@ -220,7 +220,13 @@ public:
     Q_INVOKABLE void recordTabCosts(const QString& tabId);
     Q_INVOKABLE void recordAllCosts();
     // Whether the pane's most recent command exited non-zero, for the tab's ✗.
-    Q_INVOKABLE bool lastCommandFailed(const QString& paneId) const { return m_lastExit.value(paneId, 0) != 0; }
+    Q_INVOKABLE bool lastCommandFailed(const QString& paneId) const { return m_lastCommand.value(paneId).exitCode != 0; }
+    // "Last command: ✓ exit 0 · 4.9s", for the tab's tooltip; empty before the
+    // pane's first command has finished.
+    Q_INVOKABLE QString lastCommandSummary(const QString& paneId) const;
+    // "✗ exit 1 · 2m 5s", worded as on the Mac; no time when `duration`
+    // (seconds) is negative.
+    static QString commandOutcome(int exitCode, double duration);
     // The next pane needing attention after `fromPaneId`: waiting for input
     // first, then a failed command, then finished, then working. Empty when
     // there is none. `fromBar`: the order of the bar widget, which counts those
@@ -414,7 +420,11 @@ private:
     QStringList m_order;  // registration order, for stable listings
     QHash<QString, QJsonObject> m_lastAgentEvent;
     QHash<QString, QDateTime> m_failedAt;
-    QHash<QString, int> m_lastExit;
+    struct LastCommand {
+        int exitCode = 0;
+        double duration = -1;  // seconds; negative when unknown
+    };
+    QHash<QString, LastCommand> m_lastCommand;
     QStringList m_tabOrder;
     QHash<QString, QVariantMap> m_telemetry;
     telemetry::RateCard m_rates;

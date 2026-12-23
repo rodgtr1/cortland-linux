@@ -53,6 +53,10 @@ Item {
         const name = dir.split("/").filter(s => s.length > 0).pop() || "~"
         return v.branch.length > 0 ? name + " (" + v.branch + ")" : name
     }
+    // The title on the tab, which marks unsaved edits itself: without the ●
+    // that an editor puts before its own.
+    readonly property string tabTitle: customTitle.length === 0 && activeView && activeView.isEditorPane
+                                       ? activeView.document.fileName : title
 
     signal emptied(bool userInitiated)
     signal paneFinished(string paneId, bool userInitiated)

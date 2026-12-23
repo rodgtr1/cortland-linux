@@ -6,13 +6,15 @@ import QtQuick.Controls.Material
 // (120-200px) from the left, 1px apart. The active tab is lighter with an
 // accent bar along its bottom; every tab shows its close button. A dot shows
 // the tab's agent state (yellow blinking while working, green when it needs
-// you, blue when done), ✗ a failed last command, and a branch glyph a linked
-// worktree. Drag to reorder; right-click for Rename, Continue in Fresh
-// Session, and Close.
+// you, blue when done), ✗ a failed last command, ● unsaved edits, and a branch
+// glyph a linked worktree. The tooltip says how the active pane's last command
+// went. Drag to reorder; right-click for Rename, Continue in Fresh Session,
+// and Close.
 Rectangle {
     id: strip
 
-    // One entry per tab: { title, state, failed, worktree, shortId }.
+    // One entry per tab: { title, state, failed, lastCommand, unsaved,
+    // worktree, shortId }.
     property var tabsInfo: []
     property int currentIndex: 0
 
@@ -86,7 +88,9 @@ Rectangle {
                     x: 12 + Math.max(0, (tab.width - 12 - 34 - implicitWidth) / 2)
                     spacing: 5
                     readonly property real prefixWidth: (tab.info.state === "working" || tab.info.state === "ready" || tab.info.state === "done" ? 12 : 0)
-                                                        + (tab.info.failed === true ? 13 : 0) + (tab.info.worktree === true ? 14 : 0)
+                                                        + (tab.info.failed === true ? 13 : 0)
+                                                        + (tab.info.unsaved === true ? unsavedMark.implicitWidth + spacing : 0)
+                                                        + (tab.info.worktree === true ? 14 : 0)
 
                     Rectangle {
                         visible: tab.info.state === "working" || tab.info.state === "ready" || tab.info.state === "done"
@@ -105,6 +109,15 @@ Rectangle {
                         color: appTheme.error
                         font.pixelSize: 10
                         font.bold: true
+                    }
+                    Text {
+                        id: unsavedMark
+                        objectName: "unsavedMark"
+                        visible: tab.info.unsaved === true
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "●"
+                        color: title.color
+                        font.pixelSize: 9
                     }
                     VectorIcon {
                         visible: tab.info.worktree === true
@@ -138,9 +151,10 @@ Rectangle {
                     }
                 }
 
-                ToolTip.visible: tabHover.hovered && title.truncated
+                readonly property string lastCommand: info.lastCommand || ""
+                ToolTip.visible: tabHover.hovered && (title.truncated || lastCommand.length > 0)
                 ToolTip.delay: 800
-                ToolTip.text: title.text
+                ToolTip.text: lastCommand.length > 0 ? title.text + "\n" + lastCommand : title.text
                 HoverHandler { id: tabHover }
 
                 // Drag a tab along the strip to reorder; it swaps places as
