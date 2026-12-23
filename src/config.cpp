@@ -377,7 +377,11 @@ allowed_origins = []
 # delegate: hand a task to a worker agent in a split pane and review it. On by
 # default; it costs nothing until you ask for it. Set false to remove the
 # copies Cortland installed.
+# second-opinion: have another agent in a split pane review a conclusion. On by
+# default, and like delegate it only runs when you ask. Set false to remove the
+# copies Cortland installed.
 delegate = true
+second-opinion = true
 
 [tasks]
 # headless_workers: start `cortland-ctl task spawn` workers with no pane. They

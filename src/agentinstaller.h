@@ -34,6 +34,9 @@ class AgentInstaller : public QObject {
     // Display names of agents where a user-owned (unmarked or symlinked)
     // delegate skill directory exists and is left alone by Cortland.
     Q_PROPERTY(QStringList userDelegateAgents READ userDelegateAgents NOTIFY changed)
+    // The same two for the second-opinion skill ([skills] second-opinion).
+    Q_PROPERTY(bool secondOpinionSkillEnabled READ secondOpinionSkillEnabled NOTIFY changed)
+    Q_PROPERTY(QStringList userSecondOpinionAgents READ userSecondOpinionAgents NOTIFY changed)
 
 public:
     // `home` and `helperSource` are injectable for tests. helperSource is the
@@ -46,6 +49,9 @@ public:
     bool delegateSkillEnabled() const { return m_delegateSkillEnabled; }
     void setDelegateSkillEnabled(bool enabled);
     QStringList userDelegateAgents() const;
+    bool secondOpinionSkillEnabled() const { return m_secondOpinionSkillEnabled; }
+    void setSecondOpinionSkillEnabled(bool enabled);
+    QStringList userSecondOpinionAgents() const;
 
     // Every agent id the installer knows, in Preferences order.
     static QStringList agentIds();
@@ -143,8 +149,12 @@ private:
     // Cortland (marked with .cortland-installed); symlinks and unmarked user
     // directories are never modified.
     void syncDelegateSkill(const QString& agent);
+    // The second-opinion skill ([skills] second-opinion), by the same rules.
+    void syncSecondOpinionSkill(const QString& agent);
+    void syncMarkedSkill(const QString& agent, const QString& name, bool enabled);
     bool copySkillFiles(const QString& skillName, const QString& dir);
-    bool isUserDelegateSkill(const QString& agent) const;
+    bool isUserMarkedSkill(const QString& agent, const QString& name) const;
+    QStringList userMarkedSkillAgents(const QString& name) const;
     QString skillRoot(const QString& agent) const;
     bool writeIfChanged(const QString& path, const QByteArray& content);
     QString helper(const QString& name) const;
@@ -155,4 +165,5 @@ private:
     QString m_lastError;
     QString m_skillError;
     bool m_delegateSkillEnabled = true;
+    bool m_secondOpinionSkillEnabled = true;
 };

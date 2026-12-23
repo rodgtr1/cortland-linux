@@ -24,8 +24,8 @@ don't see the setup dialog, follow the Preferences path in [§1.3](#13-connect-a
 **Cost.** Cortland is free (Apache-2.0) and has no account. Each agent uses
 its own subscription or API key, and Cortland shows the cost the agent reports
 once hooks are installed. Some features start extra agent sessions, and each
-of those uses tokens: the delegate skill (on by default, but it only runs when
-you ask for it), tasks, and the work queue (its reviewer is
+of those uses tokens: the delegate and second-opinion skills (on by default,
+but they only run when you ask for them), tasks, and the work queue (its reviewer is
 another model). Session titles are the agent's own or, when it has none,
 made by a local Ollama, never by a cloud model. The remote API is off by default.
 
@@ -81,7 +81,7 @@ These are two separate steps, and neither one does the other.
   can report its state, context usage and cost live. With hooks, Claude Code's
   and agy's file edits can also go through Cortland's approvals and changes
   pane. Installing hooks also installs the `cortland-panes`, `cortland-queue`
-  and (unless you turn it off) `delegate` skills, and copies `cortland-ctl`
+  and (unless you turn them off) `delegate` and `second-opinion` skills, and copies `cortland-ctl`
   and the hook helpers into `~/.local/bin`.
 
 To install hooks, open **Preferences** (`Ctrl+,`) → **Agents** → **Agent
@@ -145,9 +145,11 @@ first shows what will change and what stays, and changes nothing until you
 press its **Remove**. It takes out only what Cortland wrote: the hook entries
 whose commands are exactly Cortland's (the edit gate included), Pi's
 `cortland-status.ts`, agy's `cortland` hook set, and the `cortland-panes`,
-`cortland-queue` and Cortland-marked `delegate` skill folders. It keeps your
+`cortland-queue` and Cortland-marked `delegate` and `second-opinion` skill
+folders. It keeps your
 own hooks and settings, Codex's `[features] hooks = true`, any skill that's a
-link or contains modified or extra files, and unmarked delegate directories.
+link or contains modified or extra files, and unmarked delegate and
+second-opinion directories.
 It edits linked settings through the link and keeps the shared helpers in
 `~/.local/bin`. If a settings file doesn't parse, or something runs
 `cortland-agent-status` or `cortland-telemetry` in a way Cortland didn't write,

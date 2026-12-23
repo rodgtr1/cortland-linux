@@ -33,6 +33,8 @@
         <file alias="agents/cortland-queue/agents/openai.yaml">agents/cortland-queue/agents/openai.yaml</file>
         <file alias="agents/delegate/SKILL.md">agents/delegate/SKILL.md</file>
         <file alias="agents/delegate/agents/openai.yaml">agents/delegate/agents/openai.yaml</file>
+        <file alias="agents/second-opinion/SKILL.md">agents/second-opinion/SKILL.md</file>
+        <file alias="agents/second-opinion/agents/openai.yaml">agents/second-opinion/agents/openai.yaml</file>
         <file alias="TabStrip.qml">TabStrip.qml</file>
         <file alias="FindBar.qml">FindBar.qml</file>
         <file alias="ActivityRail.qml">ActivityRail.qml</file>

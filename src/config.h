@@ -56,6 +56,7 @@ class Config : public QObject {
     Q_PROPERTY(QStringList remoteAllowedOrigins READ remoteAllowedOrigins NOTIFY changed)
     Q_PROPERTY(QVariantList remoteHosts READ remoteHosts NOTIFY changed)
     Q_PROPERTY(bool skillsDelegate READ skillsDelegate NOTIFY changed)
+    Q_PROPERTY(bool skillsSecondOpinion READ skillsSecondOpinion NOTIFY changed)
     Q_PROPERTY(bool queueEnabled READ queueEnabled NOTIFY changed)
     Q_PROPERTY(int queueMaxRunning READ queueMaxRunning NOTIFY changed)
     Q_PROPERTY(int queueRetainDays READ queueRetainDays NOTIFY changed)
@@ -205,6 +206,7 @@ public:
     Q_INVOKABLE bool setRemoteHostAlwaysUpdate(const QString& hostName, bool enabled);
     // [skills]: optional skills Cortland can install alongside cortland-panes.
     bool skillsDelegate() const { return flag("skills", "delegate", true); }
+    bool skillsSecondOpinion() const { return flag("skills", "second-opinion", true); }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 

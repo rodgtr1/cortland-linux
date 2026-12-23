@@ -1,0 +1,4 @@
+interface:
+  display_name: "Second Opinion"
+  short_description: "Get an independent second opinion from another agent in a Cortland pane"
+  default_prompt: "Use $second-opinion to have another agent review this conclusion and give its verdict."

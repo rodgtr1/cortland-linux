@@ -869,6 +869,15 @@ Dialog {
                             visible: agentInstaller.userDelegateAgents.length > 0
                             text: qsTr("Your own copy is installed (%1); Cortland leaves it alone.").arg(agentInstaller.userDelegateAgents.join(", "))
                         }
+                        Check {
+                            section: "skills"; key: "second-opinion"; fallback: true
+                            text: qsTr("Second-opinion skill: have another agent review a conclusion")
+                        }
+                        Help { text: qsTr("Installs the second-opinion skill beside cortland-panes for each integrated agent. Only runs when you ask; each review starts a second agent session and uses tokens. Unchecking removes the copies Cortland installed.") }
+                        Help {
+                            visible: agentInstaller.userSecondOpinionAgents.length > 0
+                            text: qsTr("Your own copy is installed (%1); Cortland leaves it alone.").arg(agentInstaller.userSecondOpinionAgents.join(", "))
+                        }
 
                         Heading { text: qsTr("Work queue") }
                         Check {
