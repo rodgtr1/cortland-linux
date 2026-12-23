@@ -169,23 +169,37 @@ QVariantList AgentInstaller::agents() const {
     return out;
 }
 
-bool AgentInstaller::isUserDelegateSkill(const QString& agent) const {
-    const QString dir = skillRoot(agent) + "/delegate";
+bool AgentInstaller::isUserMarkedSkill(const QString& agent, const QString& name) const {
+    const QString dir = skillRoot(agent) + "/" + name;
     const QFileInfo info(dir);
     if (info.isSymLink()) return true;
     return info.exists() && !QFileInfo::exists(dir + "/" + kManagedMarker);
 }
 
-QStringList AgentInstaller::userDelegateAgents() const {
+QStringList AgentInstaller::userMarkedSkillAgents(const QString& name) const {
     QStringList out;
     for (const AgentInfo& a : kAgents)
-        if (isUserDelegateSkill(a.id)) out << QString::fromLatin1(a.name);
+        if (isUserMarkedSkill(a.id, name)) out << QString::fromLatin1(a.name);
     return out;
+}
+
+QStringList AgentInstaller::userDelegateAgents() const {
+    return userMarkedSkillAgents(QStringLiteral("delegate"));
+}
+
+QStringList AgentInstaller::userSecondOpinionAgents() const {
+    return userMarkedSkillAgents(QStringLiteral("second-opinion"));
 }
 
 void AgentInstaller::setDelegateSkillEnabled(bool enabled) {
     m_delegateSkillEnabled = enabled;
     for (const QString& agent : agentIds()) syncDelegateSkill(agent);
+    emit changed();
+}
+
+void AgentInstaller::setSecondOpinionSkillEnabled(bool enabled) {
+    m_secondOpinionSkillEnabled = enabled;
+    for (const QString& agent : agentIds()) syncSecondOpinionSkill(agent);
     emit changed();
 }
 
@@ -449,7 +463,7 @@ static bool matchesBundledSkill(const QString& name, const QString& dir) {
         if (rel == "agents" && fi.isDir() && fi.isReadable()) continue;
         if (!fi.isFile()) return false;
         QByteArray expected;
-        if (name == "delegate" && rel == kManagedMarker) {
+        if ((name == "delegate" || name == "second-opinion") && rel == kManagedMarker) {
             expected = kManagedMarkerContent;
         } else {
             if (rel != "SKILL.md" && rel != "agents/openai.yaml") return false;
@@ -465,15 +479,23 @@ static bool matchesBundledSkill(const QString& name, const QString& dir) {
 }
 
 void AgentInstaller::syncDelegateSkill(const QString& agent) {
-    const QString dir = skillRoot(agent) + "/delegate";
+    syncMarkedSkill(agent, QStringLiteral("delegate"), m_delegateSkillEnabled);
+}
+
+void AgentInstaller::syncSecondOpinionSkill(const QString& agent) {
+    syncMarkedSkill(agent, QStringLiteral("second-opinion"), m_secondOpinionSkillEnabled);
+}
+
+void AgentInstaller::syncMarkedSkill(const QString& agent, const QString& name, bool enabled) {
+    const QString dir = skillRoot(agent) + "/" + name;
     const QFileInfo info(dir);
     // Never overwrite or remove a symlinked or unmarked user skill directory.
     if (info.isSymLink()) return;
     const bool managed = info.isDir() && QFileInfo::exists(dir + "/" + kManagedMarker);
     if (info.exists() && !managed) return;
 
-    if (!m_delegateSkillEnabled) {
-        if (managed && matchesBundledSkill("delegate", dir)) QDir(dir).removeRecursively();
+    if (!enabled) {
+        if (managed && matchesBundledSkill(name, dir)) QDir(dir).removeRecursively();
         return;
     }
     // It goes with the integration: only beside cortland-panes, so an agent
@@ -485,10 +507,10 @@ void AgentInstaller::syncDelegateSkill(const QString& agent) {
     if (!writeIfChanged(dir + "/" + kManagedMarker, kManagedMarkerContent)) {
         if (!managed) QDir().rmdir(dir);
         m_skillError = m_lastError;
-        qWarning().noquote() << "Could not mark the delegate skill:" << m_lastError;
+        qWarning().noquote() << "Could not mark the" << name << "skill:" << m_lastError;
         return;
     }
-    copySkillFiles("delegate", dir);
+    copySkillFiles(name, dir);
 }
 
 bool AgentInstaller::install(const QString& agent) {
@@ -507,6 +529,7 @@ bool AgentInstaller::install(const QString& agent) {
         if (ok) {
             installSkill(agent, false);
             syncDelegateSkill(agent);
+            syncSecondOpinionSkill(agent);
         }
     }
     if (ok) m_lastError.clear();  // a skill copy failure is skillError
@@ -532,6 +555,7 @@ void AgentInstaller::refresh() {
         if (installed(agent)) {
             installSkill(agent, true);
             syncDelegateSkill(agent);
+            syncSecondOpinionSkill(agent);
         }
     }
     emit changed();
@@ -851,7 +875,8 @@ void AgentInstaller::planAgyRemoval(RemovalPlan& plan) const {
 
 void AgentInstaller::planSkillRemoval(const QString& agent, RemovalPlan& plan) const {
     const QString root = skillRoot(agent);
-    for (const QString& name : {QStringLiteral("cortland-panes"), QStringLiteral("cortland-queue"), QStringLiteral("delegate")}) {
+    for (const QString& name : {QStringLiteral("cortland-panes"), QStringLiteral("cortland-queue"), QStringLiteral("delegate"),
+                                QStringLiteral("second-opinion")}) {
         const QString dir = root + "/" + name;
         const QFileInfo info(dir);
         if (!info.exists() && !info.isSymLink()) continue;
@@ -860,8 +885,10 @@ void AgentInstaller::planSkillRemoval(const QString& agent, RemovalPlan& plan) c
             continue;
         }
         if (!info.isDir()) continue;
-        // The delegate skill is Cortland's only when it carries the marker.
-        if (name == QLatin1String("delegate") && !QFileInfo::exists(dir + "/" + kManagedMarker)) {
+        // The delegate and second-opinion skills are Cortland's only when they
+        // carry the marker.
+        if ((name == QLatin1String("delegate") || name == QLatin1String("second-opinion"))
+            && !QFileInfo::exists(dir + "/" + kManagedMarker)) {
             plan.keeps << tr("%1: your own copy").arg(display(dir));
             continue;
         }

@@ -835,6 +835,13 @@ paths, names, keys or logs, and nothing is sent anywhere.
   CLI's model list). Only runs when you ask; each delegation starts a second
   agent session. Cortland marks the copies it installs and never overwrites or
   removes a `delegate` skill directory you already have.
+- **`second-opinion`** (on by default, installed beside `cortland-panes`; turn
+  off in Preferences → Agents or with `[skills] second-opinion = false`): say
+  "get a second opinion" and the agent hands its conclusion and the code
+  behind it to another agent (a different model or CLI) in a split pane, reads
+  back its verdict, and weighs each point itself. Only runs when you ask; each
+  review starts a second agent session. Like `delegate`, Cortland never
+  overwrites or removes a `second-opinion` skill directory you already have.
 - **`cortland-queue`** (always installed beside `cortland-panes`; it has no
   switch of its own): drives the [work queue](docs/queue.md).
   It teaches a planning agent to turn a discussion into specs and stacked

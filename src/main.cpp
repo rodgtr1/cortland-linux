@@ -320,10 +320,13 @@ int main(int argc, char* argv[]) {
     // CORTLAND_SKIP_AGENT_REFRESH=1: test runs with the real HOME write nothing under ~/.claude.
     if (!parser.isSet(scriptOpt) && !isRemote && qgetenv("CORTLAND_SKIP_AGENT_REFRESH") != "1") {
         agentInstaller.setDelegateSkillEnabled(config.skillsDelegate());
+        agentInstaller.setSecondOpinionSkillEnabled(config.skillsSecondOpinion());
         agentInstaller.refresh();
         QObject::connect(&config, &Config::changed, &agentInstaller, [&] {
             if (agentInstaller.delegateSkillEnabled() != config.skillsDelegate())
                 agentInstaller.setDelegateSkillEnabled(config.skillsDelegate());
+            if (agentInstaller.secondOpinionSkillEnabled() != config.skillsSecondOpinion())
+                agentInstaller.setSecondOpinionSkillEnabled(config.skillsSecondOpinion());
         });
     }
     // Pasted and dropped images older than a day go, so they never pile up.

@@ -9017,6 +9017,52 @@ private slots:
         QVERIFY(QFileInfo::exists(claudeDir + "/SKILL.md"));
     }
 
+    void installerManagesOptionalSecondOpinionSkill() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(home + "/.claude");
+        QDir().mkpath(home + "/.codex");
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+
+        Config cfg(dir.path() + "/config.toml");
+        QVERIFY(cfg.skillsSecondOpinion());
+
+        const QString claudeDir = home + "/.claude/skills/second-opinion";
+        const QString codexDir = home + "/.codex/skills/second-opinion";
+
+        // On by default: installing puts a marked copy beside cortland-panes.
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.secondOpinionSkillEnabled());
+        QVERIFY(installer.install("claude"));
+        {
+            QFile skill(claudeDir + "/SKILL.md");
+            QVERIFY(skill.open(QIODevice::ReadOnly));
+            QVERIFY(skill.readAll().contains("name: second-opinion"));
+            QVERIFY(QFileInfo::exists(claudeDir + "/agents/openai.yaml"));
+            QVERIFY(QFileInfo::exists(claudeDir + "/.cortland-installed"));
+        }
+
+        // The user's own copy in Codex's root is never touched.
+        write(codexDir + "/SKILL.md", "my own second opinion");
+        QVERIFY(installer.install("codex"));
+        QCOMPARE(installer.userSecondOpinionAgents(), QStringList({"Codex"}));
+        QVERIFY(!QFileInfo::exists(codexDir + "/.cortland-installed"));
+
+        // Off removes only Cortland's copy, and leaves delegate alone.
+        installer.setSecondOpinionSkillEnabled(false);
+        QVERIFY(!QFileInfo::exists(claudeDir));
+        QVERIFY(QFileInfo::exists(home + "/.claude/skills/delegate/SKILL.md"));
+        QFile userCopy(codexDir + "/SKILL.md");
+        QVERIFY(userCopy.open(QIODevice::ReadOnly));
+        QCOMPARE(userCopy.readAll(), QByteArray("my own second opinion"));
+
+        // On again puts it back.
+        installer.setSecondOpinionSkillEnabled(true);
+        QVERIFY(QFileInfo::exists(claudeDir + "/.cortland-installed"));
+    }
+
     void installerWritesClaudeAndCodexHooks() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
@@ -9741,7 +9787,7 @@ private slots:
         const QStringList changes = preview.value("changes").toStringList();
         QCOMPARE(changes.size(), 2);
         QVERIFY2(changes[0].startsWith("Remove Cortland's 12 hooks from ~/.claude/settings.json ("), qPrintable(changes[0]));
-        QCOMPARE(changes[1], QString("Delete Cortland's skills from ~/.claude/skills: cortland-panes, cortland-queue, delegate"));
+        QCOMPARE(changes[1], QString("Delete Cortland's skills from ~/.claude/skills: cortland-panes, cortland-queue, delegate, second-opinion"));
         const QStringList keeps = preview.value("keeps").toStringList();
         QVERIFY(keeps.contains("Your other settings in ~/.claude/settings.json, and your 2 other hooks"));
         QVERIFY(keeps.last().startsWith("cortland-ctl and the hook helpers in ~/.local/bin"));
@@ -9783,6 +9829,8 @@ private slots:
         installer.refresh();
         installer.setDelegateSkillEnabled(false);
         installer.setDelegateSkillEnabled(true);
+        installer.setSecondOpinionSkillEnabled(false);
+        installer.setSecondOpinionSkillEnabled(true);
         AgentInstaller(home, helpers).refresh();
         QCOMPARE(snapshot(home), removedState);
 
@@ -12901,6 +12949,7 @@ private slots:
         stub.insert("ignoredError", QString());
         stub.insert("agents", QVariantList());
         stub.insert("userDelegateAgents", QStringList());
+        stub.insert("userSecondOpinionAgents", QStringList());
         stub.insert("lastError", QString());
         QQuickView window;
         for (const char* n : {"agentInstaller", "riskCenter", "desktop", "automation", "daemonControl", "remoteHelper", "approvals",
@@ -16913,6 +16962,7 @@ private slots:
         Theme theme(themeDir.path());
         QQmlPropertyMap stub;
         stub.insert("userDelegateAgents", QStringList());
+        stub.insert("userSecondOpinionAgents", QStringList());
         stub.insert("lastError", QString());
         stub.insert("ignored", QVariantList());
         stub.insert("ignoredError", QString());
