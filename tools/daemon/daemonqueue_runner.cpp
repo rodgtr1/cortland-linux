@@ -467,12 +467,14 @@ void DaemonServer::queueTick(const QString& root) {
             if (!n.error.isEmpty()) {
                 run.why = n.error;
             } else if (n.pick.id.isEmpty()) {
-                // Say why the first waiting item waits, if anything is ready.
+                // Say why each ready item waits; with every slot taken they
+                // all wait for the same thing, so say that once.
                 QStringList waits;
                 for (auto it = n.pick.waiting.cbegin(); it != n.pick.waiting.cend(); ++it)
                     waits << QStringLiteral("%1 %2").arg(it.key(), it.value());
                 waits.sort();
-                if (run.starting.isEmpty()) run.why = waits.join(QStringLiteral("; "));
+                if (run.starting.isEmpty())
+                    run.why = waits.isEmpty() || n.pick.full.isEmpty() ? waits.join(QStringLiteral("; ")) : n.pick.full;
             } else if (const QString qdir = queue::queueDir(root);
                        !stillPicked(qdir, n.item) || !depsMoved(qdir, n.item, n.deps).isEmpty() ||
                        std::any_of(n.deps.cbegin(), n.deps.cend(),

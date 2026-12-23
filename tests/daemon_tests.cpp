@@ -19762,7 +19762,7 @@ private slots:
         // The third arrives with both slots taken: it waits for one.
         q.add(QStringLiteral("qtabd"));
         QTRY_COMPARE_WITH_TIMEOUT(q.status().value(QStringLiteral("why")).toString(),
-                                  QStringLiteral("qtabd no free slot (2 running of 2)"), 15000);
+                                  QStringLiteral("Max workers reached (2 of 2)"), 15000);
         auto running = [&](const QString& id) {
             const auto it = queue::loadItem(q.qdir, id);
             return it && it->state == queue::State::Running;
@@ -19774,7 +19774,7 @@ private slots:
         // Lowered: both go on, nothing new starts, and the why says so.
         config("max_running = 1\n");
         QTRY_COMPARE_WITH_TIMEOUT(q.status().value(QStringLiteral("why")).toString(),
-                                  QStringLiteral("qtabd no free slot (2 running of 1)"), 15000);
+                                  QStringLiteral("Max workers reached (2 of 1)"), 15000);
         QCOMPARE(q.status().value(QStringLiteral("max_running")).toInt(), 1);
         QTest::qWait(500);
         QVERIFY(running(QStringLiteral("qtabb")) && running(QStringLiteral("qtabc")));

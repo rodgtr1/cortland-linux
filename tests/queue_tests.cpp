@@ -1259,6 +1259,7 @@ private slots:
         Pick p = pickNext(items, 2, {}, "main");
         QVERIFY(p.id.isEmpty());
         QCOMPARE(p.waiting.value("qcccc"), QStringLiteral("no free slot (2 running of 2)"));
+        QCOMPARE(p.full, QStringLiteral("Max workers reached (2 of 2)"));
         items[1].state = State::Blocked;  // still holds its slot
         QVERIFY(pickNext(items, 2, {}, "main").id.isEmpty());
         items[1].state = State::Review;  // review doesn't

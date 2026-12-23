@@ -492,6 +492,7 @@ struct Pick {
     QString id;  // empty: nothing to start
     Base base;
     QHash<QString, QString> waiting;
+    QString full;  // every slot is taken: that, said once for all of `waiting`
 };
 //
 // A checking item whose checks wait for the repository's heavy-check permit

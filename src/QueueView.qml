@@ -1634,8 +1634,10 @@ Rectangle {
                     && ((view.counts.startable || 0) > 0 || (view.status.paused_why || "").length > 0)
                 readonly property bool showMoving: view.narrow && view.hasItems && view.runnerOn
                     && (view.counts.running || 0) > 0
-                // Items waiting their turn say so on their stations.
+                // Items waiting their turn say so on their stations, and with
+                // every worker busy the running count and its max say it.
                 readonly property bool showWhy: view.hasItems && view.runnerOn && (view.status.why || "").length > 0
+                    && !view.status.why.startsWith("Max workers reached")
                     && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
                 readonly property bool showChecks: view.noChecks && view.hasItems
                 readonly property bool showNotice: view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen && !view.empty
@@ -1673,6 +1675,7 @@ Rectangle {
                           + qsTr("up to %1 at once").arg(view.status.max_running || config.queueMaxRunning)
                 }
                 Note {
+                    objectName: "queueWhyLine"
                     visible: parent.showWhy
                     dot: view.cMuted
                     text: "<font color='" + view.cText + "'>" + qsTr("Nothing starts:") + "</font> " + view.esc(view.status.why || "")

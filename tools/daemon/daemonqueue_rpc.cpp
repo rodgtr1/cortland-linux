@@ -581,18 +581,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         if (!wantState.isEmpty() && !queue::stateFromName(wantState)) return fail(QStringLiteral("Unknown state ") + wantState);
         const bool show = action == QLatin1String("queue_show");
         if (show && !queue::isItemId(id)) return fail(QStringLiteral("queue show needs an item id (q…)"));
-        const int max = m_config->queueMaxRunning();
         // The integration view (docs/queue.md, "Integration"): from what's
         // kept of origin's and GitHub's answers; refresh: asked first.
         const bool refresh = r.value(QStringLiteral("refresh")).toBool();
         const std::shared_ptr<IntegrationCache> cache = queueIntegrationCache();
         // Checking items waiting for their heavy-check permit, and why.
         const QHash<QString, QString> checkWaits = gateWaitReasons(root);
-        const QSet<QString> waitingChecks(checkWaits.keyBegin(), checkWaits.keyEnd());
         const QStringList windowWaits = m_queues.value(root).windowWaiting.keys();
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, max, refresh, cache, checkWaits, waitingChecks, windowWaits]() -> QJsonObject {
+            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
@@ -615,10 +613,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                 : ask(b);
                 };
                 const queue::Landed landed = landedCheck(root, items, def, merges ? tip(def) : QString(), *cache, refresh, &next);
-                const queue::Pick pick = queue::pickNext(items, max, isMerged, def, waitingChecks, landed, tip);
-                // Every ready item's own wait (pick-next stops at the first it
-                // starts), and whether it would start now, slots aside: what a
-                // paused runner holds back.
+                // Every ready item's own wait, and whether it would start now,
+                // slots aside: what a paused runner holds back.
                 const QHash<QString, QString> held = queue::readyButWaiting(items, isMerged, def, landed, tip);
                 auto annotate = [&](QJsonObject& o, const queue::Item& it) {
                     // Whether its worker could be resumed, as far as the item
@@ -628,7 +624,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                             queue::resumeBlocker(it, !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir());
                     const QString why = it.state == queue::State::Checking
                                             ? checkWaits.value(it.id)
-                                            : held.value(it.id, pick.waiting.value(it.id));
+                                            : held.value(it.id);
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
                     if (it.state == queue::State::Checking && windowWaits.contains(it.id))
                         o[QStringLiteral("waits_for_window")] = true;

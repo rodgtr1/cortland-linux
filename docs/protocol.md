@@ -2833,7 +2833,7 @@ when the checks ran anyway), commit_note? ("couldn't check for uncommitted
 changes: …"), fixes?, fix_of?, timeout?,
 budget_usd?, sandbox_allow? (paths), blocked_kind? ("question" | "prompt" |
 "limit" | "sandbox" | "api_error" | "idle", while blocked), behind?, behind_text? ("behind main by
-3"), waiting? (why a ready item hasn't started), review_by?, review?
+3"), waiting? (why a ready item can't start yet, a full `max_running` aside), review_by?, review?
 ("suggest" | "send_back" | "accept" | "off"), weakened_tests? ("allow"),
 weakened_text? (the weakened tests Cortland's scan found in its change, with
 file and line, or why it couldn't scan all of it), reviewer? (its worker id),

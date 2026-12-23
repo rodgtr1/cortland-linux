@@ -1426,6 +1426,7 @@ Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged
     const int busy = slotsHeld(items, waitingChecks);
     const QList<const Item*> ordered = panelOrder(items);
     if (busy >= maxRunning) {
+        pick.full = QStringLiteral("Max workers reached (%1 of %2)").arg(busy).arg(maxRunning);
         for (const Item* it : ordered)
             if (it->state == State::Ready)
                 pick.waiting.insert(it->id, QStringLiteral("no free slot (%1 running of %2)").arg(busy).arg(maxRunning));
