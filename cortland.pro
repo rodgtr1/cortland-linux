@@ -69,6 +69,7 @@ HEADERS += \
     src/sessionrecallmodel.h \
     src/handoffcoordinator.h \
     src/ipcserver.h \
+    src/serverbanner.h \
     src/streamscanner.h \
     src/config.h \
     src/panelayout.h \
@@ -169,6 +170,7 @@ SOURCES += \
     src/sessionrecallmodel.cpp \
     src/handoffcoordinator.cpp \
     src/ipcserver.cpp \
+    src/serverbanner.cpp \
     src/streamscanner.cpp \
     src/config.cpp \
     src/panelayout.cpp \

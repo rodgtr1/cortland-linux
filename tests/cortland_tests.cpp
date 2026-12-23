@@ -62,6 +62,8 @@
 #include "sessionrecall.h"
 #include "sessionrecallmodel.h"
 #include "terminalview.h"
+#include "serverbanner.h"
+#include "remotetransport.h"
 #include "sandbox.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
@@ -5334,6 +5336,173 @@ private slots:
                           v->mapToScene(QPointF(v->padding() + 1.5 * v->cellWidth(), v->padding() + 5)).toPoint());
         QCOMPARE(opened.size(), 1);
         QCOMPARE(opened.first().first().toString(), log("left"));
+    }
+
+    void serverBannerFindsLocalServers() {
+        const auto url = [](const QString& text) { return ServerBannerDetector().feed(text); };
+        QCOMPARE(url("  Local:   http://localhost:5173/\r\n"), QString("http://localhost:5173/"));
+        QCOMPARE(url("https://localhost:8443/app?x=1#top ready"), QString("https://localhost:8443/app?x=1#top"));
+        QCOMPARE(url("http://localhost"), QString("http://localhost"));
+        QCOMPARE(url("Running on http://127.0.0.1:5000"), QString("http://localhost:5000"));
+        QCOMPARE(url("Serving HTTP on 0.0.0.0 port 8000 (http://0.0.0.0:8000/) ..."), QString("http://localhost:8000/"));
+        QCOMPARE(url("Open http://localhost:3000/docs."), QString("http://localhost:3000/docs"));
+        QCOMPARE(url("Open http://localhost:3000."), QString("http://localhost:3000"));
+        QCOMPARE(url("Server listening on port 3000"), QString("http://localhost:3000/"));
+        QCOMPARE(url("Listening on 8080."), QString("http://localhost:8080/"));
+        QCOMPARE(url("listening on 80"), QString("http://localhost:80/"));
+        // A URL goes before "listening on".
+        QCOMPARE(url("listening on 9000, see http://localhost:4000/"), QString("http://localhost:4000/"));
+        // Vite's colors, and a link's own address.
+        QCOMPARE(url("\x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m"), QString("http://localhost:5173/"));
+        QCOMPARE(url("\x1b]8;;http://localhost:1/\x1b\\http://localhost:2/\x1b]8;;\x1b\\"), QString("http://localhost:2/"));
+
+        for (const char* none : {"", "ready in 300 ms", "localhost:5173", "https://example.com:3000/", "http://localhost.example.com/",
+                                 "http://localhosted:80/", "http://127.0.0.10/", "listening on 79", "listening on 70000", "listening on 123456",
+                                 "listening on 127.0.0.1:3000", "listening on socket"})
+            QVERIFY2(url(none).isEmpty(), none);
+
+        QCOMPARE(ServerBannerDetector::label("http://localhost:5173/"), QString("localhost:5173"));
+        QCOMPARE(ServerBannerDetector::label("https://localhost:5173/app/"), QString("localhost:5173/app/"));
+        QCOMPARE(ServerBannerDetector::label("http://localhost"), QString("localhost"));
+    }
+
+    // The same URL again is nothing new; another one is, and then the first is.
+    void serverBannerGivesAUrlOnceInARow() {
+        ServerBannerDetector d;
+        QCOMPARE(d.feed("http://localhost:3000/"), QString("http://localhost:3000/"));
+        QVERIFY(d.feed("http://127.0.0.1:3000/").isEmpty());
+        QVERIFY(d.feed("listening on 3000").isEmpty());
+        QVERIFY(d.feed("nothing").isEmpty());
+        QCOMPARE(d.feed("http://localhost:3001/"), QString("http://localhost:3001/"));
+        QCOMPARE(d.feed("http://localhost:3000/"), QString("http://localhost:3000/"));
+    }
+
+    // The bar in a small split pane: opening, closing, replacing and timing
+    // out, without taking the keys or reaching the program below it.
+    void serverBarOffersToOpenADevServer() {
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("http", &catcher, "open");
+        const auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("http"); });
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(900, 560);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        const QString shell = rig.pane(0);
+
+        // A program that tracks the mouse, prints what it's sent, and logs it.
+        const QString log = rig.dir.filePath("server.log");
+        const QString program = QString("stty raw -echo; printf '\\033[?1000h\\033[?1006hREADY\\r\\n'; exec tee '%1'").arg(log);
+        QVERIFY(rig.eval(QString("win.currentGrid.splitPane('%1', 'row', 'server', '/tmp', ['/bin/sh', '-c', %2], false)")
+                             .arg(shell, QString::fromUtf8(QJsonDocument(QJsonArray{program}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)))
+                    .toBool());
+        auto* pane = rig.eval("win.currentGrid.views['server']").value<TerminalView*>();
+        auto* first = rig.eval(QString("win.currentGrid.views['%1']").arg(shell)).value<TerminalView*>();
+        QVERIFY(pane && first);
+        QTRY_VERIFY_WITH_TIMEOUT(pane->outputContains("READY"), 15000);
+        QTRY_VERIFY(first->hasActiveFocus());
+        const auto bar = [&] { return rig.find("serverBar", pane); };
+        const auto shot = [&](const QString& name) {
+            const QString dir = qEnvironmentVariable("CORTLAND_SERVER_SHOT_DIR");
+            if (dir.isEmpty()) return;
+            QTest::qWait(300);
+            QVERIFY(rig.window->grabWindow().save(QDir(dir).filePath(name + ".png")));
+        };
+        QVERIFY(!bar());
+
+        // It names the server; a click opens it and hides the bar.
+        const int rows = pane->rows(), columns = pane->columns();
+        pane->sendText("\r\n  VITE v7.1.2  ready in 214 ms\r\n\r\n  Local:   \x1b[36mhttp://127.0.0.1:\x1b[1m5173\x1b[22m/\x1b[39m\r\n");
+        QTRY_VERIFY(bar());
+        QCOMPARE(pane->serverLabel(), QString("localhost:5173"));
+        QCOMPARE(bar()->mapToItem(pane, QPointF()), QPointF(0, 0));
+        QVERIFY(bar()->width() < pane->width());
+        QCOMPARE(pane->rows(), rows);
+        QCOMPARE(pane->columns(), columns);
+        shot("server-bar");
+        rig.click(bar());
+        QCOMPARE(catcher.urls, QList<QUrl>{QUrl("http://localhost:5173/")});
+        QVERIFY(!bar());
+        QVERIFY(first->hasActiveFocus());
+
+        // The same again: nothing. Another: ✕ hides it and opens nothing.
+        pane->sendText("again http://localhost:5173/ SAME\r\n");
+        QTRY_VERIFY(pane->outputContains("SAME"));
+        QVERIFY(!bar());
+        pane->sendText("listening on port 8000\r\n");
+        QTRY_VERIFY(bar());
+        rig.click(rig.find("serverBarClose", pane));
+        QVERIFY(!bar());
+        QCOMPARE(catcher.urls.size(), 1);
+        QVERIFY(first->hasActiveFocus());
+
+        // A newer one takes its place, for its own 20 seconds. Below a notice.
+        pane->setNotice("A notice about this pane");
+        pane->sendText("http://localhost:3000/\r\n");
+        QTRY_COMPARE(pane->serverLabel(), QString("localhost:3000"));
+        auto* timer = pane->findChild<QTimer*>("serverTimer");
+        QVERIFY(timer && timer->isActive());
+        QCOMPARE(timer->interval(), 20000);
+        pane->sendText("http://localhost:3001/a/long/path/that/does/not/fit/in/a/small/split/pane\r\n");
+        QTRY_VERIFY(pane->serverLabel().startsWith("localhost:3001"));
+        QTRY_VERIFY(bar() && bar()->y() > 0);
+        QVERIFY(bar()->width() <= pane->width());
+        shot("server-bar-below-a-notice");
+        pane->dismissNotice();
+        QTRY_COMPARE(bar()->y(), 0.0);
+        shot("server-bar-long-address");
+        timer->start(1);  // its 20 seconds are up
+        QTRY_VERIFY(!bar());
+        QCOMPARE(catcher.urls.size(), 1);
+
+        // Not in a remote window, where localhost is another computer.
+        RemoteTransport elsewhere(RemoteHostSpec{});
+        DaemonPty::setRemoteTransport(&elsewhere);
+        const auto local = qScopeGuard([] { DaemonPty::setRemoteTransport(nullptr); });
+        pane->sendText("http://localhost:4000/ REMOTE\r\n");
+        QTRY_VERIFY(pane->outputContains("REMOTE"));
+        QVERIFY(!bar());
+
+        // None of the clicks reached the program.
+        QByteArray all;
+        QTRY_VERIFY([&] { QFile f(log); return f.open(QIODevice::ReadOnly) && (all = f.readAll()).contains("REMOTE"); }());
+        QVERIFY2(!all.contains("\x1b[<"), all.toPercentEncoding().constData());
+    }
+
+    // Reattaching replays a pane's old output, which offers nothing; what the
+    // server prints from then on does.
+    void serverBarIgnoresReplayedOutput() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        QString session;
+        {
+            TestTerminalView view;
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setProperty("argv", QStringList{"/bin/sh", "-c", "echo http://localhost:5173/ OLD; read x; echo http://localhost:5173/ NEW; exec cat"});
+            view.componentComplete();
+            QTRY_COMPARE_WITH_TIMEOUT(view.serverUrl(), QString("http://localhost:5173/"), 15000);
+            session = view.daemonSessionId();
+            QVERIFY(!session.isEmpty());
+        }
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setDaemonSessionId(session);
+        QSignalSpy offered(&view, &TerminalView::serverUrlChanged);
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("OLD") && !view.replaying(), 15000);
+        QCOMPARE(offered.size(), 0);
+        view.sendText("\n");
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("NEW"), 15000);
+        QCOMPARE(view.serverUrl(), QString("http://localhost:5173/"));
+        view.closeSession();
     }
 
     // Tabs opened, moved or closed in the background leave the proof card up,

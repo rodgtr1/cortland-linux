@@ -39,6 +39,7 @@ HEADERS += \
     ../src/sandbox.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
+    ../src/serverbanner.h \
     ../src/streamscanner.h \
     ../src/shellintegration.h \
     ../src/config.h \
@@ -124,6 +125,7 @@ SOURCES += \
     ../src/sandbox.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
+    ../src/serverbanner.cpp \
     ../src/streamscanner.cpp \
     ../src/shellintegration.cpp \
     ../src/config.cpp \

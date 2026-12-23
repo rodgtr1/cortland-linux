@@ -180,6 +180,10 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     connect(&m_outputFrameTimer, &QTimer::timeout, this, [this] { if (m_frameDirty) polish(); });
     m_fallbackStartTimer.setSingleShot(true);
     connect(&m_fallbackStartTimer, &QTimer::timeout, this, &TerminalView::startAtFallbackSize);
+    m_serverTimer.setSingleShot(true);
+    m_serverTimer.setInterval(20000);
+    m_serverTimer.setObjectName(QStringLiteral("serverTimer"));
+    connect(&m_serverTimer, &QTimer::timeout, this, &TerminalView::dismissServer);
     m_blinkTimer.setInterval(600);
     connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
         m_blinkOn = !m_blinkOn;
@@ -1943,6 +1947,8 @@ void TerminalView::handleOutput(const QByteArray& data) {
         m_raw.remove(0, cut);
     }
 
+    offerServer(text);
+
     // Walk the marks in order, so a command's output is exactly the bytes
     // between its C and D marks, even when both arrive in one chunk.
     qsizetype pos = 0;
@@ -2117,6 +2123,21 @@ void TerminalView::reportAgentStatus(const QString& token, int protocolVersion) 
         emit noticeChanged();
     }
     m_agent->handleToken(token);
+}
+
+void TerminalView::setServerUrl(const QString& url) {
+    if (url.isEmpty()) m_serverTimer.stop();
+    else m_serverTimer.start();
+    if (url == m_serverUrl) return;
+    m_serverUrl = url;
+    emit serverUrlChanged();
+}
+
+void TerminalView::offerServer(const QString& output) {
+    // Old output says nothing about now, and in a remote window or a sandbox
+    // without network, localhost isn't this computer's.
+    if (replaying() || DaemonPty::isRemoteMode() || (m_sandboxed && !m_sandboxAllowNetwork)) return;
+    if (const QString url = m_serverBanner.feed(output); !url.isEmpty()) setServerUrl(url);
 }
 
 void TerminalView::dismissNotice() {

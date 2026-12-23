@@ -750,6 +750,7 @@ Item {
 
             // A notice from Cortland about this pane (a stale hook helper).
             Rectangle {
+                id: noticeBar
                 visible: view.notice.length > 0
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -773,6 +774,62 @@ Item {
                     text: "×"
                     color: appTheme.foreground
                     TapHandler { onTapped: view.dismissNotice() }
+                }
+            }
+
+            // A local server that just started in this pane, offered in the
+            // notice's look: at the left, short of the corner's buttons, and
+            // under a notice. MouseAreas, so that a click stays out of the
+            // terminal below, which would take the keys.
+            Rectangle {
+                id: serverBar
+                objectName: "serverBar"
+                visible: view.serverUrl.length > 0
+                anchors.left: parent.left
+                anchors.top: noticeBar.visible ? noticeBar.bottom : parent.top
+                readonly property real cornerWidth: sandboxBadge.visible ? sandboxBadge.width + sandboxBadge.anchors.rightMargin + 6
+                                                  : noticeBar.visible ? 0
+                                                  : cornerClose.width + cornerClose.anchors.rightMargin + 6
+                width: Math.min(Math.ceil(serverText.implicitWidth) + 34, Math.max(0, parent.width - cornerWidth))
+                height: serverText.implicitHeight + 12
+                color: appTheme.surface
+                Text {
+                    id: serverText
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    anchors.rightMargin: 28
+                    text: qsTr("Open %1 in browser").arg(view.serverLabel)
+                    textFormat: Text.PlainText
+                    color: appTheme.foreground
+                    font.pixelSize: 12
+                    font.underline: serverOpen.containsMouse
+                    elide: Text.ElideRight
+                }
+                MouseArea {
+                    id: serverOpen
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        const url = view.serverUrl
+                        view.dismissServer()
+                        Qt.openUrlExternally(url)
+                    }
+                }
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "×"
+                    color: appTheme.foreground
+                }
+                MouseArea {
+                    objectName: "serverBarClose"
+                    anchors.right: parent.right
+                    width: 28
+                    height: parent.height
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: view.dismissServer()
                 }
             }
 
