@@ -41,6 +41,10 @@ const Worker* Task::workerForPane(const QString& paneId) const {
     return nullptr;
 }
 
+bool mayNote(const Task& task, const QString& caller, bool isWorker) {
+    return !isWorker || caller == task.leadPane || task.workerForPane(caller);
+}
+
 QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random,
               const QString& prefix) {
     auto pick = [&](int n) { return random ? random(n) : int(QRandomGenerator::global()->bounded(n)); };

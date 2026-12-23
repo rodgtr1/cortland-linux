@@ -6049,6 +6049,191 @@ private slots:
         DaemonPty::killAllSessions(sock);
     }
 
+    // pane_rename follows the window's rules for a name (docs/protocol.md
+    // §13.1): a refused one changes nothing and tells no window, a name is
+    // taken over from an exited pane, and "" clears it.
+    void paneRenameChecksTheName() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rename-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock")), ctrl = dir.filePath(QStringLiteral("c.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+        const auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(sock); });
+
+        const QString one = QStringLiteral("55555555-5555-4555-8555-555555555482");
+        const QString two = QStringLiteral("55555555-5555-4555-8555-555555555603");
+        const QString lettered = QStringLiteral("55555555-5555-4555-8555-555555555bed");
+        const QString dead = QStringLiteral("55555555-5555-4555-8555-555555555714");
+        const QString go = dir.filePath(QStringLiteral("go"));
+        QJsonObject ack;
+        const int win = rawWindowAttach(sock, {}, ack);
+        QVERIFY(win >= 0);
+        const auto closeWin = qScopeGuard([&] { ::close(win); });
+        for (const QString& id : {one, two, lettered, dead}) {
+            DaemonPty pty;
+            pty.setSpawnMetadata({{QStringLiteral("paneId"), id}});
+            const QString script = id == dead ? QStringLiteral("while [ ! -e '%1' ]; do sleep 0.05; done").arg(go)
+                                              : QStringLiteral("exec sleep 60");
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script}, dir.path(), {}, 80, 24, 0, 0));
+        }
+        auto rename = [&](const QString& id, const QString& name) {
+            return sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("pane_rename")},
+                                      {QStringLiteral("pane_id"), id},
+                                      {QStringLiteral("name"), name}});
+        };
+        auto nameOf = [&](const QString& id) {
+            const QJsonObject r = sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("pane_current")},
+                                                     {QStringLiteral("pane_id"), id}});
+            return r.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject()
+                .value(QStringLiteral("name")).toString();
+        };
+        // The next pane_renamed the window hears, as "<pane id>=<name>".
+        auto renamed = [&] {
+            const QJsonObject e = readStateEventOfKind(win, QStringLiteral("pane_renamed"));
+            return e.value(QStringLiteral("paneId")).toString() + QLatin1Char('=') + e.value(QStringLiteral("name")).toString();
+        };
+
+        QVERIFY(rename(one, QStringLiteral("  Reviewer ")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(renamed(), one + QStringLiteral("=Reviewer"));
+        QVERIFY(rename(two, QStringLiteral("keep")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(renamed(), two + QStringLiteral("=keep"));
+
+        const QList<std::pair<QString, QString>> refused = {
+            {QStringLiteral("reviewer"), QStringLiteral("Another pane is already named \"reviewer\" (#482)")},
+            {QString(65, QLatin1Char('x')), QStringLiteral("Pane names are at most 64 characters")},
+            {QStringLiteral("a\nb"), QStringLiteral("Pane names can't contain control characters")},
+            {one, QStringLiteral("A pane name can't look like a pane id")},
+            {QStringLiteral("482"), QStringLiteral("A pane name can't look like a short pane id (\"#482\")")},
+            {QStringLiteral("BED"), QStringLiteral("\"BED\" is pane #BED's short id; pick another name")},
+        };
+        for (const auto& [name, error] : refused) {
+            const QJsonObject r = rename(two, name);
+            QVERIFY2(!r.value(QStringLiteral("ok")).toBool(), qPrintable(name));
+            QCOMPARE(r.value(QStringLiteral("error")).toString(), error);
+            QCOMPARE(nameOf(two), QStringLiteral("keep"));
+        }
+        // Its own name in another case, and its own short id, are its to take.
+        // This is also the next event the window hears: a refusal sent none.
+        QVERIFY(rename(one, QStringLiteral("REVIEWER")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(renamed(), one + QStringLiteral("=REVIEWER"));
+        QVERIFY(rename(lettered, QStringLiteral("bed")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(renamed(), lettered + QStringLiteral("=bed"));
+
+        // An exited pane holds no name: it's cleared there, then given.
+        QVERIFY(rename(dead, QStringLiteral("worker")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(renamed(), dead + QStringLiteral("=worker"));
+        QVERIFY(!rename(two, QStringLiteral("worker")).value(QStringLiteral("ok")).toBool());
+        QFile g(go);
+        QVERIFY(g.open(QIODevice::WriteOnly));
+        QTRY_COMPARE_WITH_TIMEOUT(rename(dead, QStringLiteral("worker")).value(QStringLiteral("error")).toString(),
+                                  QStringLiteral("Pane not found"), 5000);
+        const QJsonObject taken = rename(two, QStringLiteral("Worker"));
+        QVERIFY2(taken.value(QStringLiteral("ok")).toBool(), qPrintable(taken.value(QStringLiteral("error")).toString()));
+        // (The polling above may have renamed it to the same name meanwhile.)
+        QString next = renamed();
+        while (next == dead + QStringLiteral("=worker")) next = renamed();
+        QCOMPARE(next, dead + QStringLiteral("="));
+        QCOMPARE(renamed(), two + QStringLiteral("=Worker"));
+
+        QVERIFY(rename(two, QString()).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(renamed(), two + QStringLiteral("="));
+        QCOMPARE(nameOf(two), QString());
+    }
+
+    // A task takes notes from its lead, its own workers and the person, not
+    // from another task's worker. For a sandboxed pane, a task it neither
+    // leads nor works on doesn't exist.
+    void taskNoteRefusesAnotherTasksWorker() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-note-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock")), ctrl = dir.filePath(QStringLiteral("c.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+        const auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(sock); });
+
+        auto id = [](int n) { return QStringLiteral("66666666-6666-4666-8666-666666666%1").arg(n); };
+        const QString lead = id(101), own = id(102), other = id(103), plain = id(104), boxed = id(105);
+        auto makeTask = [&](const QString& name, const QString& leadPane, const QStringList& panes) {
+            taskboard::Task t;
+            t.id = name;
+            t.title = name;
+            t.request = QStringLiteral("request");
+            t.leadPane = leadPane;
+            t.file = dir.filePath(name + QStringLiteral(".md"));
+            t.created = QDateTime::currentDateTimeUtc();
+            for (const QString& p : panes)
+                t.workers << taskboard::Worker{QStringLiteral("%1.%2").arg(name).arg(t.nextWorker++), p, QStringLiteral("impl"),
+                                               QStringLiteral("part"), {}, QStringLiteral("bash"), QStringLiteral("working")};
+            return taskboard::toJson(t);
+        };
+        QJsonObject ack;
+        const int win = rawWindowAttach(sock,
+                                        {{QStringLiteral("initialTasks"),
+                                          QJsonArray{makeTask(QStringLiteral("tnota"), lead, {own}),
+                                                     makeTask(QStringLiteral("tnotb"), id(199), {other, boxed})}}},
+                                        ack);
+        QVERIFY(win >= 0);
+        const auto closeWin = qScopeGuard([&] { ::close(win); });
+
+        // `task note tnota` from inside a pane; what cortland-ctl printed.
+        auto noteFrom = [&](const QString& pane, const QString& text, bool sandboxed = false) {
+            const QString out = dir.filePath(text + QStringLiteral(".out"));
+            QJsonObject meta{{QStringLiteral("paneId"), pane}, {QStringLiteral("cwd"), dir.path()}};
+            if (sandboxed) {
+                meta[QStringLiteral("sandbox")] = true;
+                meta[QStringLiteral("sandboxRoot")] = dir.path();
+            }
+            DaemonPty pty;
+            pty.setSpawnMetadata(meta);
+            if (!pty.start(QStringLiteral("/bin/sh"),
+                           {QStringLiteral("-c"), QStringLiteral("'%1' task note tnota '%2' >'%3.tmp' 2>&1; "
+                                                                 "mv '%3.tmp' '%3'; exec sleep 60").arg(ctl, text, out)},
+                           dir.path(), {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrl, QStringLiteral("CORTLAND_PANE_ID=") + pane},
+                           80, 24, 0, 0))
+                return QByteArray("pane didn't start");
+            if (!QTest::qWaitFor([&] { return QFileInfo::exists(out); }, 10000)) return QByteArray("timed out");
+            QFile f(out);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("no output");
+        };
+        const QByteArray refusal = "Only the task's lead, its workers, or you can add notes to it";
+        const QByteArray byOther = noteFrom(other, QStringLiteral("from-other"));
+        QVERIFY2(byOther.contains(refusal), byOther.constData());
+        const QByteArray byBoxed = noteFrom(boxed, QStringLiteral("from-boxed"), true);
+        QVERIFY2(byBoxed.contains("No task tnota"), ("[" + byBoxed + "]").constData());
+        for (const auto& [pane, text] : {std::pair{lead, QStringLiteral("from-lead")}, {own, QStringLiteral("from-own")},
+                                         {plain, QStringLiteral("from-plain")}}) {
+            const QByteArray out = noteFrom(pane, text);
+            QVERIFY2(!out.contains(refusal) && !out.contains("No task"), out.constData());
+        }
+        QVERIFY(sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("task_note")},
+                                   {QStringLiteral("task"), QStringLiteral("tnota")},
+                                   {QStringLiteral("text"), QStringLiteral("from-outside")}})
+                    .value(QStringLiteral("ok")).toBool());
+        auto file = [&] {
+            QFile f(dir.filePath(QStringLiteral("tnota.md")));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(file().contains("from-outside"), 3000);
+        const QByteArray md = file();
+        for (const char* text : {"from-lead", "from-own", "from-plain"}) QVERIFY2(md.contains(text), md.constData());
+        for (const char* text : {"from-other", "from-boxed"}) QVERIFY2(!md.contains(text), md.constData());
+        // Nor did a refused note land in its writer's own task.
+        const QJsonObject finished = sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("task_done")},
+                                                      {QStringLiteral("task"), QStringLiteral("tnotb")},
+                                                      {QStringLiteral("force"), true},
+                                                      {QStringLiteral("text"), QStringLiteral("wrapped up")}});
+        QVERIFY2(finished.value(QStringLiteral("ok")).toBool(), QJsonDocument(finished).toJson().constData());
+        QFile b(dir.filePath(QStringLiteral("tnotb.md")));
+        QVERIFY(b.open(QIODevice::ReadOnly));
+        const QByteArray theirs = b.readAll();
+        QVERIFY2(theirs.contains("wrapped up") && !theirs.contains("from-boxed") && !theirs.contains("from-other"),
+                 theirs.constData());
+    }
+
     // A window gets only the task that changed, not every task with its log;
     // a done task leaves memory once its workers' panes are gone (its file
     // stays), and those panes leave parentOf.

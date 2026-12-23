@@ -1932,14 +1932,15 @@ only, as in §3.
 | `name` | string | **yes** | The new name. `""` clears it. |
 
 Reply `{"ok":true,"result":{"pane":PaneInfo}}`. Errors: `"Pane not found"`,
-`"Another pane is already named \"x\""`, and the name rules
+`"Another pane is already named \"x\" (#482)"` (with that pane's short id), and the name rules
 (`"Pane names are at most 64 characters"`,
 `"Pane names can't contain control characters"`,
 `"A pane name can't look like a pane id"`,
 `"A pane name can't look like a short pane id (\"#482\")"` for 3 to 12
 digits or a `#` and 3 to 12 hex digits), and
 `"\"x\" is pane #x's short id; pick another name"` when the name is another
-open pane's short id.
+open pane's short id. A refused rename changes nothing. A pane whose process
+has exited holds no name: giving its name to another pane clears it there.
 
 **`pane_split`** takes an optional `name` (string) for the new pane, checked
 by the same rules before anything is split.
@@ -2078,7 +2079,7 @@ any pane that isn't some task's worker (the person).
 | `task_new` | `text` (the request, verbatim, required), `name` (title) | Makes the calling pane the lead; replies `{task, file}`. |
 | `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
 | `task_ask` / `task_report` | `text` | From a worker: logs it, sets the worker's status to `waiting on lead` / `reported`, and gives it to the lead once (§13.2): in the lead's live `wait_children`, as a `question` / `report` event with the whole `text`, or else typed into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`. Replies `{task, delivered}`; `delivered` is true when a wait took it. A report also looks at the files the worker changed (see "Proof"). |
-| `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
+| `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". From the task's lead, its own workers, or a caller that is no task's worker (the person); another task's worker gets `"Only the task's lead, its workers, or you can add notes to it"`. |
 | `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, expect?, steps?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself, and `expect` (only with `run`) what its exit code and output must show (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does and checks in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, a part's `result`, and `asked`/`askedFrom` at the top (Cortland sets those) are ignored. Bad input fails with what's wrong. From a queue task's worker or reviewer it fails (see "Proof" below). From any other task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running, proof?, proof_asked?}]}`. `proof` is the worker's current proof, judged as the proof card judges it (`proof::results`, see "Proof for the lead" below); `proof_asked` is true once Cortland asked it for proof. Neither is ever there for a queue task. |
 | `task_send_back` | `pane_id` (the worker), `text` (the note) | The proof card's Send it back, after it pasted the note to the worker: from the lead or the person (not a queue task's worker, not another task's worker). Logs it as `sent back`, sets a worker that `reported`, was `waiting on lead` or `accepted` back to `working`, and sets its proof aside (below). Replies like `task_status`. |

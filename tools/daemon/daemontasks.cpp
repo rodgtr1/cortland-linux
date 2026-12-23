@@ -120,6 +120,19 @@ QList<panenames::Pane> DaemonServer::paneDirectory(IpcConnection* conn, const Da
     return dir;
 }
 
+QString DaemonServer::renameError(const DaemonSession* s, const QString& raw, QString* name) const {
+    QString error;
+    *name = panenames::normalized(raw, &error);
+    if (name->isNull()) return error;
+    const QList<panenames::Pane> dir = paneDirectory(nullptr, nullptr);
+    if (const QString holder = panenames::holderOf(*name, dir, s->paneId()); !holder.isEmpty())
+        return panenames::takenMessage(*name, holder, dir);
+    for (const panenames::Pane& other : dir)
+        if (other.id != s->paneId() && shortIdOf(other.id).compare(*name, Qt::CaseInsensitive) == 0)
+            return QStringLiteral("\"%1\" is pane #%1's short id; pick another name").arg(*name);
+    return {};
+}
+
 void DaemonServer::releaseName(const QString& name, const QString& replaces, const QString& keepId) {
     if (name.isEmpty()) return;
     for (DaemonSession* s : orderedSessions()) {
@@ -1255,15 +1268,20 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
     }
 
     if (action == QLatin1String("task_note")) {
-        taskboard::Worker* w = nullptr;
-        taskboard::Task* t = task ? task : taskOfWorker(caller, &w);
+        taskboard::Task* own = taskOfWorker(caller);
+        // Its own task only when it names none: one it can't have isn't swapped for it.
+        taskboard::Task* t = taskId.isEmpty() ? own : task;
         if (!t) {
             if (const EvictedTask* e = evicted(taskId)) return replyEvictedTask(conn, action, *e);
             conn->reply(ipcFail(taskId.isEmpty() ? QStringLiteral("Name the task") : QStringLiteral("No task %1").arg(taskId)));
             return;
         }
+        if (!taskboard::mayNote(*t, caller, own != nullptr)) {
+            conn->reply(ipcFail(QString::fromLatin1(taskboard::kNoteRefusal)));
+            return;
+        }
         if (text.trimmed().isEmpty()) return invalid();
-        if (!w) taskOfWorker(caller, &w);
+        const taskboard::Worker* w = own ? t->workerForPane(caller) : nullptr;
         const QString who =
             w ? taskboard::label(*w) : (caller == t->leadPane ? QStringLiteral("lead") : QStringLiteral("you"));
         logToTask(*t, who, QString(), QStringLiteral("note"), text);

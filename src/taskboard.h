@@ -126,6 +126,13 @@ bool isQueueReviewer(const Task& task, const Worker& worker);
 inline const char* const kQueueReviewerRefusal =
     "Not allowed: %1 into a queue reviewer's pane from an agent's pane (the reviewer judges the work on its own)";
 
+// Whether `caller` (a pane id, empty when the request came from no pane) may
+// add notes to `task`: its lead, its own workers, and a caller that is no
+// task's worker (the person) may; another task's worker may not.
+// `isWorker`: whether `caller` works on any task.
+bool mayNote(const Task& task, const QString& caller, bool isWorker);
+inline const char* const kNoteRefusal = "Only the task's lead, its workers, or you can add notes to it";
+
 // Serialization for daemon/window sync, task file persistence, and live takeover handoff.
 QJsonObject toJson(const Task& task);
 Task fromJson(const QJsonObject& obj);

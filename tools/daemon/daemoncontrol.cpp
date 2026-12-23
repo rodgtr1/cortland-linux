@@ -1604,7 +1604,12 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
-        const QString newName = r.value(QStringLiteral("name")).toString().trimmed();
+        QString newName;
+        if (const QString error = renameError(s, r.value(QStringLiteral("name")).toString(), &newName); !error.isEmpty()) {
+            conn->reply(ipcFail(error));
+            return;
+        }
+        releaseName(newName, {}, s->paneId());
         s->meta[QStringLiteral("name")] = newName;
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("pane_renamed")},
                         {QStringLiteral("sessionId"), s->id},

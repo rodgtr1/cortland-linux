@@ -433,8 +433,11 @@ private:
     // Step 2b: tasks, agent mail, worktrees, headless spawn, pane_read, wait_output (daemontasks.cpp).
     QList<panenames::Pane> paneDirectory(IpcConnection* conn, const DaemonSession* caller) const;
     QString shortIdOf(const QString& paneId) const;
+    // Why `raw` can't be the name of `s`, as the window's Automation::giveName
+    // decides it, or empty with `name` set to what will be stored.
+    QString renameError(const DaemonSession* s, const QString& raw, QString* name) const;
     // Clears `name` from the sessions that don't hold it (exited, or
-    // `replaces`), once a new pane has taken it over (panenames::staleHolders).
+    // `replaces`), once another pane has taken it over (panenames::staleHolders).
     void releaseName(const QString& name, const QString& replaces, const QString& keepId);
     QString senderLabel(const QString& paneId) const;
     taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);

@@ -10890,6 +10890,68 @@ private slots:
         QCOMPARE(worktree::safeHookArgs(repo), QStringList{});
     }
 
+    // The window's task_note, as cortlandd's: a task takes notes from its
+    // lead, its own workers and the person, not from another task's worker,
+    // and one a sandboxed pane has no part in doesn't exist for it.
+    void taskNoteRefusesAnotherTasksWorker() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Automation automation;
+        TestTerminalView lead, own, other, plain;
+        int n = 101;
+        for (TestTerminalView* v : {&lead, &own, &other, &plain}) {
+            v->classBegin();
+            v->setPaneId(QStringLiteral("66666666-6666-4666-8666-666666666%1").arg(n++));
+            v->setSize(QSizeF(800, 500));
+            v->setProperty("shellIntegration", false);
+            v->setProperty("argv", QStringList{"/bin/bash", "-c", "exec sleep 60"});
+            v->componentComplete();
+            automation.registerPane(v);
+        }
+        for (TestTerminalView* v : {&lead, &own, &other, &plain})
+            QTRY_VERIFY_WITH_TIMEOUT(v->processId() > 0, 5000);
+        auto makeTask = [&](const QString& id, const QString& leadPane, const QString& worker) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = id;
+            t.request = "the request";
+            t.leadPane = leadPane;
+            t.file = dir.filePath(id + ".md");
+            t.workers << taskboard::Worker{id + ".1", worker, "impl", "part", {}, "bash", "working"};
+            return taskboard::toJson(t);
+        };
+        automation.applyDaemonSnapshot(
+            {{"tasks", QJsonArray{makeTask("tnota", lead.paneId(), own.paneId()),
+                                  makeTask("tnotb", "66666666-6666-4666-8666-666666666199", other.paneId())}}});
+
+        // From inside `from`'s pane (none: from outside every pane).
+        auto note = [&](const TerminalView* from, const QString& text, bool restricted = false) {
+            QJsonObject reply;
+            auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+            if (from) c->setPeerPid(from->processId());
+            c->setRestricted(restricted);
+            automation.handle(c, QJsonDocument(QJsonObject{{"action", "task_note"}, {"task", "tnota"}, {"text", text}})
+                                     .toJson(QJsonDocument::Compact));
+            return reply.value("ok").toBool() ? QString("ok") : reply.value("error").toString();
+        };
+        QCOMPARE(note(&other, "from-other"), QString("Only the task's lead, its workers, or you can add notes to it"));
+        QCOMPARE(note(&other, "from-boxed", true), QString("No task tnota"));
+        QCOMPARE(note(&lead, "from-lead"), QString("ok"));
+        QCOMPARE(note(&own, "from-own"), QString("ok"));
+        QCOMPARE(note(&plain, "from-plain"), QString("ok"));
+        QCOMPARE(note(nullptr, "from-outside"), QString("ok"));
+        QFile f(dir.filePath("tnota.md"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray md = f.readAll();
+        for (const char* text : {"from-lead", "from-own", "from-plain", "from-outside"})
+            QVERIFY2(md.contains(text), md.constData());
+        for (const char* text : {"from-other", "from-boxed"}) QVERIFY2(!md.contains(text), md.constData());
+    }
+
     // The window's pane_split agrees with cortlandd on what holds a name: a
     // pane whose process has exited (still on screen) doesn't, so a new pane
     // takes its name over and it's cleared there; the pane a request
