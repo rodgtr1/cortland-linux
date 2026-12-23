@@ -1504,7 +1504,12 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   stops in checks, in review, and while blocked (waiting on the lead or on
   you). Each new run starts it at 0: a start, a send back, a resume (yours or
   an automatic one) and a retry. An automatic round after failed checks, or an
-  answer to a question, carries the same run on. Cortland keeps the clock on
+  answer to a question, carries the same run on. A worker's wait in line for
+  the heavy-check permit doesn't count either: a `cortland-ctl verify --wait`
+  from its own pane, until its checks start, it gives up (`check_wait`) or its
+  caller goes. The time its checks run counts. The item stays running
+  meanwhile, and the wait comes out of its clock as it ends (`running_since`
+  moves later). Cortland keeps the clock on
   the item (`ran_secs`, what this run ran before now, and `running_since`,
   when its current stretch began), and the panel's "Running · 25m" is that
   time. An item whose file sets no `timeout:` gets `[queue] timeout` (default

@@ -2117,7 +2117,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         for (queue::Item& x : targets) {
             if (!single && (x.state == queue::State::Done || x.state == queue::State::Dropped)) continue;
             const queue::Item was = x;
-            if (!queue::apply(x, queue::Event::Drop, &error)) return fail(QStringLiteral("%1: %2").arg(x.id, error));
+            if (!queueApply(root, x, queue::Event::Drop, &error)) return fail(QStringLiteral("%1: %2").arg(x.id, error));
             x.finished = now();
             if (!queue::saveItem(qdir, x, &error)) return fail(error);
             queueEndRun(root, was, removeWorktree, true);

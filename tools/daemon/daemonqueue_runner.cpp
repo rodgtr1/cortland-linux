@@ -983,7 +983,7 @@ void DaemonServer::queueMarkStale(const QString& root, const QString& id, const 
         if (!only.isEmpty() && sid != only) continue;
         auto it = queue::loadItem(qdir, sid);
         if (!it) continue;
-        if (!queue::apply(*it, queue::Event::DependencyChanged, nullptr,
+        if (!queueApply(root, *it, queue::Event::DependencyChanged, nullptr,
                           QStringLiteral("base changed: %1 was retried or dropped").arg(id)))
             continue;
         queue::saveItem(qdir, *it);
@@ -1058,7 +1058,7 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
     if (type == QLatin1String("question")) {
         // "sandbox denied: …" as the question makes it a denial (blockedKind).
         const QString question = lastLog(QStringLiteral("question"));
-        if (queue::apply(*item, queue::Event::Ask, nullptr, queue::shortReason(question))) {
+        if (queueApply(root, *item, queue::Event::Ask, nullptr, queue::shortReason(question))) {
             queue::saveItem(qdir, *item);
             queueRouteQuestion(root, *item, childId, question);
         }
@@ -1067,7 +1067,7 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
     if (type == QLatin1String("exit")) {
         if (item->state == queue::State::Blocked) queue::apply(*item, queue::Event::Answer);
         const int code = event.value(QStringLiteral("exit_code")).toInt();
-        if (queue::apply(*item, queue::Event::Exit, nullptr,
+        if (queueApply(root, *item, queue::Event::Exit, nullptr,
                          code < 0 ? QStringLiteral("the worker ended") : QStringLiteral("the worker exited (code %1)").arg(code)))
             queue::saveItem(qdir, *item);
         else if (item->state != was)
@@ -1079,7 +1079,7 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
         const QString state = event.value(QStringLiteral("state")).toString();
         static const QString prompt = QLatin1String(queue::kPromptReason) + QStringLiteral(" in pane %1");
         if (state == QLatin1String("ready") && item->state == queue::State::Running) {
-            if (queue::apply(*item, queue::Event::Ask, nullptr, prompt.arg(shortIdOf(childId)))) {
+            if (queueApply(root, *item, queue::Event::Ask, nullptr, prompt.arg(shortIdOf(childId)))) {
                 queue::saveItem(qdir, *item);
                 queueNeedsYou(root, *item, childId);
             }
@@ -1127,7 +1127,7 @@ void DaemonServer::queueTurnEnded(const QString& root, queue::Item& item, const 
         run.paused = QStringLiteral("%1's worker hit a usage limit (\"%2\"). Start the runner again once it has reset.")
                          .arg(item.id, line);
         queueSaveRunner(root);
-        if (queue::apply(item, queue::Event::Ask, nullptr, QLatin1String(queue::kLimitReason) + QStringLiteral(": ") + line)) {
+        if (queueApply(root, item, queue::Event::Ask, nullptr, QLatin1String(queue::kLimitReason) + QStringLiteral(": ") + line)) {
             queue::saveItem(qdir, item);
             queueNeedsYou(root, item, paneId);
         }
@@ -1136,7 +1136,7 @@ void DaemonServer::queueTurnEnded(const QString& root, queue::Item& item, const 
     }
     if (item.sandbox) {
         if (const QString line = queue::sandboxDenialLine(screen); !line.isEmpty()) {
-            if (queue::apply(item, queue::Event::Ask, nullptr, QLatin1String(queue::kSandboxReason) + QStringLiteral(": ") + line)) {
+            if (queueApply(root, item, queue::Event::Ask, nullptr, QLatin1String(queue::kSandboxReason) + QStringLiteral(": ") + line)) {
                 queue::saveItem(qdir, item);
                 queueNeedsYou(root, item, paneId);
                 return;
@@ -1185,7 +1185,7 @@ void DaemonServer::queueCheckIdle(const QString& root, queue::Item& item, qint64
     // Idle again for as long after its nudge: yours, as a prompt block is.
     c->clear();
     run.shells.remove(item.id);
-    if (!queue::apply(item, queue::Event::Ask, nullptr, queue::idleBlockedReason(shortIdOf(pane)))) return;
+    if (!queueApply(root, item, queue::Event::Ask, nullptr, queue::idleBlockedReason(shortIdOf(pane)))) return;
     queue::saveItem(queue::queueDir(root), item);
     if (t && w)
         logToTask(*t, QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
@@ -1199,7 +1199,7 @@ void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const
                                    const QString& timedOutAfter) {
     const QString qdir = queue::queueDir(root);
     if (item.state == queue::State::Blocked) queue::apply(item, queue::Event::Answer);
-    if (!queue::apply(item, queue::Event::Timeout, nullptr, reason)) return;
+    if (!queueApply(root, item, queue::Event::Timeout, nullptr, reason)) return;
     // A timeout is a pause: its conversation, worktree and sandbox stay for Resume.
     item.timedOut = timedOutAfter;
     queue::saveItem(qdir, item);
@@ -1346,7 +1346,7 @@ void DaemonServer::queueWorkerToReview(const QString& root, const QString& id, c
     const QString qdir = queue::queueDir(root);
     auto it = queue::loadItem(qdir, id);
     if (!it || it->state != queue::State::Running || !queueWorkerPane(*it).isEmpty()) return;
-    if (!queue::apply(*it, queue::Event::Exit, nullptr, reason)) return;
+    if (!queueApply(root, *it, queue::Event::Exit, nullptr, reason)) return;
     queue::saveItem(qdir, *it);
     if (m_tasks.contains(it->task)) {
         taskboard::Task& t = m_tasks[it->task];
@@ -1375,6 +1375,7 @@ void DaemonServer::queueWindowAttached() {
 }
 
 void DaemonServer::queueCheckLimits() {
+    checkWaitsLook();
     const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
     bool anyRunning = false;
     QStringList mergeTicks;  // queues to tick for items waiting on a merge
@@ -1394,7 +1395,10 @@ void DaemonServer::queueCheckLimits() {
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;
             const QString defaultTimeout = m_config ? m_config->queueTimeout() : QString();
-            if (const QString why = queue::timeoutReason(it, nowUtc, defaultTimeout); !why.isEmpty())
+            // Less a wait in line for checks that's still going (saved once it ends).
+            queue::Item ran = it;
+            checkWaitsSkip(root, ran, nowUtc.toMSecsSinceEpoch());
+            if (const QString why = queue::timeoutReason(ran, nowUtc, defaultTimeout); !why.isEmpty())
                 queueStopWorker(root, it, why, queue::timeoutLimit(it, defaultTimeout));
             if (it.state == queue::State::Running) queueCheckIdle(root, it, nowUtc.toMSecsSinceEpoch());
             // A question the lead has: past lead_timeout, or its pane gone, it's yours.
@@ -1468,7 +1472,7 @@ void DaemonServer::queueReportCommitted(const QString& root, const QString& id, 
             // checks run as before, and the review and you see why.
             it->uncommitted = st.ok ? files : QStringList();
             it->commitNote = st.ok ? QString() : QStringLiteral("couldn't check for uncommitted changes: %1").arg(st.error);
-            if (!queue::apply(*it, queue::Event::Report)) return;
+            if (!queueApply(root, *it, queue::Event::Report)) return;
             it->reported = now();
             ++q.reports[id];  // a review's snapshot from before this is stale
             writeText(queue::reportPath(qdir, id), report + QLatin1Char('\n'));
