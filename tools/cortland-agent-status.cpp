@@ -161,7 +161,9 @@ int runStatus(const QString& arg) {
     if (isNested()) return 0;
     // agy has no notification hook, but a question it puts to the user is a
     // tool call, so the any-tool `busy` hook sees it first (protocol §7.5).
-    if (status == "busy" && payload.value("toolCall").toObject().value("name").toString() == "ask_question")
+    // PostToolUse has the same payload once it's answered: agy works again.
+    if (status == "busy" && payload.value("hookEventName").toString() != "PostToolUse" &&
+        payload.value("toolCall").toObject().value("name").toString() == "ask_question")
         status = "ready";
     // agy's Stop: with background work still going (a background command, a
     // subagent) the turn isn't over; agy resumes and stops again once that

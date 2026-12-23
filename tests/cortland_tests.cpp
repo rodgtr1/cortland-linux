@@ -19285,6 +19285,72 @@ private slots:
         QCOMPARE(QDir(home.filePath(".claude")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList());
     }
 
+    // Hooks whose skills are gone: a warning that names the missing ones, and
+    // the command it gives, run as the built binary, puts them back.
+    void doctorNamesMissingSkills() {
+        const QString gui = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../cortland");
+        if (!QFileInfo(gui).isExecutable()) QSKIP("the cortland binary isn't built (bin/build)");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath("home"), run = dir.filePath("run");
+        for (const char* d : {".claude", ".codex", ".pi", ".gemini/antigravity-cli"})
+            QVERIFY(QDir().mkpath(home + "/" + d));
+        QVERIFY(QDir().mkpath(run));
+        QProcessEnvironment env;
+        env.insert("HOME", home);
+        env.insert("PATH", "/usr/bin:/bin");
+        env.insert("XDG_RUNTIME_DIR", run);
+        env.insert("QT_QPA_PLATFORM", "offscreen");
+        const auto install = [&] {
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.setWorkingDirectory(home);
+            p.start(gui, {"--install-agent-hooks"});
+            return p.waitForFinished(20000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+        };
+        doctor::Options o;
+        o.home = home;
+        o.appDirectory = dir.path();
+        o.controlSocket = dir.filePath("c.sock");
+        o.daemonSocket = dir.filePath("d.sock");
+        const auto hooks = [&](const QString& id) {
+            const QList<doctor::Check> checks = doctor::run(o);
+            const doctor::Check* c = doctortest::find(checks, "agent." + id + ".hooks");
+            return c ? *c : doctor::Check();
+        };
+        const QHash<QString, QString> roots{{"claude", home + "/.claude/skills"}, {"codex", home + "/.codex/skills"},
+                                            {"pi", home + "/.pi/agent/skills"}, {"agy", home + "/.gemini/config/skills"}};
+        const QString all = "Cortland's hooks installed", some = all + ", skills missing (%1)";
+        QVERIFY(install());
+        for (const QString& id : AgentInstaller::agentIds()) {
+            const QString panes = roots.value(id) + "/cortland-panes", queue = roots.value(id) + "/cortland-queue";
+            QCOMPARE(hooks(id).status, doctor::Status::Ok);
+            QCOMPARE(hooks(id).detail, all);
+            QVERIFY(QDir(queue).removeRecursively());
+            QCOMPARE(hooks(id).status, doctor::Status::Warn);
+            QCOMPARE(hooks(id).detail, some.arg("cortland-queue"));
+            QVERIFY(QDir(panes).removeRecursively());
+            QCOMPARE(hooks(id).detail, some.arg("cortland-panes, cortland-queue"));
+            QCOMPARE(hooks(id).remedy, QString("Run `cortland --install-agent-hooks` to put them back, or use Preferences > Agents."));
+        }
+        QVERIFY(install());
+        for (const QString& id : AgentInstaller::agentIds()) QCOMPARE(hooks(id).status, doctor::Status::Ok);
+
+        // The person's own cortland-panes, linked: only the queue's is put back.
+        const QString panes = roots.value("claude") + "/cortland-panes";
+        QVERIFY(QDir(panes).removeRecursively());
+        QVERIFY(QDir(roots.value("claude") + "/cortland-queue").removeRecursively());
+        doctortest::writeFile(dir.filePath("mine/SKILL.md"), "mine");
+        QVERIFY(QFile::link(dir.filePath("mine"), panes));
+        QCOMPARE(hooks("claude").detail, some.arg("cortland-queue"));
+        QVERIFY(install());
+        QCOMPARE(hooks("claude").status, doctor::Status::Ok);
+        QVERIFY(QFileInfo(panes).isSymLink());
+        QFile mine(dir.filePath("mine/SKILL.md"));
+        QVERIFY(mine.open(QIODevice::ReadOnly));
+        QCOMPARE(mine.readAll(), QByteArray("mine"));
+    }
+
     // cortlandd: a stale socket file is "not running", a listener that never
     // answers is a failure, and a probe that hangs is cut off in time.
     void doctorUnavailableDaemon() {
@@ -19464,7 +19530,7 @@ private slots:
 
         QVERIFY(!report.isEmpty());
         QCOMPARE(doctortest::find(checks, "daemon.running")->status, doctor::Status::Warn);
-        QCOMPARE(doctortest::find(checks, "agent.claude.hooks")->status, doctor::Status::Ok);
+        QCOMPARE(doctortest::find(checks, "agent.claude.hooks")->status, doctor::Status::Warn);  // no skills here
         for (const QString& leak : {QString("SEEDEDSECRET"), QString("SEEDPATHX"), QString("ghp_"), QString("sk-ant"),
                                     home, dir.path(), QString("/home/"), QString("/tmp/")})
             QVERIFY2(!report.contains(leak), qPrintable(leak + " leaked:\n" + report));

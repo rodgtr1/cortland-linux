@@ -13,7 +13,7 @@ release, and whenever a check is added.
 | Daemon | The binary is there; a handshake gives protocol and build; the control socket accepts connections | Whether sessions are healthy |
 | Display | `WAYLAND_DISPLAY`, `DISPLAY`, `QT_QPA_PLATFORM` | Whether that display answers: a stale variable still reads as a session |
 | Renderer | The window's own scene graph; from a terminal, only what the environment forces | The GPU or driver, or whether OpenGL is software (llvmpipe) |
-| Hooks | Each agent's CLI, settings folder and hooks; the status and telemetry helpers | Whether an agent is signed in, whether a hook runs, whether a helper is out of date |
+| Hooks | Each agent's CLI, settings folder, hooks and skills; the status and telemetry helpers | Whether an agent is signed in, whether a hook runs, whether a helper is out of date |
 | Git | `git --version`; `gh` is on `PATH` | Whether `gh` is signed in |
 | Sandbox | `bwrap` is on `PATH`; kernel settings for user namespaces | Whether a sandboxed pane starts: `bwrap` is never run |
 | Desktop | Launcher entry, default terminal, Omarchy bar widget, Hyprland | Whether the bar widget is enabled; Waybar has no row |
@@ -32,6 +32,8 @@ bin/build && bin/test app     # or cortland-ctl verify --wait in a Cortland pane
       no display opens nothing and writes nothing to its home.
 - [ ] `doctorMissingTools`, `doctorUnavailableDaemon`: missing, hung and
       silent tools and daemons get the right status, in bounded time.
+- [ ] `doctorNamesMissingSkills`: hooks without their skills warn, and the
+      command the row names puts the skills back.
 - [ ] `doctorSaysWhatItCantTell`: a failed probe reads `unknown`, not a guess.
 - [ ] `doctorRedactsSecrets`: seeded keys, paths and raw errors stay out.
 - [ ] `diagnosticsReportIsWhatIsCopied`,

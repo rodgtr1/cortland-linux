@@ -1148,12 +1148,14 @@ gate (§6). The server can't tell, so the helpers do, from `/proc`
 (`tools/agentancestry.cpp`):
 
 - They walk up from the hook's parent. A process is an agent when its
-  `argv[0]` is named `claude`, `codex`, `agy`, or `pi`. A script that launches
+  `argv[0]` is named `claude`, `codex`, `agy` (or `antigravity`, the same
+  agent), `pi`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, or
+  `copilot`. A script that launches
   one (a shim, npm's `codex.js`) runs under its interpreter's name, so it
   doesn't count. The first agent found is the hook's own; another above it
   means the hook's agent is nested.
 - Two processes of the same agent, one started directly by the other, can be
-  one agent. For Claude they always are, for Pi never. For Codex and agy they
+  one agent. For Claude they always are, for Pi never. For the rest they
   are when they share a process group (a shell call has its own), or when the
   lower one is `codex app-server`.
 - The walk ends at a process whose environment has no `CORTLAND_PANE_ID`, or

@@ -17123,6 +17123,27 @@ private slots:
         QCOMPARE(n.m.submitted(QStringLiteral("a")).size(), 2);
     }
 
+    // agy's question is a tool call: the pane needs input while it's asked,
+    // and works again once it's answered.
+    void agyQuestionNeedsInputUntilAnswered() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        const auto busy = [](const char* event, const char* tool) {
+            return QByteArray("status busy '{\"hookEventName\":\"") + event + "\",\"toolCall\":{\"name\":\"" + tool + "\"}}'";
+        };
+        QCOMPARE(n.tool(busy("PreToolUse", "ask_question")), QByteArray("[busy 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("ready"), 5000);
+        QCOMPARE(n.tool(busy("PostToolUse", "ask_question")), QByteArray("[busy 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("working"), 5000);
+        n.states.clear();
+        QCOMPARE(n.tool(busy("PreToolUse", "run_command")), QByteArray("[busy 0]\n"));
+        QTest::qWait(300);
+        QVERIFY2(!n.states.contains(QStringLiteral("ready")), qPrintable(n.states.join(u' ')));
+    }
+
     // One agent that is a launcher and its child, started from a shell in the
     // pane, reports as ever, by the terminal or the socket.
     void launchedAgentReports() {
@@ -17241,6 +17262,23 @@ private slots:
         row("a worker of a Cortland an agent started", {p("claude", 30), p("cortlandd", 25, QByteArray("other")), p("bash -c cortland", 25, QByteArray("other")), p("claude", 20, QByteArray("other"))}, false);
         row("codex worker of one", {p("codex", 30, hidden), p("cortlandd", 25, QByteArray()), p("codex", 20, hidden)}, false);
         row("nothing readable", {}, false);
+
+        // Every other agent Cortland knows, started by a shim or run by another.
+        for (const char* agent : {"antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"}) {
+            const QByteArray name(agent), bin = "/opt/x/" + name;
+            const auto named = [&](const char* what) { return QByteArray(name + ' ' + what); };
+            const P own = p(bin.constData(), 20), run = p((bin + " -p hi").constData(), 30);
+            const P node = p(("node /usr/bin/" + name).constData(), 20), sh = p(("/bin/sh /usr/bin/" + name).constData(), 20);
+            row(named("under a node shim").constData(), {p("sh -c hook", 20), own, node, shell}, false);
+            row(named("under a shell shim").constData(), {p("sh -c hook", 20), own, sh, shell}, false);
+            row(named("under its own launcher").constData(), {own, own, shell}, false);
+            row(named("in claude").constData(), {run, p("bash -c x", 30), p("claude", 20), shell}, true);
+            row(named("in claude, under a node shim").constData(), {run, p(("node /usr/bin/" + name).constData(), 30), p("claude", 20), shell}, true);
+            row(named("running claude").constData(), {p("claude -p hi", 30), p("bash -c claude", 30), own, shell}, true);
+            row(named("in itself").constData(), {run, own, shell}, true);
+        }
+        row("agy under antigravity", {p("agy", 20), p("antigravity", 20), shell}, false);
+        row("agy run by antigravity", {p("agy -p hi", 30), p("bash -c agy", 30), p("antigravity", 20), shell}, true);
     }
     void nestedAgentIsTold() {
         QFETCH(QList<agentancestry::Process>, up);
