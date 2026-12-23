@@ -100,7 +100,7 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     auto accepted = [&](int n) { return n == 1 ? QStringLiteral("1 accepted item") : QStringLiteral("%1 accepted items").arg(n); };
 
     QString headline, tone, action, label, note;
-    bool enabled = false, ciFailed = false;
+    bool enabled = false, ciFailed = false, behind = false;
     QString rerunProblem;  // why GitHub refused to re-run a check
     if (status == QLatin1String("in_progress")) {
         headline = QStringLiteral("In progress");
@@ -193,15 +193,18 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
     }
     // Its PR is open with everything accepted: one line says how that does on
     // GitHub, and the button is what to do about it. GitHub's checks count
-    // only for the accepted commit: just after a push it may still answer for
-    // the one before.
+    // only for the accepted commit, or that with its base merged in since:
+    // just after a push it may still answer for the one before.
     if (status == QLatin1String("published")) {
         const QString into = onto.isEmpty() ? str(v.value(QStringLiteral("target")).toObject(), "branch") : onto;
         const QString head = str(pr, "head"), tried = str(merge, "state");
-        const bool current = !head.isEmpty() && head == str(v.value(QStringLiteral("accepted")).toObject(), "commit");
+        const QString updated = str(v, "updated_head");
+        const bool current =
+            !head.isEmpty() && head == (updated.isEmpty() ? str(v.value(QStringLiteral("accepted")).toObject(), "commit") : updated);
         const QJsonObject ci = current ? pr.value(QStringLiteral("ci")).toObject() : QJsonObject();
         if (!ci.isEmpty()) out[QStringLiteral("ci")] = ci;
         const QString ciState = str(ci, "state"), github = str(pr, "merge_state");
+        behind = github == QLatin1String("BEHIND") && (current || pr.value(QStringLiteral("updating")).toBool());
         // git's own try decides; GitHub's word where it couldn't.
         const bool conflict = tried == QLatin1String("conflict") ||
                               ((merge.isEmpty() || tried == QLatin1String("unknown")) && current &&
@@ -238,7 +241,8 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
                 action = QStringLiteral("start_fix");
                 label = QStringLiteral("Fix with an agent");
                 if (github == QLatin1String("BEHIND") && !into.isEmpty())
-                    note = QStringLiteral("%1 moved since this run — update the PR branch first if %1 already fixed this.").arg(into);
+                    note = QStringLiteral("%1 has moved since this run and may have fixed it already: try updating %2's branch from %1 first")
+                               .arg(into, prLabel);
             }
         } else if (ciState == QLatin1String("pending")) {
             headline = QStringLiteral("CI running");
@@ -294,6 +298,16 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
                          {QStringLiteral("enabled"), gh}};
         if (!rerunProblem.isEmpty()) also[QStringLiteral("problem")] = rerunProblem;
         out[QStringLiteral("also")] = also;
+    }
+    // Not while an agent works on a fix: that couldn't be pushed over GitHub's merge.
+    if (behind && gh && str(v, "fix_pane").isEmpty() && action != QLatin1String("publishing")) {
+        const bool updating = pr.value(QStringLiteral("updating")).toBool();
+        QJsonObject update{{QStringLiteral("action"), QStringLiteral("update_branch")},
+                           {QStringLiteral("label"), updating ? QStringLiteral("Updating branch\u2026") : QStringLiteral("Update branch")},
+                           {QStringLiteral("enabled"), !updating}};
+        if (const QString why = str(pr, "update_error"); !why.isEmpty())
+            update[QStringLiteral("problem")] = QStringLiteral("Update branch failed: %1").arg(why);
+        out[QStringLiteral("update")] = update;
     }
     // What the update must still find when it runs.
     if (action == QLatin1String("open_pr") || action == QLatin1String("push_to_pr") ||
@@ -413,6 +427,7 @@ QString integrationText(const QJsonObject& v, bool gh) {
     line(QString(), str(n, "note"));
     line(QString(), str(n, "problem"));
     line(QString(), str(n.value(QStringLiteral("also")).toObject(), "problem"));
+    line(QString(), str(n.value(QStringLiteral("update")).toObject(), "problem"));
     const QJsonObject ev = v.value(QStringLiteral("evidence")).toObject();
     if (!ev.isEmpty()) {
         QString e = str(ev, "state");

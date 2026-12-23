@@ -153,7 +153,9 @@ QString fixBrief(const FixBrief& b) {
     QString out = fixBriefStart(b.unit) + QLatin1Char('"') + b.title + QLatin1Char('"') +
                   (b.prUrl.isEmpty() ? QString() : QStringLiteral(", pull request ") + b.prUrl) + QStringLiteral(".\n\n") +
                   QStringLiteral("You're in a worktree on its branch `") + b.branch + QStringLiteral("`, at `") + b.commit +
-                  QStringLiteral("`, which is the accepted work.\n\n");
+                  QStringLiteral("`, which is the accepted work") +
+                  (b.updatedWith.isEmpty() ? QString() : QStringLiteral(" with `") + b.updatedWith + QStringLiteral("` merged in on GitHub")) +
+                  QStringLiteral(".\n\n");
     QStringList steps{QStringLiteral("Find the cause, and tell me what it is in plain words before you change any code.")};
     if (!b.files.isEmpty()) {
         out += QStringLiteral("It doesn't merge into `origin/") + b.target + QStringLiteral("` as it was at `") + b.targetCommit +

@@ -13,9 +13,9 @@ namespace queue {
 // {status, headline, tone, reason, pr? {label ("PR #7"), url, branch?, onto?,
 //  state?}, onto?, remains: [{id, kind, title, in, why?, line}], action,
 //  label, enabled, note?, problem?, view_url?, expect_commit?, expect_base?,
-//  ci?, pane?, also?}
+//  ci?, pane?, also?, update?}
 //
-// `action` is the one thing to do, never more (but for `also`):
+// `action` is the one thing to do, never more (but for `also` and `update`):
 //   open_pr       Open PR (no PR yet): button "Open PR"
 //   push_to_pr    Push to PR (the recorded PR lacks later accepts): "Push to PR"
 //   preview_push  as push_to_pr, but someone else pushed to the PR's branch:
@@ -45,6 +45,12 @@ namespace queue {
 // With rerun_ci it's why GitHub refused the last re-run.
 // `also`: a second button, beside start_fix for a check that failed (it may
 // only be flaky): {action ("rerun_ci"), label, enabled, problem?}.
+// `update`: Update branch, beside whatever `action` is, for an open PR with
+// everything accepted that GitHub says is behind its base: {action
+// ("update_branch"), label, enabled, problem?} (queue_update_branch).
+// Disabled while GitHub is at it. Not without gh, while its PR is being
+// updated, or while a fix's agent is open: that fix couldn't be pushed over
+// GitHub's merge.
 // `enabled` is false for an update or re-run without gh (`note` says why); resolve,
 // open_new_pr and retry never get a button: nothing pushes there.
 // `expect_commit` and `expect_base` are what an update must still find
@@ -57,7 +63,8 @@ namespace queue {
 // go_to_agent here too, with `pane`, while the fix's agent is open.
 // `ci`: GitHub's checks on the open PR's head, {state (none | pending | pass |
 // fail), checks: [{name, state, summary, url?, stopped?, runner?, rerun_error?}]}, only while that head is the
-// accepted commit. The headline says what they came to.
+// accepted commit, or that with only its base merged in (the view's
+// `updated_head`). The headline says what they came to.
 QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
 
 // The view as text for a terminal: a heading line ("<title> (stack s…):

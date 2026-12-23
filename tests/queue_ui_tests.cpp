@@ -1216,6 +1216,112 @@ private slots:
         shot("no-gh");
     }
 
+    // Update branch, for a PR behind its base: after the card's own buttons,
+    // never the filled one, asked for once a click, and what came of it.
+    void aPrBehindIsUpdated_data() { stoppedChecksAreReRun_data(); }
+    void aPrBehindIsUpdated() {
+        QFETCH(int, width);
+        const QString why = "Update branch failed: merge conflict between base and head", working = "Updating branch…";
+        Panel p;
+        auto set = [&](const char* conclusion, const QJsonObject& more = {}, const char* state = "BEHIND") {
+            QJsonObject v = published(), o = v["pr"].toObject();
+            QString ci;
+            const QJsonArray checks = queue::prChecksFrom(
+                {QJsonObject{{"__typename", "CheckRun"}, {"name", "test"}, {"status", "COMPLETED"}, {"conclusion", conclusion}}}, &ci);
+            for (const auto& [k, x] : {std::pair("head", "f00dfeed"), std::pair("base", "main"), std::pair("branch", "queue/qone1"),
+                                       std::pair("merge_state", state)}) o[k] = x;
+            o["ci"] = QJsonObject{{"state", ci}, {"checks", checks}};
+            for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
+            v["pr"] = o;
+            v["reason"] = "PR #9 has f00dfee, everything accepted";
+            p.daemon.integ["sone1"] = v;
+        };
+        auto refresh = [&] {
+            const int lists = p.daemon.listsShown;
+            p.daemon.changed();
+            QTRY_VERIFY(p.daemon.listsShown > lists);
+            p.settle();
+        };
+        auto after = [&](const QString& a, const QString& b) {
+            const QPoint x = p.at(a), y = p.at(b);
+            return (y.y() > x.y() || y.x() > x.x()) && p.find(b)->mapToScene(QPointF(p.find(b)->width(), 0)).x() <= width;
+        };
+        const QString button = "queueStackPr:sone1", also = "queueStackAlso:sone1", update = "queueStackUpdate:sone1",
+                      problem = "queueStackPrProblem:sone1";
+        p.daemon.ready["sone1"] = {{"phases", QJsonArray{QJsonObject{{"id", "qone1"}, {"label", "1 · tokens"}, {"accepted_by", "you"}}}}};
+        auto shot = [&](const char* name) { p.shot(QString("update-%1-%2").arg(name).arg(width)); };
+
+        set("SUCCESS", {}, "CLEAN");
+        p.open(width);
+        QCOMPARE(p.text(button), QString("View PR"));
+        QVERIFY(!p.shown(update));
+        set("SUCCESS");
+        refresh();
+        QCOMPARE(p.text(button), QString("View PR"));
+        QCOMPARE(p.text(update), QString("Update branch"));
+        QVERIFY(!p.find(update)->property("primary").toBool() && after(button, update));
+        shot("behind");
+        p.tap(update);
+        p.tap(update);
+        QTRY_COMPARE(p.daemon.count("queue_update_branch", "sone1"), 1);
+        QCOMPARE(p.text(update), working);
+        QCOMPARE(p.text(button), QString("View PR"));
+        QVERIFY(!p.enabled(update));
+        // Refused: said at once, and still once cortlandd's own record says it.
+        p.daemon.fail(0, why);
+        QTRY_COMPARE(p.text(problem), why);
+        set("SUCCESS", {{"update_error", "merge conflict between base and head"}});
+        refresh();
+        QCOMPARE(p.text(problem), why);
+        QVERIFY(p.enabled(update));
+        shot("refused");
+        p.tap(update);
+        QTRY_COMPARE(p.daemon.count("queue_update_branch"), 2);
+        QVERIFY(!p.shown(problem));
+        // GitHub is at it, until its merge is there.
+        set("SUCCESS", {{"updating", true}});
+        p.daemon.ok(1, {{"unit", "sone1"}, {"updating", true}});
+        refresh();
+        QCOMPARE(p.text(update), working);
+        QVERIFY(!p.enabled(update) && p.enabled(button) && !p.shown(problem));
+        shot("updating");
+
+        set("FAILURE");
+        refresh();
+        QCOMPARE(p.text(button) + "/" + p.text(also) + "/" + p.text(update), kFix + "/Re-run CI/Update branch");
+        QVERIFY(p.find(button)->property("primary").toBool() && !p.find(update)->property("primary").toBool());
+        QVERIFY(after(button, also) && after(also, update));
+        QVERIFY(p.text("queueNextNote:sone1").endsWith("try updating PR #9's branch from main first"));
+        shot("ci-failed");
+
+        p.view->setProperty("selected", "qlos1");
+        QTRY_VERIFY(p.view->property("drawerOpen").toBool());
+        p.settle();
+        QJsonObject shown = p.daemon.integ["sone1"];
+        shown["unit"] = "sone1";
+        shown["accepted"] = QJsonObject{{"commit", "f00dfeed"}};
+        p.view->setProperty("detail", QVariantMap{{"id", "qlos1"}, {"integration", shown.toVariantMap()}});
+        QTRY_VERIFY(p.shown("queueDrawerIntegration"));
+        QTest::qWait(350);
+        QCOMPARE(p.text("queueDrawerUpdate"), QString("Update branch"));
+        QVERIFY(after("queueDrawerNext", "queueDrawerAlso") && after("queueDrawerAlso", "queueDrawerUpdate"));
+        shot("drawer");
+        p.tap("queueDrawerUpdate");
+        QTRY_COMPARE(p.daemon.count("queue_update_branch", "sone1"), 3);
+        QCOMPARE(p.text("queueDrawerUpdate"), working);
+        p.daemon.ok(2, {{"unit", "sone1"}, {"updating", true}});
+        QTRY_COMPARE(p.notice(), QString("GitHub is updating the branch."));
+        QMetaObject::invokeMethod(p.view, "closeDrawer");
+        QTest::qWait(350);
+
+        // Its agent's tab is open: that fix couldn't be pushed over the merge.
+        p.daemon.integ["sone1"]["fix_pane"] = "p1";
+        refresh();
+        QCOMPARE(p.text(button), QString("Go to agent"));
+        QVERIFY(!p.shown(update));
+        QCOMPARE(p.daemon.count("queue_start_fix") + p.daemon.count("queue_rerun_ci"), 0);
+    }
+
     // Ready for a PR and merging cleanly, with all of its target in it: the
     // card says so once and leaves the check to the drawer. It's on the card
     // once there's something to act on, or Cortland can't tell; and however

@@ -2610,6 +2610,96 @@ private slots:
         QCOMPARE(rerunRefusal({}), QString("gh failed"));
     }
 
+    // Update branch is beside the card's other action only while GitHub says
+    // the PR is behind, and not when it couldn't be asked or a fix is at work.
+    void updateBranchIsOfferedOnlyWhenThePrIsBehind() {
+        const QString a(40, 'a'), up(40, 'e'), why = "merge conflict between base and head";
+        auto behind = [](const RemotePr& p, const QJsonObject& more = {}, const char* state = "BEHIND") {
+            QJsonObject v = viewOf(p), pr = v["pr"].toObject();
+            pr["merge_state"] = state;
+            for (auto i = more.begin(); i != more.end(); ++i) pr[i.key()] = i.value();
+            v["pr"] = pr;
+            return v;
+        };
+        const RemotePr passed = prOf({ran("test", "SUCCESS", 42)}), failed = prOf({ran("test", "FAILURE", 42)});
+        for (const char* state : {"CLEAN", "BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", ""})
+            QVERIFY2(!nextStep(behind(passed, {}, state)).contains("update"), state);
+        for (const RemotePr& p : {passed, failed, prOf({ran("test", "", 42)}), prOf({ran("test", "CANCELLED", 42)})}) {
+            const QJsonObject v = behind(p);
+            QCOMPARE(nextStep(v)["update"].toObject(), (QJsonObject{{"action", "update_branch"}, {"label", "Update branch"}, {"enabled", true}}));
+            QVERIFY(nextStep(v)["action"].toString() != "update_branch");
+            QVERIFY(!nextStep(v, false).contains("update"));
+        }
+        QCOMPARE(nextStep(behind(failed))["note"].toString(),
+                 QString("main has moved since this run and may have fixed it already: try updating PR #7's branch from main first"));
+        for (const char* k : {"fix_pane", "publishing"}) {
+            QJsonObject v = behind(failed);
+            v[k] = *k == 'f' ? QJsonValue("p1") : QJsonValue(true);
+            QVERIFY2(!nextStep(v).contains("update"), k);
+        }
+        QJsonObject elsewhere = behind(passed);
+        elsewhere["status"] = "diverged";
+        QVERIFY(!nextStep(elsewhere).contains("update"));
+
+        const BranchUpdate asked{1, a, {}}, refused{1, a, why};
+        RemotePr p;
+        p.headRefOid = a;
+        QVERIFY(withBranchUpdate(p, asked).updating && withBranchUpdate(p, asked).updateError.isEmpty());
+        QVERIFY(!withBranchUpdate(p, refused).updating && withBranchUpdate(p, refused).updateError == why);
+        p.headRefOid = up;  // its merge is there
+        QVERIFY(!withBranchUpdate(p, asked).updating && withBranchUpdate(p, refused).updateError.isEmpty());
+        QVERIFY(!withBranchUpdate({}, {}).updating);
+        QCOMPARE(nextStep(behind(passed, {{"updating", true}}))["update"].toObject(),
+                 (QJsonObject{{"action", "update_branch"}, {"label", "Updating branch…"}, {"enabled", false}}));
+        const QJsonObject no = behind(passed, {{"update_error", why}});
+        QCOMPARE(nextStep(no).value("update")["problem"].toString(), "Update branch failed: " + why);
+        QVERIFY(integrationText(no).contains("Update branch failed: " + why));
+        for (const char* text : {"gh: merge conflict between base and head (HTTP 422)\n", "\nmerge conflict between base and head\nmore"})
+            QCOMPARE(updateRefusal(text), why);
+        QCOMPARE(updateRefusal({}), QString("gh failed"));
+
+        // With the base merged in, the checks on that head count, and no others.
+        QJsonObject v = behind(passed, {{"head", up}});
+        QVERIFY(!nextStep(v).contains("ci") && !nextStep(v).contains("update"));
+        v["updated_head"] = up;
+        QCOMPARE(nextStep(v)["headline"].toString(), QString("All checks passed · Behind main"));
+        QVERIFY(nextStep(v).contains("update"));
+        v = behind(passed);  // GitHub's answer is still for the head before
+        v["updated_head"] = up;
+        QVERIFY(!nextStep(v).contains("ci") && !nextStep(v).contains("update"));
+    }
+
+    // A PR with only its base merged in has everything accepted; whether it
+    // has only that is the caller's to say.
+    void onlyBaseMergesArePublishedStill() {
+        const Item it = fixedItem();
+        const QString a = it.acceptedCommit, up(40, 'e');
+        IntegrationFacts f;
+        f.defaultBranch = f.onto.onto = "main";
+        f.now = 1'000'000'000'000;
+        f.heads.asked = f.pr.asked = f.heads.ok = f.pr.ok = true;
+        f.heads.at = f.pr.at = f.now;
+        f.heads.heads.insert(it.branch, up);
+        f.pr.url = it.prUrl;
+        f.pr.number = 7;
+        f.pr.state = "OPEN";
+        f.pr.headRefName = it.branch;
+        f.pr.headRefOid = up;
+        f.pr.baseRefName = "main";
+        f.contains = [&](const QString& x, const QString& y) { return std::optional<bool>(x == y || (x == a && y == up)); };
+        auto view = [&] { return integration(*looseUnit(it, {it}, "main"), {it}, f); };
+        QCOMPARE(view()["status"].toString(), QString("diverged"));
+        f.onlyBaseMerges = [](const QString&, const QString&) { return false; };
+        QCOMPARE(view()["status"].toString(), QString("diverged"));
+        QVERIFY(!view().contains("updated_head"));
+        f.onlyBaseMerges = [&](const QString& from, const QString& head) { return from == a && head == up; };
+        const QJsonObject v = view();
+        QCOMPARE(v["status"].toString() + "/" + v["next_action"].toString(), QString("published/none"));
+        QCOMPARE(v["updated_head"].toString(), up);
+        QVERIFY(!v.contains("external_push"));
+        QVERIFY2(v["reason"].toString().endsWith("everything accepted, with main merged in (eeeeeee)"), qPrintable(v["reason"].toString()));
+    }
+
     // What builds on a branch a fix is under way on waits for the fix.
     void fixUnderWayHoldsWhatComesNext() {
         const Item dep = fixedItem();
@@ -2641,6 +2731,10 @@ private slots:
         b.files = QStringList{"a.txt", "src/b.cpp"};
         b.hasChecks = true;
         QString text = fixBrief(b);
+        QVERIFY(text.contains(QLatin1String("which is the accepted work.\n")));
+        b.updatedWith = QStringLiteral("main");
+        QVERIFY(fixBrief(b).contains("at `" + b.commit + "`, which is the accepted work with `main` merged in on GitHub.\n"));
+        b.updatedWith.clear();
         QVERIFY2(text.startsWith("Fix q2222 with me: \"Parse %1 the header\".\n\n"), qPrintable(text));
         for (const QString& says : {QString("at `" + b.commit + "`"), QString("git merge " + b.targetCommit), QString("- `a.txt`\n- `src/b.cpp`\n"),
                                     QString("before you change any code"), QString("don't rebase"), QString("ask me"), QString("Don't push"),
@@ -3846,7 +3940,7 @@ private slots:
                               "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
                               "queue_escalate", "queue_overrule", "queue_proposal_add", "queue_proposal_change",
                               "queue_proposal_discard", "queue_set_lead", "queue_lead_panes",
-                              "queue_start_fix", "queue_rerun_ci", "queue_stack_pr", "queue_item_diff", "queue_evidence_read"})
+                              "queue_start_fix", "queue_rerun_ci", "queue_update_branch", "queue_stack_pr", "queue_item_diff", "queue_evidence_read"})
             QVERIFY(!agentMay(QLatin1String(a)));
     }
 

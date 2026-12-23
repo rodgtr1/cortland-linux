@@ -67,7 +67,7 @@ QJsonArray checksWithReasons(const QString& root, const queue::RemotePr& pr, Int
 
 queue::RemotePr knownPr(const QString& key, IntegrationCache& cache) {
     const QMutexLocker lock(&cache.mutex);
-    return queue::withReruns(cache.prs.value(key), cache.reruns.value(key));
+    return queue::withBranchUpdate(queue::withReruns(cache.prs.value(key), cache.reruns.value(key)), cache.branchUpdates.value(key));
 }
 
 }  // namespace daemonqueue
@@ -96,16 +96,10 @@ RerunDone rerunCi(const QString& root, const QString& sid, IntegrationCache& cac
     const QString key = prKey(root, unit.prUrl);
     integrationLookUp(root, {true, {unit.prUrl}}, cache);
     const queue::RemotePr pr = knownPr(key, cache);
-    queue::RemoteHeads heads;
-    {
-        const QMutexLocker lock(&cache.mutex);
-        heads = cache.heads.value(root);
-    }
     const QString name = QStringLiteral("PR #%1").arg(queue::prNumber(unit.prUrl)), commit = unit.rd.commit;
     if (!pr.ok) return no(QStringLiteral("couldn't ask GitHub about %1: %2").arg(name, pr.error));
     if (!pr.open()) return no(QStringLiteral("%1 is %2, not open").arg(name, pr.state.toLower()));
-    // GitHub may still answer for the commit before the one origin has.
-    if (pr.headRefOid != commit || (heads.ok && heads.heads.value(pr.headRefName, commit) != commit))
+    if (!isCurrent(root, pr, commit, cache))
         return no(QStringLiteral("%1 isn't at the accepted %2").arg(name, shortSha(commit)));
     f.checks = pr.checks;
     QList<ActionsJob> jobs;             // one of each run

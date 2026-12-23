@@ -85,7 +85,7 @@ QString missingAccepted(const QString& root, const QString& branch, const QStrin
 // every other accepted phase and fix of the card is in it. Empty when it
 // holds, else why not and what to do.
 QString pinnedHolds(const QString& root, const QString& branch, const QString& commit, const QString& of,
-                    const QHash<QString, QString>& accepted) {
+                    const QHash<QString, QString>& accepted, const QString& updated) {
     if (commit.isEmpty())
         return QStringLiteral("Nothing was pushed: Cortland has no record of which commit of %1 was accepted (%2 was "
                               "accepted before accepted commits were kept, or its branch couldn't be read then). Retry "
@@ -97,7 +97,7 @@ QString pinnedHolds(const QString& root, const QString& branch, const QString& c
     const QString tip = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
                                    QStringLiteral("refs/heads/%1^{commit}").arg(branch)})
                             .out.trimmed();
-    if (tip != commit) {
+    if (tip != commit && (updated.isEmpty() || tip != updated)) {
         const bool added = !tip.isEmpty() &&
                            git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), commit, tip}).ok;
         if (added) {
@@ -265,7 +265,7 @@ QJsonObject conflictRefusal(const QString& root, const QString& commit, const QS
 QJsonObject updatePr(const QString& root, const QString& branch, const QString& commit, const QString& onto,
                      const QString& url, const QString& head, const QString& published, const Expect& expect,
                      bool preview, const std::function<QString()>& stopped,
-                     const std::function<QJsonObject()>& conflicts, int pushTimeoutMs, QJsonObject out) {
+                     const std::function<QJsonObject()>& conflicts, int pushTimeoutMs, IntegrationCache& cache, QJsonObject out) {
     auto fail = failWith;
     const int number = queue::prNumber(url);
     if (head.isEmpty() || number <= 0)
@@ -333,7 +333,8 @@ QJsonObject updatePr(const QString& root, const QString& branch, const QString& 
                         .arg(head, branch));
     // Pushed to by someone else since Cortland published it: not built on
     // unless the preview showed it and you went ahead. The preview says so.
-    const bool foreign = !published.isEmpty() && remote != published;
+    // Its base merged in on GitHub isn't someone else's work.
+    const bool foreign = !published.isEmpty() && remote != published && !onlyBaseMerges(root, published, remote, onto, cache);
     if (foreign) out[QStringLiteral("published_commit")] = published;
     if (foreign && preview) {
         out[QStringLiteral("foreign_push")] = true;
@@ -1060,6 +1061,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     // Re-run CI on a card (daemonqueue_rerun.cpp).
     if (action == QLatin1String("queue_rerun_ci"))
         return queueRerunCi(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());
+    // Update branch on a card (daemonqueue_update.cpp).
+    if (action == QLatin1String("queue_update_branch"))
+        return queueUpdateBranch(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());
 
     // The landed-work audit (docs/queue.md, "Landed work"): reads only.
     if (action == QLatin1String("queue_audit")) {
@@ -1338,8 +1342,15 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), onto.onto}};
                     if (!fixFrom.isEmpty()) out[QStringLiteral("fix_commits")] = countCommits(root, fixFrom, commit);
                     if (!onto.note.isEmpty()) out[QStringLiteral("note")] = onto.note;
-                    if (!recUrl.isEmpty())
-                        return updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, stopped, conflicts, pushTimeoutMs, out);
+                    if (!recUrl.isEmpty()) {
+                        QJsonObject done = updatePr(root, branch, commit, onto.onto, recUrl, recBranch, recPublished, expect, preview, stopped,
+                                                    conflicts, pushTimeoutMs, *cache, out);
+                        // Without the merges Update branch made, which the fix was built on.
+                        const QString had = done.value(QStringLiteral("remote_head")).toString();
+                        if (!fixFrom.isEmpty() && onlyBaseMerges(root, fixFrom, had, onto.onto, *cache))
+                            done[QStringLiteral("fix_commits")] = countCommits(root, had, commit);
+                        return done;
+                    }
                     out[QStringLiteral("pr_branch")] = branch;
                     out[QStringLiteral("commit")] = commit;
                     // Origin's branch of that name, as origin has it now.

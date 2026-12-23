@@ -73,6 +73,7 @@ SOURCES += \
     daemonqueue_followup.cpp \
     daemonqueue_fix.cpp \
     daemonqueue_rerun.cpp \
+    daemonqueue_update.cpp \
     daemonchecks.cpp \
     daemongate.cpp \
     daemonbaseline.cpp \

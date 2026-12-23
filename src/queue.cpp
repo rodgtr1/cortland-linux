@@ -3632,6 +3632,8 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
             if (!f.pr.headRefOid.isEmpty()) p[QStringLiteral("head")] = f.pr.headRefOid;
             if (!f.pr.mergeable.isEmpty()) p[QStringLiteral("mergeable")] = f.pr.mergeable;
             if (!f.pr.mergeState.isEmpty()) p[QStringLiteral("merge_state")] = f.pr.mergeState;
+            if (f.pr.updating) p[QStringLiteral("updating")] = true;
+            if (!f.pr.updateError.isEmpty()) p[QStringLiteral("update_error")] = f.pr.updateError;
             if (!f.pr.checks.isEmpty())
                 p[QStringLiteral("ci")] = QJsonObject{{QStringLiteral("state"), f.pr.checks}, {QStringLiteral("checks"), f.pr.checkList}};
         }
@@ -3899,9 +3901,11 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
     if (remoteHead.isEmpty())
         return set(QStringLiteral("diverged"), QStringLiteral("origin has no %1 (%2's head branch)").arg(u.prBranch, prName),
                    QStringLiteral("resolve"));
-    // One that already has the fix is what Update PR would push.
+    // One that already has the fix is what Update PR would push. And Update
+    // branch, here or on GitHub, only merged the base in.
+    auto onlyBaseMerges = [&](const QString& from) { return f.onlyBaseMerges && f.onlyBaseMerges(from, remoteHead); };
     const bool external = !u.publishedCommit.isEmpty() && remoteHead != u.publishedCommit &&
-                          !(f.fixCommits > 0 && remoteHead == f.fixTip);
+                          !(f.fixCommits > 0 && remoteHead == f.fixTip) && !onlyBaseMerges(u.publishedCommit);
     if (external) out[QStringLiteral("external_push")] = true;
     if (f.fixCommits > 0) {
         const std::optional<bool> forward = contains(remoteHead, f.fixTip);
@@ -3923,6 +3927,13 @@ QJsonObject integration(const IntegrationUnit& u, const QList<Item>& items, cons
         if (remoteHead == acceptedCommit)
             return set(QStringLiteral("published"), QStringLiteral("%1 has %2, everything accepted").arg(prName, sha7(acceptedCommit)),
                        QStringLiteral("none"));
+        if (onlyBaseMerges(acceptedCommit)) {
+            out[QStringLiteral("updated_head")] = remoteHead;
+            return set(QStringLiteral("published"),
+                       QStringLiteral("%1 has %2, everything accepted, with %3 merged in (%4)")
+                           .arg(prName, sha7(acceptedCommit), f.pr.baseRefName, sha7(remoteHead)),
+                       QStringLiteral("none"));
+        }
         // More than was accepted is on it.
         return set(QStringLiteral("diverged"),
                    QStringLiteral("origin's %1 is at %2, with commits that weren't accepted (pushed from elsewhere; "

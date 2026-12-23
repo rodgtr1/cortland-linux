@@ -81,6 +81,20 @@ RemotePr withReruns(RemotePr pr, const QHash<QString, Rerun>& reruns) {
     return pr;
 }
 
+RemotePr withBranchUpdate(RemotePr pr, const BranchUpdate& update) {
+    if (update.head.isEmpty() || update.head != pr.headRefOid) return pr;
+    pr.updating = update.error.isEmpty();
+    pr.updateError = update.error;
+    return pr;
+}
+
+QString updateRefusal(const QString& output) {
+    static const QRegularExpression before(QStringLiteral("\\Agh:\\s*")), code(QStringLiteral("\\s*\\(HTTP \\d+\\)\\z"));
+    QString line = output.trimmed().section(QLatin1Char('\n'), 0, 0).trimmed();
+    line.remove(before).remove(code);
+    return line.isEmpty() ? QStringLiteral("gh failed") : line;
+}
+
 QString rerunRefusal(const QString& output) {
     static const QRegularExpression before(QStringLiteral("\\A(?:.*cannot be rerun; |failed to rerun:\\s*)")),
         code(QStringLiteral("\\AHTTP \\d+:\\s*")), link(QStringLiteral("\\s*\\(https://\\S+\\)\\z"));

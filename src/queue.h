@@ -1020,6 +1020,10 @@ struct RemotePr : RemoteLook {
     QJsonArray checkList;
     QString mergeable;   // MERGEABLE | CONFLICTING | UNKNOWN
     QString mergeState;  // mergeStateStatus: CLEAN, BLOCKED, BEHIND, …
+    // What came of Update branch at this head (queuererun.h): asked for and
+    // not there yet, or why GitHub refused.
+    bool updating = false;
+    QString updateError;
     // For watching it (docs/queue.md, "While a PR is open"): since when it has
     // had that head, lookups failed in a row, and when the next one is due.
     qint64 headSince = 0;
@@ -1061,6 +1065,9 @@ struct IntegrationFacts {
     // started a fix there (0: none).
     QString fixTip;
     int fixCommits = 0;
+    // Whether commit `head` is `from` with nothing on top but merges of the
+    // PR's base (Update branch, here or on GitHub). False when git can't tell.
+    std::function<bool(const QString& from, const QString& head)> onlyBaseMerges;
 };
 // "1 new commit from your fix".
 QString fixCommitsText(int n);
@@ -1069,7 +1076,7 @@ QString fixHistoryText(int n, const QString& from, const QString& to);
 // `it` with a fix's commits, up to `tip`, accepted on top of its accepted commit.
 void acceptFix(Item& it, const QString& tip);
 // The view: {unit, kind, title, status, reason, next_action, accepted,
-// published, pr, base, target, remote_head, evidence, outstanding, items,
+// published, pr, base, target, remote_head, updated_head?, evidence, outstanding, items,
 // fix?: {tip, commits, text}} (docs/protocol.md, "integration"). status:
 // in_progress, waiting, not_published, fix_commits (a fix you started has
 // commits you haven't accepted), published, outstanding, merged, closed, diverged or

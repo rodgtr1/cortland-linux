@@ -337,6 +337,7 @@ Rectangle {
     // Why a fix couldn't be started, the same: kept while the card offers one.
     property var fixProblems: ({})
     property var rerunProblems: ({})  // why Re-run CI didn't, while the card still offers it
+    property var branchProblems: ({})  // and Update branch
     function withKey(map, key, value) {
         const m = Object.assign({}, map)
         if (value) m[key] = value
@@ -348,23 +349,25 @@ Rectangle {
         prProblems = withKey(prProblems, unit, text)
         if (fixProblems[unit]) fixProblems = withKey(fixProblems, unit, "")
         if (rerunProblems[unit]) rerunProblems = withKey(rerunProblems, unit, "")
+        if (branchProblems[unit]) branchProblems = withKey(branchProblems, unit, "")
     }
     function prPhase(unit) { return (prWork[unit] || {}).phase || "" }
     function prBusy(unit) { return !!prWork[unit] && prPhase(unit) !== "unsure" }
-    // `action`: what its button does. Re-run CI's work is said on its own
-    // button, whichever that is; the other keeps its label.
+    // `action`: what its button does. Re-run CI's and Update branch's work is
+    // said on its own button, whichever that is; the others keep their label.
     function prLabel(unit, label, action) {
         const p = prPhase(unit)
         if (p === "rerunning") return action === "rerun_ci" ? qsTr("Re-running CI\u2026") : label
+        if (p === "branching") return action === "update_branch" ? qsTr("Updating branch\u2026") : label
         return p === "opening" ? qsTr("Opening PR\u2026") : p === "updating" ? qsTr("Updating PR\u2026")
              : p === "unsure" ? qsTr("Check again") : p ? qsTr("Checking\u2026") : label
     }
     // What's beside the button: this panel's failure, else one cortlandd
     // kept as nobody was waiting for it any more.
     function prProblem(unit, next) {
-        const mine = prProblems[unit] || fixProblems[unit] || rerunProblems[unit]
+        const mine = prProblems[unit] || fixProblems[unit] || rerunProblems[unit] || branchProblems[unit]
         if (mine) return mine
-        return prWork[unit] || !next ? "" : [next.problem, (next.also || {}).problem].filter(x => x).join("\n")
+        return prWork[unit] || !next ? "" : [next.problem, (next.also || {}).problem, (next.update || {}).problem].filter(x => x).join("\n")
     }
     // A failure is over once its PR is there, or someone is at it again; and a
     // refused push's once the card itself says it conflicts.
@@ -376,6 +379,7 @@ Rectangle {
                 prProblems = withKey(prProblems, n.id, "")
             if (fixProblems[n.id] && !fixing) fixProblems = withKey(fixProblems, n.id, "")
             if (rerunProblems[n.id] && n.next.action !== "rerun_ci" && !n.next.also) rerunProblems = withKey(rerunProblems, n.id, "")
+            if (branchProblems[n.id] && !n.next.update) branchProblems = withKey(branchProblems, n.id, "")
         }
     }
     // Its PR is there with everything accepted, however that does on GitHub.
@@ -466,6 +470,7 @@ Rectangle {
         else if (next.action === "preview_push") previewPush(stack, next)
         else if (next.action === "start_fix") startFix(stack)
         else if (next.action === "rerun_ci") rerunCi(stack)
+        else if (next.action === "update_branch") updateBranch(stack)
         else if (next.action === "go_to_agent") goToPane(next.pane)
         else if (next.action === "refresh") refreshRemote(stack)
         else if (next.action === "view_pr" && next.view_url) Qt.openUrlExternally(next.view_url)
@@ -523,6 +528,22 @@ Rectangle {
             const text = err || qsTr("That didn't work.")
             setPrWork(unit, "")
             rerunProblems = withKey(rerunProblems, unit, text)
+            say(text, true)
+        })
+    }
+    // Update branch: cortlandd asks GitHub to merge the PR's base into its
+    // branch. The card says it's under way until that merge is there.
+    function updateBranch(unit) {
+        if (prBusy(unit)) return
+        setPrWork(unit, "branching")
+        setPrProblem(unit, "")
+        act("queue_update_branch", unit, {}, (res) => {
+            setPrWork(unit, "")
+            say(qsTr("GitHub is updating the branch."), false)
+        }, (err) => {
+            const text = err || qsTr("That didn't work.")
+            setPrWork(unit, "")
+            branchProblems = withKey(branchProblems, unit, text)
             say(text, true)
         })
     }
@@ -2280,6 +2301,19 @@ Rectangle {
                                               ? view.prLabel(card.n.id, also.label, also.action) : also.label
                                         size: 32
                                         onClicked: view.runNext(card.n.id, also)
+                                    }
+                                    // Whatever comes first, for a PR behind its base.
+                                    QueueButton {
+                                        objectName: "queueStackUpdate:" + card.n.id
+                                        qv: view
+                                        maxWidth: parent.width
+                                        readonly property var update: (card.n.next || {}).update || null
+                                        visible: card.n.role === "stack_ready" && !!update
+                                        enabled: !view.prBusy(card.n.id) && !!update && !!update.enabled
+                                        text: !update ? "" : view.prPhase(card.n.id) === "branching"
+                                              ? view.prLabel(card.n.id, update.label, update.action) : update.label
+                                        size: 32
+                                        onClicked: view.runNext(card.n.id, update)
                                     }
                                     // After a preview: what's on origin, and the push
                                     // that goes only if it's still there.

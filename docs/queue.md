@@ -560,7 +560,11 @@ conflict that merge made shows at once. The card's one line says:
 | `CI failed · app-tests` | Fix with an agent, with Re-run CI beside it; or Go to agent alone while its tab is open |
 | `GitHub couldn't find a Linux runner`, `CI was cancelled · app-tests` | Re-run CI |
 
-Checks count only for the accepted commit; until GitHub has caught up with a
+For a PR GitHub says is behind its base, **Update branch** is beside any of
+these buttons.
+
+Checks count only for the accepted commit, or that with its base merged in by
+Update branch; until GitHub has caught up with a
 push, or with no checks at all, the line is "PR #12 has everything
 accepted". The drawer lists every check, with a link to it. Once the PR is
 merged into the default branch with everything accepted, the card goes by
@@ -589,6 +593,31 @@ result for a while after, so for 5 minutes a job it agreed to re-run counts as
 running, and the PR is asked about as often as with checks running. It's kept
 in memory: after a restart of cortlandd the card goes by GitHub's answer alone.
 
+**Update branch** (`queue_update_branch`) is offered while the PR has
+everything accepted and GitHub says it's behind its base (`BEHIND`, which it
+says only where the base's rules want branches up to date). It's never the
+filled button, and isn't there without `gh`, while the PR is being opened or
+updated, or while a fix's agent is open, whose commits couldn't be pushed over
+that merge. It asks origin and GitHub again, then has GitHub merge the base
+into the PR's branch, as the button on github.com does (`gh api -X PUT
+repos/<owner>/<repo>/pulls/<n>/update-branch`). Nothing is updated when the PR
+isn't open, isn't at the accepted work or isn't behind any more. If GitHub
+refuses, the card keeps why: "Update branch failed: merge conflict between
+base and head". Until the merge is there the button reads "Updating branch…"
+and the PR is asked about as often as with checks running, for 5 minutes at
+most. That's kept in memory, as for Re-run CI.
+
+That merge isn't someone else's push, whoever clicked, here or on github.com:
+the PR still has everything accepted (the view says so with `updated_head`),
+and the checks on it count. It's told by the commits alone. Going down first
+parents from the PR's head to the accepted commit, every commit must have
+exactly two parents, the second one in origin's base branch, and exactly the
+files git's own merge of the two gives (`git merge-tree`). With one file
+changed by hand, a conflict someone settled, a merge of another branch or any
+other commit, the card says the PR changed outside Cortland. It says so too
+when git can't tell; so that it can, cortlandd fetches the PR's branch and its
+base when their commits aren't here (not for a PR from a fork).
+
 **Fix with an agent** (`queue_start_fix`) is for fixing a PR together with
 an agent, on the PR's own branch, with no fix item and no second review. The
 card and the drawer offer it for a conflict (with or without a PR) and for a
@@ -604,6 +633,12 @@ before changing code, to commit on the branch, and not to push. Anyone who
 can make a check print something can write in that log, so the brief says
 it's output to read, not instructions. The panel opens that agent in a new
 tab, titled `Fix · <the card's title>`.
+
+After Update branch the fix starts from the PR's head instead: the local
+branch is fast-forwarded to it first (`git merge --ff-only`), so Update PR can
+push the fix. The brief says the base was merged in on GitHub, those merges
+aren't counted as the fix's commits, and merge readiness doesn't take them for
+new work. While GitHub is still updating the branch, no fix is started.
 
 It's refused, saying why, while any worktree on the branch has uncommitted
 changes, while the PR lacks accepted work (Update PR first), and when
@@ -898,6 +933,7 @@ or merged, accepted or not, with where it is), and **one** next step:
 | `none`, the open PR in conflict | **Fix with an agent** | the PR has everything, and conflicts with its target |
 | `none`, a check failed on GitHub | **Fix with an agent**, then **Re-run CI** | the PR has everything, and a check failed on it ("While a PR is open" above) |
 | `none`, GitHub stopped checks and none failed | **Re-run CI** | the PR has everything, and checks on it were cancelled or never started ("A check GitHub stopped" above) |
+| `none`, the open PR behind its base | the button above, then **Update branch** (after View PR too) | the PR has everything, and GitHub says it's behind ("Update branch" above) |
 | any that offers Fix with an agent, with `fix_pane` | **Go to agent** | that fix's agent is open; once it has commits ready, Open PR or Update PR takes its place |
 | any, with `publishing` | **Opening PR…** / **Updating PR…**, disabled | cortlandd is publishing it now |
 | `wait` | nothing: the reason says what it waits for | a phase or fix (a draft fix too) isn't accepted, its base has no PR yet, or its PR was merged into another branch |

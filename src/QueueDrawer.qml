@@ -836,6 +836,16 @@ Rectangle {
                         onClicked: drawer.v.runNext(integrationCol.unit, also)
                     }
                     QueueButton {
+                        objectName: "queueDrawerUpdate"
+                        qv: drawer.v
+                        readonly property var update: (integrationCol.nx || {}).update || null
+                        visible: !!update
+                        enabled: !drawer.v.prBusy(integrationCol.unit) && !!update && !!update.enabled
+                        text: !update ? "" : drawer.v.prPhase(integrationCol.unit) === "branching"
+                              ? drawer.v.prLabel(integrationCol.unit, update.label, update.action) : update.label
+                        onClicked: drawer.v.runNext(integrationCol.unit, update)
+                    }
+                    QueueButton {
                         objectName: "queueDrawerPushAnyway"
                         qv: drawer.v
                         visible: !!drawer.v.confirmPush && drawer.v.confirmPush.stack === integrationCol.unit
