@@ -647,6 +647,9 @@ private:
             qint64 nextMs = 0;  // when the next round is due (0: no PR is open)
         };
         PrWatch prWatch;
+        // Each unit's integration status, as queue_list or queue_show last
+        // read it (queueViewsRead).
+        QHash<QString, QString> viewStatus;
         // Fixes being started, by unit; and the branches with one started,
         // each as last looked at (queueWatchFixes).
         QSet<QString> fixStarting;
@@ -711,6 +714,9 @@ private:
     // `needs`: an item that just came to need you ({id, title, kind, reason,
     // pane}), for the window's desktop notification.
     void queueChanged(const QString& root, const QJsonArray& renamed = {}, const QJsonObject& needs = {});
+    // Integration views were read: queueChanged when git now finds a unit
+    // merged that was last read as something else.
+    void queueViewsRead(const QString& root, const QJsonArray& views);
     // The integration view's lookups (daemonqueue_integration.cpp): what
     // origin and GitHub said, kept for every repository; and a lookup of
     // what's due, in the background, a few at a time, queueChanged once it

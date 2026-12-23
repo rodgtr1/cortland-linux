@@ -9305,6 +9305,70 @@ private slots:
         }
     }
 
+    // An accepted loose item with no PR, merged where git sees it: the
+    // queue_list that finds it brings one queue event, so panels nobody re-reads
+    // drop its card. Reading it again sends nothing more. Also in a reftable
+    // repository, whose refs the folder watcher doesn't see.
+    void queueCardGitFindsMergedSendsOneEvent() {
+        for (const bool reftable : {false, true}) {
+            qInfo("refs kept as %s", reftable ? "a reftable" : "files");
+            QueueTabRig q;
+            wire(q.rig);
+            QVERIFY(q.ready(""));
+            auto git = [&](const QStringList& args) { return QString::fromUtf8(q.rig.git(args)).trimmed(); };
+            const QString origin = q.rig.dir.filePath("origin.git");
+            QCOMPARE(QProcess::execute("git", {"init", "-q", "--bare", origin}), 0);
+            if (reftable) {
+                git({"refs", "migrate", "--ref-format=reftable"});
+                if (git({"rev-parse", "--show-ref-format"}) != "reftable") QSKIP("this git can't migrate to reftable");
+            }
+            git({"remote", "add", "origin", origin});
+            git({"push", "-q", "origin", "main"});
+            git({"fetch", "-q", "origin"});
+            const QString commit = git({"commit-tree", "main^{tree}", "-p", "main", "-m", "greeting"});
+            QVERIFY(!commit.isEmpty());
+            git({"branch", "queue/qgree-x", commit});
+            queue::Item it;
+            it.id = "qgree";
+            it.title = "Greeting";
+            it.state = queue::State::Done;
+            it.branch = "queue/qgree-x";
+            it.base = "main";
+            it.acceptedBy = "you";
+            it.acceptedCommit = commit;
+            QVERIFY(queue::saveItem(q.qdir, it));
+
+            EventsFollower events;
+            QVERIFY(events.follow(q.rig.ctrl, {{"action", "events"}, {"type", "queue"}, {"backlog", false}}));
+            auto count = [&] { return events.ofType("queue").size(); };
+            auto status = [&] {
+                const QJsonObject r = q.rig.ipc({{"action", "queue_list"}, {"cwd", q.root}});
+                for (const QJsonValue& v : r["result"]["integration"].toArray())
+                    if (v["unit"].toString() == "qgree") return v["status"].toString();
+                return QString();
+            };
+
+            const QString before = status();
+            QVERIFY(!before.isEmpty());
+            QVERIFY(before != "merged");
+            // The first reading looks origin up in the background, which sends its own.
+            qsizetype seen = -1;
+            for (int i = 0; i < 20 && seen != count(); ++i) {
+                seen = count();
+                QTest::qWait(1000);
+            }
+            QCOMPARE(count(), seen);
+
+            git({"push", "-q", "origin", commit + ":refs/heads/main"});
+            git({"fetch", "-q", "origin"});
+            QCOMPARE(status(), QString("merged"));
+            QTRY_COMPARE_WITH_TIMEOUT(count(), seen + 1, 5000);
+            QCOMPARE(status(), QString("merged"));
+            QTest::qWait(1000);
+            QCOMPARE(count(), seen + 1);
+        }
+    }
+
     void queueRetentionPrunesFinishedRuns() {
         for (const bool off : {false, true}) {
             QueueTabRig q;
