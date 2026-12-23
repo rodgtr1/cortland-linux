@@ -22,7 +22,9 @@
 #include <QTimer>
 #include <algorithm>
 #include <csignal>
+#include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace verify {
@@ -1280,7 +1282,41 @@ private:
     QByteArray m_lockBuffer;
 };
 
+namespace {
+// A checkout's lock between processes: checks hold it alone, proof commands
+// share it. Let go with its holder.
+class RunLock {
+public:
+    RunLock() = default;
+    ~RunLock() {
+        if (m_fd >= 0) ::close(m_fd);
+    }
+    Q_DISABLE_COPY_MOVE(RunLock)
+    // False only while another holds it: with no lock file to be had, the
+    // run goes on without one.
+    bool take(const QString& path, bool shared = false) {
+        if (m_fd >= 0) return true;
+        QDir().mkpath(QFileInfo(path).path());
+        const int fd = ::open(QFile::encodeName(path).constData(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) return true;
+        if (::flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
+            const bool busy = errno == EWOULDBLOCK;
+            ::close(fd);
+            return !busy;
+        }
+        m_fd = fd;
+        return true;
+    }
+
+private:
+    int m_fd = -1;
+};
+constexpr int kRunLockPollMs = 200;
+}  // namespace
+
 struct VerifyModel::Run {
+    RunLock lock;                // let go last, once its job is gone
+    bool locked = false;         // queued: other checks have the checkout
     quint64 id = 0;
     QList<Command> commands;
     bool reuse = false;          // may take the last pass's results
@@ -1326,6 +1362,8 @@ struct VerifyModel::ProofRun {
     ProofDone done;
     ProofWaiting waiting;
     bool held = false;  // waiting for the checkout's checks
+    RunLock lock;
+    bool locked = false;  // waiting for another process's checks there
     std::unique_ptr<Job> job;
 };
 
@@ -1430,6 +1468,7 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
             r.settings = merge(global, file.settings, file.table);
         }
     }
+    r.settings.paneAutoSend = r.settings.autoSend;
     if (m_env.headless) r.settings.autoSend = r.settings.headlessAutoSend;
     if (status.isEmpty()) status = r.settings.commands.isEmpty() ? "off" : r.checks.isEmpty() ? "idle" : "done";
     r.status = status;
@@ -1526,6 +1565,9 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
             {QStringLiteral("asked"), m_askQueue.contains(r.root)},
             {QStringLiteral("trigger"), trigger},
             {QStringLiteral("reused"), r.reused},
+            // A worker here is checked by cortlandd: these are only what the
+            // person ran.
+            {QStringLiteral("elsewhere"), elsewhere(r.root)},
             {QStringLiteral("evidence"), toVariant(r.evidence)}};
 }
 
@@ -1620,6 +1662,13 @@ void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
     }
     m_held.remove(paneId);
     checkTurn(paneId, root, true);
+}
+
+void VerifyModel::turnFinishedElsewhere(const QString& rootIn) {
+    Root* r = m_roots.value(QDir::cleanPath(rootIn));
+    if (rootIn.isEmpty() || !r) return;
+    ++r->changeSeq;
+    bump();
 }
 
 void VerifyModel::releaseHeld(const QString& paneId) {
@@ -1746,7 +1795,8 @@ void VerifyModel::allowOnce(const QString& root, const QString& hash) {
     r->dismissedHash.clear();
     load(r->root);
     // The turn that asked is still waiting for its checks.
-    if (r->status == "idle" || r->status == "done") start(*r, r->pane, r->changeSeq > 0 ? Trigger::Turn : Trigger::Manual);
+    if (r->status == "idle" || r->status == "done")
+        start(*r, r->pane, r->changeSeq > 0 && !elsewhere(r->root) ? Trigger::Turn : Trigger::Manual);
     bump();
 }
 
@@ -1775,7 +1825,8 @@ void VerifyModel::allowAlways(const QString& root, const QString& hash) {
     }
     r->dismissedHash.clear();
     load(r->root);
-    if (r->status == "idle" || r->status == "done") start(*r, r->pane, r->changeSeq > 0 ? Trigger::Turn : Trigger::Manual);
+    if (r->status == "idle" || r->status == "done")
+        start(*r, r->pane, r->changeSeq > 0 && !elsewhere(r->root) ? Trigger::Turn : Trigger::Manual);
     bump();
 }
 
@@ -1864,16 +1915,48 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     // isn't fingerprinted: git out here would read a config it can write.
     run->reuse = trigger != Trigger::Manual;
     run->canFingerprint = bool(m_env.fingerprint) && run->launch.sandboxArgs.isEmpty();
-    run->fingerprinting = run->canFingerprint;
     const quint64 id = run->id;
-    const bool fingerprinting = run->fingerprinting;
     r.run = std::move(run);
     r.evidence = r.run->evidence;
     r.status = "running";
-    const QString root = r.root;
-    if (!fingerprinting) {
+    beginRun(r.root, id);
+    return true;
+}
+
+QString VerifyModel::lockNote() {
+    return tr("Other checks are running in this checkout. These start when they finish.");
+}
+
+QString VerifyModel::runLockPath(const QString& root) const {
+    const QString canonical = QFileInfo(root).canonicalFilePath();
+    const QByteArray key = QCryptographicHash::hash((canonical.isEmpty() ? root : canonical).toUtf8(), QCryptographicHash::Sha256);
+    // Beside the saved answers, where no sandboxed agent can hold it.
+    return QFileInfo(m_trust->path()).dir().filePath(QStringLiteral("check-locks/") + QString::fromLatin1(key.toHex().left(32)));
+}
+
+void VerifyModel::beginRun(const QString& root, quint64 id) {
+    Root* found = m_roots.value(root);
+    if (!found || !found->run || found->run->id != id) return;  // stopped, or another run since
+    Root& r = *found;
+    Run* run = r.run.get();
+    const bool waited = run->locked;
+    run->locked = !run->lock.take(runLockPath(root));
+    if (run->locked) {
+        if (!waited) {
+            r.note = lockNote();
+            bump();
+        }
+        QTimer::singleShot(kRunLockPollMs, this, [this, root, id] { beginRun(root, id); });
+        return;
+    }
+    if (waited) {
+        if (r.note == lockNote()) r.note.clear();
+        bump();
+    }
+    run->fingerprinting = run->canFingerprint;
+    if (!run->fingerprinting) {
         QTimer::singleShot(0, this, [this, root] { startNext(root); });
-        return true;
+        return;
     }
     auto* watcher = new QFutureWatcher<Identity>(this);
     connect(watcher, &QFutureWatcher<Identity>::finished, this, [this, watcher, root, id] {
@@ -1884,7 +1967,6 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     watcher->setFuture(QtConcurrent::run([fingerprint = m_env.fingerprint, root] {
         return Identity{fingerprint(root), headRevision(root), {}};
     }));
-    return true;
 }
 
 void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QString& tree, const QString& revision) {
@@ -1953,6 +2035,7 @@ void VerifyModel::finishRun(Root& r) {
 void VerifyModel::cancel(Root& r) {
     if (!r.run) return;
     r.run.reset();
+    if (r.note == lockNote()) r.note.clear();
     startAfterNarrow(r);
     checksEnded(r.root);
     for (CheckResult& c : r.checks) {
@@ -1969,7 +2052,7 @@ void VerifyModel::startNext(const QString& root) {
     Root* r = m_roots.value(root);
     if (!r || !r->run) return;
     Run* run = r->run.get();
-    if (run->job || run->fingerprinting || run->closing) return;  // already started (a duplicate singleShot), or not yet
+    if (run->job || run->locked || run->fingerprinting || run->closing) return;  // already started (a duplicate singleShot), or not yet
     // A proof run is going here: they'd share the build output. It starts
     // these when it ends (proofRunEnded).
     if (run->index < 0 && proofRunGoing(root)) return;
@@ -2463,7 +2546,7 @@ void VerifyModel::runProofCommands(const QString& paneId, const QString& root, c
 
 bool VerifyModel::proofWaiting(const QString& paneId) const {
     const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
-    return run && run->held;
+    return run && (run->held || run->locked);
 }
 
 bool VerifyModel::checksRunning(const QString& root) const {
@@ -2473,7 +2556,7 @@ bool VerifyModel::checksRunning(const QString& root) const {
 
 bool VerifyModel::proofRunGoing(const QString& root) const {
     for (const std::shared_ptr<ProofRun>& run : m_proofRuns)
-        if (run->root == root && !run->held) return true;
+        if (run->root == root && !run->held && !run->locked) return true;
     return false;
 }
 
@@ -2508,6 +2591,19 @@ void VerifyModel::startProofCommand(const QString& paneId) {
         proofRunEnded(run->root);
         if (run->done) run->done(run->results);
         return;
+    }
+    if (index == 0) {
+        const bool waited = run->locked;
+        run->locked = !run->lock.take(runLockPath(run->root), true);
+        if (run->locked) {
+            // Not from within runProofCommands: its caller stores the proof first.
+            if (!waited && run->waiting) QTimer::singleShot(0, this, [cb = run->waiting] { cb(true); });
+            QTimer::singleShot(kRunLockPollMs, this, [this, paneId, again = std::weak_ptr<ProofRun>(run)] {
+                if (const auto run = again.lock(); run && m_proofRuns.value(paneId) == run) startProofCommand(paneId);
+            });
+            return;
+        }
+        if (waited && run->waiting) run->waiting(false);
     }
     run->job = std::make_unique<Job>();
     run->job->headCap = proof::kMaxCommandOutput / 2;
@@ -2896,7 +2992,9 @@ QString VerifyModel::staleNote() {
 }
 
 void VerifyModel::autoSend(Root& r) {
-    if (!r.settings.autoSend) return;
+    Settings settings = r.settings;
+    if (m_env.inTab && m_env.inTab(r.pane)) settings.autoSend = settings.paneAutoSend;
+    if (!settings.autoSend) return;
     // The files changed while they ran: they're about neither version.
     if (r.evidence.inputsChanged) {
         r.note = tr("The files changed while the checks ran, so their results are stale; nothing was sent to the "
@@ -2921,7 +3019,7 @@ void VerifyModel::autoSend(Root& r) {
         return;
     }
     const int rounds = m_autoRounds.value(r.pane);
-    if (shouldAutoSend(r.settings, rounds)) {
+    if (shouldAutoSend(settings, rounds)) {
         m_autoRounds[r.pane] = rounds + 1;
         m_paneResults[r.pane].sent = !deliver(r, true).isEmpty();
     } else {

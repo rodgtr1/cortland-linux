@@ -1,5 +1,5 @@
-// Checks for sessions with no pane: what a window does for its panes
-// (src/main.cpp), here for the workers no window has. docs/cortlandd.md,
+// Checks for sessions with no pane, and for queue workers wherever they are:
+// what a window does for its other panes (src/main.cpp). docs/cortlandd.md,
 // "Checks for Headless Workers".
 
 #include "daemonserver.h"
@@ -68,6 +68,10 @@ void DaemonServer::initChecks() {
         const auto tree = turns::SnapshotService().writeWorkingTree(root);
         return tree.ok() ? *tree : QString();
     };
+    env.inTab = [this](const QString& paneId) {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s && !s->paneless;
+    };
     m_verify->setEnvironment(env);
 
     connect(m_turns, &TurnCoordinator::turnFinishedWithChanges, this,
@@ -83,20 +87,52 @@ void DaemonServer::initChecks() {
 }
 
 bool DaemonServer::ownsChecks(const DaemonSession* s) const {
-    if (!m_verify || !s || !s->paneless || s->exited) return false;
+    if (!m_verify || !s || s->exited || s->checksOver) return false;
+    if (!s->paneless && !isQueueWorker(s)) return false;
     for (const PtyAttachment& a : s->attachments) {
         // A window from before this shows the session and checks it itself.
-        if (const WindowAttachment* w = findWindowByTokenConst(a.windowToken); w && !w->headlessChecks) return false;
+        const WindowAttachment* w = findWindowByTokenConst(a.windowToken);
+        if (w && (!w->headlessChecks || (!s->paneless && !w->queueChecks))) return false;
     }
     return true;
+}
+
+bool DaemonServer::isQueueWorker(const DaemonSession* s) const {
+    const taskboard::Task* t = s ? taskOfWorkerConst(s->paneId()) : nullptr;
+    return t && !t->queueItem.isEmpty();
+}
+
+void DaemonServer::takeUpTurns() {
+    for (DaemonSession* s : orderedSessions()) {
+        if (s->turnsHere || !s->agent || !ownsChecks(s)) continue;
+        const auto state = s->agent->state();
+        const bool underWay = state == AgentStateDetector::Working || state == AgentStateDetector::Ready;
+        // A turn under way whose start nobody told us counts from now.
+        if (underWay && !m_aloneTurns.contains(s->paneId()) &&
+            !m_windowTurns.value(s->paneId()).contains(QStringLiteral("startedAtMs"))) {
+            m_windowTurns.remove(s->paneId());
+            feedTurn(s);
+        } else {
+            takeUpTurn(s);
+        }
+    }
+}
+
+void DaemonServer::takeUpTurn(DaemonSession* s) {
+    s->turnsHere = true;
+    const QJsonObject turn = m_windowTurns.take(s->paneId());
+    if (m_aloneTurns.remove(s->paneId())) return;  // m_turns has it
+    if (!turn.isEmpty()) m_turns->restorePane(s->paneId(), turn);
 }
 
 void DaemonServer::feedTurn(DaemonSession* s) {
     if (!s || !s->agent || s->exited) return;
     const QString pane = s->paneId();
     const auto state = turns::AgentState(int(s->agent->state()));
-    const bool alone = scansAlone(s);
-    if (!ownsChecks(s) && !alone) {
+    const bool owned = ownsChecks(s);
+    const bool alone = !owned && scansAlone(s);
+    if (owned && !s->turnsHere) takeUpTurn(s);
+    if (!owned && !alone) {
         if (s->paneless || pane.isEmpty()) return;
         // A window follows it. Keep up, in case the window goes.
         if (state == turns::AgentState::Done || state == turns::AgentState::Idle) m_windowTurns.remove(pane);
@@ -125,9 +161,20 @@ void DaemonServer::dropChecks(DaemonSession* s, bool ended) {
     const QString shown = m_checks.value(pane).value(QStringLiteral("state")).toString();
     m_turns->paneClosed(pane);
     m_aloneTurns.remove(pane);
-    if (ended) s->paneless = false;  // not ours any more: updateChecks leaves its last result
-    if (!ended) m_checks.remove(pane);
-    else if (due || shown == QLatin1String("running")) {
+    s->turnsHere = false;
+    if (ended) {
+        // Not ours any more: updateChecks leaves its last result.
+        s->paneless = false;
+        s->checksOver = true;
+    }
+    if (!ended) {
+        // A queue worker in a tab: the other windows' rows say nothing old.
+        if (m_checks.remove(pane) && isQueueWorker(s))
+            pushStateEvent({{QStringLiteral("kind"), QStringLiteral("headless_checks")},
+                            {QStringLiteral("sessionId"), s->id},
+                            {QStringLiteral("paneId"), pane},
+                            {QStringLiteral("checks"), QJsonObject()}});
+    } else if (due || shown == QLatin1String("running")) {
         // Nobody is left to fix anything; the row and the log say it stopped.
         const QJsonObject stopped{{QStringLiteral("state"), QStringLiteral("stopped")}};
         m_checks.insert(pane, stopped);
@@ -277,8 +324,12 @@ void DaemonServer::restoreChecks(const QJsonObject& saved) {
         if (!ownsChecks(s)) continue;
         const QJsonObject turn = o.value(QStringLiteral("turn")).toObject();
         // From a daemon without this: a turn under way counts from now.
-        if (turn.isEmpty()) feedTurn(s);
-        else m_turns->restorePane(pane, turn);
+        if (turn.isEmpty()) {
+            takeUpTurns();
+        } else {
+            s->turnsHere = true;
+            m_turns->restorePane(pane, turn);
+        }
     }
     for (auto it = saved.begin(); it != saved.end(); ++it) {
         if (ownsChecks(findSessionByPaneId(it.key())))

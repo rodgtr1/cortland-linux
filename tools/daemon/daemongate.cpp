@@ -228,6 +228,14 @@ void DaemonServer::gateLaunch(quint64 id, const GateCall& call, qint64 waitedMs)
         auto* conn = new IpcConnection(done, this);
         return runChecksFor(conn, s, true);
     }
+    // The window they run in went before it answered, and they're ours now (a
+    // queue worker's): run here, under the same permit.
+    auto orHere = [this, id, call, waitedMs, done](const QJsonObject& resp) {
+        if (!resp.value(QStringLiteral("ok")).toBool() && !m_shuttingDown && (!call.alive || call.alive()) &&
+            ownsChecks(findSessionByPaneId(call.pane)))
+            return gateLaunch(id, call, waitedMs);
+        done(resp);
+    };
     DaemonClient* win = windowForSession(s, false);
     if (!win) win = activeWindowClient(false);
     // A queue item's, with no window to start them in: not_started tells it
@@ -241,7 +249,7 @@ void DaemonServer::gateLaunch(quint64 id, const GateCall& call, qint64 waitedMs)
                     {{QStringLiteral("action"), QStringLiteral("verify_run")},
                      {QStringLiteral("pane_id"), call.pane},
                      {QStringLiteral("wait"), true}},
-                    QString(), done, win);
+                    QString(), orHere, win);
 }
 
 void DaemonServer::gateCallEnded(quint64 id) {

@@ -13832,6 +13832,77 @@ private slots:
 
     }
 
+    // A queue worker in a tab here: cortlandd checks it, the row says how that
+    // went, and the window only asks about its verify.toml. Another task's
+    // worker is this window's.
+    void tabRowsCarryAQueueWorkersChecks() {
+        Automation automation;
+        TerminalView queued, plain;
+        queued.setPaneId("tab-queued");
+        plain.setPaneId("tab-plain");
+        automation.registerPane(&queued);
+        automation.registerPane(&plain);
+        auto task = [](const QString& id, const QString& pane, const QString& item) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = "t";
+            t.leadPane = item.isEmpty() ? "lead" : "queue:/tmp/repo";
+            t.queueItem = item;
+            t.workers << taskboard::Worker{id + ".1", pane, "impl", "p", {}, "claude", "reported"};
+            return taskboard::toJson(t);
+        };
+        const QJsonArray tasks{task("tqqqq", "tab-queued", "qaaaa"), task("tpppp", "tab-plain", {})};
+        const QJsonObject session{{"paneId", "tab-queued"}, {"state", "done"},
+                                  {"checks", QJsonObject{{"state", "passed"}, {"tries", 1}, {"root", "/tmp/repo"}}}};
+        const QJsonObject snapshot{{"sessions", QJsonObject{{"s1", session}}}, {"tasks", tasks}, {"parentOf", QJsonObject{}}};
+        automation.applyDaemonSnapshot(snapshot);
+        // An older cortlandd leaves them all to the window.
+        automation.setDaemonRunsChecks([] { return true; });
+        QVERIFY(!automation.checksElsewhere("tab-queued"));
+        automation.setDaemonRunsQueueChecks([] { return true; });
+        QVERIFY(automation.checksElsewhere("tab-queued"));
+        QVERIFY(!automation.checksElsewhere("tab-plain"));
+        QVERIFY(!automation.checksElsewhere("nowhere"));
+
+        auto text = [&](const QString& pane) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId") == pane) return v.toMap().value("checksText").toString();
+            return QStringLiteral("no row");
+        };
+        queued.agent()->restoreState(AgentStateDetector::Done, QDateTime::currentDateTimeUtc(), true);
+        plain.agent()->restoreState(AgentStateDetector::Done, QDateTime::currentDateTimeUtc(), true);
+        QCOMPARE(text("tab-queued"), QStringLiteral("checks passed"));
+        QCOMPARE(text("tab-plain"), QString());
+
+        QSignalSpy asked(&automation, &Automation::checksNeedAnswer);
+        auto tell = [&](const QString& pane, const QJsonObject& checks) {
+            automation.applyDaemonStateEvent({{"kind", "headless_checks"}, {"sessionId", "s"}, {"paneId", pane}, {"checks", checks}});
+        };
+        tell("tab-queued", {{"state", "running"}, {"root", "/tmp/repo"}});
+        QCOMPARE(text("tab-queued"), QStringLiteral("checks running"));
+        QCOMPARE(asked.count(), 0);
+        tell("tab-queued", {{"state", "approval"}, {"root", "/tmp/repo"}});
+        tell("tab-queued", {{"state", "approval"}, {"root", "/tmp/repo"}});
+        QCOMPARE(text("tab-queued"), QStringLiteral("checks need approval"));
+        QCOMPARE(asked.count(), 1);
+        QCOMPARE(asked.first().first().toString(), QStringLiteral("/tmp/repo"));
+        // Not now: nothing asks again until the worker's next turn has ended.
+        tell("tab-queued", {});
+        tell("tab-queued", {{"state", "approval"}, {"root", "/tmp/repo"}});
+        automation.askAboutChecks("tab-queued");
+        QCOMPARE(asked.count(), 1);
+        queued.agent()->restoreState(AgentStateDetector::Working, QDateTime::currentDateTimeUtc(), true);
+        queued.agent()->restoreState(AgentStateDetector::Done, QDateTime::currentDateTimeUtc(), true);
+        QCOMPARE(asked.count(), 1);
+        automation.askAboutChecks("tab-queued");
+        QCOMPARE(asked.count(), 2);
+        // A pane this window doesn't have: another window's to ask.
+        tell("elsewhere", {{"state", "approval"}, {"root", "/tmp/repo"}});
+        QCOMPARE(asked.count(), 2);
+        tell("tab-queued", {});
+        QCOMPARE(text("tab-queued"), QString());
+    }
+
     // What cortlandd says about a pane before it has attached waits until it
     // has: the turn under way, then the agent's later states, and the checks of
     // a headless session kept as a tab.

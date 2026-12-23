@@ -79,6 +79,10 @@ public:
     // rejected (sends multiAttach: true on WindowAttach and every reconnect).
     void setMultiAttach(bool on) { m_multiAttach = on; }
     bool multiAttach() const { return m_multiAttach; }
+    // Attaches from now on as a window from before cortlandd ran any checks,
+    // which checks every pane it shows (docs/cortlandd.md, "Checks for
+    // Headless Workers").
+    static void setChecksAllForTesting(bool on);
     QString hostApprovalMode() const { return m_hostApprovalMode; }
     bool attachedAlongside() const { return m_multiAttach && m_attached && hasCapability(QStringLiteral("multi_window")); }
     QJsonObject attachedWindow() const { return m_attachedWindow; }

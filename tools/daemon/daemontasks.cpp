@@ -1814,6 +1814,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
                     w->paneId = newPaneId;
                     w->status = QStringLiteral("working");
                     saveTask(*t);
+                    takeUpTurns();  // a queue worker's checks are ours from here
                     paneObj[QStringLiteral("worker")] = w->id;
                     paneObj[QStringLiteral("task")] = t->id;
                     res[QStringLiteral("pane")] = paneObj;

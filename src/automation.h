@@ -177,6 +177,8 @@ public:
     // Whether the attached cortlandd runs headless sessions' checks (an older
     // one doesn't: the window then does for the one in the agent view).
     void setDaemonRunsChecks(std::function<bool()> answer) { m_daemonRunsChecks = std::move(answer); }
+    // And whether it runs queue workers', in a tab or not.
+    void setDaemonRunsQueueChecks(std::function<bool()> answer) { m_daemonRunsQueueChecks = std::move(answer); }
     // The risky change alarm's warnings for a row (RiskCenter::summary).
     void setRiskSummary(std::function<QVariantMap(const QString& paneId)> summary) { m_riskSummary = std::move(summary); }
     // The files a pane's last turn changed, repository-relative (the
@@ -196,10 +198,13 @@ public:
     // A headless session's id in cortlandd, or empty.
     QString headlessSession(const QString& paneId) const { return m_headless.value(paneId).sessionId; }
     // cortlandd, not this window, snapshots and checks this pane's turns: a
-    // headless session shown in the agent view.
-    bool checksElsewhere(const QString& paneId) const {
-        return m_headless.contains(paneId) && m_daemonRunsChecks && m_daemonRunsChecks();
-    }
+    // headless session shown in the agent view, or a queue task's worker.
+    bool checksElsewhere(const QString& paneId) const;
+    // Emits checksNeedAnswer if that's what the pane's checks wait for, once
+    // for each of its turns.
+    void askAboutChecks(const QString& paneId);
+    // Whether a pane here, checked elsewhere, works in the checkout `root`.
+    bool checksElsewhereIn(const QString& root) const;
     // Whether cortlandd snapshotted the turn that began at `startedAt`: the
     // pane is checked elsewhere, or was when that turn began (Keep as tab).
     bool turnBeganElsewhere(const QString& paneId, const QDateTime& startedAt) const;
@@ -283,6 +288,9 @@ signals:
     // VerifyModel::savePane gives them, are this window's now that the pane
     // has attached.
     void checksReleased(const QString& paneId, const QVariantMap& checks);
+    // cortlandd can't run the checks of a queue worker in a tab here until
+    // the verify.toml in `root` is allowed.
+    void checksNeedAnswer(const QString& root);
     // A headless session became a pane here with a turn under way: what that
     // turn is scanned against (TurnCoordinator::saveBaseline).
     void turnReleased(const QString& paneId, const QJsonObject& baseline);
@@ -515,6 +523,10 @@ private:
     // Headless sessions opened in a pane here, and when.
     QHash<QString, QDateTime> m_fromHeadless;
     std::function<bool()> m_daemonRunsChecks;
+    std::function<bool()> m_daemonRunsQueueChecks;
+    // cortlandd's checks of queue workers in a tab here, as Headless::checks.
+    QHash<QString, QVariantMap> m_tabChecks;
+    QSet<QString> m_askedChecks;  // checksNeedAnswer was emitted for their last turn
     std::function<QVariantMap(const QString&)> m_riskSummary;
     std::function<QStringList(const QString&)> m_turnFiles;
     // The last proof each pane that isn't a task's worker sent (proof::toJson).

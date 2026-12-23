@@ -691,7 +691,11 @@ struct QueueTabRig {
     std::unique_ptr<QueueWindow> window;
     QString root, qdir;
     QByteArray worker = "sh";  // [queue] worker
+    // The window is one from before cortlandd ran queue workers' checks, which
+    // runs them itself: QueueWindow answers verify_run. False: today's window.
+    bool olderWindow = true;
     bool ready(const QByteArray& config) {
+        DaemonControlClient::setChecksAllForTesting(olderWindow);
         rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"" + worker + "\"\n" + config);
         if (!rig.listen()) return false;
         if (!win.attach(rig.sock, rig.ctrl, false, 3000)) return false;
@@ -701,6 +705,7 @@ struct QueueTabRig {
         return QDir().mkpath(qdir);
     }
     ~QueueTabRig() {
+        DaemonControlClient::setChecksAllForTesting(false);
         DaemonPty::killAllSessions(rig.sock);
         win.detach();
     }
@@ -12175,26 +12180,175 @@ private slots:
         QCOMPARE(r.item(id)->state, queue::State::Review);
     }
 
-    // ---- Checks with no window to run them (docs/queue.md, "Heavy checks") ----
+    // ---- A queue worker's checks are cortlandd's, in a tab or not ----
 
-    // You closed the window and kept its sessions; the worker reports. Its
-    // checks wait, in no slot and not failed, and start by themselves once a
-    // window is back and has the worker's pane again, not before.
-    void queueChecksWaitForAWindow() {
+    // The queue's check: passes once work.txt is there; waits while `slow` is.
+    static QByteArray queueCheckConfig(HeadlessChecksRig& rig) {
+        rig.write(QStringLiteral("qcheck.sh"), "d=$(dirname \"$0\")\necho run >> \"$d/runs\"\n"
+                                               "while [ -e \"$d/slow\" ]; do sleep 0.05; done\ntest -e work.txt\n");
+        return "review = \"off\"\n[verify]\ncommands = [\"sh " + rig.dir.filePath(QStringLiteral("qcheck.sh")).toUtf8() + "\"]\n";
+    }
+
+    // With its window open, closed before the worker reports, or closed while
+    // the checks run: one run, here, and the item moves on.
+    void queueChecksRunWithoutTheWindow_data() {
+        QTest::addColumn<QString>("closes");
+        QTest::newRow("window open") << QString();
+        QTest::newRow("closed before the report") << QStringLiteral("before");
+        QTest::newRow("closed mid-run") << QStringLiteral("during");
+    }
+    void queueChecksRunWithoutTheWindow() {
+        QFETCH(QString, closes);
         ReviewRig r;
         if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
         wire(r.q.rig);
-        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.olderWindow = false;
+        QVERIFY(r.ready(queueCheckConfig(r.q.rig)));
         r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
-        const QString id = QStringLiteral("qnwin");
+        r.q.rig.write(QStringLiteral("slow"), "");
+        const QString id = QStringLiteral("qtabd");
         r.add(id);
         QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
         QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && r.q.window->ptys.size() == 1, 30000);
-        const QString session = r.q.window->ptys.front()->sessionId();
+        auto closeWindow = [&] {
+            r.q.win.detach();
+            r.q.window->byPane.clear();
+            r.q.window->ptys.clear();
+        };
+        if (closes == QLatin1String("before")) closeWindow();
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.rig.runs(), 1, 30000);
+        QCOMPARE(r.item(id)->state, queue::State::Checking);
+        if (closes == QLatin1String("during")) {
+            closeWindow();
+            QTest::qWait(1000);
+            QCOMPARE(r.item(id)->state, queue::State::Checking);  // neither stopped nor started again
+            QCOMPARE(r.q.rig.runs(), 1);
+        }
+        r.q.rig.remove(QStringLiteral("slow"));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 20000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QCOMPARE(r.item(id)->autoRounds, 0);
+        QTest::qWait(1000);
+        QCOMPARE(r.q.rig.runs(), 1);
+        QCOMPARE(r.checksRun(), 0);
+        QVERIFY(!r.show(id).contains(QStringLiteral("waits_for_window")));
+        QVERIFY(!r.taskFile(id).contains(QStringLiteral("no Cortland window is open")));
+    }
+
+    // No window, and the check fails: the worker hears of it once, from the
+    // queue's own round (auto_send is off), fixes it, and the item moves on.
+    void queueSendsAFailureBackWithNoWindow() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready(queueCheckConfig(r.q.rig)));
+        r.q.window->commandPanes = true;  // as an agent's: mail is typed into it
+        // What it breaks passes on its base, which is compared here as well.
+        r.q.rig.write(QStringLiteral("qcheck.sh"), "echo run >> \"$(dirname \"$0\")/runs\"\n! grep -qs wrong other.txt\n");
+        const QByteArray commit = "git add -A && git -c user.name=t -c user.email=t@t commit -qm work\n\"$CTL\" report round >/dev/null 2>&1\nsay done\n";
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      ReviewRig::inWorktree() +
+                          "say() { printf '\\033]666;vte.ext.cortland.agent=%s\\033\\\\' \"$1\"; }\n"
+                          "while [ ! -e \"$d/go\" ]; do sleep 0.1; done\nsay busy; sleep 1; echo wrong > other.txt\n" + commit +
+                          "while read -r line; do echo \"$line\" >> \"$d/inbox.log\"; case $line in *'</cortland>'*) break;; esac; done\n"
+                          "say busy; sleep 1; echo right > other.txt\n" + commit +
+                          "while read -r line; do echo \"$line\" >> \"$d/inbox.log\"; done\n");
+        const QString id = QStringLiteral("qrnds");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && r.q.window->ptys.size() == 1, 30000);
         r.q.win.detach();
         r.q.window->byPane.clear();
         r.q.window->ptys.clear();
         r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 40000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QVERIFY(!checksFeedback(r.taskFile(id)).isEmpty());
+        QTest::qWait(1500);
+        QCOMPARE(r.q.rig.sent(), 1);
+        // Failed, its base, passed; and the failure again if its turn ended after that run.
+        QVERIFY2(r.q.rig.runs() >= 3 && r.q.rig.runs() <= 4, qPrintable(QString::number(r.q.rig.runs())));
+        QCOMPARE(r.checksRun(), 0);
+    }
+
+    // A window from before this runs them, and cortlandd stands back. It goes
+    // mid-run: cortlandd runs them itself, and the item moves on.
+    void queueChecksTakenOverFromAnOlderWindow() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(queueCheckConfig(r.q.rig)));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.q.window->holdVerify = true;
+        const QString id = QStringLiteral("qolde");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+        QTest::qWait(1000);
+        QCOMPARE(r.q.rig.runs(), 0);
+        QCOMPARE(r.item(id)->state, queue::State::Checking);
+        r.q.win.detach();
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 20000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QCOMPARE(r.q.rig.runs(), 1);
+        QCOMPARE(r.checksRun(), 1);
+
+        // Recheck, still with no window.
+        const QJsonObject res = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_recheck")}, {QStringLiteral("id"), id},
+                                             {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadAttempts(r.q.qdir, id).size(), 2, 15000);
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QCOMPARE(queue::loadAttempts(r.q.qdir, id).last().value(QStringLiteral("trigger")).toString(), QStringLiteral("recheck"));
+    }
+
+    // ---- Checks with no window to run them (docs/queue.md, "Heavy checks") ----
+
+    // The window is closed, and a worker whose program has ended is still in
+    // line: it has no live session, so its checks need a window. They wait, in
+    // no slot and not failed, and start by themselves once one is open. That
+    // one closing while they run is yours, never the worker's, and a window
+    // coming back doesn't run them by itself.
+    void queueChecksOfAnEndedWorkerWaitForAWindow() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready("max_running = 2\n" + queueCheckConfig(r.q.rig)));
+        // committingWorker, each in its own item's worktree, until told to end.
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\nid=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "f=\"$d/repo/.cortland/queue/$id.md\"\n"
+                      "for i in $(seq 300); do grep -q '^state: *running' \"$f\" && break; sleep 0.1; done\n"
+                      "wt=$(sed -n 's/^worktree: *//p' \"$f\")\nbr=$(sed -n 's/^branch: *//p' \"$f\")\n"
+                      "git -C \"$d/repo\" worktree add -q \"$wt\" \"$br\" 2>/dev/null || git -C \"$d/repo\" worktree add -q -b \"$br\" \"$wt\" main\n"
+                      "cd \"$wt\" || exit 1\nwhile [ ! -e \"$d/go-$id\" ]; do sleep 0.1; done\n"
+                      "echo work > work.txt && git add work.txt && git -c user.name=t -c user.email=t@t commit -qm work\n"
+                      "\"$CTL\" report done >/dev/null 2>&1\nwhile [ ! -e \"$d/bye-$id\" ]; do sleep 0.1; done\n");
+        r.q.rig.write(QStringLiteral("slow"), "");
+        const QString first = QStringLiteral("qline"), id = QStringLiteral("qnwin");
+        r.add(first);
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(first)->state == queue::State::Running && r.item(id)->state == queue::State::Running &&
+                                     r.q.window->ptys.size() == 2, 30000);
+        r.q.win.detach();
+        r.q.window->byPane.clear();
+        r.q.window->ptys.clear();
+        r.q.rig.write(QStringLiteral("go-qline"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.rig.runs(), 1, 30000);
+        r.q.rig.write(QStringLiteral("go-qnwin"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Checking, 30000);
+        r.q.rig.write(QStringLiteral("bye-qnwin"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("exited")), 10000);
+        r.q.rig.remove(QStringLiteral("slow"));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(first)->state, queue::State::Review, 20000);
+        QCOMPARE(r.item(first)->checks, QStringLiteral("pass"));
+
         QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("no Cortland window is open to run them")), 30000);
         QCOMPARE(r.item(id)->state, queue::State::Checking);
         QVERIFY(queue::loadAttempts(r.q.qdir, id).isEmpty());
@@ -12205,64 +12359,23 @@ private slots:
         QCOMPARE(why.value(QStringLiteral("next")).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("wait"));
         QCOMPARE(r.q.status().value(QStringLiteral("busy")).toInt(), 0);
         QCOMPARE(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0);
+        QCOMPARE(r.q.rig.runs(), 1);
 
-        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
-        QTest::qWait(2000);  // still putting its panes back: it would refuse
-        QCOMPARE(r.checksRun(), 0);
-        QCOMPARE(r.item(id)->state, queue::State::Checking);
-        DaemonPty back;
-        back.setWindowToken(r.q.win.windowToken());
-        QVERIFY(back.attach(session, 80, 24, 0, 0));
-        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 15000);
-        QCOMPARE(r.checksRun(), 1);
-        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
-        QCOMPARE(r.item(id)->autoRounds, 0);
-        QVERIFY(!r.show(id).contains(QStringLiteral("waits_for_window")));
-    }
-
-    // The window closes while the checks run: they couldn't run, yours to
-    // recheck and never the worker's, and a window coming back doesn't run
-    // them by itself. A Recheck with no window waits for one, as a Recheck.
-    void queueWindowClosedMidCheckIsYours() {
-        ReviewRig r;
-        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
-        wire(r.q.rig);
-        QVERIFY(r.ready("review = \"off\"\n"));
-        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
         r.q.window->holdVerify = true;
-        const QString id = QStringLiteral("qmidc");
-        r.add(id);
-        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
-        r.q.rig.write(QStringLiteral("go"), "");
-        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 15000);
+        QVERIFY(!r.show(id).contains(QStringLiteral("waits_for_window")));
         r.q.win.detach();
         QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 10000);
         QCOMPARE(r.item(id)->checks, QStringLiteral("fail"));
         QCOMPARE(r.item(id)->checksDetail, QStringLiteral("No window attached"));
         QCOMPARE(queue::loadAttempts(r.q.qdir, id).last().value(QStringLiteral("outcome")).toString(), QStringLiteral("couldnt_run"));
-        QCOMPARE(r.show(id).value(QStringLiteral("checks_explain")).toObject().value(QStringLiteral("next")).toObject()
-                     .value(QStringLiteral("action")).toString(),
-                 QStringLiteral("recheck"));
         QVERIFY(checksFeedback(r.taskFile(id)).isEmpty());
-
-        r.q.window->holdVerify = false;
         r.q.window->heldVerify.clear();
         QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
         QTest::qWait(2000);
         QCOMPARE(r.checksRun(), 1);
         QCOMPARE(r.item(id)->state, queue::State::Review);
-
-        r.q.win.detach();
-        const QJsonObject res = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_recheck")}, {QStringLiteral("id"), id},
-                                             {QStringLiteral("cwd"), r.q.root}});
-        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
-        QTRY_VERIFY_WITH_TIMEOUT(r.show(id).value(QStringLiteral("waits_for_window")).toBool(), 10000);
-        QVERIFY(r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
-        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 15000);
-        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
-        QCOMPARE(r.checksRun(), 2);
-        QCOMPARE(queue::loadAttempts(r.q.qdir, id).last().value(QStringLiteral("trigger")).toString(), QStringLiteral("recheck"));
-        QVERIFY(checksFeedback(r.taskFile(id)).isEmpty());
     }
 
     // ---- Why checks failed, Recheck, Update and recheck (docs/queue.md) ----
@@ -21433,7 +21546,13 @@ private slots:
 
     // A verify.toml from the remote runs only once allowed; a window that
     // saves the answer sets it going.
+    void headlessChecksAskAboutAFetchedFile_data() {
+        QTest::addColumn<bool>("inATab");
+        QTest::newRow("no pane") << false;
+        QTest::newRow("a queue worker's tab, its window closed") << true;
+    }
     void headlessChecksAskAboutAFetchedFile() {
+        QFETCH(bool, inATab);
         HeadlessChecksRig rig;
         wire(rig);
         rig.useChecks();
@@ -21446,6 +21565,11 @@ private slots:
         QVERIFY(verify::provenance(rig.repo).fetched);
         QVERIFY(rig.listen());
         QVERIFY(rig.spawn());
+        if (inATab) {
+            makeTaskWorker(rig, QStringLiteral("qtrst"));
+            DaemonPty tab;
+            QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        }
         QVERIFY(rig.turn("good\n"));
         QVERIFY(rig.waitState("approval"));
         const QJsonObject asked = rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
@@ -21571,6 +21695,300 @@ private slots:
         QVERIFY(rig.turn("good\n"));
         QVERIFY(rig.waitState("passed", 1));
         ::close(fd);
+    }
+
+    // The rig's worker is a queue task's from here: `queueItem` empty is an
+    // ordinary task's.
+    static void makeTaskWorker(HeadlessChecksRig& rig, const QString& queueItem, const char* status = "reported") {
+        taskboard::Task task;
+        task.id = QStringLiteral("tqwrk");
+        task.title = QStringLiteral("t");
+        task.leadPane = rig.leadPane;
+        task.request = QStringLiteral("r");
+        task.queueItem = queueItem;
+        if (!queueItem.isEmpty()) task.leadPane = QStringLiteral("queue:") + rig.repo;
+        task.file = rig.dir.filePath(QStringLiteral("tqwrk.md"));
+        task.workers << taskboard::Worker{QStringLiteral("tqwrk.1"), rig.pane, QStringLiteral("impl"), QStringLiteral("p"), {},
+                                          QStringLiteral("claude"), QString::fromLatin1(status)};
+        task.nextWorker = 2;
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(task); }, Qt::BlockingQueuedConnection);
+    }
+
+    // Kept as a tab, a queue worker's checks stay: the run goes on, nothing is
+    // released, the window hears how it ends, and attaching later finds it.
+    // Its next turns are checked here too, once, as is one with the tab gone.
+    // An ordinary task's worker, or a plain pane, is its window's.
+    void queueWorkerInATabIsCheckedHere() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks("auto_send = true\nheadless_auto_send = false\n");
+        QVERIFY(rig.listen());
+        DaemonControlClient window;
+        QList<QJsonObject> events;
+        int forwards = 0;
+        connect(&window, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& e) { events << e; });
+        connect(&window, &DaemonControlClient::forwardRequest, this, [&](int, bool, qint64, const QString&, const QJsonObject&) { ++forwards; });
+        QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+        QVERIFY(window.hasCapability(QStringLiteral("queue_checks")));
+        DaemonPty::setDefaultWindowToken(window.windowToken());
+        QVERIFY(rig.spawn());
+        makeTaskWorker(rig, QStringLiteral("qtabx"));
+        auto heard = [&](const QString& kind) {
+            int n = 0;
+            for (const QJsonObject& e : std::as_const(events)) n += e.value(QStringLiteral("kind")).toString() == kind;
+            return n;
+        };
+        rig.write(QStringLiteral("slow"), "");
+        QVERIFY(rig.turn("good\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
+        const QList<pid_t> running = rig.pids();
+        auto tab = std::make_unique<DaemonPty>();
+        QVERIFY(tab->attach(rig.session, 80, 24, 0, 0));
+        QTest::qWait(500);
+        QCOMPARE(rig.pids(), running);
+        QVERIFY(!processEnded(running.first()));
+        QCOMPARE(rig.state(), QStringLiteral("running"));
+        rig.remove(QStringLiteral("slow"));
+        QVERIFY(rig.waitState("passed", 1));
+        QCOMPARE(rig.runs(), 1);
+
+        // A turn in the tab. It follows auto_send, as any pane.
+        QVERIFY(rig.turn("bad\n"));
+        QVERIFY(rig.waitState("fixing", 1));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+        QTest::qWait(500);
+        QCOMPARE(rig.runs(), 2);
+        const QJsonObject asked = rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                           {QStringLiteral("pane_id"), rig.pane}, {QStringLiteral("wait"), true}});
+        QVERIFY(asked.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(rig.runs(), 3);
+
+        // The tab goes in the middle of a turn, then the window.
+        const int before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/code.txt"), "good again\n");
+        tab.reset();
+        QCOMPARE(heard(QStringLiteral("checks_released")), 0);
+        QVERIFY(heard(QStringLiteral("headless_checks")) > 0);
+        QCOMPARE(forwards, 0);
+        window.detach();
+        rig.report("done");
+        QVERIFY(rig.waitState("passed"));
+        QCOMPARE(rig.runs(), 4);
+
+        DaemonControlClient later;
+        QVERIFY(later.attach(rig.sock, rig.ctrl, false, 2000));
+        DaemonPty::setDefaultWindowToken(later.windowToken());
+        QCOMPARE(later.snapshot().value(QStringLiteral("sessions")).toObject().value(rig.session).toObject()
+                     .value(QStringLiteral("checks")).toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("passed"));
+        later.detach();
+    }
+
+    // auto_send off (the default) and headless_auto_send on: a worker that
+    // was kept in a tab isn't told after a turn. The queue decides what it hears.
+    void queueWorkerInATabFollowsAutoSend() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks("auto_send = false\nheadless_auto_send = true\n");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        QVERIFY(rig.spawn());
+        makeTaskWorker(rig, QStringLiteral("qtabs"));
+        {
+            DaemonControlClient window;
+            QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+            DaemonPty::setDefaultWindowToken(window.windowToken());
+            DaemonPty tab;
+            QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+            QVERIFY(rig.turn("bad\n"));
+            QVERIFY(rig.waitState("failed", 1));
+            window.detach();
+        }
+        // The window closed, then cortlandd upgraded: still a tab's.
+        QVERIFY(rig.turn("bad 2\n"));
+        QVERIFY(rig.waitState("failed", 2));
+        auto next = std::make_unique<TestDaemon>(rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                 cortlandd::kMaxRetainedExitedSessions, rig.ctrl,
+                                                 rig.dir.filePath(QStringLiteral("config.toml")));
+        next->setBuildIdForTest(QStringLiteral("new-build"));
+        bool ok = false;
+        QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+        rig.daemon = std::move(next);
+        QVERIFY(ok);
+        QVERIFY(rig.turn("bad 3\n"));
+        QVERIFY(rig.waitState("failed", 3));
+        QTest::qWait(1000);
+        QCOMPARE(rig.sent(), 0);
+    }
+
+    // Never in a tab: headless_auto_send, a queue task's too.
+    void queueWorkerWithNoPaneFollowsHeadlessAutoSend() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks("auto_send = false\n");
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        makeTaskWorker(rig, QStringLiteral("qhead"));
+        QVERIFY(rig.turn("bad\n"));
+        QVERIFY(rig.waitState("fixing", 1));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+    }
+
+    // The same worker in an ordinary task, and in none: the window's.
+    void ordinaryPanesAreStillTheirWindows_data() {
+        QTest::addColumn<bool>("task");
+        QTest::newRow("a task's worker") << true;
+        QTest::newRow("a plain pane") << false;
+    }
+    void ordinaryPanesAreStillTheirWindows() {
+        QFETCH(bool, task);
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QVERIFY(rig.listen());
+        DaemonControlClient window;
+        QStringList forwarded;
+        connect(&window, &DaemonControlClient::forwardRequest, this, [&](int, bool, qint64, const QString&, const QJsonObject& r) {
+            forwarded << r.value(QStringLiteral("action")).toString();
+        });
+        QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+        DaemonPty::setDefaultWindowToken(window.windowToken());
+        QVERIFY(rig.spawn());
+        if (task) makeTaskWorker(rig, {});
+        DaemonPty tab;
+        QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        rig.report("busy");
+        QTest::qWait(500);
+        rig.write(QStringLiteral("repo/code.txt"), "bad\n");
+        rig.report("done");
+        QTest::qWait(1500);
+        QCOMPARE(rig.runs(), 0);
+        QVERIFY(rig.status().isEmpty());
+        sendIpcSync(rig.ctrl, {{QStringLiteral("action"), QStringLiteral("verify_run")}, {QStringLiteral("pane_id"), rig.pane}}, 300);
+        QTRY_COMPARE_WITH_TIMEOUT(forwarded, QStringList{QStringLiteral("verify_run")}, 3000);
+        window.detach();
+    }
+
+    // A window that leaves only headless workers' checks to cortlandd still
+    // checks a queue worker in its tab: cortlandd stands back until it goes,
+    // and checks the turn that was under way then.
+    void queueWorkerYieldsToAnOlderWindow_data() {
+        QTest::addColumn<bool>("headlessChecks");
+        QTest::newRow("before headless checks") << false;
+        QTest::newRow("before queue checks") << true;
+    }
+    void queueWorkerYieldsToAnOlderWindow() {
+        QFETCH(bool, headlessChecks);
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QVERIFY(rig.listen());
+        QJsonObject ack;
+        const int fd = rawWindowAttach(rig.sock, {{QStringLiteral("windowToken"), QStringLiteral("old-window")},
+                                                  {QStringLiteral("headlessChecks"), headlessChecks}}, ack);
+        QVERIFY(fd >= 0);
+        QVERIFY(rig.spawn());
+        makeTaskWorker(rig, QStringLiteral("qoldw"));
+        DaemonPty::setDefaultWindowToken(QStringLiteral("old-window"));
+        DaemonPty tab;
+        QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        rig.report("busy");
+        QTest::qWait(500);
+        rig.write(QStringLiteral("repo/code.txt"), "bad\n");
+        rig.report("done");
+        QTest::qWait(1200);
+        QCOMPARE(rig.runs(), 0);
+        QVERIFY(rig.status().isEmpty());
+
+        rig.report("busy");
+        QTest::qWait(500);
+        ::close(fd);
+        QTest::qWait(500);
+        rig.write(QStringLiteral("repo/code.txt"), "good\n");
+        rig.report("done");
+        QVERIFY(rig.waitState("passed", 1));
+        QCOMPARE(rig.runs(), 1);
+    }
+
+    // Sandboxed, in a tab: its checks see what it sees, also once cortlandd
+    // was upgraded and builds the sandbox's arguments again. The run the
+    // upgrade stopped starts again in the new one.
+    void queueWorkerInATabStaysInTheSandbox() {
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap isn't installed");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("secret"), "host\n");
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                  "commands = [\"echo ran >> ran.txt; if [ -e " + rig.dir.filePath(QStringLiteral("secret")).toUtf8() +
+                      " ]; then echo leak > leak.txt; fi; while [ -e hold ]; do sleep 0.05; done\"]\n");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        QVERIFY(rig.spawn({{QStringLiteral("sandbox"), true},
+                           {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/cat")}}}));
+        QTest::qWait(500);
+        if (rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
+                .value(QStringLiteral("panes")).toArray().size() < 2)
+            QSKIP("bubblewrap can't run here");
+        makeTaskWorker(rig, QStringLiteral("qsand"));
+        {
+            DaemonPty tab;
+            QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+            QVERIFY(rig.turn("x\n"));
+            QVERIFY(rig.waitState("passed", 1));
+        }
+        QCOMPARE(rig.read(QStringLiteral("repo/ran.txt")).count("ran"), 1);
+        QVERIFY(!QFileInfo::exists(rig.repo + QStringLiteral("/leak.txt")));
+
+        rig.write(QStringLiteral("repo/hold"), "");
+        QVERIFY(rig.turn("y\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.read(QStringLiteral("repo/ran.txt")).count("ran"), 2, 10000);
+        auto next = std::make_unique<TestDaemon>(rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                 cortlandd::kMaxRetainedExitedSessions, rig.ctrl,
+                                                 rig.dir.filePath(QStringLiteral("config.toml")));
+        next->setBuildIdForTest(QStringLiteral("new-build"));
+        bool ok = false;
+        QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+        // Its thread stays: here it's the sandbox's parent, whose end is the
+        // sandbox's too (a real cortlandd has one of its own that outlives it).
+        const std::unique_ptr<TestDaemon> old = std::exchange(rig.daemon, std::move(next));
+        QVERIFY(ok);
+        QTRY_VERIFY2_WITH_TIMEOUT(rig.read(QStringLiteral("repo/ran.txt")).count("ran") == 3,
+                                  QJsonDocument(rig.status()).toJson().constData(), 10000);
+        QFile::remove(rig.repo + QStringLiteral("/hold"));
+        QVERIFY2(rig.waitState("passed"), QJsonDocument(rig.status()).toJson().constData());
+        QVERIFY(!QFileInfo::exists(rig.repo + QStringLiteral("/leak.txt")));
+    }
+
+    // Checks the person runs from the Changes panel (another process's model)
+    // and cortlandd's take turns in a checkout.
+    void checksInACheckoutRunOneAtATime() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        makeTaskWorker(rig, QStringLiteral("qlock"));
+        DaemonPty tab;
+        QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        rig.write(QStringLiteral("slow"), "");
+        QVERIFY(rig.turn("good\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
+
+        VerifyModel panel;
+        VerifyModel::Environment env;
+        env.globalTable = [] { return QVariantMap{}; };
+        env.elsewhere = [](const QString&) { return true; };
+        panel.setEnvironment(env);
+        panel.run(rig.repo);
+        QTest::qWait(1000);
+        QCOMPARE(rig.runs(), 1);
+        rig.remove(QStringLiteral("slow"));
+        QVERIFY(rig.waitState("passed", 1));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.runs(), 2, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.stateFor(rig.repo).value(QStringLiteral("status")).toString(), QStringLiteral("done"), 5000);
+        QCOMPARE(panel.stateFor(rig.repo).value(QStringLiteral("failed")).toInt(), 0);
     }
 
     // --- risky change alarm ---------------------------------------------------------

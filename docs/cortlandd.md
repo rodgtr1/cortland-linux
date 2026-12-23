@@ -296,7 +296,7 @@ from the daemon.
 | `new_tab`, `pane_split`, `pane_focus`, `focus_attention`, `show_diff` (open file: empty `old` & `new`), `agent_ready`/`busy`/`done`/`idle` (legacy tab badge) | Window (forwarded via `ForwardRequest`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `pane_read`, `wait_output`, non-hook text heuristics & `gated` screen polling | Window (VT grid lives in `TerminalView`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `task_*`, `pane_message`, `wait_children`, `worktree_*`, `extension_*` | Window in Step 2a (forwarded); tasks/mail/worktrees move to `cortlandd` in Step 2b | Replies `"No window attached"` in Step 2a |
-| `TurnCoordinator` and checks (`VerifyModel`, `verify_run`) | Window for its panes; `cortlandd` for sessions with no pane | Run for headless workers ([below](#checks-for-headless-workers)) |
+| `TurnCoordinator` and checks (`VerifyModel`, `verify_run`) | Window for its panes; `cortlandd` for sessions with no pane and queue workers | Run for headless workers and queue workers ([below](#checks-for-headless-workers)) |
 | Risky change alarm (`RiskAlarm`) | Scanning: as for checks. Warnings and the ignore list: `cortlandd` | Headless turns are scanned; every session's warnings are kept ([below](#risky-change-alarm)) |
 | `ChangesModel`, `EditorDocument`, `FileTreeModel`, `GitPanelModel`, `Notifier`, `SessionRecallModel`, `PaneLayout` | Window | Window-local UI state; `Notifier` reacts to daemon `StateEvent` pushes |
 
@@ -371,7 +371,7 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
 
 | Type | Code | Direction | Payload |
 |---|---|---|---|
-| `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?, headlessChecks?}` |
+| `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?, headlessChecks?, queueChecks?}` |
 | `WindowAttachAck` | `0x21` | S → W | UTF-8 JSON: `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}` |
 | `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released"\|"risk_warnings"\|"risk_ignores"\|"risk_answer"\|"turn_released"\|"proof"\|"kept_proofs", ...}`. `proof` (`paneId`, `proof`) carries what a pane that is not a task's worker sent with `task_proof` (a worker's is on the worker, in `tasks`); an empty `proof` clears it when that pane's next turn starts. The WindowAttachAck snapshot has `proofs` (`{paneId: proof}`). `kept_proofs` (`kept`: the whole list) carries the finished proof of panes that have closed, until the person dismisses it (protocol.md, "Kept proof"); the snapshot has it as `keptProofs`, and a cortlandd that keeps it lists the capability `kept_proofs`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
 | `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"ipc_event"\|"approval_resolve"\|"session_auto_approve"\|"config_reload"\|"verify_answered"\|"risk_warnings"\|"risk_ignore"\|"risk_unignore"\|"risk_ignores"\|"risk_ignores_changed"\|"risk_recheck", ...}`. `command_finished` (`sessionId`): a shell command finished in the pane showing the session, so `cortlandd` forgets the agent log reported there (`logPath`); its agent status doesn't change. A window never sends it for output `cortlandd` replays. `ipc_event` (`event`): sent at the same moment, a whole `command` event (protocol.md §4.3) for `cortlandd` to pass to its `events` subscribers under their filters and sandbox rules. It takes only `type: "command"`, only for a pane the window shows, and only from the window that has shown the session longest, so one command is one event when several windows show it. |
@@ -381,7 +381,7 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
 ## Checks for Headless Workers
 
 `cortlandd` runs the project's checks (README, "Checks") for a session that no
-window has as a pane, using the window's own `VerifyModel` and
+window has as a pane, and for a queue worker in a tab or not, using the window's own `VerifyModel` and
 `TurnCoordinator` (`tools/daemon/daemonchecks.cpp`).
 
 - **One owner.** A session started with no pane belongs to `cortlandd`, window
@@ -392,6 +392,21 @@ window has as a pane, using the window's own `VerifyModel` and
   doesn't send `headlessChecks: true` in `WindowAttach` is older and checks
   what it shows, so `cortlandd` stands back while such a window has the
   session attached.
+- **Queue workers.** A live session that is the worker of a task with a queue
+  item is `cortlandd`'s too, in a tab, with that tab closed, or with no window
+  open. A window whose `capabilities` include `queue_checks` neither snapshots
+  nor checks it, and shows `cortlandd`'s result on its row. Keep as tab hands
+  nothing over, and closing the window neither stops nor restarts a run. A
+  window that doesn't send `queueChecks: true` is older and checks the tabs it
+  shows: `cortlandd` stands back, and takes over when that window goes, with
+  the turn under way and any run the queue had asked that window for. Once the
+  worker's program has ended, a window runs its checks, as for any other pane.
+  The window isn't sent each check's output: its Changes panel shows only the
+  runs the person starts there.
+- **One run per checkout, across processes.** A run holds a lock on
+  `$XDG_STATE_HOME/cortland/check-locks/<hash of the root>`; checks run from the
+  Changes panel wait for `cortlandd`'s in that checkout, and the other way
+  round. A proof's commands share the lock among themselves.
 - **When.** After a turn that changed files; a task's worker's wait until it
   reports, and again after feedback from its lead.
 - **Sharing a checkout.** One run per root. Every worker whose reported turn it
@@ -400,12 +415,16 @@ window has as a pane, using the window's own `VerifyModel` and
   counts as that turn's run.
 - **Sending back.** `[verify] headless_auto_send` (default true; `verify.toml`
   beats `config.toml`) types a failure into the worker as mail, at most
-  `max_auto_rounds` times in a row. `auto_send` is for panes only.
+  `max_auto_rounds` times in a row. `auto_send` is for panes, a queue worker
+  in a tab among them, also after its window closed or `cortlandd` was
+  upgraded: what the queue sends back is its own.
 - **Trust.** As in a window: a fetched `verify.toml` runs only with a saved
   "Always allow". Until then the state is `approval`. A window that saves an
   answer sends `WindowUpdate` `{kind: "verify_answered"}`; `cortlandd` reads
   the trust file again and runs what waited, or after "Don't run" drops it.
-  The message itself grants nothing. A remote window can't answer for a file on the remote host.
+  The message itself grants nothing. For a queue worker in a tab, the window
+  opens the question by itself, without "Allow once", at most once for each of
+  its turns. A remote window can't answer for a file on the remote host.
 - **Sandbox.** A sandboxed worker's checks run in its sandbox or not at all.
 - **Result.** `StateEvent` `{kind: "headless_checks", sessionId, paneId,
   checks}` on each change, and `checks` in the snapshot's session entries:
@@ -414,11 +433,11 @@ window has as a pane, using the window's own `VerifyModel` and
   more is sent), `approval`, `error` (`reason` says why they can't run) or
   `stopped` (the worker ended first). `tries` counts the runs after turns
   since they last passed. The task's log gets the outcome.
-- **Keep as tab.** `StateEvent` `{kind: "checks_released", sessionId, paneId,
+- **Keep as tab**, for a worker that isn't the queue's: `StateEvent` `{kind: "checks_released", sessionId, paneId,
   checks}` goes to the attaching window with the counts so far and, if a run
   was due, `due: true` and its `root`; the window runs it once the pane has
   attached, unless a newer turn's checks got there first.
-- **`verify_run`** for such a session is answered by `cortlandd`.
+- **`verify_run`** for a session whose checks are `cortlandd`'s is answered by `cortlandd`.
 - **Lifetime.** Checks run off the event loop in their own process groups,
   killed when the session or daemon ends. The daemon doesn't idle-exit while
   one runs.

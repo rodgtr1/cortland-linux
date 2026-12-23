@@ -125,6 +125,8 @@ struct WindowAttachment {
     QStringList capabilities;
     // Leaves headless sessions' checks to cortlandd while it shows one.
     bool headlessChecks = false;
+    // Leaves queue workers' checks to cortlandd too, when it has them in a tab.
+    bool queueChecks = false;
     // Runs its panes' proof commands, where their checks run (proof_run).
     bool proofRuns = false;
     // False between WindowAttach and its WindowAttachAck: the window reads the
@@ -155,6 +157,10 @@ struct DaemonSession {
     // Started with no pane and none has opened it since (meta.headless says
     // so only when it was asked for): cortlandd runs its checks.
     bool paneless = false;
+    // Its program ended: nobody checks it any more, and its last result stays.
+    bool checksOver = false;
+    // m_turns follows its turns because its checks are cortlandd's.
+    bool turnsHere = false;
     // bwrap's arguments, to run a sandboxed session's checks in its sandbox.
     QStringList sandboxArgs;
     qint64 createdAtMs = 0;
@@ -1094,12 +1100,18 @@ private:
     std::shared_ptr<daemonqueue::IntegrationCache> m_integration;
     const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 
-    // Checks for sessions with no pane (daemonchecks.cpp): the project's
-    // commands after a turn that changed files, as a window runs them for its
+    // Checks for sessions with no pane, and for queue workers in a tab or not
+    // (daemonchecks.cpp): the project's commands after a turn that changed files, as a window runs them for its
     // panes, with the same VerifyModel and TurnCoordinator.
     void initChecks();
     // Whether cortlandd, not a window, runs this session's checks.
     bool ownsChecks(const DaemonSession* s) const;
+    // The worker of a task with a queue item: its checks stay cortlandd's in a tab.
+    bool isQueueWorker(const DaemonSession* s) const;
+    // Follows the turns of sessions whose checks have become cortlandd's: a
+    // window that checked them went, or their queue task was set up.
+    void takeUpTurns();
+    void takeUpTurn(DaemonSession* s);
     // Follows a session's turns: one it checks, or a pane's with no window.
     void feedTurn(DaemonSession* s);
     // The session is no longer cortlandd's to check: a window has it now, or

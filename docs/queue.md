@@ -1294,10 +1294,15 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   worktree has one run at a time: a report's checks don't take a run that
   started before the report, they run after it. A wait past
   `[queue] check_wait = "1h"` gives up and the item is yours ("checks
-  couldn't run"), not the worker's to fix. With no window open to start them
-  in, they wait too, however long ("Checking · waiting for a window", no slot
-  held), and start by themselves once one attaches; a window that closes
-  while they run ends them ("checks couldn't run"), yours to recheck. Dropping, retrying or a stale
+  couldn't run"), not the worker's to fix. `cortlandd` runs them, so they need
+  no window: closing it before the report or while they run changes nothing.
+  `[verify] auto_send` (off by default) decides whether a failure also goes to
+  a worker in a tab after its turn, as for any pane; the queue's own round is
+  separate.
+  Only a worker whose program has ended needs one: with none open its checks
+  wait, however long ("Checking · waiting for a window", no slot held), and
+  start by themselves once one attaches; that window closing while they run
+  ends them ("checks couldn't run"), yours to recheck. Dropping, retrying or a stale
   item leaves the line; checks already running finish and their result is
   dropped. Items left checking when `cortlandd` stopped have their checks
   run again when it starts, in the order they reported. The wait is kept on

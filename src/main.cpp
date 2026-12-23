@@ -833,6 +833,9 @@ int main(int argc, char* argv[]) {
     automation.setDaemonRunsChecks([&daemonControl] {
         return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("headless_checks"));
     });
+    automation.setDaemonRunsQueueChecks([&daemonControl] {
+        return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("queue_checks"));
+    });
     if (!isRemote) {
         QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator, &automation, &riskCenter](TerminalView* view) {
             const QString id = view->paneId();
@@ -967,7 +970,7 @@ int main(int argc, char* argv[]) {
 
     // Per-project checks after a turn that changed files (verify.h).
     VerifyModel verifyModel;
-    verifyModel.setEnvironment({
+    VerifyModel::Environment verifyEnv{
         [&config] { return config.section("verify"); },
         [&automation] {
             QHash<QString, QString> labels;
@@ -1001,17 +1004,27 @@ int main(int argc, char* argv[]) {
             const auto tree = turns::SnapshotService().writeWorkingTree(root);
             return tree.ok() ? *tree : QString();
         },
-    });
+    };
+    verifyEnv.elsewhere = [&automation](const QString& root) { return automation.checksElsewhereIn(root); };
+    verifyModel.setEnvironment(verifyEnv);
     QObject::connect(&config, &Config::changed, &verifyModel, &VerifyModel::reloadAll);
     if (!isRemote) {
         QObject::connect(&turnCoordinator, &TurnCoordinator::turnFinishedWithChanges, &verifyModel,
                          [&verifyModel, &automation](const QString& paneId, const QString& root, const QStringList&) {
-                             // cortlandd checks a headless worker, shown in the agent view or not.
-                             if (!automation.checksElsewhere(paneId)) verifyModel.turnFinished(paneId, root);
+                             // cortlandd checks a headless worker, shown in the agent
+                             // view or not, and a queue worker.
+                             if (!automation.checksElsewhere(paneId)) return verifyModel.turnFinished(paneId, root);
+                             verifyModel.turnFinishedElsewhere(root);
+                             // Still waiting for an answer: asked again after this turn.
+                             automation.askAboutChecks(paneId);
                          });
         QObject::connect(&turnCoordinator, &TurnCoordinator::turnChecked, &verifyModel, &VerifyModel::releaseHeld);
         // Kept as a tab: what cortlandd knew and hadn't run yet is ours.
         QObject::connect(&automation, &Automation::checksReleased, &verifyModel, &VerifyModel::restorePane);
+        // A queue worker's in a tab here wait for an answer: asked as for
+        // any pane's, and cortlandd runs them once it's saved.
+        QObject::connect(&automation, &Automation::checksNeedAnswer, &verifyModel,
+                         [&verifyModel](const QString& root) { verifyModel.review(root, true); });
         // cortlandd may have checks waiting for this answer.
         QObject::connect(&verifyModel, &VerifyModel::trustAnswered, &daemonControl, [&daemonControl] {
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("verify_answered")}});

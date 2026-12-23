@@ -989,7 +989,7 @@ Item {
                     }
                     Text {
                         visible: !checksSummary.hasResults
-                        text: panel.checksStatus === "idle" ? qsTr("not run yet")
+                        text: panel.checksStatus === "idle" ? (panel.vs.elsewhere ? qsTr("not run here") : qsTr("not run yet"))
                               : panel.checksStatus === "checking" ? qsTr("checking…")
                               : panel.checksStatus === "untrusted" ? qsTr("needs your OK")
                               : panel.checksStatus === "declined" ? qsTr("off")
@@ -1065,6 +1065,15 @@ Item {
                         onClicked: verifyModel.run(panel.root)
                     }
                     // Where they're defined, to read or change them.
+                    Text {
+                        // Its results here are only Run checks'.
+                        visible: panel.vs.elsewhere === true
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: qsTr("Only checks you run show here. The queue worker's own are on its row in Agents.")
+                        color: appTheme.overlay0
+                        font.pixelSize: panel.small
+                    }
                     Text {
                         readonly property string path: panel.vs.source === "config" ? config.path : (panel.vs.file || "")
                         visible: (panel.vs.source || "").length > 0
