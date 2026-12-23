@@ -470,6 +470,9 @@ private:
     qreal m_wheelAccumulator = 0;
 
     bool m_selecting = false;
+    // Buttons whose last press switched to this pane from another one of the
+    // window: that click isn't reported to the program.
+    Qt::MouseButtons m_focusClick;
     // A Ctrl+click that opened a link: its motion and release go nowhere.
     bool m_linkClick = false;
     // The last hover's answer, so holding Ctrl over one cell doesn't stat a
@@ -489,7 +492,7 @@ private:
     QSet<int> m_pressedKeys;
     QString m_cursorShape = "block";
     qreal m_opacity = 1.0;
-    bool m_dimmed = false;
+    bool m_dimmed = false;  // another pane of the tab is the focused one
     bool m_clipboardWrite = true;
     bool m_scrollOnOutput = false;
     bool m_scrollOnKeystroke = true;

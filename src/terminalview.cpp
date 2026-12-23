@@ -1536,6 +1536,8 @@ bool TerminalView::reportMouse(GhosttyMouseAction action, Qt::MouseButton button
     // Hover isn't sent, only a drag: a program that re-renders on every
     // pixel of pointer motion flickers.
     if (action == GHOSTTY_MOUSE_ACTION_MOTION && held == Qt::NoButton) return true;
+    // The click that switched to this pane only does that, as on the Mac.
+    if (m_focusClick & (action == GHOSTTY_MOUSE_ACTION_MOTION ? held : Qt::MouseButtons(button))) return true;
     const QByteArray bytes =
         m_core->encodeMouse(action, toGhostty(button), keymap::mods(mods), pos * m_dpr, held != Qt::NoButton);
     if (!bytes.isEmpty() && m_pty) m_pty->write(bytes);
@@ -1566,6 +1568,10 @@ std::optional<links::Target> TerminalView::linkTargetAt(QPoint cell) const {
 }
 
 void TerminalView::mousePressEvent(QMouseEvent* e) {
+    // Before the focus moves here. Every press decides anew for its button, so
+    // a release that never came can't cost a later click. A double-click event
+    // follows a press of its own, which has decided.
+    if (e->type() == QEvent::MouseButtonPress) m_focusClick.setFlag(e->button(), m_dimmed);
     forceActiveFocus(Qt::MouseFocusReason);
     e->accept();
     const QPoint cell = cellAt(e->position());

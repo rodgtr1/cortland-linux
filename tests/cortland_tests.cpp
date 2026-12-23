@@ -5159,6 +5159,183 @@ private slots:
         QVERIFY(rig.typingReachesVisiblePane());
     }
 
+    // The click that switches to another pane isn't reported to a program that
+    // tracks the mouse there; every other click is.
+    void clickThatSwitchesPaneStaysOutOfItsProgram() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(1200, 700);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        QVERIFY(rig.typingReachesVisiblePane());
+        const QString shell = rig.pane(0);
+
+        // Two full-screen programs that note every byte they're sent.
+        const auto log = [&](const QString& pane) { return rig.dir.filePath(pane + ".log"); };
+        const auto view = [&](const QString& pane) {
+            return rig.eval(QString("win.currentGrid.views['%1']").arg(pane)).value<TerminalView*>();
+        };
+        for (const QString& pane : {QStringLiteral("left"), QStringLiteral("right")}) {
+            const QString program = QString("stty raw -echo; : > '%1'; printf '\\033[?1049h\\033[?1003h\\033[?1006h\\033[?1004h"
+                                            "\\033]8;;file://%1\\033\\\\LOG\\033]8;;\\033\\\\ READY'; exec cat >> '%1'").arg(log(pane));
+            const QString from = pane == "left" ? shell : QStringLiteral("left");
+            QVERIFY(rig.eval(QString("win.currentGrid.splitPane('%1', 'row', '%2', '/tmp', ['/bin/sh', '-c', %3], true)")
+                                 .arg(from, pane, QString::fromUtf8(QJsonDocument(QJsonArray{program}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)))
+                        .toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(view(pane) && view(pane)->visibleText().remove('\n').contains("READY"), 15000);
+            QTRY_VERIFY(view(pane)->hasActiveFocus());
+        }
+
+        // A spot in the pane, some cells down its middle.
+        const auto spot = [&](const QString& pane, int dy = 0) {
+            TerminalView* v = view(pane);
+            return v->mapToScene(QPointF(v->width() / 2, v->height() / 2 + dy)).toPoint();
+        };
+        const auto click = [&](const QString& pane, Qt::MouseButton b = Qt::LeftButton) {
+            QTest::mouseClick(rig.window, b, {}, spot(pane));
+        };
+        // What the pane's program was sent since the last look, up to a key
+        // typed now: "press0", "drag3", "release0" (0 left, 2 right, 3 none, as
+        // every drag is told), "in", "out".
+        QHash<QString, qsizetype> seen;
+        const auto sent = [&](const QString& pane) {
+            if (!view(pane)->hasActiveFocus()) return QStringList{"not focused"};
+            QTest::keyClick(rig.window, 'x');
+            QByteArray all;
+            const bool came = QTest::qWaitFor([&] {
+                QFile f(log(pane));
+                if (!f.open(QIODevice::ReadOnly)) return false;
+                all = f.readAll();
+                return all.size() > seen.value(pane) && all.endsWith('x');
+            }, 15000);
+            if (!came) return QStringList{"no key"};
+            QString text = QString::fromLatin1(all.mid(seen.value(pane)).chopped(1));
+            seen[pane] = all.size();
+            QStringList out;
+            static const QRegularExpression report("\x1b\\[(?:([IO])|<(\\d+);\\d+;\\d+([Mm]))|.");
+            for (auto it = report.globalMatch(text); it.hasNext();) {
+                const auto m = it.next();
+                const int code = m.captured(2).toInt();
+                if (!m.captured(1).isEmpty()) out << (m.captured(1) == "I" ? "in" : "out");
+                else if (m.captured(2).isEmpty()) out << m.captured(0);
+                else if (code >= 64) out << QString("wheel%1").arg(code);
+                else out << QString("%1%2").arg(m.captured(3) == "m" ? "release" : code >= 32 ? "drag" : "press").arg(code & 3);
+            }
+            // A drag is several, and a double-click's second press comes twice.
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+            return out;
+        };
+        using L = QStringList;
+        const L whole{"press0", "release0"};
+        for (const QString& pane : {QStringLiteral("left"), QStringLiteral("right")}) {
+            rig.eval(QString("win.currentGrid.focusPane('%1')").arg(pane));
+            sent(pane);  // what came as it started
+        }
+
+        // A drag that switches pane: focus only. The next one is the program's.
+        const auto drag = [&](const QString& pane) {
+            QTest::mousePress(rig.window, Qt::LeftButton, {}, spot(pane));
+            for (int dy = 20; dy <= 80; dy += 20) QTest::mouseMove(rig.window, spot(pane, dy));
+            QTest::mouseRelease(rig.window, Qt::LeftButton, {}, spot(pane, 80));
+        };
+        drag("left");
+        QCOMPARE(sent("left"), (L{"out", "in"}));
+        QCOMPARE(rig.pane(0), QStringLiteral("left"));
+        drag("left");
+        QCOMPARE(sent("left"), (L{"press0", "drag3", "release0"}));
+
+        // The other buttons too.
+        click("right", Qt::RightButton);
+        QCOMPARE(sent("right"), (L{"out", "in"}));
+        click("right", Qt::RightButton);
+        QCOMPARE(sent("right"), (L{"press2", "release2"}));
+
+        // QTest::mouseClick spaces its clicks out, so that none is a double-click.
+        const auto quick = [&](const QString& pane) {
+            const QPointF at = spot(pane), global = rig.window->mapToGlobal(at);
+            QTest::lastMouseTimestamp += 10;
+            qt_handleMouseEvent(rig.window, at, global, Qt::LeftButton, Qt::LeftButton, QEvent::MouseButtonPress, {},
+                                QTest::lastMouseTimestamp);
+            QTest::lastMouseTimestamp += 10;
+            qt_handleMouseEvent(rig.window, at, global, Qt::NoButton, Qt::LeftButton, QEvent::MouseButtonRelease, {},
+                                QTest::lastMouseTimestamp);
+        };
+
+        // A double-click: its second click is the program's.
+        sent("right");
+        click("left");
+        QCOMPARE(sent("left"), (L{"out", "in"}));
+        quick("right");
+        quick("right");
+        QCOMPARE(sent("right"), (L{"out", "in"} + whole));
+
+        // One that Qt takes for the second of a double-click, but the focus went
+        // to another pane in between: it switches pane.
+        QTest::lastMouseTimestamp += QTest::mouseDoubleClickInterval;
+        quick("right");
+        rig.eval("win.currentGrid.focusPane('left')");
+        QCOMPARE(rig.pane(0), QStringLiteral("left"));
+        quick("right");
+        QCOMPARE(sent("right"), (whole + L{"out", "in"}));
+
+        // The release never comes: the clicks after it still count, by either button.
+        click("left");
+        sent("left");
+        QTest::mousePress(rig.window, Qt::LeftButton, {}, spot("right"));
+        QCOMPARE(sent("right"), (L{"out", "in"}));
+        click("right", Qt::RightButton);
+        QCOMPARE(sent("right"), (L{"press2", "release2"}));
+        QTest::mouseRelease(rig.window, Qt::LeftButton, {}, QPoint(1, 1));
+        sent("right");
+        click("right");
+        QCOMPARE(sent("right"), whole);
+
+        // The wheel over a pane that isn't focused.
+        click("left");
+        sent("left");
+        QTest::wheelEvent(rig.window, spot("right"), QPoint(0, 120));
+        QTRY_VERIFY([&] { QFile f(log("right")); return f.open(QIODevice::ReadOnly) && f.readAll().contains("\x1b[<64;"); }());
+        QCOMPARE(rig.pane(0), QStringLiteral("left"));
+
+        // Not a switch between panes: the keys were elsewhere in the window, or
+        // in another window.
+        QQuickItem elsewhere(rig.window->contentItem());
+        elsewhere.forceActiveFocus();
+        QVERIFY(!view("left")->hasActiveFocus());
+        click("left");
+        QCOMPARE(sent("left"), (L{"out", "in"} + whole));
+        QQuickWindow other;
+        other.resize(200, 200);
+        other.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&other));
+        other.requestActivate();
+        QTRY_VERIFY(other.isActive() && !rig.window->isActive());
+        click("left");
+        rig.window->requestActivate();
+        QTRY_VERIFY(rig.window->isActive() && view("left")->hasActiveFocus());
+        const L back = sent("left");
+        QVERIFY2(back.contains("press0") && back.contains("release0"), qPrintable(back.join(' ')));
+
+        // Where the program doesn't track the mouse, the switching drag selects.
+        QVERIFY(!view(shell)->property("hasSelection").toBool());
+        TerminalView* plain = view(shell);
+        QTest::mousePress(rig.window, Qt::LeftButton, {}, plain->mapToScene(QPointF(plain->padding() + 1, plain->padding() + 5)).toPoint());
+        for (int x = 20; x <= 100; x += 20)
+            QTest::mouseMove(rig.window, plain->mapToScene(QPointF(plain->padding() + x, plain->padding() + 5)).toPoint());
+        QTest::mouseRelease(rig.window, Qt::LeftButton, {}, plain->mapToScene(QPointF(plain->padding() + 100, plain->padding() + 5)).toPoint());
+        QCOMPARE(rig.pane(0), shell);
+        QTRY_VERIFY(plain->property("hasSelection").toBool());
+
+        // Ctrl+click on a file opens it, in a pane that wasn't focused too.
+        QSignalSpy opened(view("left"), &TerminalView::fileActivated);
+        TerminalView* v = view("left");
+        QTest::mouseClick(rig.window, Qt::LeftButton, Qt::ControlModifier,
+                          v->mapToScene(QPointF(v->padding() + 1.5 * v->cellWidth(), v->padding() + 5)).toPoint());
+        QCOMPARE(opened.size(), 1);
+        QCOMPARE(opened.first().first().toString(), log("left"));
+    }
+
     // Tabs opened, moved or closed in the background leave the proof card up,
     // with the keys.
     void proofCardStaysThroughBackgroundTabChanges() {
