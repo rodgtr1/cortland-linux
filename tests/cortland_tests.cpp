@@ -15022,7 +15022,7 @@ private slots:
             QQuickItem* phase = nullptr;
             QTRY_VERIFY((phase = h.find("queuePastRow:qst01")) && phase->isVisible());
             QVERIFY(h.find("queuePastRow:qfx01") && h.find("queuePastRow:qfx01")->isVisible());
-            QVERIFY(h.findText("review (opus): approved · accepted by agent"));
+            QVERIFY(h.findText("qst01 · PR #9 · review (opus): approved · accepted by agent"));
             QVERIFY(h.find("queuePastBranch:sdone")->isVisible());
             QCOMPARE(h.find("queuePastBranch:sdone")->property("text").toString(), QString("queue/qst02"));
             QVERIFY(h.find("queuePastPr:sdone")->isVisible());
@@ -15513,6 +15513,63 @@ private slots:
         QTRY_COMPARE(h.view->property("selected").toString(), QString("x6"));
     }
 
+    // You talk about work by id: each row's line under its title starts with
+    // its id, then its PR's number; a track and a stack's past run have the
+    // stack's id. Titles stay as they are.
+    void queueRowsAndCardsShowTheirIds() {
+        const QString url = "https://github.com/o/r/pull/37";
+        const qint64 now = QDateTime::fromString("2026-12-20T10:14:00Z", Qt::ISODate).toMSecsSinceEpoch();
+        const QJsonArray items{
+            QJsonObject{{"id", "q9z7u"}, {"title", "Ids"}, {"state", "running"}, {"stack", "s1abc"}, {"started", "2026-12-20T10:00:00Z"}},
+            QJsonObject{{"id", "qfix1"}, {"title", "Patch"}, {"state", "draft"}, {"stack", "s1abc"}, {"fix_of", "q9z7u"}},
+            QJsonObject{{"id", "qloo1"}, {"title", "Alone"}, {"state", "review"}, {"checks", "pass"}},
+            QJsonObject{{"id", "qold1"}, {"title", "Old phase"}, {"state", "done"}, {"stack", "sold1"}, {"accepted_by", "you"},
+                        {"finished", "2026-12-14T10:00:00Z"}},
+            QJsonObject{{"id", "qold2"}, {"title", "Old item"}, {"state", "dropped"}, {"finished", "2026-12-13T10:00:00Z"}}};
+        const QJsonArray stacks{
+            QJsonObject{{"id", "s1abc"}, {"title", "Short ids"}, {"items", QJsonArray{"q9z7u", "qfix1"}}, {"pr_url", url}},
+            QJsonObject{{"id", "sold1"}, {"title", "Old stack"}, {"items", QJsonArray{"qold1"}}, {"pr_url", url}}};
+        const QVariantMap panel = queue::panelView(items, stacks, now, "claude", true).toVariantMap();
+        const QString shots = qEnvironmentVariable("CORTLAND_QUEUE_IDS_SHOTS");
+        for (const int width : {1000, 320}) {
+            const bool wide = width == 1000;
+            QueueHarness h(width);
+            QVERIFY(h.view && QTest::qWaitForWindowExposed(&h.window));
+            h.window.resize(width, 900);
+            h.setView(panel);
+            h.view->setProperty("pastOpen", true);
+            auto text = [&](const QString& name) {
+                QQuickItem* i = h.find(name);
+                return i && i->isVisible() ? i->property("text").toString() : QString();
+            };
+            QTRY_COMPARE(text("queueTrackCount:s1abc"), wide ? QString("s1abc · 0 of 1 phase done · 1 fix, open · claude") : QString("s1abc · 0/1"));
+            QTRY_COMPARE(text("queuePastRunId:sold1"), QString(" · sold1"));
+            QCOMPARE(text("queuePastRunMeta:qold2"), QString("qold2 · Dropped · Dec 13, 2026"));
+            if (wide) {
+                QCOMPARE(text("queueStationStatus:q9z7u"), QString("q9z7u · PR #37 · Running · 14m"));
+                QCOMPARE(text("queueFixStatus:qfix1"), QString("qfix1 · PR #37 · Draft"));
+                QCOMPARE(text("queueStationStatus:qloo1"), QString("qloo1 · Review · checks pass"));
+            } else {
+                QCOMPARE(h.tooltipOf(h.find("queueTrackDot:q9z7u")), QString("1 · Ids · q9z7u · Running · 14m"));
+                h.tap(h.find("queueTrackExpand:s1abc"));
+                QTRY_COMPARE(text("queueTrackRowStatus:q9z7u"), QString("q9z7u · PR #37 · Running"));
+                QCOMPARE(text("queueTrackRowTitle:q9z7u"), QString("1 · Ids"));
+                QCOMPARE(text("queueLooseStatus:qloo1"), QString("qloo1 · Review"));
+                // Under the title, not beside it.
+                for (const char* id : {"q9z7u", "qloo1"}) {
+                    const bool loose = QString(id) == "qloo1";
+                    QQuickItem* title = h.find((loose ? "queueLooseTitle:" : "queueTrackRowTitle:") + QString(id));
+                    QQuickItem* line = h.find((loose ? "queueLooseStatus:" : "queueTrackRowStatus:") + QString(id));
+                    QVERIFY(line->mapToScene({0, 0}).y() >= title->mapToScene({0, title->height()}).y() - 0.5);
+                }
+                QMetaObject::invokeMethod(h.view, "togglePast", Q_ARG(QVariant, "sold1"));
+            }
+            QTRY_COMPARE(text("queuePastRowLine:qold1"), QString("qold1 · PR #37 · accepted by you"));
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            if (!shots.isEmpty()) { QTest::qWait(400); h.window.grabWindow().save(QStringLiteral("%1/ids-%2.png").arg(shots).arg(width)); }
+        }
+    }
+
     // A compact track's count is of the phases it draws as dots, its fixes
     // being counted on their own line; its tooltip (and the wide track's
     // line) says both.
@@ -15524,11 +15581,11 @@ private slots:
             h.setView(stackedQueueView());
             QQuickItem* count = nullptr;
             QTRY_VERIFY((count = h.find("queueTrackCount:s")) && count->isVisible());
-            QCOMPARE(count->property("text").toString(), QString("1/4"));
+            QCOMPARE(count->property("text").toString(), QString("s · 1/4"));
             // Then what a phase is, a line (the queue's words on hover).
             QCOMPARE(h.tooltipOf(count).section('\n', 0, 0), QString("1 of 4 phases done · 1 fix, open"));
             QVERIFY(h.tooltipOf(count).section('\n', 1).startsWith(QString("A phase is one item in a stack.")));
-            QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("0/1"));
+            QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("t · 0/1"));
         }
         QueueHarness h(1000);
         QVERIFY(h.view);
@@ -15536,8 +15593,8 @@ private slots:
         h.setView(stackedQueueView());
         QQuickItem* count = nullptr;
         QTRY_VERIFY((count = h.find("queueTrackCount:s")) && count->isVisible());
-        QCOMPARE(count->property("text").toString(), QString("1 of 4 phases done · 1 fix, open"));
-        QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("0 of 1 phase done"));
+        QCOMPARE(count->property("text").toString(), QString("s · 1 of 4 phases done · 1 fix, open"));
+        QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("t · 0 of 1 phase done"));
     }
 
     // A wide track with more phases than fit across wraps them onto more
@@ -16176,7 +16233,7 @@ private slots:
                 // Its title and status are there to read, not an empty row.
                 QQuickItem* title = h.findText("Fix: Make Mark ready and Open PR respond on the first click", h.find(fixName + "q3tfu"));
                 QVERIFY(title && title->width() > 60);
-                QVERIFY(h.findText((wide ? "" : "q3tfu · ") + QString(nested ? "Running" : "Draft"), h.find(fixName + "q3tfu")));
+                QVERIFY(h.findText("q3tfu · " + QString(nested ? "Running" : "Draft"), h.find(fixName + "q3tfu")));
                 // Open ones: the accepted parent is context, not work.
                 if (wide) QCOMPARE(h.find("queueLooseCount")->property("text").toString(), nested ? QString("6 open") : QString("5 open"));
                 QVERIFY(h.view->property("past").toList().isEmpty());
@@ -16268,7 +16325,7 @@ private slots:
             QQuickItem* count = nullptr;
             QTRY_VERIFY((count = h.find("queueTrackCount:sdbqm")) && count->isVisible());
             QTRY_COMPARE(count->property("text").toString(),
-                         wide ? QString("4 of 4 phases done · 4 of 6 fixes done · claude") : QString("4/4"));
+                         wide ? QString("sdbqm · 4 of 4 phases done · 4 of 6 fixes done · claude") : QString("sdbqm · 4/4"));
             QVERIFY(h.find("queueNeedsMeta:sdbqm")->property("text").toString().contains("4 of 6 fixes accepted"));
             if (!wide) {
                 // Its line's dots, count, Mark ready and title keep clear of each other.
@@ -16304,7 +16361,7 @@ private slots:
             QVERIFY(rect(title).width() >= 110);  // room to read it
             QVERIFY(!title->property("truncated").toBool());
             if (wide) QCOMPARE(h.findAll("queueFixCorner", row).size(), 1);
-            QVERIFY(h.findText(wide ? "Draft" : "qr5m5 · Draft", row));
+            QVERIFY(h.findText("qr5m5 · Draft", row));
             QQuickItem* timing = h.find((wide ? "queueFixTiming:" : "queueDrawerFixTiming:") + QString("qr5m5"));
             QVERIFY(timing && timing->isVisible());
             QCOMPARE(timing->property("text").toString(), QString("Waits for the phase 4 fix q3ubf (running)"));
@@ -16352,7 +16409,7 @@ private slots:
             s.accept("q3ubf");
             h.setView(s.view().toVariantMap());
             QTRY_COMPARE(h.find("queueTrackCount:sdbqm")->property("text").toString(),
-                         wide ? QString("4 of 4 phases done · 5 of 6 fixes done · claude") : QString("4/4"));
+                         wide ? QString("sdbqm · 4 of 4 phases done · 5 of 6 fixes done · claude") : QString("sdbqm · 4/4"));
             if (!wide) {
                 // Its first fix's drawer lists it too, as what's under that one.
                 openPhase();
@@ -17215,7 +17272,7 @@ private slots:
         QQuickItem* unsentCard = nullptr;
         QTRY_VERIFY((unsentCard = h.find("queueNeedsCard:q9")) && unsentCard->isVisible());
         QTRY_VERIFY(h.findText(note));
-        QTRY_VERIFY(h.findText("Blocked · on its way to the lead"));
+        QTRY_VERIFY(h.findText("q10 · Blocked · on its way to the lead"));
         QTest::qWait(300);
         if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
             h.window.grabWindow().save(QString(shot).replace(".png", "-unsent-panel.png"));
@@ -17379,7 +17436,7 @@ private slots:
         QueueHarness h(1000);
         QVERIFY(h.view);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-        QTRY_VERIFY(h.findText("Running · 41m · waiting on 2 background shells"));
+        QTRY_VERIFY(h.findText("q7 · Running · 41m · waiting on 2 background shells"));
         if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
             h.window.grabWindow().save(QString(shot).replace(".png", "-panel.png"));
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
@@ -17411,7 +17468,7 @@ private slots:
         QueueHarness h(1000);
         QVERIFY(h.view);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-        QTRY_VERIFY(h.findText("Blocked · API error"));
+        QTRY_VERIFY(h.findText("q6 · Blocked · API error"));
         if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
             h.window.grabWindow().save(QString(shot).replace(".png", "-api-error-panel.png"));
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
@@ -17436,7 +17493,7 @@ private slots:
 
     // A running item Cortland resumed by itself: its line says so whole, in a
     // phase's column, on a fix's spur and on a loose item, and stays inside
-    // it; a narrow row says only "Running". The drawer says how many times
+    // it; a narrow row says only "Running" after its id. The drawer says how many times
     // and what the timer measures; an ordinary run has no such line.
     void queueRecoveredBesideTheTimer() {
         const qint64 now = QDateTime::fromString(QStringLiteral("2026-12-09T12:02:00Z"), Qt::ISODate).toMSecsSinceEpoch();
@@ -17469,20 +17526,20 @@ private slots:
                 h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-%1-%2.png").arg(name).arg(width)));
             };
             if (width == 1100) {
-                for (const char* text : {"Running · 2m · Recovered once",
-                                         "Running · 2m · waiting on 2 background shells · Recovered twice",
-                                         "Running · 2m · waiting on 2 background shells · Recovered 3 times",
-                                         "Running · 2m · waiting on 1 background shell · Recovered once", "Running · 2m"})
+                for (const char* text : {"qaaa1 · Running · 2m · Recovered once",
+                                         "qaaa2 · Running · 2m · waiting on 2 background shells · Recovered twice",
+                                         "qbbb1 · Running · 2m · waiting on 2 background shells · Recovered 3 times",
+                                         "qbbb2 · Running · 2m · waiting on 1 background shell · Recovered once", "qbbb3 · Running · 2m"})
                     QTRY_VERIFY2(h.findText(text), text);
                 QQuickItem* fix = h.find("queueFix:qaaa3");
-                QVERIFY(fix && h.findText("Running · 2m · waiting on 2 background shells · Recovered twice", fix));
+                QVERIFY(fix && h.findText("qaaa3 · Running · 2m · waiting on 2 background shells · Recovered twice", fix));
             } else {
-                QTRY_VERIFY(h.findText("Running"));
+                QTRY_VERIFY(h.findText("qbbb1 · Running"));
             }
             // Every status shown is whole and as wide as its column at most.
             std::function<void(QQuickItem*)> check = [&](QQuickItem* i) {
                 if (!i->isVisible()) return;
-                if (i->inherits("QQuickText") && i->property("text").toString().startsWith("Running")) {
+                if (i->inherits("QQuickText") && i->property("text").toString().contains("Running")) {
                     const QByteArray what = i->property("text").toString().toUtf8() + " at " + QByteArray::number(width);
                     QVERIFY2(!i->property("truncated").toBool(), what.constData());
                     QVERIFY2(i->property("contentWidth").toReal() <= i->width() + 0.5, what.constData());
@@ -18076,8 +18133,9 @@ private slots:
         for (const char* gone : {"queueStackCopy:sruqy", "queueStackDiff:sruqy", "queueStackPr:sruqy", "queueStackDismiss:sruqy"})
             QVERIFY2(!h.find(gone)->isVisible(), gone);
         QVERIFY(h.findText("Explain results"));
+        QVERIFY(!h.find("queueNeedsWhere:sruqy")->property("truncated").toBool());
         QCOMPARE(h.find("queueNeedsMeta:sruqy")->property("text").toString(),
-                 QString("5 phases accepted · 0 of 1 fix accepted · 3 evidence files · PR #7 stays as it is until then"));
+                 QString("5 phases accepted · 0 of 1 fix accepted · 3 evidence files · its PR stays as it is until then"));
         QVERIFY(h.find("queueStackHeldWhy:sruqy")->property("text").toString().contains("Accept or drop each fix first"));
         QVERIFY(h.tooltipOf(h.find("queueStackHeldWhy:sruqy")).startsWith("Open PR and Update PR wait until every fix"));
         QCOMPARE(h.find("queueStackHeldPr:sruqy")->property("text").toString(), QString("PR #7 is open"));
@@ -18527,7 +18585,7 @@ private slots:
             QVERIFY(h.view && QTest::qWaitForWindowExposed(&h.window));
             if (!shots.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QStringLiteral("%1/panel-%2.png").arg(shots).arg(width)); }
             if (width == 360) {
-                // The reason is far wider than the row: it elides, beside the title.
+                // The reason is far wider than the row: it elides, under the title.
                 QQuickItem* title = h.find("queueLooseTitle:qerrs");
                 QQuickItem* status = h.find("queueLooseStatus:qerrs");
                 QVERIFY(title && title->isVisible() && status && status->isVisible());
@@ -18536,7 +18594,7 @@ private slots:
                 QVERIFY2(title->width() >= qMin(title->implicitWidth(), row->width() / 3), qPrintable(QString::number(title->width())));
                 QVERIFY(status->width() >= row->width() / 3);
                 QVERIFY(status->property("truncated").toBool());
-                QVERIFY(title->x() >= 0 && status->x() >= title->x() + title->width());
+                QVERIFY(title->x() >= 0 && status->x() >= 0 && status->y() >= title->y() + title->height());
                 QVERIFY(status->x() + status->width() <= row->width());
             }
             QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qerrs"));

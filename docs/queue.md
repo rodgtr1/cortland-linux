@@ -486,7 +486,7 @@ says why, and nothing is created. Cortland pushes and creates a PR only
 when you click Open PR, and never merges.
 Once it has, the card says so: the stack file records the PR and the branch
 it pushed (`pr_url:`, `pr_branch:`; on a loose item, the item does), and
-the card becomes "PR open": the PR (a tap opens it), one line on how it
+the card becomes "PR #7 open": the PR (a tap opens it), one line on how it
 does, and one filled button, **View PR** unless something needs you ("While
 a PR is open" below). Dismiss becomes **Close**. If a fix accepted later moves
 the branch, it says "branch changed since" and the button is **Push to
@@ -2145,6 +2145,16 @@ sketched below where they differ.
 - **Needs you** strip at the top: a ready stack's card first (Stack
   ready), then review and blocked items as a few large cards with their
   actions (Accept, Send back, Diff / Answer).
+- **Ids and PR numbers:** you talk about work by id, so the panel shows it.
+  The line under a station's, a fix's or a finished phase's title starts with
+  its id, then its PR ("q9z7u · PR #37 · Running · 14m"; the sidebar has only
+  the status's first part, "Running"). The PR is its stack's, or the loose
+  item's. A card's first line has them too: "Review · q9z7u · PR #7 · Search
+  sort", "Stack ready · s1abc · one PR onto main", "PR #7 open · s1abc · onto
+  main", and the card's words below it then say only "PR". A track's count
+  starts with the stack's id ("s1abc · 2 of 3 phases done", "s1abc · 2/3" in
+  the sidebar), a stack in Past runs has it after its title, and a phase dot's
+  tooltip is "<label> · <id> · <status>". Titles never change.
 - **Tracks:** one quiet line per stack, with stations for items. A filled
   green dot is done, a ring is review or blocked, a pulsing blue dot is
   running, a hollow dot is waiting or ready, and a dashed dot is draft. A fix
@@ -2209,9 +2219,9 @@ sketched below where they differ.
   show. The drawer and the pane have all of it.
 - Where the sidebar is too narrow
   for a line (its default 240 px, less with larger text), the line grows
-  instead of drawing over itself: + Add goes under the runner's button, a
-  title gets its own line with the status and Mark ready below it, and a
-  track's dots wrap. A title that's still cut off is whole in its tooltip.
+  instead of drawing over itself: + Add goes under the runner's button, Mark
+  ready goes under the row's status, and a track's title gets its own line and
+  its dots wrap. A title that's still cut off is whole in its tooltip.
 - **Empty and first-item states** (`docs/design/queue-empty-states-mock.html`):
   an empty queue shows one centred message with "Plan work with an agent"
   (the primary action; Plan work with an agent), "+ Add item" under it, and

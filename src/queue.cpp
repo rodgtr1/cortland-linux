@@ -4304,6 +4304,46 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     auto agentReviewing = [&](const QJsonObject& o) {
         return str(o, "state") == QLatin1String("review") && str(o, "agent_review") == QLatin1String("reviewing");
     };
+    // Loose items as trees: a fix hangs off the loose item it fixes (itself
+    // a fix or not). One whose owner is gone, dropped or in a stack stands
+    // on its own, so it's never lost with it.
+    auto looseOwner = [&](const QString& id) -> QString {
+        const QJsonObject o = byId.value(id);
+        const QString f = str(o, "fix_of");
+        const QJsonObject owner = byId.value(f);
+        if (f.isEmpty() || owner.isEmpty() || !str(o, "stack").isEmpty() || !str(owner, "stack").isEmpty() ||
+            str(o, "state") == QLatin1String("dropped") || str(owner, "state") == QLatin1String("dropped"))
+            return {};
+        return f;
+    };
+    // "PR #7": the PR of an item's stack, or of a loose item (a fix of one is
+    // published with it). Empty without one.
+    auto prLabelOf = [&](const QJsonObject& unit) -> QString {
+        const QJsonObject pr = unit.value(QStringLiteral("integration")).toObject().value(QStringLiteral("pr")).toObject();
+        int n = pr.value(QStringLiteral("number")).toInt();
+        for (const char* k : {"ready", "held"})
+            if (!n) n = unit.value(QLatin1String(k)).toObject().value(QStringLiteral("pr_number")).toInt();
+        for (const char* k : {"pr_url", "pr"})
+            if (!n) n = prNumber(str(unit, k));
+        return n ? QStringLiteral("PR #%1").arg(n) : QString();
+    };
+    auto itemPrLabel = [&](const QString& id) -> QString {
+        if (const QString sid = str(byId.value(id), "stack"); !sid.isEmpty()) return prLabelOf(stackById.value(sid));
+        QSet<QString> seen;
+        for (QString at = id; !at.isEmpty() && !seen.contains(at); at = looseOwner(at)) {
+            seen.insert(at);
+            QString pr = prLabelOf(stackById.value(at));
+            if (pr.isEmpty()) pr = prLabelOf(byId.value(at));
+            if (!pr.isEmpty()) return pr;
+        }
+        return {};
+    };
+    // A card's first line: "q9z7u · PR #7 · <where>", without the PR when there's none.
+    auto whereLine = [](const QString& id, const QString& pr, const QString& where) {
+        QStringList parts{id, pr, where};
+        parts.removeAll(QString());
+        return parts.join(QStringLiteral(" · "));
+    };
     auto station = [&](const QString& id) {
         QJsonObject s = byId.value(id);
         const QString r = role(s);
@@ -4312,6 +4352,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         s[QStringLiteral("dot")] = agentReviewing(s) ? QStringLiteral("filled") : dotOf(r);
         s[QStringLiteral("status")] = statusOf(s);
         s[QStringLiteral("where")] = str(s, "stack").isEmpty() ? QStringLiteral("Loose item") : stackTitle(str(s, "stack"));
+        if (const QString pr = itemPrLabel(id); !pr.isEmpty()) s[QStringLiteral("pr_label")] = pr;
         s[QStringLiteral("worker_short")] = workerOf(s);
         QString label = str(s, "title");
         if (numberOf.contains(id) && !str(s, "stack").isEmpty())
@@ -4323,6 +4364,13 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         s[QStringLiteral("label")] = label;
         return s;
+    };
+
+    // An item's card: its station, with its id and PR on the first line.
+    auto itemCard = [&](const QString& id) {
+        QJsonObject card = station(id);
+        card[QStringLiteral("where")] = whereLine(id, str(card, "pr_label"), str(card, "where"));
+        return card;
     };
 
     // A card's fixes (stackReadyJson's), each with its name in its row.
@@ -4377,7 +4425,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         const bool ownCard = waitsOnYou && !reviewing && !withLead;
         if (unsent && !ownCard) {
             counts[QStringLiteral("unsent")] = counts.value(QStringLiteral("unsent")).toInt() + 1;
-            QJsonObject card = station(id);
+            QJsonObject card = itemCard(id);
             card[QStringLiteral("kind")] = QStringLiteral("Unsent");
             card[QStringLiteral("meta")] = str(o, "unsent_note");
             card[QStringLiteral("unsent_pane")] = str(o, "unsent_pane");
@@ -4386,7 +4434,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         if (!ownCard) continue;
         counts[r] = counts.value(r).toInt() + 1;
-        QJsonObject card = station(id);
+        QJsonObject card = itemCard(id);
         card[QStringLiteral("kind")] = capitalized(r);
         QString meta;
         if (r == QLatin1String("review")) {
@@ -4478,7 +4526,11 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         // All of it merged, by GitHub's word (a squash git can't tell):
         // nothing is left to do, as cortlandd is about to record.
         if (str(integ, "status") == QLatin1String("merged")) continue;
-        const QJsonObject next = integ.isEmpty() ? QJsonObject() : nextStep(integ, gh);
+        QJsonObject next = integ.isEmpty() ? QJsonObject() : nextStep(integ, gh);
+        // The first line has the PR's number, so the card's words under it don't repeat it.
+        const QString prLabel = prLabelOf(st);
+        if (const QString said = str(next, "headline"); !prLabel.isEmpty() && said.startsWith(prLabel + QLatin1Char(' ')))
+            next[QStringLiteral("headline")] = QStringLiteral("PR") + said.mid(prLabel.size());
         // On its PR, which is open with everything accepted.
         const bool onPr = str(next, "status") == QLatin1String("published");
         if (!next.isEmpty()) {
@@ -4486,23 +4538,22 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         } else if (!str(ready, "pr_url").isEmpty()) {
             // Open PR already used: say so, so the card isn't mistaken for
             // one still waiting on its PR (a cortlandd without the view).
-            const int n = ready.value(QStringLiteral("pr_number")).toInt();
-            const QString pr = n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("PR");
-            parts << (ready.value(QStringLiteral("pr_current")).toBool()
-                          ? QStringLiteral("%1 opened").arg(pr)
-                          : QStringLiteral("%1 opened, branch changed since").arg(pr));
+            parts << (ready.value(QStringLiteral("pr_current")).toBool() ? QStringLiteral("PR opened")
+                                                                         : QStringLiteral("PR opened, branch changed since"));
         }
+        // Where it goes: its PR's own base once it has one.
+        const QString onto = (onPr || !prLabel.isEmpty()) && !str(next, "onto").isEmpty() ? str(next, "onto") : str(ready, "base");
         QJsonObject readyCard{{QStringLiteral("id"), sid},
                                    {QStringLiteral("stack"), sid},
                                    {QStringLiteral("title"), stackTitle(sid)},
                                    {QStringLiteral("role"), QStringLiteral("stack_ready")},
-                                   {QStringLiteral("kind"), onPr    ? QStringLiteral("PR open")
+                                   {QStringLiteral("kind"), onPr    ? QStringLiteral("%1 open").arg(prLabel.isEmpty() ? QStringLiteral("PR") : prLabel)
                                                             : loose ? QStringLiteral("Ready for PR")
                                                                     : QStringLiteral("Stack ready")},
                                    {QStringLiteral("loose"), loose},
                                    {QStringLiteral("where"),
-                                    onPr ? QStringLiteral("onto %1").arg(str(next, "onto").isEmpty() ? str(ready, "base") : str(next, "onto"))
-                                         : QStringLiteral("one PR onto %1").arg(str(ready, "base"))},
+                                    whereLine(sid, {}, onPr ? QStringLiteral("onto %1").arg(onto)
+                                                            : QStringLiteral("%1 onto %2").arg(prLabel.isEmpty() ? QStringLiteral("one PR") : prLabel, onto))},
                                    {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
                                    {QStringLiteral("ready"), ready},
                                    {QStringLiteral("items"), left}};
@@ -4556,10 +4607,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             parts << (ev == 1 ? QStringLiteral("1 evidence file") : QStringLiteral("%1 evidence files").arg(ev));
         // What GitHub last said of its PR: a merged or closed one isn't waiting.
         const QString prState = str(st.value(QStringLiteral("integration")).toObject().value(QStringLiteral("pr")).toObject(), "state");
-        if (!str(held, "pr_url").isEmpty() && (prState.isEmpty() || prState == QLatin1String("OPEN"))) {
-            const int n = held.value(QStringLiteral("pr_number")).toInt();
-            parts << QStringLiteral("%1 stays as it is until then").arg(n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("its PR"));
-        }
+        if (!str(held, "pr_url").isEmpty() && (prState.isEmpty() || prState == QLatin1String("OPEN")))
+            parts << QStringLiteral("its PR stays as it is until then");
         sortedNeeds << QJsonObject{
             {QStringLiteral("id"), sid},
             {QStringLiteral("stack"), sid},
@@ -4568,8 +4617,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             {QStringLiteral("kind"), loose ? QStringLiteral("Not ready for PR") : QStringLiteral("Stack not ready")},
             {QStringLiteral("loose"), loose},
             {QStringLiteral("pr_state"), prState},
-            {QStringLiteral("where"), drafts.size() == 1 ? QStringLiteral("a draft fix waits for you")
-                                                         : QStringLiteral("%1 draft fixes wait for you").arg(drafts.size())},
+            {QStringLiteral("where"), whereLine(sid, prLabelOf(st),
+                                                drafts.size() == 1 ? QStringLiteral("a draft fix waits for you")
+                                                                   : QStringLiteral("%1 draft fixes wait for you").arg(drafts.size()))},
             {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
             {QStringLiteral("held"), held},
             {QStringLiteral("drafts"), drafts}};
@@ -4585,18 +4635,6 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     for (const QJsonValue& v : needs)
         if (v.toObject().value(QStringLiteral("kind")).toString() == QLatin1String("Unsent")) sortedNeeds << v;
 
-    // Loose items as trees: a fix hangs off the loose item it fixes (itself
-    // a fix or not). One whose owner is gone, dropped or in a stack stands
-    // on its own, so it's never lost with it.
-    auto looseOwner = [&](const QString& id) -> QString {
-        const QJsonObject o = byId.value(id);
-        const QString f = str(o, "fix_of");
-        const QJsonObject owner = byId.value(f);
-        if (f.isEmpty() || owner.isEmpty() || !str(o, "stack").isEmpty() || !str(owner, "stack").isEmpty() ||
-            str(o, "state") == QLatin1String("dropped") || str(owner, "state") == QLatin1String("dropped"))
-            return {};
-        return f;
-    };
     QHash<QString, QStringList> looseFixesOf;  // owner → its own fixes, in panel order
     for (const QString& id : order)
         if (const QString f = looseOwner(id); !f.isEmpty()) looseFixesOf[f] << id;

@@ -779,7 +779,7 @@ private slots:
         p.daemon.integ["sone1"] = {{"status", "outstanding"}, {"next_action", "push_to_pr"}, {"pr", pr},
                                    {"reason", why}, {"outstanding", left}};
         p.open(width);
-        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("PR #9 is missing 1 accepted item"));
+        QCOMPARE(p.text("queueNextHeadline:sone1"), QString("PR is missing 1 accepted item"));
         QCOMPARE(p.text("queueStackPr:sone1"), QString("Update PR"));
         QCOMPARE(p.text("queueNextWhy:sone1"), brief ? QString() : why);
         QCOMPARE(p.shown("queueNextRemains:qone1"), !brief);

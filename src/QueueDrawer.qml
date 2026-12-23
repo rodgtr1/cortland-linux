@@ -413,7 +413,7 @@ Rectangle {
             anchors.rightMargin: drawer.v.px(8)
             anchors.verticalCenter: parent.verticalCenter
             elide: Text.ElideRight
-            text: (drawer.it.id || "") + " · " + (drawer.it.where || "")
+            text: drawer.v.placeOf(drawer.it)
             color: drawer.v.cSub
             font.family: drawer.v.mono
             font.pixelSize: drawer.v.px(12)
