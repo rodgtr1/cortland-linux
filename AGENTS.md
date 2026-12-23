@@ -6,6 +6,7 @@
 - Stop processes by PID, never `pkill -f`, which can match your own shell.
 - In tests that fake a command on PATH, keep that PATH until the test ends. Background processes look names up late and would run the real command.
 - Keep Unix socket paths short: the limit is 107 bytes.
-- If someone using Cortland would notice the change, add a line for it under Unreleased in CHANGELOG.md. To cut a release, follow docs/release.md. Tag and publish only when asked, and never move a published tag.
+- If someone using Cortland would notice the change, end the commit's message with a line that starts `Changelog: ` and says what changed for them, in one or two plain sentences. It goes before any trailers, with a blank line between them. Don't edit CHANGELOG.md outside a release: every open PR would conflict there.
+- To cut a release, follow docs/release.md; CHANGELOG.md is written then, as it describes. Tag and publish only when asked, and never move a published tag.
 - Don't add AI attribution to commits or PRs.
 - The macOS app is a separate repository. Don't change it from here.

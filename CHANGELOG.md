@@ -1,9 +1,9 @@
 # Changelog
 
-What changed in each release, newest first. Add a line under Unreleased for any
-change someone using Cortland would notice, under one of these headings: "New
-features", "Changes and fixes", "Removed". `bin/release` turns that section into
-the next release's.
+What changed in each release, newest first. Written at release time from the
+`Changelog: ` lines in commit messages, as docs/release.md says: don't edit it in
+other changes. Headings: "New features", "Changes and fixes", "Removed".
+`bin/release` turns the Unreleased section into the next release's.
 
 ## Unreleased
 

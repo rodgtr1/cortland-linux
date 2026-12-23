@@ -10,9 +10,12 @@ back: people install it at once.
 
 ## Between releases
 
-Any change someone using Cortland would notice gets a line under Unreleased in
-`CHANGELOG.md`, in the same pull request. Write it for them, not for the repo:
-leave out tests, CI and refactors.
+Any change someone using Cortland would notice says so in its commit message,
+on a line that starts `Changelog: `, after a blank line and before any trailers.
+Write it for them, not for the repo: leave out tests, CI and refactors.
+
+Don't edit `CHANGELOG.md` until a release. When every pull request added a line
+to the same list, each merge put the others in conflict.
 
 ## Pick the version
 
@@ -25,20 +28,34 @@ The Mac app is released separately and its version can differ.
 
 ## Release
 
-1. **Prepare.** On a branch from an up-to-date `main`:
+1. **Write the changelog.** On a branch from an up-to-date `main`, with its
+   tags (`git fetch --tags`), list the `Changelog: ` lines since the last
+   release:
+
+   ```sh
+   bin/release --changes
+   ```
+
+   Put them under Unreleased in `CHANGELOG.md`, with anything already there,
+   grouped under "New features", "Changes and fixes" and "Removed". Then read
+   `git log` since the last tag for noticeable changes that have no line.
+   Commit it.
+
+2. **Prepare.** On the same branch:
 
    ```sh
    bin/release 1.0.1
    ```
 
    It sets the version in every file that holds it, moves Unreleased into a
-   dated section, and prints the steps below for that version. It edits files
-   and nothing else, and stops before the first edit if something is wrong.
-   Read `git diff`, commit, and merge to `main`.
+   dated section, and prints the steps below for that version, with the
+   `Changelog: ` lines again to check against the section. It edits files and
+   nothing else, and stops before the first edit if something is wrong. Read
+   `git diff`, commit, and merge to `main`.
 
-2. **Wait for "Build and test" to pass on `main`.**
+3. **Wait for "Build and test" to pass on `main`.**
 
-3. **Tag that commit** and push the tag:
+4. **Tag that commit** and push the tag:
 
    ```sh
    git switch main && git pull
@@ -49,17 +66,17 @@ The Mac app is released separately and its version can differ.
    the files, test the AppImage on four distros, and attach everything to a
    draft release.
 
-4. **Add the notes** once both workflows have passed:
+5. **Add the notes** once both workflows have passed:
 
    ```sh
    bin/release --notes 1.0.1 | gh release edit v1.0.1 --notes-file -
    ```
 
-5. **Check the draft.** It has seven files: the AppImage, a `cortlandd` tarball
+6. **Check the draft.** It has seven files: the AppImage, a `cortlandd` tarball
    for x86_64 and one for aarch64, a `.sha256` for each of the three, and
    `manifest.json`. Read the notes once more.
 
-6. **Publish.** This is when people get it:
+7. **Publish.** This is when people get it:
 
    ```sh
    gh release edit v1.0.1 --draft=false --latest
@@ -67,7 +84,7 @@ The Mac app is released separately and its version can differ.
 
    The download links can give a 404 for the first minute or two.
 
-7. **Fill in the Arch checksums**, on an Arch machine, and commit the result to
+8. **Fill in the Arch checksums**, on an Arch machine, and commit the result to
    `main`:
 
    ```sh
@@ -77,7 +94,7 @@ The Mac app is released separately and its version can differ.
    The files don't exist until the release does, so the tag's own PKGBUILD has
    `SKIP` for them. Leave the tag alone; this is for `main`'s copy.
 
-8. **Try it:** run the one-line install from the README. Arch builds from
+9. **Try it:** run the one-line install from the README. Arch builds from
    source, which the AppImage tests don't cover, so try it there first.
 
 ## When something is wrong
@@ -97,10 +114,11 @@ Release it from the last release instead of from `main`:
 git switch -c release/1.0.1 v1.0.0
 ```
 
-Fix it there, add its changelog line, and run `bin/release 1.0.1`. Push the
-branch and run "Build and test" on it from the Actions tab, since only `main`
+Fix it there, list the fix under Unreleased in `CHANGELOG.md`, and run
+`bin/release 1.0.1`. Push the branch and run "Build and test" on it from the
+Actions tab, since only `main`
 and pull requests run it on their own. Then tag that branch's commit and carry
-on from step 4. Merge the branch into `main` afterwards, so the fix and the new
+on from step 5. Merge the branch into `main` afterwards, so the fix and the new
 version are there too.
 
 `bin/release` came after v1.0.0: on a branch from that tag, bring over
