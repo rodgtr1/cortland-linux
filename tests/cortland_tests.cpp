@@ -4380,6 +4380,25 @@ private slots:
         refused(R"({"asked": "a", "kind": "screenshot", "steps": [{"expect": "#a", "text": "x", "value": "y"}]})",
                 "not both");
         refused(R"({"asked": "a", "kind": "screenshot", "steps": [{"reload": false}]})", "takes true");
+        // "value" is only for a field: a selector naming anything else is refused.
+        auto valueOn = [](const char* sel) {
+            const QJsonObject step{{"expect", QString::fromUtf8(sel)}, {"value", "v"}};
+            const QJsonObject part{{"asked", "a"}, {"kind", "screenshot"}, {"steps", QJsonArray{step}}};
+            return QJsonDocument(QJsonObject{{"summary", "s"}, {"parts", QJsonArray{part}}}).toJson();
+        };
+        const QList<QPair<const char*, const char*>> notFields{{"li#first", "li#first is a <li>; use \"text\""},
+                                                               {"#list > LI.done", "a <li>"},
+                                                               {"p, div", "a <p>"},
+                                                               {"form button", "a <button>"},
+                                                               {"li:has(input)", "a <li>"}};
+        for (const auto& [sel, why] : notFields) {
+            QVERIFY2(!proof::parse(valueOn(sel), &p, &error), sel);
+            QVERIFY2(error.contains(QLatin1String(why)), qPrintable(error));
+        }
+        // A field, or what only the page can tell, is kept.
+        for (const char* sel : {"#name", "input[name='a b']", "form select", "textarea.notes", "div input, select",
+                                ".x", "*", "text=Name", "div [data-x='p, li']", "ul :is(input)"})
+            QVERIFY2(proof::parse(valueOn(sel), &p, &error), qPrintable(QString::fromUtf8(sel) + ": " + error));
 
         // A command part's judgment, from what Cortland ran.
         auto command = [](const QString& run, proof::Ran ran, proof::Expect expect = {}) {

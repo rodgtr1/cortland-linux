@@ -2328,12 +2328,16 @@ whoever handles `task_proof`, through `VerifyModel::runProofShots` and
 text, "into"?: sel}`, `{"wait": sel}` or `{"wait": ms}` (0–10000), `{"shot":
 caption}`, `{"reload": true}` (reloads and waits for the new page to load), or
 one of the checks: `{"expect": sel}` (a visible match), `{"expect": sel,
-"text": t}` (a visible match whose shown text contains `t`: an input's or
-textarea's text, a select's chosen option labels, never their hidden values,
-else the rendered text; whitespace is collapsed, so `t` can't be blank),
-`{"expect": sel, "value": v}` (a visible form field, an input, textarea or
-select (its chosen option's value), whose value is exactly `v`, which may be
-`""`: an empty field; anything else isn't a field), `{"gone": sel}`
+"text": t}` (a visible match whose shown text, what the person reads,
+contains `t`: an input's or textarea's text (a password shows none, a button
+its label), a select's chosen option labels, never their hidden values, else
+the rendered text, list items included; whitespace is collapsed, so `t` can't
+be blank), `{"expect": sel, "value": v}` (a visible form field, an input,
+textarea or select (its chosen option's value), whose underlying value is
+exactly `v`, which may be `""`: an empty field; `"value"` on anything else is
+an error, refused when the proof is read if the selector names another tag,
+such as `li#first`, and otherwise failing the step at once when the page's
+match isn't a field), `{"gone": sel}`
 (no visible match); a selector is CSS or `text=…`, never `text=` with nothing
 (or only spaces or quotes) after it, which would match anything. Visible
 means a box of some size, with neither the element nor an ancestor hidden,

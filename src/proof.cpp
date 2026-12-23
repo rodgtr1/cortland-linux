@@ -1197,6 +1197,39 @@ bool blankTextSelector(const QString& selector) {
         t = t.mid(1, t.size() - 2).simplified();
     return t.isEmpty();
 }
+
+// The element a CSS selector names by tag, when every alternative names one
+// that isn't a form field ("li", "div > p", "h1.title"): such a selector has
+// no value to check. Empty when any alternative could be a field (an input,
+// textarea or select, or no tag, as in "#name" or ".x", which only the page
+// can tell). "text=" finds by shown text, so the page tells that too.
+QString nonFieldTag(const QString& selector) {
+    if (selector.startsWith(QStringLiteral("text="))) return {};
+    // Brackets and parentheses hold attribute values and pseudo-class
+    // arguments, which may hold anything, commas and spaces included.
+    QString flat;
+    int depth = 0;
+    for (const QChar c : selector) {
+        if (c == QLatin1Char('[') || c == QLatin1Char('(')) {
+            if (!depth++) flat += c;
+        } else if (c == QLatin1Char(']') || c == QLatin1Char(')')) {
+            if (depth && !--depth) flat += c;
+        } else if (!depth) {
+            flat += c;
+        }
+    }
+    static const QRegularExpression last(QStringLiteral("([^\\s>+~]*)\\s*$"));
+    static const QRegularExpression tag(QStringLiteral("^(?:[\\w-]*\\|)?([A-Za-z][\\w-]*)"));
+    QString named;
+    for (const QString& alt : flat.split(QLatin1Char(','))) {
+        const QString compound = last.match(alt).captured(1);
+        const QString t = tag.match(compound).captured(1).toLower();
+        if (t.isEmpty() || t == QLatin1String("input") || t == QLatin1String("textarea") || t == QLatin1String("select"))
+            return {};
+        if (named.isEmpty()) named = t;
+    }
+    return named;
+}
 }  // namespace
 
 bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
@@ -1273,6 +1306,15 @@ bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
             // would be in any text. A "value" may be empty: an empty field.
             if (step.text && step.text->simplified().isEmpty())
                 return fail(error, where + QStringLiteral("\"text\" is blank; leave it out to expect only that it's visible"));
+            // Only a field has a value; "value" on anything else would
+            // never hold, or would read something the person doesn't see.
+            if (step.field) {
+                const QString tag = nonFieldTag(step.value);
+                if (!tag.isEmpty())
+                    return fail(error, where + QStringLiteral("\"value\" is for a form field (input, textarea or select), "
+                                                              "and %1 is a <%2>; use \"text\" for what it shows")
+                                                   .arg(step.value, tag));
+            }
         }
         if (step.action == QLatin1String("type")) {
             const QJsonValue into = o.value(QStringLiteral("into"));

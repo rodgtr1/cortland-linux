@@ -9142,6 +9142,7 @@ max_auto_rounds = 3
                 "<select id=state><option value=draft>Draft</option>"
                 "<option value=Saved selected>Unsaved changes</option></select>\n"
                 "<ol><li id=first>Write the report</li></ol>\n"
+                "<input id=secret type=password value=hunter2>\n"
                 "<script>\n"
                 "const key = 'name-NAME';\n"
                 "document.getElementById('name').value = localStorage.getItem(key) || '';\n"
@@ -9256,7 +9257,10 @@ max_auto_rounds = 3
               << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"text=Draft\"}]")
               << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"text=Unsaved changes\"}]")
               << parsed("[{\"open\": \"/status.html\"}, {\"expect\": \"text=Draft\"}]")
-              << parsed("[{\"open\": \"/status.html\"}, {\"expect\": \"text=Unsaved changes\"}]");
+              << parsed("[{\"open\": \"/status.html\"}, {\"expect\": \"text=Unsaved changes\"}]")
+              // A password shows dots: its value is there, its text isn't.
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#secret\", \"text\": \"hunter2\"}]")
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#secret\", \"value\": \"hunter2\"}]");
         QList<QList<proof::Step>> steps;
         for (const proof::Part& part : parts) steps << part.steps;
         QList<proof::Ran> got;
@@ -9266,8 +9270,8 @@ max_auto_rounds = 3
             done = true;
         });
         QVERIFY(QTest::qWaitFor([&] { return done; }, 120000));
-        QCOMPARE(got.size(), 26);
-        for (int i = 0; i < 26; ++i) parts[i].ran = got[i];
+        QCOMPARE(got.size(), 28);
+        for (int i = 0; i < 28; ++i) parts[i].ran = got[i];
         using E = proof::Evidence;
 
         // Kept across the reload: every expect held.
@@ -9387,7 +9391,9 @@ max_auto_rounds = 3
         // The list item: its text, and no value.
         QVERIFY2(got[16].state == "passed", qPrintable(got[16].note));
         QCOMPARE(got[17].state, QStringLiteral("failed"));
-        QVERIFY2(got[17].note.contains("isn't a form field"), qPrintable(got[17].note));
+        QVERIFY2(got[17].note.contains("#first is not a form field"), qPrintable(got[17].note));
+        // Said at once, not after the step's whole time of polling.
+        QVERIFY2(got[17].durationMs < 5000, qPrintable(QString::number(got[17].durationMs)));
         // The hidden toast: neither check finds it shown, so no Works.
         for (int i : {18, 19}) {
             QCOMPARE(got[i].state, QStringLiteral("failed"));
@@ -9415,6 +9421,10 @@ max_auto_rounds = 3
             QVERIFY2(got[i].state == "passed", qPrintable(got[i].note));
             QCOMPARE(proof::evidence(parts[i]), E::Verified);
         }
+        // The password: its typed value isn't shown text.
+        QCOMPARE(got[26].state, QStringLiteral("failed"));
+        QVERIFY2(got[26].note.contains("expected #secret to show \"hunter2\"; it shows \"\""), qPrintable(got[26].note));
+        QVERIFY2(got[27].state == "passed", qPrintable(got[27].note));
         // Typing read back, as text or across a #fragment: never Works.
         for (int i : {8, 9}) {
             p.parts = {parts[i]};

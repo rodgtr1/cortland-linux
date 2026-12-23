@@ -776,14 +776,17 @@ QString checkScript(const proof::Step& step) {
     if (e.tagName === 'SELECT')
       return Array.from(e.selectedOptions || []).map(o => o.label || o.text).join(', ');
     if (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT') {
-      if (/^(checkbox|radio|hidden|file|color|range)$/i.test(e.type || '')) return e.innerText || '';
+      // A password shows dots, not what was typed; these others show no text.
+      if (/^(password|checkbox|radio|hidden|file|color|range)$/i.test(e.type || '')) return '';
       return String(e.value);
     }
     return shownText(e);
   };
   if ('value' in w) {
     const v = found.map(valueOf);
-    if (v.every(x => x === null)) return {ok: false, seen: '', notField: true};
+    // Not a field now won't be one later: say so at once, not after polling.
+    if (v.every(x => x === null))
+      return {error: 'not a form field (an input, textarea or select), so it has no value; "text" checks what it shows'};
     return {ok: v.some(x => x === w.value), seen: v.find(x => x !== null)};
   }
   if ('text' in w) {
@@ -1166,8 +1169,6 @@ void Capture::check(const proof::Step& step) {
                 why = tr("%1 is still on the page (waited %n s)", nullptr, waited).arg(step.value);
             else if (o.value(QStringLiteral("none")).toBool() || !error.isEmpty())
                 why = tr("nothing on the page matches %1 (waited %n s)", nullptr, waited).arg(step.value);
-            else if (o.value(QStringLiteral("notField")).toBool())
-                why = tr("%1 isn't a form field, so it has no value").arg(step.value);
             else if (step.field)
                 why = tr("expected %1 to have the value \"%2\"; it has \"%3\"").arg(step.value, *step.field, seen);
             else

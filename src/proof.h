@@ -215,8 +215,9 @@ constexpr int kMaxExpectTexts = 10;
 //   {"shot": "caption"}          a screenshot, captioned
 //   {"reload": true}             reloads the page and waits for it to load
 //   {"expect": "<selector>"}     checks a match is visible; with "text": "…" that
-//                                its text contains it, with "value": "…" that the
-//                                field's value is exactly it (polls up to the step's time)
+//                                its shown text contains it (a select's option label),
+//                                with "value": "…" that the field's (input, textarea,
+//                                select) value is exactly it (polls up to the step's time)
 //   {"gone": "<selector>"}       checks nothing visible matches (polls likewise)
 // A selector is CSS ("#save", "button.primary") or "text=Save" (the
 // smallest visible element whose text is, or else contains, "Save").
