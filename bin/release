@@ -2,6 +2,8 @@
 # Prepares a release: sets the version everywhere it is written down, and
 # turns CHANGELOG.md's Unreleased section into that version's.
 #
+#   bin/release --changes      list the "Changelog: " lines in the commits since
+#                              the last release, to write CHANGELOG.md from
 #   bin/release 1.0.1          edit the files, then say what to do next
 #   bin/release --notes 1.0.1  print the GitHub release notes for a version,
 #                              from its CHANGELOG.md section
@@ -24,7 +26,7 @@ AUR=aur/cortland/PKGBUILD
 DOWNLOADS="${CORTLAND_RELEASE_URL:-https://github.com/rodgtr1/cortland-linux/releases/download}"
 
 die() { echo "bin/release: $*" >&2; exit 1; }
-usage() { echo "usage: bin/release X.Y.Z | --notes X.Y.Z | --checksums" >&2; exit 2; }
+usage() { echo "usage: bin/release --changes | X.Y.Z | --notes X.Y.Z | --checksums" >&2; exit 2; }
 is_version() { printf '%s\n' "$1" | grep -qxE '(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}'; }
 
 work="$(mktemp -d)"
@@ -36,6 +38,16 @@ section() {
     awk -v want="$1" '
         /^## / { on = ($2 == want); next }
         on && (seen || NF) { seen = 1; print }' CHANGELOG.md
+}
+
+# The "Changelog: " lines in the commits since a tag, oldest first, one list
+# entry each. A wrapped one goes on until a blank line.
+changes() {
+    git log --reverse --format='%B%n' "$1..HEAD" | awk '
+        /^Changelog: / { if (on) print line; on = 1; line = "- " substr($0, 12); next }
+        !NF { if (on) print line; on = 0 }
+        on { sub(/^[ \t]+/, ""); line = line " " $0 }
+        END { if (on) print line }'
 }
 
 # The PKGBUILD with the checksum of each file from our own release (a source
@@ -57,6 +69,7 @@ with_sums() {  # PKGBUILD [checksums]
 
 case "$#:${1:-}" in
     2:--notes) mode=notes new="${2#v}" ;;
+    1:--changes) mode=changes new=0.0.0 ;;
     1:--checksums) mode=checksums new="$(sed -n 's/^pkgver=//p' "$AUR")" ;;
     1:*) mode=bump new="${1#v}" ;;
     *) usage ;;
@@ -101,13 +114,23 @@ fi
 
 old="$(sed -n 's/.*kAppVersion = "\([^"]*\)".*/\1/p' src/doctor.h)"
 is_version "$old" || die "can't read the current version from src/doctor.h"
+tagged=1
+git rev-parse -q --verify "refs/tags/v$old" >/dev/null || tagged=0
+
+if [ "$mode" = changes ]; then
+    [ "$tagged" = 1 ] || die "the tag v$old isn't here: run git fetch --tags"
+    changes "v$old"
+    exit 0
+fi
+
 [ "$new" != "$old" ] || die "the version is already $old"
 [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$new" ] ||
     die "$new is older than the current version, $old"
 ! git rev-parse -q --verify "refs/tags/v$new" >/dev/null || die "the tag v$new already exists"
 [ -f CHANGELOG.md ] || die "CHANGELOG.md is missing"
 grep -qx '## Unreleased' CHANGELOG.md || die "CHANGELOG.md has no '## Unreleased' heading"
-section Unreleased | grep -q '^[-*] ' || die "nothing is listed under Unreleased in CHANGELOG.md"
+section Unreleased | grep -q '^[-*] ' ||
+    die "nothing is listed under Unreleased in CHANGELOG.md: write it from bin/release --changes"
 
 # Edits go to copies first, so a problem leaves the checkout as it was.
 files=''
@@ -160,6 +183,13 @@ if [ -n "$left" ]; then
     echo
     echo "$old is still here. Check that none of these is Cortland's version:"
     printf '%s\n' "$left" | cut -c1-160 | sed 's/^/  /'
+fi
+echo
+if [ "$tagged" = 0 ]; then
+    echo "The tag v$old isn't here, so the commits' Changelog lines weren't checked."
+elif listed="$(changes "v$old")" && [ -n "$listed" ]; then
+    echo "Changes the commits since v$old name. Check that CHANGELOG.md has each:"
+    printf '%s\n' "$listed" | sed 's/^/  /'
 fi
 cat <<NEXT
 

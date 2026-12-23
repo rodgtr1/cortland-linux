@@ -48,6 +48,25 @@ refused() {  # what it says, arguments...
     [ -z "$(git status --porcelain)" ] || fail "$name: it edited files"
 }
 
+name="changes without the tag"; refused "fetch --tags" --changes
+g tag "v$old"
+name="changes"
+g commit -q --allow-empty -m "Not noticeable"
+g commit -q --allow-empty -m "One
+
+Why it was done.
+
+Changelog: A first change
+that wraps
+
+Reviewed-by: someone"
+g commit -q --allow-empty -m "Two
+
+Changelog: A second change"
+bin/release --changes > "$WORK/out"
+[ "$(cat "$WORK/out")" = "- A first change that wraps
+- A second change" ] || fail "$name: got $(cat "$WORK/out")"
+
 name="nothing under Unreleased"; refused "nothing is listed" "$new"
 sed -i 's/^## Unreleased$/&\n\n### Fixes\n\n- A new fix/' CHANGELOG.md
 name="uncommitted changes"
@@ -73,6 +92,7 @@ sed -i 's/^pkgrel=.*/pkgrel=3/' "$WORK/p"
 cat "$WORK/p" > $aur
 g commit -qam sums --allow-empty
 bin/release "$new" > "$WORK/out" 2>&1 || { fail "$name: $(cat "$WORK/out")"; }
+has "$WORK/out" "  - A first change that wraps"
 for f in $held $aur; do
     has "$f" "$new"
     ! grep -qE "(VERSION|ersion|pkgver|v)[^0-9]*$oldre([^0-9.]|\$)" "$f" || fail "$name: $f still has $old"
