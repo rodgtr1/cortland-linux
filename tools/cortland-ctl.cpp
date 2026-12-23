@@ -1085,6 +1085,14 @@ QJsonObject makeRequest(const QStringList& args) {
     exit(1);
 }
 
+// `events` answers {"ok":false,"error":…} in place of the stream when it
+// refuses (too many subscribers, no such pane): that's no event.
+void failIfRefused(const QJsonObject& line) {
+    if (!line.contains("ok") || line.value("ok").toBool()) return;
+    const QString error = line.value("error").toString();
+    fail(error.isEmpty() ? QStringLiteral("Cortland rejected the request") : error);
+}
+
 int runEvents(const QStringList& args) {
     QJsonObject r{{"action", "events"}};
     for (int i = 0; i < args.size(); ++i) {
@@ -1101,6 +1109,7 @@ int runEvents(const QStringList& args) {
     }
     auto runStream = [&] {
         return ipc::stream(r, [](const QByteArray& line) {
+            failIfRefused(QJsonDocument::fromJson(line).object());
             fwrite(line.constData(), 1, size_t(line.size()), stdout);
             fflush(stdout);
         });
@@ -1181,21 +1190,18 @@ int runWaitEvent(const QStringList& args) {
         }
     }
     QByteArray matched;
-    auto outcome = ipc::waitForLine(r, timeout, [&](const QByteArray& line) {
+    const auto match = [&](const QByteArray& line) {
         const QJsonObject e = QJsonDocument::fromJson(line).object();
+        failIfRefused(e);
         if (e.isEmpty() || e.value("type").toString() == "hello") return false;
         matched = line;
         return true;
-    });
+    };
+    auto outcome = ipc::waitForLine(r, timeout, match);
     if (outcome == ipc::WaitOutcome::Disconnected) {
         for (int attempt = 0; attempt < 20; ++attempt) {
             ::usleep(100000);
-            outcome = ipc::waitForLine(r, timeout, [&](const QByteArray& line) {
-                const QJsonObject e = QJsonDocument::fromJson(line).object();
-                if (e.isEmpty() || e.value("type").toString() == "hello") return false;
-                matched = line;
-                return true;
-            });
+            outcome = ipc::waitForLine(r, timeout, match);
             if (outcome != ipc::WaitOutcome::Disconnected) break;
         }
     }

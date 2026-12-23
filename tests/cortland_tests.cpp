@@ -5629,7 +5629,9 @@ private slots:
             return QJsonObject{{"sessions", QJsonObject{{sid, s}}}};
         };
         QStringList told;
+        QList<QJsonObject> events;  // for cortlandd's `events` subscribers, at the same moments
         const auto listen = [&](Automation& a) {
+            connect(&a, &Automation::commandEvent, this, [&](const QJsonObject& e) { events << e; });
             connect(&a, &Automation::shellCommandFinished, this, [&](const QString& session) { told << session; kept.clear(); });
         };
         {
@@ -5647,11 +5649,18 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("agent-2"), 15000);
             QCOMPARE(finished.count(), 1);
             QCOMPARE(told, QStringList{sid});
+            QCOMPARE(events.size(), 1);
+            QCOMPARE(events[0].value("type").toString(), QString("command"));
+            QCOMPARE(events[0].value("pane_id").toString(), pane);
+            QCOMPARE(events[0].value("command").toString(), QString("ls"));
+            QCOMPARE(events[0].value("exit_code").toInt(-1), 0);
+            QVERIFY(events[0].contains("duration") && events[0].contains("at"));
             kept = log;
             automation.applyDaemonSnapshot(snapshot());
             QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), pane, 15000);
         }
         told.clear();
+        events.clear();
         {
             Automation automation;
             listen(automation);
@@ -5666,6 +5675,7 @@ private slots:
             QCOMPARE(finished[0][0].toString(), QStringLiteral("ls"));
             QTRY_COMPARE_WITH_TIMEOUT(automation.paneRunningSession(log), pane, 15000);
             QCOMPARE(told, QStringList());
+            QVERIFY(events.isEmpty());
 
             // The agent ends; something else runs there, which has no session.
             view.sendText("\x04");
@@ -5673,6 +5683,7 @@ private slots:
             view.sendText("printf '\\033]133;D;0\\033\\\\'; echo other-$((1+1)); cat\n");
             QTRY_VERIFY_WITH_TIMEOUT(view.visibleText().contains("other-2") && view.isBusySession(), 15000);
             QCOMPARE(told, QStringList{sid});
+            QCOMPARE(events.size(), 1);
             QCOMPARE(automation.paneRunningSession(log), QString());
         }
         {

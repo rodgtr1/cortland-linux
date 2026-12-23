@@ -416,6 +416,9 @@ private:
     void replyEvictedTask(IpcConnection* conn, const QString& action, const EvictedTask& t) const;
     QJsonObject buildStateSnapshot() const;
     void broadcastIpcEvent(const QJsonObject& event);
+    // Whether this window is the one whose word on the session's finished
+    // commands counts (several may show it).
+    bool reportsCommands(const DaemonSession* session, const QString& windowToken) const;
     void handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);
     void handleWaitAgentStatus(IpcConnection* conn, DaemonSession* session, const QString& status, int timeoutMs);
     void resolveStatusWaiters(const QString& sessionId, const QString& newState, bool closed);

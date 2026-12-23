@@ -189,7 +189,10 @@ void Automation::registerPane(TerminalView* view) {
                 // log cortlandd gave is of an agent started since.
                 if (!view->replaying()) {
                     m_paneLog.remove(view->paneId());
-                    if (!view->daemonSessionId().isEmpty()) emit shellCommandFinished(view->daemonSessionId());
+                    if (!view->daemonSessionId().isEmpty()) {
+                        emit shellCommandFinished(view->daemonSessionId());
+                        emit commandEvent(e);
+                    }
                 }
                 // A failure in the pane the person is looking at needs no
                 // reminder; anywhere else it waits for a visit.

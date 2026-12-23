@@ -773,6 +773,10 @@ int main(int argc, char* argv[]) {
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("command_finished")},
                                             {QStringLiteral("sessionId"), sessionId}});
         });
+        QObject::connect(&automation, &Automation::commandEvent, &daemonControl, [&](const QJsonObject& event) {
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("ipc_event")},
+                                            {QStringLiteral("event"), event}});
+        });
         QObject::connect(&automation, &Automation::paneRegistered, &daemonControl, [&](TerminalView* view) {
             auto pushMeta = [&daemonControl, view] {
                 if (!view || view->daemonSessionId().isEmpty()) return;

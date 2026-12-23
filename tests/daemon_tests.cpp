@@ -3895,15 +3895,281 @@ private slots:
             QTRY_COMPARE_WITH_TIMEOUT(server.server->liveEventSubscribersForTest(), 0, 2000);
         }
 
-        // The 66th is accepted: its stream opens and no refusal comes back.
+        // The 66th is accepted: its stream opens, with hello and no refusal.
         const int fd = subscribe();
         QVERIFY(fd >= 0);
         auto closeFd = qScopeGuard([&] { ::close(fd); });
         QTRY_COMPARE_WITH_TIMEOUT(server.server->liveEventSubscribersForTest(), 1, 2000);
         QTest::qWait(200);
-        pollfd p{fd, POLLIN, 0};
-        QCOMPARE(::poll(&p, 1, 0), 0);
+        char got[4096];
+        const ssize_t n = ::recv(fd, got, sizeof got, MSG_DONTWAIT);
+        QVERIFY(n > 0);
+        const QByteArray opened(got, n);
+        QCOMPARE(opened.count('\n'), 1);
+        QCOMPARE(QJsonDocument::fromJson(opened).object().value(QStringLiteral("type")).toString(), QStringLiteral("hello"));
         QCOMPARE(server.server->liveEventSubscribersForTest(), 1);
+    }
+
+    // `events` (protocol §4.1), as Automation::subscribe answers it: hello
+    // first, whatever the filters; then, unless backlog is false, each pane's
+    // last state, sorted by pane; then live events.
+    void eventsStreamStartsWithHelloAndTheBacklog() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString ids[] = {QStringLiteral("cccccccc-0000-4000-8000-000000000003"),
+                               QStringLiteral("aaaaaaaa-0000-4000-8000-000000000001"),
+                               QStringLiteral("bbbbbbbb-0000-4000-8000-000000000002")};
+        const auto report = [&](const QString& id, const char* status) {
+            return rig.ipc({{"action", "agent_status"}, {"pane_id", id}, {"status", status}})["ok"].toBool();
+        };
+        DaemonPty shells[3];
+        for (int i = 0; i < 3; ++i) {
+            shells[i].setSpawnMetadata(QJsonObject{{"paneId", ids[i]}, {"cwd", rig.repo}});
+            QVERIFY(shells[i].start("/bin/sh", {"-c", "exec sleep 120"}, rig.repo, {}, 80, 24, 0, 0));
+            QVERIFY(report(ids[i], "busy"));
+        }
+        const auto said = [](EventsFollower& f) {
+            QStringList out;
+            for (const QJsonObject& e : f.lines())
+                out << (e["type"].toString() + ' ' + e["pane_id"].toString().left(1) + ' ' + e["state"].toString()).trimmed();
+            return out;
+        };
+        const QStringList backlog{"hello", "agent_state a working", "agent_state b working", "agent_state c working"};
+
+        EventsFollower all, none, pane, odd, nobody;
+        QVERIFY(all.follow(rig.ctrl, {{"action", "events"}}));
+        QVERIFY(none.follow(rig.ctrl, {{"action", "events"}, {"backlog", false}}));
+        QVERIFY(pane.follow(rig.ctrl, {{"action", "events"}, {"pane_id", ids[2].toUpper()}}));
+        QVERIFY(odd.follow(rig.ctrl, {{"action", "events"}, {"type", "nonsense"}}));
+        QVERIFY(nobody.follow(rig.ctrl, {{"action", "events"}, {"pane_id", "dddddddd-0000-4000-8000-000000000004"}}));
+        QTRY_COMPARE_WITH_TIMEOUT(said(all), backlog, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(said(none), QStringList{"hello"}, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(said(pane), (QStringList{"hello", "agent_state b working"}), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(said(odd), QStringList{"hello"}, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(said(nobody), QStringList{"hello"}, 5000);
+        const QString at = all.lines().first()["at"].toString();
+        QVERIFY2(QRegularExpression(QStringLiteral("^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z$")).match(at).hasMatch(),
+                 qPrintable(at));
+
+        // Live from here, under the same filters.
+        QVERIFY(report(ids[2], "done"));
+        QVERIFY(report(ids[0], "done"));
+        const QStringList live{"agent_state b done", "agent_state c done"};
+        QTRY_COMPARE_WITH_TIMEOUT(said(all), backlog + live, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(said(none), QStringList{"hello"} + live, 5000);
+        QTest::qWait(200);
+        QCOMPARE(said(pane), (QStringList{"hello", "agent_state b working", "agent_state b done"}));
+        QCOMPARE(said(odd), QStringList{"hello"});
+        QCOMPARE(said(nobody), QStringList{"hello"});
+    }
+
+    // A follower of `events` in a sandboxed pane, whose lines land in a file.
+    static std::unique_ptr<DaemonPty> sandboxedFollower(HeadlessChecksRig& rig, const QString& ctl, const QString& id) {
+        auto pty = std::make_unique<DaemonPty>();
+        pty->setSpawnMetadata(QJsonObject{{"paneId", id}, {"cwd", rig.repo}, {"sandbox", true}, {"sandboxRoot", rig.repo}});
+        const QString script = QStringLiteral("'%1' events >'%2' 2>&1; exec sleep 120").arg(ctl, rig.dir.filePath("sandboxed.out"));
+        if (!pty->start("/bin/bash", {"-c", script}, rig.repo,
+                        {"CORTLAND_SOCKET_PATH=" + rig.ctrl, "CORTLAND_PANE_ID=" + id, "PATH=/usr/bin:/bin"}, 80, 24, 0, 0))
+            return nullptr;
+        return pty;
+    }
+
+    // A `diff` event names its pane approval_pane_id (protocol §13.4), so a
+    // pane-filtered subscriber gets none. A sandboxed one hears only of edits
+    // in panes it may see.
+    void diffEventsNameTheirPaneApart() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        DaemonControlClient window;
+        QVERIFY2(window.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(window.lastError()));
+        const QString own = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        DaemonPty plain;
+        plain.setSpawnMetadata(QJsonObject{{"paneId", rig.leadPane}, {"cwd", rig.repo}});
+        QVERIFY(plain.start("/bin/sh", {"-c", "exec sleep 120"}, rig.repo, {}, 80, 24, 0, 0));
+        const auto sandboxed = sandboxedFollower(rig, ctl, own);
+        QVERIFY(sandboxed);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read("sandboxed.out").contains("\"hello\""), 10000);
+
+        EventsFollower diffs, pane;
+        QVERIFY(diffs.follow(rig.ctrl, {{"action", "events"}, {"type", "diff"}}));
+        QVERIFY(pane.follow(rig.ctrl, {{"action", "events"}, {"pane_id", rig.leadPane}, {"backlog", false}}));
+        QTRY_VERIFY_WITH_TIMEOUT(!diffs.lines().isEmpty() && !pane.lines().isEmpty(), 5000);
+
+        // One edit in the plain pane, one from no known pane, then one in the sandboxed pane.
+        const QString gone = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const std::pair<QString, QString> edits[] = {{rig.leadPane, "PLAIN.txt"}, {gone, "GONE.txt"}, {own, "OWN.txt"}};
+        int wanted = 0;
+        for (const auto& [id, name] : edits) {
+            auto answer = QtConcurrent::run([ctrl = rig.ctrl, id = id, path = rig.repo + '/' + name] {
+                return sendIpcSync(ctrl, {{"action", "show_diff"}, {"pane_id", id}, {"path", path}, {"old", ""}, {"new", "x\n"}}, 10000);
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(diffs.ofType("diff").size() > wanted, 5000);
+            const QJsonObject e = diffs.ofType("diff").at(wanted);
+            QCOMPARE(e["approval_pane_id"].toString(), id);
+            QVERIFY(!e.contains("pane_id"));
+            if (e["decision"].toString() == "pending") {
+                QVERIFY(rig.ipc({{"action", "approval_resolve"}, {"id", e["id"]}, {"accepted", true}})["ok"].toBool());
+                ++wanted;
+            }
+            ++wanted;
+            QTRY_VERIFY_WITH_TIMEOUT(answer.isFinished(), 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(diffs.ofType("diff").size(), wanted, 5000);
+        }
+        // The sandboxed pane's own came last, so the others would be there by now.
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read("sandboxed.out").contains("OWN.txt"), 5000);
+        const QByteArray heard = rig.read("sandboxed.out");
+        QVERIFY2(!heard.contains("PLAIN.txt") && !heard.contains("GONE.txt"), heard.constData());
+        QVERIFY(pane.ofType("diff").isEmpty());
+    }
+
+    // A window tells cortlandd of each finished command (`ipc_event`), which
+    // passes it to `events` subscribers under their filters: once when two
+    // windows show the session, only for a pane that window shows, no other
+    // type, and to a sandboxed subscriber only for panes it may see.
+    void windowsCommandEventsReachTheEventsStream() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        DaemonControlClient winA, winB;
+        winA.setMultiAttach(true);
+        winB.setMultiAttach(true);
+        QVERIFY2(winA.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(winA.lastError()));
+        QVERIFY2(winB.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(winB.lastError()));
+        QVERIFY(winA.windowToken() != winB.windowToken());
+
+        const QString shared = rig.leadPane, own = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        auto ptyA = std::make_unique<DaemonPty>();
+        ptyA->setWindowToken(winA.windowToken());
+        ptyA->setSpawnMetadata(QJsonObject{{"paneId", shared}, {"cwd", rig.repo}});
+        QVERIFY(ptyA->start("/bin/sh", {"-c", "exec cat"}, rig.repo, {}, 80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(!ptyA->sessionId().isEmpty(), 5000);
+        const auto sandboxed = sandboxedFollower(rig, ctl, own);  // its window is neither of these
+        QVERIFY(sandboxed);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read("sandboxed.out").contains("\"hello\""), 10000);
+        DaemonPty ownInB;
+        ownInB.setWindowToken(winB.windowToken());
+        QVERIFY2(ownInB.attach(sandboxed->sessionId(), 80, 24, 0, 0), qPrintable(ownInB.lastError()));
+
+        EventsFollower all, pane, other, states;
+        QVERIFY(all.follow(rig.ctrl, {{"action", "events"}, {"backlog", false}}));
+        QVERIFY(pane.follow(rig.ctrl, {{"action", "events"}, {"pane_id", shared}, {"type", "command"}}));
+        QVERIFY(other.follow(rig.ctrl, {{"action", "events"}, {"pane_id", own}, {"type", "command"}}));
+        QVERIFY(states.follow(rig.ctrl, {{"action", "events"}, {"type", "agent_state"}, {"backlog", false}}));
+        QTRY_VERIFY_WITH_TIMEOUT(!all.lines().isEmpty() && !pane.lines().isEmpty() && !other.lines().isEmpty() &&
+                                     !states.lines().isEmpty(), 5000);
+
+        const auto event = [](const QString& id, const char* command, const char* type = "command") {
+            return QJsonObject{{"type", type}, {"pane_id", id}, {"command", command}, {"exit_code", 0},
+                               {"duration", 1.5}, {"at", "2026-01-01T00:00:00.000Z"}};
+        };
+        const auto tell = [](DaemonControlClient& w, const QJsonObject& e) {
+            w.sendWindowUpdate({{"kind", "ipc_event"}, {"event", e}});
+        };
+        const auto commands = [](EventsFollower& f) {
+            QStringList out;
+            for (const QJsonObject& e : f.ofType("command")) out << e["command"].toString();
+            return out;
+        };
+        // Alone, window A's word counts; B doesn't show that pane yet.
+        tell(winB, event(shared, "not-shown"));
+        tell(winA, event(shared, "forged", "agent_state"));
+        tell(winA, event(shared, "one"));
+        QTRY_COMPARE_WITH_TIMEOUT(commands(all), QStringList{"one"}, 5000);
+        QCOMPARE(all.ofType("command").first(), event(shared, "one"));  // whole, as the window said it
+
+        // Both show it, and B is the one in use: still one event.
+        DaemonPty ptyB;
+        ptyB.setWindowToken(winB.windowToken());
+        QVERIFY2(ptyB.attach(ptyA->sessionId(), 80, 24, 0, 0), qPrintable(ptyB.lastError()));
+        winB.sendWindowUpdate({{"kind", "focus"}, {"paneId", shared}});
+        tell(winA, event(shared, "two"));
+        tell(winB, event(shared, "two"));
+        tell(winB, event(own, "own"));  // B's word for a pane it shows; also after its "two"
+        QTRY_VERIFY_WITH_TIMEOUT(commands(all).contains("own") && commands(all).contains("two"), 5000);
+        QTest::qWait(200);
+        QCOMPARE(commands(all).count("two"), 1);
+        QVERIFY(!commands(all).contains("not-shown"));
+
+        // A's gone: B speaks for it.
+        ptyA.reset();
+        QTRY_VERIFY_WITH_TIMEOUT((tell(winB, event(shared, "three")), commands(all).contains("three")), 5000);
+
+        QTRY_VERIFY_WITH_TIMEOUT(commands(pane).contains("three"), 5000);
+        QVERIFY(!commands(pane).contains("own"));
+        QCOMPARE(commands(other), QStringList{"own"});
+        for (const QJsonObject& e : states.lines()) QVERIFY(e["command"].toString() != "forged");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read("sandboxed.out").contains("\"own\""), 5000);
+        const QByteArray heard = rig.read("sandboxed.out");
+        QVERIFY2(!heard.contains("\"one\"") && !heard.contains("\"two\"") && !heard.contains("\"three\""), heard.constData());
+    }
+
+    // Refused a subscription, `wait event` and `events` say why and fail,
+    // rather than print the refusal as an event. An event still comes after
+    // hello, which `wait event` skips.
+    void eventCommandsFailWhenRefused() {
+        const QString ctlBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-refuse-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortland.sock"));
+        QLocalServer fake;
+        QVERIFY(fake.listen(sock));
+        QByteArray reply;
+        QObject::connect(&fake, &QLocalServer::newConnection, &fake, [&] {
+            while (QLocalSocket* c = fake.nextPendingConnection()) {
+                const auto answer = [&reply, c] {
+                    if (!c->canReadLine()) return;
+                    c->readLine();
+                    c->write(reply);
+                    c->disconnectFromServer();
+                };
+                QObject::connect(c, &QLocalSocket::readyRead, c, answer);
+                QObject::connect(c, &QLocalSocket::disconnected, c, &QObject::deleteLater);
+                answer();
+            }
+        });
+        struct Ran { int code = -1; QByteArray out, err; };
+        const auto run = [&](const QStringList& args) {
+            QProcess ctl;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), sock);
+            ctl.setProcessEnvironment(env);
+            ctl.start(ctlBin, args);
+            Ran r;
+            if (QTest::qWaitFor([&] { return ctl.state() == QProcess::NotRunning; }, 10000)) r.code = ctl.exitCode();
+            else ctl.kill(), ctl.waitForFinished(2000);
+            r.out = ctl.readAllStandardOutput();
+            r.err = ctl.readAllStandardError();
+            return r;
+        };
+        const QList<QStringList> both{{"wait", "event", "--timeout", "5000"}, {"events"}};
+        for (const QStringList& args : both) {
+            reply = "{\"ok\":false,\"error\":\"Too many event subscribers\"}\n";
+            Ran r = run(args);
+            QCOMPARE(r.code, 1);
+            QCOMPARE(r.out, QByteArray());
+            QCOMPARE(r.err, QByteArray("Too many event subscribers\n"));
+            reply = "{\"ok\":false}\n";
+            r = run(args);
+            QCOMPARE(r.code, 1);
+            QCOMPARE(r.out, QByteArray());
+            QCOMPARE(r.err, QByteArray("Cortland rejected the request\n"));
+        }
+        const QByteArray event = "{\"type\":\"command\",\"exit_code\":0}\n";
+        reply = "{\"type\":\"hello\",\"at\":\"2026-01-01T00:00:00.000Z\"}\n" + event;
+        const Ran r = run(both[0]);
+        QCOMPARE(r.code, 0);
+        QCOMPARE(r.out, event);
     }
 
     // When the event stream refuses it (too many subscribers), `status
@@ -9865,7 +10131,7 @@ private slots:
         EventsFollower phone;
         QVERIFY(phone.follow(q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("events")},
                                           {QStringLiteral("type"), QStringLiteral("queue")}}));
-        QTRY_VERIFY_WITH_TIMEOUT((ipc("queue_stop", QString()), !phone.lines().isEmpty()), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT((ipc("queue_stop", QString()), !phone.ofType(QStringLiteral("queue")).isEmpty()), 5000);
         QVERIFY(ipc("queue_accept", QStringLiteral("qsrab")).value(QStringLiteral("ok")).toBool());
         QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
         auto publicReady = [&] {
@@ -9886,7 +10152,7 @@ private slots:
             // The same needs object the window hears.
             QCOMPARE(e.value(QStringLiteral("needs")).toObject(), ready[0]);
         }
-        for (const QJsonObject& e : phone.lines())
+        for (const QJsonObject& e : phone.lines().mid(1))  // after hello
             QCOMPARE(e.value(QStringLiteral("type")).toString(), QStringLiteral("queue"));
         QCOMPARE(ready[0].value(QStringLiteral("stack")).toString(), st.id);
         QCOMPARE(ready[0].value(QStringLiteral("title")).toString(), QStringLiteral("Parser"));
@@ -10162,15 +10428,17 @@ private slots:
                                            {QStringLiteral("type"), QStringLiteral("agent_state")}}));
         // Nothing queued in a backlog.
         QTest::qWait(300);
-        QVERIFY(queued.lines().isEmpty());
+        QCOMPARE(queued.lines().size(), 1);  // hello
         QVERIFY(all.ofType(QStringLiteral("queue")).isEmpty());
 
         int stops = 0;
-        QTRY_VERIFY_WITH_TIMEOUT((++stops, stop(), !queued.lines().isEmpty() &&
+        QTRY_VERIFY_WITH_TIMEOUT((++stops, stop(), !queued.ofType(QStringLiteral("queue")).isEmpty() &&
                                                        !all.ofType(QStringLiteral("queue")).isEmpty()),
                                  5000);
-        QVERIFY(queued.lines().size() <= stops);
-        for (const QJsonObject& e : queued.lines()) {
+        const QList<QJsonObject> changes = queued.ofType(QStringLiteral("queue"));
+        QCOMPARE(queued.lines().size(), changes.size() + 1);  // and hello
+        QVERIFY(changes.size() <= stops);
+        for (const QJsonObject& e : changes) {
             QCOMPARE(e.value(QStringLiteral("type")).toString(), QStringLiteral("queue"));
             QCOMPARE(e.value(QStringLiteral("root")).toString(), q.root);
             QCOMPARE(e.value(QStringLiteral("repo")).toString(), QFileInfo(q.root).fileName());
