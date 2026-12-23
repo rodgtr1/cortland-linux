@@ -186,6 +186,24 @@ Rectangle {
         boxFilled = b.filled || {}
         boxItem = id
     }
+    // The draft a card showed as you pressed its Answer: {item, question, key}.
+    // It goes in the box rather than the first offer, once this item's detail
+    // has it, but never over what you wrote or edited.
+    property var wanted: null
+    function answerFrom(id, question, key) {
+        wanted = { item: id, question: question, key: key }
+        focusAnswer()
+        Qt.callLater(syncBox)
+    }
+    function takeWanted() {
+        if (!wanted || wanted.item !== it.id) return
+        if (wanted.question !== questionKey) { wanted = null; return }
+        const o = offers.find(x => x.key === wanted.key)
+        if (!o) return  // the card is ahead of this detail
+        wanted = null
+        const mine = answer.text.trim() && !(boxFrom && answer.text === boxFrom.text)
+        if (!mine && !boxSent && !(boxFrom && boxFrom.key === o.key)) writeBox(o.text, offered(o))
+    }
     // The item's detail came: a new question starts over (an offer you didn't
     // touch goes with its question; what you wrote stays, and says so), and
     // the first offer goes into a box you haven't touched, once.
@@ -201,6 +219,7 @@ Rectangle {
             boxSent = false
             boxQuestion = questionKey
         }
+        takeWanted()
         for (const o of offers) {
             if (boxFilled[o.key]) continue
             const filled = Object.assign({}, boxFilled)
@@ -246,6 +265,7 @@ Rectangle {
         function onSelectedChanged() {
             feedback.text = ""
             drawer.prefilledFor = ""
+            drawer.wanted = null
             drawer.keepBox()
             drawer.openBox(drawer.v.selected)
             drawer.askingNow = false
@@ -1303,6 +1323,7 @@ Rectangle {
                         function onTextChanged() {
                             if (drawer.boxWriting) return
                             drawer.boxTouched = true
+                            drawer.wanted = null
                             if (!answer.text.trim()) { drawer.boxFrom = null; drawer.boxStale = false }
                         }
                     }
@@ -1539,6 +1560,31 @@ Rectangle {
                         qv: drawer.v
                         text: qsTr("Cancel")
                         onClicked: { overruleText.text = ""; drawer.overruling = false }
+                    }
+                }
+            }
+
+            // What the risky change alarm has for its worker (riskcenter.h),
+            // as the Agents panel shows it: ignoring one is done there.
+            Column {
+                objectName: "queueDrawerRisks"
+                readonly property var warnings: drawer.it.pane && !drawer.readOnly
+                    ? (riskCenter.revision, riskCenter.warnings(drawer.it.pane)) : []
+                visible: warnings.length > 0
+                width: parent.width
+                spacing: drawer.v.px(6)
+                Heading { text: qsTr("Risk warnings") }
+                Repeater {
+                    model: parent.warnings
+                    delegate: Text {
+                        required property var modelData
+                        objectName: "queueDrawerRisk"
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: "\u26a0 " + modelData.message
+                        color: modelData.counts ? appTheme.error : appTheme.warning
+                        font.pixelSize: drawer.v.px(13)
                     }
                 }
             }

@@ -1179,6 +1179,21 @@ Rectangle {
             if (then) then(res)
         }, drafted || "", draftedBy || "")
     }
+    // The newest reply in a question's drafts (queue_show's `draft`): the one
+    // in, or while another is asked for (or came to nothing), the one before.
+    function draftReply(draft) {
+        if (!draft) return null
+        if (draft.state === "in") return draft
+        const earlier = draft.earlier || []
+        return earlier.length > 0 ? earlier[earlier.length - 1] : null
+    }
+    // A blocked card's Answer: the drawer's box, from the draft the card shows.
+    function answerCard(id, draft) {
+        const reply = draftReply(draft)
+        select(id)
+        if (reply && reply.text) drawer.answerFrom(id, String(draft.question_at || ""), "draft:" + (reply.at || ""))
+        else drawer.focusAnswer()
+    }
     // "Set up checks →": the repository's verify.toml (a starter when it has
     // none), in the editor.
     function setUpChecks() {
@@ -1226,6 +1241,91 @@ Rectangle {
     component Tap: TapHandler {
         gesturePolicy: TapHandler.ReleaseWithinBounds
         onPressedChanged: view.press(pressed)
+    }
+    // A blocked card's draft of your answer: the newest reply, and whether
+    // another agent is at it. The drawer has the rest, and all of a long one.
+    component DraftNote: Column {
+        id: note
+        property string itemId: ""
+        property var draft: null
+        readonly property var reply: view.draftReply(draft)
+        readonly property bool drafted: !!reply && !!reply.text
+        spacing: view.px(8)
+        Rectangle {
+            objectName: "queueNeedsDraft:" + note.itemId
+            visible: note.drafted
+            width: parent.width
+            height: draftCol.implicitHeight + 2 * draftCol.y
+            radius: view.px(8)
+            color: view.cLine
+            Column {
+                id: draftCol
+                x: view.px(12); y: view.px(10)
+                width: parent.width - 2 * x
+                spacing: view.px(6)
+                Text {
+                    objectName: "queueNeedsDraftBy:" + note.itemId
+                    width: parent.width
+                    text: note.drafted ? qsTr("Drafted by %1: edit it, then send").arg(drawer.draftByName(note.reply.by)) : ""
+                    textFormat: Text.PlainText
+                    color: view.cBlocked
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: view.px(12)
+                    font.weight: Font.DemiBold
+                }
+                Text {
+                    objectName: "queueNeedsDraftText:" + note.itemId
+                    width: parent.width
+                    text: note.drafted ? note.reply.text : ""
+                    textFormat: Text.PlainText
+                    color: view.cText
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 10
+                    elide: Text.ElideRight
+                    lineHeight: 1.15
+                    font.pixelSize: view.px(13)
+                }
+                Text {
+                    objectName: "queueNeedsDraftWhy:" + note.itemId
+                    visible: note.drafted && !!note.reply.why
+                    width: parent.width
+                    text: visible ? qsTr("Why: %1").arg(note.reply.why) : ""
+                    textFormat: Text.PlainText
+                    color: view.cSub
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 4
+                    elide: Text.ElideRight
+                    font.pixelSize: view.px(12)
+                    font.italic: true
+                }
+            }
+        }
+        Text {
+            objectName: "queueNeedsDraftYours:" + note.itemId
+            visible: !!note.reply && !note.drafted && !!note.reply.yours
+            width: parent.width
+            text: visible ? qsTr("%1 says it's yours to decide: %2")
+                                .arg(drawer.capital(drawer.draftByName(note.reply.by))).arg(note.reply.yours) : ""
+            textFormat: Text.PlainText
+            color: view.cText
+            wrapMode: Text.Wrap
+            maximumLineCount: 6
+            elide: Text.ElideRight
+            lineHeight: 1.15
+            font.pixelSize: view.px(12)
+        }
+        Text {
+            objectName: "queueNeedsDraftState:" + note.itemId
+            visible: !!note.draft && note.draft.state !== "in"
+            width: parent.width
+            text: !visible ? ""
+                  : note.draft.state === "asking" ? qsTr("Asked %1 to draft an answer").arg(drawer.draftByName(note.draft.by))
+                  : qsTr("%1's pane closed with no draft").arg(drawer.capital(drawer.draftByName(note.draft.by)))
+            textFormat: Text.PlainText
+            color: view.cSub
+            wrapMode: Text.WordWrap
+            font.pixelSize: view.px(12)
+        }
     }
     // Mark ready on a draft in the tracks list (a station, a fix, a loose
     // item), so you can switch drafts on without opening each drawer. Start
@@ -1893,6 +1993,7 @@ Rectangle {
                             readonly property bool unsent: n.kind === "Unsent"
                             // Stopped at its time limit, and Resume can carry it on.
                             readonly property bool timedOut: n.role === "review" && !unsent && !!n.timed_out && view.canResume(n)
+                            readonly property var draft: (n.role === "blocked" && !unsent && qm.drafts && qm.drafts[n.id]) || null
                             readonly property bool recheckable: n.role === "review" && !unsent && view.needsRecheck(n)
                             // A review card opens the review box; ready/held cards
                             // open the drawer on their latest phase (or loose item);
@@ -1978,6 +2079,13 @@ Rectangle {
                                     elide: Text.ElideRight
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)
+                                }
+                                // An agent's draft of your answer to its question.
+                                Loader {
+                                    width: parent.width
+                                    visible: active
+                                    active: !!card.draft
+                                    sourceComponent: DraftNote { itemId: card.n.id; draft: card.draft }
                                 }
                                 // Checks not cleared (failing, or a pass on an earlier
                                 // commit): why, and the one next step, as the drawer
@@ -2486,7 +2594,7 @@ Rectangle {
                                         visible: card.n.role === "blocked" && !card.unsent
                                         objectName: "queueNeedsAnswer:" + card.n.id
                                         text: qsTr("Answer…"); primary: true; fill: view.cBlocked; size: 32
-                                        onClicked: { view.select(card.n.id); drawer.focusAnswer() }
+                                        onClicked: view.answerCard(card.n.id, card.draft)
                                     }
                                     QueueButton {
                                         qv: view

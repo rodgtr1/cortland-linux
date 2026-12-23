@@ -1986,6 +1986,14 @@ How it works:
   send", with its reasoning below ("Why: …"). A `--yours` reply puts nothing
   in the box: "<Agent> says it's yours to decide: …". A pane Cortland opened
   closes once its draft is in.
+- **On the card:** the item's Needs you card shows the newest reply too:
+  "Drafted by <agent>: edit it, then send", the draft (its start, when it's
+  long) and "Why: …"; or "<Agent> says it's yours to decide: …". While one is
+  asked it says "Asked <agent> to draft an answer", and "<Agent>'s pane
+  closed with no draft" if none came, under an earlier reply if there is one.
+  **Answer…** opens the drawer with that draft in the box, unless you've
+  written something there. Only `queue_show` has drafts, so the shown panel
+  asks for them after each `queue_list`, for the questions that are yours.
 - **Logged:** the draft goes in the task file. Sent with the draft in the box
   (edited or not), your answer goes in the answers as `{by: "you", kind:
   "answer", drafted_by: "<agent>", text, question}` ("lead", or the worker
@@ -2177,7 +2185,9 @@ sketched below where they differ.
   Dragging a loose item takes its fixes along.
 - **Detail drawer** slides in from the right (no modal): id, stack, status,
   worker, branch, base, after, spec, report, evidence, checks, and actions by state
-  (feedback box for Send back, answer box for Blocked).
+  (feedback box for Send back, answer box for Blocked). **Risk warnings**
+  lists what the risky change alarm has for the item's worker, as the Agents
+  panel shows it; you ignore one there.
 - **Past runs** under the tracks, folded until you open it (its header
   counts them): finished stacks (every phase and fix done or dropped) and
   loose items done (with no fix under them still open) or dropped, newest

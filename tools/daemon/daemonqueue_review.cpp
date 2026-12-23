@@ -1186,6 +1186,21 @@ QJsonObject DaemonServer::queueDraftJson(const QString& qdir, const queue::Item&
     return out;
 }
 
+void DaemonServer::queueDrafterGone(const QString& paneId) {
+    if (paneId.isEmpty()) return;
+    const QString suffix = QStringLiteral(".draft.json");
+    for (const QString& root : m_queues.keys()) {
+        const QString qdir = queue::queueDir(root);
+        const QDir reports(QDir(qdir).filePath(QStringLiteral("reports")));
+        for (const QString& f : reports.entryList({QLatin1Char('*') + suffix}, QDir::Files)) {
+            const QJsonObject d = readDraft(qdir, f.chopped(suffix.size()));
+            if (draftIsIn(d) || d.value(QStringLiteral("pane")).toString() != paneId) continue;
+            queueChanged(root);
+            break;
+        }
+    }
+}
+
 void DaemonServer::queueEndDraft(const QString& qdir, const queue::Item& item) {
     const QJsonObject d = readDraft(qdir, item.id);
     if (d.isEmpty()) return;

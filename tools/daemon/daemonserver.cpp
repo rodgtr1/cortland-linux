@@ -1789,6 +1789,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
         delete s->pty;
         s->pty = nullptr;
     }
+    queueDrafterGone(s->paneId());
     pruneExitedSessions();
     scheduleExitedPrune();
     updateIdleTimer();
@@ -1858,7 +1859,10 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     const bool silent = !s->exited && !m_shuttingDown;
     if (!m_shuttingDown) keepProofOf(s);
     delete s;
-    if (silent) queueWorkerSessionGone(pid);
+    if (silent) {
+        queueWorkerSessionGone(pid);
+        queueDrafterGone(pid);
+    }
     forgetPaneTaskState(pid);
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},
                     {QStringLiteral("sessionId"), sid},

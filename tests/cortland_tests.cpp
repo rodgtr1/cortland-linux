@@ -140,6 +140,7 @@ class FakeQueueModel : public QObject {
     Q_PROPERTY(QVariantMap view READ view NOTIFY changed)
     Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
     Q_PROPERTY(QStringList errors READ errors NOTIFY changed)
+    Q_PROPERTY(QVariantMap drafts READ drafts NOTIFY draftsChanged)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY changed)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
@@ -149,6 +150,8 @@ class FakeQueueModel : public QObject {
 public:
     static inline QVariantList s_proposals;  // proposed plans (queue::proposalPreview)
     QVariantList proposals() const { return s_proposals; }
+    static inline QVariantMap s_drafts;  // agents' drafts of your answers, by item
+    QVariantMap drafts() const { return s_drafts; }
     static inline QVariantMap s_view;
     static inline QStringList s_actions;  // each request's action, in order
     static inline QStringList s_order;    // the last reorder's ids
@@ -230,6 +233,7 @@ public:
 
 signals:
     void changed();
+    void draftsChanged();
     void heldChanged();
 
 private:
@@ -883,9 +887,30 @@ struct UnsavedRig : EndSessionsRig {
     void key(int k) { QTest::keyClick(window, Qt::Key(k)); }
 };
 
+// The risky change alarm's warnings, as RiskCenter has them, by pane.
+class FakeRisks : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(int revision READ revision NOTIFY changed)
+public:
+    int revision() const { return m_revision; }
+    Q_INVOKABLE QVariantList warnings(const QString& pane) const { return m_warnings.value(pane); }
+    void set(const QString& pane, const QVariantList& warnings) {
+        m_warnings[pane] = warnings;
+        ++m_revision;
+        emit changed();
+    }
+signals:
+    void changed();
+
+private:
+    QHash<QString, QVariantList> m_warnings;
+    int m_revision = 0;
+};
+
 // The queue panel in a window, over a stack of three with phase 3 running.
 struct QueueHarness {
     FakeDesktop desktop;
+    FakeRisks risks;
     QTemporaryDir themeDir;
     Theme theme{themeDir.path()};
     QQmlPropertyMap config;
@@ -939,6 +964,7 @@ struct QueueHarness {
         window.rootContext()->setContextProperty("appTheme", &theme);
         window.rootContext()->setContextProperty("config", &config);
         window.rootContext()->setContextProperty("desktop", &desktop);
+        window.rootContext()->setContextProperty("riskCenter", &risks);
         window.setResizeMode(QQuickView::SizeRootObjectToView);
         window.resize(width, 700);
         if (inPane) {
@@ -1080,6 +1106,7 @@ static auto adviceReset() {
     return qScopeGuard([] {
         FakeQueueModel::s_loose.clear();
         FakeQueueModel::s_needs.clear();
+        FakeQueueModel::s_drafts.clear();
         FakeQueueModel::s_requestOk = false;
         FakeQueueModel::s_defer = false;
         FakeQueueModel::s_pending.clear();
@@ -14688,6 +14715,96 @@ private slots:
         QCOMPARE(model.attention(), 0);
     }
 
+    // Drafts of your answers are only in queue_show: asked for after each
+    // queue_list, only for the questions that are yours, never while the panel
+    // only counts; one for a question that changed since is dropped.
+    void queueModelAsksForDraftsOfYourQuestions() {
+        QTemporaryDir dir;
+        const QString root = dir.path() + "/repo";
+        QVERIFY(QDir().mkpath(root));
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        auto blocked = [](const char* id, const QString& reason, const char* kind = "question") {
+            return QJsonObject{{"id", id}, {"title", id}, {"state", "blocked"}, {"blocked_kind", kind}, {"reason", reason}, {"task", "t1"}};
+        };
+        QJsonObject withLead = blocked("q2", "B?");
+        withLead["lead_asked"] = "x";
+        QJsonArray items{blocked("q1", "A?"), withLead, blocked("q3", "At a prompt", "prompt"),
+                         QJsonObject{{"id", "q4"}, {"title", "d"}, {"state", "review"}}};
+        QJsonObject shown = blocked("q1", "A?");
+        shown["question_at"] = "at1";
+        shown["draft"] = QJsonObject{{"by", "lead"}, {"state", "in"}, {"text", "Yes."}, {"at", "t1"}};
+        QStringList asked;
+        bool hold = false;
+        QList<std::pair<QPointer<IpcConnection>, QJsonObject>> held;
+        connect(&server, &IpcServer::request, this, [&](IpcConnection* c, const QByteArray& line) {
+            const QJsonObject r = QJsonDocument::fromJson(line).object();
+            const QString action = r.value("action").toString();
+            asked << (action == "queue_show" ? action + " " + r.value("id").toString() : action);
+            if (action == "queue_list")
+                return c->reply({{"ok", true}, {"result", QJsonObject{{"root", root}, {"default_branch", "main"}, {"items", items}, {"stacks", QJsonArray{}}}}});
+            if (action == "queue_show") {
+                const QJsonObject answer{{"ok", true}, {"result", QJsonObject{{"item", shown}}}};
+                if (hold) held.append({c, answer});
+                else c->reply(answer);
+                return;
+            }
+            c->reply({{"ok", true}, {"result", QJsonObject{{"running", true}}}});
+        });
+        const QString savedSocket = QueueModel::socketPath();
+        QueueModel::setSocketPath(server.path());
+        auto restore = qScopeGuard([&] { QueueModel::setSocketPath(savedSocket); });
+        auto text = [](const QueueModel& m) { return m.drafts().value("q1").toMap().value("text").toString(); };
+
+        QueueModel model;
+        model.setDirectory(root);
+        model.setCounting(true);
+        QTRY_COMPARE(model.attention(), 3);
+        QTest::qWait(100);
+        QCOMPARE(asked, QStringList{"queue_list"});
+        QVERIFY(model.drafts().isEmpty());
+
+        model.setActive(true);
+        QTRY_COMPARE(text(model), QString("Yes."));
+        QCOMPARE(model.drafts().size(), 1);
+        QCOMPARE(model.drafts().value("q1").toMap().value("question_at").toString(), QString("at1"));
+        QCOMPARE(asked.filter("queue_show"), QStringList{"queue_show q1"});
+        QVERIFY(asked.last().startsWith("queue_show"));
+
+        // Pressed: what comes waits for the release, as a refresh does.
+        hold = true;
+        shown["draft"] = QJsonObject{{"by", "lead"}, {"state", "in"}, {"text", "No."}, {"at", "t2"}};
+        model.refresh();
+        QTRY_COMPARE(held.size(), 1);
+        model.setHeld(true);
+        for (const auto& [c, answer] : std::as_const(held)) if (c) c->reply(answer);
+        held.clear();
+        QTest::qWait(150);
+        QCOMPARE(text(model), QString("Yes."));
+        model.setHeld(false);
+        QTRY_COMPARE(text(model), QString("No."));
+
+        // Another question while its answer is on the way: that one is dropped,
+        // and so is the draft shown.
+        model.refresh();
+        QTRY_COMPARE(held.size(), 1);
+        items[0] = blocked("q1", "Something else?");
+        model.refresh();
+        QTRY_COMPARE(held.size(), 2);
+        QVERIFY(model.drafts().isEmpty());
+        for (const auto& [c, answer] : std::as_const(held)) if (c) c->reply(answer);  // both still about "A?"
+        QTest::qWait(150);
+        QVERIFY(model.drafts().isEmpty());
+        // The lead has it now, or it runs again: nothing asked.
+        hold = false;
+        items[0] = withLead;
+        asked.clear();
+        model.refresh();
+        QTRY_VERIFY(asked.size() >= 2 && !model.loading());
+        QTest::qWait(100);
+        QVERIFY(asked.filter("queue_show").isEmpty());
+    }
+
     // The window's wiring, as Main.qml has it: the rail's Queue badge shows
     // what the sidebar's queue model counts while Files is the panel open
     // (the model counting, not active), and Ctrl+Shift+Q toggles the Queue
@@ -17448,6 +17565,134 @@ private slots:
         QCOMPARE(FakeQueueModel::s_messages.last().mid(2), (QStringList{"q6", "opus"}));
         a.click("queueUndoDraft");
         QCOMPARE(a.box(), QString("CSV, and leave them out. Both, please."));
+    }
+
+    // A blocked card shows the newest reply to Ask an agent, and Answer
+    // starts from it, sent as drafted by its agent.
+    void queueCardShowsTheDraftAndAnswersFromIt() {
+        auto reset = adviceReset();
+        QVariantMap item = adviceItem();
+        item["kind"] = "Blocked";
+        item["where"] = "q6 \u00b7 Loose item";
+        item["meta"] = "Two product questions";
+        FakeQueueModel::s_loose = {item};
+        FakeQueueModel::s_needs = {item};
+        const QString at = "2026-12-15T10:00:00.123Z";
+        const QVariantMap first{{"by", "lead"}, {"text", "CSV, and leave them out."}, {"why", "As the dashboard counts."}, {"at", "t1"}};
+        const QVariantMap second{{"by", "opus"}, {"text", "XLSX keeps long ids whole."}, {"why", "Ids have 18 digits."}, {"at", "t2"}};
+        auto draft = [&](QVariantMap d, const QString& state, const QVariantList& earlier = {}) {
+            d["state"] = state;
+            d["question_at"] = at;
+            if (!earlier.isEmpty()) d["earlier"] = earlier;
+            return d;
+        };
+        for (const int width : {1000, 320}) {
+            FakeQueueModel::s_drafts.clear();
+            AdviceDrawer a(width);
+            a.h.window.resize(width, 1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&a.h.window));
+            QObject* model = a.h.view->property("model").value<QObject*>();
+            auto show = [&](const QVariantMap& d) {
+                FakeQueueModel::s_drafts = d.isEmpty() ? QVariantMap() : QVariantMap{{"q6", d}};
+                QMetaObject::invokeMethod(model, "draftsChanged");
+            };
+            const QString w = QString::number(width);
+            QTRY_VERIFY(a.shown("queueNeedsAnswer:q6"));
+            QVERIFY(!a.h.find("queueNeedsDraft:q6"));
+
+            show(draft({{"by", "lead"}}, "asking"));
+            QTRY_VERIFY(a.shown("queueNeedsDraftState:q6"));
+            QCOMPARE(a.text("queueNeedsDraftState:q6"), QString("Asked the lead to draft an answer"));
+            QVERIFY(!a.shown("queueNeedsDraft:q6"));
+            a.shot("draft-asked-" + w);
+            show(draft({{"by", "lead"}}, "gone"));
+            QTRY_COMPARE(a.text("queueNeedsDraftState:q6"), QString("The lead's pane closed with no draft"));
+            a.shot("draft-gone-" + w);
+            show(draft({{"by", "opus"}, {"yours", "It's a product choice."}, {"at", "t1"}}, "in"));
+            QTRY_VERIFY(a.shown("queueNeedsDraftYours:q6"));
+            QCOMPARE(a.text("queueNeedsDraftYours:q6"), QString("Opus says it's yours to decide: It's a product choice."));
+            QVERIFY(!a.shown("queueNeedsDraft:q6") && !a.shown("queueNeedsDraftState:q6"));
+            a.shot("draft-yours-" + w);
+            show(draft(first, "in"));
+            QTRY_VERIFY(a.shown("queueNeedsDraft:q6"));
+            QCOMPARE(a.text("queueNeedsDraftBy:q6"), QString("Drafted by the lead: edit it, then send"));
+            QCOMPARE(a.text("queueNeedsDraftText:q6"), first["text"].toString());
+            QCOMPARE(a.text("queueNeedsDraftWhy:q6"), QString("Why: As the dashboard counts."));
+            QVERIFY(!a.shown("queueNeedsDraftYours:q6") && !a.shown("queueNeedsDraftState:q6"));
+            a.shot("draft-in-" + w);
+            // Another asked: the reply so far stays, with who's at it.
+            show(draft({{"by", "opus"}}, "asking", {first}));
+            QTRY_COMPARE(a.text("queueNeedsDraftState:q6"), QString("Asked opus to draft an answer"));
+            QCOMPARE(a.text("queueNeedsDraftText:q6"), first["text"].toString());
+            show(draft(second, "in", {first}));
+            QTRY_COMPARE(a.text("queueNeedsDraftBy:q6"), QString("Drafted by opus: edit it, then send"));
+
+            // Answer: the one shown goes in the box, not the first offered.
+            const QVariantMap detail = adviceDetail(at, {{"draft", draft(second, "in", {first})}});
+            a.click("queueNeedsAnswer:q6");
+            a.detail(detail);
+            QTRY_COMPARE(a.box(), second["text"].toString());
+            QCOMPARE(a.text("queueAnswerLabel"), QString("Drafted by opus: edit it, then send"));
+            a.shot("draft-answering-" + w);
+            // Edited: Answer again leaves it.
+            a.type("XLSX, please.");
+            a.click("queueNeedsAnswer:q6");
+            a.refresh(detail);
+            QTest::qWait(30);
+            QCOMPARE(a.box(), QString("XLSX, please."));
+            a.click("queueSendAnswer");
+            QCOMPARE(FakeQueueModel::s_messages, (QList<QStringList>{{"p-q6", "XLSX, please.", "q6", "opus"}}));
+
+            // What you wrote yourself stays, and is sent as yours.
+            a.type("");
+            a.type("Mine.");
+            a.click("queueNeedsAnswer:q6");
+            a.refresh(detail);
+            QTest::qWait(30);
+            QCOMPARE(a.box(), QString("Mine."));
+            // Emptied, it starts from the draft again; not for another question.
+            a.type("");
+            a.click("queueNeedsAnswer:q6");
+            a.refresh(detail);
+            QTRY_COMPARE(a.box(), second["text"].toString());
+            a.click("queueNeedsAnswer:q6");
+            a.refresh(adviceDetail("2026-12-15T11:00:00.000Z", {}, "Another question?"));
+            QTRY_COMPARE(a.box(), QString());
+        }
+    }
+
+    // The drawer lists what the risky change alarm has for the item's worker,
+    // and follows it; no section with none, or with no worker's pane.
+    void queueDrawerShowsRiskWarnings() {
+        auto reset = adviceReset();
+        QVariantMap other = adviceItem("q8");
+        other.remove("pane");
+        FakeQueueModel::s_loose = {adviceItem(), other};
+        for (const int width : {1000, 320}) {
+            AdviceDrawer a(width);
+            const QVariantMap detail = adviceDetail("2026-12-15T10:00:00.123Z", {});
+            QVERIFY(a.open(detail));
+            QVERIFY(!a.shown("queueDrawerRisks"));
+            a.h.risks.set("p-other", {QVariantMap{{"id", "w0"}, {"message", "Not its own"}, {"counts", true}}});
+            QVERIFY(!a.shown("queueDrawerRisks"));
+            a.h.risks.set("p-q6", {QVariantMap{{"id", "w1"}, {"message", "Turns off a check in ci.yml"}, {"counts", true}},
+                                   QVariantMap{{"id", "w2"}, {"message", "Skips 2 tests"}, {"counts", false}}});
+            QTRY_VERIFY(a.shown("queueDrawerRisks"));
+            QStringList said;
+            for (QQuickItem* i : a.h.findAll("queueDrawerRisk")) said << i->property("text").toString();
+            QCOMPARE(said, (QStringList{"\u26a0 Turns off a check in ci.yml", "\u26a0 Skips 2 tests"}));
+            QVERIFY(QQuickTest::qWaitForPolish(&a.h.window));
+            QQuickItem* flick = a.h.find("queueDrawerRisks");
+            while (flick && !flick->inherits("QQuickFlickable")) flick = flick->parentItem();
+            QVERIFY(flick);
+            flick->setProperty("contentY", std::max(0.0, flick->property("contentHeight").toReal() - flick->height()));
+            a.shot("risk-warnings-" + QString::number(width));
+            a.h.risks.set("p-q6", {});
+            QTRY_VERIFY(!a.shown("queueDrawerRisks"));
+            QMetaObject::invokeMethod(a.h.view, "select", Q_ARG(QVariant, "q8"));
+            QTest::qWait(30);
+            QVERIFY(!a.shown("queueDrawerRisks"));
+        }
     }
 
     // Ask an agent only when there's nothing to go on: not while the lead has
