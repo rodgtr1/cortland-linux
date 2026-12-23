@@ -863,6 +863,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 return withLookups(res);
             },
             [this, c, root, refresh, merging = queueCandidateRuns(root)](QJsonObject res) {
+                // A unit git now finds merged is announced.
+                const QJsonObject shown =
+                    res.value(QStringLiteral("item")).toObject().value(QStringLiteral("integration")).toObject();
+                queueViewsRead(root, shown.isEmpty() ? res.value(QStringLiteral("integration")).toArray() : QJsonArray{shown});
                 // Asked to look: what else that calls for (a target to fetch, a
                 // merge to record). Or a PR nobody watches yet.
                 const QueueRunner::PrWatch& watch = m_queues[root].prWatch;
@@ -877,8 +881,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 // A merge check of commits that have moved is stopped.
                 for (const QJsonValue& v : res.value(QStringLiteral("integration")).toArray())
                     queueCandidateViewed(root, merging, v.toObject());
-                if (const QJsonObject v = res.value(QStringLiteral("item")).toObject().value(QStringLiteral("integration")).toObject(); !v.isEmpty())
-                    queueCandidateViewed(root, merging, v);
+                if (!shown.isEmpty()) queueCandidateViewed(root, merging, shown);
                 // What's due is looked up in the background, the reply or not.
                 if (const QJsonObject l = res.take(QStringLiteral("_lookups")).toObject(); !l.isEmpty()) {
                     IntegrationLookups what;

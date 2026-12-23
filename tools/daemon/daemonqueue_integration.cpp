@@ -417,6 +417,28 @@ std::shared_ptr<IntegrationCache> DaemonServer::queueIntegrationCache() {
     return m_integration;
 }
 
+// git can find a unit merged before GitHub says so (main pulled or fetched
+// here), and a merged unit's PR is no longer watched. The folder watcher
+// (queueWatch) announces refs that move as files; those it can't see (a
+// reftable repository's) nothing else would tell the panels about.
+void DaemonServer::queueViewsRead(const QString& root, const QJsonArray& views) {
+    QueueRunner& run = m_queues[root];
+    QHash<QString, QString>& last = run.viewStatus;
+    const QString merged = QStringLiteral("merged");
+    bool newlyMerged = false;
+    for (const QJsonValue& v : views) {
+        const QString unit = v.toObject().value(QStringLiteral("unit")).toString();
+        if (unit.isEmpty()) continue;
+        const QString status = v.toObject().value(QStringLiteral("status")).toString();
+        const auto was = last.constFind(unit);
+        if (status == merged && was != last.cend() && *was != merged) newlyMerged = true;
+        last.insert(unit, status);
+    }
+    // The watcher saw something: its own event is about to go out.
+    const bool coming = run.folderDebounce && run.folderDebounce->isActive();
+    if (newlyMerged && !coming) queueChanged(root);
+}
+
 void DaemonServer::queueIntegrationLookUp(const QString& root, const IntegrationLookups& what) {
     if (what.empty()) return;
     const std::shared_ptr<IntegrationCache> cache = queueIntegrationCache();
