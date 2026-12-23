@@ -87,7 +87,6 @@ TerminalCore::~TerminalCore() {
     ghostty_render_state_row_cells_free(m_cells);
     ghostty_render_state_row_iterator_free(m_rows);
     ghostty_render_state_free(m_render);
-    if (m_readState) ghostty_render_state_free(m_readState);
     ghostty_terminal_free(m_term);
 }
 
@@ -452,12 +451,8 @@ bool TerminalCore::rowWraps(int row) const {
 QString TerminalCore::visibleText() const {
     // Read the render state's cells rather than the formatter, so this is
     // exactly what the person sees (the viewport, including when scrolled).
-    // A separate render state, so reading never consumes the renderer's dirty
-    // rows, and a full copy, since this frame has no previous rows.
     Frame f;
-    auto* self = const_cast<TerminalCore*>(this);
-    if (!m_readState) ghostty_render_state_new(nullptr, &self->m_readState);
-    self->snapshotInto(m_readState, f, false);
+    const_cast<TerminalCore*>(this)->copyScreen(f, false);
     QStringList lines;
     for (const FrameRow& row : f.rows_) {
         QString line;
@@ -474,9 +469,7 @@ QString TerminalCore::visibleText() const {
 
 QStringList TerminalCore::visibleLines(bool markGhost) const {
     Frame f;
-    auto* self = const_cast<TerminalCore*>(this);
-    if (!m_readState) ghostty_render_state_new(nullptr, &self->m_readState);
-    self->snapshotInto(m_readState, f, false);
+    const_cast<TerminalCore*>(this)->copyScreen(f, false);
     QStringList lines;
     for (int y = 0; y < f.rows_.size(); ++y) {
         const auto& cells = f.rows_[y].cells;
@@ -544,10 +537,11 @@ QString TerminalCore::pwd() const { return borrowed(m_term, GHOSTTY_TERMINAL_DAT
 
 bool TerminalCore::snapshot(Frame& frame) {
     if (m_held) return false;
-    return snapshotInto(m_render, frame, true);
+    return copyScreen(frame, true);
 }
 
-bool TerminalCore::snapshotInto(GhosttyRenderState state, Frame& frame, bool incremental) {
+bool TerminalCore::copyScreen(Frame& frame, bool forPaint) {
+    GhosttyRenderState state = m_render;
     if (ghostty_render_state_update(state, m_term) != GHOSTTY_SUCCESS) return false;
 
     GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
@@ -566,8 +560,8 @@ bool TerminalCore::snapshotInto(GhosttyRenderState state, Frame& frame, bool inc
     const bool sameShape = frame.cols == cols && frame.rows == rows && frame.rows_.size() == rows &&
                            frame.background == toRgb(colors.background) &&
                            frame.foreground == toRgb(colors.foreground) && frame.selection == m_selectionColor;
-    const bool full = !incremental || !sameShape || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL || m_forceFull;
-    m_forceFull = false;
+    const bool full = !forPaint || !sameShape || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL || m_forceFull;
+    if (forPaint) m_forceFull = false;
 
     frame.cols = cols;
     frame.rows = rows;
@@ -676,7 +670,7 @@ bool TerminalCore::snapshotInto(GhosttyRenderState state, Frame& frame, bool inc
         row.hash = hash;
     }
     resolveCursorWidth();
-    ghostty_render_state_clean(state);
+    if (forPaint) ghostty_render_state_clean(state);
     return true;
 }
 
