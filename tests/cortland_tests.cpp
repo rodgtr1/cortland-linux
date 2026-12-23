@@ -3212,6 +3212,25 @@ private slots:
         for (const char* said : {"\"prove it\"", "\"show me it works\""}) QVERIFY2(start.contains(said), said);
     }
 
+    // Pi reads a skill's header as strict YAML and leaves out a skill whose
+    // header isn't. In a value without quotes, ": " starts another key and " #"
+    // a comment.
+    void skillHeadersAreStrictYaml() {
+        const QDir skills(QStringLiteral(CORTLAND_SOURCE_DIR "/src/agents"));
+        const QStringList names = skills.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        QVERIFY(names.contains("cortland-queue"));
+        for (const QString& name : names) {
+            QFile file(skills.filePath(name + "/SKILL.md"));
+            QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(name));
+            const QStringList lines = QString::fromUtf8(file.readAll()).split('\n');
+            const qsizetype end = lines.indexOf("---", 1);
+            QVERIFY2(lines[0] == "---" && end > 1, qPrintable(name));
+            static const QRegularExpression plain(R"(^[a-z-]+: [A-Za-z0-9](?!.*(: | #|:$)).*$)");
+            for (const QString& line : lines.mid(1, end - 1))
+                QVERIFY2(plain.match(line).hasMatch(), qPrintable(name + ": " + line));
+        }
+    }
+
     // Interface files changed, no screenshots, and no [proof] serve and url:
     // the card says why and how to have them, read from the checkout's own
     // verify.toml; it goes once that's set. Otherwise there's no note.
