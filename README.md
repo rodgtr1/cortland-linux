@@ -679,7 +679,7 @@ to install the package). Everywhere else (Ubuntu 22.04+, Debian 12+, Fedora,
 into `~/.local/share/cortland/app/`, with `cortland` in `~/.local/bin` and an
 entry in the app launcher. No root and no FUSE needed; Qt is bundled.
 
-Run it again to upgrade. `sh -s -- --version v1.0.0` installs a given
+Run it again to upgrade. `sh -s -- --version v1.1.0` installs a given
 release, `--uninstall` removes Cortland (settings stay; so do agent hooks,
 which it lists first: remove them in Preferences → Agents → Remove), `--appimage` uses
 the AppImage on Arch too, and `--help` lists the rest. The AppImage also runs
@@ -701,12 +701,12 @@ font. `bin/install` installs whatever is still missing (typically
 Omarchy it's just:
 
 ```sh
-git clone --branch v1.0.0 https://github.com/rodgtr1/cortland-linux
+git clone --branch v1.1.0 https://github.com/rodgtr1/cortland-linux
 cd cortland-linux
 bin/install        # installs missing packages, builds, and installs Cortland (asks for sudo)
 ```
 
-`v1.0.0` is the latest [release](https://github.com/rodgtr1/cortland-linux/releases).
+`v1.1.0` is the latest [release](https://github.com/rodgtr1/cortland-linux/releases).
 At a release tag, `bin/install` also downloads that release's `cortlandd`
 package, which Cortland installs on remote hosts for `cortland --remote HOST`
 (see [Persistent sessions](#persistent-sessions)). To update, fetch the next

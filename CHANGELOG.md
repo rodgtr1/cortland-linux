@@ -7,25 +7,64 @@ other changes. Headings: "New features", "Changes and fixes", "Removed".
 
 ## Unreleased
 
+## 1.1.0 (2026-12-23)
+
+### New features
+
+- Fix with an agent: when a pull request conflicts with its target or its CI fails, its Queue card opens an agent on the pull request's branch in a new tab to fix it with you. It replaces Fix conflicts and Repair PR
+- Update branch, on the Queue card of a pull request that GitHub says is behind its base. Updating a branch there or on github.com no longer reads as changed outside Cortland
+- Re-run CI, on the Queue card of a pull request whose checks failed. When GitHub cancelled the checks or couldn't find a runner for them, the card says so instead of "CI failed"
+- Run again on the proof card: it runs the proof's commands and screenshots again in the agent's checkout as it is now and shows the new results, without asking the agent. It also works once the agent's pane has closed
+- Session Recall finds, previews and resumes Pi sessions (Ctrl+5 shows only those), Continue in Fresh Session works for Pi, and a new worktree can start with Pi
+- When a local server starts in a pane, a small bar offers to open it in your browser. It goes away after 20 seconds, or when you click ✕
+- Closing a pane or tab, or quitting, with unsaved edits offers Save: it saves every edited file, then closes. If a save fails or you cancel its question, nothing closes. When quitting, you still choose whether to keep or end your sessions, after saving
+- A tab shows ● while a file open in it has unsaved edits. Hover over a tab to see how its last command ended and how long it took
+- Open, or a double click on a queue item, shows its worker and reviewer side by side in one tab. An item whose worker hit its time limit now has Resume on its card
+- A blocked queue item's card shows the answer an agent drafted for you, and Answer starts from it. An item's details list any risk warnings about its worker's changes
+- The queue panel shows each item's and stack's id, and its pull request's number, on cards, tracks and past runs
+- Remote clients using `cortland-api` can now read a queue item's diff and the screenshots and text files its worker saved, so you can review it away from the desktop
+
 ### Changes and fixes
 
-- Saying "prove it" or "show me it works" gets a proof card more reliably: agents now see that the Cortland skill covers it
-- "Prove it" gets a proof card from Codex too: when you ask Codex or Claude Code for proof, Cortland's hook now tells the agent to send one
-- "Prove it" counts only in your own words: a subagent's report, a failed check's output or a review comment that quotes it no longer has the agent send a proof card, and your own "prove it" beside such a message is no longer missed
-- A task file you drop into the queue folder is no longer lost when the disk is full: it stays where it is, the queue shows why it couldn't be added, and it's added once there's room. A stack is added whole or not at all
-- `cortland --version` works with no display, such as over SSH or in a script
-- Open PR and Update PR in the queue no longer give up on a push after 60 seconds: a slow pre-push hook, such as one that runs your tests, gets 30 minutes, as a push from the Git panel does. If it runs out, the error says how long it waited
-- When a pull request conflicts with its target or its CI fails, its Queue card offers Fix with an agent, which opens an agent on the pull request's branch in a new tab to fix it with you. It replaces Fix conflicts and Repair PR
-- A lead agent reading a worker's proof no longer sees "verified" when Cortland has no checklist of what was asked: it gets "needs a look", matching the card's "Works as far as shown."
-- Pull in the Changes panel works when your branch and its upstream both have new commits: it merges them, where git used to stop with "Need to specify how to reconcile divergent branches". If your git config says how to pull (`pull.rebase`, `pull.ff` or the branch's own `rebase`), Pull still follows it
-- Remote clients using `cortland-api` can now read a queue item's diff and the screenshots and text files its worker saved, so you can review it away from the desktop
-- End All Sessions in the command palette asks first, with how many sessions are running, and says so when none are or when it couldn't end them. Afterwards it closes the panes whose sessions it ended; editors stay
-- Closing a pane or tab, or quitting, with unsaved edits offers Save: it saves every edited file, then closes. If a save fails or you cancel its question, nothing closes. When quitting, you still choose whether to keep or end your sessions, after saving
-- Picking a session in Session Recall that's still running goes to its pane, or opens its worker in the agent view, instead of starting a second copy in a new tab
+Agents and panes
+
+- Auto mode now asks before an agent edits a file outside its project, as Preferences says. To let agents edit certain folders outside it without asking, list them in `auto_allow`
+- Clicking another pane to switch to it no longer also clicks in the program running there, such as an option in an agent's menu. The next click goes to the program
 - Going to a pane in a split in another tab puts the cursor in that pane, not in the half you used last
-- A queue item keeps a file, folder or test name that has a comma in it whole: it used to come back as two after a save, so allowing the sandbox a folder with a comma in its name kept the item from starting
+- When a Claude Code turn ends on an API error (no network, a server error), its pane no longer stays on "working"
+- Antigravity's row goes back to working once you answer its question. More agents can run inside another agent's pane without changing its status
+- Text in a terminal pane no longer goes missing now and then when Cortland or an agent reads the pane as it changes, and what they read is no longer out of date
+- End All Sessions in the command palette asks first, with how many sessions are running, and says so when none are or when it couldn't end them. Afterwards it closes the panes whose sessions it ended; editors stay
+- Picking a session in Session Recall that's still running goes to its pane, or opens its worker in the agent view, instead of starting a second copy in a new tab
+- Session Recall uses more of a narrow window's width, so its agent filter and Deep checkbox don't overlap
+- Pi loads Cortland's queue skill again instead of warning about it at startup, and agents see the whole description of the panes skill
+
+Work queue
+
+- A queue worker's checks no longer need a Cortland window: close it before the worker reports, or while they run, and they still finish and the item moves on. The worker's row in Agents shows the result
+- A queue item whose worker hits an API error is blocked at once as "Blocked · API error" and you're notified, where it used to sit until its time limit. Answer it to try again; the queue keeps running
 - A queue item's worker waiting in line to run its checks (`cortland-ctl verify --wait`) no longer uses up the item's time limit, so an item isn't stopped with its work finished because other checks ran first. The time its own checks run still counts
-- After you accept a fix with Update PR or Open PR, a commit made later on that branch is no longer called "from your fix" and pushed by Update PR: use Fix with an agent again for another fix
+- Open PR and Update PR no longer give up on a push after 60 seconds: a slow pre-push hook, such as one that runs your tests, gets 30 minutes, as a push from the Git panel does. If it runs out, the error says how long it waited
+- A task file you drop into the queue folder is no longer lost when the disk is full: it stays where it is, the queue shows why it couldn't be added, and it's added once there's room. A stack is added whole or not at all
+- A queue item keeps a file, folder or test name that has a comma or ` # ` in it whole: it used to be split or cut off after a save, so allowing the sandbox a folder with a comma in its name kept the item from starting
+- When the queue is running as many workers as it may, the panel no longer lists every waiting item with "no free slot". The running count at the top says it, and waiting cards read Ready
+- In a repository that uses git's reftable format, an open Queue panel no longer keeps showing a card as an open pull request after its work is merged
+- In a narrow sidebar with large text, long words on a queue card waiting for its fixes no longer run past the card's edge
+
+Proof
+
+- Saying "prove it" or "show me it works" gets a proof card more reliably, and from Codex too: Cortland's hook now tells Codex and Claude Code to send one
+- "Prove it" counts only in your own words: a subagent's report, a failed check's output or a review comment that quotes it no longer has the agent send a proof card, and your own "prove it" beside such a message is no longer missed
+- A lead agent reading a worker's proof no longer sees "verified" when Cortland has no checklist of what was asked: it gets "needs a look", matching the card's "Works as far as shown."
+- A proof's text check no longer reads or shows what's typed in a password field, and checking the value of something that isn't a form field fails at once with the reason
+
+Git and command line
+
+- Pull in the Changes panel works when your branch and its upstream both have new commits: it merges them, where git used to stop with "Need to specify how to reconcile divergent branches". If your git config says how to pull (`pull.rebase`, `pull.ff` or the branch's own `rebase`), Pull still follows it
+- `cortland --version` works with no display, such as over SSH or in a script
+- `cortland-ctl events` starts with each pane's current state and includes finished shell commands. `events` and `wait event` now fail with the reason when Cortland refuses them
+- Renaming a pane from the command line now refuses a name another pane has, or one that isn't a valid pane name. An agent working on one task can no longer add notes to another
+- `cortland doctor` says when an agent's Cortland skills are missing and how to put them back
 
 ## 1.0.0 (2026-12-20)
 
