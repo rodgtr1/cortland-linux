@@ -737,6 +737,14 @@ Rectangle {
                     onClicked: proofCard.tryIt()
                 }
                 CardButton {
+                    objectName: "againButton"
+                    visible: proofCard.againSet
+                    label: proofCard.runningAgain ? qsTr("Running…") : qsTr("Run again")
+                    enabled: proofCard.canRunAgain
+                    tip: qsTr("Runs this proof's commands and screenshots again, in the agent's checkout as it is now")
+                    onClicked: proofCard.runAgain()
+                }
+                CardButton {
                     objectName: "sendBackButton"
                     label: qsTr("Send it back")
                     enabled: proofCard.canSendBack

@@ -4,6 +4,7 @@
 #include "daemonprotocol.h"
 #include "headlessvt.h"
 #include "proof.h"
+#include "proofagain.h"
 #include "panenames.h"
 #include "queue.h"
 #include "streamscanner.h"
@@ -1104,6 +1105,7 @@ private:
     // (daemonchecks.cpp): the project's commands after a turn that changed files, as a window runs them for its
     // panes, with the same VerifyModel and TurnCoordinator.
     void initChecks();
+    void initProofAgain();
     // Whether cortlandd, not a window, runs this session's checks.
     bool ownsChecks(const DaemonSession* s) const;
     // The worker of a task with a queue item: its checks stay cortlandd's in a tab.
@@ -1423,6 +1425,8 @@ private:
     QStringList m_windowEnv;
     TurnCoordinator* m_turns = nullptr;
     VerifyModel* m_verify = nullptr;
+    // Run again, from the proof card.
+    ProofAgain* m_proofAgain = nullptr;
     RiskAlarm* m_risk = nullptr;  // by session id
     int m_riskScans = 0;
     QHash<QString, QSet<QString>> m_riskRoots;  // by session id, the checkouts it was scanned in here

@@ -712,6 +712,8 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
     // Its commands run in the agent's own checkout, as its checks do.
     const TerminalView* v = pane(caller);
     const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
+    // Its last one stops running again; both would start the site at one url.
+    if (m_proofAgain) m_proofAgain->sent(caller, p, root);
     const proof::Config config = proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
     QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
@@ -767,6 +769,37 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
         else unable(shots.size(), done);
     }
     return result;
+}
+
+void Automation::setProofAgain(VerifyModel* verify) {
+    delete m_proofAgain;
+    ProofAgain::Environment env;
+    env.stored = [this](const QString& paneId) {
+        taskboard::Worker* w = nullptr;
+        return taskOfWorker(paneId, &w) ? w->proof : m_paneProofs.value(paneId);
+    };
+    env.roots = [this](const QString& paneId) {
+        QStringList out;
+        if (const TerminalView* v = pane(paneId)) out << v->repoRoot() << v->workingDirectory();
+        for (const QJsonObject& e : std::as_const(m_keptProofs))
+            if (e.value("paneId").toString() == paneId) out << e.value("root").toString();
+        return out;
+    };
+    env.store = [this](const QString& paneId, const proof::Proof& again) {
+        keptproof::takeResults(&m_keptProofs, paneId, again);
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = taskOfWorker(paneId, &w);
+        // A newer proof, or none any more: these results aren't for it.
+        if (QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(paneId) ? &m_paneProofs[paneId] : nullptr) {
+            proof::Proof p = proof::stored(*stored);
+            if (proof::takeResults(&p, again)) {
+                *stored = proof::toJson(p);
+                if (t) logToTask(*t, "Cortland", taskboard::label(*w), "note", proof::againLog(p));
+            }
+        }
+        emit agentRowsChanged();
+    };
+    m_proofAgain = new ProofAgain(verify, env, this);
 }
 
 void Automation::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots) {
@@ -2125,6 +2158,20 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
             if (!done) return conn->reply(fail(error));
             conn->reply(ok(stop ? QJsonObject{{"stopped", true}} : QJsonObject{{"url", url}}));
         });
+        return;
+    }
+
+    // Run again, from the proof card: the proof as the card has it, since a
+    // pane's goes at its next turn and when it closes (proofagain.h).
+    if (action == "task_proof_again") {
+        if (c->restricted() || !caller.isEmpty()) return c->reply(fail(ProofAgain::notFromAgentsText()));
+        if (!isUuid(paneId)) return invalid();
+        if (!m_proofAgain) return c->reply(fail("Cortland can't run it here"));
+        QPointer<IpcConnection> conn(c);
+        m_proofAgain->run(paneId, r.value("root").toString(), r.value("proof").toObject(),
+                          [conn](bool done, const proof::Proof& p, const QString& error) {
+                              if (conn) conn->reply(done ? ok({{"proof", proof::toJson(p)}}) : fail(error));
+                          });
         return;
     }
 

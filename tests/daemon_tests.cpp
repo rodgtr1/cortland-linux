@@ -23267,6 +23267,383 @@ private slots:
         QVERIFY(rig.read(file).contains("~ $ pwd; echo hello from proof → exit 0 (seen, not checked)"));
     }
 
+    // --- Run again, from the proof card (src/proofagain.h) -----------------------------
+
+    // What the card sends: the proof it shows, without its last results.
+    static QJsonObject againRequest(const QString& pane, const QString& root, const QJsonObject& stored) {
+        proof::Proof p = proof::stored(stored);
+        for (proof::Part& part : p.parts) part.ran = {};
+        return {{QStringLiteral("action"), QStringLiteral("task_proof_again")},
+                {QStringLiteral("pane_id"), pane},
+                {QStringLiteral("root"), root},
+                {QStringLiteral("proof"), proof::toJson(p)}};
+    }
+    static QString errorOf(const QJsonObject& reply) {
+        return reply.value(QStringLiteral("ok")).toBool() ? QStringLiteral("(ok)") : reply.value(QStringLiteral("error")).toString();
+    }
+    static proof::Proof againProof(const QJsonObject& reply) {
+        return proof::stored(reply.value(QStringLiteral("result")).toObject().value(QStringLiteral("proof")).toObject());
+    }
+    static std::future<QJsonObject> ipcLater(HeadlessChecksRig& rig, const QJsonObject& r) {
+        return std::async(std::launch::async, [ctrl = rig.ctrl, r] { return sendIpcSync(ctrl, r, 30000); });
+    }
+    static bool ready(std::future<QJsonObject>& f, int ms = 15000) {
+        return QTest::qWaitFor([&] { return f.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }, ms);
+    }
+    // A request sent by the program in `who`'s pane (tell), as an agent would.
+    static QJsonObject fromPane(HeadlessChecksRig& rig, const char* who, const QJsonObject& request) {
+        rig.write(QStringLiteral("send.py"),
+                  "import socket, sys\n"
+                  "s = socket.socket(socket.AF_UNIX)\n"
+                  "s.connect(sys.argv[1])\n"
+                  "s.sendall(open(sys.argv[2], 'rb').read() + b'\\n')\n"
+                  "reply = b''\n"
+                  "while not reply.endswith(b'\\n'):\n"
+                  "    chunk = s.recv(65536)\n"
+                  "    if not chunk: break\n"
+                  "    reply += chunk\n"
+                  "sys.stdout.buffer.write(reply)\n");
+        rig.write(QStringLiteral("request.json"), QJsonDocument(request).toJson(QJsonDocument::Compact));
+        return QJsonDocument::fromJson(tell(rig, who, QStringLiteral("python3 ../send.py \"$CORTLAND_SOCKET_PATH\" ../request.json")))
+            .object();
+    }
+    static QJsonObject windowSnapshot(HeadlessChecksRig& rig) {
+        DaemonControlClient window;
+        window.setMultiAttach(true);
+        return window.attach(rig.sock, rig.ctrl, false, 2000) ? window.snapshot() : QJsonObject();
+    }
+    static QJsonObject paneProof(HeadlessChecksRig& rig, const QString& pane) {
+        return windowSnapshot(rig).value(QStringLiteral("proofs")).toObject().value(pane).toObject();
+    }
+    static QJsonObject taskWorker(HeadlessChecksRig& rig, const QString& task, int i) {
+        for (const QJsonValue& v : windowSnapshot(rig).value(QStringLiteral("tasks")).toArray())
+            if (v.toObject().value(QStringLiteral("id")).toString() == task)
+                return v.toObject().value(QStringLiteral("workers")).toArray().at(i).toObject();
+        return {};
+    }
+
+    // A worker's proof that failed for want of something outside it: run
+    // again once that's there, it passes, on the card, in its task and in the
+    // log, with its first shown results untouched until then and no turn or
+    // report. And everything Run again refuses.
+    void proofRunsAgainFromTheCard() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Ready now", "parts": [)"
+                  R"({"asked": "ready", "kind": "command", "run": "echo ran >> ../again.log; while [ -e ../hold ]; do sleep 0.05; done; cat ../flag",)"
+                  R"( "expect": {"contains": ["all set"]}},)"
+                  R"({"asked": "a word", "kind": "note", "proof": "said so"}]})");
+        auto send = [&] { return tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved"); };
+        auto stored = [&] { return taskWorker(rig, task, 0).value(QStringLiteral("proof")).toObject(); };
+        auto evidence = [&] { return proof::evidence(proof::stored(stored()).parts.value(0)); };
+        auto ran = [&] { return int(rig.read(QStringLiteral("again.log")).count("ran")); };
+
+        // Still running for the first time: not again as well.
+        rig.write(QStringLiteral("hold"), "");
+        QVERIFY(send());
+        QTRY_COMPARE_WITH_TIMEOUT(ran(), 1, 10000);
+        QCOMPARE(errorOf(rig.ipc(againRequest(w[0], rig.repo, stored()))), QStringLiteral("The agent's proof is still running"));
+        rig.remove(QStringLiteral("hold"));
+        QTRY_COMPARE_WITH_TIMEOUT(evidence(), proof::Evidence::Failed, 10000);
+
+        const QJsonObject card = againRequest(w[0], rig.repo, stored());
+        const QString agents = QStringLiteral("Only the proof card runs a proof again; an agent sends a new one");
+        QCOMPARE(errorOf(fromPane(rig, "w1", card)), agents);
+        QCOMPARE(errorOf(fromPane(rig, "lead", card)), agents);
+        auto with = [&](const char* key, const QJsonValue& value) {
+            QJsonObject r = card;
+            r[QLatin1String(key)] = value;
+            return errorOf(rig.ipc(r));
+        };
+        QCOMPARE(with("root", rig.dir.filePath(QStringLiteral("gone"))), QStringLiteral("the agent's checkout isn't here"));
+        QCOMPARE(with("root", QString()), QStringLiteral("the agent's checkout isn't here"));
+        QCOMPARE(with("root", QStringLiteral("repo")), QStringLiteral("the agent's checkout isn't here"));
+        QCOMPARE(with("root", QStringLiteral("/usr")), QStringLiteral("That folder isn't this agent's checkout"));
+        QCOMPARE(with("proof", QJsonObject{{QStringLiteral("summary"), QStringLiteral("s")},
+                                           {QStringLiteral("parts"), QJsonArray{QJsonObject{{QStringLiteral("asked"), QStringLiteral("a")}}}}}),
+                 QStringLiteral("Nothing in this proof is run by Cortland"));
+        // As strictly as one just sent.
+        QVERIFY(with("proof", QJsonObject{}).contains(QStringLiteral("\"summary\" is missing")));
+        QJsonObject odd = card.value(QStringLiteral("proof")).toObject();
+        odd[QStringLiteral("parts")] = QJsonArray{QJsonObject{{QStringLiteral("asked"), QStringLiteral("a")},
+                                                              {QStringLiteral("kind"), QStringLiteral("note")},
+                                                              {QStringLiteral("run"), QStringLiteral("touch ../odd")}}};
+        QVERIFY(with("proof", odd).contains(QStringLiteral("\"run\" goes only with")));
+        // A proof nobody here sent, or from a pane nobody here knows.
+        QJsonObject older = card.value(QStringLiteral("proof")).toObject();
+        older[QStringLiteral("atMs")] = older.value(QStringLiteral("atMs")).toInteger() - 1000;
+        QVERIFY(with("proof", older).contains(QStringLiteral("no longer knows whether this agent ran in a sandbox")));
+        QVERIFY(with("pane_id", QUuid::createUuid().toString(QUuid::WithoutBraces))
+                    .contains(QStringLiteral("no longer knows whether this agent ran in a sandbox")));
+        QTest::qWait(200);
+        QCOMPARE(ran(), 1);
+        QVERIFY(!QFileInfo::exists(rig.dir.filePath(QStringLiteral("odd"))));
+
+        // Now it can pass. One at a time; the first results stay till it's done.
+        const QJsonObject before = taskWorker(rig, task, 0);
+        rig.write(QStringLiteral("flag"), "all set\n");
+        rig.write(QStringLiteral("hold"), "");
+        auto first = ipcLater(rig, card);
+        QTRY_COMPARE_WITH_TIMEOUT(ran(), 2, 10000);
+        QCOMPARE(errorOf(rig.ipc(card)), QStringLiteral("It's already running again"));
+        QCOMPARE(evidence(), proof::Evidence::Failed);
+        rig.remove(QStringLiteral("hold"));
+        QVERIFY(ready(first));
+        const QJsonObject reply = first.get();
+        QCOMPARE(errorOf(reply), QStringLiteral("(ok)"));
+        const proof::Proof again = againProof(reply);
+        QCOMPARE(proof::evidence(again.parts.value(0)), proof::Evidence::Verified);
+        QCOMPARE(again.parts.value(1).proof, QStringLiteral("said so"));
+        QCOMPARE(again.at, proof::stored(before.value(QStringLiteral("proof")).toObject()).at);
+        QCOMPARE(evidence(), proof::Evidence::Verified);
+        const QJsonObject after = taskWorker(rig, task, 0);
+        QCOMPARE(after.value(QStringLiteral("status")), before.value(QStringLiteral("status")));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("Run again from the proof card."), 5000);
+        QVERIFY(!rig.read(QStringLiteral("inbox.log")).contains("<cortland"));  // nothing typed to the agent
+
+        // A new proof mid-run stops it, its command too, and keeps its own results.
+        rig.write(QStringLiteral("hold"), "");
+        auto second = ipcLater(rig, card);
+        QTRY_COMPARE_WITH_TIMEOUT(ran(), 3, 10000);
+        QVERIFY(send());
+        QVERIFY(ready(second));
+        QCOMPARE(errorOf(second.get()), QStringLiteral("The agent sent a new proof"));
+        QTRY_COMPARE_WITH_TIMEOUT(ran(), 4, 10000);
+        QCOMPARE(evidence(), proof::Evidence::Pending);
+        rig.remove(QStringLiteral("hold"));
+        QTRY_COMPARE_WITH_TIMEOUT(evidence(), proof::Evidence::Verified, 10000);
+        // The older proof, from a card that's out of date: it runs, and the
+        // pane's newer one keeps its results.
+        rig.remove(QStringLiteral("flag"));
+        QCOMPARE(proof::evidence(againProof(rig.ipc(card)).parts.value(0)), proof::Evidence::Failed);
+        QCOMPARE(evidence(), proof::Evidence::Verified);
+    }
+
+    // Once its pane has closed: the kept proof gets the results, also from the
+    // cortlandd that takes over, and also when the pane closes mid-run. It
+    // waits its turn behind the checkout's checks, like the first run.
+    void proofRunsAgainOnceItsPaneHasClosed() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        DaemonPty pane;
+        pane.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+        QVERIFY(pane.start(QStringLiteral("/bin/sh"), {QStringLiteral("../lead.sh")}, rig.repo,
+                           {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl}, 80, 24, 0, 0));
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Ready now", "parts": [{"asked": "ready", "kind": "command",)"
+                  R"( "run": "echo ran >> ../again.log; while [ -e ../hold ]; do sleep 0.05; done; cat ../flag", "expect": {"contains": ["all set"]}}]})");
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved"));
+        auto ran = [&] { return int(rig.read(QStringLiteral("again.log")).count("ran")); };
+        auto of = [](const QJsonObject& p) { return proof::evidence(proof::stored(p).parts.value(0)); };
+        auto kept = [&] {
+            return windowSnapshot(rig).value(QStringLiteral("keptProofs")).toArray().at(0).toObject()
+                .value(QStringLiteral("proof")).toObject();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(of(paneProof(rig, rig.leadPane)), proof::Evidence::Failed, 10000);
+        const QJsonObject card = againRequest(rig.leadPane, rig.repo, paneProof(rig, rig.leadPane));
+
+        // An open pane that's on no task: its own stored proof.
+        rig.write(QStringLiteral("flag"), "all set\n");
+        QCOMPARE(errorOf(rig.ipc(card)), QStringLiteral("(ok)"));
+        QCOMPARE(of(paneProof(rig, rig.leadPane)), proof::Evidence::Verified);
+
+        // It closes while it runs again.
+        rig.remove(QStringLiteral("flag"));
+        rig.write(QStringLiteral("hold"), "");
+        auto closing = ipcLater(rig, card);
+        QTRY_COMPARE_WITH_TIMEOUT(ran(), 3, 10000);
+        pane.closeSession();
+        QTRY_COMPARE_WITH_TIMEOUT(of(kept()), proof::Evidence::Verified, 5000);
+        rig.remove(QStringLiteral("hold"));
+        QVERIFY(ready(closing));
+        QCOMPARE(errorOf(closing.get()), QStringLiteral("(ok)"));
+        QCOMPARE(of(kept()), proof::Evidence::Failed);
+
+        // Closed. The checkout's checks are running (this process has them): it waits.
+        rig.write(QStringLiteral("flag"), "all set\n");
+        rig.write(QStringLiteral("checking"), "");
+        VerifyModel panel;
+        VerifyModel::Environment env;
+        const QString check = QStringLiteral("while [ -e %1 ]; do sleep 0.05; done").arg(rig.dir.filePath(QStringLiteral("checking")));
+        env.globalTable = [check] { return QVariantMap{{QStringLiteral("commands"), QStringList{check}}}; };
+        panel.setEnvironment(env);
+        QVERIFY(panel.run(rig.repo));
+        QTest::qWait(500);
+        auto waiting = ipcLater(rig, card);
+        QVERIFY(!ready(waiting, 1000));
+        QCOMPARE(ran(), 3);
+        rig.remove(QStringLiteral("checking"));
+        QVERIFY(ready(waiting));
+        QCOMPARE(errorOf(waiting.get()), QStringLiteral("(ok)"));
+        QCOMPARE(of(kept()), proof::Evidence::Verified);
+
+        // The next cortlandd still knows who sent it. One going then ends.
+        rig.write(QStringLiteral("hold"), "");
+        auto dropped = ipcLater(rig, card);
+        QTRY_COMPARE_WITH_TIMEOUT(ran(), 5, 10000);
+        QVERIFY(takeOver(rig));
+        QVERIFY(ready(dropped));
+        QVERIFY(!dropped.get().value(QStringLiteral("ok")).toBool());
+        QCOMPARE(of(kept()), proof::Evidence::Verified);
+        rig.remove(QStringLiteral("hold"));
+        rig.remove(QStringLiteral("flag"));
+        const QJsonObject reply = rig.ipc(card);
+        QCOMPARE(errorOf(reply), QStringLiteral("(ok)"));
+        QCOMPARE(of(kept()), proof::Evidence::Failed);
+        // Its worktree goes: nowhere to run it.
+        QVERIFY(QDir().rename(rig.repo, rig.dir.filePath(QStringLiteral("moved"))));
+        QCOMPARE(errorOf(rig.ipc(card)), QStringLiteral("the agent's checkout isn't here"));
+    }
+
+    // A sandboxed agent's proof runs in its sandbox, open, closed and after a
+    // takeover: what's outside its workspace can't be read or written. When
+    // the sandbox can't be had, nothing runs.
+    void proofOfASandboxedAgentRunsAgainInItsSandbox() {
+        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        HeadlessChecksRig rig;
+        wire(rig);
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("box.sh"), "stty -echo\n" + serve + "serve ../box\n");
+        rig.write(QStringLiteral("secret"), "host\n");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        // The pane's program runs out here, to be told what to send; cortlandd
+        // has it as sandboxed, and what it runs for it goes in that sandbox.
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        DaemonPty pane;
+        pane.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), root},
+                                          {QStringLiteral("repoRoot"), root}, {QStringLiteral("sandbox"), true},
+                                          {QStringLiteral("sandboxRoot"), root}});
+        QVERIFY(pane.start(QStringLiteral("/bin/sh"), {QStringLiteral("../box.sh")}, rig.repo,
+                           {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl}, 80, 24, 0, 0));
+        const QString secret = rig.dir.filePath(QStringLiteral("secret")), out = rig.dir.filePath(QStringLiteral("out"));
+        const QJsonObject proof{
+            {QStringLiteral("summary"), QStringLiteral("Stays inside")},
+            {QStringLiteral("parts"),
+             QJsonArray{QJsonObject{{QStringLiteral("asked"), QStringLiteral("inside")}, {QStringLiteral("kind"), QStringLiteral("command")},
+                                    {QStringLiteral("run"), QStringLiteral("echo ran >> ran.txt; touch %1; cat %2 || echo hidden").arg(out, secret)},
+                                    {QStringLiteral("expect"), QJsonObject{{QStringLiteral("contains"), QStringLiteral("hidden")}}}}}}};
+        const QJsonObject sent = fromPane(rig, "box", {{QStringLiteral("action"), QStringLiteral("task_proof")}, {QStringLiteral("proof"), proof}});
+        QCOMPARE(errorOf(sent), QStringLiteral("(ok)"));
+        auto runs = [&] { return int(rig.read(QStringLiteral("repo/ran.txt")).count("ran")); };
+        QTRY_COMPARE_WITH_TIMEOUT(runs(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!proof::pending(proof::stored(paneProof(rig, rig.leadPane)).parts.value(0)), 10000);
+        const QJsonObject card = againRequest(rig.leadPane, root, paneProof(rig, rig.leadPane));
+        QCOMPARE(errorOf(fromPane(rig, "box", card)),
+                 QStringLiteral("Only the proof card runs a proof again; an agent sends a new one"));
+
+        auto inside = [&](int n) {
+            const QJsonObject reply = rig.ipc(card);
+            const proof::Part part = againProof(reply).parts.value(0);
+            const bool ok = part.ran.state == QLatin1String("passed") && part.ran.output.contains(QStringLiteral("hidden")) && runs() == n && !QFileInfo::exists(out) &&
+                            !part.ran.output.contains(QStringLiteral("host"));
+            if (!ok) qWarning() << QJsonDocument(reply).toJson() << runs();
+            return ok;
+        };
+        QVERIFY(inside(2));
+        // Only in its workspace.
+        QJsonObject elsewhere = card;
+        elsewhere[QStringLiteral("root")] = rig.dir.path();
+        QCOMPARE(errorOf(rig.ipc(elsewhere)), QStringLiteral("That folder isn't this agent's checkout"));
+        pane.closeSession();
+        QTRY_COMPARE_WITH_TIMEOUT(windowSnapshot(rig).value(QStringLiteral("keptProofs")).toArray().size(), 1, 5000);
+        QVERIFY(inside(3));
+        QVERIFY(takeOver(rig));
+        QVERIFY(inside(4));
+        // A new pane with that id, not sandboxed: the proof is still the old one's.
+        DaemonPty next;
+        next.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), root}});
+        QVERIFY(next.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 60")}, rig.repo, {}, 80, 24, 0, 0));
+        QVERIFY(inside(5));
+
+        // No bubblewrap: the command doesn't run at all.
+        Sandbox::setBwrapPathOverride(rig.dir.filePath(QStringLiteral("no-bwrap")));
+        auto back = qScopeGuard([] { Sandbox::setBwrapPathOverride({}); });
+        const proof::Ran none = againProof(rig.ipc(card)).parts.value(0).ran;
+        QCOMPARE(none.state, QStringLiteral("error"));
+        QVERIFY2(none.note.contains(QStringLiteral("bubblewrap")), qPrintable(none.note));
+        QCOMPARE(runs(), 5);
+    }
+
+    // Screenshots again, of a site that couldn't start the first time. They
+    // go in a folder of their own, and a site that needs allowing isn't started.
+    void proofScreenshotsRunAgainInTheirOwnFolder() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        if (proofsite::findBrowser(QProcessEnvironment::systemEnvironment()).isEmpty())
+            QSKIP("no Chromium-family browser (Chrome, Chromium, Brave or Edge) is installed");
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        HeadlessChecksRig rig;
+        QTcpServer probe;
+        probe.listen(QHostAddress::LocalHost, 0);
+        const quint16 port = probe.serverPort();
+        probe.close();
+        QTemporaryDir cache;
+        qputenv("XDG_CACHE_HOME", cache.path().toLocal8Bit());
+        auto unset = qScopeGuard([] { qunsetenv("XDG_CACHE_HOME"); });
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                  QStringLiteral("[proof]\nserve = \"test -e ../up && exec python3 -m http.server %1 --bind 127.0.0.1\"\n"
+                                 "url = \"http://127.0.0.1:%1\"\nserve_timeout = 20\n").arg(port).toUtf8());
+        rig.write(QStringLiteral("repo/index.html"), "<!doctype html><h1>Hello</h1>");
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Says hello", "parts": [{"asked": "hello", "kind": "screenshot",)"
+                  R"( "steps": [{"open": "/"}, {"expect": "text=Hello"}, {"shot": "Home"}]}]})");
+        QVERIFY(tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved"));
+        auto stored = [&] { return taskWorker(rig, task, 0).value(QStringLiteral("proof")).toObject(); };
+        QTRY_COMPARE_WITH_TIMEOUT(proof::stored(stored()).parts.value(0).ran.state, QStringLiteral("error"), 60000);
+
+        rig.write(QStringLiteral("up"), "");
+        const QJsonObject card = againRequest(w[0], rig.repo, stored());
+        QStringList folders;
+        for (int i = 0; i < 2; ++i) {
+            auto reply = ipcLater(rig, card);
+            QVERIFY(ready(reply, 60000));
+            const QJsonObject got = reply.get();
+            const proof::Part part = againProof(got).parts.value(0);
+            QVERIFY2(proof::evidence(part) == proof::Evidence::Verified, QJsonDocument(got).toJson().constData());
+            QCOMPARE(part.ran.shots.size(), 1);
+            QVERIFY(QFileInfo(part.ran.shots[0].path).size() > 1000);
+            folders << QFileInfo(part.ran.shots[0].path).path();
+        }
+        QVERIFY(folders[0] != folders[1]);
+        QVERIFY(QDir(folders[0]).exists());  // a card may still show the first ones
+        QCOMPARE(proof::stored(stored()).parts.value(0).ran.shots.value(0).path.startsWith(folders[1]), true);
+
+        // Its verify.toml turned down: refused, as the first run would be.
+        verify::TrustStore trust;
+        QVERIFY(trust.path().startsWith(rig.dir.path()));
+        QVERIFY(trust.deny(rig.repo, verify::readRepoFile(rig.repo).hash));
+        const proof::Proof refused = againProof(rig.ipc(card));
+        QCOMPARE(refused.parts.value(0).ran.state, QStringLiteral("error"));
+        QCOMPARE(refused.parts.value(0).ran.note, proof::siteNotAllowedText());
+        QVERIFY(refused.site.isEmpty());
+    }
+
     // A worker's screenshot part: cortlandd starts the project's site from
     // [proof] serve, drives a headless browser through the steps, and puts
     // the screenshots on the worker's proof. Skipped without a browser or python3.

@@ -13,6 +13,7 @@
 
 #include "agentinbox.h"
 #include "keptproof.h"
+#include "proofagain.h"
 #include "panenames.h"
 #include "proof.h"
 #include "taskboard.h"
@@ -149,6 +150,9 @@ public:
     void setSiteRunner(SiteRunner runner) { m_runSite = std::move(runner); }
     // Why a checkout's [proof] serve may not start yet (VerifyModel::siteRefusal).
     void setSiteRefusal(std::function<QString(const QString& root)> refusal) { m_siteRefusal = std::move(refusal); }
+    // Run again, from the proof card, in a window with no cortlandd
+    // (proofagain.h); without it, it's refused.
+    void setProofAgain(VerifyModel* verify);
     // The pane a worker reports to (it was started with `report`), or empty.
     Q_INVOKABLE QString parentOf(const QString& paneId) const { return m_parentOf.value(paneId); }
 
@@ -448,6 +452,7 @@ private:
     ProofRunner m_runProof;
     ShotRunner m_runShots;
     SiteRunner m_runSite;
+    ProofAgain* m_proofAgain = nullptr;
     std::function<QString(const QString& root)> m_siteRefusal;
     // Stores a proof that arrived, and starts its commands; the reply's
     // {commands, skipped, maxCommands}.

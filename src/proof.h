@@ -380,6 +380,14 @@ QString restartedText();
 // cortlandd had a window run a pane's commands (where its checks run), and
 // the window went before answering.
 QString windowGoneText();
+// Whether two proofs are the same one, as sent: the same `at` and the same
+// things for Cortland to run, whatever came of them.
+bool sameProof(const Proof& a, const Proof& b);
+// `again`'s results (it was run again from the card) onto `p`. False, with
+// nothing changed, when it isn't the same proof (sameProof).
+bool takeResults(Proof* p, const Proof& again);
+// For the task log: "Run again from the proof card.", then ranLog and shotLog.
+QString againLog(const Proof& p);
 // For the task log once they've run: "Ran its commands: ✓ $ make test → exit 0 …".
 QString ranLog(const Proof& p);
 

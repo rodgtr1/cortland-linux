@@ -954,6 +954,12 @@ QStringList withoutPaneEnv(const QStringList& args) {
 
 }  // namespace
 
+QStringList sandboxMounts(const QStringList& paneArgs) {
+    const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
+    if (end <= 0) return {};
+    return withoutPaneEnv(paneArgs.mid(0, end)) << QStringLiteral("--");
+}
+
 QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoot, const QString& root,
                           const QString& command, QString* error) {
     auto fail = [&](const QString& why) {
@@ -2139,14 +2145,17 @@ QProcessEnvironment VerifyModel::commandEnvironment() const {
     return env;
 }
 
-bool VerifyModel::launchFor(const QString& paneId, const QString& rootIn, Launch* out, QString* error) const {
+bool VerifyModel::launchFor(const QString& paneId, const QString& rootIn, Launch* out, QString* error,
+                            const std::optional<PaneInfo>& sender) const {
     const QString root = QDir::cleanPath(rootIn);
     // Code a sandboxed agent wrote runs in its sandbox: the turn's pane when
     // it is sandboxed, else any sandboxed pane in this checkout.
     std::optional<PaneInfo> sandbox;
+    if (sender && sender->sandboxed) sandbox = sender;
     const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
-    for (const PaneInfo& p : panes)
-        if (p.id == paneId && p.sandboxed) sandbox = p;
+    if (!sender)
+        for (const PaneInfo& p : panes)
+            if (p.id == paneId && p.sandboxed) sandbox = p;
     if (!sandbox)
         for (const PaneInfo& p : panes)
             if (p.sandboxed && (QDir::cleanPath(p.root) == root || QDir::cleanPath(p.sandboxRoot) == root)) {
@@ -2511,7 +2520,8 @@ bool VerifyModel::stopBaseline(const QString& dirIn, const QString& why) {
 // --- a proof's commands -------------------------------------------------------------
 
 void VerifyModel::runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
-                                   int timeoutSeconds, ProofDone done, ProofWaiting waiting) {
+                                   int timeoutSeconds, ProofDone done, ProofWaiting waiting,
+                                   const std::optional<PaneInfo>& sender) {
     // A newer proof from the pane replaces what its last one ran.
     if (const std::shared_ptr<ProofRun> old = m_proofRuns.take(paneId)) proofRunEnded(old->root);
     auto unable = [&](const QString& why) {
@@ -2526,7 +2536,7 @@ void VerifyModel::runProofCommands(const QString& paneId, const QString& root, c
     if (root.isEmpty() || !QFileInfo(root).isDir()) return unable(tr("the agent's checkout isn't here"));
     Launch launch;
     QString why;
-    if (!launchFor(paneId, root, &launch, &why)) return unable(why);
+    if (!launchFor(paneId, root, &launch, &why, sender)) return unable(why);
     auto run = std::make_shared<ProofRun>();
     run->root = QDir::cleanPath(root);
     run->launch = launch;
@@ -2542,6 +2552,13 @@ void VerifyModel::runProofCommands(const QString& paneId, const QString& root, c
         return;
     }
     startProofCommand(paneId);
+}
+
+void VerifyModel::dropProof(const QString& paneId) {
+    if (const std::shared_ptr<ProofRun> old = m_proofRuns.take(paneId)) proofRunEnded(old->root);
+    dropWait(QStringLiteral("shots:") + paneId);
+    m_shotRuns.removeIf([&](const std::shared_ptr<ShotRun>& r) { return r->paneId == paneId; });
+    startShots();
 }
 
 bool VerifyModel::proofWaiting(const QString& paneId) const {
@@ -2736,7 +2753,8 @@ void VerifyModel::dropWaits(const QString& pane, const QString& why) {
 }
 
 bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const proof::Config& config,
-                               proofsite::ServeOptions* out, QString* error) const {
+                               proofsite::ServeOptions* out, QString* error,
+                               const std::optional<PaneInfo>& sender) const {
     auto fail = [error](const QString& why) {
         if (error) *error = why;
         return false;
@@ -2748,13 +2766,13 @@ bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const
     if (m_env.isRemote && m_env.isRemote())
         return fail(tr("this window works on a remote host, and its files aren't here"));
     if (root.isEmpty() || !QFileInfo(root).isDir()) return fail(tr("the agent's checkout isn't here"));
-    // Only for an agent still here: its sandbox decides how the site runs.
-    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
-    if (std::none_of(panes.cbegin(), panes.cend(), [&](const PaneInfo& p) { return p.id == paneId; }))
+    // Its sandbox decides how the site runs: an agent still here, or one
+    // whose sandbox was kept (`sender`).
+    if (!sender && !paneInfo(paneId))
         return fail(tr("the agent's session has closed"));
     Launch launch;
     QString why;
-    if (!launchFor(paneId, root, &launch, &why)) return fail(why);
+    if (!launchFor(paneId, root, &launch, &why, sender)) return fail(why);
     if (launch.sandboxArgs.contains(QStringLiteral("--unshare-net")))
         return fail(tr("the agent's sandbox has no network, so a browser couldn't reach its site (allow_network)"));
     out->program = launch.program;
@@ -2770,7 +2788,8 @@ bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const
 }
 
 void VerifyModel::runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
-                                const proof::Config& callerConfig, ProofDone done) {
+                                const proof::Config& callerConfig, ProofDone done,
+                                const std::optional<PaneInfo>& sender) {
     // A newer proof from the pane replaces what its last one was taking, or
     // waiting to take.
     const QString waitKey = QStringLiteral("shots:") + paneId;
@@ -2800,8 +2819,8 @@ void VerifyModel::runProofShots(const QString& paneId, const QString& root, cons
         QPointer<VerifyModel> self(this);
         whenChecked(
             waitKey, root,
-            [self, paneId, root, parts, callerConfig, done] {
-                if (self) self->runProofShots(paneId, root, parts, callerConfig, done);
+            [self, paneId, root, parts, callerConfig, done, sender] {
+                if (self) self->runProofShots(paneId, root, parts, callerConfig, done, sender);
             },
             [unable, done](const QString& why) { unable(done, why); });
         return;
@@ -2809,7 +2828,7 @@ void VerifyModel::runProofShots(const QString& paneId, const QString& root, cons
     if (!refused.isEmpty()) return unable(done, refused);
     auto run = std::make_shared<ShotRun>();
     QString why;
-    if (!serveOptions(paneId, root, config, &run->options.serve, &why)) return unable(done, why);
+    if (!serveOptions(paneId, root, config, &run->options.serve, &why, sender)) return unable(done, why);
     run->paneId = paneId;
     run->options.browser = proofsite::findBrowser(run->options.serve.env);
     const QString shots = proof::shotsDirectory();

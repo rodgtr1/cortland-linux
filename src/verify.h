@@ -415,6 +415,10 @@ QString failurePrompt(const QList<CheckResult>& checks, int timeoutSeconds, int 
 // given how many consecutive automatic rounds that agent has had.
 bool shouldAutoSend(const Settings& s, int roundsSoFar);
 
+// What sandboxedArgs needs of a pane's own bwrap arguments, to keep once the
+// pane is gone: its mounts, without its environment or its program. Empty when
+// they aren't bwrap's.
+QStringList sandboxMounts(const QStringList& paneArgs);
 // bwrap arguments for running `sh -c command` in `root` inside the same
 // sandbox as a pane, from the pane's own bwrap arguments: its mounts and
 // environment, with --chdir set to root. Empty (and `error` set) when root
@@ -631,8 +635,17 @@ public:
     // aren't held up.
     using ProofDone = std::function<void(const QList<proof::Ran>& results)>;
     using ProofWaiting = std::function<void(bool waiting)>;
+    // `sender`, for a proof run again (proofagain.h): the pane as it was when
+    // it sent the proof. Its sandbox is the one used, whether or not that
+    // pane is still here, and `paneId` is only a name for the run.
     void runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
-                          int timeoutSeconds, ProofDone done, ProofWaiting waiting = {});
+                          int timeoutSeconds, ProofDone done, ProofWaiting waiting = {},
+                          const std::optional<PaneInfo>& sender = {});
+    // Stops a pane's proof commands and screenshots, going or waiting; their
+    // `done` isn't called.
+    void dropProof(const QString& paneId);
+    // An open pane, as Environment::panes has it.
+    std::optional<PaneInfo> paneInfo(const QString& paneId) const;
     // A queue item's checks, run once more on its pinned base commit, to
     // tell a new failure from one the base has too (queue.h, "Comparing
     // failures with the pinned base"). `dir` is a disposable detached
@@ -701,9 +714,10 @@ public:
     // `[proof]` of the verify.toml whose answer was looked at (read when it
     // was), never `config`'s: a file that changes on the way (a pull while
     // the checks run) can't slip in a command nobody allowed. `config` only
-    // says what the caller read; it may be out of date.
+    // says what the caller read; it may be out of date. `sender` as in
+    // runProofCommands.
     void runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
-                       const proof::Config& config, ProofDone done);
+                       const proof::Config& config, ProofDone done, const std::optional<PaneInfo>& sender = {});
     // Running, waiting its turn, or waiting for the verify.toml's answer.
     bool runningShots(const QString& paneId) const;
 
@@ -763,7 +777,9 @@ private:
     };
     // The turn's pane when it is sandboxed, else any sandboxed pane in this
     // checkout; plain sh otherwise. False, with `error`, when it can't run.
-    bool launchFor(const QString& paneId, const QString& root, Launch* out, QString* error) const;
+    // `sender` stands for the turn's pane when given.
+    bool launchFor(const QString& paneId, const QString& root, Launch* out, QString* error,
+                   const std::optional<PaneInfo>& sender = {}) const;
     struct Root;
     // Runs `r`'s first `through` commands in `dir`, a disposable worktree;
     // stopped when `paneId`, if any, closes.
@@ -794,7 +810,8 @@ private:
     struct ShotRun;
     // How `[proof] serve` starts for a pane: false, with `error`, when it can't.
     bool serveOptions(const QString& paneId, const QString& root, const proof::Config& config,
-                      proofsite::ServeOptions* out, QString* error) const;
+                      proofsite::ServeOptions* out, QString* error,
+                      const std::optional<PaneInfo>& sender = {}) const;
     void startShots();
     // Runs `then` once root's verify.toml is no longer being looked up
     // (provenance), or `timedOut` after m_checkWaitMs. One wait per `key`
@@ -919,7 +936,6 @@ private:
     // dialog updated) when the file changed since.
     Root* answering(const QString& root, const QString& hash);
     QString deliver(Root& r, bool automatic);
-    std::optional<PaneInfo> paneInfo(const QString& paneId) const;
     void bump();
 
     Environment m_env;

@@ -56,6 +56,9 @@ Facts facts(const QJsonObject& entry);
 // Adds `entry` first, in place of one with its id, and drops the oldest past
 // kMax. False for an empty entry.
 bool add(QList<QJsonObject>* list, const QJsonObject& entry);
+// A pane's proof was run again (proofagain.h): the entries that keep that
+// proof get its new results. False when none does.
+bool takeResults(QList<QJsonObject>* list, const QString& paneId, const proof::Proof& again);
 // Drops the entry with `id`; false when there's none.
 bool dismiss(QList<QJsonObject>* list, const QString& id);
 QJsonArray toJson(const QList<QJsonObject>& list);

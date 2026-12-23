@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QUrl>
 #include <QString>
 #include <QVariantList>
@@ -118,11 +119,11 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString paneId READ paneId NOTIFY changed)
     Q_PROPERTY(bool shown READ shown NOTIFY changed)
     // The row is gone or its proof was dropped (a new turn began): what's
-    // shown is the last proof, and the actions are off.
+    // shown is the last proof, and the actions are off, but for Run again.
     Q_PROPERTY(bool stale READ stale NOTIFY changed)
     // Kept proof (keptproof.h): the agent's pane has closed and this is the
     // proof it left, until dismissed (`keptId`). Send it back and Try it
-    // are off; Merge it merges a worktree's branch, accepting nothing.
+    // are off (Run again isn't); Merge it merges a worktree's branch, accepting nothing.
     Q_PROPERTY(bool closed READ closed NOTIFY changed)
     Q_PROPERTY(QString keptId READ keptId NOTIFY changed)
     Q_PROPERTY(QString title READ title NOTIFY changed)
@@ -165,6 +166,11 @@ class ProofCard : public QObject {
     Q_PROPERTY(bool trySet READ trySet NOTIFY changed)
     Q_PROPERTY(QString tryState READ tryState NOTIFY changed)
     Q_PROPERTY(QString tryHint READ tryHint NOTIFY changed)
+    // Run again: what Cortland ran for the proof, once more, in the checkout
+    // as it is now. `againSet`: it has a part Cortland runs or screenshots.
+    Q_PROPERTY(bool againSet READ againSet NOTIFY changed)
+    Q_PROPERTY(bool canRunAgain READ canRunAgain NOTIFY changed)
+    Q_PROPERTY(bool runningAgain READ runningAgain NOTIFY changed)
 
 public:
     using Reply = std::function<void(bool ok, const QJsonObject& result, const QString& error)>;
@@ -227,6 +233,9 @@ public:
     bool trySet() const { return !m_proof.site.isEmpty(); }
     QString tryState() const { return m_tryState; }
     QString tryHint() const;
+    bool againSet() const;
+    bool canRunAgain() const;
+    bool runningAgain() const { return m_again.contains(sender()); }
 
     // Opens the card for a row's proof.
     Q_INVOKABLE void show(const QString& paneId);
@@ -246,6 +255,9 @@ public:
     // or showing another, stops it.
     Q_INVOKABLE void tryIt();
     Q_INVOKABLE void stopTry();
+    // Run again: asks whoever runs proofs (task_proof_again). It goes on when
+    // the card closes; the row has the new results when it's next opened.
+    Q_INVOKABLE void runAgain();
     // Cortland is quitting: stops the site without waiting for an answer.
     void stopTryNow();
 
@@ -260,6 +272,9 @@ signals:
 
 private:
     void load(const QVariantMap& row);
+    void judge();
+    // The pane the shown proof came from: a kept proof's row has its own id.
+    QString sender() const { return m_closedPane.isEmpty() ? m_paneId : m_closedPane; }
     void accept(const QString& note);
     void say(const QString& text, const QString& kind);
     void noteSent(const QString& paneId, const QString& note);
@@ -271,6 +286,8 @@ private:
     QString m_title;
     QString m_agent;
     proof::Proof m_proof;
+    proofcard::Checks m_checks;
+    proofcard::Risk m_riskFound;
     proofcard::Verdict m_verdict;
     QString m_why;
     QString m_checksText;
@@ -280,6 +297,8 @@ private:
     QString m_branch;
     QString m_worker;      // the task's worker id, empty for a plain pane
     QString m_keptId;      // a kept proof's id, empty for an open pane's
+    QString m_closedPane;  // the pane a kept proof came from
+    QSet<QString> m_again;  // panes whose proof is being run again
     proofcard::MergeWay m_way = proofcard::MergeWay::None;
     bool m_busy = false;
     bool m_awaitingMerge = false;
@@ -291,7 +310,8 @@ private:
 };
 
 // One request on Cortland's control socket, off the GUI thread's way: the
-// reply goes to `reply` (ok, result, error). Used by ProofCard in the app.
+// reply goes to `reply` (ok, result, error), after `timeoutMs` at the latest
+// (0: however long it takes). Used by ProofCard in the app.
 void controlRequest(const QString& socketPath, const QJsonObject& request, QObject* context,
                     const ProofCard::Reply& reply, int timeoutMs = 15000);
 // One request sent at once, blocking briefly, without waiting for the reply

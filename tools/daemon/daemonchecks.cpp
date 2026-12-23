@@ -8,6 +8,7 @@
 #include "agentstate.h"
 #include "config.h"
 #include "ipcserver.h"
+#include "keptproof.h"
 #include "panelaunch.h"
 #include "ptyprocess.h"
 #include "sandbox.h"
@@ -73,6 +74,7 @@ void DaemonServer::initChecks() {
         return s && !s->paneless;
     };
     m_verify->setEnvironment(env);
+    initProofAgain();
 
     connect(m_turns, &TurnCoordinator::turnFinishedWithChanges, this,
             [this](const QString& paneId, const QString& root, const QStringList&) {
@@ -84,6 +86,44 @@ void DaemonServer::initChecks() {
     });
     connect(m_verify, &VerifyModel::changed, this, &DaemonServer::updateChecks);
     initRisk();
+}
+
+void DaemonServer::initProofAgain() {
+    ProofAgain::Environment env;
+    env.stored = [this](const QString& paneId) {
+        const taskboard::Worker* w = nullptr;
+        return taskOfWorkerConst(paneId, &w) ? w->proof : m_paneProofs.value(paneId);
+    };
+    env.roots = [this](const QString& paneId) {
+        QStringList out;
+        if (const DaemonSession* s = findSessionByPaneId(paneId)) out << s->repoRoot() << s->currentCwd();
+        for (const QJsonObject& e : std::as_const(m_keptProofs))
+            if (e.value(QStringLiteral("paneId")).toString() == paneId) out << e.value(QStringLiteral("root")).toString();
+        return out;
+    };
+    env.sameSession = [this](const QString& paneId, qint64 atMs) {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s && s->createdAtMs > 0 && s->createdAtMs <= atMs;
+    };
+    env.store = [this](const QString& paneId, const proof::Proof& again) {
+        if (keptproof::takeResults(&m_keptProofs, paneId, again)) pushKeptProofs();
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = taskOfWorker(paneId, &w);
+        QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(paneId) ? &m_paneProofs[paneId] : nullptr;
+        if (!stored) return;
+        // A newer proof, or none any more: these results aren't for it.
+        proof::Proof p = proof::stored(*stored);
+        if (!proof::takeResults(&p, again)) return;
+        *stored = proof::toJson(p);
+        if (t) {
+            logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"), proof::againLog(p));
+            return;
+        }
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                        {QStringLiteral("paneId"), paneId},
+                        {QStringLiteral("proof"), *stored}});
+    };
+    m_proofAgain = new ProofAgain(m_verify, env, this);
 }
 
 bool DaemonServer::ownsChecks(const DaemonSession* s) const {
@@ -288,7 +328,7 @@ void DaemonServer::runChecksFor(IpcConnection* connection, const DaemonSession* 
 }
 
 bool DaemonServer::checksIdle() const {
-    return (!m_verify || !m_verify->busy()) && (!m_turns || !m_turns->checking());
+    return (!m_verify || !m_verify->busy()) && (!m_proofAgain || !m_proofAgain->busy()) && (!m_turns || !m_turns->checking());
 }
 
 // --- takeover ----------------------------------------------------------------------
