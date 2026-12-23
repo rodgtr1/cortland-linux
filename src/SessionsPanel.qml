@@ -18,7 +18,9 @@ Popup {
     anchors.centerIn: Overlay.overlay
     // Room for the list and the preview side by side.
     readonly property bool wide: parent !== null && parent.width - 80 >= 860
-    width: Math.min(wide ? 1160 : 720, (parent ? parent.width : 720) - 80)
+    // A narrow window gives up some of the margin, so the agents and Deep fit
+    // on their line in a wide font too.
+    width: Math.min(wide ? 1160 : 720, Math.max((parent ? parent.width : 720) - 80, Math.min(400, (parent ? parent.width : 720) - 40)))
     height: Math.min(wide ? 640 : 520, (parent ? parent.height : 520) - 80)
     padding: 0
     Material.roundedScale: appTheme.radius
