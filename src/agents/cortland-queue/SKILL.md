@@ -1,6 +1,6 @@
 ---
 name: cortland-queue
-description: Plan work with the person for Cortland's work queue and propose it for their preview, or answer queue workers' questions as the stack's lead. Use when running inside Cortland and asked to queue work, plan work for the queue ("Plan work with an agent" from the queue panel), "add it to my queue", turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), or when the person asks you to draft their answer to one (kind="draft", or a brief that says to draft the answer with queue draft). Queue workers and reviewers don't need it: their briefs carry their instructions.
+description: Plan work with the person for Cortland's work queue and propose it for their preview, or answer queue workers' questions as the stack's lead. Use when running inside Cortland and asked to queue work, plan work for the queue ("Plan work with an agent" from the queue panel), "add it to my queue", turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), or when the person asks you to draft their answer to one (kind="draft", or a brief that says to draft the answer with queue draft). Queue workers and reviewers don't need it, as their briefs carry their instructions.
 ---
 
 # Cortland Queue
