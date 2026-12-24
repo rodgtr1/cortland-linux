@@ -23744,9 +23744,18 @@ exec sleep 120
             "    {\"asked\": \"quiet\", \"kind\": \"command\", \"run\": \"true\"}, {\"asked\": \"a word\", \"proof\": \"said\"} ] }\n";
         rig.write(QStringLiteral("to"), "20000");
         rig.write(QStringLiteral("proof.json"), text);
-        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved"));
         auto stored = [&] { return paneProof(rig, rig.leadPane); };
         auto ran = [&](int i) { return proof::stored(stored()).parts.value(i).ran; };
+
+        // One that starts with a byte order mark keeps it.
+        const QByteArray marked = QByteArray("\xEF\xBB\xBF") + text;
+        rig.write(QStringLiteral("marked.json"), marked);
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../marked.json")).contains("Proof saved"));
+        QTRY_COMPARE_WITH_TIMEOUT(ran(1).state, QStringLiteral("passed"), 10000);
+        QCOMPARE(read(files(stored()).value(0)), marked);
+
+        // The next one, without a mark, isn't given one.
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved"));
         QTRY_COMPARE_WITH_TIMEOUT(ran(1).state, QStringLiteral("passed"), 10000);
         QVERIFY(ran(0).cut);
         QStringList now = files(stored());

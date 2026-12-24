@@ -18,6 +18,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QStringDecoder>
 #include <QStringList>
 #include <atomic>
 #include <cstdio>
@@ -898,8 +899,11 @@ QJsonObject makeRequest(const QStringList& args) {
         proofHints() = proof::hints(p);
         QJsonObject body = proof::toJson(p);
         body.remove("atMs");
-        // Its own text too, for the person to read as it was written.
-        return {{"action", "task_proof"}, {"proof", body}, {"sent", QString::fromUtf8(json)}};
+        // Its own text too, for the person to read as it was written: with its
+        // byte order mark, if it has one, which QString::fromUtf8 would drop.
+        QStringDecoder decode(QStringDecoder::Utf8, QStringDecoder::Flag::ConvertInitialBom);
+        const QString sent = decode(json);
+        return {{"action", "task_proof"}, {"proof", body}, {"sent", sent}};
     }
     if (cmd == "send") {
         if (args.size() < 3) throw CliError{"send requires a pane and a message"};
