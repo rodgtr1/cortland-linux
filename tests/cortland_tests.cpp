@@ -4590,6 +4590,31 @@ private slots:
                                "- run it (the agent's word)"),
                  qPrintable(back));
 
+        // No marks: exactly as it was before parts could be marked.
+        const QString rest = "\n\nNot verified yet:\n- button on the left (the agent's word)\n- same colour\n"
+                             "- run it (the agent's word)\n\n"
+                             "Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and "
+                             "each screenshot part an \"expect\" step, so Cortland can check them.\n" + proof::inputNote();
+        const QString start = proof::sentBackStart() + "\n";
+        QCOMPARE(back, start + "Make it blue" + rest);
+        using Mark = proofcard::PartMark::Mark;
+        // One taken off again, its note kept in case it's marked again: not a mark.
+        QCOMPARE(proofcard::sendBackText("Make it blue", p, {{0, {Mark::None, "hm"}}}), back);
+        QCOMPARE(proofcard::feedbackText(" Make it blue ", p, {}), QStringLiteral("Make it blue"));
+        // One not fine, with a note, and nothing else said.
+        QCOMPARE(proofcard::sendBackText("", p, {{1, {Mark::NotFine, " it's\ngreen "}}}),
+                 start + "Parts that are not fine:\n- 2. same colour\n  Note: it's green" + rest);
+        // A mix and a general note. The part not marked isn't in the feedback.
+        proof::Proof four = p;
+        four.parts << p.parts[0];
+        four.parts[3].asked = "never\nmarked";
+        const proofcard::PartMarks mix{{0, {Mark::NotFine, "it's on the right"}}, {1, {Mark::Fine, {}}},
+                                       {2, {Mark::Fine, "nice"}}, {9, {Mark::NotFine, "no such part"}}};
+        const QString feedback = "Parts that are not fine:\n- 1. button on the left\n  Note: it's on the right\n\n"
+                                 "Parts that are fine:\n- 2. same colour\n- 3. run it\n  Note: nice\n\nNearly there";
+        QCOMPARE(proofcard::feedbackText("Nearly there", four, mix), feedback);
+        QVERIFY(proofcard::sendBackText("Nearly there", four, mix).startsWith(start + feedback + "\n\nNot verified yet:"));
+
         using W = proofcard::MergeWay;
         QCOMPARE(proofcard::mergeWay(true, true, "b"), W::Worktree);
         QCOMPARE(proofcard::mergeWay(false, true, "b"), W::Worktree);
@@ -7256,6 +7281,212 @@ private slots:
         QCOMPARE(rig.sent.size(), 1);
     }
 
+    // Parts marked fine or not fine, on the card: what's sent, what's kept when
+    // it closes, and what another proof does to them.
+    void proofCardMarksEachPart() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(1000, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
+                                   {"asked": "the button is on the left", "proof": "tst_main passes", "kind": "test"},
+                                   {"asked": "it keeps its colour", "proof": "Looked at it in both themes"},
+                                   {"asked": "the docs say so", "proof": "README.md, Buttons"}]})",
+                             &p, nullptr));
+        p.at = QDateTime::currentDateTimeUtc();
+        QVariantMap row = rig.rows.value("agent-1").toMap();
+        auto setProof = [&](const proof::Proof& to) {
+            row["proof"] = proof::toJson(to).toVariantMap();
+            rig.rows["agent-1"] = row;
+        };
+        setProof(p);
+        const QString shots = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+        auto shot = [&](const QString& name) {
+            if (shots.isEmpty()) return;
+            QDir().mkpath(shots);
+            QTest::qWait(300);
+            QVERIFY(rig.window->grabWindow().save(QDir(shots).filePath(name + ".png")));
+        };
+        // The visible `name` in the n-th part (0 based), or null.
+        auto in = [&](int part, const QString& name) -> QQuickItem* {
+            QList<QQuickItem*> found;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* i) {
+                if (i->objectName() == "proofPart") found << i;
+                for (QQuickItem* c : i->childItems()) walk(c);
+            };
+            walk(rig.window->contentItem());
+            return part < found.size() ? rig.find(name, found[part]) : nullptr;
+        };
+        auto press = [&](QQuickItem* b) {
+            QTest::qWait(50);
+            if (b) rig.click(b);
+            return b != nullptr;
+        };
+        auto markOf = [&](int part) { return rig.card.marks().value(part).toMap().value("mark").toString(); };
+        auto noteOf = [&](int part) {
+            QQuickItem* f = in(part, "partNote");
+            return f ? f->property("text").toString() : QStringLiteral("(hidden)");
+        };
+        auto canSend = [&] {
+            QQuickItem* b = rig.find("sendNoteButton");
+            return b && b->isEnabled();
+        };
+
+        rig.showCard();
+        QTRY_VERIFY(in(2, "partFine"));
+        QCOMPARE(in(1, "proofPartAsked")->property("text").toString(), QStringLiteral("2. it keeps its colour"));
+        QCOMPARE(noteOf(0), QStringLiteral("(hidden)"));
+        // Only fine, and no note: nothing for the agent to do.
+        QVERIFY(press(in(1, "partFine")));
+        QCOMPARE(markOf(1), QStringLiteral("fine"));
+        QVERIFY(press(rig.find("sendBackButton")));
+        QTRY_VERIFY(rig.find("sendNoteButton"));
+        QVERIFY(!canSend());
+        QVERIFY(!rig.card.sendBack(""));
+        // Not fine: its note has the keys, and keeps them through news about
+        // the same proof.
+        QVERIFY(press(in(0, "partNotFine")));
+        QCOMPARE(markOf(0), QStringLiteral("notFine"));
+        QVERIFY(canSend());
+        rig.type("still on");
+        p.parts[0].ran.output = "news";
+        setProof(p);
+        rig.card.refresh();
+        rig.type(" the right");
+        QCOMPARE(noteOf(0), QStringLiteral("still on the right"));
+        // Taken off and put back: the note is still there.
+        QVERIFY(press(in(0, "partNotFine")));
+        QCOMPARE(markOf(0), QString());
+        QCOMPARE(noteOf(0), QStringLiteral("(hidden)"));
+        QVERIFY(!canSend());
+        QVERIFY(press(in(0, "partNotFine")));
+        QCOMPARE(noteOf(0), QStringLiteral("still on the right"));
+        QVERIFY(press(in(2, "partFine")));
+        rig.card.setDraft("Nearly there");
+        QTRY_COMPARE(rig.find("sendBackNote")->property("text").toString(), QStringLiteral("Nearly there"));
+        shot("card-with-marks");
+
+        // Closed, and opened again: all back, on their own card only.
+        rig.card.close();
+        rig.showCard("agent-2");
+        QCOMPARE(rig.card.partsFine() + rig.card.partsNotFine(), 0);
+        QCOMPARE(noteOf(0), QStringLiteral("(hidden)"));
+        rig.showCard();
+        QCOMPARE(rig.card.partsNotFine(), 1);
+        QCOMPARE(rig.card.partsFine(), 2);
+        QCOMPARE(rig.card.draft(), QStringLiteral("Nearly there"));
+        QTRY_COMPARE(noteOf(0), QStringLiteral("still on the right"));
+
+        // Sent: in the message, and gone from the card.
+        QVERIFY(press(rig.find("sendNoteButton")));
+        QCOMPARE(rig.sent.size(), 1);
+        const QString said = "Parts that are not fine:\n- 1. the button is on the left\n  Note: still on the right\n\n"
+                             "Parts that are fine:\n- 2. it keeps its colour\n- 3. the docs say so\n\nNearly there";
+        QVERIFY2(rig.sent[0].startsWith(proof::sentBackStart() + "\n" + said + "\n\n"), qPrintable(rig.sent[0]));
+        QCOMPARE(rig.card.partsFine() + rig.card.partsNotFine(), 0);
+        QCOMPARE(rig.card.draft(), QString());
+        QCOMPARE(noteOf(0), QStringLiteral("(hidden)"));
+        QVERIFY(!rig.find("sendBackNote"));
+
+        // Another proof while the card is closed, with the same parts: the
+        // marks were about the old one, the note may still hold.
+        rig.card.markPart(0, "notFine");
+        rig.card.setPartNote(0, "old");
+        rig.card.setDraft("general");
+        rig.card.close();
+        p.at = p.at.addSecs(60);
+        setProof(p);
+        rig.showCard();
+        QCOMPARE(markOf(0), QString());
+        QCOMPARE(rig.card.draft(), QStringLiteral("general"));
+        // And while it's open.
+        rig.card.markPart(1, "notFine");
+        rig.card.setPartNote(1, "old");
+        p.at = p.at.addSecs(60);
+        p.parts.removeFirst();
+        setProof(p);
+        rig.card.refresh();
+        QCOMPARE(rig.card.partsNotFine(), 0);
+        QCOMPARE(rig.card.draft(), QStringLiteral("general"));
+        QVERIFY(!in(2, "partFine"));
+        QCOMPARE(noteOf(1), QStringLiteral("(hidden)"));
+
+        // Cancel discards the marks with the note.
+        rig.card.markPart(1, "notFine");
+        QTRY_VERIFY(rig.find("cancelNoteButton"));
+        QVERIFY(press(rig.find("cancelNoteButton")));
+        QCOMPARE(rig.card.partsNotFine(), 0);
+        QCOMPARE(rig.card.draft(), QString());
+        QVERIFY(!rig.find("sendBackNote"));
+
+        // Its pane has closed: no marks.
+        row["kept"] = true;
+        row["keptId"] = "agent-1@1";
+        setProof(p);
+        rig.card.refresh();
+        QVERIFY(rig.card.closed());
+        QVERIFY(!in(0, "partFine"));
+        rig.card.markPart(0, "notFine");
+        QCOMPARE(rig.card.partsNotFine(), 0);
+        // Out of date: none either.
+        row.remove("kept");
+        row.remove("keptId");
+        setProof(p);
+        rig.card.refresh();
+        QVERIFY(in(0, "partFine"));
+        rig.rows.remove("agent-1");
+        rig.card.refresh();
+        QVERIFY(rig.card.stale());
+        QVERIFY(!in(0, "partFine"));
+        QCOMPARE(rig.sent.size(), 1);
+    }
+
+    // A headless worker's marks go through cortlandd, like its note: kept until
+    // they're delivered, and if they changed on the way.
+    void proofCardKeepsMarksThatWereNotDelivered() {
+        proof::Proof p;
+        p.summary = "s";
+        p.at = QDateTime::currentDateTimeUtc();
+        proof::Part part;
+        part.asked = "a";
+        p.parts = {part, part};
+        const QVariantMap row{{"proofLevel", "card"}, {"proof", proof::toJson(p).toVariantMap()}};
+        ProofCard::Reply answer;
+        QString text;
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString&) { return row; };
+        env.request = [&](const QJsonObject& r, ProofCard::Reply reply) {
+            text = r.value("text").toString();
+            answer = reply;
+        };
+        card.setEnvironment(env);
+        QSignalSpy sent(&card, &ProofCard::sentBack);
+        card.show("w1");
+        card.markPart(5, "notFine");  // no such part
+        QCOMPARE(card.partsNotFine(), 0);
+        card.markPart(1, "notFine");
+        QVERIFY(card.sendBack(""));
+        QVERIFY(text.contains("Parts that are not fine:\n- 2. a"));
+        answer(false, {}, "not running");
+        QCOMPARE(card.partsNotFine(), 1);
+        // Changed on the way: kept, though the note has gone.
+        card.setDraft("n");
+        QVERIFY(card.sendBack("n"));
+        card.setPartNote(1, "more");
+        answer(true, {}, {});
+        QCOMPARE(card.draft(), QString());
+        QCOMPARE(card.partsNotFine(), 1);
+        QCOMPARE(sent.size(), 0);
+        QVERIFY(card.sendBack(""));
+        answer(true, {}, {});
+        QCOMPARE(card.partsNotFine(), 0);
+        QCOMPARE(sent.size(), 1);
+    }
+
     // A headless worker's note goes through cortlandd: kept until it's delivered,
     // whichever card shows by then.
     void proofCardKeepsANoteThatWasNotDelivered() {
@@ -7315,6 +7546,7 @@ private slots:
                                    {"asked": "button on the left", "proof": "tst_main passes", "kind": "test"},
                                    {"asked": "same colour", "proof": ""}]})",
                              &p, nullptr));
+        p.at = QDateTime::currentDateTimeUtc();
         taskboard::Task task;
         task.id = "tcard";
         task.title = "card";
@@ -7387,12 +7619,20 @@ private slots:
         // parts that have no proof; its task records it (task_send_back), so
         // the worker is working again and the proof shown is set aside.
         QVERIFY(!card.sendBack("  "));
+        card.markPart(0, "fine");
+        QVERIFY(!card.sendBack("  "));
+        card.markPart(1, "notFine");
+        card.setPartNote(1, "it's green");
         QVERIFY(card.sendBack("Make it the same colour"));
         QCOMPARE(pasted.size(), 1);
         QVERIFY(pasted[0].contains("Make it the same colour"));
         QVERIFY(pasted[0].contains("- same colour"));
         QCOMPARE(requests.last().value("action").toString(), QStringLiteral("task_send_back"));
-        QCOMPARE(requests.last().value("text").toString(), QStringLiteral("Make it the same colour"));
+        // The parts marked, too, so the lead sees them in the task.
+        const QString recorded = "Parts that are not fine:\n- 2. same colour\n  Note: it's green\n\n"
+                                 "Parts that are fine:\n- 1. button on the left\n\nMake it the same colour";
+        QCOMPARE(requests.last().value("text").toString(), recorded);
+        QVERIFY(pasted[0].contains(recorded));
         QTRY_VERIFY(card.stale());
         QVERIFY(!card.canSendBack());
         status = {};

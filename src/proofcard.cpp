@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 
 namespace proofcard {
 
@@ -223,8 +224,33 @@ int unproven(const proof::Proof& p) {
                              [](const proof::Part& part) { return !proof::proved(part); }));
 }
 
-QString sendBackText(const QString& note, const proof::Proof& p) {
-    QStringList lines{proof::sentBackStart(), note.trimmed()};
+int marked(const PartMarks& marks, PartMark::Mark mark) {
+    return int(std::count_if(marks.cbegin(), marks.cend(), [mark](const PartMark& m) { return m.mark == mark; }));
+}
+
+QString feedbackText(const QString& note, const proof::Proof& p, const PartMarks& marks) {
+    auto parts = [&](PartMark::Mark mark) {
+        QStringList out;
+        for (auto it = marks.cbegin(); it != marks.cend(); ++it) {
+            if (it->mark != mark || it.key() < 0 || it.key() >= p.parts.size()) continue;
+            const QString name = QStringLiteral("- %1. ").arg(it.key() + 1) + p.parts[it.key()].asked.simplified();
+            const QString said = it->note.simplified();
+            // On its own line: `asked` can have any punctuation.
+            out << (said.isEmpty() ? name : name + QStringLiteral("\n  ") + tr("Note:") + QLatin1Char(' ') + said);
+        }
+        return out;
+    };
+    QStringList blocks;
+    if (const QStringList wrong = parts(PartMark::Mark::NotFine); !wrong.isEmpty())
+        blocks << tr("Parts that are not fine:") + QLatin1Char('\n') + wrong.join(QLatin1Char('\n'));
+    if (const QStringList fine = parts(PartMark::Mark::Fine); !fine.isEmpty())
+        blocks << tr("Parts that are fine:") + QLatin1Char('\n') + fine.join(QLatin1Char('\n'));
+    if (const QString general = note.trimmed(); !general.isEmpty() || blocks.isEmpty()) blocks << general;
+    return blocks.join(QStringLiteral("\n\n"));
+}
+
+QString sendBackText(const QString& note, const proof::Proof& p, const PartMarks& marks) {
+    QStringList lines{proof::sentBackStart(), feedbackText(note, p, marks)};
     QStringList missing;
     for (const proof::Part& part : p.parts) {
         const proof::Evidence e = proof::evidence(part);
@@ -274,6 +300,7 @@ using namespace proofcard;
 void ProofCard::show(const QString& paneId) {
     if (paneId.isEmpty()) return;
     if (paneId != m_paneId) {
+        ++m_proofSerial;
         stopTry();
         m_message.clear();
         m_messageKind.clear();
@@ -285,6 +312,7 @@ void ProofCard::show(const QString& paneId) {
     m_closedPane.clear();
     const QVariantMap row = m_env.row ? m_env.row(paneId) : QVariantMap();
     load(row);
+    emit marksChanged();
     if (runningAgain() && m_message.isEmpty()) m_message = tr("Running this proof again…");
     emit changed();
     emit draftChanged();
@@ -298,6 +326,7 @@ void ProofCard::close() {
     m_busy = false;
     m_message.clear();
     m_messageKind.clear();
+    emit marksChanged();
     emit changed();
     emit draftChanged();
 }
@@ -326,7 +355,13 @@ void ProofCard::load(const QVariantMap& row) {
         m_stale = true;
         return;
     }
-    m_proof = proof::stored(QJsonObject::fromVariantMap(row.value(QStringLiteral("proof")).toMap()));
+    const proof::Proof before = std::exchange(
+        m_proof, proof::stored(QJsonObject::fromVariantMap(row.value(QStringLiteral("proof")).toMap())));
+    if (!proof::sameProof(before, m_proof)) ++m_proofSerial;
+    if (const auto it = m_marks.constFind(m_paneId); it != m_marks.cend() && !proof::sameProof(it->proof, m_proof)) {
+        m_marks.erase(it);
+        emit marksChanged();
+    }
     // What the person asked for comes with the row, from the task, whatever
     // the agent sent (Automation::addProof).
     m_proof.asked = row.value(QStringLiteral("proofAsked")).toStringList();
@@ -549,20 +584,71 @@ void ProofCard::setDraft(const QString& note) {
     emit draftChanged();
 }
 
-void ProofCard::noteSent(const QString& paneId, const QString& note) {
-    // One edited while it was on its way is a new note: kept.
+QVariantList ProofCard::marks() const {
+    const PartMarks marks = shownMarks();
+    QVariantList out;
+    for (int i = 0; i < m_proof.parts.size(); ++i) {
+        const PartMark m = marks.value(i);
+        out << QVariantMap{{QStringLiteral("mark"), m.mark == PartMark::Mark::Fine      ? QStringLiteral("fine")
+                                                    : m.mark == PartMark::Mark::NotFine ? QStringLiteral("notFine")
+                                                                                        : QString()},
+                           {QStringLiteral("note"), m.note}};
+    }
+    return out;
+}
+
+void ProofCard::setMark(int part, const PartMark& mark) {
+    if (!canMark() || part < 0 || part >= m_proof.parts.size() || mark == shownMarks().value(part)) return;
+    Marks& kept = m_marks[m_paneId];
+    kept.proof = m_proof;
+    for (proof::Part& p : kept.proof.parts) p.ran = {};  // can be long, and doesn't tell proofs apart
+    if (mark == PartMark{}) kept.parts.remove(part);
+    else kept.parts.insert(part, mark);
+    if (kept.parts.isEmpty()) m_marks.remove(m_paneId);
+    emit marksChanged();
+}
+
+void ProofCard::markPart(int part, const QString& mark) {
+    PartMark m = shownMarks().value(part);
+    m.mark = mark == QLatin1String("fine")      ? PartMark::Mark::Fine
+             : mark == QLatin1String("notFine") ? PartMark::Mark::NotFine
+                                                : PartMark::Mark::None;
+    setMark(part, m);
+}
+
+void ProofCard::setPartNote(int part, const QString& note) {
+    PartMark m = shownMarks().value(part);
+    m.note = note;
+    setMark(part, m);
+}
+
+void ProofCard::discardDraft() {
+    if (m_paneId.isEmpty()) return;
+    m_marks.remove(m_paneId);
+    emit marksChanged();
+    setDraft(QString());
+}
+
+void ProofCard::noteSent(const QString& paneId, const QString& note, const PartMarks& marks) {
+    // A note or marks edited while they were on their way are new: kept.
     if (m_drafts.value(paneId) == note) m_drafts.remove(paneId);
+    if (m_marks.value(paneId).parts == marks) m_marks.remove(paneId);
     if (paneId != m_paneId) return;
+    emit marksChanged();
     emit draftChanged();
-    if (draft().isEmpty()) emit sentBack();
+    if (draft().isEmpty() && !m_marks.contains(paneId)) emit sentBack();
 }
 
 bool ProofCard::sendBack(const QString& note) {
-    if (m_paneId.isEmpty() || m_stale || closed() || m_busy || note.trimmed().isEmpty()) return false;
-    const QString text = sendBackText(note, m_proof);
+    if (m_paneId.isEmpty() || m_stale || closed() || m_busy) return false;
+    const PartMarks marks = shownMarks();
+    // Only parts marked fine leaves the agent nothing to do.
+    if (note.trimmed().isEmpty() && marked(marks, PartMark::Mark::NotFine) == 0) return false;
+    const QString text = sendBackText(note, m_proof, marks);
+    const QString feedback = feedbackText(note, m_proof, marks);
     // As review comments and check failures go: pasted to the agent's pane.
     if (m_env.sendToAgent && m_env.sendToAgent(m_paneId, text)) {
-        noteSent(m_paneId, note);
+        noteSent(m_paneId, note, marks);
         say(tr("Sent back to %1.").arg(m_agent.isEmpty() ? tr("the agent") : m_agent), QStringLiteral("ok"));
         // A task's worker: its task records it as feedback (task_send_back),
         // so it's working again and the proof shown here, now out of date,
@@ -570,7 +656,7 @@ bool ProofCard::sendBack(const QString& note) {
         if (!m_worker.isEmpty() && m_env.request) {
             QPointer<ProofCard> self(this);
             const QString pane = m_paneId;
-            m_env.request({{"action", "task_send_back"}, {"pane_id", m_paneId}, {"text", note.trimmed()}},
+            m_env.request({{"action", "task_send_back"}, {"pane_id", m_paneId}, {"text", feedback}},
                           [self, pane](bool ok, const QJsonObject&, const QString& error) {
                               if (!self || self->m_paneId != pane) return;
                               if (!ok) self->say(tr("Sent back, but its task didn't record it: %1").arg(error),
@@ -590,10 +676,10 @@ bool ProofCard::sendBack(const QString& note) {
     const QString pane = m_paneId, agent = m_agent;
     QPointer<ProofCard> self(this);
     m_env.request({{"action", "pane_message"}, {"pane_id", m_paneId}, {"text", text}},
-                  [self, pane, agent, note](bool ok, const QJsonObject&, const QString& error) {
+                  [self, pane, agent, note, marks](bool ok, const QJsonObject&, const QString& error) {
                       if (!self) return;
                       // Sent, whichever card shows by now.
-                      if (ok) self->noteSent(pane, note);
+                      if (ok) self->noteSent(pane, note, marks);
                       if (self->m_paneId != pane) return;
                       self->m_busy = false;
                       if (ok) self->say(tr("Sent back to %1.").arg(agent.isEmpty() ? tr("the agent") : agent),

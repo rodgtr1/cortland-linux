@@ -572,12 +572,19 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   close the card meanwhile, the results are there when you open it again.
 - **Send it back**, with your note. It's typed into the agent's pane the way
   review comments and failed checks are, with the parts that aren't verified
-  (and why) and what you asked for that no part shows listed under it.
+  (and why) and what you asked for that no part shows listed under it. Mark
+  parts **Fine** or **Not fine** first, each with a note if you like, and the
+  message says which are which, by the number on the card, before your general
+  note; parts you don't mark aren't mentioned as either. A part marked not fine
+  is enough to send without a general note. What you haven't sent is kept if you
+  close the card (**Cancel** discards it), but marks go when the agent sends
+  another proof, since they were about the old one's parts.
 
 Once the agent starts its next turn the card says its proof is out of date, and
 only **Run again** still works. It also works for a proof kept after its pane
 closed, as long as the checkout is still there. For a task's worker, Send it back also tells its task: the
-worker is working again and its proof is set aside, so neither the card nor its
+worker is working again, what you said about each part is in its task for the lead
+to read, and its proof is set aside, so neither the card nor its
 lead takes the old results for the fixed work.
 
 ### Proof for the lead
