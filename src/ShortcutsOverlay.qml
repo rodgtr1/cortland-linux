@@ -52,7 +52,7 @@ Popup {
         [qsTr("Agents"), [
             ["Ctrl+Shift+J", qsTr("Jump to the next agent needing you")],
             ["Enter  ·  Ctrl+Enter", qsTr("In the inbox: show the agent, or keep a headless one in a tab")],
-            ["Ctrl+Shift+Enter", qsTr("Accept the oldest edit waiting for review")],
+            ["Ctrl+Shift+Enter", qsTr("Approve the oldest edit waiting for review")],
             ["Ctrl+Shift+Backspace", qsTr("Reject the oldest edit waiting for review")],
             ["Ctrl+Shift+S", qsTr("Session Recall: find and resume past sessions")]]],
         [qsTr("Files"), [

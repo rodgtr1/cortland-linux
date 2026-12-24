@@ -989,7 +989,7 @@ explicit `command = [...]` argv list speaking the same stdio mux protocol.
 |---|---|
 | Terminal panes, splits, tabs, replay, reopen | **Works fully** (via remote `cortlandd`). |
 | Agents panel (states, timestamps, telemetry, tasks, worker badges, `Ctrl+Shift+J`, desktop notifications) | **Works fully** (pushed via `StateEvent` from remote `cortlandd`). |
-| Edit approvals (`show_diff` with `old`/`new`) | **Works fully** (`old` and `new` travel inline in the approval event; Accept/Reject resolves on remote `cortlandd`). |
+| Edit approvals (`show_diff` with `old`/`new`) | **Works fully** (`old` and `new` travel inline in the approval event; Approve/Reject resolves on remote `cortlandd`). |
 | `cortland-ctl`, hooks, tasks, agent mail, `worktree_*` CLI | **Works fully** inside remote panes against remote `cortlandd`. |
 | File tree, Search, Quick Open | **Degraded:** disabled in remote windows with a clear empty-state message (*"Not available in remote windows — files live on `<host>`"*). Never shows laptop files. |
 | Built-in Editor & `show_diff` open-file (empty `old` & `new`) | **Degraded:** local file open is disabled in remote windows and returns a clear error/notice; `show_diff` approvals still work. |

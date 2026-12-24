@@ -10,6 +10,18 @@ Rectangle {
     required property var request
     property bool expanded: true
     readonly property real inner: width - 20
+    // Why it's asking, from the policy (approval::reasonName).
+    readonly property string why: {
+        switch (request.reason) {
+        case "outside_project": return qsTr("Outside this pane's project, %1.").arg(request.project)
+        case "no_project": return qsTr("This pane has no project, so every edit is reviewed.")
+        case "ask_mode": return qsTr("Approvals are set to Ask, so every edit is reviewed.")
+        case "always_ask": return qsTr("Matches an always_ask rule, so it is always reviewed.")
+        case "ambiguous": return qsTr("Its path leads somewhere else through a link, so it is always reviewed.")
+        }
+        // From a cortlandd that doesn't send the reason yet.
+        return request.alwaysAsk ? qsTr("Matches an always_ask rule, so it is always reviewed.") : ""
+    }
 
     color: appTheme.background
     border.color: request.alwaysAsk ? appTheme.palette(3) : appTheme.muted
@@ -75,6 +87,25 @@ Rectangle {
             }
             TapHandler { onTapped: card.expanded = !card.expanded }
         }
+        Text {
+            width: content.width
+            text: card.request.directory
+            color: appTheme.foreground
+            opacity: 0.55
+            font.pixelSize: 10
+            textFormat: Text.PlainText
+            elide: Text.ElideMiddle
+        }
+        // The rule that made it ask. The same words as on the Mac.
+        Text {
+            visible: text.length > 0
+            width: content.width
+            text: card.why
+            color: appTheme.palette(3)
+            font.pixelSize: 10
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+        }
         // Who is asking and for how long, as on the Mac.
         Text {
             id: waiting
@@ -90,23 +121,8 @@ Rectangle {
             color: appTheme.foreground
             opacity: 0.7
             font.pixelSize: 11
+            textFormat: Text.PlainText
             elide: Text.ElideRight
-        }
-        Text {
-            width: content.width
-            text: card.request.directory
-            color: appTheme.foreground
-            opacity: 0.55
-            font.pixelSize: 10
-            elide: Text.ElideMiddle
-        }
-        Text {
-            visible: card.request.alwaysAsk
-            width: content.width
-            text: qsTr("Matches an always_ask rule, so it is always reviewed.")
-            color: appTheme.palette(3)
-            font.pixelSize: 10
-            wrapMode: Text.WordWrap
         }
 
         // The diff: changed lines tinted, line numbers in a gutter. Long lines
@@ -160,29 +176,47 @@ Rectangle {
             }
         }
 
-        Flow {
-            width: content.width
+        Row {
             spacing: 6
-            CardButton {
-                label: qsTr("Accept")
-                primary: true
-                onClicked: approvals.resolve(card.request.id, true, "none")
-            }
             CardButton {
                 label: qsTr("Reject")
                 onClicked: approvals.resolve(card.request.id, false, "none")
             }
             CardButton {
-                visible: !card.request.alwaysAsk
-                label: qsTr("Accept and remember…")
-                onClicked: rememberMenu.popup()
-                Menu {
-                    id: rememberMenu
-                    Material.roundedScale: appTheme.radius
-                    MenuItem { text: qsTr("This file, until Cortland quits"); onTriggered: approvals.resolve(card.request.id, true, "file") }
-                    MenuItem { text: qsTr("This folder, until Cortland quits"); onTriggered: approvals.resolve(card.request.id, true, "folder") }
-                    MenuItem { text: qsTr("Every edit in this pane, until Cortland quits"); onTriggered: approvals.resolve(card.request.id, true, "session") }
+                label: qsTr("Approve")
+                primary: true
+                onClicked: approvals.resolve(card.request.id, true, "none")
+            }
+        }
+        // Not for a path that always asks: nothing remembered can cover it.
+        Text {
+            id: rememberButton
+            visible: !card.request.alwaysAsk
+            text: qsTr("Approve and remember…")
+            color: appTheme.foreground
+            opacity: rememberHover.hovered ? 1 : 0.7
+            font.pixelSize: 11
+            font.underline: rememberHover.hovered
+            HoverHandler { id: rememberHover; cursorShape: Qt.PointingHandCursor }
+            TapHandler { onTapped: rememberMenu.popup(rememberButton, 0, rememberButton.height) }
+            Menu {
+                id: rememberMenu
+                Material.roundedScale: appTheme.radius
+                font.pixelSize: 12
+                // As wide as its longest item, on a plain background, as ChangesPanel's.
+                width: {
+                    let w = 160
+                    for (let i = 0; i < count; ++i) w = Math.max(w, itemAt(i).implicitWidth)
+                    return Math.ceil(w) + leftPadding + rightPadding
                 }
+                background: Rectangle {
+                    color: appTheme.surface
+                    radius: Math.min(6, appTheme.radius)
+                    border.color: appTheme.surface0
+                }
+                MenuItem { text: qsTr("This file, while this pane is open"); onTriggered: approvals.resolve(card.request.id, true, "file") }
+                MenuItem { text: qsTr("This folder, while this pane is open"); onTriggered: approvals.resolve(card.request.id, true, "folder") }
+                MenuItem { text: qsTr("Every edit in this pane, while it's open"); onTriggered: approvals.resolve(card.request.id, true, "session") }
             }
         }
     }

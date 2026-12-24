@@ -812,7 +812,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("right") }
     Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("up") }
     Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: win.movePaneFocus("down") }
-    // The oldest waiting edit: accept or reject from the keyboard.
+    // The oldest waiting edit: approve or reject from the keyboard.
     Shortcut { sequence: "Ctrl+Shift+Return"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(true) }
     Shortcut { sequence: "Ctrl+Shift+Backspace"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(false) }
     Shortcut { sequence: "Ctrl+Shift+S"; context: Qt.ApplicationShortcut; onActivated: win.showSessions() }

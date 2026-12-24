@@ -3227,8 +3227,10 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                              {"removed", m.value("removed").toInt()},
                              {"lines", lines},
                              {"always_ask", m.value("alwaysAsk").toBool()},
+                             {"reason", m.value("reason").toString()},
                              {"requested_at", isoNow(requestedAt)}};
             if (!entryPane.isEmpty()) card["pane_id"] = entryPane;
+            if (const QString project = m.value("project").toString(); !project.isEmpty()) card["project"] = project;
             list << card;
         }
         return c->reply(ok({{"approvals", list}}));

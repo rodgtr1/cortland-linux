@@ -5509,6 +5509,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(approvals().size(), 1, 3000);
         const QJsonObject card = approvals().first().toObject();
         QCOMPARE(card.value(QStringLiteral("path")).toString(), outside);
+        QCOMPARE(card.value(QStringLiteral("reason")).toString(), QStringLiteral("outside_project"));
+        QCOMPARE(card.value(QStringLiteral("project")).toString(), QStringLiteral("main"));
         pollfd waiting{fd, POLLIN, 0};
         QCOMPARE(::poll(&waiting, 1, 0), 0);  // no answer yet
         QVERIFY(sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("approval_resolve")},
@@ -22879,6 +22881,7 @@ exec sleep 120
         QVERIFY(fd >= 0);
         auto waiting = [&] { return sendIpcSync(rig.ctrl, {{"action", "approval_list"}}).value("result")["approvals"].toArray(); };
         QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
+        QCOMPARE(waiting().first()["reason"].toString(), QString("always_ask"));
         ::close(fd);
         QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
         // Through a link and back up: the project's file on disk.
@@ -22889,6 +22892,7 @@ exec sleep 120
         QVERIFY(up >= 0);
         QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
         QCOMPARE(waiting().first()["path"].toString(), rig.repo + "/proof.json");
+        QCOMPARE(waiting().first()["reason"].toString(), QString("ambiguous"));
         ::close(up);
         QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
         // From no known pane, naming one opens nothing.

@@ -15,7 +15,9 @@
 // Mac app (docs/protocol.md §3.3, §6).
 namespace approval {
 
-// "Approve & remember" scopes; every one lasts until Cortland quits.
+// "Approve and remember" scopes, for one pane while it's open: with cortlandd
+// they outlast the window, as its panes do. A cortlandd upgrade forgets them,
+// so the pane is asked again.
 enum class Remember { None, File, Folder, Session };
 // Empty or "none", "file", "folder", "session"; nullopt for anything else.
 std::optional<Remember> parseRemember(const QString& text);
@@ -62,7 +64,8 @@ Global globalFor(const QString& mode);
 struct Project {
     // A sandboxed pane: any path, as the sandbox decides what can be written.
     bool anywhere = false;
-    // Its project's root, and any folder it's told to write in besides.
+    // Its project's root (empty when it has none), then any folder it's told
+    // to write in besides.
     QStringList roots;
 };
 // The project of a pane working in `folder`: the root of the git checkout
@@ -82,6 +85,24 @@ struct Policy {
 };
 
 enum class Decision { Ask, Allow };
+// The rule that made an edit ask, which its card says.
+enum class Reason {
+    None,            // it was allowed
+    Ambiguous,       // isAmbiguous
+    AlwaysAsk,       // an always_ask pattern matches
+    AskMode,         // the mode is ask
+    OutsideProject,  // auto, review: outside the pane's project
+    NoProject,       // auto, review: the pane has no project
+};
+// As sent to a window and in approval_list (docs/protocol.md §13.4).
+QString reasonName(Reason reason);
+struct Ruling {
+    Decision decision = Decision::Ask;
+    Reason reason = Reason::None;
+    // OutsideProject: the name of the project's folder.
+    QString project;
+    operator Decision() const { return decision; }
+};
 // Whether canonical `path` is inside a pane's proof folder (proofdir.h), given
 // as Cortland assigned it. The folder isn't resolved again: replaced by a link,
 // it covers nothing, as what's written through it resolves to somewhere else.
@@ -91,9 +112,9 @@ bool inProofDir(const QString& path, const QString& proofDir);
 // pane's workspace (when enabled), the pane's worktree (when enabled),
 // auto_allow, then the global mode, which in auto and review allows only what
 // is inside `project`. `sandboxRoot` is empty for a pane that isn't sandboxed.
-Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot = {}, const QString& sandboxRoot = {}, const Project& project = {},
-                const QString& proofDir = {});
+Ruling decide(const QString& path, const Policy& policy, const SessionApprovals& session,
+              const QString& worktreeRoot = {}, const QString& sandboxRoot = {}, const Project& project = {},
+              const QString& proofDir = {});
 bool isAlwaysAsk(const QString& path, const Policy& policy);
 
 } // namespace approval
@@ -101,7 +122,8 @@ bool isAlwaysAsk(const QString& path, const Policy& policy);
 // The queue of parked requests, shown as review cards in the Agents panel.
 class ApprovalDesk : public QObject {
     Q_OBJECT
-    // [{id, paneId, path, name, directory, added, removed, lines: [{kind, text, oldLine, newLine}], alwaysAsk}]
+    // [{id, paneId, path, name, directory, added, removed, lines: [{kind, text, oldLine, newLine}], alwaysAsk,
+    //   reason (approval::reasonName), project (its folder's name, for outside_project), requestedAt}]
     Q_PROPERTY(QVariantList pending READ pending NOTIFY pendingChanged)
     Q_PROPERTY(int count READ count NOTIFY pendingChanged)
     // "Auto-approve agent edits" for this session only, as the Mac's View
@@ -152,7 +174,8 @@ public:
     // exactly once with the decision, unless the request is withdrawn.
     // Returns the parked entry's id, or 0 when decided immediately. `mustAsk`
     // parks it as an always_ask path is, whatever the policy says: for a path
-    // that was ambiguous (approval::isAmbiguous) as the agent gave it.
+    // that was ambiguous (approval::isAmbiguous) as the agent gave it, which is
+    // the reason its card gives.
     // `paneId` is what the request says; `callerPane` is the pane its process
     // really runs in (empty when unknown). Only the caller's proof folder
     // counts, so naming another pane doesn't open that pane's.
@@ -178,7 +201,7 @@ public:
     // Resolves a parked request; returns false when `id` isn't pending or
     // `remember` isn't a known scope.
     Q_INVOKABLE bool resolve(int id, bool accepted, const QString& remember = QString());
-    // Accept or reject the oldest request, for keyboard shortcuts.
+    // Approve or reject the oldest request, for keyboard shortcuts.
     Q_INVOKABLE void resolveFirst(bool accepted);
 
     QVariantList pending() const;
@@ -201,12 +224,14 @@ private:
         QString path;
         QString oldText;
         QString newText;
-        bool alwaysAsk;
+        bool alwaysAsk;  // no remembered allowance covers it
+        approval::Reason reason;
+        QString project;
         QString callerPane;
         Completion completion;
         QDateTime requestedAt = QDateTime::currentDateTimeUtc();
     };
-    approval::Decision decideFor(const QString& paneId, const QString& path, const QString& callerPane) const;
+    approval::Ruling decideFor(const QString& paneId, const QString& path, const QString& callerPane) const;
     void finish(int index, bool accepted);
 
     approval::Policy m_policy;
