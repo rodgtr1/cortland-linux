@@ -206,8 +206,11 @@ void Automation::registerPane(TerminalView* view) {
                 }
                 // A failure in the pane the person is looking at needs no
                 // reminder; anywhere else it waits for a visit.
+                // One replayed by cortlandd is old news and leaves the mark be.
                 const bool watched = view->hasActiveFocus() && view->window() && view->window()->isActive();
-                if (exitCode == 0) {
+                if (view->replaying()) {
+                    // Nothing to mark or clear.
+                } else if (exitCode == 0) {
                     if (m_failedAt.remove(view->paneId())) emit failureMarkChanged(view->paneId(), false);
                 } else if (!watched && !m_failedAt.contains(view->paneId())) {
                     m_failedAt.insert(view->paneId(), QDateTime::currentDateTimeUtc());

@@ -7238,6 +7238,59 @@ private slots:
         QCOMPARE(Automation::commandOutcome(2, -1), QString("✗ exit 2"));
     }
 
+    // Cortland restarts with a server running in a tab: a command that failed
+    // there before it, seen again in the replay, isn't a new failure, so the
+    // Agents panel has no row for it. One that fails live has.
+    void aReplayedFailureIsNotMarked() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        const QString pane = "pane-server";
+        QString session;
+        {
+            Automation automation;
+            TestTerminalView view;
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setPaneId(pane);
+            view.setProperty("argv", QStringList{"/bin/sh", "-c",
+                "printf '\\033]133;C;bHM=\\007\\033]133;D;1\\007'; echo SERVING; read x; "
+                "printf '\\033]133;C;bHM=\\007\\033]133;D;2\\007'; echo AGAIN; exec cat"});
+            automation.registerPane(&view);
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("SERVING"), 15000);
+            QCOMPARE(automation.agentInbox().size(), 1);  // failed live, unwatched
+            session = view.daemonSessionId();
+            QVERIFY(!session.isEmpty());
+        }
+        Automation automation;
+        QSignalSpy marked(&automation, &Automation::failureMarkChanged);
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setPaneId(pane);
+        view.setDaemonSessionId(session);
+        automation.registerPane(&view);
+        QSignalSpy finished(&view, &TerminalView::commandCompleted);
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("SERVING") && !view.replaying(), 15000);
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(marked.count(), 0);
+        QCOMPARE(automation.agentInbox().size(), 0);
+
+        view.sendText("\n");
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("AGAIN"), 15000);
+        QCOMPARE(marked.count(), 1);
+        const QVariantList rows = automation.agentInbox();
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(rows[0].toMap().value("bucketName").toString(), QString("failed"));
+        view.closeSession();
+    }
+
     // A command that started before a reattach is seen again in the replay, so
     // how long it took isn't known; the next one's time is.
     void aReplayedCommandHasNoTime() {
