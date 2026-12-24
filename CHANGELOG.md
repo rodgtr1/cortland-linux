@@ -23,6 +23,9 @@ other changes. Headings: "New features", "Changes and fixes", "Removed".
 - A blocked queue item's card shows the answer an agent drafted for you, and Answer starts from it. An item's details list any risk warnings about its worker's changes
 - The queue panel shows each item's and stack's id, and its pull request's number, on cards, tracks and past runs
 - Remote clients using `cortland-api` can now read a queue item's diff and the screenshots and text files its worker saved, so you can review it away from the desktop
+- Cortland now installs a second-opinion skill with each agent: say "get a second opinion" and another agent in a split pane reviews the conclusion. Turn it off in Preferences > Agents
+- On the proof card you can mark each part fine or not fine, with a note of its own, and Send it back tells the agent which is which
+- The proof card links to the proof exactly as the agent sent it and to the full output of each command it ran, kept in Cortland's own data and never in your repository
 
 ### Changes and fixes
 
@@ -57,6 +60,9 @@ Proof
 - "Prove it" counts only in your own words: a subagent's report, a failed check's output or a review comment that quotes it no longer has the agent send a proof card, and your own "prove it" beside such a message is no longer missed
 - A lead agent reading a worker's proof no longer sees "verified" when Cortland has no checklist of what was asked: it gets "needs a look", matching the card's "Works as far as shown."
 - A proof's text check no longer reads or shows what's typed in a password field, and checking the value of something that isn't a form field fails at once with the reason
+- Agents can build proof without asking you or leaving files in your repository: each pane has its own scratch folder for it, outside your projects
+- Proof from a task's closed worker now shows on its lead's row in the Agents panel. Proof from other closed panes says which agent and tab it came from, and Dismiss works with the mouse again
+- The proof as sent now matches what the agent wrote even when it starts with a UTF-8 byte order mark
 
 Git and command line
 
