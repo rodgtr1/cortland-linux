@@ -13689,6 +13689,19 @@ private slots:
                  paste.toPercentEncoding().constData());
         QVERIFY2(paste.endsWith(".md now." + end), paste.toPercentEncoding().constData());
         QTRY_COMPARE_WITH_TIMEOUT(received(), paste + "\r", 10000);
+
+        // No hook reports for this pane, so the paste itself made it working.
+        // The handoff still sees that turn through, once the pane is done.
+        const qsizetype from = paste.indexOf("Dump to ") + 8;
+        const QString handoff = QString::fromUtf8(paste.mid(from, paste.indexOf(" now.") - from));
+        QVERIFY(QDir().mkpath(QFileInfo(handoff).path()));
+        QFile written(handoff);
+        QVERIFY(written.open(QIODevice::WriteOnly));
+        written.close();
+        QSignalSpy opened(&handoffs, &HandoffCoordinator::openSession);
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 15000);
+        QCOMPARE(view.agentState(), QString("done"));
+        QCOMPARE(alerts.size(), 0);
     }
 
     // A pane whose program isn't running gets nothing, so no handoff waits on it.

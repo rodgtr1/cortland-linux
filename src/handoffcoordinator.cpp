@@ -49,6 +49,9 @@ void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
                              "Codex, agy, or Pi in the pane first."));
     auto* r = new Running{paneId, path, cwd, agent, tabTitle, handoff::WaitMachine(now), new QTimer(this)};
     m_running.insert(paneId, r);
+    // With no hooks, the paste counts as input and has already made the pane
+    // working, before anything here listens: take the state as it is now.
+    r->machine.onState(view->agentState(), now);
 
     connect(view, &TerminalView::agentStateChanged, r->timer, [this, paneId, view] {
         if (auto* run = m_running.value(paneId))
