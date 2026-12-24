@@ -928,6 +928,22 @@ QStringList withoutVanishedProtects(const QStringList& args) {
     return out;
 }
 
+// The pane's proof folder (proofdir.h), once deleted as old: a check needn't
+// have it, and bwrap won't start with a mount whose source is gone.
+QStringList withoutVanishedProofDir(QStringList args) {
+    for (qsizetype i = 0; i + 2 < args.size(); ++i) {
+        if (args[i] == QLatin1String("--bind") && args[i + 1] == args[i + 2] &&
+            !QFileInfo::exists(args[i + 1])) {
+            const QString in = QFileInfo(args[i + 1]).path();
+            if (!in.endsWith(QLatin1String("/cortland/proof")) && !in.endsWith(QLatin1String("/cortland/remote/shell/proof")))
+                continue;
+            args.remove(i, 3);
+            break;
+        }
+    }
+    return args;
+}
+
 // The pane's own variables (--setenv NAME VALUE, from its request's env)
 // taken out: the checks don't get them, as they don't in a sandbox built
 // again after a takeover, and no value is left to be read as a flag.
@@ -974,7 +990,7 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
         return fail(QStringLiteral("this repository isn't its sandbox's workspace"));
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
-    QStringList out = withoutVanishedProtects(withoutPaneEnv(paneArgs.mid(0, end)));
+    QStringList out = withoutVanishedProtects(withoutVanishedProofDir(withoutPaneEnv(paneArgs.mid(0, end))));
     bool chdir = false;
     for (qsizetype i = 0; i + 1 < out.size(); ++i) {
         if (out[i] == QLatin1String("--chdir")) {

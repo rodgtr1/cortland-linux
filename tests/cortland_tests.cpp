@@ -42,6 +42,7 @@
 #include <thread>
 #include <optional>
 #include <cstring>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "agenthooks.h"
@@ -69,6 +70,7 @@
 #include "textdiff.h"
 #include "boxdrawing.h"
 #include "droppaths.h"
+#include "proofdir.h"
 #include "ipcserver.h"
 #include "editor/editordocument.h"
 #include "editor/linegutter.h"
@@ -3514,6 +3516,23 @@ private slots:
         QCOMPARE(proof::cardText(p), QStringLiteral("Fixed RSS dates\n~ dates in RFC 822: test feed_dates (test) — the agent's word\n"
                                                     "✗ old links: not proved"));
         QVERIFY(proof::askText().contains("cortland-ctl proof"));
+    }
+
+    // Everywhere an agent is told how to send proof names its proof folder.
+    void proofTextsNameTheProofFolder() {
+        taskboard::Task t;
+        t.id = "tprf3";
+        t.workers << taskboard::Worker{"tprf3.1", "p1", "", "the part", "", "claude", "working"};
+        QFile skill(QStringLiteral(CORTLAND_SOURCE_DIR "/src/agents/cortland-panes/SKILL.md"));
+        QVERIFY(skill.open(QIODevice::ReadOnly));
+        for (const QString& text : {taskboard::brief(t, t.workers[0]), proof::askText(), proof::cardNote(),
+                                    proofcard::sendBackText("again", {}), QString::fromUtf8(skill.readAll())}) {
+            QVERIFY2(text.contains("$CORTLAND_PROOF_DIR"), qPrintable(text));
+            QVERIFY2(text.contains("never in the checkout"), qPrintable(text));
+            QVERIFY2(!text.contains("proof.json"), qPrintable(text));
+        }
+        t.leadPane = "queue:/repo";  // sends none
+        QVERIFY(!taskboard::brief(t, t.workers[0]).contains("CORTLAND_PROOF_DIR"));
     }
 
     // A worker's brief, the mail that asks for proof and the skill all say
@@ -8272,6 +8291,159 @@ private slots:
         QVERIFY2(!unset.startsWith(QDir::tempPath() + "/"), qPrintable(unset));
     }
 
+    void proofFoldersArePrivatePerPaneAndPruned() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath() + "/cortland/proof";
+        const QString a = proofdir::ensure("pane-a", base), b = proofdir::ensure("pane-b", base);
+        QCOMPARE(a, base + "/pane-a");
+        QCOMPARE(b, base + "/pane-b");
+        QCOMPARE(proofdir::ensure("pane-a", base), a);
+        const auto ownerOnly = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+        for (const QString& d : {base, a, b})
+            QCOMPARE(QFileInfo(d).permissions() & ~(QFileDevice::ReadUser | QFileDevice::WriteUser | QFileDevice::ExeUser), ownerOnly);
+        QVERIFY(proofdir::ensure({}, base).isEmpty());
+        // An id can't lead out of the base, and a link isn't taken for a folder.
+        QCOMPARE(QFileInfo(proofdir::ensure("../../out", base)).path(), base);
+        QVERIFY(QDir().mkpath(dir.path() + "/elsewhere"));
+        write(dir.path() + "/elsewhere/keep.txt", "x");
+        QVERIFY(QFile::link(dir.path() + "/elsewhere", base + "/pane-l"));
+        QVERIFY(proofdir::ensure("pane-l", base).isEmpty());
+
+        // Old ones go, contents and all; links in them aren't followed.
+        write(a + "/proof.json", "{}");
+        QVERIFY(QFile::link(dir.path() + "/elsewhere", a + "/link"));
+        const timespec old[2] = {{::time(nullptr) - 8 * 86400, 0}, {::time(nullptr) - 8 * 86400, 0}};
+        for (const QString& d : {a, b}) QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(d).constData(), old, 0), 0);
+        proofdir::keep(b);  // a pane still has it
+        QCOMPARE(proofdir::pruneOld(base), 1);
+        QVERIFY(!QFileInfo::exists(a));
+        QVERIFY(QFileInfo::exists(b));
+        QVERIFY(QFileInfo::exists(dir.path() + "/elsewhere/keep.txt"));
+    }
+
+    // Every pane is told its folder, and it's there before the pane starts.
+    void paneLaunchGivesAProofFolder() {
+        panelaunch::Request req;
+        req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        // Neither the launching process's nor the request's own is used.
+        req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/bash", "CORTLAND_PROOF_DIR=/inherited"};
+        req.extraEnv = {"CORTLAND_PROOF_DIR=/asked/for"};
+        const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
+        auto tidy = qScopeGuard([&] { QDir().rmdir(r.proofDir); });
+        QVERIFY(r.ok);
+        QCOMPARE(QFileInfo(r.proofDir).fileName(), req.paneId);
+        QVERIFY(QFileInfo(r.proofDir).isDir());
+        QVERIFY(r.mergedEnv.contains("CORTLAND_PROOF_DIR=" + r.proofDir));
+        QCOMPARE(r.mergedEnv.filter("CORTLAND_PROOF_DIR=").size(), 1);
+        // No pane, no folder, and none inherited.
+        req.paneId.clear();
+        QVERIFY(panelaunch::prepare(panelaunch::buildSpec({}, req)).mergedEnv.contains("CORTLAND_PROOF_DIR="));
+    }
+
+    // A real sandboxed pane writes in its folder under the name it was told.
+    void sandboxedPaneWritesItsProofFolder() {
+        Sandbox::setBwrapPathOverride({});
+        QProcess probe;
+        probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
+        if (!probe.waitForFinished(10000) || probe.exitCode() != 0) QSKIP("bwrap can't create namespaces here");
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QByteArray home = qgetenv("HOME"), runtime = qgetenv("XDG_RUNTIME_DIR");
+        auto restore = qScopeGuard([&] {
+            qputenv("HOME", home);
+            if (runtime.isNull()) qunsetenv("XDG_RUNTIME_DIR"); else qputenv("XDG_RUNTIME_DIR", runtime);
+        });
+        QVERIFY(QDir().mkpath(base + "/home") && QDir().mkpath(base + "/ws"));
+        qputenv("HOME", (base + "/home").toUtf8());
+        for (const bool withRuntime : {true, false}) {
+            if (!withRuntime) qunsetenv("XDG_RUNTIME_DIR");  // the cache folder, in a home that's private inside
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + base + "/home"};
+            req.startDirectory = base + "/ws";
+            req.sandboxed = true;
+            req.command = "echo made > \"$CORTLAND_PROOF_DIR/f\"";
+            const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
+            QVERIFY2(r.ok, qPrintable(r.error));
+            auto tidy = qScopeGuard([&] { QDir(r.proofDir).removeRecursively(); });
+            QProcess p;
+            QProcessEnvironment env;
+            for (const QString& e : r.mergedEnv) env.insert(e.section('=', 0, 0), e.section('=', 1));
+            p.setProcessEnvironment(env);
+            p.start(r.program, r.args);
+            QVERIFY(p.waitForFinished(20000));
+            QVERIFY2(p.exitCode() == 0, p.readAllStandardError().constData());
+            QVERIFY(QFileInfo::exists(r.proofDir + "/f"));
+        }
+        // A managed remote host's cache folder isn't Cortland's to write in.
+        auto local = qScopeGuard([] {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+        });
+        shellintegration::setBaseDirectory(base + "/home/.local/share/cortland/remote/shell");
+        shellintegration::setRemoteManagedMode(true);
+        QCOMPARE(proofdir::baseDirectory(), base + "/home/.local/share/cortland/remote/shell/proof");
+    }
+
+    // Codex's own sandbox lets it write in the proof folder and nowhere new.
+    void codexMayWriteTheProofFolder() {
+        QTemporaryDir tmp;
+        const QString bin = tmp.path() + "/bin", proof = tmp.path() + "/proof", mode = tmp.path() + "/mode";
+        QVERIFY(QDir().mkpath(bin) && QDir().mkpath(proof));
+        write(bin + "/codex", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n");
+        QFile::setPermissions(bin + "/codex", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        auto restore = qScopeGuard([] {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+        });
+        write(tmp.path() + "/i.bash", shellintegration::bashScript().toUtf8());
+        QStringList shims;
+        for (const bool remote : {false, true}) {
+            shellintegration::setRemoteManagedMode(remote);
+            shellintegration::setBaseDirectory(tmp.path() + (remote ? "/remote" : "/local"));
+            shellintegration::install();
+            shims << shellintegration::shimDirectory();
+        }
+        auto run = [&](const QString& how, const QString& folder, const QStringList& args) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", tmp.path());
+            env.insert("TERM_PROGRAM", "Cortland");
+            env.remove("CORTLAND_SHELL_INTEGRATION_ACTIVE");
+            env.insert("CORTLAND_APPROVAL_MODE_FILE", mode);
+            env.insert("CORTLAND_PROOF_DIR", folder);
+            env.insert("PATH", bin + ":/usr/bin:/bin");
+            p.setProcessEnvironment(env);
+            if (how.isEmpty()) p.start("bash", QStringList{"--norc", "-c", "source \"$1\"; shift; codex \"$@\"", "-", tmp.path() + "/i.bash"} + args);
+            else p.start(how + "/codex", args);
+            p.waitForFinished(5000);
+            return QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+        };
+        const QStringList profile{"sandbox_mode=\"read-only\"", "default_permissions=\"cortland-ask\"",
+                                  "permissions.cortland-ask.filesystem={\":root\"=\"read\",\"" + proof + "\"=\"write\"}"};
+        for (const QString& how : QStringList{QString()} + shims) {
+            write(mode, "ask\n");
+            QStringList got = run(how, proof, {"hi"});
+            for (const QString& c : profile) QVERIFY2(got.contains(c), qPrintable(how + ": " + got.join(' ')));
+            QVERIFY(got.contains("on-request") && !got.contains("--sandbox") && got.last() == "hi");
+            // No folder, or one that isn't there or can't be named: as before.
+            for (const QString& none : {QString(), tmp.path() + "/gone", proof + "\"=\"write\",\"/"}) {
+                got = run(how, none, {"hi"});
+                QCOMPARE(got.value(got.indexOf("--sandbox") + 1), QString("read-only"));
+                QVERIFY(!got.join(' ').contains("permissions"));
+            }
+            for (const char* m : {"auto\n", "review\n"}) {
+                write(mode, m);
+                got = run(how, proof, {"hi"});
+                QCOMPARE(got.value(got.indexOf("--sandbox") + 1), QString("workspace-write"));
+                QCOMPARE(got.value(got.indexOf("--add-dir") + 1), proof);
+                QCOMPARE(got.last(), QString("hi"));
+            }
+            write(mode, "ask\n");
+            QCOMPARE(run(how, proof, {"--sandbox", "read-only", "hi"}), (QStringList{"--sandbox", "read-only", "hi"}));
+        }
+    }
+
     // The folder is owner-only and each paste a new owner-only file, never
     // written through something already at its name.
     void pastedImagesArePrivate() {
@@ -10498,6 +10670,48 @@ private slots:
         QVERIFY(desk.request({}, base + "/proj/d.txt", "", "x", [](bool) {}) > 0);
     }
 
+    // A pane's own proof folder never asks; nothing else gains by it.
+    void approvalProofFolderNeverAsks() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString own = base + "/proof/a", other = base + "/proof/b", proj = base + "/proj";
+        for (const QString& d : {own, other, proj}) QVERIFY(QDir().mkpath(d));
+        QVERIFY(QFile::link(proj, own + "/out"));
+        QVERIFY(QFile::link(proj + "/new.txt", own + "/new.txt"));  // not there yet
+        QVERIFY(QFile::link(own, base + "/in"));
+        QVERIFY(QFile::link(proj, base + "/swapped"));
+        ApprovalDesk desk;
+        desk.setProofDirResolver([&](const QString& pane) {
+            return pane == "a" ? own : pane == "b" ? other : pane == "swapped" ? base + "/swapped" : QString();
+        });
+        auto asks = [&](const QString& pane, const QString& path) {
+            const int id = desk.request(pane, path, "", "x", [](bool) {});
+            if (id > 0) desk.withdraw(id);
+            return id > 0;
+        };
+        for (const char* mode : {"ask", "auto", "review", "bypass"}) {
+            approval::Policy p;
+            p.global = approval::globalFor(mode);
+            p.alwaysAsk = {"*.json", "**/proof/**", "new.txt"};
+            desk.setPolicy(p);
+            QVERIFY2(!asks("a", own + "/proof.json"), mode);
+            QVERIFY2(!asks("a", own + "/deep/er/proof.json"), mode);
+            QVERIFY2(!asks("a", base + "/in/proof.json"), mode);
+            QVERIFY2(asks("a", proj + "/proof.json"), mode);
+            QVERIFY2(asks("a", own + "/out/proof.json"), mode);
+            QVERIFY2(asks("a", own + "/new.txt"), mode);
+            QVERIFY2(asks("a", own + "/../b/proof.json"), mode);
+            QVERIFY2(asks("a", other + "/proof.json"), mode);
+            QVERIFY2(asks("b", own + "/proof.json"), mode);
+            QVERIFY2(asks("none", own + "/proof.json"), mode);
+            // The folder replaced by a link to the project covers nothing.
+            QVERIFY2(asks("swapped", base + "/swapped/proof.json"), mode);
+        }
+        desk.setPolicy({});
+        QVERIFY(!asks("a", own + "/notes.txt"));
+        QVERIFY(asks("a", own + "x/notes.txt"));
+    }
+
     void approvalSandboxAutoApprove() {
         approval::Policy p;  // ask, with sandbox auto-approve on by default
         approval::SessionApprovals none;
@@ -10793,6 +11007,18 @@ private slots:
             if (out) *out = QString::fromUtf8(p.readAllStandardOutput());
             return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
         };
+        // So is the pane's proof folder, at the same path; another pane's isn't there.
+        const QString proofs = base + "/cortland/proof";
+        o.proofDir = proofdir::ensure("own", proofs);
+        const QString others = proofdir::ensure("other", proofs);
+        QCOMPARE(run("echo p > " + o.proofDir + "/f"), 0);
+        QVERIFY(QFileInfo::exists(o.proofDir + "/f"));
+        QVERIFY(run("ls " + others) != 0);
+        // Deleted as old: a check in this sandbox still starts.
+        const QStringList kept = Sandbox::buildArgs("/bin/sh", {}, o);
+        QVERIFY(QDir(o.proofDir).removeRecursively());
+        QVERIFY(!verify::sandboxedArgs(kept, ws, ws, "true", nullptr).contains(o.proofDir));
+        o.proofDir.clear();
         // The workspace is writable from inside.
         QCOMPARE(run("echo inside > " + ws + "/out.txt && pwd"), 0);
         QFile out(ws + "/out.txt");

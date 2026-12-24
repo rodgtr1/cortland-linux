@@ -177,6 +177,10 @@ void DaemonServer::initStateSubsystem() {
         }
         return {};
     });
+    m_approvalDesk->setProofDirResolver([this](const QString& paneId) -> QString {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s && !s->exited ? s->proofDir() : QString();
+    });
     m_approvalDesk->setProjectResolver([this](const QString& paneId) -> approval::Project {
         const DaemonSession* s = findSessionByPaneId(paneId);
         if (!s || s->exited) return {};
@@ -1466,10 +1470,10 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     if (restricted && action == QLatin1String("show_diff")) {
         const DaemonSession* target = isUuid(paneId) ? findSessionByPaneId(paneId) : nullptr;
         const QString path = approval::canonical(req.value(QStringLiteral("path")).toString());
-        if (!callerSession || !target || !mayDrive(conn, target, callerSession) ||
-            callerSession->sandboxRoot().isEmpty() || !approval::isWithin(path, callerSession->sandboxRoot())) {
-            return refuse();
-        }
+        if (!callerSession || !target || !mayDrive(conn, target, callerSession)) return refuse();
+        // Besides its workspace, only the pane's own proof folder.
+        const bool ownProof = target == callerSession && approval::inProofDir(path, callerSession->proofDir());
+        if (!ownProof && !approval::isWithin(path, callerSession->sandboxRoot())) return refuse();
     }
 
     // --- Direct daemon-handled actions (work with or without a window) ---

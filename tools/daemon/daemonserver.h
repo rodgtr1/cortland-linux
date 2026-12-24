@@ -211,6 +211,7 @@ struct DaemonSession {
     bool isSandboxed() const;
     bool sandboxAllowNetwork() const;
     QString sandboxRoot() const;
+    QString proofDir() const;  // the proof folder it was started with (proofdir.h)
     bool sandboxGitConfigProtected() const;
     QJsonObject agentStateJson() const;
     void applyAgentStateJson(const QJsonObject& obj);
@@ -367,6 +368,8 @@ private:
     QString effectiveApprovalMode() const;
     QString effectiveSandboxApprovalMode() const;
     void pruneExitedSessions();
+    // Marks this daemon's panes' proof folders as in use, then deletes old ones.
+    void tidyProofDirs();
     void scheduleExitedPrune();
     void updateIdleTimer();
     QString generateSessionId() const;
@@ -1440,6 +1443,7 @@ private:
     int m_nextForwardReqId = 1;
     QTimer m_idleTimer;
     QTimer m_exitedPruneTimer;
+    QTimer m_proofDirTimer{this};
     // Task files changed by log entries, written together a moment later
     // (250 ms) instead of once per entry; see markTaskDirty.
     QTimer m_taskSaveTimer;

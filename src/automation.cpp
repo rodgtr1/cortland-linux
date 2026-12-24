@@ -2664,7 +2664,9 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             if (!isUuid(paneId) || !pane(paneId) || !mayDrive(c, pane(paneId))) return refuse();
             const QString root = sandboxed ? sandboxed->sandboxRoot() : QString();
             const QString path = approval::canonical(r.value("path").toString());
-            if (root.isEmpty() || !(path == root || path.startsWith(root + '/'))) return refuse();
+            // Besides its workspace, only the pane's own proof folder.
+            const bool ownProof = sandboxed && pane(paneId) == sandboxed && approval::inProofDir(path, sandboxed->proofDir());
+            if (!ownProof && (root.isEmpty() || !(path == root || path.startsWith(root + '/')))) return refuse();
         }
         if (action == "focus_attention" || action == "approval_list" || action == "approval_resolve") return refuse();
         if (action == "worktree_remove" || action == "worktree_prune")
@@ -3315,6 +3317,10 @@ void Automation::setApprovalDesk(ApprovalDesk* desk) {
     desk->setSandboxResolver([this](const QString& paneId) -> QString {
         TerminalView* v = pane(paneId);
         return v ? v->sandboxRoot() : QString();
+    });
+    desk->setProofDirResolver([this](const QString& paneId) -> QString {
+        TerminalView* v = pane(paneId);
+        return v ? v->proofDir() : QString();
     });
     // (A queue item's panes, with their evidence folder, are cortlandd's.)
     desk->setProjectResolver([this](const QString& paneId) -> approval::Project {

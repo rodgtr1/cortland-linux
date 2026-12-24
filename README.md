@@ -344,6 +344,12 @@ cortland-ctl proof <<'JSON'
 JSON
 ```
 
+An agent that needs a file for it (the JSON, a script) puts it in
+`$CORTLAND_PROOF_DIR`, its pane's own scratch folder outside your repositories.
+Writes there never ask, whatever the approval mode or `always_ask` says, and a
+folder unused for a week is deleted. One agent is an exception in part: Codex
+still asks before running `cortland-ctl` itself.
+
 `kind` is `test`, `command`, `note` or `screenshot`; `"proof": ""` marks a part
 it couldn't prove, and `"want": "card"` asks for the full card.
 

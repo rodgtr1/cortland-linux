@@ -246,7 +246,8 @@ QString sendBackText(const QString& note, const proof::Proof& p) {
     if (!left.isEmpty()) lines << QString() << tr("Asked for, and no part shows it:") << left;
     lines << QString()
           << tr("Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and each "
-                "screenshot part an \"expect\" step, so Cortland can check them.");
+                "screenshot part an \"expect\" step, so Cortland can check them.")
+          << proof::inputNote();
     return lines.join(QLatin1Char('\n'));
 }
 

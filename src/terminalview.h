@@ -234,6 +234,9 @@ public:
     // The workspace mounted read-write; empty when none is (an empty-home
     // sandbox) or the pane isn't sandboxed.
     QString sandboxRoot() const { return m_sandboxed ? m_sandboxRoot : QString(); }
+    // The proof folder this pane was started with (proofdir.h); empty for one
+    // attached again, whose edits cortlandd decides.
+    QString proofDir() const { return m_proofDir; }
     QVariantMap sandboxScope() const;
     QVariantMap sandboxConfine() const { return m_sandboxConfine; }
     void setSandboxConfine(const QVariantMap& confine) { if (!m_started) m_sandboxConfine = confine; }
@@ -554,6 +557,7 @@ private:
     QStringList m_sandboxArgs;
     QStringList m_rebuiltSandboxArgs;  // checkSandboxArgs, after reattaching
     QString m_claudeStateCopy;
+    QString m_proofDir;
     mutable pid_t m_shellPid = 0;
     AgentStateDetector* m_agent = nullptr;
     StreamScanner m_scanner;

@@ -4,6 +4,7 @@
 
 #include "../src/pathutil.h"
 #include "../src/proof.h"
+#include "../src/proofask.h"
 #include "../src/queuenext.h"
 #include "../src/queueexplain.h"
 #include "barstatus.h"
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -38,6 +40,29 @@ void warn(const QString& message) { fprintf(stderr, "%s\n", message.toLocal8Bit(
 QStringList& proofHints() {
     static QStringList hints;
     return hints;
+}
+
+// `proof`: the file in a checkout its JSON came from, if it did; said with the
+// reply, so the agent deletes it.
+QString& proofFile() {
+    static QString file;
+    return file;
+}
+
+// The regular file stdin was redirected from, when it's in a repository and not
+// in the pane's proof folder; empty for a pipe, or a shell's here-document
+// (deleted before it's read).
+QString checkoutFileOnStdin() {
+    struct stat st {};
+    if (::fstat(STDIN_FILENO, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink == 0) return {};
+    const QString file = QFileInfo(QStringLiteral("/proc/self/fd/0")).canonicalFilePath();
+    if (file.isEmpty()) return {};
+    const QString own = QFileInfo(qEnvironmentVariable("CORTLAND_PROOF_DIR")).canonicalFilePath();
+    if (pathutil::isWithin(file, own)) return {};
+    for (QString dir = QFileInfo(file).path();; dir = QFileInfo(dir).path()) {
+        if (QFileInfo::exists(QDir(dir).filePath(QStringLiteral(".git")))) return file;
+        if (dir == QLatin1String("/")) return {};
+    }
 }
 
 void printLine(const QString& s) {
@@ -859,10 +884,11 @@ QJsonObject makeRequest(const QStringList& args) {
     }
     if (cmd == "proof") {
         if (args.size() > 2 || (args.size() == 2 && args[1] != "-"))
-            throw CliError{"proof reads its JSON on stdin: cortland-ctl proof < proof.json"};
+            throw CliError{"proof takes no arguments. " + proof::inputNote()};
         if (isatty(STDIN_FILENO))
             throw CliError{"proof reads its JSON on stdin, e.g. echo '{\"summary\": \"…\", \"parts\": [ … ]}' | "
-                           "cortland-ctl proof (see cortland-ctl --help)"};
+                           "cortland-ctl proof (see cortland-ctl --help). " + proof::inputNote()};
+        proofFile() = checkoutFileOnStdin();
         QFile in;
         if (!in.open(stdin, QIODevice::ReadOnly)) throw CliError{"Couldn't read stdin"};
         const QByteArray json = in.read(1024 * 1024);
@@ -1013,7 +1039,8 @@ QJsonObject makeRequest(const QStringList& args) {
   queue … --repo <path>   any queue command, for that repository's queue instead of this folder's
                           (a worktree's is its main checkout's; a sandboxed pane only ever gets its own)
   ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
-  proof < proof.json                               show the work works, as JSON on stdin:
+  … | proof                                        show the work works, as JSON on stdin
+                      (if you need a file, put it in $CORTLAND_PROOF_DIR, never in the checkout):
                       {"summary": "<one sentence: what was done>",
                        "parts": [{"asked": "<a part of the request, in the person's words>",
                                   "proof": "<how it is shown to work; "" if not proved>",
@@ -1451,6 +1478,9 @@ int main(int argc, char** argv) {
             printLine(QStringLiteral("Not verifiable as sent (shown on the card, but not counted as verified):"));
             for (const QString& h : proofHints()) printLine(QStringLiteral("  - ") + h);
         }
+        if (!proofFile().isEmpty())
+            printLine(QStringLiteral("The JSON came from a file in the checkout: delete %1 now. Next time: %2")
+                          .arg(proofFile(), proof::inputNote()));
     } else if (a0 == "ask" || a0 == "report") {
         // Say it went, so a worker doesn't send its report again.
         const bool delivered = result.value("delivered").toBool();

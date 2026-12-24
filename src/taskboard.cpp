@@ -247,7 +247,7 @@ QString brief(const Task& t, const Worker& w) {
                "{\"expect\": \"#name\", \"value\": \"Ada\"}, {\"shot\": \"Saved\"}]: Cortland starts the site, "
                "runs them and checks each expect. Only a part whose expected result Cortland checked counts as "
                "verified: a note, or a command or screenshots without expect, is shown but not trusted.\n") +
-               proof::rulesText() + QLatin1Char('\n');
+               proof::inputNote() + QLatin1Char('\n') + proof::rulesText() + QLatin1Char('\n');
     out += QStringLiteral(
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
                "person.\n");

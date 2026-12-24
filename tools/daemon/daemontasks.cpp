@@ -1662,6 +1662,7 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
     if (!launch.workingDirectory.isEmpty()) meta[QStringLiteral("cwd")] = launch.workingDirectory;
     if (!name.isEmpty()) meta[QStringLiteral("name")] = name;
     if (!argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+    if (!launch.proofDir.isEmpty()) meta[QStringLiteral("proofDir")] = launch.proofDir;
     meta[QStringLiteral("sandbox")] = sandboxed;
     if (sandboxed) {
         meta[QStringLiteral("sandboxAllowNetwork")] = launch.sandboxAllowNetwork;

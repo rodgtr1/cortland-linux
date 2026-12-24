@@ -1570,7 +1570,7 @@ QString askText() {
         "expected result Cortland checked counts as verified; a note, a command without expect or a screenshot "
         "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
         "prove. ") +
-        rulesText() + QStringLiteral(" This is the only time Cortland asks.");
+        inputNote() + QLatin1Char(' ') + rulesText() + QStringLiteral(" This is the only time Cortland asks.");
 }
 
 QString queueRefusalText() {

@@ -136,9 +136,13 @@ QString projectRoot(const QString& folder, const QString& home) {
     return tooWide(start) ? QString() : start;
 }
 
+bool inProofDir(const QString& path, const QString& proofDir) { return path != proofDir && isWithin(path, proofDir); }
+
 Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot, const QString& sandboxRoot, const Project& project) {
+                const QString& worktreeRoot, const QString& sandboxRoot, const Project& project,
+                const QString& proofDir) {
     const QString c = canonical(path);
+    if (inProofDir(c, proofDir)) return Decision::Allow;
     if (isAlwaysAsk(c, policy)) return Decision::Ask;
     if (session.allows(c)) return Decision::Allow;
     // The sandbox already confines the agent to its workspace, so an edit
@@ -176,7 +180,8 @@ approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString&
     const approval::Project project = m_policy.global == approval::Global::AutoProject && m_project
                                           ? m_project(paneId)
                                           : approval::Project();
-    return approval::decide(path, m_policy, m_session.value(paneId), root, sandbox, project);
+    return approval::decide(path, m_policy, m_session.value(paneId), root, sandbox, project,
+                            m_proofDir ? m_proofDir(paneId) : QString());
 }
 
 int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,

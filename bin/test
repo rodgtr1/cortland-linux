@@ -49,7 +49,7 @@ esac
 
 # Run from a Cortland pane, these would point the tests at the real running
 # Cortland and its cortlandd.
-unset CORTLAND_SOCKET_PATH CORTLAND_DAEMON_SOCKET CORTLAND_PANE_ID CORTLAND_ENV
+unset CORTLAND_SOCKET_PATH CORTLAND_DAEMON_SOCKET CORTLAND_PANE_ID CORTLAND_ENV CORTLAND_PROOF_DIR
 # QtTest's crash handler can deadlock after a heap corruption abort and hang
 # the run; without it a crash fails at once.
 export QTEST_DISABLE_STACK_DUMP=1

@@ -8,6 +8,7 @@
 #include "config.h"
 #include "panelaunch.h"
 #include "panenames.h"
+#include "proofdir.h"
 #include "ptyprocess.h"
 #include "riskalarm.h"
 #include "turncoordinator.h"
@@ -420,6 +421,8 @@ bool DaemonSession::sandboxAllowNetwork() const {
 
 QString DaemonSession::sandboxRoot() const { return meta.value(QStringLiteral("sandboxRoot")).toString(); }
 
+QString DaemonSession::proofDir() const { return meta.value(QStringLiteral("proofDir")).toString(); }
+
 bool DaemonSession::sandboxGitConfigProtected() const {
     return meta.value(QStringLiteral("sandboxGitConfigProtected")).toBool(false);
 }
@@ -497,6 +500,14 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
     });
     m_exitedPruneTimer.setSingleShot(true);
     connect(&m_exitedPruneTimer, &QTimer::timeout, this, &DaemonServer::pruneExitedSessions);
+    // First a minute in: a takeover has its panes by then, so none of theirs
+    // is taken for an old one.
+    m_proofDirTimer.setInterval(60 * 1000);
+    connect(&m_proofDirTimer, &QTimer::timeout, this, [this] {
+        m_proofDirTimer.setInterval(60 * 60 * 1000);
+        tidyProofDirs();
+    });
+    m_proofDirTimer.start();
     m_fsPool.setMaxThreadCount(4);
     initStateSubsystem();
 }
@@ -898,6 +909,7 @@ void DaemonServer::close() {
     flushDirtyTasks();
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    m_proofDirTimer.stop();
     if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland stopped before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd shutting down"));
     failAllWaiters(QStringLiteral("cortlandd shutting down"));
@@ -1163,6 +1175,7 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
         scopedToSelf = launch.scopedToSelf;
         replaceEnv = true;
         meta[QStringLiteral("cwd")] = cwd;
+        meta[QStringLiteral("proofDir")] = launch.proofDir;  // this host's, whatever the client sent
         if (!req.argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(req.argv);
         const bool isSandboxed = req.sandboxed.value_or(false);
         meta[QStringLiteral("sandbox")] = isSandboxed;
@@ -1675,6 +1688,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     // so the new daemon can immediately bind them upon receiving HandoffAck.
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    m_proofDirTimer.stop();
     // Killed here; the new daemon starts them again (HandoffState.checks).
     if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland restarted before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd upgrading"));
@@ -1802,6 +1816,11 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     pruneExitedSessions();
     scheduleExitedPrune();
     updateIdleTimer();
+}
+
+void DaemonServer::tidyProofDirs() {
+    for (const DaemonSession* s : std::as_const(m_sessions)) proofdir::keep(s->proofDir());
+    proofdir::pruneOld();
 }
 
 void DaemonServer::pruneExitedSessions() {

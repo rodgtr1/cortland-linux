@@ -462,6 +462,7 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     // otherwise kept out.
     for (const QString& p : opts.extraReadOnly) m.add(expandHome(p.trimmed(), home), false);
     for (const QString& p : opts.extraReadWrite) m.add(expandHome(p.trimmed(), home), true);
+    if (!opts.proofDir.isEmpty()) m.add(opts.proofDir, true);
 
     // The control socket: the restricted one, at the path programs inside
     // use. Its own folder is mounted (read-only), not the socket: cortlandd
