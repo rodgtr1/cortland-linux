@@ -445,6 +445,7 @@ QJsonObject DaemonSession::agentStateJson() const {
     if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
     if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
     if (!logPath.isEmpty()) obj[QStringLiteral("logPath")] = logPath;
+    if (!proofAgent.isEmpty()) obj[QStringLiteral("proofAgent")] = proofAgent;
     if (!telemetry.isEmpty()) obj[QStringLiteral("telemetry")] = QJsonObject::fromVariantMap(telemetry);
     return obj;
 }
@@ -467,6 +468,7 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
     if (obj.contains(QStringLiteral("tabTitle")))
         meta[QStringLiteral("tabTitle")] = obj.value(QStringLiteral("tabTitle")).toString();
     if (obj.contains(QStringLiteral("logPath"))) logPath = obj.value(QStringLiteral("logPath")).toString();
+    proofAgent = obj.value(QStringLiteral("proofAgent")).toString();
     if (obj.value(QStringLiteral("telemetry")).isObject())
         telemetry = obj.value(QStringLiteral("telemetry")).toObject().toVariantMap();
 }

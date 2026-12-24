@@ -155,6 +155,9 @@ struct DaemonSession {
     QJsonObject meta;
     QVariantMap telemetry;
     QString logPath;
+    // The agent that sent its last proof (keptproof::agentName): it may have
+    // exited, and logPath with it, by the time the pane closes.
+    QString proofAgent;
     bool staleHelper = false;
     // Started with no pane and none has opened it since (meta.headless says
     // so only when it was asked for): cortlandd runs its checks.

@@ -2487,16 +2487,23 @@ reported (not a queue task's worker or reviewer), with the proof it sent, or
 with none when Cortland called for a card anyway; or the proof a pane that
 isn't a worker sent for its last turn. An entry has `id`
 (`<paneId>@<closedAtMs>`), `paneId`, `closedAtMs`, `root`, `branch?`,
-`name?`, and for a worker `task`, `taskTitle`, `worker`, `role`, `report?`,
+`name?`, `agent?` (which one ran there, by its command, as "claude"; known
+when it sends the proof, as it may exit before its pane closes), `tab?` (its
+tab's title), and for a worker `task`, `taskTitle`, `worker`, `role`, `report?`,
 `changed`, `requestAsks`, `asked`, `askedFrom?`; and `proof`. The newest 20
 are kept, newest first, through a takeover (a proof command still running
 then shows as not run), until the person dismisses one: `task_proof_dismiss`
 (`id`; only from outside an agent's pane) replies `{dismissed}`. Windows get
 the whole list as the `kept_proofs` state event (`kept`) and in the snapshot
-(`keptProofs`). The Agents panel lists each below the agents, "Closed · proof
-kept": a click opens its proof card, where Send it back and Try it are off,
+(`keptProofs`). In the Agents panel a worker's is a line on its lead's row,
+"impl · Move the button" (role and task title), newest first, for as long as
+cortlandd has the task and the lead is listed; it changes nothing else about
+that row. Any other has a row of its own below the agents, "Closed · proof
+kept", with the task's title, or for a plain pane its agent and tab ("Claude ·
+tab Fix feeds"); an entry saved before those were recorded shows neither. A
+click opens its proof card, where Send it back and Try it are off,
 Run again works while its checkout is there (and updates the entry), and Merge
-it only merges a worktree's branch; Dismiss (or Delete) removes it.
+it only merges a worktree's branch; Dismiss (or Delete on the selected line or row) removes that one.
 A plain pane's changed files aren't known once it has closed, so its entry
 is a line unless the agent asked for a card. Without cortlandd, the window
 keeps its own panes' the same way, for as long as it runs.

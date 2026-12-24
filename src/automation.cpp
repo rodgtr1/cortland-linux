@@ -782,6 +782,9 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p, const Q
         m_paneProofs.insert(caller, proof::toJson(p));
         emit agentRowsChanged();
     }
+    // Known now, as it's the one sending; it may have exited by the time its
+    // pane closes.
+    m_proofPanes[caller].agent = agentIn(caller);
     const qint64 at = p.at.toMSecsSinceEpoch();
     auto unable = [this](qsizetype n, std::function<void(const QList<proof::Ran>&)> done) {
         QList<proof::Ran> none;
@@ -1025,7 +1028,11 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     // What keepLocally needs once the pane is gone.
     keptproof::Pane& p = m_proofPanes[row.value("paneId").toString()];
     p.paneId = row.value("paneId").toString();
+    p.tab = m_tabTitles.value(row.value("tabId").toString());
+    // Not when it's only the tab's: the entry has that on its own.
     p.name = row.value("title").toString();
+    if (p.name == p.tab) p.name.clear();
+    if (p.agent.isEmpty()) p.agent = agentIn(p.paneId);
     p.root = root;
     p.branch = row.value("branch").toString();
     p.changed = sig.changed;
@@ -1056,6 +1063,14 @@ void Automation::fillProof(QVariantMap& row, const proof::Proof& sent, proof::Si
     }
 }
 
+QString Automation::agentIn(const QString& paneId) const {
+    QStringList argv;
+    for (const QJsonValue& v : m_headless.value(paneId).meta.value("argv").toArray()) argv << v.toString();
+    const TerminalView* v = pane(paneId);
+    if (v && argv.isEmpty()) argv = v->property("argv").toStringList();
+    return keptproof::agentName(m_paneLog.value(paneId), v ? v->foregroundProcess() : QString(), argv);
+}
+
 QVariantMap Automation::keptRow(const QJsonObject& e, const QDateTime& now) const {
     const QString id = e.value("id").toString();
     const QString root = e.value("root").toString();
@@ -1075,6 +1090,7 @@ QVariantMap Automation::keptRow(const QJsonObject& e, const QDateTime& now) cons
                     {"bucket", int(agentinbox::Done)},
                     {"bucketName", agentinbox::bucketName(agentinbox::Done)},
                     {"title", title},
+                    {"from", keptproof::from(e)},
                     {"status", tr("Closed · proof kept · %1").arg(elapsed(since))},
                     {"sinceSeconds", since},
                     {"repo", QFileInfo(root).fileName()},
@@ -1348,9 +1364,29 @@ QVariantList Automation::agentInbox() const {
         rows << rowFor(f);
     }
     agentinbox::sort(rows);
-    // Then finished proof whose pane has closed, newest first, apart from
-    // the agents still open.
-    for (const QJsonObject& e : m_keptProofs) rows << keptRow(e, now);
+    // Then finished proof whose pane has closed, newest first. A task's
+    // worker's goes on its lead's row, as a line there, once the rows are in
+    // order: it changes nothing else about that row. Any other, or one whose
+    // task or lead is gone, has a row of its own below the agents.
+    QHash<QString, int> at;
+    for (int i = 0; i < rows.size(); ++i) at.insert(rows[i].toMap().value("paneId").toString(), i);
+    QHash<int, QVariantList> onLead;
+    for (const QJsonObject& e : m_keptProofs) {
+        QVariantMap row = keptRow(e, now);
+        const auto task = m_tasks.constFind(e.value("task").toString());
+        const int lead = task == m_tasks.cend() ? -1 : at.value(task->leadPane, -1);
+        if (lead < 0) {
+            rows << row;
+            continue;
+        }
+        row["label"] = keptproof::label(e);
+        onLead[lead] << row;
+    }
+    for (auto it = onLead.cbegin(); it != onLead.cend(); ++it) {
+        QVariantMap row = rows[it.key()].toMap();
+        row["keptProofs"] = it.value();
+        rows[it.key()] = row;
+    }
     return rows;
 }
 

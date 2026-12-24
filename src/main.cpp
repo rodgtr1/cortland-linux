@@ -1238,11 +1238,7 @@ int main(int argc, char* argv[]) {
     // every binding that reads it.
     ProofCard proofCard;
     proofCard.setEnvironment({
-        [&automation](const QString& paneId) {
-            for (const QVariant& v : automation.agentInbox())
-                if (v.toMap().value("paneId").toString() == paneId) return v.toMap();
-            return QVariantMap();
-        },
+        [&automation](const QString& paneId) { return automation.inboxRow(paneId); },
         [&verifyModel](const QString& paneId, const QVariantMap& row) {
             proofcard::Checks c;
             c.state = row.value("checks").toString();

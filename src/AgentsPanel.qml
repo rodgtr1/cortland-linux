@@ -12,9 +12,11 @@ import QtQuick.Controls
 // context bar of those. A hollow dot marks a worker with no pane. A click or
 // Enter brings the agent into the main area at full size: its pane, or for a
 // headless worker the agent view (Main.qml), which detaches again when you
-// leave it; Ctrl+Enter keeps a headless worker in a tab of its own. Below
-// the agents, the proof of panes that have closed (keptproof.h): a click
-// opens its proof card, Dismiss (or Delete) removes it. A session total sits at the bottom.
+// leave it; Ctrl+Enter keeps a headless worker in a tab of its own. The proof
+// of panes that have closed (keptproof.h): a task's worker's is a line on its
+// lead's row, any other a row below the agents saying where it came from. A
+// click opens its proof card, Dismiss (or Delete) removes it. A session total
+// sits at the bottom.
 Rectangle {
     id: panel
     color: appTheme.mantle
@@ -54,6 +56,11 @@ Rectangle {
         } else {
             activated(row.paneId)
         }
+    }
+    // `kept`: a kept proof's row, or its line on its lead's.
+    function dismissKept(kept) {
+        if (proofCard.paneId === kept.paneId) proofCard.close()
+        automation.dismissKeptProof(kept.keptId)
     }
     // Keys go to the inbox, with the agent that most needs you selected.
     function focusInbox() {
@@ -151,10 +158,12 @@ Rectangle {
         }
     }
 
-    // The inbox. Up/Down select, Enter opens, Ctrl+Enter keeps a headless
+    // The inbox. Up/Down select (a lead's kept proofs after its row, one by
+    // one), Enter opens, Delete dismisses kept proof, Ctrl+Enter keeps a headless
     // worker in a tab, W opens its warnings, Esc closes the agent view (or clears the selection).
     ListView {
         id: list
+        objectName: "agentList"
         anchors.top: elsewhere.bottom
         anchors.left: parent.left
         anchors.right: parent.right
@@ -173,16 +182,34 @@ Rectangle {
         currentIndex: -1
         property string selectedPane: ""
         function selectedRow() {
-            const i = automation.inboxModel.indexOf(selectedPane)
-            return i >= 0 ? automation.inboxModel.get(i) : null
+            const row = automation.inboxModel.find(selectedPane)
+            return row.paneId ? row : null
         }
         onSelectedPaneChanged: syncIndex()
         onCountChanged: Qt.callLater(syncIndex)
         function syncIndex() {
-            const i = automation.inboxModel.indexOf(selectedPane)
+            const i = automation.inboxModel.holderOf(selectedPane)
             if (i < 0 && selectedPane.length > 0) selectedPane = ""
             if (currentIndex !== i) currentIndex = i
-            if (i >= 0) positionViewAtIndex(i, ListView.Contain)
+            if (i < 0) return
+            positionViewAtIndex(i, ListView.Contain)
+            // A kept proof's line can be out of sight on a row taller than the list.
+            const line = itemAtIndex(i) ? itemAtIndex(i).keptLine(selectedPane) : null
+            if (!line) return
+            const y = line.mapToItem(contentItem, 0, 0).y
+            if (y < contentY) contentY = y
+            else if (y + line.height > contentY + height) contentY = y + line.height - height
+        }
+        // A kept proof's line goes, or becomes a row of its own, without the
+        // number of rows changing. This never scrolls.
+        function dropGone() {
+            const i = automation.inboxModel.holderOf(selectedPane)
+            if (i < 0 && selectedPane.length > 0) selectedPane = ""
+            else if (currentIndex !== i) currentIndex = i
+        }
+        Connections {
+            target: automation.inboxModel
+            function onDataChanged() { Qt.callLater(list.dropGone) }
         }
         function select(index) {
             const row = automation.inboxModel.get(index)
@@ -192,9 +219,8 @@ Rectangle {
 
         Keys.onPressed: (event) => {
             if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
-                const i = automation.inboxModel.indexOf(list.selectedPane)
-                const next = i < 0 ? 0 : i + (event.key === Qt.Key_Down ? 1 : -1)
-                if (next >= 0 && next < list.count) list.select(next)
+                const next = automation.inboxModel.step(list.selectedPane, event.key === Qt.Key_Down ? 1 : -1)
+                if (next.length > 0) list.selectedPane = next
                 event.accepted = true
                 return
             }
@@ -215,8 +241,10 @@ Rectangle {
                 panel.openAgent(row, (event.modifiers & Qt.ControlModifier) !== 0)
                 event.accepted = true
             } else if (event.key === Qt.Key_Delete && row.kept) {
-                if (proofCard.paneId === row.paneId) proofCard.close()
-                automation.dismissKeptProof(row.keptId)
+                // From a line on a lead's row, back to that row.
+                const lead = automation.inboxModel.get(automation.inboxModel.holderOf(row.paneId))
+                panel.dismissKept(row)
+                if (lead.paneId !== row.paneId) list.selectedPane = lead.paneId
                 event.accepted = true
             } else if (event.key === Qt.Key_W && event.modifiers === Qt.NoModifier && row.risk) {
                 win.showRisks(row.paneId, row.title)
@@ -230,6 +258,16 @@ Rectangle {
             required property string paneId
             required property int index
             readonly property bool selected: list.selectedPane === paneId
+            // The proof its task's workers left (keptproof.h), newest first.
+            readonly property var keptProofs: row.keptProofs || []
+            // The line showing the kept proof `id`, or null.
+            function keptLine(id) {
+                for (let i = 0; i < keptLines.count; ++i) {
+                    const line = keptLines.itemAt(i)
+                    if (line && line.kept.paneId === id) return line
+                }
+                return null
+            }
             readonly property bool active: row.viewing
                                            || (!row.headless && win.currentGrid !== null
                                                && win.currentGrid.tabId === row.tabId)
@@ -372,30 +410,39 @@ Rectangle {
                         text: rowItem.row.kept ? qsTr("Dismiss") : (rowItem.row.running || "")
                         color: rowItem.row.kept && dismissHover.hovered ? appTheme.accent : appTheme.overlay0
                         font.pixelSize: Math.round(10 * config.sidebarTextScale)
-                        font.underline: rowItem.row.kept && dismissHover.hovered
+                        font.underline: rowItem.row.kept === true && dismissHover.hovered
                         font.features: { "tnum": 1 }
-                        HoverHandler {
-                            id: dismissHover
-                            enabled: rowItem.row.kept === true
-                            cursorShape: Qt.PointingHandCursor
-                        }
-                        // Takes the tap, so the row's own handler doesn't fire too.
-                        TapHandler {
-                            enabled: rowItem.row.kept === true
-                            gesturePolicy: TapHandler.ReleaseWithinBounds
-                            onTapped: {
-                                if (proofCard.paneId === rowItem.paneId) proofCard.close()
-                                automation.dismissKeptProof(rowItem.row.keptId)
+                        // Takes the tap, so the row's own handler doesn't fire
+                        // too. On an Item: a Text lets the list have it instead.
+                        Item {
+                            anchors.fill: parent
+                            visible: rowItem.row.kept === true
+                            HoverHandler { id: dismissHover; cursorShape: Qt.PointingHandCursor }
+                            TapHandler {
+                                gesturePolicy: TapHandler.ReleaseWithinBounds
+                                onTapped: panel.dismissKept(rowItem.row)
                             }
                         }
                     }
+                }
+                // Where kept proof came from: its task's title, or the agent
+                // and tab. Nothing for one kept before those were recorded.
+                Text {
+                    objectName: "keptFrom"
+                    visible: rowItem.row.kept === true && text.length > 0
+                    width: parent.width
+                    text: rowItem.row.from || ""
+                    textFormat: Text.PlainText
+                    color: appTheme.subtext0
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    elide: Text.ElideRight
                 }
                 // The live one-line status, then the task: once, on its lead
                 // (or on a worker whose lead isn't listed).
                 Text {
                     width: parent.width
                     text: rowItem.row.status
-                          + (rowItem.row.task && !rowItem.nested ? "  ·  " + rowItem.row.task : "")
+                          + (rowItem.row.task && !rowItem.nested && !rowItem.row.kept ? "  ·  " + rowItem.row.task : "")
                     color: rowItem.tone
                     font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     elide: Text.ElideRight
@@ -444,12 +491,16 @@ Rectangle {
                     font.underline: proofLineHover.hovered
                     elide: Text.ElideRight
                     HoverHandler { id: proofLineHover; cursorShape: Qt.PointingHandCursor }
-                    // Takes the tap, so the row's own handler doesn't fire too.
-                    TapHandler {
-                        gesturePolicy: TapHandler.ReleaseWithinBounds
-                        onTapped: {
-                            list.selectedPane = rowItem.paneId
-                            win.showProof(rowItem.paneId)
+                    // Takes the tap, so the row's own handler doesn't fire
+                    // too. On an Item: a Text lets the list have it instead.
+                    Item {
+                        anchors.fill: parent
+                        TapHandler {
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onTapped: {
+                                list.selectedPane = rowItem.paneId
+                                win.showProof(rowItem.paneId)
+                            }
                         }
                     }
                 }
@@ -615,6 +666,81 @@ Rectangle {
                     ToolTip.visible: barHover.hovered
                     ToolTip.delay: 600
                     ToolTip.text: rowItem.row.contextTooltip || ""
+                }
+                // Proof its task's closed workers left, one line each: a click
+                // opens it, Dismiss removes that one.
+                Repeater {
+                    id: keptLines
+                    // By number, so a row that updates keeps its lines, and a
+                    // press on one.
+                    model: rowItem.keptProofs.length
+                    delegate: Item {
+                        id: keptLine
+                        objectName: "keptLine"
+                        required property int index
+                        readonly property var kept: rowItem.keptProofs[index] || ({})
+                        readonly property bool selected: kept.paneId !== undefined && list.selectedPane === kept.paneId
+                        // What a press began on: a newer proof can move this
+                        // line on to another before the release.
+                        property string pressed: ""
+                        width: column.width
+                        height: keptText.implicitHeight + 4
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.leftMargin: -4
+                            anchors.rightMargin: -4
+                            visible: keptLine.selected || keptHover.hovered
+                            radius: Math.min(4, appTheme.radius)
+                            color: Qt.rgba(1, 1, 1, keptLine.selected ? 0.1 : 0.04)
+                        }
+                        Text {
+                            id: keptText
+                            objectName: "keptText"
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - keptDismiss.implicitWidth - 8
+                            text: "✓ " + (keptLine.kept.label || "")
+                            textFormat: Text.PlainText
+                            color: keptHover.hovered && !keptDismissHover.hovered ? appTheme.accent : appTheme.subtext0
+                            font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                            elide: Text.ElideRight
+                        }
+                        HoverHandler { id: keptHover; cursorShape: Qt.PointingHandCursor }
+                        ToolTip.visible: keptHover.hovered && !keptDismissHover.hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: (keptLine.kept.label || "") + "\n" + (keptLine.kept.status || "")
+                        // Takes the tap, so the row's own handler doesn't fire too.
+                        TapHandler {
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onPressedChanged: if (pressed) keptLine.pressed = keptLine.kept.paneId || ""
+                            onTapped: {
+                                if (keptLine.pressed !== keptLine.kept.paneId) return
+                                list.selectedPane = keptLine.kept.paneId
+                                panel.openAgent(keptLine.kept, false)
+                            }
+                        }
+                        // An Item: a Text lets the list have the tap instead.
+                        Item {
+                            id: keptDismiss
+                            objectName: "dismissKeptLine"
+                            anchors.right: parent.right
+                            implicitWidth: keptDismissText.implicitWidth
+                            height: parent.height
+                            Text {
+                                id: keptDismissText
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("Dismiss")
+                                color: keptDismissHover.hovered ? appTheme.accent : appTheme.overlay0
+                                font.pixelSize: Math.round(10 * config.sidebarTextScale)
+                                font.underline: keptDismissHover.hovered
+                            }
+                            HoverHandler { id: keptDismissHover; cursorShape: Qt.PointingHandCursor }
+                            TapHandler {
+                                gesturePolicy: TapHandler.ReleaseWithinBounds
+                                onPressedChanged: if (pressed) keptLine.pressed = keptLine.kept.paneId || ""
+                                onTapped: if (keptLine.pressed === keptLine.kept.paneId) panel.dismissKept(keptLine.kept)
+                            }
+                        }
+                    }
                 }
             }
         }

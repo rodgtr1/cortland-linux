@@ -142,10 +142,26 @@ int needsYou(const QVariantList& rows) {
     }));
 }
 
+QVariantMap find(const QVariantList& rows, const QString& paneId) {
+    for (const QVariant& v : rows) {
+        const QVariantMap row = v.toMap();
+        if (row.value(QStringLiteral("paneId")).toString() == paneId) return row;
+        for (const QVariant& k : row.value(QStringLiteral("keptProofs")).toList())
+            if (k.toMap().value(QStringLiteral("paneId")).toString() == paneId) return k.toMap();
+    }
+    return {};
+}
+
 }  // namespace agentinbox
 
 namespace {
 QString paneIdOf(const QVariant& row) { return row.toMap().value(QStringLiteral("paneId")).toString(); }
+// The row, then its kept proofs.
+QStringList stopsOf(const QVariant& row) {
+    QStringList out{paneIdOf(row)};
+    for (const QVariant& k : row.toMap().value(QStringLiteral("keptProofs")).toList()) out << paneIdOf(k);
+    return out;
+}
 }  // namespace
 
 QVariant AgentInboxModel::data(const QModelIndex& index, int role) const {
@@ -167,6 +183,20 @@ int AgentInboxModel::indexOf(const QString& paneId) const {
     for (int i = 0; i < m_rows.size(); ++i)
         if (paneIdOf(m_rows[i]) == paneId) return i;
     return -1;
+}
+
+int AgentInboxModel::holderOf(const QString& paneId) const {
+    for (int i = 0; i < m_rows.size(); ++i)
+        if (stopsOf(m_rows[i]).contains(paneId)) return i;
+    return -1;
+}
+
+QString AgentInboxModel::step(const QString& paneId, int by) const {
+    QStringList stops;
+    for (const QVariant& row : m_rows) stops << stopsOf(row);
+    const qsizetype at = stops.indexOf(paneId);
+    if (at < 0) return stops.value(0);
+    return stops.value(at + by, paneId);
 }
 
 void AgentInboxModel::setRows(const QVariantList& rows) {

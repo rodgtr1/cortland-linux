@@ -49,6 +49,10 @@ QString checksText(const QVariantMap& checks);
 // except rows with "approvalWaiting" (the approval itself is counted).
 int needsYou(const QVariantList& rows);
 
+// The row for `paneId`, or the kept proof with that id on a row (its
+// "keptProofs", lines under a lead); an empty map when neither is there.
+QVariantMap find(const QVariantList& rows, const QString& paneId);
+
 }  // namespace agentinbox
 
 // The inbox's rows for its ListView, kept in place: setRows() diffs the new
@@ -73,6 +77,14 @@ public:
     Q_INVOKABLE QVariantMap get(int index) const;
     // The index of the row for `paneId`, or -1.
     Q_INVOKABLE int indexOf(const QString& paneId) const;
+    // agentinbox::find among them.
+    Q_INVOKABLE QVariantMap find(const QString& paneId) const { return agentinbox::find(m_rows, paneId); }
+    // The index of the row that is `paneId` or has it among its kept proofs, or -1.
+    Q_INVOKABLE int holderOf(const QString& paneId) const;
+    // What Up (`by` -1) and Down (1) select from `paneId`: each row, then its
+    // kept proofs, in the order shown. The first one from nothing, and
+    // `paneId` itself at either end.
+    Q_INVOKABLE QString step(const QString& paneId, int by) const;
 
 signals:
     void countChanged();

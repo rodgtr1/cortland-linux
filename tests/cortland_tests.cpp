@@ -390,6 +390,29 @@ signals:
     void agentRowsChanged();
 };
 
+// The Agents panel's `win`: what it asks the window to open.
+class FakePanelWindow : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QObject* currentGrid MEMBER grid CONSTANT)
+    Q_PROPERTY(QString agentViewTabId MEMBER agentViewTabId CONSTANT)
+public:
+    QObject* grid = nullptr;
+    QString agentViewTabId;
+    QStringList proofs, agents;
+    Q_INVOKABLE void showProof(const QString& paneId) { proofs << paneId; }
+    Q_INVOKABLE void showAgentView(const QString& paneId) { agents << paneId; }
+};
+
+// Its `turnTracker`: no turn changed anything.
+class FakeTurnTracker : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(int changedFilesTick READ tick CONSTANT)
+public:
+    int tick() const { return 0; }
+    Q_INVOKABLE void recomputeStopped() {}
+    Q_INVOKABLE QVariantMap rowFiles(const QStringList&) const { return {{"count", 0}}; }
+};
+
 // `daemonControl` for a whole window with no cortlandd.
 class FakeDaemonControl : public QObject {
     Q_OBJECT
@@ -1293,6 +1316,88 @@ struct FakeDaemon {
 };
 
 } // namespace doctortest
+
+// Where kept proof shows (Automation::agentInbox): a worker's on its
+// lead's row while that's listed, else a row of its own that names the
+// task; a plain pane's in one saying its agent and tab.
+struct KeptRig {
+    QTemporaryDir repo;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    Automation automation;
+    taskboard::Task task;
+
+    static QJsonObject proofJson(const char* summary) {
+        proof::Proof p;
+        p.summary = QString::fromUtf8(summary);
+        proof::Part part;
+        part.asked = "the button is on the left";
+        part.proof = "tst_main passes";
+        p.parts = {part};
+        p.wantCard = true;
+        return proof::toJson(p);
+    }
+    KeptRig() {
+        automation.setKeptProofs([] { return true; }, {});
+        task.id = "tkept";
+        task.title = "Move the button";
+        task.leadPane = "lead";
+        task.request = "Move the button";
+        for (const char* role : {"impl", "docs"}) {
+            const QString n = QString::number(task.workers.size() + 1);
+            taskboard::Worker w{"tkept." + n, "w" + n, role, "part", {}, "claude", "accepted, closed"};
+            w.changed = {"src/Main.qml"};
+            w.changedKnown = true;
+            w.proof = proofJson(role);
+            task.workers << w;
+        }
+        // Another agent, waiting longer than the lead: listed above it.
+        open("other", "done", 9000);
+        open("lead", "done", 1000);
+        setTask(true);
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "lead"}, {"proof", proofJson("The lead's own")}});
+    }
+    void open(const QString& pane, const char* state, qint64 msAgo) {
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "s-" + pane}, {"paneId", pane},
+                                          {"meta", QJsonObject{{"paneId", pane}, {"headless", true}, {"name", pane},
+                                                               {"cwd", repo.path()}, {"repoRoot", repo.path()}}}});
+        automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "s-" + pane}, {"paneId", pane},
+                                          {"agentState", QJsonObject{{"state", state}, {"changedAtMs", nowMs - msAgo}}}});
+    }
+    void close(const QString& pane) {
+        automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "s-" + pane}, {"paneId", pane}});
+    }
+    void setTask(bool there) {
+        QJsonObject e{{"kind", "tasks"}};
+        if (there) e["task"] = taskboard::toJson(task);
+        else e["removed"] = QJsonArray{task.id};
+        automation.applyDaemonStateEvent(e);
+    }
+    QJsonObject worker(int i, qint64 closedAgoMs) const {
+        return keptproof::fromWorker(task, task.workers[i],
+                                     {task.workers[i].paneId, {}, repo.path(), {}, nowMs - closedAgoMs, {}, {}}, {});
+    }
+    QJsonObject plain(const QString& pane, const QString& agent, const QString& tab) const {
+        return keptproof::fromPane(proofJson("Plain"), {pane, {}, repo.path(), {}, nowMs, {}, {}, agent, tab});
+    }
+    void keep(const QJsonArray& kept) { automation.applyDaemonStateEvent({{"kind", "kept_proofs"}, {"kept", kept}}); }
+    QVariantMap row(const QString& pane) const {
+        for (const QVariant& v : automation.agentInbox())
+            if (v.toMap().value("paneId").toString() == pane) return v.toMap();
+        return {};
+    }
+    QStringList order() const {
+        QStringList out;
+        for (const QVariant& v : automation.agentInbox()) out << v.toMap().value("paneId").toString();
+        return out;
+    }
+    // The lines on `pane`'s row.
+    QStringList lines(const QString& pane = "lead") const {
+        QStringList out;
+        for (const QVariant& v : row(pane).value("keptProofs").toList()) out << v.toMap().value("label").toString();
+        return out;
+    }
+    static QString rowId(const QJsonObject& entry) { return "kept:" + entry.value("id").toString(); }
+};
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -4496,6 +4601,261 @@ private slots:
             QVERIFY(keptproof::dismiss(&list, "10"));
             QVERIFY(!keptproof::dismiss(&list, "10"));
         }
+    }
+
+    void keptProofShowsOnItsLeadsRow() {
+        KeptRig rig;
+        const QStringList order = rig.order();
+        QCOMPARE(order, QStringList({"other", "lead"}));
+        const QVariantMap before = rig.row("lead");
+        QCOMPARE(before.value("proofTitle").toString(), QStringLiteral("Proof ready"));
+
+        // Two, newest first, and no row of their own.
+        const QJsonObject impl = rig.worker(0, 5000), docs = rig.worker(1, 2000);
+        rig.keep({docs, impl});
+        QCOMPARE(rig.order(), order);
+        QCOMPARE(rig.lines(), QStringList({"docs · Move the button", "impl · Move the button"}));
+        QVERIFY(rig.lines("other").isEmpty());
+        // The lead's row is otherwise as it was, with its own proof.
+        const QVariantMap after = rig.row("lead");
+        for (auto it = before.cbegin(); it != before.cend(); ++it)
+            if (it.key() != "status" && it.key() != "sinceSeconds") QVERIFY2(after.value(it.key()) == it.value(), qPrintable(it.key()));
+        QCOMPARE(after.size(), before.size() + 1);
+        QCOMPARE(rig.automation.inboxNeedsYou(), 0);
+
+        // Each opens its own proof card.
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString& pane) { return rig.automation.inboxRow(pane); };
+        card.setEnvironment(env);
+        card.show(KeptRig::rowId(impl));
+        QVERIFY(card.shown() && card.closed() && !card.stale());
+        QCOMPARE(card.summary(), QStringLiteral("impl"));
+        card.show("lead");
+        QCOMPARE(card.summary(), QStringLiteral("The lead's own"));
+        card.show(KeptRig::rowId(impl));
+
+        // Dismissing one leaves the other.
+        rig.automation.dismissKeptProof(docs.value("id").toString());
+        QCOMPARE(rig.lines(), QStringList{"impl · Move the button"});
+        QCOMPARE(rig.order(), order);
+
+        // The lead closes: a row of its own, that names the task. An open
+        // card stays right.
+        rig.close("lead");
+        QCOMPARE(rig.order(), QStringList({"other", KeptRig::rowId(impl)}));
+        QVariantMap own = rig.row(KeptRig::rowId(impl));
+        QCOMPARE(own.value("from").toString(), QStringLiteral("Move the button"));
+        QCOMPARE(own.value("title").toString(), QStringLiteral("impl"));
+        card.refresh();
+        QVERIFY(!card.stale());
+
+        // Listed again: back on its row, until the task is gone.
+        rig.open("lead", "working", 0);
+        QCOMPARE(rig.lines(), QStringList{"impl · Move the button"});
+        rig.setTask(false);
+        QVERIFY(rig.lines().isEmpty());
+        QCOMPARE(rig.order().last(), KeptRig::rowId(impl));
+        QCOMPARE(rig.row(KeptRig::rowId(impl)).value("from").toString(), QStringLiteral("Move the button"));
+        rig.automation.dismissKeptProof(impl.value("id").toString());
+        QCOMPARE(rig.order().size(), 2);
+    }
+
+    void keptProofFromAPlainPaneSaysItsAgentAndTab() {
+        KeptRig rig;
+        // Whole titles, whatever they hold.
+        const QList<std::pair<QJsonObject, QString>> cases{
+            {rig.plain("p1", "claude", "Fix feeds"), "Claude · tab Fix feeds"},
+            {rig.plain("p2", "opencode", {}), "OpenCode"},
+            {rig.plain("p3", {}, "%1 and %2"), "Tab %1 and %2"},
+            {rig.plain("p4", "claude", "%1"), "Claude · tab %1"},
+            {rig.plain("p5", {}, {}), {}},  // as saved before either was recorded
+        };
+        QJsonArray kept;
+        for (const auto& [entry, from] : cases) kept << entry;
+        QVERIFY(!cases[4].first.contains("agent") && !cases[4].first.contains("tab"));
+        rig.keep(kept);
+        QCOMPARE(rig.order().size(), 2 + cases.size());
+        for (const auto& [entry, from] : cases) {
+            const QVariantMap row = rig.row(KeptRig::rowId(entry));
+            QCOMPARE(row.value("from").toString(), from);
+            QCOMPARE(row.value("title").toString(), QFileInfo(rig.repo.path()).fileName());
+            QVERIFY(!row.value("proofLevel").toString().isEmpty());
+        }
+        QVERIFY(rig.lines().isEmpty());
+
+        // Which agent: its log, else the program running, else its command.
+        QCOMPARE(keptproof::agentName("/home/a/.codex/sessions/2026/x.jsonl", "claude", {}), QStringLiteral("codex"));
+        QCOMPARE(keptproof::agentName({}, "pi", {"claude"}), QStringLiteral("pi"));
+        QCOMPARE(keptproof::agentName({}, "bash", {"/usr/bin/antigravity"}), QStringLiteral("agy"));
+        QCOMPARE(keptproof::agentName({}, "bash", {}), QString());
+    }
+
+    // A window that keeps its own (no cortlandd) records both as the pane
+    // closes, though the agent has exited by then.
+    void windowRecordsAgentAndTabOfAClosedPane() {
+        Automation automation;
+        automation.setKeptProofs([] { return false; }, {});
+        const QString pane = "71717171-7171-4717-8717-7171717170aa";
+        {
+            TerminalView view;
+            view.setPaneId(pane);
+            view.setProperty("tabId", "tab-1");
+            automation.registerPane(&view);
+            automation.tabTitleChanged("tab-1", "Old title");
+            automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", pane}, {"agent", "claude"},
+                                              {"logPath", QDir::homePath() + "/.claude/projects/p/a.jsonl"},
+                                              {"telemetry", QJsonObject{{"model", "claude-opus-5-6"}}}});
+            automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", pane}, {"proof", KeptRig::proofJson("Mine")}});
+            view.applyDaemonAgentState({{"state", "done"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}});
+            (void)automation.agentInbox();
+            automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", pane}, {"telemetry", QJsonObject{}}});
+            automation.tabTitleChanged("tab-1", "Fix feeds");
+            QCOMPARE(automation.inboxRow(pane).value("proofLevel").toString(), QStringLiteral("card"));
+        }
+        QCOMPARE(automation.keptProofs().size(), 1);
+        QCOMPARE(automation.keptProofs()[0].value("agent").toString(), QStringLiteral("claude"));
+        QCOMPARE(automation.keptProofs()[0].value("tab").toString(), QStringLiteral("Fix feeds"));
+        QCOMPARE(automation.agentInbox().last().toMap().value("from").toString(), QStringLiteral("Claude · tab Fix feeds"));
+    }
+
+    // The real Agents panel: each kept proof is opened and dismissed on its
+    // own, on its lead's row or its own, by mouse and by keyboard.
+    // (Screenshots in CORTLAND_KEPT_SHOT_DIR when it's set.)
+    void agentsPanelOpensAndDismissesEachKeptProof() {
+        KeptRig rig;
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString& pane) { return rig.automation.inboxRow(pane); };
+        card.setEnvironment(env);
+        FakePanelWindow win;
+        FakeTurnTracker turns;
+        QQmlPropertyMap config, approvals, multi, verify, risks;
+        config.insert("sidebarTextScale", 1.0);
+        approvals.insert("count", 0);
+        approvals.insert("pending", QVariantList());
+        multi.insert("openedElsewhere", QVariantList());
+        verify.insert("paneChecks", QVariantMap());
+        QQuickView window;
+        auto* ctx = window.rootContext();
+        const QList<std::pair<const char*, QObject*>> objects{
+            {"appTheme", &theme}, {"config", &config}, {"automation", &rig.automation}, {"proofCard", &card},
+            {"win", &win}, {"approvals", &approvals}, {"multiWindow", &multi}, {"turnTracker", &turns},
+            {"verifyModel", &verify}, {"riskCenter", &risks}};
+        for (const auto& [name, object] : objects) ctx->setContextProperty(name, object);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(340, 620);
+        window.setSource(QUrl("qrc:/AgentsPanel.qml"));
+        QVERIFY(window.rootObject());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        auto named = [&](const QString& name) {
+            QList<QQuickItem*> out;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* in) {
+                if (!in->isVisible()) return;
+                if (in->objectName() == name) out << in;
+                for (QQuickItem* c : in->childItems()) walk(c);
+            };
+            walk(window.rootObject());
+            std::sort(out.begin(), out.end(), [](QQuickItem* a, QQuickItem* b) { return a->mapToScene({}).y() < b->mapToScene({}).y(); });
+            return out;
+        };
+        auto texts = [&](const QString& name) {
+            QStringList out;
+            for (QQuickItem* i : named(name)) out << i->property("text").toString();
+            return out;
+        };
+        auto click = [&](QQuickItem* item) {
+            QTest::mouseClick(&window, Qt::LeftButton, {}, item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+        };
+        auto show = [&](const QJsonArray& kept) {
+            rig.keep(kept);
+            rig.automation.refreshInbox();
+            QVERIFY(QQuickTest::qWaitForPolish(&window));
+        };
+        auto shot = [&](const QString& name) {
+            const QString to = qEnvironmentVariable("CORTLAND_KEPT_SHOT_DIR");
+            if (to.isEmpty()) return;
+            QTest::qWait(250);
+            QVERIFY(window.grabWindow().save(to + "/" + name + ".png"));
+        };
+        auto ids = [&] {
+            QStringList out;
+            for (const QJsonObject& e : rig.automation.keptProofs()) out << KeptRig::rowId(e);
+            return out;
+        };
+        const QJsonObject impl = rig.worker(0, 5000), docs = rig.worker(1, 2000), plain = rig.plain("p1", "claude", "Fix feeds");
+        const QStringList both{"✓ docs · Move the button", "✓ impl · Move the button"};
+
+        show({plain, docs, impl});
+        QCOMPARE(texts("keptText"), both);
+        QCOMPARE(texts("keptFrom"), QStringList{"Claude · tab Fix feeds"});
+        QCOMPARE(named("proofCard").size(), 2);  // the lead's own, and the plain pane's
+        shot("panel-lead-with-two-and-plain-pane");
+
+        // By mouse: a line opens its proof, not the lead; Dismiss takes only it.
+        click(named("keptText")[1]);
+        QCOMPARE(win.proofs, QStringList{KeptRig::rowId(impl)});
+        QVERIFY(win.agents.isEmpty());
+        click(named("dismissKeptLine")[0]);
+        rig.automation.refreshInbox();
+        QTRY_COMPARE(texts("keptText"), QStringList{both[1]});
+        QCOMPARE(ids(), QStringList({KeptRig::rowId(plain), KeptRig::rowId(impl)}));
+        QCOMPARE(win.proofs.size(), 1);
+        shot("panel-after-dismissing-one");
+        click(named("dismissKept")[0]);
+        rig.automation.refreshInbox();
+        QTRY_VERIFY(named("keptFrom").isEmpty());
+        QCOMPARE(ids(), QStringList{KeptRig::rowId(impl)});
+
+        // A kept proof that's only a line opens by it too.
+        QJsonObject line = rig.plain("p2", "claude", "Fix feeds"), sent = line["proof"].toObject();
+        sent.remove("want");
+        line["proof"] = sent;
+        show({line, impl});
+        QCOMPARE(named("proofLine").size(), 1);
+        click(named("proofLine")[0]);
+        QCOMPARE(win.proofs.last(), KeptRig::rowId(line));
+
+        // By keyboard: down past the lead to its lines, one by one.
+        show({plain, docs, impl});
+        win.proofs.clear();
+        QVERIFY(QMetaObject::invokeMethod(window.rootObject(), "focusInbox"));
+        auto* list = window.rootObject()->findChild<QQuickItem*>("agentList");
+        QVERIFY(list);
+        list->setProperty("selectedPane", "other");
+        auto selected = [&] { return list->property("selectedPane").toString(); };
+        for (const QString& next : {QString("lead"), KeptRig::rowId(docs), KeptRig::rowId(impl), KeptRig::rowId(plain),
+                                    KeptRig::rowId(plain)}) {
+            QTest::keyClick(&window, Qt::Key_Down);
+            QCOMPARE(selected(), next);
+        }
+        QTest::keyClick(&window, Qt::Key_Up);
+        QCOMPARE(selected(), KeptRig::rowId(impl));
+        QTest::keyClick(&window, Qt::Key_Return);
+        QCOMPARE(win.proofs, QStringList{KeptRig::rowId(impl)});
+        QTest::keyClick(&window, Qt::Key_Delete);
+        QCOMPARE(ids(), QStringList({KeptRig::rowId(plain), KeptRig::rowId(docs)}));
+        QCOMPARE(selected(), QStringLiteral("lead"));
+        rig.automation.refreshInbox();
+        QTRY_COMPARE(texts("keptText"), QStringList{both[0]});
+        // Delete on the lead itself does nothing.
+        QTest::keyClick(&window, Qt::Key_Delete);
+        QCOMPARE(ids().size(), 2);
+
+        // The selected one follows its proof to a row of its own.
+        QTest::keyClick(&window, Qt::Key_Down);
+        QCOMPARE(selected(), KeptRig::rowId(docs));
+        rig.close("lead");
+        rig.automation.refreshInbox();
+        QTRY_COMPARE(texts("keptFrom"), QStringList({"Claude · tab Fix feeds", "Move the button"}));
+        QVERIFY(named("keptText").isEmpty());
+        QCOMPARE(selected(), KeptRig::rowId(docs));
+        shot("panel-lead-closed");
+        QTest::keyClick(&window, Qt::Key_Delete);
+        QCOMPARE(ids(), QStringList{KeptRig::rowId(plain)});
     }
 
     void proofCardVerdictAndChecklist() {

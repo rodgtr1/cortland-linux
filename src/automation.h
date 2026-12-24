@@ -166,6 +166,9 @@ public:
     QVariantList agentRows() const;
     QVariantList agentTabs() const;
     QVariantList agentInbox() const;
+    // The inbox's row for a pane, or the kept proof with that id, wherever it
+    // shows: a row of its own, or a line on its lead's. Empty when neither.
+    QVariantMap inboxRow(const QString& paneId) const { return agentinbox::find(agentInbox(), paneId); }
     int inboxNeedsYou() const;
     AgentInboxModel* inboxModel() const { return m_inboxModel; }
     // Puts agentInbox() in inboxModel now (it follows agentRowsChanged on
@@ -562,6 +565,8 @@ private:
     // What the inbox last knew of each pane showing proof, for keepLocally
     // once the pane is gone.
     mutable QHash<QString, keptproof::Pane> m_proofPanes;
+    // keptproof::agentName of a pane here, or of a headless session.
+    QString agentIn(const QString& paneId) const;
     // `[proof]` by checkout, with the verify.toml's modification time it was read at.
     mutable QHash<QString, std::pair<qint64, proof::Config>> m_proofConfigs;
     QHash<QString, Headless> m_headless;

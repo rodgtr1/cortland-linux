@@ -23209,6 +23209,57 @@ exec sleep 120
                      .value(QStringLiteral("result")).toObject().value(QStringLiteral("dismissed")).toBool());
     }
 
+    // A plain pane's kept proof says which agent sent it and which tab it was
+    // in, by the title it had last: also when the agent exited first and
+    // another cortlandd took over in between.
+    void keptProofSaysItsAgentAndTab() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
+        rig.write(QStringLiteral("proof.json"), R"({"summary": "Mine", "parts": [{"asked": "a", "proof": "b"}]})");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        DaemonPty pane;
+        pane.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo},
+                                          {QStringLiteral("tabId"), QStringLiteral("tab-1")},
+                                          {QStringLiteral("tabTitle"), QStringLiteral("sh")}});
+        QVERIFY(pane.start(QStringLiteral("/bin/sh"), {QStringLiteral("../lead.sh")}, rig.repo,
+                           {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl}, 80, 24, 0, 0));
+
+        // An agent there names its conversation, sends proof and exits.
+        const QJsonObject told = rig.ipc({{QStringLiteral("action"), QStringLiteral("reset_telemetry")},
+                                          {QStringLiteral("pane_id"), rig.leadPane}, {QStringLiteral("agent"), QStringLiteral("codex")},
+                                          {QStringLiteral("log_path"), QStringLiteral("/home/a/.codex/sessions/2026/x.jsonl")}});
+        QVERIFY2(told.value(QStringLiteral("ok")).toBool(), QJsonDocument(told).toJson().constData());
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved"));
+        {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+            window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("command_finished")},
+                                     {QStringLiteral("paneId"), rig.leadPane}});
+            window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("tab_titles")},
+                                     {QStringLiteral("titles"), QJsonObject{{QStringLiteral("tab-1"), QStringLiteral("Fix feeds")}}}});
+            QTRY_VERIFY_WITH_TIMEOUT(
+                QJsonDocument(windowSnapshot(rig)).toJson().contains("Fix feeds"), 5000);
+        }
+        QVERIFY(takeOver(rig));
+
+        // Closed in the new cortlandd: `pane` was attached to the old one.
+        QVERIFY(DaemonPty::killAllSessions(rig.sock));
+        auto kept = [&] { return windowSnapshot(rig).value(QStringLiteral("keptProofs")).toArray(); };
+        QTRY_COMPARE_WITH_TIMEOUT(kept().size(), 1, 5000);
+        const QJsonObject e = kept()[0].toObject();
+        QCOMPARE(e.value(QStringLiteral("agent")).toString(), QStringLiteral("codex"));
+        QCOMPARE(e.value(QStringLiteral("tab")).toString(), QStringLiteral("Fix feeds"));
+        QCOMPARE(keptproof::from(e), QStringLiteral("Codex · tab Fix feeds"));
+    }
+
     // What a lead reads before it accepts (protocol, "Proof for the lead"):
     // `task status` gives the worker's current proof, judged as the card
     // judges it, against the person's checklist. A failed attempt shows as

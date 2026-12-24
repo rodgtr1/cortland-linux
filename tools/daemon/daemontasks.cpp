@@ -356,6 +356,9 @@ void DaemonServer::keepProofOf(const DaemonSession* s) {
     pane.name = s->name();
     pane.root = !s->repoRoot().isEmpty() ? s->repoRoot() : s->meta.value(QStringLiteral("cwd")).toString();
     pane.branch = s->meta.value(QStringLiteral("worktreeBranch")).toString();
+    pane.agent = !s->proofAgent.isEmpty() ? s->proofAgent : keptproof::agentName(s->logPath, {}, s->launchArgv());
+    pane.tab = m_tabTitles.value(s->tabId());
+    if (pane.tab.isEmpty() && !s->tabId().isEmpty()) pane.tab = s->tabTitle();
     pane.closedAtMs = QDateTime::currentMSecsSinceEpoch();
     QJsonObject entry;
     taskboard::Worker* w = nullptr;
@@ -373,8 +376,10 @@ void DaemonServer::pushKeptProofs() {
 
 QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p, const QJsonObject& request) {
     // Its commands run in the agent's own checkout, as its checks do.
-    const DaemonSession* s = findSessionByPaneId(caller);
+    DaemonSession* s = findSessionByPaneId(caller);
     const QString root = !s ? QString() : !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
+    if (s)
+        s->proofAgent = keptproof::agentName(s->logPath, s->pty ? s->pty->foregroundProcessName() : QString(), s->launchArgv());
     // Its last one stops running again; both would start the site at one url.
     initChecks();
     m_proofAgain->sent(caller, p, root);
