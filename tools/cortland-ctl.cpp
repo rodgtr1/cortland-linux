@@ -57,8 +57,7 @@ QString checkoutFileOnStdin() {
     if (::fstat(STDIN_FILENO, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink == 0) return {};
     const QString file = QFileInfo(QStringLiteral("/proc/self/fd/0")).canonicalFilePath();
     if (file.isEmpty()) return {};
-    const QString own = QFileInfo(qEnvironmentVariable("CORTLAND_PROOF_DIR")).canonicalFilePath();
-    if (pathutil::isWithin(file, own)) return {};
+    // Whatever $CORTLAND_PROOF_DIR says: Cortland's folders are never in a repository.
     for (QString dir = QFileInfo(file).path();; dir = QFileInfo(dir).path()) {
         if (QFileInfo::exists(QDir(dir).filePath(QStringLiteral(".git")))) return file;
         if (dir == QLatin1String("/")) return {};
@@ -1275,12 +1274,32 @@ std::optional<QJsonObject> sendSayingSteps(const QJsonObject& request) {
 
 } // namespace
 
+// The proof folder Cortland gave the pane this runs in, for Codex's wrapper and
+// shims: they let Codex write there, so it's Cortland's answer rather than the
+// environment's, and nothing when the folder is gone or has been replaced by a
+// link. Bounded, as Codex's start waits for it.
+int runProofDir() {
+    QJsonObject reply;
+    ipc::waitForLine({{"action", "pane_proof_dir"}}, 2000, [&](const QByteArray& line) {
+        reply = QJsonDocument::fromJson(line).object();
+        return true;
+    });
+    if (!reply.value("ok").toBool()) fail(reply.value("error").toString(QStringLiteral("Cortland is not responding")));
+    const QString dir = reply.value("result").toObject().value("path").toString();
+    const QFileInfo info(dir);
+    if (dir.isEmpty() || !info.isDir() || info.canonicalFilePath() != dir || info.ownerId() != ::getuid())
+        fail(QStringLiteral("The pane's proof folder is gone or has been replaced: ") + dir);
+    printLine(dir);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     QStringList args;
     for (int i = 1; i < argc; ++i) args << QString::fromLocal8Bit(argv[i]);
     if (args.isEmpty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help") usage();
     if (args[0] == "events") return runEvents(args.mid(1));
     if (args[0] == "status") return runStatus(args.mid(1));
+    if (args[0] == "proof-dir" && args.size() == 1) return runProofDir();
     if (args.size() >= 2 && args[0] == "wait" && args[1] == "event") return runWaitEvent(args.mid(2));
 
     QJsonObject request;

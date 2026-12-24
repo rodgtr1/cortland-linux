@@ -608,6 +608,15 @@ It always sends `"direction":"right"` and `"focus":true` unless overridden.
 {"ok":true,"result":{"pane":{"pane_id":"5e1c…","tab_id":"7d2e…","type":"terminal","cwd":"/home/u/proj.worktrees/feat-x","focused":false,"agent_status":"idle","process_id":48990}}}
 ```
 
+### 3.12b `pane_proof_dir` (Linux)
+
+No fields. Replies `{"ok":true,"result":{"path":<folder>}}` with the proof
+folder Cortland gave the pane the request's process runs in (§8.1), or the
+error `"This process's pane has no proof folder"`. Any `pane_id` is ignored.
+`cortland-ctl proof-dir` prints the path, and fails if the folder is gone or
+has been replaced by a link. The `codex` wrapper and shims let Codex write in
+`$CORTLAND_PROOF_DIR` only when it is that path.
+
 ### 3.12a `pane_sandbox_info` (Linux)
 
 | Field | Type | Required | Default | Meaning |

@@ -8387,6 +8387,16 @@ private slots:
         QVERIFY(asks(a.processId(), a, b.proofDir() + "/proof.json"));
         QVERIFY(asks(0, b, b.proofDir() + "/proof.json"));  // from no known pane
         QVERIFY(asks(a.processId(), a, dir.path() + "/proof.json"));
+        // The folder it says a process has is its own pane's too.
+        auto folder = [&](qint64 from) {
+            QJsonObject reply;
+            auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+            c->setPeerPid(from);
+            automation.handle(c, QJsonDocument(QJsonObject{{"action", "pane_proof_dir"}, {"pane_id", b.paneId()}}).toJson(QJsonDocument::Compact));
+            return reply.value("result").toObject().value("path").toString();
+        };
+        QCOMPARE(folder(a.processId()), a.proofDir());
+        QCOMPARE(folder(0), QString());
     }
 
     // A cache folder inside a checkout or worktree, also through a link, isn't
@@ -8480,6 +8490,11 @@ private slots:
         const QString bin = tmp.path() + "/bin", proof = tmp.path() + "/proof", mode = tmp.path() + "/mode";
         QVERIFY(QDir().mkpath(bin) && QDir().mkpath(proof));
         write(bin + "/codex", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n");
+        // Cortland's answer; daemon_tests has the real one.
+        const QString assigned = tmp.path() + "/assigned";
+        write(assigned, proof.toUtf8() + "\n");
+        write(bin + "/cortland-ctl", "#!/bin/sh\n[ \"$1\" = proof-dir ] && exec cat '" + assigned.toUtf8() + "'\n");
+        QFile::setPermissions(bin + "/cortland-ctl", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         QFile::setPermissions(bin + "/codex", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         auto restore = qScopeGuard([] {
             shellintegration::setRemoteManagedMode(false);
@@ -8508,6 +8523,8 @@ private slots:
             p.waitForFinished(5000);
             return QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
         };
+        const QString link = tmp.path() + "/link";
+        QVERIFY(QFile::link(proof, link));
         const QStringList profile{"sandbox_mode=\"read-only\"", "default_permissions=\"cortland-ask\"",
                                   "permissions.cortland-ask.filesystem={\":root\"=\"read\",\"" + proof + "\"=\"write\"}"};
         for (const QString& how : QStringList{QString()} + shims) {
@@ -8515,12 +8532,19 @@ private slots:
             QStringList got = run(how, proof, {"hi"});
             for (const QString& c : profile) QVERIFY2(got.contains(c), qPrintable(how + ": " + got.join(' ')));
             QVERIFY(got.contains("on-request") && !got.contains("--sandbox") && got.last() == "hi");
-            // No folder, or one that isn't there or can't be named: as before.
-            for (const QString& none : {QString(), tmp.path() + "/gone", proof + "\"=\"write\",\"/"}) {
-                got = run(how, none, {"hi"});
+            // No folder, one Cortland didn't give (another real one, or a link to
+            // the one it did), one that can't be named, or no answer: as before.
+            const QString odd = proof + "\"=\"write\",\"/";
+            for (const auto& [folder, answer] : {std::pair{QString(), proof}, {tmp.path(), proof}, {link, proof}, {odd, odd}, {proof, QString()}}) {
+                write(assigned, answer.toUtf8() + "\n");
+                got = run(how, folder, {"hi"});
                 QCOMPARE(got.value(got.indexOf("--sandbox") + 1), QString("read-only"));
-                QVERIFY(!got.join(' ').contains("permissions"));
+                QVERIFY2(!got.join(' ').contains("permissions"), qPrintable(how + ": " + folder));
+                write(mode, "auto\n");
+                QVERIFY2(!run(how, folder, {"hi"}).contains("--add-dir"), qPrintable(how + ": " + folder));
+                write(mode, "ask\n");
             }
+            write(assigned, proof.toUtf8() + "\n");
             for (const char* m : {"auto\n", "review\n"}) {
                 write(mode, m);
                 got = run(how, proof, {"hi"});

@@ -3198,6 +3198,13 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         return c->reply(ok());
     }
 
+    if (action == "pane_proof_dir") {
+        // The caller's own, by its process: a pane_id in the request counts for nothing.
+        const TerminalView* v = pane(callerPaneId);
+        if (!v || v->proofDir().isEmpty()) return c->reply(fail("This process's pane has no proof folder"));
+        return c->reply(ok({{"path", v->proofDir()}}));
+    }
+
     if (action == "pane_sandbox_info") {
         TerminalView* v = r.contains("pane_id") ? terminal() : restricted ? sandboxed : pane(m_currentPaneId);
         if (r.contains("pane_id") && !isUuid(paneId)) return invalid();

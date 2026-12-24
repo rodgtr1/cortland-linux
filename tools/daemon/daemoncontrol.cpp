@@ -1690,6 +1690,14 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         return;
     }
 
+    if (action == QLatin1String("pane_proof_dir")) {
+        // The caller's own, by its process: a pane_id in the request counts for nothing.
+        const QString dir = callerSession && !callerSession->exited ? callerSession->proofDir() : QString();
+        conn->reply(dir.isEmpty() ? ipcFail(QStringLiteral("This process's pane has no proof folder"))
+                                  : ipcOk({{QStringLiteral("path"), dir}}));
+        return;
+    }
+
     if (action == QLatin1String("pane_sandbox_info")) {
         if (r.contains(QStringLiteral("pane_id")) && !isUuid(paneId)) return invalid();
         const DaemonSession* s = r.contains(QStringLiteral("pane_id"))

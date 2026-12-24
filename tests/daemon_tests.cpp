@@ -22750,13 +22750,89 @@ private slots:
                      in.contains("$CORTLAND_PROOF_DIR"), in.constData());
         QVERIFY(QFileInfo::exists(rig.dir.filePath(QStringLiteral("repo/sub/proof.json"))));  // never by itself
         for (const char* from : {"%1 proof < ../proof.json", "cat sub/proof.json | %1 proof",
-                                 "cp sub/proof.json \"$CORTLAND_PROOF_DIR/p.json\" && %1 proof < \"$CORTLAND_PROOF_DIR/p.json\"",
-                                 "CORTLAND_PROOF_DIR=\"$PWD/sub\" %1 proof < sub/proof.json"}) {
+                                 "cp sub/proof.json \"$CORTLAND_PROOF_DIR/p.json\" && %1 proof < \"$CORTLAND_PROOF_DIR/p.json\""}) {
             const QByteArray out = tell(rig, "w1", QString::fromLatin1(from).arg(ctl));
             QVERIFY2(out.contains("Proof saved with task") && !out.contains("delete"), out.constData());
         }
+        // The variable naming the checkout doesn't make the file anything else.
+        const QByteArray said = tell(rig, "w1", QStringLiteral("CORTLAND_PROOF_DIR=\"$PWD/sub\" %1 proof < sub/proof.json").arg(ctl));
+        QVERIFY2(said.contains("Proof saved with task") && said.contains("$CORTLAND_PROOF_DIR") &&
+                     said.contains("delete " + rig.dir.filePath(QStringLiteral("repo/sub/proof.json")).toUtf8()), said.constData());
+        QCOMPARE(rig.read("repo/sub/proof.json"), json);
         const QByteArray usage = tell(rig, "w1", ctl + QStringLiteral(" proof x; %1 --help").arg(ctl));
         QVERIFY2(usage.count("$CORTLAND_PROOF_DIR") >= 2 && !usage.contains("proof.json"), usage.constData());
+    }
+
+    // Codex's wrapper and both shims, in a real pane with the real cortland-ctl:
+    // the folder cortlandd gave the pane is writable, and nothing the variable
+    // or the folder has been turned into.
+    void codexGetsOnlyTheAssignedProofFolder() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        const QString base = QFileInfo(rig.dir.path()).canonicalFilePath(), pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString own = base + "/proof/" + pane, repo = base + "/repo", bin = base + "/bin";
+        QVERIFY(QDir().mkpath(own) && QDir().mkpath(base + "/proof/other") && QDir().mkpath(bin));
+        QVERIFY(QFile::link(repo, base + "/to-repo") && QFile::link(own, base + "/to-own") && QFile::link(ctl, bin + "/cortland-ctl"));
+        rig.write("bin/codex", "#!/bin/sh\necho \"$*\"\n");
+        QFile::setPermissions(bin + "/codex", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        rig.write("i.bash", shellintegration::bashScript().toUtf8());
+        QStringList hows{"wrapper"};
+        {
+            auto restore = qScopeGuard([] {
+                shellintegration::setRemoteManagedMode(false);
+                shellintegration::setBaseDirectory({});
+            });
+            for (const bool remote : {false, true}) {
+                shellintegration::setRemoteManagedMode(remote);
+                shellintegration::setBaseDirectory(base + (remote ? "/remote" : "/local"));
+                shellintegration::install();
+                hows << shellintegration::shimDirectory() + "/codex";
+            }
+        }
+        rig.write("run.bash", R"SH(
+source "$1/i.bash"
+try() {  # name folder
+    for how in "${@:3}"; do for mode in ask auto; do
+        [ "$how" = wrapper ] && run=codex || run=$how
+        echo "$1 $mode: $(CORTLAND_APPROVAL_MODE_FILE= CORTLAND_APPROVAL_MODE=$mode CORTLAND_PROOF_DIR=$2 $run hi)"
+    done; done
+}
+d=$1 own=$CORTLAND_PROOF_DIR; shift
+{
+    try real "$own" "$@"
+    try checkout "$d/repo" "$@"
+    try linked "$d/to-repo" "$@"
+    try alias "$d/to-own" "$@"
+    try other "$d/proof/other" "$@"
+    mv "$own" "$own.was" && ln -s "$d/repo" "$own"
+    try replaced "$own" "$@"
+    rm "$own"
+    try gone "$own" "$@"
+} >"$d/codex.tmp" 2>&1
+mv "$d/codex.tmp" "$d/codex.out"
+exec sleep 120
+)SH");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        DaemonPty pty;
+        pty.setSpawnMetadata(QJsonObject{{"paneId", pane}, {"cwd", rig.repo}, {"proofDir", own}});
+        QVERIFY(pty.start("/bin/bash", QStringList{"--norc", base + "/run.bash", base} + hows, rig.repo,
+                          {"CORTLAND_SOCKET_PATH=" + rig.ctrl, "CORTLAND_PANE_ID=" + pane, "CORTLAND_PROOF_DIR=" + own,
+                           "TERM_PROGRAM=Cortland", "HOME=" + base, "PATH=" + bin + ":/usr/bin:/bin"}, 80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(base + "/codex.out"), 30000);
+        const QList<QByteArray> lines = rig.read("codex.out").trimmed().split('\n');
+        QCOMPARE(lines.size(), 7 * 3 * 2);
+        for (const QByteArray& line : lines) {
+            const bool ask = line.contains(" ask: ");
+            if (line.startsWith("real "))
+                QVERIFY2(ask ? line.contains("\"" + own.toUtf8() + "\"=\"write\"") && !line.contains("--sandbox")
+                             : line.contains("--add-dir " + own.toUtf8()), line.constData());
+            else
+                QVERIFY2(!line.contains("--add-dir") && !line.contains("permissions") &&
+                             line.contains(ask ? "--sandbox read-only" : "--sandbox workspace-write"), line.constData());
+        }
     }
 
     // cortlandd's desk: each pane's own proof folder is allowed without asking,
@@ -22833,11 +22909,13 @@ private slots:
         };
         DaemonPty pty;
         pty.setSpawnMetadata(QJsonObject{{"paneId", boxed}, {"cwd", rig.repo}, {"sandbox", true}, {"sandboxRoot", rig.repo}, {"proofDir", folder}});
-        QVERIFY(pty.start("/bin/bash", {"-c", hook(folder + "/proof.json", "mine") +
+        const QString ctl = NestRig::helper("cortland-ctl");
+        QVERIFY(pty.start("/bin/bash", {"-c", "'" + ctl + "' proof-dir >'" + rig.dir.filePath("boxed.dir") + "' 2>&1\n" + hook(folder + "/proof.json", "mine") +
                                              hook(folder + "/out/../proof.json", "up") + hook(own + "/proof.json", "theirs") + "exec sleep 120"},
                           rig.repo, {"CORTLAND_SOCKET_PATH=" + rig.ctrl, "CORTLAND_PANE_ID=" + boxed, "PATH=/usr/bin:/bin"}, 80, 24, 0, 0));
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(rig.dir.filePath("theirs.out")), 10000);
         QVERIFY2(rig.read("mine.out").contains("\"allow\""), rig.read("mine.out").constData());
+        QCOMPARE(rig.read("boxed.dir").trimmed(), folder.toUtf8());  // what Codex's shims ask
         QCOMPARE(rig.read("theirs.out"), QByteArray());  // refused
         QVERIFY(QFileInfo::exists(rig.dir.filePath("up.out")));
         QCOMPARE(rig.read("up.out"), QByteArray());  // leads outside both: refused

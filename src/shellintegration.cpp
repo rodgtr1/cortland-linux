@@ -49,11 +49,17 @@ claude() {
 }
 
 # The pane's proof folder, the one place outside the project Codex may write
-# without asking. Empty when there's none, or its path can't go in a TOML string.
+# without asking. The variable alone isn't trusted: Cortland says which folder
+# it gave the pane, and only while that's still a real folder, not a link.
+# Empty when they differ, there's no answer, or it can't go in a TOML string.
 __cortland_proof_dir() {
-    case "$CORTLAND_PROOF_DIR" in
+    local assigned
+    [[ -n "$CORTLAND_PROOF_DIR" ]] || return 0
+    assigned="$(command cortland-ctl proof-dir 2>/dev/null)" || return 0
+    [[ "$assigned" == "$CORTLAND_PROOF_DIR" ]] || return 0
+    case "$assigned" in
         *[\"\\[:cntrl:]]*) ;;
-        /*) [[ -d "$CORTLAND_PROOF_DIR" ]] && printf '%s' "$CORTLAND_PROOF_DIR" ;;
+        /*) printf '%s' "$assigned" ;;
     esac
 }
 
@@ -321,10 +327,18 @@ done
 // $proof.
 const char* kCodexProof = R"SH(
 proof=
-case "$CORTLAND_PROOF_DIR" in
-    *[\"\\[:cntrl:]]*) ;;
-    /*) [ -d "$CORTLAND_PROOF_DIR" ] && proof=$CORTLAND_PROOF_DIR ;;
-esac
+if [ -n "$CORTLAND_PROOF_DIR" ]; then
+    # A remote host's is beside this shim, which is off PATH by now.
+    ctl=cortland-ctl
+    [ -x "$shim_dir/cortland-ctl" ] && ctl=$shim_dir/cortland-ctl
+    assigned=$("$ctl" proof-dir 2>/dev/null) || assigned=
+    if [ "$assigned" = "$CORTLAND_PROOF_DIR" ]; then
+        case "$assigned" in
+            *[\"\\[:cntrl:]]*) ;;
+            /*) proof=$assigned ;;
+        esac
+    fi
+fi
 )SH";
 
 const char* kCodexShimRun = R"SH(
@@ -567,7 +581,7 @@ void install() {
     QDir().mkpath(shimDirectory());
     writeFile(shimDirectory() + "/claude", shim("claude", g_remoteManagedMode ? kClaudeRemoteShim : kClaudeShim), true);
     writeFile(shimDirectory() + "/codex", shim("codex", g_remoteManagedMode ? QByteArray(kCodexProof) + kCodexRemoteShim
-                                                               : QByteArray(kCodexProof) + kCodexShim + kCodexShimRun), true);
+                                                               : QByteArray(kCodexShim) + kCodexProof + kCodexShimRun), true);
     writeFile(shimDirectory() + "/agy", shim("agy", kAgyShim), true);
     if (g_remoteManagedMode && !g_remoteHelperDir.isEmpty()) {
         QDir().mkpath(agentsDirectory());
