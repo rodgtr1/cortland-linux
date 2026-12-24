@@ -481,6 +481,16 @@ void ProofCard::runAgain() {
                   });
 }
 
+void ProofCard::openFile(const QString& path) {
+    for (const QVariant& v : files()) {
+        const QVariantMap f = v.toMap();
+        if (f.value(QStringLiteral("path")).toString() != path || !f.value(QStringLiteral("exists")).toBool()) continue;
+        if (m_env.openUrl) m_env.openUrl(QUrl::fromLocalFile(path));
+        return;
+    }
+    emit changed();
+}
+
 void ProofCard::stopTryNow() {
     if (m_tryState.isEmpty() || m_tryPane.isEmpty()) return;
     const QJsonObject r{{"action", "task_proof_try"}, {"pane_id", m_tryPane}, {"stop", true}};

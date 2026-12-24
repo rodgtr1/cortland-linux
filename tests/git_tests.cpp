@@ -55,6 +55,7 @@
 #include "turncoordinator.h"
 #include "config.h"
 #include "verify.h"
+#include "outputfile.h"
 #include "proofsite.h"
 #include "proofcard.h"
 #include <QTcpServer>
@@ -7992,6 +7993,80 @@ max_auto_rounds = 3
         QVERIFY(!rig.model->isRunning(rig.repo.path));
         QVERIFY(!reply.isEmpty());
         QVERIFY(!reply.value("ok").toBool());
+    }
+
+    // A command's whole output goes to its file as it comes (OutputFile), while
+    // its Ran keeps the head and tail it always has. One that prints nothing
+    // has no file, and one stopped at the time limit has what it printed.
+    void proofCommandsKeepTheirWholeOutput() {
+        VerifyRig rig;
+        QTemporaryDir out;
+        QStringList files;
+        for (int i = 1; i <= 4; ++i) files << out.filePath(QStringLiteral("part-%1.txt").arg(i));
+        auto read = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("(none)");
+        };
+        QList<proof::Ran> got;
+        bool done = false;
+        rig.model->runProofCommands("p1", rig.repo.path,
+                                    {"seq 1 200000", "true", "echo oops >&2; sleep 30", "echo kept"}, 2,
+                                    [&](const QList<proof::Ran>& r) {
+                                        got = r;
+                                        done = true;
+                                    },
+                                    {}, {}, files.mid(0, 3));
+        // It's there while the command still runs.
+        QTRY_COMPARE_WITH_TIMEOUT(read(OutputFile::partial(files[2])), QByteArray("oops\n"), 5000);
+        QVERIFY(!done);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+        QByteArray all;
+        for (int i = 1; i <= 200000; ++i) all += QByteArray::number(i) + '\n';
+        QVERIFY(all.size() > 1024 * 1024);  // past what the runner keeps too
+        QVERIFY(read(OutputFile::partial(files[0])) == all);
+        QVERIFY(got[0].cut);
+        QVERIFY(got[0].output.toUtf8().size() <= proof::kMaxCommandOutput + 100);
+        QCOMPARE(got[2].state, QStringLiteral("timedOut"));
+        QVERIFY(!QFileInfo::exists(OutputFile::partial(files[1])));
+        QCOMPARE(got[3].output, QStringLiteral("kept"));  // no file named for it
+        QCOMPARE(QDir(out.path()).entryList(QDir::Files).size(), 2);
+        QCOMPARE(QFileInfo(OutputFile::partial(files[0])).permissions() & QFile::Permissions(0x0077), QFile::Permissions());
+    }
+
+    // The file's limit is marked in it, and it's never written through a link.
+    void outputFileMarksItsLimit() {
+        QTemporaryDir dir;
+        auto read = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("(none)");
+        };
+        const QString path = dir.filePath("a.txt");
+        {
+            OutputFile f(path, 10);
+            f.write("12345");
+            f.write("67890");
+            QCOMPARE(read(OutputFile::partial(path)), QByteArray("1234567890"));
+            f.write("over");
+            f.write("more");
+        }
+        QCOMPARE(read(OutputFile::partial(path)), "1234567890" + OutputFile::limitMark(10));
+        QVERIFY(OutputFile::limitMark(OutputFile::kLimit).contains("limited to 64 MB"));
+        // What was left at the name goes first, a link itself and not its target.
+        const QString target = dir.filePath("target");
+        QFile t(target);
+        QVERIFY(t.open(QIODevice::WriteOnly) && t.write("mine") == 4);
+        t.close();
+        QFile::remove(OutputFile::partial(path));
+        QVERIFY(QFile::link(target, OutputFile::partial(path)));
+        OutputFile f(path);
+        QVERIFY(QFile::link(target, OutputFile::partial(path)));  // put there after it looked
+        f.write("theirs");
+        QCOMPARE(read(target), QByteArray("mine"));
+        OutputFile none{QString()};
+        none.write("x");
+        OutputFile nowhere(dir.filePath("gone/a.txt"));
+        nowhere.write("x");
+        QVERIFY(!QFileInfo::exists(dir.filePath("gone")));
     }
 
     // A proof's commands (VerifyModel::runProofCommands) run as the checks

@@ -1821,6 +1821,25 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
 void DaemonServer::tidyProofDirs() {
     for (const DaemonSession* s : std::as_const(m_sessions)) proofdir::keep(s->proofDir());
     proofdir::pruneOld();
+    tidyProofFiles();
+}
+
+void DaemonServer::tidyProofFiles() {
+    QSet<QString> live;
+    auto keep = [&live](const QString& paneId, const QJsonObject& proof) {
+        const QString dir = prooffiles::directory(paneId, qint64(proof.value(QStringLiteral("atMs")).toInteger(0)));
+        if (!dir.isEmpty()) live.insert(dir);
+    };
+    for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) keep(it.key(), it.value());
+    for (const QJsonObject& e : std::as_const(m_keptProofs))
+        keep(e.value(QStringLiteral("paneId")).toString(), e.value(QStringLiteral("proof")).toObject());
+    // A worker's row goes with its pane; what's kept then is above.
+    for (const taskboard::Task& t : std::as_const(m_tasks))
+        for (const taskboard::Worker& w : t.workers)
+            if (findSessionByPaneId(w.paneId)) keep(w.paneId, w.proof);
+    // Ones the cortlandd before this one took are this one's now.
+    for (const QString& dir : std::as_const(live)) m_proofFiles.track(dir);
+    m_proofFiles.tidy(live);
 }
 
 void DaemonServer::pruneExitedSessions() {

@@ -371,15 +371,20 @@ void DaemonServer::pushKeptProofs() {
                     {QStringLiteral("kept"), keptproof::toJson(m_keptProofs)}});
 }
 
-QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
+QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p, const QJsonObject& request) {
     // Its commands run in the agent's own checkout, as its checks do.
     const DaemonSession* s = findSessionByPaneId(caller);
     const QString root = !s ? QString() : !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
     // Its last one stops running again; both would start the site at one url.
     initChecks();
     m_proofAgain->sent(caller, p, root);
+    const QString files = prooffiles::ensure(caller, p.at.toMSecsSinceEpoch());
+    m_proofFiles.track(files);
+    prooffiles::saveSent(files, request.value(QStringLiteral("sent")).toString(),
+                         request.value(QStringLiteral("proof")).toObject());
     const proof::Config config = root.isEmpty() ? proof::Config{} : verify::proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
+    const QStringList outputs = prooffiles::commandFiles(files, p);
     QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
     if (!p.site.isEmpty()) {
         // serve runs only once its verify.toml may, as the checks decide.
@@ -422,6 +427,7 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
         const QJsonObject run{{QStringLiteral("action"), QStringLiteral("proof_run")},
                               {QStringLiteral("pane_id"), caller},
                               {QStringLiteral("commands"), QJsonArray::fromStringList(commands)},
+                              {QStringLiteral("files"), QJsonArray::fromStringList(outputs)},
                               {QStringLiteral("timeout"), config.commandTimeout},
                               {QStringLiteral("atMs"), at}};
         const qsizetype n = commands.size();
@@ -450,14 +456,16 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
             },
             [this, guard = QPointer<DaemonServer>(this), caller, at](bool waiting) {
                 if (guard) proofWaiting(caller, at, waiting);
-            });
+            },
+            {}, outputs);
     }
     if (!shots.isEmpty()) {
         initChecks();
         m_verify->runProofShots(caller, root, shots, config,
                                 [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
                                     if (guard) proofRan(caller, at, results, true);
-                                });
+                                },
+                                {}, files.isEmpty() ? QString() : prooffiles::sitePath(files));
     }
     return result;
 }
@@ -471,6 +479,7 @@ void DaemonServer::proofRan(const QString& caller, qint64 atMs, const QList<proo
     proof::Proof p = proof::stored(*stored);
     if (shots) proof::applyShots(&p, results);
     else proof::applyRan(&p, results);
+    prooffiles::takeOutput(prooffiles::directory(caller, atMs), p, !shots, shots);
     *stored = proof::toJson(p);
     if (t) {
         logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"),
@@ -1223,7 +1232,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             conn->reply(ipcFail(proof::queueRefusalText()));
             return;
         }
-        conn->reply(ipcOk(takeProof(caller, std::move(p))));
+        conn->reply(ipcOk(takeProof(caller, std::move(p), r)));
         return;
     }
 

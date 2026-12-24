@@ -635,12 +635,15 @@ public:
     // aren't held up.
     using ProofDone = std::function<void(const QList<proof::Ran>& results)>;
     using ProofWaiting = std::function<void(bool waiting)>;
+    // `files`: where each command's whole output goes as it comes
+    // (OutputFile, prooffiles::commandFiles); without one, or for an empty
+    // path, only what a Ran has is kept.
     // `sender`, for a proof run again (proofagain.h): the pane as it was when
     // it sent the proof. Its sandbox is the one used, whether or not that
     // pane is still here, and `paneId` is only a name for the run.
     void runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
                           int timeoutSeconds, ProofDone done, ProofWaiting waiting = {},
-                          const std::optional<PaneInfo>& sender = {});
+                          const std::optional<PaneInfo>& sender = {}, const QStringList& files = {});
     // Stops a pane's proof commands and screenshots, going or waiting; their
     // `done` isn't called.
     void dropProof(const QString& paneId);
@@ -717,7 +720,8 @@ public:
     // says what the caller read; it may be out of date. `sender` as in
     // runProofCommands.
     void runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
-                       const proof::Config& config, ProofDone done, const std::optional<PaneInfo>& sender = {});
+                       const proof::Config& config, ProofDone done, const std::optional<PaneInfo>& sender = {},
+                       const QString& log = {});
     // Running, waiting its turn, or waiting for the verify.toml's answer.
     bool runningShots(const QString& paneId) const;
 

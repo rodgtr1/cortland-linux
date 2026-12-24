@@ -11,7 +11,8 @@ import QtQuick.Controls
 // failed, couldn't run), the agent's own words, what Cortland ran (a command
 // with its exit status and output; screenshots of the site, to flip
 // through, captioned) and each expected result it checked (the passed ones
-// folded when the command's output is right below). Then Merge it (not there
+// folded when the command's output is right below). Then the raw material:
+// links to the proof as sent and each part's whole output. Then Merge it (not there
 // when there's nothing to merge), Send it back with a note, and Try it (the site, started in the agent's
 // checkout, in the person's browser; it stops when the card closes). Escape
 // or ✕ closes it, and so does going to a tab or pane (Main.qml's
@@ -708,6 +709,65 @@ Rectangle {
                                     wrapMode: Text.WrapAnywhere
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // What it was made from, to read in full: a line per file.
+            Column {
+                objectName: "proofFiles"
+                visible: proofCard.files.length > 0
+                width: page.width
+                spacing: 4
+                Text {
+                    text: qsTr("The raw material").toLocaleUpperCase(Qt.locale())
+                    color: appTheme.overlay0
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                    bottomPadding: 2
+                }
+                Repeater {
+                    model: proofCard.files
+                    delegate: Item {
+                        id: fileRow
+                        required property var modelData
+                        objectName: "proofFile"
+                        width: page.width
+                        height: fileLabel.implicitHeight
+                        Text {
+                            id: fileLabel
+                            objectName: "proofFileLabel"
+                            width: Math.min(implicitWidth, parent.width * 0.5)
+                            text: fileRow.modelData.label
+                            textFormat: Text.PlainText
+                            color: fileRow.modelData.exists ? appTheme.accent : appTheme.subtext0
+                            font.pixelSize: 12
+                            font.underline: fileHover.hovered && fileRow.modelData.exists
+                            elide: Text.ElideRight
+                            HoverHandler {
+                                id: fileHover
+                                cursorShape: fileRow.modelData.exists ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            }
+                            TapHandler {
+                                enabled: fileRow.modelData.exists
+                                onTapped: proofCard.openFile(fileRow.modelData.path)
+                            }
+                            ToolTip.visible: fileHover.hovered
+                            ToolTip.delay: 500
+                            ToolTip.text: fileRow.modelData.label + "\n" + fileRow.modelData.path
+                        }
+                        Text {
+                            objectName: "proofFilePath"
+                            anchors.left: fileLabel.right
+                            anchors.leftMargin: 10
+                            anchors.right: parent.right
+                            anchors.baseline: fileLabel.baseline
+                            text: fileRow.modelData.exists ? fileRow.modelData.path : qsTr("not on disk")
+                            textFormat: Text.PlainText
+                            color: appTheme.overlay0
+                            font.pixelSize: 11
+                            elide: Text.ElideMiddle
                         }
                     }
                 }

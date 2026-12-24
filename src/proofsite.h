@@ -87,6 +87,8 @@ public:
     void stop();
     bool running() const { return m_process && m_process->state() != QProcess::NotRunning; }
     qint64 pgid() const { return m_pgid; }
+    // Each piece of what it prints as it comes, when set.
+    std::function<void(const QByteArray&)> printed;
     // The last lines it printed (stdout and stderr), for an error.
     QString outputTail(int lines = 12) const;
 
@@ -98,6 +100,7 @@ signals:
 
 private:
     void forget();
+    void take(const QByteArray& more);
     QPointer<QProcess> m_process;
     qint64 m_pgid = 0;
     QString m_record;  // its registry file
@@ -146,6 +149,7 @@ struct ServeOptions {
     QUrl url;
     int readyTimeoutSeconds = proof::kDefaultServeTimeout;
     QString registry = registryDirectory();
+    QString log{};  // everything it prints goes here too (OutputFile); empty: nowhere
 };
 
 // The site's server: started, then waited for until `url` answers. If

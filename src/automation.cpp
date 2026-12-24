@@ -131,6 +131,10 @@ Automation::Automation(QObject* parent) : QObject(parent), m_rates(telemetry::de
     tick->setInterval(5000);
     connect(tick, &QTimer::timeout, this, &Automation::agentRowsChanged);
     tick->start();
+    auto* files = new QTimer(this);
+    files->setInterval(60 * 60 * 1000);
+    connect(files, &QTimer::timeout, this, &Automation::tidyProofFiles);
+    files->start();
     // The inbox's model follows the rows once per burst of changes.
     m_inboxModel = new AgentInboxModel(this);
     connect(this, &Automation::agentRowsChanged, this, [this] {
@@ -723,14 +727,32 @@ void Automation::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
         });
 }
 
-QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
+void Automation::tidyProofFiles() {
+    QSet<QString> live;
+    auto keep = [&live](const QString& paneId, const QJsonObject& proof) {
+        const QString dir = prooffiles::directory(paneId, qint64(proof.value("atMs").toInteger(0)));
+        if (!dir.isEmpty()) live.insert(dir);
+    };
+    for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) keep(it.key(), it.value());
+    for (const QJsonObject& e : std::as_const(m_keptProofs)) keep(e.value("paneId").toString(), e.value("proof").toObject());
+    for (const taskboard::Task& t : std::as_const(m_tasks))
+        for (const taskboard::Worker& w : t.workers)
+            if (pane(w.paneId) || m_headless.contains(w.paneId)) keep(w.paneId, w.proof);
+    m_proofFiles.tidy(live);
+}
+
+QJsonObject Automation::takeProof(const QString& caller, proof::Proof p, const QJsonObject& request) {
     // Its commands run in the agent's own checkout, as its checks do.
     const TerminalView* v = pane(caller);
     const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
     // Its last one stops running again; both would start the site at one url.
     if (m_proofAgain) m_proofAgain->sent(caller, p, root);
+    const QString files = prooffiles::ensure(caller, p.at.toMSecsSinceEpoch());
+    m_proofFiles.track(files);
+    prooffiles::saveSent(files, request.value("sent").toString(), request.value("proof").toObject());
     const proof::Config config = proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
+    const QStringList outputs = prooffiles::commandFiles(files, p);
     QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
     // serve runs only once its verify.toml may, as the checks decide.
     if (!p.site.isEmpty() && m_siteRefusal)
@@ -773,14 +795,14 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
         auto waiting = [this, guard = QPointer<Automation>(this), caller, at](bool waiting) {
             if (guard) proofWaiting(caller, at, waiting);
         };
-        if (m_runProof) m_runProof(caller, root, commands, config.commandTimeout, done, waiting);
+        if (m_runProof) m_runProof(caller, root, commands, config.commandTimeout, done, waiting, outputs);
         else unable(commands.size(), done);
     }
     if (!shots.isEmpty()) {
         auto done = [this, guard = QPointer<Automation>(this), caller, at](const QList<proof::Ran>& results) {
             if (guard) proofRan(caller, at, results, true);
         };
-        if (m_runShots) m_runShots(caller, root, shots, config, done);
+        if (m_runShots) m_runShots(caller, root, shots, config, done, files.isEmpty() ? QString() : prooffiles::sitePath(files));
         else unable(shots.size(), done);
     }
     return result;
@@ -801,6 +823,7 @@ void Automation::setProofAgain(VerifyModel* verify) {
         return out;
     };
     env.store = [this](const QString& paneId, const proof::Proof& again) {
+        m_proofFiles.track(prooffiles::directory(paneId, again.at.toMSecsSinceEpoch()));
         keptproof::takeResults(&m_keptProofs, paneId, again);
         taskboard::Worker* w = nullptr;
         taskboard::Task* t = taskOfWorker(paneId, &w);
@@ -826,16 +849,18 @@ void Automation::proofRan(const QString& caller, qint64 atMs, const QList<proof:
     proof::Proof p = proof::stored(*stored);
     if (shots) proof::applyShots(&p, results);
     else proof::applyRan(&p, results);
+    prooffiles::takeOutput(prooffiles::directory(caller, atMs), p, !shots, shots);
     *stored = proof::toJson(p);
     if (t) logToTask(*t, "Cortland", taskboard::label(*w), "note", shots ? proof::shotLog(p) : proof::ranLog(p));
     emit agentRowsChanged();
 }
 
 void Automation::runPaneProof(const QString& paneId, const QStringList& commands, int timeoutSeconds,
-                              std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting) {
+                              std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting,
+                              const QStringList& files) {
     const TerminalView* v = pane(paneId);
     const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
-    if (m_runProof && !commands.isEmpty()) return m_runProof(paneId, root, commands, timeoutSeconds, done, waiting);
+    if (m_runProof && !commands.isEmpty()) return m_runProof(paneId, root, commands, timeoutSeconds, done, waiting, files);
     QList<proof::Ran> none;
     for (qsizetype i = 0; i < commands.size(); ++i) none << proof::Ran{.state = "error", .note = "Cortland can't run them here"};
     QTimer::singleShot(0, this, [done, none] { done(none); });
@@ -904,6 +929,8 @@ bool Automation::forwardedProofRun(int reqId, bool restricted, qint64 peerPid, c
     const qint64 atMs = qint64(req.value(QStringLiteral("atMs")).toInteger(0));
     QStringList commands;
     for (const QJsonValue& v : req.value(QStringLiteral("commands")).toArray()) commands << v.toString();
+    QStringList files;
+    for (const QJsonValue& v : req.value(QStringLiteral("files")).toArray()) files << v.toString();
     // A newer proof from the pane replaces the run, which then never answers.
     if (const auto it = m_proofForwards.constFind(paneId); it != m_proofForwards.cend())
         answer(it.value(), {{QStringLiteral("ok"), false},
@@ -928,7 +955,8 @@ bool Automation::forwardedProofRun(int reqId, bool restricted, qint64 peerPid, c
                      {QStringLiteral("paneId"), paneId},
                      {QStringLiteral("atMs"), atMs},
                      {QStringLiteral("waiting"), on}});
-        });
+        },
+        files);
     return true;
 }
 
@@ -2133,7 +2161,7 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         if (caller.isEmpty()) return c->reply(fail("proof works only from a pane Cortland runs"));
         if (const taskboard::Task* t = taskOfWorker(caller); t && taskboard::isQueueTask(*t))
             return c->reply(fail(proof::queueRefusalText()));
-        return c->reply(ok(takeProof(caller, std::move(p))));
+        return c->reply(ok(takeProof(caller, std::move(p), r)));
     }
 
     if (action == "task_note") {

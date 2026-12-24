@@ -5,6 +5,7 @@
 #include "headlessvt.h"
 #include "proof.h"
 #include "proofagain.h"
+#include "prooffiles.h"
 #include "panenames.h"
 #include "queue.h"
 #include "streamscanner.h"
@@ -260,6 +261,7 @@ public:
     QJsonObject checksForTest(const QString& paneId) const { return m_checks.value(paneId); }
     const queue::CheckGate& checkGateForTest() const { return m_gate; }
     QJsonObject riskForTest(const QString& sessionId) const;
+    void tidyProofFilesForTest() { tidyProofFiles(); }
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
     // Event subscribers whose connection is still open.
@@ -370,6 +372,9 @@ private:
     void pruneExitedSessions();
     // Marks this daemon's panes' proof folders as in use, then deletes old ones.
     void tidyProofDirs();
+    // The same for proofs' own files (prooffiles.h): those of the ones that
+    // can still be opened stay.
+    void tidyProofFiles();
     void scheduleExitedPrune();
     void updateIdleTimer();
     QString generateSessionId() const;
@@ -513,7 +518,7 @@ private:
     // A proof that arrived (task_proof): stored on the worker or the pane,
     // and its "command" parts started (VerifyModel::runProofCommands); the
     // reply's {stored, task, commands, skipped, maxCommands}.
-    QJsonObject takeProof(const QString& caller, proof::Proof p);
+    QJsonObject takeProof(const QString& caller, proof::Proof p, const QJsonObject& request);
     // Their results, onto the caller's proof if it's still the one sent at `atMs`.
     // `shots`: a screenshot parts' (applyShots), not commands'.
     void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots = false);
@@ -1404,6 +1409,7 @@ private:
     // Finished proof whose pane has closed, newest first, until the person
     // dismisses it (keptproof.h); windows get it as `kept_proofs`.
     QList<QJsonObject> m_keptProofs;
+    prooffiles::Keeper m_proofFiles;
     // One message on its way into a pane: typed only while its agent sits at
     // its prompt with an empty input box, then Enter, then confirmed by the
     // agent starting its turn (docs/protocol.md, "Agent mail").

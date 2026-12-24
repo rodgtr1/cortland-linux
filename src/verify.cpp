@@ -1,6 +1,7 @@
 #include "verify.h"
 #include "config.h"
 #include "gitservice.h"
+#include "outputfile.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -1380,6 +1381,7 @@ struct VerifyModel::ProofRun {
     QString root;
     Launch launch;
     QStringList commands;
+    QStringList files;  // where each one's whole output goes
     int timeoutSeconds = proof::kDefaultCommandTimeout;
     QList<proof::Ran> results;
     ProofDone done;
@@ -2538,7 +2540,7 @@ bool VerifyModel::stopBaseline(const QString& dirIn, const QString& why) {
 
 void VerifyModel::runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
                                    int timeoutSeconds, ProofDone done, ProofWaiting waiting,
-                                   const std::optional<PaneInfo>& sender) {
+                                   const std::optional<PaneInfo>& sender, const QStringList& files) {
     // A newer proof from the pane replaces what its last one ran.
     if (const std::shared_ptr<ProofRun> old = m_proofRuns.take(paneId)) proofRunEnded(old->root);
     auto unable = [&](const QString& why) {
@@ -2558,6 +2560,7 @@ void VerifyModel::runProofCommands(const QString& paneId, const QString& root, c
     run->root = QDir::cleanPath(root);
     run->launch = launch;
     run->commands = commands;
+    run->files = files;
     run->timeoutSeconds = std::max(1, timeoutSeconds);
     run->done = std::move(done);
     run->waiting = std::move(waiting);
@@ -2641,6 +2644,9 @@ void VerifyModel::startProofCommand(const QString& paneId) {
     }
     run->job = std::make_unique<Job>();
     run->job->headCap = proof::kMaxCommandOutput / 2;
+    run->job->printed = [file = std::make_shared<OutputFile>(run->files.value(index))](const QByteArray& more) {
+        file->write(more);
+    };
     ProofRun* raw = run.get();
     run->job->done = [this, paneId, raw](State s, int exitCode) {
         const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
@@ -2806,7 +2812,7 @@ bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const
 
 void VerifyModel::runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
                                 const proof::Config& callerConfig, ProofDone done,
-                                const std::optional<PaneInfo>& sender) {
+                                const std::optional<PaneInfo>& sender, const QString& log) {
     // A newer proof from the pane replaces what its last one was taking, or
     // waiting to take.
     const QString waitKey = QStringLiteral("shots:") + paneId;
@@ -2836,8 +2842,8 @@ void VerifyModel::runProofShots(const QString& paneId, const QString& root, cons
         QPointer<VerifyModel> self(this);
         whenChecked(
             waitKey, root,
-            [self, paneId, root, parts, callerConfig, done, sender] {
-                if (self) self->runProofShots(paneId, root, parts, callerConfig, done, sender);
+            [self, paneId, root, parts, callerConfig, done, sender, log] {
+                if (self) self->runProofShots(paneId, root, parts, callerConfig, done, sender, log);
             },
             [unable, done](const QString& why) { unable(done, why); });
         return;
@@ -2846,6 +2852,7 @@ void VerifyModel::runProofShots(const QString& paneId, const QString& root, cons
     auto run = std::make_shared<ShotRun>();
     QString why;
     if (!serveOptions(paneId, root, config, &run->options.serve, &why, sender)) return unable(done, why);
+    run->options.serve.log = log;
     run->paneId = paneId;
     run->options.browser = proofsite::findBrowser(run->options.serve.env);
     const QString shots = proof::shotsDirectory();

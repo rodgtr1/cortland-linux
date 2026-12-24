@@ -898,7 +898,8 @@ QJsonObject makeRequest(const QStringList& args) {
         proofHints() = proof::hints(p);
         QJsonObject body = proof::toJson(p);
         body.remove("atMs");
-        return {{"action", "task_proof"}, {"proof", body}};
+        // Its own text too, for the person to read as it was written.
+        return {{"action", "task_proof"}, {"proof", body}, {"sent", QString::fromUtf8(json)}};
     }
     if (cmd == "send") {
         if (args.size() < 3) throw CliError{"send requires a pane and a message"};

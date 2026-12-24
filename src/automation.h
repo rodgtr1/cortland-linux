@@ -14,6 +14,7 @@
 #include "agentinbox.h"
 #include "keptproof.h"
 #include "proofagain.h"
+#include "prooffiles.h"
 #include "panenames.h"
 #include "proof.h"
 #include "taskboard.h"
@@ -120,10 +121,11 @@ public:
     void setVerifyHandler(VerifyHandler handler) { m_verify = std::move(handler); }
     // A proof's commands (VerifyModel::runProofCommands); without one, they
     // can't run, and the parts say so. `waiting`: true while they wait for
-    // the checkout's checks, false as they start.
+    // the checkout's checks, false as they start. `files`: where each one's
+    // whole output goes (prooffiles.h).
     using ProofRunner = std::function<void(const QString& paneId, const QString& root, const QStringList& commands,
                                            int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
-                                           std::function<void(bool waiting)> waiting)>;
+                                           std::function<void(bool waiting)> waiting, const QStringList& files)>;
     void setProofRunner(ProofRunner runner) { m_runProof = std::move(runner); }
     // A queue item's checks on its pinned base (VerifyModel::runBaseline), and
     // stopping them; without, verify_baseline says they can't run here.
@@ -143,7 +145,7 @@ public:
     // them, they can't run, and the parts say so.
     using ShotRunner = std::function<void(const QString& paneId, const QString& root,
                                           const QList<QList<proof::Step>>& parts, const proof::Config& config,
-                                          std::function<void(const QList<proof::Ran>&)> done)>;
+                                          std::function<void(const QList<proof::Ran>&)> done, const QString& log)>;
     void setShotRunner(ShotRunner runner) { m_runShots = std::move(runner); }
     using SiteRunner = std::function<void(const QString& paneId, const QString& root, const proof::Config& config,
                                           bool stop, std::function<void(bool ok, const QString& url, const QString& error)> done)>;
@@ -470,7 +472,7 @@ private:
     std::function<QString(const QString& root)> m_siteRefusal;
     // Stores a proof that arrived, and starts its commands; the reply's
     // {commands, skipped, maxCommands}.
-    QJsonObject takeProof(const QString& caller, proof::Proof p);
+    QJsonObject takeProof(const QString& caller, proof::Proof p, const QJsonObject& request);
     // Their results, onto the caller's proof if it's still the one sent at `atMs`.
     // `shots`: they're a screenshot parts' (applyShots), not commands'.
     void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots = false);
@@ -482,7 +484,8 @@ public:
     // runner), where its checks run, in its checkout; the proof itself stays
     // with cortlandd. `done` gets one Ran per command.
     void runPaneProof(const QString& paneId, const QStringList& commands, int timeoutSeconds,
-                      std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting);
+                      std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting,
+                      const QStringList& files = {});
     // A request cortlandd forwarded to this window: a proof_run is run
     // (runPaneProof) only when cortlandd itself sent it (not restricted, no
     // peer pid); one passed on from a client is refused. A newer proof_run
@@ -551,6 +554,9 @@ private:
     // The last proof each pane that isn't a task's worker sent (proof::toJson).
     QHash<QString, QJsonObject> m_paneProofs;
     QList<QJsonObject> m_keptProofs;
+    prooffiles::Keeper m_proofFiles;  // of the proofs taken here
+    // Deletes the files of the ones that can't be opened any more.
+    void tidyProofFiles();
     std::function<bool()> m_daemonKeepsProofs;
     std::function<void(const QString&)> m_dismissKept;
     // What the inbox last knew of each pane showing proof, for keepLocally

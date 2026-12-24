@@ -1,5 +1,7 @@
 #include "proofagain.h"
 
+#include "prooffiles.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -118,6 +120,9 @@ void ProofAgain::run(const QString& paneId, const QString& root, const QJsonObje
         }
     auto run = std::make_shared<Run>();
     run->proof = p;
+    // Made again if it has gone: the card may still show the proof.
+    run->files = prooffiles::ensure(paneId, atMs);
+    prooffiles::discardOutput(run->files);
     run->left = int(!commands.isEmpty()) + int(!shots.isEmpty());
     run->done = std::move(done);
     m_runs.insert(paneId, run);
@@ -137,8 +142,11 @@ void ProofAgain::run(const QString& paneId, const QString& root, const QJsonObje
         };
     };
     if (!commands.isEmpty())
-        m_verify->runProofCommands(runName(paneId), root, commands, config.commandTimeout, finished(false), {}, pane);
-    if (!shots.isEmpty()) m_verify->runProofShots(runName(paneId), root, shots, config, finished(true), pane);
+        m_verify->runProofCommands(runName(paneId), root, commands, config.commandTimeout, finished(false), {}, pane,
+                                   prooffiles::commandFiles(run->files, p));
+    if (!shots.isEmpty())
+        m_verify->runProofShots(runName(paneId), root, shots, config, finished(true), pane,
+                                run->files.isEmpty() ? QString() : prooffiles::sitePath(run->files));
 }
 
 void ProofAgain::ran(const QString& paneId, const std::weak_ptr<Run>& weak, const QList<proof::Ran>& results, bool shots) {
@@ -148,6 +156,7 @@ void ProofAgain::ran(const QString& paneId, const std::weak_ptr<Run>& weak, cons
     else proof::applyRan(&run->proof, results);
     if (--run->left > 0) return;
     m_runs.remove(paneId);
+    prooffiles::takeOutput(run->files, run->proof, true, true);
     if (m_env.store) m_env.store(paneId, run->proof);
     run->done(true, run->proof, {});
 }
@@ -156,6 +165,7 @@ void ProofAgain::stop(const QString& paneId, const QString& why) {
     const std::shared_ptr<Run> run = m_runs.take(paneId);
     if (!run) return;
     m_verify->dropProof(runName(paneId));
+    prooffiles::discardOutput(run->files);
     run->done(false, {}, why);
 }
 

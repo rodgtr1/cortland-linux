@@ -140,6 +140,8 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString noSiteText READ noSiteText NOTIFY changed)
     Q_PROPERTY(QString noSiteHint READ noSiteHint NOTIFY changed)
     Q_PROPERTY(QVariantList parts READ parts NOTIFY changed)
+    // What the proof was made from (prooffiles.h): [{label, path, exists}].
+    Q_PROPERTY(QVariantList files READ files NOTIFY changed)
     Q_PROPERTY(int unproven READ unproven NOTIFY changed)
     // The request's checklist, when it had one (proofcard::askedList), and
     // where it came from: "request", "part", or "" (coverage unknown).
@@ -190,6 +192,8 @@ public:
         std::function<void(const QJsonObject& request)> requestNow;
         // Opens a URL in the person's browser.
         std::function<void(const QUrl& url)> openUrl;
+        // The proof's files (prooffiles::list), for a proof whose files are here.
+        std::function<QVariantList(const QString& paneId, const proof::Proof& proof)> files;
     };
 
     explicit ProofCard(QObject* parent = nullptr) : QObject(parent) {}
@@ -211,6 +215,7 @@ public:
     QString noSiteText() const;
     QString noSiteHint() const;
     QVariantList parts() const { return proofcard::checklist(m_proof); }
+    QVariantList files() const { return shown() && m_env.files ? m_env.files(sender(), m_proof) : QVariantList(); }
     int unproven() const { return proofcard::unproven(m_proof); }
     QVariantList asked() const { return proofcard::askedList(m_proof); }
     QString askedFrom() const { return m_proof.askedFrom; }
@@ -258,6 +263,9 @@ public:
     // Run again: asks whoever runs proofs (task_proof_again). It goes on when
     // the card closes; the row has the new results when it's next opened.
     Q_INVOKABLE void runAgain();
+    // Opens one of files(), in the program the person opens such files with.
+    // One that has gone since isn't opened, and stops being a link.
+    Q_INVOKABLE void openFile(const QString& path);
     // Cortland is quitting: stops the site without waiting for an answer.
     void stopTryNow();
 

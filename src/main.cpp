@@ -57,6 +57,7 @@
 #include "github.h"
 #include "verify.h"
 #include "proofcard.h"
+#include "prooffiles.h"
 #include "gitbranch.h"
 #include "riskcenter.h"
 #include "sandbox.h"
@@ -1056,14 +1057,14 @@ int main(int argc, char* argv[]) {
     // A proof's "command" parts run as the checks do (proof.h).
     automation.setProofRunner([&verifyModel](const QString& paneId, const QString& root, const QStringList& commands,
                                              int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
-                                             std::function<void(bool)> waiting) {
-        verifyModel.runProofCommands(paneId, root, commands, timeoutSeconds, std::move(done), std::move(waiting));
+                                             std::function<void(bool)> waiting, const QStringList& files) {
+        verifyModel.runProofCommands(paneId, root, commands, timeoutSeconds, std::move(done), std::move(waiting), {}, files);
     });
     // Its "screenshot" parts, and Try it's site (proofsite.h).
     automation.setShotRunner([&verifyModel](const QString& paneId, const QString& root,
                                             const QList<QList<proof::Step>>& parts, const proof::Config& config,
-                                            std::function<void(const QList<proof::Ran>&)> done) {
-        verifyModel.runProofShots(paneId, root, parts, config, std::move(done));
+                                            std::function<void(const QList<proof::Ran>&)> done, const QString& log) {
+        verifyModel.runProofShots(paneId, root, parts, config, std::move(done), {}, log);
     });
     automation.setSiteRunner([&verifyModel](const QString& paneId, const QString& root, const proof::Config& config,
                                             bool stop, std::function<void(bool, const QString&, const QString&)> done) {
@@ -1273,6 +1274,10 @@ int main(int argc, char* argv[]) {
         },
         [](const QJsonObject& request) { controlRequestNow(Automation::socketPath(), request); },
         [](const QUrl& url) { QDesktopServices::openUrl(url); },
+        // A remote window's proofs have their files on that host, not here.
+        [isRemote](const QString& paneId, const proof::Proof& p) {
+            return isRemote ? QVariantList() : prooffiles::list(paneId, p);
+        },
     });
     // Finished proof whose pane closed (keptproof.h): cortlandd keeps it for
     // every window; Dismiss goes to it.
