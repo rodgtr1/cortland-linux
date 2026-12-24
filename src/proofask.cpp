@@ -24,7 +24,7 @@ QString ownWords(const QString& prompt) {
         if (!open.hasMatch()) break;
         // An end with no start: a block's text may have run on past its end.
         if (!open.capturedView(1).isEmpty()) return {};
-        const QString close = QStringLiteral("</") + open.capturedView(2) + QLatin1Char('>');
+        const QString close = QStringLiteral("</") + open.captured(2) + QLatin1Char('>');
         const qsizetype end = prompt.indexOf(close, open.capturedEnd());
         if (end < 0) return {};
         // A line's end in its place, so the words around it don't join up.
