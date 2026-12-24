@@ -8329,8 +8329,9 @@ private slots:
         req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/bash", "CORTLAND_PROOF_DIR=/inherited"};
         req.extraEnv = {"CORTLAND_PROOF_DIR=/asked/for"};
         const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
-        auto tidy = qScopeGuard([&] { QDir().rmdir(r.proofDir); });
         QVERIFY(r.ok);
+        QVERIFY(!r.proofDir.isEmpty());
+        auto tidy = qScopeGuard([dir = r.proofDir] { QDir().rmdir(dir); });
         QCOMPARE(QFileInfo(r.proofDir).fileName(), req.paneId);
         QVERIFY(QFileInfo(r.proofDir).isDir());
         QVERIFY(r.mergedEnv.contains("CORTLAND_PROOF_DIR=" + r.proofDir));
@@ -8365,7 +8366,10 @@ private slots:
             req.command = "echo made > \"$CORTLAND_PROOF_DIR/f\"";
             const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
             QVERIFY2(r.ok, qPrintable(r.error));
-            auto tidy = qScopeGuard([&] { QDir(r.proofDir).removeRecursively(); });
+            // Before anything is deleted: QDir("") would be the working directory.
+            QVERIFY(!r.proofDir.isEmpty());
+            QCOMPARE(r.proofDir, QFileInfo(proofdir::baseDirectory()).canonicalFilePath() + '/' + req.paneId);
+            auto tidy = qScopeGuard([dir = r.proofDir] { QDir(dir).removeRecursively(); });
             QProcess p;
             QProcessEnvironment env;
             for (const QString& e : r.mergedEnv) env.insert(e.section('=', 0, 0), e.section('=', 1));
@@ -10707,9 +10711,35 @@ private slots:
             // The folder replaced by a link to the project covers nothing.
             QVERIFY2(asks("swapped", base + "/swapped/proof.json"), mode);
         }
+        // `..` after a link: on disk the first is the project's, and the second
+        // is once a tool collapses it in the text. Neither is let through, nor
+        // by "approve & remember"; a plain `..` in the folder is fine.
+        QVERIFY(QDir().mkpath(proj + "/subdir") && QDir().mkpath(own + "/sub"));
+        QVERIFY(QFile::link(proj + "/subdir", own + "/deeper"));
+        QVERIFY(QFile::link("../../proj/subdir", own + "/relative"));
+        QVERIFY(QFile::link(own + "/sub", proj + "/back"));
+        QCOMPARE(approval::canonical(own + "/deeper/../proof.json"), proj + "/proof.json");
+        QCOMPARE(approval::canonical(own + "/relative/../proof.json"), proj + "/proof.json");
+        QCOMPARE(approval::canonical(proj + "/back/../proof.json"), own + "/proof.json");
+        QCOMPARE(approval::canonical(own + "/gone/../../../../../../../../../../.."), QString("/"));
+        for (const char* mode : {"ask", "auto", "review", "bypass"}) {
+            approval::Policy p;
+            p.global = approval::globalFor(mode);
+            p.alwaysAsk = {"*.json"};
+            desk.setPolicy(p);
+            for (const QString& path : {own + "/deeper/../proof.json", own + "/relative/../proof.json", proj + "/back/../proof.json",
+                                        own + "/deeper/../notes.txt"})
+                QVERIFY2(asks("a", path), qPrintable(path));
+            QVERIFY(!asks("a", own + "/sub/../proof.json"));
+        }
         desk.setPolicy({});
+        QVERIFY(desk.request("a", own + "/notes.txt", "", "x", [](bool) {}, true) > 0);  // as show_diff marks one
+        const int plain = desk.request("a", proj + "/notes.txt", "", "x", [](bool) {});
+        QVERIFY(desk.resolve(plain, true, "session"));
+        QCOMPARE(desk.count(), 1);
+        QVERIFY(!asks("b", other + "/notes.txt"));
         QVERIFY(!asks("a", own + "/notes.txt"));
-        QVERIFY(asks("a", own + "x/notes.txt"));
+        QVERIFY(asks("b", other + "x/notes.txt"));
     }
 
     void approvalSandboxAutoApprove() {
@@ -11010,6 +11040,7 @@ private slots:
         // So is the pane's proof folder, at the same path; another pane's isn't there.
         const QString proofs = base + "/cortland/proof";
         o.proofDir = proofdir::ensure("own", proofs);
+        QCOMPARE(o.proofDir, proofs + "/own");  // never empty: it's deleted below
         const QString others = proofdir::ensure("other", proofs);
         QCOMPARE(run("echo p > " + o.proofDir + "/f"), 0);
         QVERIFY(QFileInfo::exists(o.proofDir + "/f"));

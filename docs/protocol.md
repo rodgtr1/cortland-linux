@@ -399,8 +399,10 @@ Behavior:
 1. If `old == ""` and `new == ""`: **open the file** in the editor and reply
    `{"ok":true}` straight away. There is no `accepted` key. This is
    `cortland-ctl open-diff <file>`.
-2. Otherwise run the approval policy ([app policy]; order is the pane's own
-   proof folder (**[linux]**, `CORTLAND_PROOF_DIR` in §8.1: always allowed, as
+2. Otherwise run the approval policy ([app policy]; order is a path
+   whose `..` follows a link, so that it leads to one place on disk and another
+   with `..` collapsed in the text (**[linux]**: always asks, as `always_ask`
+   does) > the pane's own proof folder (**[linux]**, `CORTLAND_PROOF_DIR` in §8.1: always allowed, as
    Cortland assigned it, never as the request says) > `always_ask` > session "remember" grants > a sandboxed pane's workspace
    (**[linux]**, `[sandbox] auto_approve`) > worktree auto-approve >
    `auto_allow` globs > the approval mode). The mode is the last step:

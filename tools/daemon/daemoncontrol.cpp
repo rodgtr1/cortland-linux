@@ -1469,11 +1469,12 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     if (restricted && action == QLatin1String("show_diff")) {
         const DaemonSession* target = isUuid(paneId) ? findSessionByPaneId(paneId) : nullptr;
-        const QString path = approval::canonical(req.value(QStringLiteral("path")).toString());
         if (!callerSession || !target || !mayDrive(conn, target, callerSession)) return refuse();
         // Besides its workspace, only the pane's own proof folder.
-        const bool ownProof = target == callerSession && approval::inProofDir(path, callerSession->proofDir());
-        if (!ownProof && !approval::isWithin(path, callerSession->sandboxRoot())) return refuse();
+        for (const QString& path : approval::readings(req.value(QStringLiteral("path")).toString())) {
+            const bool ownProof = target == callerSession && approval::inProofDir(path, callerSession->proofDir());
+            if (!ownProof && !approval::isWithin(path, callerSession->sandboxRoot())) return refuse();
+        }
     }
 
     // --- Direct daemon-handled actions (work with or without a window) ---
@@ -1799,7 +1800,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QPointer<IpcConnection> cptr(conn);
         const int id = m_approvalDesk->request(scope, path, oldText, newText, [cptr](bool accepted) {
             if (cptr && !cptr->closed()) cptr->reply({{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), accepted}});
-        });
+        }, approval::isAmbiguous(raw));
         if (id > 0 && cptr) {
             connect(conn, &IpcConnection::hungUp, this, [this, id] {
                 if (m_approvalDesk) m_approvalDesk->withdraw(id);

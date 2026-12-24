@@ -22801,13 +22801,27 @@ private slots:
         const int fd = sendIpcNoReply(rig.ctrl, {{"action", "show_diff"}, {"pane_id", rig.pane}, {"path", rig.repo + "/proof.json"},
                                                  {"proof_dir", rig.repo}, {"proofDir", rig.repo}, {"old", ""}, {"new", "{}"}});
         QVERIFY(fd >= 0);
-        QTRY_COMPARE_WITH_TIMEOUT(sendIpcSync(rig.ctrl, {{"action", "approval_list"}}).value("result")["approvals"].toArray().size(), 1, 5000);
+        auto waiting = [&] { return sendIpcSync(rig.ctrl, {{"action", "approval_list"}}).value("result")["approvals"].toArray(); };
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
         ::close(fd);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
+        // Through a link and back up: the project's file on disk.
+        QVERIFY(QDir().mkpath(rig.repo + "/subdir"));
+        QVERIFY(QFile::link(rig.repo + "/subdir", own + "/out"));
+        const int up = sendIpcNoReply(rig.ctrl, {{"action", "show_diff"}, {"pane_id", rig.pane}, {"path", own + "/out/../proof.json"},
+                                                 {"old", ""}, {"new", "{}"}});
+        QVERIFY(up >= 0);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
+        QCOMPARE(waiting().first()["path"].toString(), rig.repo + "/proof.json");
+        ::close(up);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
 
         // From a sandboxed pane: its own folder, not another pane's.
         const QString boxed = QUuid::createUuid().toString(QUuid::WithoutBraces);
         const QString folder = rig.dir.filePath(QStringLiteral("proof/") + boxed);
         QVERIFY(QDir().mkpath(folder));
+        QVERIFY(QDir().mkpath(rig.dir.filePath("elsewhere/sub")));
+        QVERIFY(QFile::link(rig.dir.filePath("elsewhere/sub"), folder + "/out"));
         auto hook = [&](const QString& path, const char* out) {
             rig.write(QString::fromLatin1(out) + ".in", QJsonDocument(QJsonObject{{"tool_name", "Write"},
                           {"tool_input", QJsonObject{{"file_path", path}, {"content", "{}"}}}}).toJson(QJsonDocument::Compact));
@@ -22815,11 +22829,15 @@ private slots:
         };
         DaemonPty pty;
         pty.setSpawnMetadata(QJsonObject{{"paneId", boxed}, {"cwd", rig.repo}, {"sandbox", true}, {"sandboxRoot", rig.repo}, {"proofDir", folder}});
-        QVERIFY(pty.start("/bin/bash", {"-c", hook(folder + "/proof.json", "mine") + hook(own + "/proof.json", "theirs") + "exec sleep 120"},
+        QVERIFY(pty.start("/bin/bash", {"-c", hook(folder + "/proof.json", "mine") +
+                                             hook(folder + "/out/../proof.json", "up") + hook(own + "/proof.json", "theirs") + "exec sleep 120"},
                           rig.repo, {"CORTLAND_SOCKET_PATH=" + rig.ctrl, "CORTLAND_PANE_ID=" + boxed, "PATH=/usr/bin:/bin"}, 80, 24, 0, 0));
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(rig.dir.filePath("theirs.out")), 10000);
         QVERIFY2(rig.read("mine.out").contains("\"allow\""), rig.read("mine.out").constData());
         QCOMPARE(rig.read("theirs.out"), QByteArray());  // refused
+        QVERIFY(QFileInfo::exists(rig.dir.filePath("up.out")));
+        QCOMPARE(rig.read("up.out"), QByteArray());  // leads outside both: refused
+        QCOMPARE(waiting().size(), 0);
     }
 
     // An agent working in its own pane (not a task's worker, nor the

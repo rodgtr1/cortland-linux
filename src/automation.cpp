@@ -2663,10 +2663,10 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (action == "show_diff") {
             if (!isUuid(paneId) || !pane(paneId) || !mayDrive(c, pane(paneId))) return refuse();
             const QString root = sandboxed ? sandboxed->sandboxRoot() : QString();
-            const QString path = approval::canonical(r.value("path").toString());
             // Besides its workspace, only the pane's own proof folder.
-            const bool ownProof = sandboxed && pane(paneId) == sandboxed && approval::inProofDir(path, sandboxed->proofDir());
-            if (!ownProof && (root.isEmpty() || !(path == root || path.startsWith(root + '/')))) return refuse();
+            const bool own = sandboxed && pane(paneId) == sandboxed;
+            for (const QString& path : approval::readings(r.value("path").toString()))
+                if (!(own && approval::inProofDir(path, sandboxed->proofDir())) && !approval::isWithin(path, root)) return refuse();
         }
         if (action == "focus_attention" || action == "approval_list" || action == "approval_resolve") return refuse();
         if (action == "worktree_remove" || action == "worktree_prune")
@@ -3128,7 +3128,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         QPointer<IpcConnection> conn(c);
         const int id = m_desk->request(scope, path, oldText, newText, [conn](bool accepted) {
             if (conn) conn->reply({{"ok", true}, {"accepted", accepted}});
-        });
+        }, approval::isAmbiguous(raw));
         if (id > 0 && conn) {
             // Parked: answer when a person decides, or drop the entry if the
             // hook process dies first.

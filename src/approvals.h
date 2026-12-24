@@ -36,8 +36,14 @@ enum class GlobResult { Match, NoMatch, Invalid };
 // matches on a `/` boundary anywhere in it (`.env`, `Sources/**`).
 GlobResult globMatch(const QString& pattern, const QString& canonicalPath, bool caseInsensitive);
 // ~ expanded, symlinks resolved (one to a file that isn't there yet too),
-// . and .. collapsed.
+// then . and .. collapsed, as on disk: `link/..` is the parent of where the
+// link leads.
 QString canonical(const QString& path);
+// Where a write to `path` can land: canonical(path), and when it differs, where
+// it leads with .. collapsed in the text first, as some agents' file tools do.
+QStringList readings(const QString& path);
+// Those two differ, so what would be written can't be told: always asks.
+bool isAmbiguous(const QString& path);
 bool isWithin(const QString& path, const QString& root);
 // An auto_allow pattern that would match every path is ignored, so a typo
 // can never become a blanket approval.
@@ -80,7 +86,7 @@ enum class Decision { Ask, Allow };
 // as Cortland assigned it. The folder isn't resolved again: replaced by a link,
 // it covers nothing, as what's written through it resolves to somewhere else.
 bool inProofDir(const QString& path, const QString& proofDir);
-// Highest precedence first: the pane's own proof folder (always allowed, so
+// Highest precedence first: an ambiguous path (always asks), the pane's own proof folder (always allowed, so
 // always_ask doesn't apply there), always_ask, remembered allowances, a sandboxed
 // pane's workspace (when enabled), the pane's worktree (when enabled),
 // auto_allow, then the global mode, which in auto and review allows only what
@@ -144,9 +150,11 @@ public:
 
     // Decides now (allowed silently) or parks the request; `completion` runs
     // exactly once with the decision, unless the request is withdrawn.
-    // Returns the parked entry's id, or 0 when decided immediately.
+    // Returns the parked entry's id, or 0 when decided immediately. `mustAsk`
+    // parks it as an always_ask path is, whatever the policy says: for a path
+    // that was ambiguous (approval::isAmbiguous) as the agent gave it.
     int request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
-                Completion completion);
+                Completion completion, bool mustAsk = false);
     // The client went away: drop the entry without answering it.
     void withdraw(int id);
     // Resolves every parked request as Cortland closes: normal paths are
