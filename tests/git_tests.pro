@@ -41,6 +41,7 @@ HEADERS += \
     ../src/proof.h \
     ../src/proofask.h \
     ../src/proofsite.h \
+    ../src/outputfile.h \
     ../src/proofcard.h \
     ../src/verify.h \
     ../src/sandbox.h \
@@ -77,6 +78,7 @@ SOURCES += \
     ../src/proof.cpp \
     ../src/proofask.cpp \
     ../src/proofsite.cpp \
+    ../src/outputfile.cpp \
     ../src/proofcard.cpp \
     ../src/verify.cpp \
     ../src/sandbox.cpp \

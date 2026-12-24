@@ -8,6 +8,7 @@
 #include "config.h"
 #include "panelaunch.h"
 #include "panenames.h"
+#include "proofdir.h"
 #include "ptyprocess.h"
 #include "riskalarm.h"
 #include "turncoordinator.h"
@@ -420,6 +421,8 @@ bool DaemonSession::sandboxAllowNetwork() const {
 
 QString DaemonSession::sandboxRoot() const { return meta.value(QStringLiteral("sandboxRoot")).toString(); }
 
+QString DaemonSession::proofDir() const { return meta.value(QStringLiteral("proofDir")).toString(); }
+
 bool DaemonSession::sandboxGitConfigProtected() const {
     return meta.value(QStringLiteral("sandboxGitConfigProtected")).toBool(false);
 }
@@ -442,6 +445,7 @@ QJsonObject DaemonSession::agentStateJson() const {
     if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
     if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
     if (!logPath.isEmpty()) obj[QStringLiteral("logPath")] = logPath;
+    if (!proofAgent.isEmpty()) obj[QStringLiteral("proofAgent")] = proofAgent;
     if (!telemetry.isEmpty()) obj[QStringLiteral("telemetry")] = QJsonObject::fromVariantMap(telemetry);
     return obj;
 }
@@ -464,6 +468,7 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
     if (obj.contains(QStringLiteral("tabTitle")))
         meta[QStringLiteral("tabTitle")] = obj.value(QStringLiteral("tabTitle")).toString();
     if (obj.contains(QStringLiteral("logPath"))) logPath = obj.value(QStringLiteral("logPath")).toString();
+    proofAgent = obj.value(QStringLiteral("proofAgent")).toString();
     if (obj.value(QStringLiteral("telemetry")).isObject())
         telemetry = obj.value(QStringLiteral("telemetry")).toObject().toVariantMap();
 }
@@ -497,6 +502,14 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
     });
     m_exitedPruneTimer.setSingleShot(true);
     connect(&m_exitedPruneTimer, &QTimer::timeout, this, &DaemonServer::pruneExitedSessions);
+    // First a minute in: a takeover has its panes by then, so none of theirs
+    // is taken for an old one.
+    m_proofDirTimer.setInterval(60 * 1000);
+    connect(&m_proofDirTimer, &QTimer::timeout, this, [this] {
+        m_proofDirTimer.setInterval(60 * 60 * 1000);
+        tidyProofDirs();
+    });
+    m_proofDirTimer.start();
     m_fsPool.setMaxThreadCount(4);
     initStateSubsystem();
 }
@@ -898,6 +911,7 @@ void DaemonServer::close() {
     flushDirtyTasks();
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    m_proofDirTimer.stop();
     if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland stopped before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd shutting down"));
     failAllWaiters(QStringLiteral("cortlandd shutting down"));
@@ -1163,6 +1177,7 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
         scopedToSelf = launch.scopedToSelf;
         replaceEnv = true;
         meta[QStringLiteral("cwd")] = cwd;
+        meta[QStringLiteral("proofDir")] = launch.proofDir;  // this host's, whatever the client sent
         if (!req.argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(req.argv);
         const bool isSandboxed = req.sandboxed.value_or(false);
         meta[QStringLiteral("sandbox")] = isSandboxed;
@@ -1675,6 +1690,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     // so the new daemon can immediately bind them upon receiving HandoffAck.
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    m_proofDirTimer.stop();
     // Killed here; the new daemon starts them again (HandoffState.checks).
     if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland restarted before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd upgrading"));
@@ -1802,6 +1818,30 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     pruneExitedSessions();
     scheduleExitedPrune();
     updateIdleTimer();
+}
+
+void DaemonServer::tidyProofDirs() {
+    for (const DaemonSession* s : std::as_const(m_sessions)) proofdir::keep(s->proofDir());
+    proofdir::pruneOld();
+    tidyProofFiles();
+}
+
+void DaemonServer::tidyProofFiles() {
+    QSet<QString> live;
+    auto keep = [&live](const QString& paneId, const QJsonObject& proof) {
+        const QString dir = prooffiles::directory(paneId, qint64(proof.value(QStringLiteral("atMs")).toInteger(0)));
+        if (!dir.isEmpty()) live.insert(dir);
+    };
+    for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) keep(it.key(), it.value());
+    for (const QJsonObject& e : std::as_const(m_keptProofs))
+        keep(e.value(QStringLiteral("paneId")).toString(), e.value(QStringLiteral("proof")).toObject());
+    // A worker's row goes with its pane; what's kept then is above.
+    for (const taskboard::Task& t : std::as_const(m_tasks))
+        for (const taskboard::Worker& w : t.workers)
+            if (findSessionByPaneId(w.paneId)) keep(w.paneId, w.proof);
+    // Ones the cortlandd before this one took are this one's now.
+    for (const QString& dir : std::as_const(live)) m_proofFiles.track(dir);
+    m_proofFiles.tidy(live);
 }
 
 void DaemonServer::pruneExitedSessions() {

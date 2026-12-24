@@ -344,6 +344,12 @@ cortland-ctl proof <<'JSON'
 JSON
 ```
 
+An agent that needs a file for it (the JSON, a script) puts it in
+`$CORTLAND_PROOF_DIR`, its pane's own scratch folder outside your repositories.
+Writes there never ask, whatever the approval mode or `always_ask` says, and a
+folder unused for a week is deleted. One agent is an exception in part: Codex
+still asks before running `cortland-ctl` itself.
+
 `kind` is `test`, `command`, `note` or `screenshot`; `"proof": ""` marks a part
 it couldn't prove, and `"want": "card"` asks for the full card.
 
@@ -545,6 +551,12 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   unchecked ones are always shown in full. A part with no proof says **No proof**, in red.
   When interface files changed, no screenshots were taken and the project has
   no `[proof] serve` and `url`, a note says so and how to set them.
+- **The raw material**: links that open the proof as the agent sent it, each
+  command's whole output (the card shows its first and last 8 KB) and what the
+  site printed for screenshots. The files are in
+  `~/.local/state/cortland/proofs`, never in your repository, and only you can
+  read them. They go once the proof can't be opened any more. A window on a
+  remote host doesn't list them.
 - **Merge it**, by the path that already finishes that agent's work: a linked
   worktree opens the Changes panel's Merge dialog for its branch (and a task's
   worker is accepted once the merge lands); a task's worker in the main
@@ -560,12 +572,19 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   close the card meanwhile, the results are there when you open it again.
 - **Send it back**, with your note. It's typed into the agent's pane the way
   review comments and failed checks are, with the parts that aren't verified
-  (and why) and what you asked for that no part shows listed under it.
+  (and why) and what you asked for that no part shows listed under it. Mark
+  parts **Fine** or **Not fine** first, each with a note if you like, and the
+  message says which are which, by the number on the card, before your general
+  note; parts you don't mark aren't mentioned as either. A part marked not fine
+  is enough to send without a general note. What you haven't sent is kept if you
+  close the card (**Cancel** discards it), but marks go when the agent sends
+  another proof, since they were about the old one's parts.
 
 Once the agent starts its next turn the card says its proof is out of date, and
 only **Run again** still works. It also works for a proof kept after its pane
 closed, as long as the checkout is still there. For a task's worker, Send it back also tells its task: the
-worker is working again and its proof is set aside, so neither the card nor its
+worker is working again, what you said about each part is in its task for the lead
+to read, and its proof is set aside, so neither the card nor its
 lead takes the old results for the fixed work.
 
 ### Proof for the lead

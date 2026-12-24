@@ -50,6 +50,9 @@ struct Options {
     // expanded and paths that don't exist are skipped.
     QStringList extraReadWrite;
     QStringList extraReadOnly;
+    // The pane's own proof folder (proofdir.h), mounted read-write at the same
+    // path; the other panes' stay out of reach.
+    QString proofDir;
     // Environment variables to remove inside (envToUnset). Names only, so no
     // value ever appears on bwrap's command line.
     QStringList unsetEnv;

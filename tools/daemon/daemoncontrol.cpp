@@ -177,6 +177,10 @@ void DaemonServer::initStateSubsystem() {
         }
         return {};
     });
+    m_approvalDesk->setProofDirResolver([this](const QString& paneId) -> QString {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s && !s->exited ? s->proofDir() : QString();
+    });
     m_approvalDesk->setProjectResolver([this](const QString& paneId) -> approval::Project {
         const DaemonSession* s = findSessionByPaneId(paneId);
         if (!s || s->exited) return {};
@@ -1465,10 +1469,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     if (restricted && action == QLatin1String("show_diff")) {
         const DaemonSession* target = isUuid(paneId) ? findSessionByPaneId(paneId) : nullptr;
-        const QString path = approval::canonical(req.value(QStringLiteral("path")).toString());
-        if (!callerSession || !target || !mayDrive(conn, target, callerSession) ||
-            callerSession->sandboxRoot().isEmpty() || !approval::isWithin(path, callerSession->sandboxRoot())) {
-            return refuse();
+        if (!callerSession || !target || !mayDrive(conn, target, callerSession)) return refuse();
+        // Besides its workspace, only the pane's own proof folder.
+        for (const QString& path : approval::readings(req.value(QStringLiteral("path")).toString())) {
+            const bool ownProof = target == callerSession && approval::inProofDir(path, callerSession->proofDir());
+            if (!ownProof && !approval::isWithin(path, callerSession->sandboxRoot())) return refuse();
         }
     }
 
@@ -1685,6 +1690,14 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         return;
     }
 
+    if (action == QLatin1String("pane_proof_dir")) {
+        // The caller's own, by its process: a pane_id in the request counts for nothing.
+        const QString dir = callerSession && !callerSession->exited ? callerSession->proofDir() : QString();
+        conn->reply(dir.isEmpty() ? ipcFail(QStringLiteral("This process's pane has no proof folder"))
+                                  : ipcOk({{QStringLiteral("path"), dir}}));
+        return;
+    }
+
     if (action == QLatin1String("pane_sandbox_info")) {
         if (r.contains(QStringLiteral("pane_id")) && !isUuid(paneId)) return invalid();
         const DaemonSession* s = r.contains(QStringLiteral("pane_id"))
@@ -1795,7 +1808,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QPointer<IpcConnection> cptr(conn);
         const int id = m_approvalDesk->request(scope, path, oldText, newText, [cptr](bool accepted) {
             if (cptr && !cptr->closed()) cptr->reply({{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), accepted}});
-        });
+        }, approval::isAmbiguous(raw), callerPaneId);
         if (id > 0 && cptr) {
             connect(conn, &IpcConnection::hungUp, this, [this, id] {
                 if (m_approvalDesk) m_approvalDesk->withdraw(id);

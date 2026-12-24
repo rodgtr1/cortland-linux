@@ -36,8 +36,14 @@ enum class GlobResult { Match, NoMatch, Invalid };
 // matches on a `/` boundary anywhere in it (`.env`, `Sources/**`).
 GlobResult globMatch(const QString& pattern, const QString& canonicalPath, bool caseInsensitive);
 // ~ expanded, symlinks resolved (one to a file that isn't there yet too),
-// . and .. collapsed.
+// then . and .. collapsed, as on disk: `link/..` is the parent of where the
+// link leads.
 QString canonical(const QString& path);
+// Where a write to `path` can land: canonical(path), and when it differs, where
+// it leads with .. collapsed in the text first, as some agents' file tools do.
+QStringList readings(const QString& path);
+// Those two differ, so what would be written can't be told: always asks.
+bool isAmbiguous(const QString& path);
 bool isWithin(const QString& path, const QString& root);
 // An auto_allow pattern that would match every path is ignored, so a typo
 // can never become a blanket approval.
@@ -76,12 +82,18 @@ struct Policy {
 };
 
 enum class Decision { Ask, Allow };
-// Highest precedence first: always_ask, remembered allowances, a sandboxed
+// Whether canonical `path` is inside a pane's proof folder (proofdir.h), given
+// as Cortland assigned it. The folder isn't resolved again: replaced by a link,
+// it covers nothing, as what's written through it resolves to somewhere else.
+bool inProofDir(const QString& path, const QString& proofDir);
+// Highest precedence first: an ambiguous path (always asks), the pane's own proof folder (always allowed, so
+// always_ask doesn't apply there), always_ask, remembered allowances, a sandboxed
 // pane's workspace (when enabled), the pane's worktree (when enabled),
 // auto_allow, then the global mode, which in auto and review allows only what
 // is inside `project`. `sandboxRoot` is empty for a pane that isn't sandboxed.
 Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot = {}, const QString& sandboxRoot = {}, const Project& project = {});
+                const QString& worktreeRoot = {}, const QString& sandboxRoot = {}, const Project& project = {},
+                const QString& proofDir = {});
 bool isAlwaysAsk(const QString& path, const Policy& policy);
 
 } // namespace approval
@@ -126,6 +138,11 @@ public:
         m_sandboxRoot = std::move(resolver);
     }
 
+    // The proof folder Cortland assigned to a pane; empty when it has none.
+    void setProofDirResolver(std::function<QString(const QString& paneId)> resolver) {
+        m_proofDir = std::move(resolver);
+    }
+
     // What auto and review modes cover for a pane.
     void setProjectResolver(std::function<approval::Project(const QString& paneId)> resolver) {
         m_project = std::move(resolver);
@@ -133,9 +150,14 @@ public:
 
     // Decides now (allowed silently) or parks the request; `completion` runs
     // exactly once with the decision, unless the request is withdrawn.
-    // Returns the parked entry's id, or 0 when decided immediately.
+    // Returns the parked entry's id, or 0 when decided immediately. `mustAsk`
+    // parks it as an always_ask path is, whatever the policy says: for a path
+    // that was ambiguous (approval::isAmbiguous) as the agent gave it.
+    // `paneId` is what the request says; `callerPane` is the pane its process
+    // really runs in (empty when unknown). Only the caller's proof folder
+    // counts, so naming another pane doesn't open that pane's.
     int request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
-                Completion completion);
+                Completion completion, bool mustAsk = false, const QString& callerPane = {});
     // The client went away: drop the entry without answering it.
     void withdraw(int id);
     // Resolves every parked request as Cortland closes: normal paths are
@@ -180,10 +202,11 @@ private:
         QString oldText;
         QString newText;
         bool alwaysAsk;
+        QString callerPane;
         Completion completion;
         QDateTime requestedAt = QDateTime::currentDateTimeUtc();
     };
-    approval::Decision decideFor(const QString& paneId, const QString& path) const;
+    approval::Decision decideFor(const QString& paneId, const QString& path, const QString& callerPane) const;
     void finish(int index, bool accepted);
 
     approval::Policy m_policy;
@@ -195,6 +218,7 @@ private:
     QList<Entry> m_entries;
     std::function<QString(const QString&)> m_worktreeRoot;
     std::function<QString(const QString&)> m_sandboxRoot;
+    std::function<QString(const QString&)> m_proofDir;
     std::function<approval::Project(const QString&)> m_project;
     int m_nextId = 1;
     int m_context = 3;

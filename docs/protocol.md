@@ -399,8 +399,12 @@ Behavior:
 1. If `old == ""` and `new == ""`: **open the file** in the editor and reply
    `{"ok":true}` straight away. There is no `accepted` key. This is
    `cortland-ctl open-diff <file>`.
-2. Otherwise run the approval policy ([app policy]; order is
-   `always_ask` > session "remember" grants > a sandboxed pane's workspace
+2. Otherwise run the approval policy ([app policy]; order is a path
+   whose `..` follows a link, so that it leads to one place on disk and another
+   with `..` collapsed in the text (**[linux]**: always asks, as `always_ask`
+   does) > the proof folder of the pane the
+   request really comes from, whatever `pane_id` says (**[linux]**, `CORTLAND_PROOF_DIR` in §8.1: always allowed, as
+   Cortland assigned it, never as the request says) > `always_ask` > session "remember" grants > a sandboxed pane's workspace
    (**[linux]**, `[sandbox] auto_approve`) > worktree auto-approve >
    `auto_allow` globs > the approval mode). The mode is the last step:
    - `ask` asks. `bypass` allows any path.
@@ -603,6 +607,15 @@ It always sends `"direction":"right"` and `"focus":true` unless overridden.
 {"action":"pane_split","pane_id":"0b6f3c1e-…","direction":"right","focus":false,"worktree":"feat/x","command":["claude","-p","review tests"]}
 {"ok":true,"result":{"pane":{"pane_id":"5e1c…","tab_id":"7d2e…","type":"terminal","cwd":"/home/u/proj.worktrees/feat-x","focused":false,"agent_status":"idle","process_id":48990}}}
 ```
+
+### 3.12b `pane_proof_dir` (Linux)
+
+No fields. Replies `{"ok":true,"result":{"path":<folder>}}` with the proof
+folder Cortland gave the pane the request's process runs in (§8.1), or the
+error `"This process's pane has no proof folder"`. Any `pane_id` is ignored.
+`cortland-ctl proof-dir` prints the path, and fails if the folder is gone or
+has been replaced by a link. The `codex` wrapper and shims let Codex write in
+`$CORTLAND_PROOF_DIR` only when it is that path.
 
 ### 3.12a `pane_sandbox_info` (Linux)
 
@@ -1614,6 +1627,7 @@ terminal library's default environment:
 | `CORTLAND_APPROVAL_MODE` | Always `ask`. This is the fail-closed fallback. | Shell wrappers and shims |
 | `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`, or the legacy `claude-auto`, which means `review`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
 | `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, and `agy` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
+| `CORTLAND_PROOF_DIR` | **[linux]** The pane's proof folder, `$XDG_RUNTIME_DIR/cortland/proof/<pane id>` (else under the cache folder, or on a managed remote host `~/.local/share/cortland/remote/shell/proof/`; `/tmp/cortland-proof-<uid>/` if that's inside a repository), mode `0700`, made before the pane starts and mounted at the same path in a sandboxed pane. Empty if it can't be made. `cortlandd` deletes one unused for a week. | Agents building proof; the `codex` wrapper and shims |
 | `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
 
 Inherited from the terminal library's defaults (**[mac]**, from SwiftTerm's
@@ -1656,6 +1670,12 @@ Variables the shell integration and shims set themselves (not the app):
   flags or reviewer override of its own: insert the mode's flags, such as
   `--sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user`,
   and set `CORTLAND_ACTIVE_APPROVAL_REVIEWER`.
+- **[linux]** With `CORTLAND_PROOF_DIR` set, the `codex` wrapper and shims also
+  let Codex's own sandbox write there: `--add-dir <folder>` in `auto` and
+  `review`. In `ask`, whose read-only sandbox takes no extra folders,
+  `--sandbox read-only` becomes `-c sandbox_mode="read-only"` with a permission
+  profile, `cortland-ask`: `:root` read, the folder write. A Codex that doesn't
+  know profiles stays read-only.
 - Pi has no built-in tool-approval mode (`--approve`/`--no-approve` only govern
   project-local `.pi/` trust at startup, not tool calls), so Cortland does not
   wrap `pi` with approval flags. Its `edit`/`write` calls still take the edit
@@ -2093,9 +2113,9 @@ any pane that isn't some task's worker (the person).
 | `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
 | `task_ask` / `task_report` | `text` | From a worker: logs it, sets the worker's status to `waiting on lead` / `reported`, and gives it to the lead once (§13.2): in the lead's live `wait_children`, as a `question` / `report` event with the whole `text`, or else typed into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`. Replies `{task, delivered}`; `delivered` is true when a wait took it. A report also looks at the files the worker changed (see "Proof"). |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". From the task's lead, its own workers, or a caller that is no task's worker (the person); another task's worker gets `"Only the task's lead, its workers, or you can add notes to it"`. |
-| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, expect?, steps?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself, and `expect` (only with `run`) what its exit code and output must show (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does and checks in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, a part's `result`, and `asked`/`askedFrom` at the top (Cortland sets those) are ignored. Bad input fails with what's wrong. From a queue task's worker or reviewer it fails (see "Proof" below). From any other task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
+| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, expect?, steps?}], want?}`, `sent?` (the text `cortland-ctl proof` read, as the agent wrote it, for the person to open: "The raw material" below) | `cortland-ctl proof` (JSON on stdin; from a file in a repository, the reply also says to delete it and use `$CORTLAND_PROOF_DIR`). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself, and `expect` (only with `run`) what its exit code and output must show (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does and checks in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, a part's `result`, and `asked`/`askedFrom` at the top (Cortland sets those) are ignored. Bad input fails with what's wrong. From a queue task's worker or reviewer it fails (see "Proof" below). From any other task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running, proof?, proof_asked?}]}`. `proof` is the worker's current proof, judged as the proof card judges it (`proof::results`, see "Proof for the lead" below); `proof_asked` is true once Cortland asked it for proof. Neither is ever there for a queue task. |
-| `task_send_back` | `pane_id` (the worker), `text` (the note) | The proof card's Send it back, after it pasted the note to the worker: from the lead or the person (not a queue task's worker, not another task's worker). Logs it as `sent back`, sets a worker that `reported`, was `waiting on lead` or `accepted` back to `working`, and sets its proof aside (below). Replies like `task_status`. |
+| `task_send_back` | `pane_id` (the worker), `text` (the feedback: the parts marked not fine with their notes, those marked fine, then the general note; just the note when no part is marked) | The proof card's Send it back, after it pasted the feedback to the worker: from the lead or the person (not a queue task's worker, not another task's worker). Logs it as `sent back`, sets a worker that `reported`, was `waiting on lead` or `accepted` back to `working`, and sets its proof aside (below). Replies like `task_status`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
 | `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). A worker alone in its tab closes with its tab. |
 | `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane (one alone in its tab with its tab). Worktrees stay. |
@@ -2304,7 +2324,8 @@ checks" on the card) until they finish, passed, failed or stopped, and checks
 that start while a run is going wait for it. Other checkouts aren't held up.
 So that both are in one process, cortlandd has a pane a local window shows
 (whose checks that window runs) run its commands in that window: a
-ForwardRequest `{action: "proof_run", pane_id, commands, timeout, atMs}`,
+ForwardRequest `{action: "proof_run", pane_id, commands, files, timeout, atMs}` (`files`:
+where each command's whole output goes, "The raw material" below),
 sent only to a window that attached with `proofRuns: true`. The window says
 `{kind: "proof_waiting", paneId, atMs, waiting}` as a WindowUpdate when they
 start waiting and when they start, and answers with `{results: [result…]}`.
@@ -2388,6 +2409,33 @@ after 14 days). The stored proof gets `site` (the `[proof] url`, when `serve`
 and `url` are set), for Try it. The task log gets "Took the proof's
 screenshots:" with a `<mark> asked → result (judgment)` line each.
 
+**The raw material.** What a proof was made from is kept as files in
+`$XDG_STATE_HOME/cortland/proofs/<pane id>-<atMs>/` (`~/.local/state` when
+unset; `proofs/` in Cortland's own folder on a managed remote host;
+`/tmp/cortland-proofs-<uid>/` if that would be in a repository), folders 0700
+and files 0600:
+
+- `proof.json`: `sent`, byte for byte, up to 1 MB. Without it (an older
+  `cortland-ctl`), or when it doesn't read as the same proof as `proof`,
+  `proof` as it arrived.
+- `part-<n>.txt` (from 1): all a command part printed, written as it comes. At
+  64 MB it stops, and its last line says so. The card, `output` and `expect`
+  still go by the capped output. None for a command that printed nothing or
+  didn't run.
+- `site.txt`: what `serve` printed for the screenshot parts, likewise.
+
+The path is worked out from the pane and `atMs` by whoever needs it
+(`prooffiles::directory`): it's never stored with the proof, nor read from the
+agent. The card lists them below the parts with their paths
+(`prooffiles::list`), as links that open the file; one that has gone is shown
+as not on disk. A remote window has no list, since the files are on that host.
+Run again writes beside the old output (`.new`) and takes its place once
+everything has run; a run that's stopped leaves the old. The files stay while
+the proof can be opened: from an open pane, its task or a kept proof. Hourly,
+whoever took the proof (cortlandd, or a window with none) deletes those that
+can't be, an hour or more after they last could; ones no Cortland still
+running knows of go after 14 days.
+
 `task_proof_try` (`pane_id`, `stop?`; not from a sandboxed pane) is the proof
 card's **Try it**: it starts that pane's site the same way (refused the same way until allowed) and replies `{url}`
 once it answers (or fails with why); with `stop` it stops it and replies
@@ -2439,16 +2487,23 @@ reported (not a queue task's worker or reviewer), with the proof it sent, or
 with none when Cortland called for a card anyway; or the proof a pane that
 isn't a worker sent for its last turn. An entry has `id`
 (`<paneId>@<closedAtMs>`), `paneId`, `closedAtMs`, `root`, `branch?`,
-`name?`, and for a worker `task`, `taskTitle`, `worker`, `role`, `report?`,
+`name?`, `agent?` (which one ran there, by its command, as "claude"; known
+when it sends the proof, as it may exit before its pane closes), `tab?` (its
+tab's title), and for a worker `task`, `taskTitle`, `worker`, `role`, `report?`,
 `changed`, `requestAsks`, `asked`, `askedFrom?`; and `proof`. The newest 20
 are kept, newest first, through a takeover (a proof command still running
 then shows as not run), until the person dismisses one: `task_proof_dismiss`
 (`id`; only from outside an agent's pane) replies `{dismissed}`. Windows get
 the whole list as the `kept_proofs` state event (`kept`) and in the snapshot
-(`keptProofs`). The Agents panel lists each below the agents, "Closed · proof
-kept": a click opens its proof card, where Send it back and Try it are off,
+(`keptProofs`). In the Agents panel a worker's is a line on its lead's row,
+"impl · Move the button" (role and task title), newest first, for as long as
+cortlandd has the task and the lead is listed; it changes nothing else about
+that row. Any other has a row of its own below the agents, "Closed · proof
+kept", with the task's title, or for a plain pane its agent and tab ("Claude ·
+tab Fix feeds"); an entry saved before those were recorded shows neither. A
+click opens its proof card, where Send it back and Try it are off,
 Run again works while its checkout is there (and updates the entry), and Merge
-it only merges a worktree's branch; Dismiss (or Delete) removes it.
+it only merges a worktree's branch; Dismiss (or Delete on the selected line or row) removes that one.
 A plain pane's changed files aren't known once it has closed, so its entry
 is a line unless the agent asked for a card. Without cortlandd, the window
 keeps its own panes' the same way, for as long as it runs.

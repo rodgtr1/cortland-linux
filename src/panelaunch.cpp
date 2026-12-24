@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "droppaths.h"
+#include "proofdir.h"
 #include "ptyprocess.h"
 #include "sandbox.h"
 #include "shellintegration.h"
@@ -130,6 +131,9 @@ Result prepare(const Spec& spec) {
         << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + stateBase + QStringLiteral("/approval-mode")
         << QStringLiteral("CORTLAND_SHIM_DIR=") + shellintegration::shimDirectory();
     if (!spec.paneId.isEmpty()) env << QStringLiteral("CORTLAND_PANE_ID=") + spec.paneId;
+    // Set even when there's none: one inherited would be another pane's.
+    out.proofDir = proofdir::ensure(spec.paneId);
+    env << QStringLiteral("CORTLAND_PROOF_DIR=") + out.proofDir;
 
     if (spec.argv.isEmpty() && spec.command.isEmpty() && spec.shellIntegration) {
         shellintegration::prepare(program, args, env);
@@ -168,6 +172,7 @@ Result prepare(const Spec& spec) {
         }
         opts.allowNetwork = out.sandboxAllowNetwork;
         opts.extraReadWrite = spec.sandboxExtraRw + (profile ? profile->extraReadWrite : QStringList{});
+        opts.proofDir = out.proofDir;
         droppaths::ensurePrivateDirectory(droppaths::pasteDirectory());
         opts.extraReadOnly = spec.sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
                              QStringList{droppaths::pasteDirectory()};

@@ -48,8 +48,26 @@ claude() {
     esac
 }
 
+# The pane's proof folder, the one place outside the project Codex may write
+# without asking. The variable alone isn't trusted: Cortland says which folder
+# it gave the pane, and only while that's still a real folder, not a link.
+# Empty when they differ, there's no answer, or it can't go in a TOML string.
+__cortland_proof_dir() {
+    local assigned
+    [[ -n "$CORTLAND_PROOF_DIR" ]] || return 0
+    assigned="$(command cortland-ctl proof-dir 2>/dev/null)" || return 0
+    [[ "$assigned" == "$CORTLAND_PROOF_DIR" ]] || return 0
+    case "$assigned" in
+        *[\"\\[:cntrl:]]*) ;;
+        /*) printf '%s' "$assigned" ;;
+    esac
+}
+
+# In ask mode Codex's sandbox is read-only and takes no extra folders, so the
+# proof folder comes from a permission profile: everything read-only but that.
+# A Codex without profiles goes by sandbox_mode: read-only, as before.
 codex() {
-    local arg prev mode
+    local arg prev mode proof
     prev=""
     for arg in "$@"; do
         case "$arg" in
@@ -65,6 +83,15 @@ codex() {
         prev="$arg"
     done
     mode="$(__cortland_approval_mode)"
+    proof="$(__cortland_proof_dir)"
+    if [[ -n "$proof" ]]; then
+        case "$mode" in
+            auto|review) set -- --add-dir "$proof" "$@" ;;
+            bypass) ;;
+            *) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex -c 'sandbox_mode="read-only"' -c 'default_permissions="cortland-ask"' -c "permissions.cortland-ask.filesystem={\":root\"=\"read\",\"$proof\"=\"write\"}" --ask-for-approval on-request -c approvals_reviewer=user "$@"
+                return ;;
+        esac
+    fi
     # CORTLAND_ACTIVE_APPROVAL_REVIEWER names whoever answers this session's
     # approval requests, for the status hooks Codex spawns: the auto-reviewer
     # answers without the human typing, so its PermissionRequest is not a cue to
@@ -294,6 +321,37 @@ for arg in "$@"; do
     esac
     prev="$arg"
 done
+)SH";
+
+// The same proof folder rules as the codex() wrapper's (kWrappers). Sets
+// $proof.
+const char* kCodexProof = R"SH(
+proof=
+if [ -n "$CORTLAND_PROOF_DIR" ]; then
+    # A remote host's is beside this shim, which is off PATH by now.
+    ctl=cortland-ctl
+    [ -x "$shim_dir/cortland-ctl" ] && ctl=$shim_dir/cortland-ctl
+    assigned=$("$ctl" proof-dir 2>/dev/null) || assigned=
+    if [ "$assigned" = "$CORTLAND_PROOF_DIR" ]; then
+        case "$assigned" in
+            *[\"\\[:cntrl:]]*) ;;
+            /*) proof=$assigned ;;
+        esac
+    fi
+fi
+)SH";
+
+const char* kCodexShimRun = R"SH(
+if [ -n "$proof" ]; then
+    case "$mode" in
+        auto|review) set -- --add-dir "$proof" "$@" ;;
+        bypass) ;;
+        *) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
+            exec codex -c 'sandbox_mode="read-only"' -c 'default_permissions="cortland-ask"' \
+                -c "permissions.cortland-ask.filesystem={\":root\"=\"read\",\"$proof\"=\"write\"}" \
+                --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+    esac
+fi
 
 case "$mode" in
     auto) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
@@ -390,6 +448,9 @@ fi
 
 if [ "$has_approval" -eq 0 ]; then
     case "$mode" in
+        auto|review) [ -z "$proof" ] || set -- --add-dir "$proof" "$@" ;;
+    esac
+    case "$mode" in
         auto) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
             set -- --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
         review) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review
@@ -397,7 +458,13 @@ if [ "$has_approval" -eq 0 ]; then
         bypass) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
             set -- --sandbox danger-full-access --ask-for-approval never "$@" ;;
         *) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
-            set -- --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+            set -- --ask-for-approval on-request -c approvals_reviewer=user "$@"
+            if [ -n "$proof" ]; then
+                set -- -c 'sandbox_mode="read-only"' -c 'default_permissions="cortland-ask"' \
+                    -c "permissions.cortland-ask.filesystem={\":root\"=\"read\",\"$proof\"=\"write\"}" "$@"
+            else
+                set -- --sandbox read-only "$@"
+            fi ;;
     esac
 fi
 
@@ -417,7 +484,7 @@ bool writeFile(const QString& path, const QString& contents, bool executable = f
     return true;
 }
 
-QString shim(const char* name, const char* body) {
+QString shim(const char* name, const QByteArray& body) {
     return QStringLiteral("#!/bin/sh\n# Cortland worker shim (%1): written and refreshed by Cortland at launch.\n"
                           "# Worker panes prepend this directory to PATH so `%1` picks up the pane's\n"
                           "# approval mode even when a wrapper (e.g. `sh -c 'exec %1 ...'`) hides it\n"
@@ -513,7 +580,8 @@ void install() {
     writeFile(dir + "/zsh/.zshenv", zshEnvScript(dir));
     QDir().mkpath(shimDirectory());
     writeFile(shimDirectory() + "/claude", shim("claude", g_remoteManagedMode ? kClaudeRemoteShim : kClaudeShim), true);
-    writeFile(shimDirectory() + "/codex", shim("codex", g_remoteManagedMode ? kCodexRemoteShim : kCodexShim), true);
+    writeFile(shimDirectory() + "/codex", shim("codex", g_remoteManagedMode ? QByteArray(kCodexProof) + kCodexRemoteShim
+                                                               : QByteArray(kCodexShim) + kCodexProof + kCodexShimRun), true);
     writeFile(shimDirectory() + "/agy", shim("agy", kAgyShim), true);
     if (g_remoteManagedMode && !g_remoteHelperDir.isEmpty()) {
         QDir().mkpath(agentsDirectory());

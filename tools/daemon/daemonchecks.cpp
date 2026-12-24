@@ -106,6 +106,7 @@ void DaemonServer::initProofAgain() {
         return s && s->createdAtMs > 0 && s->createdAtMs <= atMs;
     };
     env.store = [this](const QString& paneId, const proof::Proof& again) {
+        m_proofFiles.track(prooffiles::directory(paneId, again.at.toMSecsSinceEpoch()));
         if (keptproof::takeResults(&m_keptProofs, paneId, again)) pushKeptProofs();
         taskboard::Worker* w = nullptr;
         taskboard::Task* t = taskOfWorker(paneId, &w);

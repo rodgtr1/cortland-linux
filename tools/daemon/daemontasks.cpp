@@ -356,6 +356,9 @@ void DaemonServer::keepProofOf(const DaemonSession* s) {
     pane.name = s->name();
     pane.root = !s->repoRoot().isEmpty() ? s->repoRoot() : s->meta.value(QStringLiteral("cwd")).toString();
     pane.branch = s->meta.value(QStringLiteral("worktreeBranch")).toString();
+    pane.agent = !s->proofAgent.isEmpty() ? s->proofAgent : keptproof::agentName(s->logPath, {}, s->launchArgv());
+    pane.tab = m_tabTitles.value(s->tabId());
+    if (pane.tab.isEmpty() && !s->tabId().isEmpty()) pane.tab = s->tabTitle();
     pane.closedAtMs = QDateTime::currentMSecsSinceEpoch();
     QJsonObject entry;
     taskboard::Worker* w = nullptr;
@@ -371,15 +374,22 @@ void DaemonServer::pushKeptProofs() {
                     {QStringLiteral("kept"), keptproof::toJson(m_keptProofs)}});
 }
 
-QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
+QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p, const QJsonObject& request) {
     // Its commands run in the agent's own checkout, as its checks do.
-    const DaemonSession* s = findSessionByPaneId(caller);
+    DaemonSession* s = findSessionByPaneId(caller);
     const QString root = !s ? QString() : !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
+    if (s)
+        s->proofAgent = keptproof::agentName(s->logPath, s->pty ? s->pty->foregroundProcessName() : QString(), s->launchArgv());
     // Its last one stops running again; both would start the site at one url.
     initChecks();
     m_proofAgain->sent(caller, p, root);
+    const QString files = prooffiles::ensure(caller, p.at.toMSecsSinceEpoch());
+    m_proofFiles.track(files);
+    prooffiles::saveSent(files, request.value(QStringLiteral("sent")).toString(),
+                         request.value(QStringLiteral("proof")).toObject());
     const proof::Config config = root.isEmpty() ? proof::Config{} : verify::proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
+    const QStringList outputs = prooffiles::commandFiles(files, p);
     QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
     if (!p.site.isEmpty()) {
         // serve runs only once its verify.toml may, as the checks decide.
@@ -422,6 +432,7 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
         const QJsonObject run{{QStringLiteral("action"), QStringLiteral("proof_run")},
                               {QStringLiteral("pane_id"), caller},
                               {QStringLiteral("commands"), QJsonArray::fromStringList(commands)},
+                              {QStringLiteral("files"), QJsonArray::fromStringList(outputs)},
                               {QStringLiteral("timeout"), config.commandTimeout},
                               {QStringLiteral("atMs"), at}};
         const qsizetype n = commands.size();
@@ -450,14 +461,16 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
             },
             [this, guard = QPointer<DaemonServer>(this), caller, at](bool waiting) {
                 if (guard) proofWaiting(caller, at, waiting);
-            });
+            },
+            {}, outputs);
     }
     if (!shots.isEmpty()) {
         initChecks();
         m_verify->runProofShots(caller, root, shots, config,
                                 [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
                                     if (guard) proofRan(caller, at, results, true);
-                                });
+                                },
+                                {}, files.isEmpty() ? QString() : prooffiles::sitePath(files));
     }
     return result;
 }
@@ -471,6 +484,7 @@ void DaemonServer::proofRan(const QString& caller, qint64 atMs, const QList<proo
     proof::Proof p = proof::stored(*stored);
     if (shots) proof::applyShots(&p, results);
     else proof::applyRan(&p, results);
+    prooffiles::takeOutput(prooffiles::directory(caller, atMs), p, !shots, shots);
     *stored = proof::toJson(p);
     if (t) {
         logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"),
@@ -1223,7 +1237,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             conn->reply(ipcFail(proof::queueRefusalText()));
             return;
         }
-        conn->reply(ipcOk(takeProof(caller, std::move(p))));
+        conn->reply(ipcOk(takeProof(caller, std::move(p), r)));
         return;
     }
 
@@ -1662,6 +1676,7 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
     if (!launch.workingDirectory.isEmpty()) meta[QStringLiteral("cwd")] = launch.workingDirectory;
     if (!name.isEmpty()) meta[QStringLiteral("name")] = name;
     if (!argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+    if (!launch.proofDir.isEmpty()) meta[QStringLiteral("proofDir")] = launch.proofDir;
     meta[QStringLiteral("sandbox")] = sandboxed;
     if (sandboxed) {
         meta[QStringLiteral("sandboxAllowNetwork")] = launch.sandboxAllowNetwork;

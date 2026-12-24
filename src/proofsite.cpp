@@ -1,5 +1,7 @@
 #include "proofsite.h"
 
+#include "outputfile.h"
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -167,8 +169,7 @@ void Group::start(const QString& program, const QStringList& args, const QString
         if (setup) setup();
     });
     connect(p, &QProcess::readyRead, this, [this, p] {
-        m_output += p->readAll();
-        if (m_output.size() > 64 * 1024) m_output = m_output.right(64 * 1024);
+        take(p->readAll());
     });
     connect(p, &QProcess::started, this, [this, p, registry] {
         m_pgid = p->processId();
@@ -194,7 +195,7 @@ void Group::start(const QString& program, const QStringList& args, const QString
         emit started();
     });
     connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus status) {
-        m_output += p->readAll();
+        take(p->readAll());
         // Whatever it left behind in its group goes with it.
         if (m_pgid > 0) ::kill(-pid_t(m_pgid), SIGKILL);
         if (m_stopping) return;
@@ -206,6 +207,12 @@ void Group::start(const QString& program, const QStringList& args, const QString
         emit exited(-1, p->errorString());
     });
     p->start(program, args);
+}
+
+void Group::take(const QByteArray& more) {
+    if (printed) printed(more);
+    m_output += more;
+    if (m_output.size() > 64 * 1024) m_output = m_output.right(64 * 1024);
 }
 
 void Group::stop() {
@@ -358,6 +365,8 @@ void Server::launch() {
             why += QStringLiteral(":\n") + tail;
         fail(why);
     });
+    if (!m_options.log.isEmpty())
+        m_group->printed = [log = std::make_shared<OutputFile>(m_options.log)](const QByteArray& more) { log->write(more); };
     m_group->start(m_options.program, m_options.args, m_options.workDir, m_options.env, {}, m_options.registry);
     m_wait->start(m_options.url, m_options.readyTimeoutSeconds * 1000);
 }

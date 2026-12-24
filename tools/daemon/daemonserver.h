@@ -5,6 +5,7 @@
 #include "headlessvt.h"
 #include "proof.h"
 #include "proofagain.h"
+#include "prooffiles.h"
 #include "panenames.h"
 #include "queue.h"
 #include "streamscanner.h"
@@ -154,6 +155,9 @@ struct DaemonSession {
     QJsonObject meta;
     QVariantMap telemetry;
     QString logPath;
+    // The agent that sent its last proof (keptproof::agentName): it may have
+    // exited, and logPath with it, by the time the pane closes.
+    QString proofAgent;
     bool staleHelper = false;
     // Started with no pane and none has opened it since (meta.headless says
     // so only when it was asked for): cortlandd runs its checks.
@@ -211,6 +215,7 @@ struct DaemonSession {
     bool isSandboxed() const;
     bool sandboxAllowNetwork() const;
     QString sandboxRoot() const;
+    QString proofDir() const;  // the proof folder it was started with (proofdir.h)
     bool sandboxGitConfigProtected() const;
     QJsonObject agentStateJson() const;
     void applyAgentStateJson(const QJsonObject& obj);
@@ -259,6 +264,7 @@ public:
     QJsonObject checksForTest(const QString& paneId) const { return m_checks.value(paneId); }
     const queue::CheckGate& checkGateForTest() const { return m_gate; }
     QJsonObject riskForTest(const QString& sessionId) const;
+    void tidyProofFilesForTest() { tidyProofFiles(); }
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
     // Event subscribers whose connection is still open.
@@ -367,6 +373,11 @@ private:
     QString effectiveApprovalMode() const;
     QString effectiveSandboxApprovalMode() const;
     void pruneExitedSessions();
+    // Marks this daemon's panes' proof folders as in use, then deletes old ones.
+    void tidyProofDirs();
+    // The same for proofs' own files (prooffiles.h): those of the ones that
+    // can still be opened stay.
+    void tidyProofFiles();
     void scheduleExitedPrune();
     void updateIdleTimer();
     QString generateSessionId() const;
@@ -510,7 +521,7 @@ private:
     // A proof that arrived (task_proof): stored on the worker or the pane,
     // and its "command" parts started (VerifyModel::runProofCommands); the
     // reply's {stored, task, commands, skipped, maxCommands}.
-    QJsonObject takeProof(const QString& caller, proof::Proof p);
+    QJsonObject takeProof(const QString& caller, proof::Proof p, const QJsonObject& request);
     // Their results, onto the caller's proof if it's still the one sent at `atMs`.
     // `shots`: a screenshot parts' (applyShots), not commands'.
     void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots = false);
@@ -1401,6 +1412,7 @@ private:
     // Finished proof whose pane has closed, newest first, until the person
     // dismisses it (keptproof.h); windows get it as `kept_proofs`.
     QList<QJsonObject> m_keptProofs;
+    prooffiles::Keeper m_proofFiles;
     // One message on its way into a pane: typed only while its agent sits at
     // its prompt with an empty input box, then Enter, then confirmed by the
     // agent starting its turn (docs/protocol.md, "Agent mail").
@@ -1440,6 +1452,7 @@ private:
     int m_nextForwardReqId = 1;
     QTimer m_idleTimer;
     QTimer m_exitedPruneTimer;
+    QTimer m_proofDirTimer{this};
     // Task files changed by log entries, written together a moment later
     // (250 ms) instead of once per entry; see markTaskDirty.
     QTimer m_taskSaveTimer;

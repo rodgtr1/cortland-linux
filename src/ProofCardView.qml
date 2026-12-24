@@ -11,12 +11,15 @@ import QtQuick.Controls
 // failed, couldn't run), the agent's own words, what Cortland ran (a command
 // with its exit status and output; screenshots of the site, to flip
 // through, captioned) and each expected result it checked (the passed ones
-// folded when the command's output is right below). Then Merge it (not there
+// folded when the command's output is right below). Then the raw material:
+// links to the proof as sent and each part's whole output. Then Merge it (not there
 // when there's nothing to merge), Send it back with a note, and Try it (the site, started in the agent's
 // checkout, in the person's browser; it stops when the card closes). Escape
 // or ✕ closes it, and so does going to a tab or pane (Main.qml's
-// leaveProof). A note not sent yet is kept with its card (ProofCard::draft)
-// and is back when the card is opened again; Cancel discards it.
+// leaveProof). Each part can be marked fine or not fine, with a note of its
+// own, and those go with Send it back. A note and marks not sent yet are kept
+// with their card (ProofCard::draft, ProofCard::marks) and are back when the
+// card is opened again; Cancel discards them.
 Rectangle {
     id: view
     color: appTheme.background
@@ -56,11 +59,33 @@ Rectangle {
     readonly property string shownPane: proofCard.paneId
     onShownPaneChanged: {
         note.text = proofCard.draft
-        sendBackBox.visible = proofCard.draft.length > 0
+        sendBackBox.visible = proofCard.draft.length > 0 || view.anyMarked
         flick.contentY = 0
     }
+    readonly property bool anyMarked: proofCard.partsFine + proofCard.partsNotFine > 0
+
+    // The parts, and their rows. The rows are made again only for another
+    // proof: news about this one (its checks, its results) changes what they
+    // show, and leaves the note being typed on one alone.
+    property var parts: []
+    property int partsSerial: -1
+    function showParts() {
+        if (proofCard.proofSerial === partsSerial && proofCard.parts.length === partRows.model) {
+            parts = proofCard.parts
+            return
+        }
+        partRows.model = 0
+        partsSerial = proofCard.proofSerial
+        parts = proofCard.parts
+        partRows.model = parts.length
+    }
+    Component.onCompleted: showParts()
+
     Connections {
         target: proofCard
+        function onChanged() { view.showParts() }
+        // Sent, though marks made since are kept, or the other way round.
+        function onDraftChanged() { if (proofCard.shown && note.text !== proofCard.draft) note.text = proofCard.draft }
         function onSentBack() {
             note.text = proofCard.draft
             sendBackBox.visible = false
@@ -101,6 +126,36 @@ Rectangle {
         ToolTip.visible: btnHover.hovered && tip.length > 0
         ToolTip.delay: 500
         ToolTip.text: tip
+    }
+
+    // Fine or Not fine, on a part: filled in its colour when it's the mark.
+    component MarkButton: Rectangle {
+        id: markBtn
+        property string label
+        property color tint
+        property bool chosen: false
+        signal clicked()
+        implicitWidth: markText.implicitWidth + 18
+        implicitHeight: 26
+        radius: Math.min(4, appTheme.radius)
+        opacity: enabled ? 1 : 0.5
+        color: chosen ? Qt.alpha(tint, 0.16) : markHover.hovered && enabled ? appTheme.surface : "transparent"
+        border.width: 1
+        border.color: chosen ? tint : appTheme.surface0
+        Text {
+            id: markText
+            anchors.centerIn: parent
+            text: markBtn.label
+            color: markBtn.chosen ? markBtn.tint : appTheme.subtext0
+            font.pixelSize: 12
+            font.weight: markBtn.chosen ? Font.DemiBold : Font.Normal
+        }
+        HoverHandler { id: markHover; cursorShape: markBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        TapHandler {
+            enabled: markBtn.enabled
+            gesturePolicy: TapHandler.ReleaseWithinBounds
+            onTapped: markBtn.clicked()
+        }
     }
 
     // The bar: what this is, whose, and ✕.
@@ -319,7 +374,7 @@ Rectangle {
                 }
             }
             Text {
-                visible: proofCard.parts.length === 0
+                visible: view.parts.length === 0
                 width: page.width
                 text: proofCard.proofSent ? qsTr("The agent listed no parts.")
                                           : qsTr("The agent sent no proof, so there's no checklist. Send it back to ask for one.")
@@ -331,10 +386,13 @@ Rectangle {
                 width: page.width
                 spacing: 8
                 Repeater {
-                    model: proofCard.parts
+                    id: partRows
+                    model: 0
                     delegate: Rectangle {
                         id: partRow
-                        required property var modelData
+                        required property int index
+                        readonly property var modelData: view.parts[index]
+                        readonly property var said: proofCard.marks[index] || ({ mark: "", note: "" })
                         objectName: "proofPart"
                         width: page.width
                         height: partColumn.height + 18
@@ -367,8 +425,10 @@ Rectangle {
                                 height: Math.max(asked.implicitHeight, kind.height)
                                 Text {
                                     id: asked
+                                    objectName: "proofPartAsked"
                                     width: parent.width - kind.width - 8
-                                    text: partRow.modelData.asked
+                                    // Its number is how Send it back names it.
+                                    text: qsTr("%1. %2").arg(partRow.index + 1).arg(partRow.modelData.asked)
                                     textFormat: Text.PlainText
                                     color: appTheme.foreground
                                     font.pixelSize: 14
@@ -708,6 +768,113 @@ Rectangle {
                                     wrapMode: Text.WrapAnywhere
                                 }
                             }
+                            // What the person says about it, for Send it back.
+                            Item {
+                                objectName: "partMarks"
+                                visible: proofCard.canMark || partRow.said.mark.length > 0
+                                enabled: proofCard.canMark
+                                width: partColumn.width
+                                height: 36
+                                MarkButton {
+                                    id: fineButton
+                                    objectName: "partFine"
+                                    anchors.bottom: parent.bottom
+                                    label: qsTr("Fine")
+                                    tint: view.good
+                                    chosen: partRow.said.mark === "fine"
+                                    onClicked: proofCard.markPart(partRow.index, chosen ? "" : "fine")
+                                }
+                                MarkButton {
+                                    id: notFineButton
+                                    objectName: "partNotFine"
+                                    anchors.bottom: parent.bottom
+                                    anchors.left: fineButton.right
+                                    anchors.leftMargin: 6
+                                    label: qsTr("Not fine")
+                                    tint: view.bad
+                                    chosen: partRow.said.mark === "notFine"
+                                    onClicked: {
+                                        proofCard.markPart(partRow.index, chosen ? "" : "notFine")
+                                        if (chosen) partNote.forceActiveFocus()
+                                    }
+                                }
+                                ThemedTextField {
+                                    id: partNote
+                                    objectName: "partNote"
+                                    readonly property string saved: partRow.said.note
+                                    visible: partRow.said.mark.length > 0
+                                    anchors.bottom: parent.bottom
+                                    anchors.left: notFineButton.right
+                                    anchors.leftMargin: 8
+                                    anchors.right: parent.right
+                                    implicitHeight: 26
+                                    font.pixelSize: 12
+                                    placeholderText: partRow.said.mark === "notFine" ? qsTr("What's wrong with it (optional)")
+                                                                                     : qsTr("A note on it (optional)")
+                                    onSavedChanged: if (text !== saved) text = saved
+                                    Component.onCompleted: text = saved
+                                    onTextEdited: proofCard.setPartNote(partRow.index, text)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // What it was made from, to read in full: a line per file.
+            Column {
+                objectName: "proofFiles"
+                visible: proofCard.files.length > 0
+                width: page.width
+                spacing: 4
+                Text {
+                    text: qsTr("The raw material").toLocaleUpperCase(Qt.locale())
+                    color: appTheme.overlay0
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                    bottomPadding: 2
+                }
+                Repeater {
+                    model: proofCard.files
+                    delegate: Item {
+                        id: fileRow
+                        required property var modelData
+                        objectName: "proofFile"
+                        width: page.width
+                        height: fileLabel.implicitHeight
+                        Text {
+                            id: fileLabel
+                            objectName: "proofFileLabel"
+                            width: Math.min(implicitWidth, parent.width * 0.5)
+                            text: fileRow.modelData.label
+                            textFormat: Text.PlainText
+                            color: fileRow.modelData.exists ? appTheme.accent : appTheme.subtext0
+                            font.pixelSize: 12
+                            font.underline: fileHover.hovered && fileRow.modelData.exists
+                            elide: Text.ElideRight
+                            HoverHandler {
+                                id: fileHover
+                                cursorShape: fileRow.modelData.exists ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            }
+                            TapHandler {
+                                enabled: fileRow.modelData.exists
+                                onTapped: proofCard.openFile(fileRow.modelData.path)
+                            }
+                            ToolTip.visible: fileHover.hovered
+                            ToolTip.delay: 500
+                            ToolTip.text: fileRow.modelData.label + "\n" + fileRow.modelData.path
+                        }
+                        Text {
+                            objectName: "proofFilePath"
+                            anchors.left: fileLabel.right
+                            anchors.leftMargin: 10
+                            anchors.right: parent.right
+                            anchors.baseline: fileLabel.baseline
+                            text: fileRow.modelData.exists ? fileRow.modelData.path : qsTr("not on disk")
+                            textFormat: Text.PlainText
+                            color: appTheme.overlay0
+                            font.pixelSize: 11
+                            elide: Text.ElideMiddle
                         }
                     }
                 }
@@ -800,22 +967,33 @@ Rectangle {
                                      ? qsTr("What to fix. The parts that aren't verified, and anything asked for and left out, go with your note.")
                                      : qsTr("What to fix.")
                 }
+                Text {
+                    objectName: "marksSummary"
+                    visible: view.anyMarked
+                    width: page.width
+                    text: proofCard.partsNotFine === 0 && note.text.trim().length === 0
+                          ? qsTr("You've only marked parts fine. Add a note, or mark a part not fine, to send it back.")
+                          : qsTr("Goes with your marks: %1 not fine, %2 fine.").arg(proofCard.partsNotFine).arg(proofCard.partsFine)
+                    color: appTheme.subtext0
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                }
                 Row {
                     spacing: 8
                     CardButton {
                         objectName: "sendNoteButton"
                         label: qsTr("Send")
                         primary: true
-                        enabled: note.text.trim().length > 0 && proofCard.canSendBack
-                        // The note goes once it's sent (sentBack); one that
-                        // couldn't be stays, to send again.
+                        enabled: (note.text.trim().length > 0 || proofCard.partsNotFine > 0) && proofCard.canSendBack
+                        // The note and marks go once they're sent (sentBack);
+                        // if they couldn't be they stay, to send again.
                         onClicked: proofCard.sendBack(note.text)
                     }
                     CardButton {
                         objectName: "cancelNoteButton"
                         label: qsTr("Cancel")
                         onClicked: {
-                            note.text = ""
+                            proofCard.discardDraft()
                             sendBackBox.visible = false
                         }
                     }

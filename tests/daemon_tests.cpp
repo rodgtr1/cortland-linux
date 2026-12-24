@@ -30,6 +30,7 @@
 #include <csignal>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -45,6 +46,8 @@
 #include "proof.h"
 #include "keptproof.h"
 #include "proofsite.h"
+#include "prooffiles.h"
+#include "outputfile.h"
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTcpServer>
@@ -4926,7 +4929,8 @@ private slots:
                 if (line.startsWith(QStringLiteral("OUT_FILE="))) continue;
                 if (line.startsWith(QStringLiteral("STARSHIP_SESSION_KEY="))) continue;
                 if (line.startsWith(QStringLiteral("_="))) continue;
-                out << line;
+                // Its last part is the pane's own.
+                out << (line.startsWith(QStringLiteral("CORTLAND_PROOF_DIR=")) ? QFileInfo(line).path() : line);
             }
             return out;
         };
@@ -22730,6 +22734,216 @@ private slots:
                                  5000);
     }
 
+    // Proof from a file in the checkout is saved, and the reply says to delete
+    // it; from the proof folder, a pipe, or outside a repository, it's silent.
+    void proofFromACheckoutFileIsSavedWithAdvice() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        const QByteArray json = R"({"summary": "s", "parts": [{"asked": "a", "proof": "b", "kind": "test"}]})";
+        rig.write(QStringLiteral("repo/sub/proof.json"), json);
+        rig.write(QStringLiteral("proof.json"), json);
+        const QByteArray in = tell(rig, "w1", ctl + QStringLiteral(" proof < sub/proof.json"));
+        QVERIFY2(in.contains("Proof saved with task"), in.constData());
+        QVERIFY2(in.contains("delete " + rig.dir.filePath(QStringLiteral("repo/sub/proof.json")).toUtf8()) &&
+                     in.contains("$CORTLAND_PROOF_DIR"), in.constData());
+        QVERIFY(QFileInfo::exists(rig.dir.filePath(QStringLiteral("repo/sub/proof.json"))));  // never by itself
+        for (const char* from : {"%1 proof < ../proof.json", "cat sub/proof.json | %1 proof",
+                                 "cp sub/proof.json \"$CORTLAND_PROOF_DIR/p.json\" && %1 proof < \"$CORTLAND_PROOF_DIR/p.json\""}) {
+            const QByteArray out = tell(rig, "w1", QString::fromLatin1(from).arg(ctl));
+            QVERIFY2(out.contains("Proof saved with task") && !out.contains("delete"), out.constData());
+        }
+        // The variable naming the checkout doesn't make the file anything else.
+        const QByteArray said = tell(rig, "w1", QStringLiteral("CORTLAND_PROOF_DIR=\"$PWD/sub\" %1 proof < sub/proof.json").arg(ctl));
+        QVERIFY2(said.contains("Proof saved with task") && said.contains("$CORTLAND_PROOF_DIR") &&
+                     said.contains("delete " + rig.dir.filePath(QStringLiteral("repo/sub/proof.json")).toUtf8()), said.constData());
+        QCOMPARE(rig.read("repo/sub/proof.json"), json);
+        const QByteArray usage = tell(rig, "w1", ctl + QStringLiteral(" proof x; %1 --help").arg(ctl));
+        QVERIFY2(usage.count("$CORTLAND_PROOF_DIR") >= 2 && !usage.contains("proof.json"), usage.constData());
+    }
+
+    // Codex's wrapper and both shims, in a real pane with the real cortland-ctl:
+    // the folder cortlandd gave the pane is writable, and nothing the variable
+    // or the folder has been turned into.
+    void codexGetsOnlyTheAssignedProofFolder() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        const QString base = QFileInfo(rig.dir.path()).canonicalFilePath(), pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString own = base + "/proof/" + pane, repo = base + "/repo", bin = base + "/bin";
+        QVERIFY(QDir().mkpath(own) && QDir().mkpath(base + "/proof/other") && QDir().mkpath(bin));
+        QVERIFY(QFile::link(repo, base + "/to-repo") && QFile::link(own, base + "/to-own") && QFile::link(ctl, bin + "/cortland-ctl"));
+        rig.write("bin/codex", "#!/bin/sh\necho \"$*\"\n");
+        QFile::setPermissions(bin + "/codex", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        rig.write("i.bash", shellintegration::bashScript().toUtf8());
+        QStringList hows{"wrapper"};
+        {
+            auto restore = qScopeGuard([] {
+                shellintegration::setRemoteManagedMode(false);
+                shellintegration::setBaseDirectory({});
+            });
+            for (const bool remote : {false, true}) {
+                shellintegration::setRemoteManagedMode(remote);
+                shellintegration::setBaseDirectory(base + (remote ? "/remote" : "/local"));
+                shellintegration::install();
+                hows << shellintegration::shimDirectory() + "/codex";
+            }
+        }
+        rig.write("run.bash", R"SH(
+source "$1/i.bash"
+try() {  # name folder
+    for how in "${@:3}"; do for mode in ask auto; do
+        [ "$how" = wrapper ] && run=codex || run=$how
+        echo "$1 $mode: $(CORTLAND_APPROVAL_MODE_FILE= CORTLAND_APPROVAL_MODE=$mode CORTLAND_PROOF_DIR=$2 $run hi)"
+    done; done
+}
+d=$1 own=$CORTLAND_PROOF_DIR; shift
+{
+    try real "$own" "$@"
+    try checkout "$d/repo" "$@"
+    try linked "$d/to-repo" "$@"
+    try alias "$d/to-own" "$@"
+    try other "$d/proof/other" "$@"
+    mv "$own" "$own.was" && ln -s "$d/repo" "$own"
+    try replaced "$own" "$@"
+    rm "$own"
+    try gone "$own" "$@"
+} >"$d/codex.tmp" 2>&1
+mv "$d/codex.tmp" "$d/codex.out"
+exec sleep 120
+)SH");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        DaemonPty pty;
+        pty.setSpawnMetadata(QJsonObject{{"paneId", pane}, {"cwd", rig.repo}, {"proofDir", own}});
+        QVERIFY(pty.start("/bin/bash", QStringList{"--norc", base + "/run.bash", base} + hows, rig.repo,
+                          {"CORTLAND_SOCKET_PATH=" + rig.ctrl, "CORTLAND_PANE_ID=" + pane, "CORTLAND_PROOF_DIR=" + own,
+                           "TERM_PROGRAM=Cortland", "HOME=" + base, "PATH=" + bin + ":/usr/bin:/bin"}, 80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(base + "/codex.out"), 30000);
+        const QList<QByteArray> lines = rig.read("codex.out").trimmed().split('\n');
+        QCOMPARE(lines.size(), 7 * 3 * 2);
+        for (const QByteArray& line : lines) {
+            const bool ask = line.contains(" ask: ");
+            if (line.startsWith("real "))
+                QVERIFY2(ask ? line.contains("\"" + own.toUtf8() + "\"=\"write\"") && !line.contains("--sandbox")
+                             : line.contains("--add-dir " + own.toUtf8()), line.constData());
+            else
+                QVERIFY2(!line.contains("--add-dir") && !line.contains("permissions") &&
+                             line.contains(ask ? "--sandbox read-only" : "--sandbox workspace-write"), line.constData());
+        }
+    }
+
+    // cortlandd's desk: each pane's own proof folder is allowed without asking,
+    // also from a sandboxed pane, whose requests otherwise stop at its workspace.
+    void daemonAllowsEditsInAPanesOwnProofFolder() {
+        const QString gate = NestRig::helper("cortland-agent-status");
+        if (!QFileInfo(gate).isExecutable()) QSKIP("cortland-agent-status not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[approval]\nmode = \"ask\"\nalways_ask = [\"*.json\"]\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        QVERIFY(rig.spawn());
+        auto folderOf = [&](const QString& pane) {
+            QJsonArray listed;
+            DaemonPty::listSessions(listed, rig.sock);
+            for (const QJsonValue& s : listed)
+                if (s[QStringLiteral("meta")][QStringLiteral("paneId")].toString() == pane)
+                    return s[QStringLiteral("meta")][QStringLiteral("proofDir")].toString();
+            return QString();
+        };
+        const QString own = folderOf(rig.pane);
+        QVERIFY(QFileInfo(own).isDir());
+        QCOMPARE(QFileInfo(own).fileName(), rig.pane);
+        auto asks = [&](const QString& pane, const QString& path) {
+            bool parked = false;
+            QMetaObject::invokeMethod(rig.daemon->server, [&] {
+                ApprovalDesk* desk = rig.daemon->server->approvalDesk();
+                const int id = desk->request(pane, path, QString(), QStringLiteral("x\n"), [](bool) {}, false, pane);
+                parked = id > 0;
+                if (parked) desk->withdraw(id);
+            }, Qt::BlockingQueuedConnection);
+            return parked;
+        };
+        QVERIFY(!asks(rig.pane, own + QStringLiteral("/proof.json")));
+        QVERIFY(asks(rig.pane, rig.repo + QStringLiteral("/proof.json")));
+        QVERIFY(asks(rig.leadPane, own + QStringLiteral("/proof.json")));
+        // The whole way, as an agent's hook asks; a folder in the request counts for nothing.
+        const int fd = sendIpcNoReply(rig.ctrl, {{"action", "show_diff"}, {"pane_id", rig.pane}, {"path", rig.repo + "/proof.json"},
+                                                 {"proof_dir", rig.repo}, {"proofDir", rig.repo}, {"old", ""}, {"new", "{}"}});
+        QVERIFY(fd >= 0);
+        auto waiting = [&] { return sendIpcSync(rig.ctrl, {{"action", "approval_list"}}).value("result")["approvals"].toArray(); };
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
+        ::close(fd);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
+        // Through a link and back up: the project's file on disk.
+        QVERIFY(QDir().mkpath(rig.repo + "/subdir"));
+        QVERIFY(QFile::link(rig.repo + "/subdir", own + "/out"));
+        const int up = sendIpcNoReply(rig.ctrl, {{"action", "show_diff"}, {"pane_id", rig.pane}, {"path", own + "/out/../proof.json"},
+                                                 {"old", ""}, {"new", "{}"}});
+        QVERIFY(up >= 0);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
+        QCOMPARE(waiting().first()["path"].toString(), rig.repo + "/proof.json");
+        ::close(up);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
+        // From no known pane, naming one opens nothing.
+        const int stray = sendIpcNoReply(rig.ctrl, {{"action", "show_diff"}, {"pane_id", rig.pane}, {"path", own + "/proof.json"},
+                                                    {"old", ""}, {"new", "{}"}});
+        QVERIFY(stray >= 0);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
+        ::close(stray);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
+
+        // From a sandboxed pane: its own folder, not another pane's.
+        const QString boxed = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString folder = rig.dir.filePath(QStringLiteral("proof/") + boxed);
+        QVERIFY(QDir().mkpath(folder));
+        QVERIFY(QDir().mkpath(rig.dir.filePath("elsewhere/sub")));
+        QVERIFY(QFile::link(rig.dir.filePath("elsewhere/sub"), folder + "/out"));
+        auto hook = [&](const QString& path, const char* out) {
+            rig.write(QString::fromLatin1(out) + ".in", QJsonDocument(QJsonObject{{"tool_name", "Write"},
+                          {"tool_input", QJsonObject{{"file_path", path}, {"content", "{}"}}}}).toJson(QJsonDocument::Compact));
+            return QStringLiteral("'%1' edit-gate <'%2.in' >'%2.tmp' 2>&1; mv '%2.tmp' '%2.out'\n").arg(gate, rig.dir.filePath(out));
+        };
+        DaemonPty pty;
+        pty.setSpawnMetadata(QJsonObject{{"paneId", boxed}, {"cwd", rig.repo}, {"sandbox", true}, {"sandboxRoot", rig.repo}, {"proofDir", folder}});
+        const QString ctl = NestRig::helper("cortland-ctl");
+        QVERIFY(pty.start("/bin/bash", {"-c", "'" + ctl + "' proof-dir >'" + rig.dir.filePath("boxed.dir") + "' 2>&1\n" + hook(folder + "/proof.json", "mine") +
+                                             hook(folder + "/out/../proof.json", "up") + hook(own + "/proof.json", "theirs") + "exec sleep 120"},
+                          rig.repo, {"CORTLAND_SOCKET_PATH=" + rig.ctrl, "CORTLAND_PANE_ID=" + boxed, "PATH=/usr/bin:/bin"}, 80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(rig.dir.filePath("theirs.out")), 10000);
+        QVERIFY2(rig.read("mine.out").contains("\"allow\""), rig.read("mine.out").constData());
+        QCOMPARE(rig.read("boxed.dir").trimmed(), folder.toUtf8());  // what Codex's shims ask
+        QCOMPARE(rig.read("theirs.out"), QByteArray());  // refused
+        QVERIFY(QFileInfo::exists(rig.dir.filePath("up.out")));
+        QCOMPARE(rig.read("up.out"), QByteArray());  // leads outside both: refused
+        QCOMPARE(waiting().size(), 0);
+
+        // From a pane with no sandbox, by its real hook: its own folder is let
+        // through; naming another pane, for that one's folder, asks.
+        const QString open = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString openDir = rig.dir.filePath(QStringLiteral("proof/") + open);
+        QVERIFY(QDir().mkpath(openDir));
+        DaemonPty free;
+        free.setSpawnMetadata(QJsonObject{{"paneId", open}, {"cwd", rig.repo}, {"proofDir", openDir}});
+        QVERIFY(free.start("/bin/bash", {"-c", hook(openDir + "/proof.json", "open") + "export CORTLAND_PANE_ID=" + rig.pane + "\n" +
+                                              hook(own + "/proof.json", "claimed") + "exec sleep 120"},
+                           rig.repo, {"CORTLAND_SOCKET_PATH=" + rig.ctrl, "CORTLAND_PANE_ID=" + open, "PATH=/usr/bin:/bin"}, 80, 24, 0, 0));
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 10000);
+        QVERIFY2(rig.read("open.out").contains("\"allow\""), rig.read("open.out").constData());
+        QCOMPARE(waiting().first()["path"].toString(), own + "/proof.json");
+        QCOMPARE(waiting().first()["pane_id"].toString(), rig.pane);
+        QVERIFY(!QFileInfo::exists(rig.dir.filePath("claimed.out")));
+        QVERIFY(rig.ipc({{"action", "approval_resolve"}, {"id", waiting().first()["id"]}, {"accepted", false}})["ok"].toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(rig.dir.filePath("claimed.out")), 10000);
+        QVERIFY2(!rig.read("claimed.out").contains("\"allow\""), rig.read("claimed.out").constData());
+    }
+
     // An agent working in its own pane (not a task's worker, nor the
     // queue's): never asked for proof, even when a turn changes interface
     // files, and the window snapshot carries no proofAsks. Proof it sends
@@ -22995,6 +23209,57 @@ private slots:
                      .value(QStringLiteral("result")).toObject().value(QStringLiteral("dismissed")).toBool());
     }
 
+    // A plain pane's kept proof says which agent sent it and which tab it was
+    // in, by the title it had last: also when the agent exited first and
+    // another cortlandd took over in between.
+    void keptProofSaysItsAgentAndTab() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
+        rig.write(QStringLiteral("proof.json"), R"({"summary": "Mine", "parts": [{"asked": "a", "proof": "b"}]})");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        DaemonPty pane;
+        pane.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo},
+                                          {QStringLiteral("tabId"), QStringLiteral("tab-1")},
+                                          {QStringLiteral("tabTitle"), QStringLiteral("sh")}});
+        QVERIFY(pane.start(QStringLiteral("/bin/sh"), {QStringLiteral("../lead.sh")}, rig.repo,
+                           {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl}, 80, 24, 0, 0));
+
+        // An agent there names its conversation, sends proof and exits.
+        const QJsonObject told = rig.ipc({{QStringLiteral("action"), QStringLiteral("reset_telemetry")},
+                                          {QStringLiteral("pane_id"), rig.leadPane}, {QStringLiteral("agent"), QStringLiteral("codex")},
+                                          {QStringLiteral("log_path"), QStringLiteral("/home/a/.codex/sessions/2026/x.jsonl")}});
+        QVERIFY2(told.value(QStringLiteral("ok")).toBool(), QJsonDocument(told).toJson().constData());
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved"));
+        {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+            window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("command_finished")},
+                                     {QStringLiteral("paneId"), rig.leadPane}});
+            window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("tab_titles")},
+                                     {QStringLiteral("titles"), QJsonObject{{QStringLiteral("tab-1"), QStringLiteral("Fix feeds")}}}});
+            QTRY_VERIFY_WITH_TIMEOUT(
+                QJsonDocument(windowSnapshot(rig)).toJson().contains("Fix feeds"), 5000);
+        }
+        QVERIFY(takeOver(rig));
+
+        // Closed in the new cortlandd: `pane` was attached to the old one.
+        QVERIFY(DaemonPty::killAllSessions(rig.sock));
+        auto kept = [&] { return windowSnapshot(rig).value(QStringLiteral("keptProofs")).toArray(); };
+        QTRY_COMPARE_WITH_TIMEOUT(kept().size(), 1, 5000);
+        const QJsonObject e = kept()[0].toObject();
+        QCOMPARE(e.value(QStringLiteral("agent")).toString(), QStringLiteral("codex"));
+        QCOMPARE(e.value(QStringLiteral("tab")).toString(), QStringLiteral("Fix feeds"));
+        QCOMPARE(keptproof::from(e), QStringLiteral("Codex · tab Fix feeds"));
+    }
+
     // What a lead reads before it accepts (protocol, "Proof for the lead"):
     // `task status` gives the worker's current proof, judged as the card
     // judges it, against the person's checklist. A failed attempt shows as
@@ -23223,6 +23488,10 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(state().state, QStringLiteral("waiting"), 5000);
         waiting(false);
         QTRY_COMPARE_WITH_TIMEOUT(state().state, QStringLiteral("running"), 5000);
+        // It writes the whole output where cortlandd says.
+        const QString output = req.value(QStringLiteral("files")).toArray().at(0).toString();
+        QCOMPARE(output, prooffiles::partPath(prooffiles::directory(rig.leadPane, atMs), 0));
+        OutputFile(output).write("hi\n");
         // The answer is what the card shows.
         window.sendForwardResponse(
             forwarded[0].first,
@@ -23232,6 +23501,7 @@ private slots:
                            QJsonArray{proof::ranToJson(proof::Ran{QStringLiteral("passed"), 0, 7, 60, QStringLiteral("hi"), {}})}}}}});
         QTRY_COMPARE_WITH_TIMEOUT(state().state, QStringLiteral("passed"), 5000);
         QCOMPARE(state().output, QStringLiteral("hi"));
+        QVERIFY(prooffiles::isThere(output));
 
         // Sent again, and the window goes while they wait.
         QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).startsWith("Proof saved."));
@@ -23470,6 +23740,169 @@ private slots:
         rig.remove(QStringLiteral("flag"));
         QCOMPARE(proof::evidence(againProof(rig.ipc(card)).parts.value(0)), proof::Evidence::Failed);
         QCOMPARE(evidence(), proof::Evidence::Verified);
+    }
+
+    // The raw material, start to finish with the real cortland-ctl: the proof
+    // as the agent wrote it and all a command printed, outside the repository
+    // and readable by this user only; through a run again, a takeover and the
+    // pane closing, until the kept proof is dismissed.
+    void proofKeepsTheRawMaterial() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        HeadlessChecksRig rig;
+        wire(rig);
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        DaemonPty pane;
+        pane.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+        QVERIFY(pane.start(QStringLiteral("/bin/sh"), {QStringLiteral("../lead.sh")}, rig.repo,
+                           {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl}, 80, 24, 0, 0));
+        auto files = [&](const QJsonObject& stored) {
+            QStringList out;
+            for (const QVariant& v : prooffiles::list(rig.leadPane, proof::stored(stored)))
+                if (v.toMap().value(QStringLiteral("exists")).toBool()) out << v.toMap().value(QStringLiteral("path")).toString();
+            return out;
+        };
+        auto read = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("(none)");
+        };
+        auto numbers = [](int to) {
+            QByteArray all;
+            for (int i = 1; i <= to; ++i) all += QByteArray::number(i) + '\n';
+            return all;
+        };
+        auto age = [](const QString& path) {
+            const timespec t{time_t(QDateTime::currentSecsSinceEpoch() - 7200), 0};
+            const timespec both[2] = {t, t};
+            return ::utimensat(AT_FDCWD, QFile::encodeName(path).constData(), both, 0) == 0;
+        };
+        auto tidy = [&] {
+            QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->tidyProofFilesForTest(); },
+                                      Qt::BlockingQueuedConnection);
+        };
+
+        // Its own spacing, a key nobody knows, and paths Cortland mustn't take.
+        const QByteArray text =
+            "{ \"summary\":   \"Counts\", \"files\": \"/etc/passwd\", \"sent\": \"/etc/passwd\",\n\n"
+            "  \"parts\": [ {\"asked\": \"counts\", \"kind\": \"command\", \"run\": \"seq 1 $(cat ../to)\",\n"
+            "    \"path\": \"/etc/passwd\", \"result\": {\"output\": \"made up\"}},\n"
+            "    {\"asked\": \"quiet\", \"kind\": \"command\", \"run\": \"true\"}, {\"asked\": \"a word\", \"proof\": \"said\"} ] }\n";
+        rig.write(QStringLiteral("to"), "20000");
+        rig.write(QStringLiteral("proof.json"), text);
+        auto stored = [&] { return paneProof(rig, rig.leadPane); };
+        auto ran = [&](int i) { return proof::stored(stored()).parts.value(i).ran; };
+
+        // One that starts with a byte order mark keeps it.
+        const QByteArray marked = QByteArray("\xEF\xBB\xBF") + text;
+        rig.write(QStringLiteral("marked.json"), marked);
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../marked.json")).contains("Proof saved"));
+        QTRY_COMPARE_WITH_TIMEOUT(ran(1).state, QStringLiteral("passed"), 10000);
+        QCOMPARE(read(files(stored()).value(0)), marked);
+
+        // The next one, without a mark, isn't given one.
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved"));
+        QTRY_COMPARE_WITH_TIMEOUT(ran(1).state, QStringLiteral("passed"), 10000);
+        QVERIFY(ran(0).cut);
+        QStringList now = files(stored());
+        QCOMPARE(now.size(), 2);  // none for the quiet one, nor the note
+        const QString sent = now[0], output = now[1], folder = QFileInfo(sent).path();
+        QVERIFY(folder.startsWith(rig.dir.filePath(QStringLiteral("state/cortland/proofs/"))));
+        QCOMPARE(read(sent), text);
+        QVERIFY(read(output) == numbers(20000));
+        QVERIFY(!QJsonDocument(stored()).toJson().contains("state/cortland/proofs"));  // worked out, never stored
+        for (const QString& path : {sent, output}) {
+            struct stat st{};
+            QVERIFY(::stat(QFile::encodeName(path).constData(), &st) == 0);
+            QCOMPARE(int(st.st_mode & 0777), 0600);
+        }
+        QProcess git;
+        git.setWorkingDirectory(rig.repo);
+        git.start(QStringLiteral("git"), {QStringLiteral("status"), QStringLiteral("--porcelain"), QStringLiteral("--ignored")});
+        QVERIFY(git.waitForFinished(10000));
+        const QByteArray status = git.readAllStandardOutput();
+        QVERIFY2(!status.contains("proof") && !status.contains("part-"), status.constData());
+
+        // Run again: what it prints now, in place of what it printed then.
+        rig.write(QStringLiteral("to"), "30000");
+        QCOMPARE(errorOf(rig.ipc(againRequest(rig.leadPane, rig.repo, stored()))), QStringLiteral("(ok)"));
+        QVERIFY(read(output) == numbers(30000));
+        QCOMPARE(read(sent), text);
+        QCOMPARE(files(stored()), now);
+
+        // Tidying leaves them while the pane has the proof.
+        QVERIFY(age(folder));
+        tidy();
+        QCOMPARE(files(stored()), now);
+
+        // The pane closes: its kept proof has them, in the next cortlandd too.
+        pane.closeSession();
+        auto kept = [&] { return windowSnapshot(rig).value(QStringLiteral("keptProofs")).toArray(); };
+        QTRY_COMPARE_WITH_TIMEOUT(kept().size(), 1, 5000);
+        QVERIFY(age(folder));
+        tidy();
+        QCOMPARE(files(kept()[0].toObject().value(QStringLiteral("proof")).toObject()), now);
+        QVERIFY(takeOver(rig));
+        QTRY_COMPARE_WITH_TIMEOUT(kept().size(), 1, 5000);
+        QVERIFY(age(folder));
+        tidy();
+        QCOMPARE(files(kept()[0].toObject().value(QStringLiteral("proof")).toObject()), now);
+        QCOMPARE(errorOf(rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_dismiss")},
+                                  {QStringLiteral("id"), kept()[0].toObject().value(QStringLiteral("id")).toString()}})),
+                 QStringLiteral("(ok)"));
+        QVERIFY(age(folder));
+        tidy();
+        QVERIFY(!QFileInfo::exists(folder));
+    }
+
+    // An older cortland-ctl sends no text of its own: what did arrive is
+    // saved. A worker's files go once a newer proof takes its place, and stay
+    // while its pane is open.
+    void proofFromAnOlderCtlSavesWhatArrived() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QJsonObject arrived{{QStringLiteral("summary"), QStringLiteral("Old")},
+                                  {QStringLiteral("parts"), QJsonArray{QJsonObject{{QStringLiteral("asked"), QStringLiteral("a")},
+                                                                                   {QStringLiteral("proof"), QStringLiteral("b")}}}}};
+        auto folder = [&] {
+            return prooffiles::directory(
+                w[0], taskWorker(rig, task, 0).value(QStringLiteral("proof")).toObject().value(QStringLiteral("atMs")).toInteger());
+        };
+        auto sent = [](const QString& dir) {
+            QFile f(prooffiles::sentPath(dir));
+            return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject();
+        };
+        QJsonObject request{{QStringLiteral("action"), QStringLiteral("task_proof")}, {QStringLiteral("proof"), arrived}};
+        QCOMPARE(errorOf(fromPane(rig, "w1", request)), QStringLiteral("(ok)"));
+        const QString first = folder();
+        QCOMPARE(sent(first), arrived);
+        // Text that says something else than the proof with it isn't kept as sent.
+        request[QStringLiteral("sent")] = QStringLiteral(R"({"summary": "Other", "parts": [{"asked": "a", "proof": "b"}]})");
+        QCOMPARE(errorOf(fromPane(rig, "w1", request)), QStringLiteral("(ok)"));
+        const QString second = folder();
+        QVERIFY(second != first);
+        QCOMPARE(sent(second), arrived);
+        for (const QString& dir : {first, second}) {
+            const timespec t{time_t(QDateTime::currentSecsSinceEpoch() - 7200), 0};
+            const timespec both[2] = {t, t};
+            QVERIFY(::utimensat(AT_FDCWD, QFile::encodeName(dir).constData(), both, 0) == 0);
+        }
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->tidyProofFilesForTest(); },
+                                  Qt::BlockingQueuedConnection);
+        QVERIFY(!QFileInfo::exists(first));
+        QVERIFY(QFileInfo::exists(second));
     }
 
     // Once its pane has closed: the kept proof gets the results, also from the
@@ -23743,6 +24176,12 @@ private slots:
         const QString png = shots[0].toObject().value(QStringLiteral("path")).toString();
         QVERIFY2(png.startsWith(cache.path()) && QFileInfo(png).size() > 1000, qPrintable(png));
         QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("~ says hello → 1 screenshot (seen, not checked)"), 5000);
+        // What the site printed, for the card to list.
+        QFile log(prooffiles::sitePath(prooffiles::directory(
+            w[0], worker().value(QStringLiteral("proof")).toObject().value(QStringLiteral("atMs")).toInteger())));
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        const QByteArray printed = log.readAll();
+        QVERIFY2(printed.contains("\"GET / HTTP/1.1\" 200"), printed.constData());
         // The site is stopped once they're taken.
         QTRY_VERIFY_WITH_TIMEOUT(
             [&] {

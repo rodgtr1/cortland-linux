@@ -49,6 +49,9 @@ HEADERS += \
     ../../src/turnsnapshots.h \
     ../../src/proof.h \
     ../../src/proofask.h \
+    ../../src/proofdir.h \
+    ../../src/prooffiles.h \
+    ../../src/outputfile.h \
     ../../src/keptproof.h \
     ../../src/proofagain.h \
     ../../src/proofsite.h \
@@ -116,6 +119,9 @@ SOURCES += \
     ../../src/turnsnapshots.cpp \
     ../../src/proof.cpp \
     ../../src/proofask.cpp \
+    ../../src/proofdir.cpp \
+    ../../src/prooffiles.cpp \
+    ../../src/outputfile.cpp \
     ../../src/keptproof.cpp \
     ../../src/proofagain.cpp \
     ../../src/proofsite.cpp \

@@ -54,7 +54,14 @@ QString cardNote() {
     return QStringLiteral(
         "The person asked for proof. In Cortland that means a proof card, not a rerun or pasted output. Open the "
         "cortland-panes skill (its SKILL.md is in your skills folder, under cortland-panes) and read how to send "
-        "proof. Then send it with cortland-ctl proof, as JSON on stdin with \"want\": \"card\".");
+        "proof. Then send it with cortland-ctl proof, as JSON on stdin with \"want\": \"card\". ") +
+           inputNote();
+}
+
+QString inputNote() {
+    return QStringLiteral(
+        "Pipe the JSON to cortland-ctl proof on stdin; if you need a file, put it in $CORTLAND_PROOF_DIR (writes there "
+        "never ask), never in the checkout.");
 }
 
 }  // namespace proof

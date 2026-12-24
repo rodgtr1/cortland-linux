@@ -20,6 +20,7 @@
 #include "gitbranch.h"
 #include "keymap.h"
 #include "panelaunch.h"
+#include "proofdir.h"
 #include "sessionrecall.h"
 #include "daemonpty.h"
 #include "ptyprocess.h"
@@ -437,6 +438,7 @@ bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList
     }
     opts.allowNetwork = m_sandboxAllowNetwork;
     opts.extraReadWrite = m_sandboxExtraRw + (profile ? profile->extraReadWrite : QStringList{});
+    opts.proofDir = proofdir::ensure(m_paneId);
     // Pasted and dropped images are saved here and typed in as paths.
     droppaths::ensurePrivateDirectory(droppaths::pasteDirectory());
     opts.extraReadOnly = m_sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
@@ -938,6 +940,7 @@ void TerminalView::start() {
     QStringList args = launch.args;
     QStringList env = launch.env;
     QString dir = launch.workingDirectory;
+    m_proofDir = launch.proofDir;
     if (m_sandboxed) {
         m_sandboxAllowNetwork = launch.sandboxAllowNetwork;
         m_sandboxArgs = launch.sandboxArgs;
@@ -962,6 +965,7 @@ void TerminalView::start() {
     if (!m_title.isEmpty()) meta[QStringLiteral("title")] = m_title;
     if (!m_command.isEmpty()) meta[QStringLiteral("command")] = m_command;
     if (!m_argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(m_argv);
+    if (!m_proofDir.isEmpty()) meta[QStringLiteral("proofDir")] = m_proofDir;
     meta[QStringLiteral("sandbox")] = m_sandboxed;
     if (m_sandboxed) {
         meta[QStringLiteral("sandboxAllowNetwork")] = m_sandboxAllowNetwork;
@@ -1876,6 +1880,7 @@ QStringList TerminalView::paneEnvironment() const {
         << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode")
         << QStringLiteral("CORTLAND_SHIM_DIR=") + config + QStringLiteral("/shims");
     if (!m_paneId.isEmpty()) env << QStringLiteral("CORTLAND_PANE_ID=") + m_paneId;
+    env << QStringLiteral("CORTLAND_PROOF_DIR=") + proofdir::ensure(m_paneId);
     return env;
 }
 

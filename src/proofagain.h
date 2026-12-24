@@ -72,6 +72,7 @@ public:
 private:
     struct Run {
         proof::Proof proof;
+        QString files;  // its folder (prooffiles.h)
         int left = 0;  // of its commands and its screenshots
         Done done;
     };

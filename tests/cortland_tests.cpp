@@ -42,6 +42,7 @@
 #include <thread>
 #include <optional>
 #include <cstring>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "agenthooks.h"
@@ -69,6 +70,9 @@
 #include "textdiff.h"
 #include "boxdrawing.h"
 #include "droppaths.h"
+#include "proofdir.h"
+#include "prooffiles.h"
+#include "outputfile.h"
 #include "ipcserver.h"
 #include "editor/editordocument.h"
 #include "editor/linegutter.h"
@@ -384,6 +388,29 @@ class FakeAgentRows : public QObject {
     Q_OBJECT
 signals:
     void agentRowsChanged();
+};
+
+// The Agents panel's `win`: what it asks the window to open.
+class FakePanelWindow : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QObject* currentGrid MEMBER grid CONSTANT)
+    Q_PROPERTY(QString agentViewTabId MEMBER agentViewTabId CONSTANT)
+public:
+    QObject* grid = nullptr;
+    QString agentViewTabId;
+    QStringList proofs, agents;
+    Q_INVOKABLE void showProof(const QString& paneId) { proofs << paneId; }
+    Q_INVOKABLE void showAgentView(const QString& paneId) { agents << paneId; }
+};
+
+// Its `turnTracker`: no turn changed anything.
+class FakeTurnTracker : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(int changedFilesTick READ tick CONSTANT)
+public:
+    int tick() const { return 0; }
+    Q_INVOKABLE void recomputeStopped() {}
+    Q_INVOKABLE QVariantMap rowFiles(const QStringList&) const { return {{"count", 0}}; }
 };
 
 // `daemonControl` for a whole window with no cortlandd.
@@ -1289,6 +1316,88 @@ struct FakeDaemon {
 };
 
 } // namespace doctortest
+
+// Where kept proof shows (Automation::agentInbox): a worker's on its
+// lead's row while that's listed, else a row of its own that names the
+// task; a plain pane's in one saying its agent and tab.
+struct KeptRig {
+    QTemporaryDir repo;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    Automation automation;
+    taskboard::Task task;
+
+    static QJsonObject proofJson(const char* summary) {
+        proof::Proof p;
+        p.summary = QString::fromUtf8(summary);
+        proof::Part part;
+        part.asked = "the button is on the left";
+        part.proof = "tst_main passes";
+        p.parts = {part};
+        p.wantCard = true;
+        return proof::toJson(p);
+    }
+    KeptRig() {
+        automation.setKeptProofs([] { return true; }, {});
+        task.id = "tkept";
+        task.title = "Move the button";
+        task.leadPane = "lead";
+        task.request = "Move the button";
+        for (const char* role : {"impl", "docs"}) {
+            const QString n = QString::number(task.workers.size() + 1);
+            taskboard::Worker w{"tkept." + n, "w" + n, role, "part", {}, "claude", "accepted, closed"};
+            w.changed = {"src/Main.qml"};
+            w.changedKnown = true;
+            w.proof = proofJson(role);
+            task.workers << w;
+        }
+        // Another agent, waiting longer than the lead: listed above it.
+        open("other", "done", 9000);
+        open("lead", "done", 1000);
+        setTask(true);
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "lead"}, {"proof", proofJson("The lead's own")}});
+    }
+    void open(const QString& pane, const char* state, qint64 msAgo) {
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "s-" + pane}, {"paneId", pane},
+                                          {"meta", QJsonObject{{"paneId", pane}, {"headless", true}, {"name", pane},
+                                                               {"cwd", repo.path()}, {"repoRoot", repo.path()}}}});
+        automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "s-" + pane}, {"paneId", pane},
+                                          {"agentState", QJsonObject{{"state", state}, {"changedAtMs", nowMs - msAgo}}}});
+    }
+    void close(const QString& pane) {
+        automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "s-" + pane}, {"paneId", pane}});
+    }
+    void setTask(bool there) {
+        QJsonObject e{{"kind", "tasks"}};
+        if (there) e["task"] = taskboard::toJson(task);
+        else e["removed"] = QJsonArray{task.id};
+        automation.applyDaemonStateEvent(e);
+    }
+    QJsonObject worker(int i, qint64 closedAgoMs) const {
+        return keptproof::fromWorker(task, task.workers[i],
+                                     {task.workers[i].paneId, {}, repo.path(), {}, nowMs - closedAgoMs, {}, {}}, {});
+    }
+    QJsonObject plain(const QString& pane, const QString& agent, const QString& tab) const {
+        return keptproof::fromPane(proofJson("Plain"), {pane, {}, repo.path(), {}, nowMs, {}, {}, agent, tab});
+    }
+    void keep(const QJsonArray& kept) { automation.applyDaemonStateEvent({{"kind", "kept_proofs"}, {"kept", kept}}); }
+    QVariantMap row(const QString& pane) const {
+        for (const QVariant& v : automation.agentInbox())
+            if (v.toMap().value("paneId").toString() == pane) return v.toMap();
+        return {};
+    }
+    QStringList order() const {
+        QStringList out;
+        for (const QVariant& v : automation.agentInbox()) out << v.toMap().value("paneId").toString();
+        return out;
+    }
+    // The lines on `pane`'s row.
+    QStringList lines(const QString& pane = "lead") const {
+        QStringList out;
+        for (const QVariant& v : row(pane).value("keptProofs").toList()) out << v.toMap().value("label").toString();
+        return out;
+    }
+    static QString rowId(const QJsonObject& entry) { return "kept:" + entry.value("id").toString(); }
+};
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -2593,7 +2702,7 @@ private slots:
         QList<Run> runs;
         automation.setProofRunner([&runs](const QString& paneId, const QString&, const QStringList& commands, int,
                                           std::function<void(const QList<proof::Ran>&)> done,
-                                          std::function<void(bool)> waiting) {
+                                          std::function<void(bool)> waiting, const QStringList&) {
             runs << Run{paneId, commands, std::move(done), std::move(waiting)};
         });
         QList<QPair<int, QJsonObject>> answers;
@@ -3182,6 +3291,8 @@ private slots:
     // closed, as cortlandd does.
     void windowRunsAProofAgain() {
         QTemporaryDir dir;
+        doctortest::EnvGuard state;
+        state.set("XDG_STATE_HOME", dir.filePath("state").toUtf8());
         const QString repo = QFileInfo(dir.path()).canonicalFilePath() + "/repo", flag = dir.filePath("flag");
         QVERIFY(QDir().mkpath(repo));
         IpcServer server(dir.path() + "/c.sock");
@@ -3246,9 +3357,252 @@ private slots:
         const proof::Proof got = proof::stored(request(again).value("proof").toObject());
         QCOMPARE(proof::evidence(got.parts.value(0)), proof::Evidence::Verified);
         QCOMPARE(keptEvidence(), proof::Evidence::Verified);
+        // The kept proof's card has what this run printed.
+        const QVariantList files = prooffiles::list(id, proof::stored(automation.keptProofs().value(0).value("proof").toObject()));
+        QCOMPARE(files.size(), 2);
+        QVERIFY(files[1].toMap().value("exists").toBool());
+        QFile printed(files[1].toMap().value("path").toString());
+        QVERIFY(printed.fileName().startsWith(dir.path()) && printed.open(QIODevice::ReadOnly));
+        QCOMPARE(printed.readAll(), QByteArray("all set\n"));
         QFile log(t.file);
         QVERIFY(log.open(QIODevice::ReadOnly));
         QVERIFY(log.readAll().contains("Run again from the proof card."));
+    }
+
+    // A proof's files (prooffiles.h): private, outside every repository, at a
+    // path that comes from the pane and the time, and gone once the proof is.
+    void proofFilesArePrivateAndCleanedUp() {
+        QTemporaryDir dir;
+        doctortest::EnvGuard state;
+        state.set("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+        const QString base = prooffiles::baseDirectory();
+        QCOMPARE(base, dir.filePath("state/cortland/proofs"));
+        const QString id = "6f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e21";
+        QCOMPARE(prooffiles::directory(id, 42), base + "/" + id + "-42");
+        QVERIFY(!prooffiles::directory("../../x", 42).contains(".."));
+        QVERIFY(prooffiles::directory({}, 42).isEmpty());
+        QVERIFY(prooffiles::directory(id, 0).isEmpty());
+        auto read = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("(none)");
+        };
+        auto write = [](const QString& path, const QByteArray& data) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(data) == data.size();
+        };
+        auto mode = [](const QString& path) {
+            struct stat st{};
+            return ::stat(QFile::encodeName(path).constData(), &st) == 0 ? int(st.st_mode & 0777) : -1;
+        };
+
+        // As written, spacing and unknown keys too.
+        const QByteArray text = "{ \"summary\":\"Done \u2713\",\n  \"mood\": 1, \"parts\": [ {\"asked\": \"a\", \"kind\": \"command\", \"run\": \"true\"},"
+                                " {\"asked\": \"b\", \"proof\": \"said\"},\n {\"asked\": \"c\", \"kind\": \"command\", \"run\": \"make\"} ] }\n";
+        proof::Proof p;
+        QVERIFY(proof::parse(text, &p, nullptr));
+        const QJsonObject arrived = proof::toJson(p);
+        const qint64 at = p.at.toMSecsSinceEpoch();
+        const QString files = prooffiles::ensure(id, at);
+        QCOMPARE(files, prooffiles::directory(id, at));
+        QVERIFY(prooffiles::saveSent(files, QString::fromUtf8(text), arrived));
+        QCOMPARE(read(prooffiles::sentPath(files)), text);
+        QCOMPARE(mode(files), 0700);
+        QCOMPARE(mode(base), 0700);
+        QCOMPARE(mode(prooffiles::sentPath(files)), 0600);
+        // No text (an older cortland-ctl), too much of it, or another proof's:
+        // what did arrive.
+        int n = 0;
+        for (const QString& sent : {QString(), QString::fromUtf8(text) + QString(prooffiles::kMaxSent, ' '),
+                                    QString::fromUtf8(text).replace("Done", "Undone"), QStringLiteral("not json")}) {
+            const QString other = prooffiles::ensure(id, at + ++n);
+            QVERIFY(prooffiles::saveSent(other, sent, arrived));
+            QCOMPARE(QJsonDocument::fromJson(read(prooffiles::sentPath(other))).object(), arrived);
+        }
+
+        // The first run's output, then the next one's in its place.
+        proof::prepareCommands(&p, {});
+        const QString one = prooffiles::partPath(files, 0), three = prooffiles::partPath(files, 2);
+        QCOMPARE(prooffiles::commandFiles(files, p), (QStringList{one, three}));
+        QCOMPARE(prooffiles::commandFiles({}, p), (QStringList{{}, {}}));
+        QCOMPARE(prooffiles::list(id, p).size(), 1);  // still running: only the proof as sent
+        p.parts[0].ran = proof::Ran{"passed", 0, 1, 60, "first", {}};
+        p.parts[2].ran = proof::Ran{"failed", 2, 1, 60, "no rule", {}};
+        QVERIFY(write(OutputFile::partial(one), "first\n") && write(OutputFile::partial(three), "no rule\n"));
+        prooffiles::takeOutput(files, p, true, true);
+        QCOMPARE(read(one), QByteArray("first\n"));
+        QVERIFY(write(OutputFile::partial(one), "stopped"));
+        prooffiles::discardOutput(files);
+        QCOMPARE(read(one), QByteArray("first\n"));
+        QVERIFY(!QFileInfo::exists(OutputFile::partial(one)));
+        QVERIFY(write(OutputFile::partial(one), "second\n"));
+        QVERIFY(write(OutputFile::partial(three), "half"));
+        p.parts[0].ran.output = "second";
+        p.parts[2].ran = proof::Ran{"error", -1, 0, 60, {}, "not run"};
+        prooffiles::takeOutput(files, p, true, true);
+        QCOMPARE(read(one), QByteArray("second\n"));
+        QCOMPARE(QDir(files).entryList(QDir::Files), (QStringList{"part-1.txt", "proof.json"}));
+        // The note and the one that didn't run have nothing to list.
+        const QVariantList listed = prooffiles::list(id, p);
+        QCOMPARE(listed.size(), 2);
+        QCOMPARE(listed[0].toMap().value("path").toString(), prooffiles::sentPath(files));
+        QCOMPARE(listed[1].toMap().value("path").toString(), one);
+        // A link in a file's place isn't offered.
+        QFile::remove(one);
+        QVERIFY(QFile::link("/etc/passwd", one));
+        QVERIFY(!prooffiles::list(id, p)[1].toMap().value("exists").toBool());
+
+        // Cleaned up once it can't be opened, an hour later at the soonest.
+        auto age = [](const QString& path, qint64 seconds) {
+            const timespec t{time_t(QDateTime::currentSecsSinceEpoch() - seconds), 0};
+            const timespec both[2] = {t, t};
+            return ::utimensat(AT_FDCWD, QFile::encodeName(path).constData(), both, 0) == 0;
+        };
+        const QString old = prooffiles::directory(id, at + 1), strangers = prooffiles::directory(id, at + 2),
+                      left = prooffiles::directory(id, at + 3);
+        prooffiles::Keeper keeper;
+        for (const QString& d : {files, old}) keeper.track(d);
+        QVERIFY(age(files, 7200) && age(strangers, 7200) && age(left, 15 * 24 * 3600));
+        keeper.tidy({files});
+        QVERIFY(QFileInfo::exists(files));
+        QVERIFY(QFileInfo::exists(old));        // only just out of use
+        QVERIFY(QFileInfo::exists(strangers));  // another Cortland's
+        QVERIFY(!QFileInfo::exists(left));      // nobody's, for two weeks
+        QVERIFY(age(old, 7200));
+        keeper.tidy({files});
+        QVERIFY(!QFileInfo::exists(old));
+        keeper.tidy({});
+        QVERIFY(QFileInfo::exists(files));  // in use a moment ago
+        QVERIFY(age(files, 7200));
+        keeper.tidy({});
+        QVERIFY(!QFileInfo::exists(files));
+        QVERIFY(QFileInfo::exists("/etc/passwd"));
+
+        // Never in a repository, wherever the data folder is.
+        doctortest::EnvGuard inside;
+        inside.set("XDG_STATE_HOME", dir.filePath("repo/state").toUtf8());
+        QVERIFY(QDir().mkpath(dir.filePath("repo/.git")));
+        QVERIFY(!prooffiles::baseDirectory().startsWith(dir.path()));
+        QVERIFY(prooffiles::ensure(id, 1, dir.filePath("repo/state/x")).isEmpty());
+        QVERIFY(!QFileInfo::exists(dir.filePath("repo/state")));
+    }
+
+    // The card's last section: the proof as sent and each part's output, each
+    // a link with its path that opens the file. One that has gone isn't a
+    // link. (Screenshots in CORTLAND_PROOF_SHOT_DIR when it's set.)
+    void proofCardListsTheRawMaterial() {
+        QTemporaryDir dir;
+        doctortest::EnvGuard state;
+        state.set("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+        proof::Proof p;
+        const QByteArray text = R"({"summary": "Dates in the feed are RFC 822", "parts": [)"
+            R"({"asked": "dates in RFC 822", "kind": "command", "run": "./feed show 1", "expect": {"contains": ["Tue, 01 Dec 2026"]}},)"
+            R"({"asked": "old links keep working", "proof": "I checked a few by hand"},)"
+            R"({"asked": "the linter is clean", "kind": "command", "run": "make lint"},)"
+            R"({"asked": "the front page lists the feed", "kind": "screenshot", "steps": [{"open": "/"}, {"expect": "text=Feed"}]}]})";
+        QVERIFY(proof::parse(text, &p, nullptr));
+        const QString files = prooffiles::ensure("p1", p.at.toMSecsSinceEpoch());
+        QVERIFY(prooffiles::saveSent(files, QString::fromUtf8(text), proof::toJson(p)));
+        p.parts[0].ran = proof::Ran{"passed", 0, 40, 60, "date: Tue, 01 Dec 2026 10:00:00 +0000", {}};
+        p.parts[2].ran = proof::Ran{"passed", 0, 40, 60, {}, {}};
+        p.parts[3].ran = proof::Ran{"passed", -1, 900, 0, {}, {}};
+        for (const QString& path : {prooffiles::partPath(files, 0), prooffiles::sitePath(files)}) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly) && f.write("x\n") == 2);
+        }
+        QVariantMap row{{"paneId", "p1"}, {"title", "feed worker"}, {"proofLevel", "card"}, {"proofRoot", "/repo"},
+                        {"proof", proof::toJson(p).toVariantMap()}};
+        QList<QUrl> opened;
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString&) { return row; };
+        env.checks = [](const QString&, const QVariantMap&) { return proofcard::Checks{"passed", 3, 0, 3}; };
+        env.openUrl = [&](const QUrl& url) { opened << url; };
+        card.setEnvironment(env);
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQuickView window;
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("proofCard", &card);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(900, 1150);
+        window.setSource(QUrl("qrc:/ProofCardView.qml"));
+        QVERIFY(window.rootObject());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        auto named = [&](const QString& name) {
+            QList<QQuickItem*> out;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* in) {
+                if (!in->isVisible()) return;
+                if (in->objectName() == name) out << in;
+                for (QQuickItem* c : in->childItems()) walk(c);
+            };
+            walk(window.rootObject());
+            return out;
+        };
+        auto texts = [&](const QString& name) {
+            QStringList out;
+            for (QQuickItem* i : named(name)) out << i->property("text").toString();
+            return out;
+        };
+        auto click = [&](int i) {
+            // The rows are laid out a moment after they're made.
+            (void)QTest::qWaitFor([&] {
+                const QList<QQuickItem*> rows = named("proofFile");
+                return rows.size() == 3 && rows[1]->y() > rows[0]->y() && rows[2]->y() > rows[1]->y();
+            });
+            QTest::mouseClick(&window, Qt::LeftButton, {}, named("proofFileLabel")[i]->mapToScene(QPointF(8, 8)).toPoint());
+        };
+        auto shot = [&](const char* name) {
+            const QString to = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+            if (to.isEmpty()) return;
+            QTest::qWait(150);
+            QVERIFY(QDir().mkpath(to) && window.grabWindow().save(QDir(to).filePath(QString::fromLatin1(name))));
+        };
+
+        // A remote window's files aren't here: no section.
+        card.show("p1");
+        QTRY_COMPARE(named("proofPart").size(), 4);
+        QCOMPARE(named("proofFiles").size(), 0);
+
+        env.files = [](const QString& pane, const proof::Proof& proof) { return prooffiles::list(pane, proof); };
+        card.setEnvironment(env);
+        card.refresh();
+        // Neither the note nor the command that printed nothing is listed.
+        QTRY_COMPARE(texts("proofFileLabel"), (QStringList{"The proof as sent", "Part 1 output: dates in RFC 822",
+                                                           "Part 4 site log: the front page lists the feed"}));
+        QCOMPARE(texts("proofFilePath"),
+                 (QStringList{prooffiles::sentPath(files), prooffiles::partPath(files, 0), prooffiles::sitePath(files)}));
+        // Below the parts, above the actions.
+        const auto y = [](QQuickItem* i) { return i->mapToScene(QPointF(0, 0)).y(); };
+        QTRY_VERIFY(y(named("proofFiles")[0]) > y(named("proofPart")[3]) && y(named("proofFiles")[0]) < y(named("sendBackButton")[0]));
+        shot("raw-material.png");
+        for (int i = 0; i < 3; ++i) click(i);
+        QCOMPARE(opened, (QList<QUrl>{QUrl::fromLocalFile(prooffiles::sentPath(files)),
+                                      QUrl::fromLocalFile(prooffiles::partPath(files, 0)),
+                                      QUrl::fromLocalFile(prooffiles::sitePath(files))}));
+        opened.clear();
+        // Only the listed files open.
+        card.openFile("/etc/passwd");
+        QVERIFY(opened.isEmpty());
+
+        // Gone since it was listed: the click opens nothing, and it stops
+        // being a link.
+        QVERIFY(QFile::remove(prooffiles::partPath(files, 0)));
+        click(1);
+        QTRY_COMPARE(texts("proofFilePath").value(1), QStringLiteral("not on disk"));
+        QCOMPARE(named("proofFileLabel")[1]->property("color").value<QColor>(), QColor(theme.property("subtext0").toString()));
+        click(1);
+        QVERIFY(opened.isEmpty());
+        shot("raw-material-gone.png");
+
+        // Kept once its pane has closed: the same files.
+        row["paneId"] = "kept:p1@5";
+        row["kept"] = true;
+        row["keptId"] = "p1@5";
+        row["closedPane"] = "p1";
+        card.show("kept:p1@5");
+        QTRY_COMPARE(texts("proofFilePath").value(0), prooffiles::sentPath(files));
     }
 
     void proofGlobsAndConfig() {
@@ -3514,6 +3868,23 @@ private slots:
         QCOMPARE(proof::cardText(p), QStringLiteral("Fixed RSS dates\n~ dates in RFC 822: test feed_dates (test) — the agent's word\n"
                                                     "✗ old links: not proved"));
         QVERIFY(proof::askText().contains("cortland-ctl proof"));
+    }
+
+    // Everywhere an agent is told how to send proof names its proof folder.
+    void proofTextsNameTheProofFolder() {
+        taskboard::Task t;
+        t.id = "tprf3";
+        t.workers << taskboard::Worker{"tprf3.1", "p1", "", "the part", "", "claude", "working"};
+        QFile skill(QStringLiteral(CORTLAND_SOURCE_DIR "/src/agents/cortland-panes/SKILL.md"));
+        QVERIFY(skill.open(QIODevice::ReadOnly));
+        for (const QString& text : {taskboard::brief(t, t.workers[0]), proof::askText(), proof::cardNote(),
+                                    proofcard::sendBackText("again", {}), QString::fromUtf8(skill.readAll())}) {
+            QVERIFY2(text.contains("$CORTLAND_PROOF_DIR"), qPrintable(text));
+            QVERIFY2(text.contains("never in the checkout"), qPrintable(text));
+            QVERIFY2(!text.contains("proof.json"), qPrintable(text));
+        }
+        t.leadPane = "queue:/repo";  // sends none
+        QVERIFY(!taskboard::brief(t, t.workers[0]).contains("CORTLAND_PROOF_DIR"));
     }
 
     // A worker's brief, the mail that asks for proof and the skill all say
@@ -4232,6 +4603,261 @@ private slots:
         }
     }
 
+    void keptProofShowsOnItsLeadsRow() {
+        KeptRig rig;
+        const QStringList order = rig.order();
+        QCOMPARE(order, QStringList({"other", "lead"}));
+        const QVariantMap before = rig.row("lead");
+        QCOMPARE(before.value("proofTitle").toString(), QStringLiteral("Proof ready"));
+
+        // Two, newest first, and no row of their own.
+        const QJsonObject impl = rig.worker(0, 5000), docs = rig.worker(1, 2000);
+        rig.keep({docs, impl});
+        QCOMPARE(rig.order(), order);
+        QCOMPARE(rig.lines(), QStringList({"docs · Move the button", "impl · Move the button"}));
+        QVERIFY(rig.lines("other").isEmpty());
+        // The lead's row is otherwise as it was, with its own proof.
+        const QVariantMap after = rig.row("lead");
+        for (auto it = before.cbegin(); it != before.cend(); ++it)
+            if (it.key() != "status" && it.key() != "sinceSeconds") QVERIFY2(after.value(it.key()) == it.value(), qPrintable(it.key()));
+        QCOMPARE(after.size(), before.size() + 1);
+        QCOMPARE(rig.automation.inboxNeedsYou(), 0);
+
+        // Each opens its own proof card.
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString& pane) { return rig.automation.inboxRow(pane); };
+        card.setEnvironment(env);
+        card.show(KeptRig::rowId(impl));
+        QVERIFY(card.shown() && card.closed() && !card.stale());
+        QCOMPARE(card.summary(), QStringLiteral("impl"));
+        card.show("lead");
+        QCOMPARE(card.summary(), QStringLiteral("The lead's own"));
+        card.show(KeptRig::rowId(impl));
+
+        // Dismissing one leaves the other.
+        rig.automation.dismissKeptProof(docs.value("id").toString());
+        QCOMPARE(rig.lines(), QStringList{"impl · Move the button"});
+        QCOMPARE(rig.order(), order);
+
+        // The lead closes: a row of its own, that names the task. An open
+        // card stays right.
+        rig.close("lead");
+        QCOMPARE(rig.order(), QStringList({"other", KeptRig::rowId(impl)}));
+        QVariantMap own = rig.row(KeptRig::rowId(impl));
+        QCOMPARE(own.value("from").toString(), QStringLiteral("Move the button"));
+        QCOMPARE(own.value("title").toString(), QStringLiteral("impl"));
+        card.refresh();
+        QVERIFY(!card.stale());
+
+        // Listed again: back on its row, until the task is gone.
+        rig.open("lead", "working", 0);
+        QCOMPARE(rig.lines(), QStringList{"impl · Move the button"});
+        rig.setTask(false);
+        QVERIFY(rig.lines().isEmpty());
+        QCOMPARE(rig.order().last(), KeptRig::rowId(impl));
+        QCOMPARE(rig.row(KeptRig::rowId(impl)).value("from").toString(), QStringLiteral("Move the button"));
+        rig.automation.dismissKeptProof(impl.value("id").toString());
+        QCOMPARE(rig.order().size(), 2);
+    }
+
+    void keptProofFromAPlainPaneSaysItsAgentAndTab() {
+        KeptRig rig;
+        // Whole titles, whatever they hold.
+        const QList<std::pair<QJsonObject, QString>> cases{
+            {rig.plain("p1", "claude", "Fix feeds"), "Claude · tab Fix feeds"},
+            {rig.plain("p2", "opencode", {}), "OpenCode"},
+            {rig.plain("p3", {}, "%1 and %2"), "Tab %1 and %2"},
+            {rig.plain("p4", "claude", "%1"), "Claude · tab %1"},
+            {rig.plain("p5", {}, {}), {}},  // as saved before either was recorded
+        };
+        QJsonArray kept;
+        for (const auto& [entry, from] : cases) kept << entry;
+        QVERIFY(!cases[4].first.contains("agent") && !cases[4].first.contains("tab"));
+        rig.keep(kept);
+        QCOMPARE(rig.order().size(), 2 + cases.size());
+        for (const auto& [entry, from] : cases) {
+            const QVariantMap row = rig.row(KeptRig::rowId(entry));
+            QCOMPARE(row.value("from").toString(), from);
+            QCOMPARE(row.value("title").toString(), QFileInfo(rig.repo.path()).fileName());
+            QVERIFY(!row.value("proofLevel").toString().isEmpty());
+        }
+        QVERIFY(rig.lines().isEmpty());
+
+        // Which agent: its log, else the program running, else its command.
+        QCOMPARE(keptproof::agentName("/home/a/.codex/sessions/2026/x.jsonl", "claude", {}), QStringLiteral("codex"));
+        QCOMPARE(keptproof::agentName({}, "pi", {"claude"}), QStringLiteral("pi"));
+        QCOMPARE(keptproof::agentName({}, "bash", {"/usr/bin/antigravity"}), QStringLiteral("agy"));
+        QCOMPARE(keptproof::agentName({}, "bash", {}), QString());
+    }
+
+    // A window that keeps its own (no cortlandd) records both as the pane
+    // closes, though the agent has exited by then.
+    void windowRecordsAgentAndTabOfAClosedPane() {
+        Automation automation;
+        automation.setKeptProofs([] { return false; }, {});
+        const QString pane = "71717171-7171-4717-8717-7171717170aa";
+        {
+            TerminalView view;
+            view.setPaneId(pane);
+            view.setProperty("tabId", "tab-1");
+            automation.registerPane(&view);
+            automation.tabTitleChanged("tab-1", "Old title");
+            automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", pane}, {"agent", "claude"},
+                                              {"logPath", QDir::homePath() + "/.claude/projects/p/a.jsonl"},
+                                              {"telemetry", QJsonObject{{"model", "claude-opus-5-6"}}}});
+            automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", pane}, {"proof", KeptRig::proofJson("Mine")}});
+            view.applyDaemonAgentState({{"state", "done"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}});
+            (void)automation.agentInbox();
+            automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", pane}, {"telemetry", QJsonObject{}}});
+            automation.tabTitleChanged("tab-1", "Fix feeds");
+            QCOMPARE(automation.inboxRow(pane).value("proofLevel").toString(), QStringLiteral("card"));
+        }
+        QCOMPARE(automation.keptProofs().size(), 1);
+        QCOMPARE(automation.keptProofs()[0].value("agent").toString(), QStringLiteral("claude"));
+        QCOMPARE(automation.keptProofs()[0].value("tab").toString(), QStringLiteral("Fix feeds"));
+        QCOMPARE(automation.agentInbox().last().toMap().value("from").toString(), QStringLiteral("Claude · tab Fix feeds"));
+    }
+
+    // The real Agents panel: each kept proof is opened and dismissed on its
+    // own, on its lead's row or its own, by mouse and by keyboard.
+    // (Screenshots in CORTLAND_KEPT_SHOT_DIR when it's set.)
+    void agentsPanelOpensAndDismissesEachKeptProof() {
+        KeptRig rig;
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString& pane) { return rig.automation.inboxRow(pane); };
+        card.setEnvironment(env);
+        FakePanelWindow win;
+        FakeTurnTracker turns;
+        QQmlPropertyMap config, approvals, multi, verify, risks;
+        config.insert("sidebarTextScale", 1.0);
+        approvals.insert("count", 0);
+        approvals.insert("pending", QVariantList());
+        multi.insert("openedElsewhere", QVariantList());
+        verify.insert("paneChecks", QVariantMap());
+        QQuickView window;
+        auto* ctx = window.rootContext();
+        const QList<std::pair<const char*, QObject*>> objects{
+            {"appTheme", &theme}, {"config", &config}, {"automation", &rig.automation}, {"proofCard", &card},
+            {"win", &win}, {"approvals", &approvals}, {"multiWindow", &multi}, {"turnTracker", &turns},
+            {"verifyModel", &verify}, {"riskCenter", &risks}};
+        for (const auto& [name, object] : objects) ctx->setContextProperty(name, object);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(340, 620);
+        window.setSource(QUrl("qrc:/AgentsPanel.qml"));
+        QVERIFY(window.rootObject());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        auto named = [&](const QString& name) {
+            QList<QQuickItem*> out;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* in) {
+                if (!in->isVisible()) return;
+                if (in->objectName() == name) out << in;
+                for (QQuickItem* c : in->childItems()) walk(c);
+            };
+            walk(window.rootObject());
+            std::sort(out.begin(), out.end(), [](QQuickItem* a, QQuickItem* b) { return a->mapToScene({}).y() < b->mapToScene({}).y(); });
+            return out;
+        };
+        auto texts = [&](const QString& name) {
+            QStringList out;
+            for (QQuickItem* i : named(name)) out << i->property("text").toString();
+            return out;
+        };
+        auto click = [&](QQuickItem* item) {
+            QTest::mouseClick(&window, Qt::LeftButton, {}, item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+        };
+        auto show = [&](const QJsonArray& kept) {
+            rig.keep(kept);
+            rig.automation.refreshInbox();
+            QVERIFY(QQuickTest::qWaitForPolish(&window));
+        };
+        auto shot = [&](const QString& name) {
+            const QString to = qEnvironmentVariable("CORTLAND_KEPT_SHOT_DIR");
+            if (to.isEmpty()) return;
+            QTest::qWait(250);
+            QVERIFY(window.grabWindow().save(to + "/" + name + ".png"));
+        };
+        auto ids = [&] {
+            QStringList out;
+            for (const QJsonObject& e : rig.automation.keptProofs()) out << KeptRig::rowId(e);
+            return out;
+        };
+        const QJsonObject impl = rig.worker(0, 5000), docs = rig.worker(1, 2000), plain = rig.plain("p1", "claude", "Fix feeds");
+        const QStringList both{"✓ docs · Move the button", "✓ impl · Move the button"};
+
+        show({plain, docs, impl});
+        QCOMPARE(texts("keptText"), both);
+        QCOMPARE(texts("keptFrom"), QStringList{"Claude · tab Fix feeds"});
+        QCOMPARE(named("proofCard").size(), 2);  // the lead's own, and the plain pane's
+        shot("panel-lead-with-two-and-plain-pane");
+
+        // By mouse: a line opens its proof, not the lead; Dismiss takes only it.
+        click(named("keptText")[1]);
+        QCOMPARE(win.proofs, QStringList{KeptRig::rowId(impl)});
+        QVERIFY(win.agents.isEmpty());
+        click(named("dismissKeptLine")[0]);
+        rig.automation.refreshInbox();
+        QTRY_COMPARE(texts("keptText"), QStringList{both[1]});
+        QCOMPARE(ids(), QStringList({KeptRig::rowId(plain), KeptRig::rowId(impl)}));
+        QCOMPARE(win.proofs.size(), 1);
+        shot("panel-after-dismissing-one");
+        click(named("dismissKept")[0]);
+        rig.automation.refreshInbox();
+        QTRY_VERIFY(named("keptFrom").isEmpty());
+        QCOMPARE(ids(), QStringList{KeptRig::rowId(impl)});
+
+        // A kept proof that's only a line opens by it too.
+        QJsonObject line = rig.plain("p2", "claude", "Fix feeds"), sent = line["proof"].toObject();
+        sent.remove("want");
+        line["proof"] = sent;
+        show({line, impl});
+        QCOMPARE(named("proofLine").size(), 1);
+        click(named("proofLine")[0]);
+        QCOMPARE(win.proofs.last(), KeptRig::rowId(line));
+
+        // By keyboard: down past the lead to its lines, one by one.
+        show({plain, docs, impl});
+        win.proofs.clear();
+        QVERIFY(QMetaObject::invokeMethod(window.rootObject(), "focusInbox"));
+        auto* list = window.rootObject()->findChild<QQuickItem*>("agentList");
+        QVERIFY(list);
+        list->setProperty("selectedPane", "other");
+        auto selected = [&] { return list->property("selectedPane").toString(); };
+        for (const QString& next : {QString("lead"), KeptRig::rowId(docs), KeptRig::rowId(impl), KeptRig::rowId(plain),
+                                    KeptRig::rowId(plain)}) {
+            QTest::keyClick(&window, Qt::Key_Down);
+            QCOMPARE(selected(), next);
+        }
+        QTest::keyClick(&window, Qt::Key_Up);
+        QCOMPARE(selected(), KeptRig::rowId(impl));
+        QTest::keyClick(&window, Qt::Key_Return);
+        QCOMPARE(win.proofs, QStringList{KeptRig::rowId(impl)});
+        QTest::keyClick(&window, Qt::Key_Delete);
+        QCOMPARE(ids(), QStringList({KeptRig::rowId(plain), KeptRig::rowId(docs)}));
+        QCOMPARE(selected(), QStringLiteral("lead"));
+        rig.automation.refreshInbox();
+        QTRY_COMPARE(texts("keptText"), QStringList{both[0]});
+        // Delete on the lead itself does nothing.
+        QTest::keyClick(&window, Qt::Key_Delete);
+        QCOMPARE(ids().size(), 2);
+
+        // The selected one follows its proof to a row of its own.
+        QTest::keyClick(&window, Qt::Key_Down);
+        QCOMPARE(selected(), KeptRig::rowId(docs));
+        rig.close("lead");
+        rig.automation.refreshInbox();
+        QTRY_COMPARE(texts("keptFrom"), QStringList({"Claude · tab Fix feeds", "Move the button"}));
+        QVERIFY(named("keptText").isEmpty());
+        QCOMPARE(selected(), KeptRig::rowId(docs));
+        shot("panel-lead-closed");
+        QTest::keyClick(&window, Qt::Key_Delete);
+        QCOMPARE(ids(), QStringList{KeptRig::rowId(plain)});
+    }
+
     void proofCardVerdictAndChecklist() {
         using proofcard::Checks;
         using proofcard::Coverage;
@@ -4323,6 +4949,31 @@ private slots:
         QVERIFY2(back.contains("Not verified yet:\n- button on the left (the agent's word)\n- same colour\n"
                                "- run it (the agent's word)"),
                  qPrintable(back));
+
+        // No marks: exactly as it was before parts could be marked.
+        const QString rest = "\n\nNot verified yet:\n- button on the left (the agent's word)\n- same colour\n"
+                             "- run it (the agent's word)\n\n"
+                             "Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and "
+                             "each screenshot part an \"expect\" step, so Cortland can check them.\n" + proof::inputNote();
+        const QString start = proof::sentBackStart() + "\n";
+        QCOMPARE(back, start + "Make it blue" + rest);
+        using Mark = proofcard::PartMark::Mark;
+        // One taken off again, its note kept in case it's marked again: not a mark.
+        QCOMPARE(proofcard::sendBackText("Make it blue", p, {{0, {Mark::None, "hm"}}}), back);
+        QCOMPARE(proofcard::feedbackText(" Make it blue ", p, {}), QStringLiteral("Make it blue"));
+        // One not fine, with a note, and nothing else said.
+        QCOMPARE(proofcard::sendBackText("", p, {{1, {Mark::NotFine, " it's\ngreen "}}}),
+                 start + "Parts that are not fine:\n- 2. same colour\n  Note: it's green" + rest);
+        // A mix and a general note. The part not marked isn't in the feedback.
+        proof::Proof four = p;
+        four.parts << p.parts[0];
+        four.parts[3].asked = "never\nmarked";
+        const proofcard::PartMarks mix{{0, {Mark::NotFine, "it's on the right"}}, {1, {Mark::Fine, {}}},
+                                       {2, {Mark::Fine, "nice"}}, {9, {Mark::NotFine, "no such part"}}};
+        const QString feedback = "Parts that are not fine:\n- 1. button on the left\n  Note: it's on the right\n\n"
+                                 "Parts that are fine:\n- 2. same colour\n- 3. run it\n  Note: nice\n\nNearly there";
+        QCOMPARE(proofcard::feedbackText("Nearly there", four, mix), feedback);
+        QVERIFY(proofcard::sendBackText("Nearly there", four, mix).startsWith(start + feedback + "\n\nNot verified yet:"));
 
         using W = proofcard::MergeWay;
         QCOMPARE(proofcard::mergeWay(true, true, "b"), W::Worktree);
@@ -6990,6 +7641,212 @@ private slots:
         QCOMPARE(rig.sent.size(), 1);
     }
 
+    // Parts marked fine or not fine, on the card: what's sent, what's kept when
+    // it closes, and what another proof does to them.
+    void proofCardMarksEachPart() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(1000, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        rig.window->requestActivate();
+        QTRY_COMPARE(rig.tabs(), 1);
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
+                                   {"asked": "the button is on the left", "proof": "tst_main passes", "kind": "test"},
+                                   {"asked": "it keeps its colour", "proof": "Looked at it in both themes"},
+                                   {"asked": "the docs say so", "proof": "README.md, Buttons"}]})",
+                             &p, nullptr));
+        p.at = QDateTime::currentDateTimeUtc();
+        QVariantMap row = rig.rows.value("agent-1").toMap();
+        auto setProof = [&](const proof::Proof& to) {
+            row["proof"] = proof::toJson(to).toVariantMap();
+            rig.rows["agent-1"] = row;
+        };
+        setProof(p);
+        const QString shots = qEnvironmentVariable("CORTLAND_PROOF_SHOT_DIR");
+        auto shot = [&](const QString& name) {
+            if (shots.isEmpty()) return;
+            QDir().mkpath(shots);
+            QTest::qWait(300);
+            QVERIFY(rig.window->grabWindow().save(QDir(shots).filePath(name + ".png")));
+        };
+        // The visible `name` in the n-th part (0 based), or null.
+        auto in = [&](int part, const QString& name) -> QQuickItem* {
+            QList<QQuickItem*> found;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* i) {
+                if (i->objectName() == "proofPart") found << i;
+                for (QQuickItem* c : i->childItems()) walk(c);
+            };
+            walk(rig.window->contentItem());
+            return part < found.size() ? rig.find(name, found[part]) : nullptr;
+        };
+        auto press = [&](QQuickItem* b) {
+            QTest::qWait(50);
+            if (b) rig.click(b);
+            return b != nullptr;
+        };
+        auto markOf = [&](int part) { return rig.card.marks().value(part).toMap().value("mark").toString(); };
+        auto noteOf = [&](int part) {
+            QQuickItem* f = in(part, "partNote");
+            return f ? f->property("text").toString() : QStringLiteral("(hidden)");
+        };
+        auto canSend = [&] {
+            QQuickItem* b = rig.find("sendNoteButton");
+            return b && b->isEnabled();
+        };
+
+        rig.showCard();
+        QTRY_VERIFY(in(2, "partFine"));
+        QCOMPARE(in(1, "proofPartAsked")->property("text").toString(), QStringLiteral("2. it keeps its colour"));
+        QCOMPARE(noteOf(0), QStringLiteral("(hidden)"));
+        // Only fine, and no note: nothing for the agent to do.
+        QVERIFY(press(in(1, "partFine")));
+        QCOMPARE(markOf(1), QStringLiteral("fine"));
+        QVERIFY(press(rig.find("sendBackButton")));
+        QTRY_VERIFY(rig.find("sendNoteButton"));
+        QVERIFY(!canSend());
+        QVERIFY(!rig.card.sendBack(""));
+        // Not fine: its note has the keys, and keeps them through news about
+        // the same proof.
+        QVERIFY(press(in(0, "partNotFine")));
+        QCOMPARE(markOf(0), QStringLiteral("notFine"));
+        QVERIFY(canSend());
+        rig.type("still on");
+        p.parts[0].ran.output = "news";
+        setProof(p);
+        rig.card.refresh();
+        rig.type(" the right");
+        QCOMPARE(noteOf(0), QStringLiteral("still on the right"));
+        // Taken off and put back: the note is still there.
+        QVERIFY(press(in(0, "partNotFine")));
+        QCOMPARE(markOf(0), QString());
+        QCOMPARE(noteOf(0), QStringLiteral("(hidden)"));
+        QVERIFY(!canSend());
+        QVERIFY(press(in(0, "partNotFine")));
+        QCOMPARE(noteOf(0), QStringLiteral("still on the right"));
+        QVERIFY(press(in(2, "partFine")));
+        rig.card.setDraft("Nearly there");
+        QTRY_COMPARE(rig.find("sendBackNote")->property("text").toString(), QStringLiteral("Nearly there"));
+        shot("card-with-marks");
+
+        // Closed, and opened again: all back, on their own card only.
+        rig.card.close();
+        rig.showCard("agent-2");
+        QCOMPARE(rig.card.partsFine() + rig.card.partsNotFine(), 0);
+        QCOMPARE(noteOf(0), QStringLiteral("(hidden)"));
+        rig.showCard();
+        QCOMPARE(rig.card.partsNotFine(), 1);
+        QCOMPARE(rig.card.partsFine(), 2);
+        QCOMPARE(rig.card.draft(), QStringLiteral("Nearly there"));
+        QTRY_COMPARE(noteOf(0), QStringLiteral("still on the right"));
+
+        // Sent: in the message, and gone from the card.
+        QVERIFY(press(rig.find("sendNoteButton")));
+        QCOMPARE(rig.sent.size(), 1);
+        const QString said = "Parts that are not fine:\n- 1. the button is on the left\n  Note: still on the right\n\n"
+                             "Parts that are fine:\n- 2. it keeps its colour\n- 3. the docs say so\n\nNearly there";
+        QVERIFY2(rig.sent[0].startsWith(proof::sentBackStart() + "\n" + said + "\n\n"), qPrintable(rig.sent[0]));
+        QCOMPARE(rig.card.partsFine() + rig.card.partsNotFine(), 0);
+        QCOMPARE(rig.card.draft(), QString());
+        QCOMPARE(noteOf(0), QStringLiteral("(hidden)"));
+        QVERIFY(!rig.find("sendBackNote"));
+
+        // Another proof while the card is closed, with the same parts: the
+        // marks were about the old one, the note may still hold.
+        rig.card.markPart(0, "notFine");
+        rig.card.setPartNote(0, "old");
+        rig.card.setDraft("general");
+        rig.card.close();
+        p.at = p.at.addSecs(60);
+        setProof(p);
+        rig.showCard();
+        QCOMPARE(markOf(0), QString());
+        QCOMPARE(rig.card.draft(), QStringLiteral("general"));
+        // And while it's open.
+        rig.card.markPart(1, "notFine");
+        rig.card.setPartNote(1, "old");
+        p.at = p.at.addSecs(60);
+        p.parts.removeFirst();
+        setProof(p);
+        rig.card.refresh();
+        QCOMPARE(rig.card.partsNotFine(), 0);
+        QCOMPARE(rig.card.draft(), QStringLiteral("general"));
+        QVERIFY(!in(2, "partFine"));
+        QCOMPARE(noteOf(1), QStringLiteral("(hidden)"));
+
+        // Cancel discards the marks with the note.
+        rig.card.markPart(1, "notFine");
+        QTRY_VERIFY(rig.find("cancelNoteButton"));
+        QVERIFY(press(rig.find("cancelNoteButton")));
+        QCOMPARE(rig.card.partsNotFine(), 0);
+        QCOMPARE(rig.card.draft(), QString());
+        QVERIFY(!rig.find("sendBackNote"));
+
+        // Its pane has closed: no marks.
+        row["kept"] = true;
+        row["keptId"] = "agent-1@1";
+        setProof(p);
+        rig.card.refresh();
+        QVERIFY(rig.card.closed());
+        QVERIFY(!in(0, "partFine"));
+        rig.card.markPart(0, "notFine");
+        QCOMPARE(rig.card.partsNotFine(), 0);
+        // Out of date: none either.
+        row.remove("kept");
+        row.remove("keptId");
+        setProof(p);
+        rig.card.refresh();
+        QVERIFY(in(0, "partFine"));
+        rig.rows.remove("agent-1");
+        rig.card.refresh();
+        QVERIFY(rig.card.stale());
+        QVERIFY(!in(0, "partFine"));
+        QCOMPARE(rig.sent.size(), 1);
+    }
+
+    // A headless worker's marks go through cortlandd, like its note: kept until
+    // they're delivered, and if they changed on the way.
+    void proofCardKeepsMarksThatWereNotDelivered() {
+        proof::Proof p;
+        p.summary = "s";
+        p.at = QDateTime::currentDateTimeUtc();
+        proof::Part part;
+        part.asked = "a";
+        p.parts = {part, part};
+        const QVariantMap row{{"proofLevel", "card"}, {"proof", proof::toJson(p).toVariantMap()}};
+        ProofCard::Reply answer;
+        QString text;
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString&) { return row; };
+        env.request = [&](const QJsonObject& r, ProofCard::Reply reply) {
+            text = r.value("text").toString();
+            answer = reply;
+        };
+        card.setEnvironment(env);
+        QSignalSpy sent(&card, &ProofCard::sentBack);
+        card.show("w1");
+        card.markPart(5, "notFine");  // no such part
+        QCOMPARE(card.partsNotFine(), 0);
+        card.markPart(1, "notFine");
+        QVERIFY(card.sendBack(""));
+        QVERIFY(text.contains("Parts that are not fine:\n- 2. a"));
+        answer(false, {}, "not running");
+        QCOMPARE(card.partsNotFine(), 1);
+        // Changed on the way: kept, though the note has gone.
+        card.setDraft("n");
+        QVERIFY(card.sendBack("n"));
+        card.setPartNote(1, "more");
+        answer(true, {}, {});
+        QCOMPARE(card.draft(), QString());
+        QCOMPARE(card.partsNotFine(), 1);
+        QCOMPARE(sent.size(), 0);
+        QVERIFY(card.sendBack(""));
+        answer(true, {}, {});
+        QCOMPARE(card.partsNotFine(), 0);
+        QCOMPARE(sent.size(), 1);
+    }
+
     // A headless worker's note goes through cortlandd: kept until it's delivered,
     // whichever card shows by then.
     void proofCardKeepsANoteThatWasNotDelivered() {
@@ -7049,6 +7906,7 @@ private slots:
                                    {"asked": "button on the left", "proof": "tst_main passes", "kind": "test"},
                                    {"asked": "same colour", "proof": ""}]})",
                              &p, nullptr));
+        p.at = QDateTime::currentDateTimeUtc();
         taskboard::Task task;
         task.id = "tcard";
         task.title = "card";
@@ -7121,12 +7979,20 @@ private slots:
         // parts that have no proof; its task records it (task_send_back), so
         // the worker is working again and the proof shown is set aside.
         QVERIFY(!card.sendBack("  "));
+        card.markPart(0, "fine");
+        QVERIFY(!card.sendBack("  "));
+        card.markPart(1, "notFine");
+        card.setPartNote(1, "it's green");
         QVERIFY(card.sendBack("Make it the same colour"));
         QCOMPARE(pasted.size(), 1);
         QVERIFY(pasted[0].contains("Make it the same colour"));
         QVERIFY(pasted[0].contains("- same colour"));
         QCOMPARE(requests.last().value("action").toString(), QStringLiteral("task_send_back"));
-        QCOMPARE(requests.last().value("text").toString(), QStringLiteral("Make it the same colour"));
+        // The parts marked, too, so the lead sees them in the task.
+        const QString recorded = "Parts that are not fine:\n- 2. same colour\n  Note: it's green\n\n"
+                                 "Parts that are fine:\n- 1. button on the left\n\nMake it the same colour";
+        QCOMPARE(requests.last().value("text").toString(), recorded);
+        QVERIFY(pasted[0].contains(recorded));
         QTRY_VERIFY(card.stale());
         QVERIFY(!card.canSendBack());
         status = {};
@@ -8270,6 +9136,272 @@ private slots:
         if (!runtime.isEmpty()) qputenv("XDG_RUNTIME_DIR", runtime);
         QVERIFY(unset.endsWith("/cortland/pastes"));
         QVERIFY2(!unset.startsWith(QDir::tempPath() + "/"), qPrintable(unset));
+    }
+
+    void proofFoldersArePrivatePerPaneAndPruned() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath() + "/cortland/proof";
+        const QString a = proofdir::ensure("pane-a", base), b = proofdir::ensure("pane-b", base);
+        QCOMPARE(a, base + "/pane-a");
+        QCOMPARE(b, base + "/pane-b");
+        QCOMPARE(proofdir::ensure("pane-a", base), a);
+        const auto ownerOnly = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+        for (const QString& d : {base, a, b})
+            QCOMPARE(QFileInfo(d).permissions() & ~(QFileDevice::ReadUser | QFileDevice::WriteUser | QFileDevice::ExeUser), ownerOnly);
+        QVERIFY(proofdir::ensure({}, base).isEmpty());
+        // An id can't lead out of the base, and a link isn't taken for a folder.
+        QCOMPARE(QFileInfo(proofdir::ensure("../../out", base)).path(), base);
+        QVERIFY(QDir().mkpath(dir.path() + "/elsewhere"));
+        write(dir.path() + "/elsewhere/keep.txt", "x");
+        QVERIFY(QFile::link(dir.path() + "/elsewhere", base + "/pane-l"));
+        QVERIFY(proofdir::ensure("pane-l", base).isEmpty());
+
+        // Old ones go, contents and all; links in them aren't followed.
+        write(a + "/proof.json", "{}");
+        QVERIFY(QFile::link(dir.path() + "/elsewhere", a + "/link"));
+        const timespec old[2] = {{::time(nullptr) - 8 * 86400, 0}, {::time(nullptr) - 8 * 86400, 0}};
+        for (const QString& d : {a, b}) QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(d).constData(), old, 0), 0);
+        proofdir::keep(b);  // a pane still has it
+        QCOMPARE(proofdir::pruneOld(base), 1);
+        QVERIFY(!QFileInfo::exists(a));
+        QVERIFY(QFileInfo::exists(b));
+        QVERIFY(QFileInfo::exists(dir.path() + "/elsewhere/keep.txt"));
+    }
+
+    // Every pane is told its folder, and it's there before the pane starts.
+    void paneLaunchGivesAProofFolder() {
+        panelaunch::Request req;
+        req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        // Neither the launching process's nor the request's own is used.
+        req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/bash", "CORTLAND_PROOF_DIR=/inherited"};
+        req.extraEnv = {"CORTLAND_PROOF_DIR=/asked/for"};
+        const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
+        QVERIFY(r.ok);
+        QVERIFY(!r.proofDir.isEmpty());
+        auto tidy = qScopeGuard([dir = r.proofDir] { QDir().rmdir(dir); });
+        QCOMPARE(QFileInfo(r.proofDir).fileName(), req.paneId);
+        QVERIFY(QFileInfo(r.proofDir).isDir());
+        QVERIFY(r.mergedEnv.contains("CORTLAND_PROOF_DIR=" + r.proofDir));
+        QCOMPARE(r.mergedEnv.filter("CORTLAND_PROOF_DIR=").size(), 1);
+        // No pane, no folder, and none inherited.
+        req.paneId.clear();
+        QVERIFY(panelaunch::prepare(panelaunch::buildSpec({}, req)).mergedEnv.contains("CORTLAND_PROOF_DIR="));
+    }
+
+    // In the window (no cortlandd): a pane's own proof folder is let through,
+    // and naming another pane doesn't open that one's.
+    void windowBindsTheProofFolderToTheCaller() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        Automation automation;
+        ApprovalDesk desk;
+        approval::Policy p;
+        p.alwaysAsk = {"*.json"};
+        desk.setPolicy(p);
+        automation.setApprovalDesk(&desk);
+        TestTerminalView a, b;
+        for (TestTerminalView* v : {&a, &b}) {
+            v->classBegin();
+            v->setPaneId(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            v->setSize(QSizeF(800, 500));
+            v->setProperty("shellIntegration", false);
+            v->setProperty("argv", QStringList{"/bin/sh", "-c", "exec sleep 60"});
+            v->setWorkingDirectory(dir.path());
+            v->componentComplete();
+            automation.registerPane(v);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(a.processId() > 0 && b.processId() > 0, 10000);
+        QVERIFY(!a.sandboxed() && !b.sandboxed());
+        QVERIFY(!a.proofDir().isEmpty() && !b.proofDir().isEmpty() && a.proofDir() != b.proofDir());
+        auto tidy = qScopeGuard([x = a.proofDir(), y = b.proofDir()] { QDir().rmdir(x); QDir().rmdir(y); });
+        // Whether an edit asks, sent from `from`'s process and naming `named`.
+        auto asks = [&](qint64 from, const TerminalView& named, const QString& path) {
+            QJsonObject reply;
+            auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+            c->setPeerPid(from);
+            automation.handle(c, QJsonDocument(QJsonObject{{"action", "show_diff"}, {"pane_id", named.paneId()}, {"path", path},
+                                                           {"old", ""}, {"new", "{}"}}).toJson(QJsonDocument::Compact));
+            const QVariantList waiting = desk.pending();
+            for (const QVariant& e : waiting) desk.withdraw(e.toMap().value("id").toInt());
+            return waiting.size() == 1 && !reply.value("accepted").toBool();
+        };
+        QVERIFY(!asks(a.processId(), a, a.proofDir() + "/proof.json"));
+        QVERIFY(!asks(b.processId(), b, b.proofDir() + "/proof.json"));
+        QVERIFY(asks(a.processId(), b, b.proofDir() + "/proof.json"));
+        QVERIFY(asks(a.processId(), a, b.proofDir() + "/proof.json"));
+        QVERIFY(asks(0, b, b.proofDir() + "/proof.json"));  // from no known pane
+        QVERIFY(asks(a.processId(), a, dir.path() + "/proof.json"));
+        // The folder it says a process has is its own pane's too.
+        auto folder = [&](qint64 from) {
+            QJsonObject reply;
+            auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+            c->setPeerPid(from);
+            automation.handle(c, QJsonDocument(QJsonObject{{"action", "pane_proof_dir"}, {"pane_id", b.paneId()}}).toJson(QJsonDocument::Compact));
+            return reply.value("result").toObject().value("path").toString();
+        };
+        QCOMPARE(folder(a.processId()), a.proofDir());
+        QCOMPARE(folder(0), QString());
+    }
+
+    // A cache folder inside a checkout or worktree, also through a link, isn't
+    // used: the folder is outside every repository.
+    void proofFolderIsNeverInARepository() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        QVERIFY(QDir().mkpath(base + "/checkout/.git") && QDir().mkpath(base + "/worktree") && QDir().mkpath(base + "/plain"));
+        write(base + "/worktree/.git", "gitdir: /somewhere\n");
+        QVERIFY(QDir().mkpath(base + "/checkout/sub"));
+        QVERIFY(QFile::link(base + "/checkout/sub", base + "/link"));
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR"), cache = qgetenv("XDG_CACHE_HOME");
+        auto restore = qScopeGuard([&] {
+            if (runtime.isNull()) qunsetenv("XDG_RUNTIME_DIR"); else qputenv("XDG_RUNTIME_DIR", runtime);
+            if (cache.isNull()) qunsetenv("XDG_CACHE_HOME"); else qputenv("XDG_CACHE_HOME", cache);
+        });
+        qunsetenv("XDG_RUNTIME_DIR");
+        for (const QString& in : {base + "/checkout/.cache", base + "/worktree/.cache", base + "/link/.cache"}) {
+            qputenv("XDG_CACHE_HOME", in.toUtf8());
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/bash"};
+            req.startDirectory = base + "/checkout";
+            const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
+            QVERIFY(r.ok);
+            QCOMPARE(r.proofDir, QStringLiteral("/tmp/cortland-proof-%1/%2").arg(::getuid()).arg(req.paneId));
+            auto tidy = qScopeGuard([d = r.proofDir] { QDir().rmdir(d); });
+            QVERIFY(r.mergedEnv.contains("CORTLAND_PROOF_DIR=" + r.proofDir));
+            const auto others = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+                                QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+            for (const QString& d : {r.proofDir, QFileInfo(r.proofDir).path()}) QVERIFY(!(QFileInfo(d).permissions() & others));
+            QVERIFY(!QFileInfo::exists(in + "/cortland/proof"));
+            QVERIFY(proofdir::ensure("pane-a", in + "/cortland/proof").isEmpty());  // nor when named
+            QVERIFY(!QFileInfo::exists(in + "/cortland/proof"));
+        }
+        qputenv("XDG_CACHE_HOME", (base + "/plain").toUtf8());
+        QCOMPARE(proofdir::baseDirectory(), base + "/plain/cortland/proof");
+    }
+
+    // A real sandboxed pane writes in its folder under the name it was told.
+    void sandboxedPaneWritesItsProofFolder() {
+        Sandbox::setBwrapPathOverride({});
+        QProcess probe;
+        probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
+        if (!probe.waitForFinished(10000) || probe.exitCode() != 0) QSKIP("bwrap can't create namespaces here");
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QByteArray home = qgetenv("HOME"), runtime = qgetenv("XDG_RUNTIME_DIR");
+        auto restore = qScopeGuard([&] {
+            qputenv("HOME", home);
+            if (runtime.isNull()) qunsetenv("XDG_RUNTIME_DIR"); else qputenv("XDG_RUNTIME_DIR", runtime);
+        });
+        QVERIFY(QDir().mkpath(base + "/home") && QDir().mkpath(base + "/ws"));
+        qputenv("HOME", (base + "/home").toUtf8());
+        for (const bool withRuntime : {true, false}) {
+            if (!withRuntime) qunsetenv("XDG_RUNTIME_DIR");  // the cache folder, in a home that's private inside
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + base + "/home"};
+            req.startDirectory = base + "/ws";
+            req.sandboxed = true;
+            req.command = "echo made > \"$CORTLAND_PROOF_DIR/f\"";
+            const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
+            QVERIFY2(r.ok, qPrintable(r.error));
+            // Before anything is deleted: QDir("") would be the working directory.
+            QVERIFY(!r.proofDir.isEmpty());
+            QCOMPARE(r.proofDir, QFileInfo(proofdir::baseDirectory()).canonicalFilePath() + '/' + req.paneId);
+            auto tidy = qScopeGuard([dir = r.proofDir] { QDir(dir).removeRecursively(); });
+            QProcess p;
+            QProcessEnvironment env;
+            for (const QString& e : r.mergedEnv) env.insert(e.section('=', 0, 0), e.section('=', 1));
+            p.setProcessEnvironment(env);
+            p.start(r.program, r.args);
+            QVERIFY(p.waitForFinished(20000));
+            QVERIFY2(p.exitCode() == 0, p.readAllStandardError().constData());
+            QVERIFY(QFileInfo::exists(r.proofDir + "/f"));
+        }
+        // A managed remote host's cache folder isn't Cortland's to write in.
+        auto local = qScopeGuard([] {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+        });
+        shellintegration::setBaseDirectory(base + "/home/.local/share/cortland/remote/shell");
+        shellintegration::setRemoteManagedMode(true);
+        QCOMPARE(proofdir::baseDirectory(), base + "/home/.local/share/cortland/remote/shell/proof");
+    }
+
+    // Codex's own sandbox lets it write in the proof folder and nowhere new.
+    void codexMayWriteTheProofFolder() {
+        QTemporaryDir tmp;
+        const QString bin = tmp.path() + "/bin", proof = tmp.path() + "/proof", mode = tmp.path() + "/mode";
+        QVERIFY(QDir().mkpath(bin) && QDir().mkpath(proof));
+        write(bin + "/codex", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n");
+        // Cortland's answer; daemon_tests has the real one.
+        const QString assigned = tmp.path() + "/assigned";
+        write(assigned, proof.toUtf8() + "\n");
+        write(bin + "/cortland-ctl", "#!/bin/sh\n[ \"$1\" = proof-dir ] && exec cat '" + assigned.toUtf8() + "'\n");
+        QFile::setPermissions(bin + "/cortland-ctl", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QFile::setPermissions(bin + "/codex", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        auto restore = qScopeGuard([] {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+        });
+        write(tmp.path() + "/i.bash", shellintegration::bashScript().toUtf8());
+        QStringList shims;
+        for (const bool remote : {false, true}) {
+            shellintegration::setRemoteManagedMode(remote);
+            shellintegration::setBaseDirectory(tmp.path() + (remote ? "/remote" : "/local"));
+            shellintegration::install();
+            shims << shellintegration::shimDirectory();
+        }
+        auto run = [&](const QString& how, const QString& folder, const QStringList& args) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", tmp.path());
+            env.insert("TERM_PROGRAM", "Cortland");
+            env.remove("CORTLAND_SHELL_INTEGRATION_ACTIVE");
+            env.insert("CORTLAND_APPROVAL_MODE_FILE", mode);
+            env.insert("CORTLAND_PROOF_DIR", folder);
+            env.insert("PATH", bin + ":/usr/bin:/bin");
+            p.setProcessEnvironment(env);
+            if (how.isEmpty()) p.start("bash", QStringList{"--norc", "-c", "source \"$1\"; shift; codex \"$@\"", "-", tmp.path() + "/i.bash"} + args);
+            else p.start(how + "/codex", args);
+            p.waitForFinished(5000);
+            return QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+        };
+        const QString link = tmp.path() + "/link";
+        QVERIFY(QFile::link(proof, link));
+        const QStringList profile{"sandbox_mode=\"read-only\"", "default_permissions=\"cortland-ask\"",
+                                  "permissions.cortland-ask.filesystem={\":root\"=\"read\",\"" + proof + "\"=\"write\"}"};
+        for (const QString& how : QStringList{QString()} + shims) {
+            write(mode, "ask\n");
+            QStringList got = run(how, proof, {"hi"});
+            for (const QString& c : profile) QVERIFY2(got.contains(c), qPrintable(how + ": " + got.join(' ')));
+            QVERIFY(got.contains("on-request") && !got.contains("--sandbox") && got.last() == "hi");
+            // No folder, one Cortland didn't give (another real one, or a link to
+            // the one it did), one that can't be named, or no answer: as before.
+            const QString odd = proof + "\"=\"write\",\"/";
+            for (const auto& [folder, answer] : {std::pair{QString(), proof}, {tmp.path(), proof}, {link, proof}, {odd, odd}, {proof, QString()}}) {
+                write(assigned, answer.toUtf8() + "\n");
+                got = run(how, folder, {"hi"});
+                QCOMPARE(got.value(got.indexOf("--sandbox") + 1), QString("read-only"));
+                QVERIFY2(!got.join(' ').contains("permissions"), qPrintable(how + ": " + folder));
+                write(mode, "auto\n");
+                QVERIFY2(!run(how, folder, {"hi"}).contains("--add-dir"), qPrintable(how + ": " + folder));
+                write(mode, "ask\n");
+            }
+            write(assigned, proof.toUtf8() + "\n");
+            for (const char* m : {"auto\n", "review\n"}) {
+                write(mode, m);
+                got = run(how, proof, {"hi"});
+                QCOMPARE(got.value(got.indexOf("--sandbox") + 1), QString("workspace-write"));
+                QCOMPARE(got.value(got.indexOf("--add-dir") + 1), proof);
+                QCOMPARE(got.last(), QString("hi"));
+            }
+            write(mode, "ask\n");
+            QCOMPARE(run(how, proof, {"--sandbox", "read-only", "hi"}), (QStringList{"--sandbox", "read-only", "hi"}));
+        }
     }
 
     // The folder is owner-only and each paste a new owner-only file, never
@@ -10498,6 +11630,80 @@ private slots:
         QVERIFY(desk.request({}, base + "/proj/d.txt", "", "x", [](bool) {}) > 0);
     }
 
+    // A pane's own proof folder never asks; nothing else gains by it.
+    void approvalProofFolderNeverAsks() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString own = base + "/proof/a", other = base + "/proof/b", proj = base + "/proj";
+        for (const QString& d : {own, other, proj}) QVERIFY(QDir().mkpath(d));
+        QVERIFY(QFile::link(proj, own + "/out"));
+        QVERIFY(QFile::link(proj + "/new.txt", own + "/new.txt"));  // not there yet
+        QVERIFY(QFile::link(own, base + "/in"));
+        QVERIFY(QFile::link(proj, base + "/swapped"));
+        ApprovalDesk desk;
+        desk.setProofDirResolver([&](const QString& pane) {
+            return pane == "a" ? own : pane == "b" ? other : pane == "swapped" ? base + "/swapped" : QString();
+        });
+        auto asks = [&](const QString& pane, const QString& path) {
+            const int id = desk.request(pane, path, "", "x", [](bool) {}, false, pane);
+            if (id > 0) desk.withdraw(id);
+            return id > 0;
+        };
+        for (const char* mode : {"ask", "auto", "review", "bypass"}) {
+            approval::Policy p;
+            p.global = approval::globalFor(mode);
+            p.alwaysAsk = {"*.json", "**/proof/**", "new.txt"};
+            desk.setPolicy(p);
+            QVERIFY2(!asks("a", own + "/proof.json"), mode);
+            QVERIFY2(!asks("a", own + "/deep/er/proof.json"), mode);
+            QVERIFY2(!asks("a", base + "/in/proof.json"), mode);
+            QVERIFY2(asks("a", proj + "/proof.json"), mode);
+            QVERIFY2(asks("a", own + "/out/proof.json"), mode);
+            QVERIFY2(asks("a", own + "/new.txt"), mode);
+            QVERIFY2(asks("a", own + "/../b/proof.json"), mode);
+            QVERIFY2(asks("a", other + "/proof.json"), mode);
+            QVERIFY2(asks("b", own + "/proof.json"), mode);
+            QVERIFY2(asks("none", own + "/proof.json"), mode);
+            // The caller's folder counts, not that of the pane it names.
+            for (const QString& caller : {QString("a"), QString()}) {
+                const int id = desk.request("b", other + "/proof.json", "", "x", [](bool) {}, false, caller);
+                QVERIFY2(id > 0, mode);
+                desk.withdraw(id);
+            }
+            // The folder replaced by a link to the project covers nothing.
+            QVERIFY2(asks("swapped", base + "/swapped/proof.json"), mode);
+        }
+        // `..` after a link: on disk the first is the project's, and the second
+        // is once a tool collapses it in the text. Neither is let through, nor
+        // by "approve & remember"; a plain `..` in the folder is fine.
+        QVERIFY(QDir().mkpath(proj + "/subdir") && QDir().mkpath(own + "/sub"));
+        QVERIFY(QFile::link(proj + "/subdir", own + "/deeper"));
+        QVERIFY(QFile::link("../../proj/subdir", own + "/relative"));
+        QVERIFY(QFile::link(own + "/sub", proj + "/back"));
+        QCOMPARE(approval::canonical(own + "/deeper/../proof.json"), proj + "/proof.json");
+        QCOMPARE(approval::canonical(own + "/relative/../proof.json"), proj + "/proof.json");
+        QCOMPARE(approval::canonical(proj + "/back/../proof.json"), own + "/proof.json");
+        QCOMPARE(approval::canonical(own + "/gone/../../../../../../../../../../.."), QString("/"));
+        for (const char* mode : {"ask", "auto", "review", "bypass"}) {
+            approval::Policy p;
+            p.global = approval::globalFor(mode);
+            p.alwaysAsk = {"*.json"};
+            desk.setPolicy(p);
+            for (const QString& path : {own + "/deeper/../proof.json", own + "/relative/../proof.json", proj + "/back/../proof.json",
+                                        own + "/deeper/../notes.txt"})
+                QVERIFY2(asks("a", path), qPrintable(path));
+            QVERIFY(!asks("a", own + "/sub/../proof.json"));
+        }
+        desk.setPolicy({});
+        QVERIFY(desk.request("a", own + "/notes.txt", "", "x", [](bool) {}, true, "a") > 0);  // as show_diff marks one
+        const int plain = desk.request("a", proj + "/notes.txt", "", "x", [](bool) {});
+        QVERIFY(desk.resolve(plain, true, "session"));
+        QCOMPARE(desk.count(), 1);
+        QVERIFY(!asks("b", other + "/notes.txt"));
+        QVERIFY(!asks("a", own + "/notes.txt"));
+        QVERIFY(asks("b", other + "x/notes.txt"));
+    }
+
     void approvalSandboxAutoApprove() {
         approval::Policy p;  // ask, with sandbox auto-approve on by default
         approval::SessionApprovals none;
@@ -10793,6 +11999,19 @@ private slots:
             if (out) *out = QString::fromUtf8(p.readAllStandardOutput());
             return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
         };
+        // So is the pane's proof folder, at the same path; another pane's isn't there.
+        const QString proofs = base + "/cortland/proof";
+        o.proofDir = proofdir::ensure("own", proofs);
+        QCOMPARE(o.proofDir, proofs + "/own");  // never empty: it's deleted below
+        const QString others = proofdir::ensure("other", proofs);
+        QCOMPARE(run("echo p > " + o.proofDir + "/f"), 0);
+        QVERIFY(QFileInfo::exists(o.proofDir + "/f"));
+        QVERIFY(run("ls " + others) != 0);
+        // Deleted as old: a check in this sandbox still starts.
+        const QStringList kept = Sandbox::buildArgs("/bin/sh", {}, o);
+        QVERIFY(QDir(o.proofDir).removeRecursively());
+        QVERIFY(!verify::sandboxedArgs(kept, ws, ws, "true", nullptr).contains(o.proofDir));
+        o.proofDir.clear();
         // The workspace is writable from inside.
         QCOMPARE(run("echo inside > " + ws + "/out.txt && pwd"), 0);
         QFile out(ws + "/out.txt");

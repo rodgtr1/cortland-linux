@@ -4,6 +4,7 @@
 
 #include <QHash>
 #include <QJsonObject>
+#include <QMap>
 #include <QObject>
 #include <QSet>
 #include <QUrl>
@@ -96,9 +97,27 @@ QVariantList askedList(const proof::Proof& p);
 // Parts that aren't verified.
 int unproven(const proof::Proof& p);
 
-// What Send it back gives the agent: the note, then each part that isn't
+// What the person said about one part, before Send it back. Its note is kept
+// when the mark is taken off, so marking it again brings it back, but only a
+// marked part is ever sent.
+struct PartMark {
+    enum class Mark { None, Fine, NotFine };
+    Mark mark = Mark::None;
+    QString note;
+    bool operator==(const PartMark&) const = default;
+};
+// By the part's index in Proof::parts.
+using PartMarks = QMap<int, PartMark>;
+int marked(const PartMarks& marks, PartMark::Mark mark);
+
+// The person's feedback alone, as a worker's task records it: the parts marked
+// not fine with their notes, those marked fine, then the general note. Each is
+// named by its number on the card and what it was asked for. With no marks
+// it's just the note.
+QString feedbackText(const QString& note, const proof::Proof& p, const PartMarks& marks);
+// What Send it back gives the agent: that feedback, then each part that isn't
 // verified with what it lacks, then what was asked for and left out.
-QString sendBackText(const QString& note, const proof::Proof& p);
+QString sendBackText(const QString& note, const proof::Proof& p, const PartMarks& marks = {});
 
 // How Merge it finishes the work, from the row and its checkout:
 //   Worktree - a linked worktree with a branch: the Changes panel's Merge
@@ -140,6 +159,8 @@ class ProofCard : public QObject {
     Q_PROPERTY(QString noSiteText READ noSiteText NOTIFY changed)
     Q_PROPERTY(QString noSiteHint READ noSiteHint NOTIFY changed)
     Q_PROPERTY(QVariantList parts READ parts NOTIFY changed)
+    // What the proof was made from (prooffiles.h): [{label, path, exists}].
+    Q_PROPERTY(QVariantList files READ files NOTIFY changed)
     Q_PROPERTY(int unproven READ unproven NOTIFY changed)
     // The request's checklist, when it had one (proofcard::askedList), and
     // where it came from: "request", "part", or "" (coverage unknown).
@@ -156,6 +177,18 @@ class ProofCard : public QObject {
     // The shown card's Send it back note, as typed so far. Kept by pane while
     // Cortland runs, so closing the card doesn't lose it; gone once it's sent.
     Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY draftChanged)
+    // The shown card's marks, one per part: [{mark ("", "fine" or "notFine"),
+    // note}]. Kept and cleared with the draft; dropped, unlike the note, when
+    // another proof comes for the pane, whose parts they aren't about.
+    Q_PROPERTY(QVariantList marks READ marks NOTIFY marksChanged)
+    Q_PROPERTY(int partsFine READ partsFine NOTIFY marksChanged)
+    Q_PROPERTY(int partsNotFine READ partsNotFine NOTIFY marksChanged)
+    // Off for a proof that's out of date, or whose pane has closed.
+    Q_PROPERTY(bool canMark READ canMark NOTIFY changed)
+    // Goes up when another proof, or another pane's, is shown: not for news
+    // about the same one (its checks, its results), so the card can keep its
+    // parts, and a note being typed on one, through those.
+    Q_PROPERTY(int proofSerial READ proofSerial NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     // What the last action did: `messageKind` "ok" or "error".
     Q_PROPERTY(QString message READ message NOTIFY changed)
@@ -190,6 +223,8 @@ public:
         std::function<void(const QJsonObject& request)> requestNow;
         // Opens a URL in the person's browser.
         std::function<void(const QUrl& url)> openUrl;
+        // The proof's files (prooffiles::list), for a proof whose files are here.
+        std::function<QVariantList(const QString& paneId, const proof::Proof& proof)> files;
     };
 
     explicit ProofCard(QObject* parent = nullptr) : QObject(parent) {}
@@ -211,6 +246,7 @@ public:
     QString noSiteText() const;
     QString noSiteHint() const;
     QVariantList parts() const { return proofcard::checklist(m_proof); }
+    QVariantList files() const { return shown() && m_env.files ? m_env.files(sender(), m_proof) : QVariantList(); }
     int unproven() const { return proofcard::unproven(m_proof); }
     QVariantList asked() const { return proofcard::askedList(m_proof); }
     QString askedFrom() const { return m_proof.askedFrom; }
@@ -223,6 +259,16 @@ public:
     bool canSendBack() const { return !m_stale && !m_busy && !closed(); }
     QString draft() const { return m_drafts.value(m_paneId); }
     void setDraft(const QString& note);
+    QVariantList marks() const;
+    int partsFine() const { return marked(shownMarks(), proofcard::PartMark::Mark::Fine); }
+    int partsNotFine() const { return marked(shownMarks(), proofcard::PartMark::Mark::NotFine); }
+    bool canMark() const { return shown() && !m_stale && !closed(); }
+    int proofSerial() const { return m_proofSerial; }
+    // `mark` as `marks` has it; "" takes it off.
+    Q_INVOKABLE void markPart(int part, const QString& mark);
+    Q_INVOKABLE void setPartNote(int part, const QString& note);
+    // Cancel: the unsent note and marks go.
+    Q_INVOKABLE void discardDraft();
     bool busy() const { return m_busy; }
     QString message() const { return m_message; }
     QString messageKind() const { return m_messageKind; }
@@ -247,8 +293,9 @@ public:
     Q_INVOKABLE void merge();
     // The Changes panel's merge of `path` landed (WorktreeModel::mergeSucceeded).
     Q_INVOKABLE void worktreeMerged(const QString& path);
-    // Send it back with `note`; false when there's no note. sentBack once the
-    // agent has it, which is later for a headless worker.
+    // Send it back with `note` and the marks; false when there's neither a
+    // note nor a part marked not fine. sentBack once the agent has it, which
+    // is later for a headless worker.
     Q_INVOKABLE bool sendBack(const QString& note);
     // Try it: asks whoever runs the agent (task_proof_try) to start its site,
     // then opens it; again while it runs, opens it again. Closing the card,
@@ -258,6 +305,9 @@ public:
     // Run again: asks whoever runs proofs (task_proof_again). It goes on when
     // the card closes; the row has the new results when it's next opened.
     Q_INVOKABLE void runAgain();
+    // Opens one of files(), in the program the person opens such files with.
+    // One that has gone since isn't opened, and stops being a link.
+    Q_INVOKABLE void openFile(const QString& path);
     // Cortland is quitting: stops the site without waiting for an answer.
     void stopTryNow();
 
@@ -265,9 +315,10 @@ signals:
     void changed();
     // Apart from `changed`, which every key typed would otherwise send.
     void draftChanged();
+    void marksChanged();
     // Open the Changes panel's Merge dialog for this worktree.
     void mergeWorktree(const QString& path, const QString& branch);
-    // The shown card's note reached its agent.
+    // The shown card's note and marks reached its agent.
     void sentBack();
 
 private:
@@ -277,12 +328,21 @@ private:
     QString sender() const { return m_closedPane.isEmpty() ? m_paneId : m_closedPane; }
     void accept(const QString& note);
     void say(const QString& text, const QString& kind);
-    void noteSent(const QString& paneId, const QString& note);
+    void noteSent(const QString& paneId, const QString& note, const proofcard::PartMarks& marks);
+    proofcard::PartMarks shownMarks() const { return m_marks.value(m_paneId).parts; }
+    void setMark(int part, const proofcard::PartMark& mark);
 
     Environment m_env;
     QString m_paneId;
     bool m_stale = false;
     QHash<QString, QString> m_drafts;  // unsent notes, by pane id
+    // Unsent marks, by pane id, with the proof they're about.
+    struct Marks {
+        proof::Proof proof;
+        proofcard::PartMarks parts;
+    };
+    QHash<QString, Marks> m_marks;
+    int m_proofSerial = 0;
     QString m_title;
     QString m_agent;
     proof::Proof m_proof;

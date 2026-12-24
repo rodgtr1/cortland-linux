@@ -30,4 +30,8 @@ bool personAsksForProof(const QString& prompt);
 // card, and where it says how.
 QString cardNote();
 
+// How the JSON gets to `cortland-ctl proof` without a file in the checkout: said
+// everywhere Cortland tells an agent how to send proof.
+QString inputNote();
+
 }  // namespace proof

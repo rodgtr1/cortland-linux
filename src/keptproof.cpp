@@ -2,7 +2,10 @@
 
 #include "taskboard.h"
 
+#include <QCoreApplication>
 #include <QJsonValue>
+
+#include <utility>
 
 namespace keptproof {
 
@@ -24,10 +27,69 @@ QJsonObject base(const Pane& pane) {
     if (!pane.name.isEmpty()) e[QStringLiteral("name")] = pane.name;
     if (!pane.branch.isEmpty()) e[QStringLiteral("branch")] = pane.branch;
     if (!pane.checksText.isEmpty()) e[QStringLiteral("checksText")] = pane.checksText;
+    if (!pane.agent.isEmpty()) e[QStringLiteral("agent")] = pane.agent;
+    if (!pane.tab.isEmpty()) e[QStringLiteral("tab")] = pane.tab;
     return e;
 }
 
+QString tr(const char* text) { return QCoreApplication::translate("KeptProof", text); }
+
+// The agents by their command, and what people call them.
+struct Agent {
+    const char* name;
+    const char* label;
+};
+constexpr Agent kAgents[] = {{"claude", "Claude"}, {"codex", "Codex"}, {"agy", "Antigravity"}, {"pi", "Pi"},
+                             {"opencode", "OpenCode"}, {"gemini", "Gemini"}, {"amp", "Amp"}, {"droid", "Droid"},
+                             {"cursor-agent", "Cursor"}, {"copilot", "Copilot"}};
+
+QString known(const QString& command) {
+    const QString name = command.section(QLatin1Char('/'), -1);
+    if (name == QLatin1String("antigravity")) return QStringLiteral("agy");
+    for (const Agent& a : kAgents)
+        if (name == QLatin1String(a.name)) return name;
+    return {};
+}
+
+QString agentLabel(const QString& name) {
+    for (const Agent& a : kAgents)
+        if (name == QLatin1String(a.name)) return QString::fromLatin1(a.label);
+    return name;
+}
+
 }  // namespace
+
+QString agentName(const QString& logPath, const QString& program, const QStringList& argv) {
+    // Where each keeps its logs (sessionrecall::Roots).
+    static constexpr std::pair<const char*, const char*> logs[] = {{"/.claude/projects/", "claude"},
+                                                                   {"/.codex/sessions/", "codex"},
+                                                                   {"/.gemini/antigravity-cli/", "agy"},
+                                                                   {"/.pi/agent/sessions/", "pi"}};
+    for (const auto& [part, name] : logs)
+        if (logPath.contains(QLatin1String(part))) return QString::fromLatin1(name);
+    if (const QString name = known(program); !name.isEmpty()) return name;
+    return known(argv.value(0));
+}
+
+QString from(const QJsonObject& e) {
+    if (const QString task = e.value(QStringLiteral("task")).toString(); !task.isEmpty()) {
+        const QString title = e.value(QStringLiteral("taskTitle")).toString();
+        return title.isEmpty() ? task : title;
+    }
+    const QString agent = agentLabel(e.value(QStringLiteral("agent")).toString());
+    const QString tab = e.value(QStringLiteral("tab")).toString();
+    if (tab.isEmpty()) return agent;
+    // In one go: a title may hold a "%1" of its own.
+    return agent.isEmpty() ? tr("Tab %1").arg(tab) : tr("%1 · tab %2").arg(agent, tab);
+}
+
+QString label(const QJsonObject& e) {
+    QString who = e.value(QStringLiteral("role")).toString();
+    if (who.isEmpty()) who = e.value(QStringLiteral("name")).toString();
+    if (who.isEmpty()) who = e.value(QStringLiteral("worker")).toString();
+    const QString task = from(e);
+    return who.isEmpty() ? task : task.isEmpty() ? who : who + QStringLiteral(" · ") + task;
+}
 
 QJsonObject fromWorker(const taskboard::Task& task, const taskboard::Worker& w, const Pane& pane,
                        const proof::Config& config) {

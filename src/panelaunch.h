@@ -98,6 +98,7 @@ struct Result {
     QStringList sandboxArgs;
     bool sandboxGitConfigProtected = false;
     QString claudeStateCopy;
+    QString proofDir;  // the pane's proof folder (proofdir.h), $CORTLAND_PROOF_DIR; empty without a pane id
 };
 
 // Prepares program, args, workingDirectory, env, mergedEnv, and sandbox

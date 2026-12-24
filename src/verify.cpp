@@ -1,6 +1,7 @@
 #include "verify.h"
 #include "config.h"
 #include "gitservice.h"
+#include "outputfile.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -928,6 +929,23 @@ QStringList withoutVanishedProtects(const QStringList& args) {
     return out;
 }
 
+// The pane's proof folder (proofdir.h), once deleted as old: a check needn't
+// have it, and bwrap won't start with a mount whose source is gone.
+QStringList withoutVanishedProofDir(QStringList args) {
+    for (qsizetype i = 0; i + 2 < args.size(); ++i) {
+        if (args[i] == QLatin1String("--bind") && args[i + 1] == args[i + 2] &&
+            !QFileInfo::exists(args[i + 1])) {
+            const QString in = QFileInfo(args[i + 1]).path();
+            if (!in.endsWith(QLatin1String("/cortland/proof")) && !in.endsWith(QLatin1String("/cortland/remote/shell/proof")) &&
+                !in.startsWith(QLatin1String("/tmp/cortland-proof-")))
+                continue;
+            args.remove(i, 3);
+            break;
+        }
+    }
+    return args;
+}
+
 // The pane's own variables (--setenv NAME VALUE, from its request's env)
 // taken out: the checks don't get them, as they don't in a sandbox built
 // again after a takeover, and no value is left to be read as a flag.
@@ -974,7 +992,7 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
         return fail(QStringLiteral("this repository isn't its sandbox's workspace"));
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
-    QStringList out = withoutVanishedProtects(withoutPaneEnv(paneArgs.mid(0, end)));
+    QStringList out = withoutVanishedProtects(withoutVanishedProofDir(withoutPaneEnv(paneArgs.mid(0, end))));
     bool chdir = false;
     for (qsizetype i = 0; i + 1 < out.size(); ++i) {
         if (out[i] == QLatin1String("--chdir")) {
@@ -1363,6 +1381,7 @@ struct VerifyModel::ProofRun {
     QString root;
     Launch launch;
     QStringList commands;
+    QStringList files;  // where each one's whole output goes
     int timeoutSeconds = proof::kDefaultCommandTimeout;
     QList<proof::Ran> results;
     ProofDone done;
@@ -2521,7 +2540,7 @@ bool VerifyModel::stopBaseline(const QString& dirIn, const QString& why) {
 
 void VerifyModel::runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
                                    int timeoutSeconds, ProofDone done, ProofWaiting waiting,
-                                   const std::optional<PaneInfo>& sender) {
+                                   const std::optional<PaneInfo>& sender, const QStringList& files) {
     // A newer proof from the pane replaces what its last one ran.
     if (const std::shared_ptr<ProofRun> old = m_proofRuns.take(paneId)) proofRunEnded(old->root);
     auto unable = [&](const QString& why) {
@@ -2541,6 +2560,7 @@ void VerifyModel::runProofCommands(const QString& paneId, const QString& root, c
     run->root = QDir::cleanPath(root);
     run->launch = launch;
     run->commands = commands;
+    run->files = files;
     run->timeoutSeconds = std::max(1, timeoutSeconds);
     run->done = std::move(done);
     run->waiting = std::move(waiting);
@@ -2624,6 +2644,9 @@ void VerifyModel::startProofCommand(const QString& paneId) {
     }
     run->job = std::make_unique<Job>();
     run->job->headCap = proof::kMaxCommandOutput / 2;
+    run->job->printed = [file = std::make_shared<OutputFile>(run->files.value(index))](const QByteArray& more) {
+        file->write(more);
+    };
     ProofRun* raw = run.get();
     run->job->done = [this, paneId, raw](State s, int exitCode) {
         const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
@@ -2789,7 +2812,7 @@ bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const
 
 void VerifyModel::runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
                                 const proof::Config& callerConfig, ProofDone done,
-                                const std::optional<PaneInfo>& sender) {
+                                const std::optional<PaneInfo>& sender, const QString& log) {
     // A newer proof from the pane replaces what its last one was taking, or
     // waiting to take.
     const QString waitKey = QStringLiteral("shots:") + paneId;
@@ -2819,8 +2842,8 @@ void VerifyModel::runProofShots(const QString& paneId, const QString& root, cons
         QPointer<VerifyModel> self(this);
         whenChecked(
             waitKey, root,
-            [self, paneId, root, parts, callerConfig, done, sender] {
-                if (self) self->runProofShots(paneId, root, parts, callerConfig, done, sender);
+            [self, paneId, root, parts, callerConfig, done, sender, log] {
+                if (self) self->runProofShots(paneId, root, parts, callerConfig, done, sender, log);
             },
             [unable, done](const QString& why) { unable(done, why); });
         return;
@@ -2829,6 +2852,7 @@ void VerifyModel::runProofShots(const QString& paneId, const QString& root, cons
     auto run = std::make_shared<ShotRun>();
     QString why;
     if (!serveOptions(paneId, root, config, &run->options.serve, &why, sender)) return unable(done, why);
+    run->options.serve.log = log;
     run->paneId = paneId;
     run->options.browser = proofsite::findBrowser(run->options.serve.env);
     const QString shots = proof::shotsDirectory();

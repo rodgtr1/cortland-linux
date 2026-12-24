@@ -4,8 +4,11 @@
 #include "textdiff.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+
+#include <filesystem>
 
 namespace approval {
 namespace {
@@ -46,24 +49,43 @@ QString regexBody(const QString& pattern) {
 QString canonical(const QString& path) {
     const QString expanded = pathutil::expandHome(path);
     if (!expanded.startsWith('/')) return expanded;
-    // The file may not exist yet (a new file): resolve the deepest existing
-    // parent and keep the rest as written.
-    QString existing = QDir::cleanPath(expanded);
-    QString rest;
+    // One component at a time, as the kernel does: `link/..` is the parent of
+    // where the link leads, not of the link. What isn't there yet (a new file,
+    // also through a link to it) is kept as written.
+    QStringList left = expanded.split('/', Qt::SkipEmptyParts);
+    QString at;  // resolved so far; empty is the root
     int links = 0;
-    while (!QFileInfo::exists(existing) && existing != "/") {
-        // A link to a file that isn't there yet: writing it makes the target.
-        // (Links that lead to each other can't be written; the count ends it.)
-        if (const QFileInfo link(existing); link.isSymLink() && links++ < 40) {
-            existing = QDir::cleanPath(link.symLinkTarget());
+    while (!left.isEmpty()) {
+        const QString part = left.takeFirst();
+        if (part == QLatin1String(".")) continue;
+        if (part == QLatin1String("..")) {
+            at.truncate(qMax<qsizetype>(0, at.lastIndexOf('/')));
             continue;
         }
-        rest = "/" + QFileInfo(existing).fileName() + rest;
-        existing = QFileInfo(existing).absolutePath();
+        const QString next = at + '/' + part;
+        // Links that lead to each other can't be written; the count ends it.
+        std::error_code error;
+        const auto target = links < 40 ? std::filesystem::read_symlink(QFile::encodeName(next).toStdString(), error)
+                                       : std::filesystem::path();
+        if (error || target.empty()) {
+            at = next;
+            continue;
+        }
+        ++links;
+        const QString to = QFile::decodeName(QByteArray::fromStdString(target.string()));
+        if (to.startsWith('/')) at.clear();
+        left = to.split('/', Qt::SkipEmptyParts) + left;
     }
-    const QString resolved = QFileInfo(existing).canonicalFilePath();
-    return QDir::cleanPath((resolved.isEmpty() ? existing : resolved) + rest);
+    return at.isEmpty() ? QStringLiteral("/") : at;
 }
+
+QStringList readings(const QString& path) {
+    const QString onDisk = canonical(path);
+    const QString asText = canonical(QDir::cleanPath(pathutil::expandHome(path)));
+    return onDisk == asText ? QStringList{onDisk} : QStringList{onDisk, asText};
+}
+
+bool isAmbiguous(const QString& path) { return readings(path).size() > 1; }
 
 bool isWithin(const QString& path, const QString& root) { return pathutil::isWithin(path, root); }
 
@@ -136,9 +158,14 @@ QString projectRoot(const QString& folder, const QString& home) {
     return tooWide(start) ? QString() : start;
 }
 
+bool inProofDir(const QString& path, const QString& proofDir) { return path != proofDir && isWithin(path, proofDir); }
+
 Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot, const QString& sandboxRoot, const Project& project) {
+                const QString& worktreeRoot, const QString& sandboxRoot, const Project& project,
+                const QString& proofDir) {
+    if (isAmbiguous(path)) return Decision::Ask;
     const QString c = canonical(path);
+    if (inProofDir(c, proofDir)) return Decision::Allow;
     if (isAlwaysAsk(c, policy)) return Decision::Ask;
     if (session.allows(c)) return Decision::Allow;
     // The sandbox already confines the agent to its workspace, so an edit
@@ -170,25 +197,28 @@ Decision decide(const QString& path, const Policy& policy, const SessionApproval
 
 ApprovalDesk::ApprovalDesk(QObject* parent) : QObject(parent) {}
 
-approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString& path) const {
+approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString& path, const QString& callerPane) const {
     const QString root = m_policy.worktreeAutoApprove && m_worktreeRoot ? m_worktreeRoot(paneId) : QString();
     const QString sandbox = m_policy.sandboxAutoApprove && m_sandboxRoot ? m_sandboxRoot(paneId) : QString();
     const approval::Project project = m_policy.global == approval::Global::AutoProject && m_project
                                           ? m_project(paneId)
                                           : approval::Project();
-    return approval::decide(path, m_policy, m_session.value(paneId), root, sandbox, project);
+    return approval::decide(path, m_policy, m_session.value(paneId), root, sandbox, project,
+                            m_proofDir && !callerPane.isEmpty() ? m_proofDir(callerPane) : QString());
 }
 
 int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
-                          Completion completion) {
-    if (decideFor(paneId, path) == approval::Decision::Allow) {
+                          Completion completion, bool mustAsk, const QString& callerPane) {
+    if (!mustAsk && decideFor(paneId, path, callerPane) == approval::Decision::Allow) {
         emit decision(0, paneId, path, "accepted");
         completion(true);
         return 0;
     }
     const int id = m_nextId++;
     const bool hadParked = countForPane(paneId) > 0;
-    m_entries.append({id, paneId, path, oldText, newText, approval::isAlwaysAsk(path, m_policy), std::move(completion)});
+    m_entries.append({id, paneId, path, oldText, newText,
+                      mustAsk || approval::isAmbiguous(path) || approval::isAlwaysAsk(path, m_policy), callerPane,
+                      std::move(completion)});
     emit decision(id, paneId, path, "pending");
     if (!paneId.isEmpty() && !hadParked) emit parkedChanged(paneId, true);
     emit pendingChanged();
@@ -236,7 +266,8 @@ bool ApprovalDesk::resolve(int id, bool accepted, const QString& remember) {
         m_session[paneId].record(*scope, path);
         // A new allowance may cover other waiting requests from the pane.
         for (int k = m_entries.size() - 1; k >= 0; --k)
-            if (m_entries[k].paneId == paneId && decideFor(paneId, m_entries[k].path) == approval::Decision::Allow)
+            if (m_entries[k].paneId == paneId && !m_entries[k].alwaysAsk &&
+                decideFor(paneId, m_entries[k].path, m_entries[k].callerPane) == approval::Decision::Allow)
                 finish(k, true);
         return true;
     }

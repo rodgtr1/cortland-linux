@@ -32,7 +32,14 @@ struct Pane {
     qint64 closedAtMs = 0;
     QStringList changed;  // a plain pane's last turn's files, when known
     QString checksText;   // agentinbox::checksText of its checks, or empty
+    QString agent;        // the agent that ran in it (agentName), or empty
+    QString tab;          // the title of the tab it was in, or empty
 };
+
+// Which agent runs in a pane, as its command's name ("claude", "opencode"):
+// from the conversation log it reported, else the program in the foreground
+// there, else what the pane was opened to run. Empty when none of them tells.
+QString agentName(const QString& logPath, const QString& program, const QStringList& argv);
 
 // The entry for a task's worker whose pane closed, or empty when there's
 // nothing to keep: a queue task's worker or reviewer (the queue panel shows
@@ -52,6 +59,13 @@ struct Facts {
     QString report;
 };
 Facts facts(const QJsonObject& entry);
+
+// Where an entry came from, in words. A task's worker: the task's title, or
+// its id. Another pane: its agent and its tab ("Claude · tab Fix feeds"), as
+// far as the entry says; empty for one saved before they were recorded.
+QString from(const QJsonObject& entry);
+// An entry's name on its lead's row: "impl · Move the button".
+QString label(const QJsonObject& entry);
 
 // Adds `entry` first, in place of one with its id, and drops the oldest past
 // kMax. False for an empty entry.
