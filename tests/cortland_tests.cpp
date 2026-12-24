@@ -9234,6 +9234,20 @@ private slots:
         QVERIFY(asks(a.processId(), a, b.proofDir() + "/proof.json"));
         QVERIFY(asks(0, b, b.proofDir() + "/proof.json"));  // from no known pane
         QVERIFY(asks(a.processId(), a, dir.path() + "/proof.json"));
+        // What waits says why, also in approval_list.
+        auto ask = [&](const QJsonObject& request) {
+            QJsonObject reply;
+            auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+            automation.handle(c, QJsonDocument(request).toJson(QJsonDocument::Compact));
+            return reply;
+        };
+        p.global = approval::Global::AutoProject;
+        desk.setPolicy(p);
+        ask({{"action", "show_diff"}, {"pane_id", a.paneId()}, {"path", "/somewhere/else.txt"}, {"old", ""}, {"new", "x"}});
+        const QJsonObject listed = ask({{"action", "approval_list"}}).value("result").toObject().value("approvals").toArray().at(0).toObject();
+        QCOMPARE(listed.value("reason").toString(), QString("outside_project"));
+        QCOMPARE(listed.value("project").toString(), QFileInfo(dir.path()).fileName());
+        desk.withdraw(listed.value("id").toInt());
         // The folder it says a process has is its own pane's too.
         auto folder = [&](qint64 from) {
             QJsonObject reply;
@@ -11564,6 +11578,85 @@ private slots:
         QCOMPARE(approval::decide(base + "/outside/a.cpp", full, none, {}, {}, project), Decision::Allow);
         approval::Policy ask;
         QCOMPARE(approval::decide(proj + "/a.cpp", ask, none, {}, {}, project), Decision::Ask);
+    }
+
+    // An ask says which rule made it ask; an allow says nothing.
+    void approvalSaysWhyItAsks() {
+        using approval::Decision;
+        using approval::Global;
+        using approval::Reason;
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath(), proj = base + "/proj";
+        for (const char* d : {"/proj/sub", "/elsewhere/deep", "/evidence"}) QVERIFY(QDir().mkpath(base + d));
+        QVERIFY(QFile::link(base + "/elsewhere/deep", proj + "/link"));
+        QVERIFY(QFile::link(proj, base + "/alias"));
+        const QString outside = base + "/elsewhere/a.txt", ambiguous = proj + "/link/../a.txt";
+        const approval::SessionApprovals none;
+        auto check = [&](const QString& path, const approval::Policy& p, const approval::Project& project, Decision decision,
+                         Reason reason, const QString& name = {}) {
+            const approval::Ruling r = approval::decide(path, p, none, {}, {}, project);
+            return r.decision == decision && r.reason == reason && r.project == name;
+        };
+        for (const char* mode : {"auto", "review"}) {
+            approval::Policy p;
+            p.global = approval::globalFor(mode);
+            p.alwaysAsk = {".env"};
+            QVERIFY(check(outside, p, {false, {proj}}, Decision::Ask, Reason::OutsideProject, "proj"));
+            QVERIFY(check(outside, p, {false, {base + "/alias"}}, Decision::Ask, Reason::OutsideProject, "proj"));
+            // A folder it may write in besides isn't its project.
+            QVERIFY(check(outside, p, {false, {proj, base + "/evidence"}}, Decision::Ask, Reason::OutsideProject, "proj"));
+            QVERIFY(check(outside, p, {false, {QString(), base + "/evidence"}}, Decision::Ask, Reason::NoProject));
+            QVERIFY(check(outside, p, {}, Decision::Ask, Reason::NoProject));
+            QVERIFY(check(proj + "/a.txt", p, {false, {proj}}, Decision::Allow, Reason::None));
+            QVERIFY(check(outside, p, {true, {}}, Decision::Allow, Reason::None));
+            QVERIFY(check(base + "/elsewhere/.env", p, {false, {proj}}, Decision::Ask, Reason::AlwaysAsk));
+            QVERIFY(check(ambiguous, p, {false, {proj}}, Decision::Ask, Reason::Ambiguous));
+        }
+        approval::Policy ask;
+        QVERIFY(check(proj + "/a.txt", ask, {false, {proj}}, Decision::Ask, Reason::AskMode));
+        approval::Policy full;
+        full.global = Global::FullAccess;
+        full.alwaysAsk = {".env"};
+        QVERIFY(check(outside, full, {}, Decision::Allow, Reason::None));
+        QVERIFY(check(proj + "/.env", full, {}, Decision::Ask, Reason::AlwaysAsk));
+        QVERIFY(check(ambiguous, full, {}, Decision::Ask, Reason::Ambiguous));
+
+        // The waiting request carries it to the card.
+        ApprovalDesk desk;
+        approval::Policy p;
+        p.global = Global::AutoProject;
+        p.alwaysAsk = {".env"};
+        desk.setPolicy(p);
+        desk.setProjectResolver([&](const QString& pane) {
+            return pane == "a" ? approval::Project{false, {proj}} : approval::Project();
+        });
+        auto card = [&](const QString& pane, const QString& path, bool mustAsk = false) {
+            const int id = desk.request(pane, path, "", "x", [](bool) {}, mustAsk);
+            const QVariantMap m = desk.pending().value(0).toMap();
+            desk.withdraw(id);
+            return QStringList{m.value("reason").toString(), m.value("project").toString(),
+                               m.value("alwaysAsk").toBool() ? "always" : ""};
+        };
+        QCOMPARE(card("a", outside), (QStringList{"outside_project", "proj", ""}));
+        QCOMPARE(card("gone", outside), (QStringList{"no_project", "", ""}));
+        QCOMPARE(card("a", proj + "/.env"), (QStringList{"always_ask", "", "always"}));
+        // As show_diff sends one: resolved already, and marked.
+        QCOMPARE(card("a", approval::canonical(ambiguous), true), (QStringList{"ambiguous", "", "always"}));
+        desk.setPolicy({});
+        QCOMPARE(card("a", outside), (QStringList{"ask_mode", "", ""}));
+
+        // Only the home folder itself is shortened.
+        const QString home = QDir::homePath();
+        auto folder = [&](const QString& path) {
+            const int id = desk.request("a", path, "", "x", [](bool) {});
+            const QString d = desk.pending().value(0).toMap().value("directory").toString();
+            desk.withdraw(id);
+            return d;
+        };
+        QCOMPARE(folder(home + "/a.txt"), QString("~"));
+        QCOMPARE(folder(home + "/sub/a.txt"), QString("~/sub"));
+        QCOMPARE(folder(home + "-old/a.txt"), home + "-old");
+        QCOMPARE(folder("/mnt" + home + "/a.txt"), "/mnt" + home);
     }
 
     void approvalProjectRoot() {

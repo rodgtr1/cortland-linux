@@ -160,20 +160,32 @@ QString projectRoot(const QString& folder, const QString& home) {
 
 bool inProofDir(const QString& path, const QString& proofDir) { return path != proofDir && isWithin(path, proofDir); }
 
-Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot, const QString& sandboxRoot, const Project& project,
-                const QString& proofDir) {
-    if (isAmbiguous(path)) return Decision::Ask;
+QString reasonName(Reason reason) {
+    switch (reason) {
+    case Reason::None: break;
+    case Reason::Ambiguous: return QStringLiteral("ambiguous");
+    case Reason::AlwaysAsk: return QStringLiteral("always_ask");
+    case Reason::AskMode: return QStringLiteral("ask_mode");
+    case Reason::OutsideProject: return QStringLiteral("outside_project");
+    case Reason::NoProject: return QStringLiteral("no_project");
+    }
+    return {};
+}
+
+Ruling decide(const QString& path, const Policy& policy, const SessionApprovals& session,
+              const QString& worktreeRoot, const QString& sandboxRoot, const Project& project,
+              const QString& proofDir) {
+    if (isAmbiguous(path)) return {Decision::Ask, Reason::Ambiguous};
     const QString c = canonical(path);
-    if (inProofDir(c, proofDir)) return Decision::Allow;
-    if (isAlwaysAsk(c, policy)) return Decision::Ask;
-    if (session.allows(c)) return Decision::Allow;
+    if (inProofDir(c, proofDir)) return {Decision::Allow};
+    if (isAlwaysAsk(c, policy)) return {Decision::Ask, Reason::AlwaysAsk};
+    if (session.allows(c)) return {Decision::Allow};
     // The sandbox already confines the agent to its workspace, so an edit
     // there is one it could make anyway.
     if (policy.sandboxAutoApprove && !sandboxRoot.isEmpty() && isWithin(c, canonical(sandboxRoot)))
-        return Decision::Allow;
+        return {Decision::Allow};
     if (policy.worktreeAutoApprove && !worktreeRoot.isEmpty() && isWithin(c, canonical(worktreeRoot)))
-        return Decision::Allow;
+        return {Decision::Allow};
     // auto_allow grants silence, so it fails the other way: case-sensitive
     // (Linux paths are), and over-broad or broken patterns are ignored.
     for (const QString& pattern : policy.autoAllow) {
@@ -181,14 +193,16 @@ Decision decide(const QString& path, const Policy& policy, const SessionApproval
             qWarning().noquote() << "Ignoring over-broad auto_allow pattern:" << pattern;
             continue;
         }
-        if (globMatch(pattern, c, false) == GlobResult::Match) return Decision::Allow;
+        if (globMatch(pattern, c, false) == GlobResult::Match) return {Decision::Allow};
     }
-    if (policy.global == Global::FullAccess) return Decision::Allow;
-    if (policy.global == Global::Ask) return Decision::Ask;
-    if (project.anywhere) return Decision::Allow;
+    if (policy.global == Global::FullAccess) return {Decision::Allow};
+    if (policy.global == Global::Ask) return {Decision::Ask, Reason::AskMode};
+    if (project.anywhere) return {Decision::Allow};
     for (const QString& root : project.roots)
-        if (!root.isEmpty() && isWithin(c, canonical(root))) return Decision::Allow;
-    return Decision::Ask;
+        if (!root.isEmpty() && isWithin(c, canonical(root))) return {Decision::Allow};
+    const QString root = project.roots.value(0);
+    if (root.isEmpty()) return {Decision::Ask, Reason::NoProject};
+    return {Decision::Ask, Reason::OutsideProject, QFileInfo(canonical(root)).fileName()};
 }
 
 } // namespace approval
@@ -197,7 +211,7 @@ Decision decide(const QString& path, const Policy& policy, const SessionApproval
 
 ApprovalDesk::ApprovalDesk(QObject* parent) : QObject(parent) {}
 
-approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString& path, const QString& callerPane) const {
+approval::Ruling ApprovalDesk::decideFor(const QString& paneId, const QString& path, const QString& callerPane) const {
     const QString root = m_policy.worktreeAutoApprove && m_worktreeRoot ? m_worktreeRoot(paneId) : QString();
     const QString sandbox = m_policy.sandboxAutoApprove && m_sandboxRoot ? m_sandboxRoot(paneId) : QString();
     const approval::Project project = m_policy.global == approval::Global::AutoProject && m_project
@@ -209,7 +223,9 @@ approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString&
 
 int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
                           Completion completion, bool mustAsk, const QString& callerPane) {
-    if (!mustAsk && decideFor(paneId, path, callerPane) == approval::Decision::Allow) {
+    const approval::Ruling ruling = mustAsk ? approval::Ruling{approval::Decision::Ask, approval::Reason::Ambiguous, {}}
+                                            : decideFor(paneId, path, callerPane);
+    if (ruling.decision == approval::Decision::Allow) {
         emit decision(0, paneId, path, "accepted");
         completion(true);
         return 0;
@@ -217,7 +233,8 @@ int ApprovalDesk::request(const QString& paneId, const QString& path, const QStr
     const int id = m_nextId++;
     const bool hadParked = countForPane(paneId) > 0;
     m_entries.append({id, paneId, path, oldText, newText,
-                      mustAsk || approval::isAmbiguous(path) || approval::isAlwaysAsk(path, m_policy), callerPane,
+                      ruling.reason == approval::Reason::Ambiguous || ruling.reason == approval::Reason::AlwaysAsk,
+                      ruling.reason, ruling.project, callerPane,
                       std::move(completion)});
     emit decision(id, paneId, path, "pending");
     if (!paneId.isEmpty() && !hadParked) emit parkedChanged(paneId, true);
@@ -267,7 +284,7 @@ bool ApprovalDesk::resolve(int id, bool accepted, const QString& remember) {
         // A new allowance may cover other waiting requests from the pane.
         for (int k = m_entries.size() - 1; k >= 0; --k)
             if (m_entries[k].paneId == paneId && !m_entries[k].alwaysAsk &&
-                decideFor(paneId, m_entries[k].path, m_entries[k].callerPane) == approval::Decision::Allow)
+                decideFor(paneId, m_entries[k].path, m_entries[k].callerPane).decision == approval::Decision::Allow)
                 finish(k, true);
         return true;
     }
@@ -313,6 +330,7 @@ int ApprovalDesk::countForPane(const QString& paneId) const {
 QVariantList ApprovalDesk::pending() const {
     if (m_remoteMode) return m_remotePending;
     QVariantList out;
+    const QString home = QDir::homePath();
     for (const Entry& e : m_entries) {
         const textdiff::Result d = textdiff::diff(e.oldText, e.newText, m_context);
         QVariantList lines;
@@ -324,16 +342,19 @@ QVariantList ApprovalDesk::pending() const {
             lines << QVariantMap{{"kind", kind}, {"text", l.text}, {"oldLine", l.oldLine}, {"newLine", l.newLine}};
         }
         const QFileInfo info(e.path);
+        const QString folder = info.absolutePath();
         out << QVariantMap{{"id", e.id},
                            {"paneId", e.paneId},
                            {"path", e.path},
                            {"name", info.fileName()},
-                           {"directory", QString(info.absolutePath()).replace(QDir::homePath(), "~")},
+                           {"directory", approval::isWithin(folder, home) ? "~" + folder.mid(home.size()) : folder},
                            {"isNew", e.oldText.isEmpty()},
                            {"added", d.added},
                            {"removed", d.removed},
                            {"lines", lines},
                            {"alwaysAsk", e.alwaysAsk},
+                           {"reason", approval::reasonName(e.reason)},
+                           {"project", e.project},
                            {"requestedAt", e.requestedAt.toMSecsSinceEpoch()}};
     }
     return out;

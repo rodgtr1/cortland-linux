@@ -1847,8 +1847,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
                              {QStringLiteral("removed"), m.value(QStringLiteral("removed")).toInt()},
                              {QStringLiteral("lines"), lines},
                              {QStringLiteral("always_ask"), m.value(QStringLiteral("alwaysAsk")).toBool()},
+                             {QStringLiteral("reason"), m.value(QStringLiteral("reason")).toString()},
                              {QStringLiteral("requested_at"), isoNow(requestedAt)}};
             if (!entryPane.isEmpty()) card[QStringLiteral("pane_id")] = entryPane;
+            if (const QString project = m.value(QStringLiteral("project")).toString(); !project.isEmpty())
+                card[QStringLiteral("project")] = project;
             list.append(card);
         }
         conn->reply(ipcOk({{QStringLiteral("approvals"), list}}));

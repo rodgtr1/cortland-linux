@@ -2563,7 +2563,9 @@ Reply `{"ok":true,"result":{"approvals":[…]}}`. Each item is an object:
 | `added` | int | Added line count. |
 | `removed` | int | Removed line count. |
 | `lines` | array | Diff lines: `{"kind":"add"|"del"|"hunk"|"ctx","text":string,"old_line":int,"new_line":int}`. |
-| `always_ask` | bool | `true` when the path matches `[approval] always_ask`. |
+| `always_ask` | bool | `true` when the path always asks, so nothing can be remembered for it: it matches `[approval] always_ask`, or its `..` follows a link (§3.3). |
+| `reason` | string | The rule that made it ask: `ambiguous` (its `..` follows a link), `always_ask`, `ask_mode` (the mode is `ask`), `outside_project` or `no_project` (`auto` and `review`: outside the pane's project, or the pane has none). |
+| `project` | string | The name of the pane's project folder; only with `outside_project`. |
 | `requested_at` | string | ISO 8601 UTC with milliseconds (same format as event `at`). |
 
 **`approval_resolve`** answers one parked request, unblocking its `show_diff`
