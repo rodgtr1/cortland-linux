@@ -1800,7 +1800,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QPointer<IpcConnection> cptr(conn);
         const int id = m_approvalDesk->request(scope, path, oldText, newText, [cptr](bool accepted) {
             if (cptr && !cptr->closed()) cptr->reply({{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), accepted}});
-        }, approval::isAmbiguous(raw));
+        }, approval::isAmbiguous(raw), callerPaneId);
         if (id > 0 && cptr) {
             connect(conn, &IpcConnection::hungUp, this, [this, id] {
                 if (m_approvalDesk) m_approvalDesk->withdraw(id);

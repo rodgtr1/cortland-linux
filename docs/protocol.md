@@ -402,7 +402,8 @@ Behavior:
 2. Otherwise run the approval policy ([app policy]; order is a path
    whose `..` follows a link, so that it leads to one place on disk and another
    with `..` collapsed in the text (**[linux]**: always asks, as `always_ask`
-   does) > the pane's own proof folder (**[linux]**, `CORTLAND_PROOF_DIR` in §8.1: always allowed, as
+   does) > the proof folder of the pane the
+   request really comes from, whatever `pane_id` says (**[linux]**, `CORTLAND_PROOF_DIR` in §8.1: always allowed, as
    Cortland assigned it, never as the request says) > `always_ask` > session "remember" grants > a sandboxed pane's workspace
    (**[linux]**, `[sandbox] auto_approve`) > worktree auto-approve >
    `auto_allow` globs > the approval mode). The mode is the last step:
@@ -1617,7 +1618,7 @@ terminal library's default environment:
 | `CORTLAND_APPROVAL_MODE` | Always `ask`. This is the fail-closed fallback. | Shell wrappers and shims |
 | `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`, or the legacy `claude-auto`, which means `review`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
 | `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, and `agy` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
-| `CORTLAND_PROOF_DIR` | **[linux]** The pane's proof folder, `$XDG_RUNTIME_DIR/cortland/proof/<pane id>` (else under the cache folder, or on a managed remote host `~/.local/share/cortland/remote/shell/proof/`), mode `0700`, made before the pane starts and mounted at the same path in a sandboxed pane. Empty if it can't be made. `cortlandd` deletes one unused for a week. | Agents building proof; the `codex` wrapper and shims |
+| `CORTLAND_PROOF_DIR` | **[linux]** The pane's proof folder, `$XDG_RUNTIME_DIR/cortland/proof/<pane id>` (else under the cache folder, or on a managed remote host `~/.local/share/cortland/remote/shell/proof/`; `/tmp/cortland-proof-<uid>/` if that's inside a repository), mode `0700`, made before the pane starts and mounted at the same path in a sandboxed pane. Empty if it can't be made. `cortlandd` deletes one unused for a week. | Agents building proof; the `codex` wrapper and shims |
 | `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
 
 Inherited from the terminal library's defaults (**[mac]**, from SwiftTerm's

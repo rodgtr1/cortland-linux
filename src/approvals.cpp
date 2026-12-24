@@ -197,19 +197,19 @@ Decision decide(const QString& path, const Policy& policy, const SessionApproval
 
 ApprovalDesk::ApprovalDesk(QObject* parent) : QObject(parent) {}
 
-approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString& path) const {
+approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString& path, const QString& callerPane) const {
     const QString root = m_policy.worktreeAutoApprove && m_worktreeRoot ? m_worktreeRoot(paneId) : QString();
     const QString sandbox = m_policy.sandboxAutoApprove && m_sandboxRoot ? m_sandboxRoot(paneId) : QString();
     const approval::Project project = m_policy.global == approval::Global::AutoProject && m_project
                                           ? m_project(paneId)
                                           : approval::Project();
     return approval::decide(path, m_policy, m_session.value(paneId), root, sandbox, project,
-                            m_proofDir ? m_proofDir(paneId) : QString());
+                            m_proofDir && !callerPane.isEmpty() ? m_proofDir(callerPane) : QString());
 }
 
 int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
-                          Completion completion, bool mustAsk) {
-    if (!mustAsk && decideFor(paneId, path) == approval::Decision::Allow) {
+                          Completion completion, bool mustAsk, const QString& callerPane) {
+    if (!mustAsk && decideFor(paneId, path, callerPane) == approval::Decision::Allow) {
         emit decision(0, paneId, path, "accepted");
         completion(true);
         return 0;
@@ -217,7 +217,8 @@ int ApprovalDesk::request(const QString& paneId, const QString& path, const QStr
     const int id = m_nextId++;
     const bool hadParked = countForPane(paneId) > 0;
     m_entries.append({id, paneId, path, oldText, newText,
-                      mustAsk || approval::isAmbiguous(path) || approval::isAlwaysAsk(path, m_policy), std::move(completion)});
+                      mustAsk || approval::isAmbiguous(path) || approval::isAlwaysAsk(path, m_policy), callerPane,
+                      std::move(completion)});
     emit decision(id, paneId, path, "pending");
     if (!paneId.isEmpty() && !hadParked) emit parkedChanged(paneId, true);
     emit pendingChanged();
@@ -266,7 +267,7 @@ bool ApprovalDesk::resolve(int id, bool accepted, const QString& remember) {
         // A new allowance may cover other waiting requests from the pane.
         for (int k = m_entries.size() - 1; k >= 0; --k)
             if (m_entries[k].paneId == paneId && !m_entries[k].alwaysAsk &&
-                decideFor(paneId, m_entries[k].path) == approval::Decision::Allow)
+                decideFor(paneId, m_entries[k].path, m_entries[k].callerPane) == approval::Decision::Allow)
                 finish(k, true);
         return true;
     }

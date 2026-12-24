@@ -22785,7 +22785,7 @@ private slots:
             bool parked = false;
             QMetaObject::invokeMethod(rig.daemon->server, [&] {
                 ApprovalDesk* desk = rig.daemon->server->approvalDesk();
-                const int id = desk->request(pane, path, QString(), QStringLiteral("x\n"), [](bool) {});
+                const int id = desk->request(pane, path, QString(), QStringLiteral("x\n"), [](bool) {}, false, pane);
                 parked = id > 0;
                 if (parked) desk->withdraw(id);
             }, Qt::BlockingQueuedConnection);
@@ -22795,9 +22795,6 @@ private slots:
         QVERIFY(asks(rig.pane, rig.repo + QStringLiteral("/proof.json")));
         QVERIFY(asks(rig.leadPane, own + QStringLiteral("/proof.json")));
         // The whole way, as an agent's hook asks; a folder in the request counts for nothing.
-        const QJsonObject said = sendIpcSync(rig.ctrl, {{"action", "show_diff"}, {"pane_id", rig.pane}, {"path", own + "/proof.json"},
-                                                        {"old", ""}, {"new", "{}"}});
-        QVERIFY(said["accepted"].toBool());
         const int fd = sendIpcNoReply(rig.ctrl, {{"action", "show_diff"}, {"pane_id", rig.pane}, {"path", rig.repo + "/proof.json"},
                                                  {"proof_dir", rig.repo}, {"proofDir", rig.repo}, {"old", ""}, {"new", "{}"}});
         QVERIFY(fd >= 0);
@@ -22814,6 +22811,13 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
         QCOMPARE(waiting().first()["path"].toString(), rig.repo + "/proof.json");
         ::close(up);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
+        // From no known pane, naming one opens nothing.
+        const int stray = sendIpcNoReply(rig.ctrl, {{"action", "show_diff"}, {"pane_id", rig.pane}, {"path", own + "/proof.json"},
+                                                    {"old", ""}, {"new", "{}"}});
+        QVERIFY(stray >= 0);
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 5000);
+        ::close(stray);
         QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 0, 5000);
 
         // From a sandboxed pane: its own folder, not another pane's.
@@ -22838,6 +22842,25 @@ private slots:
         QVERIFY(QFileInfo::exists(rig.dir.filePath("up.out")));
         QCOMPARE(rig.read("up.out"), QByteArray());  // leads outside both: refused
         QCOMPARE(waiting().size(), 0);
+
+        // From a pane with no sandbox, by its real hook: its own folder is let
+        // through; naming another pane, for that one's folder, asks.
+        const QString open = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString openDir = rig.dir.filePath(QStringLiteral("proof/") + open);
+        QVERIFY(QDir().mkpath(openDir));
+        DaemonPty free;
+        free.setSpawnMetadata(QJsonObject{{"paneId", open}, {"cwd", rig.repo}, {"proofDir", openDir}});
+        QVERIFY(free.start("/bin/bash", {"-c", hook(openDir + "/proof.json", "open") + "export CORTLAND_PANE_ID=" + rig.pane + "\n" +
+                                              hook(own + "/proof.json", "claimed") + "exec sleep 120"},
+                           rig.repo, {"CORTLAND_SOCKET_PATH=" + rig.ctrl, "CORTLAND_PANE_ID=" + open, "PATH=/usr/bin:/bin"}, 80, 24, 0, 0));
+        QTRY_COMPARE_WITH_TIMEOUT(waiting().size(), 1, 10000);
+        QVERIFY2(rig.read("open.out").contains("\"allow\""), rig.read("open.out").constData());
+        QCOMPARE(waiting().first()["path"].toString(), own + "/proof.json");
+        QCOMPARE(waiting().first()["pane_id"].toString(), rig.pane);
+        QVERIFY(!QFileInfo::exists(rig.dir.filePath("claimed.out")));
+        QVERIFY(rig.ipc({{"action", "approval_resolve"}, {"id", waiting().first()["id"]}, {"accepted", false}})["ok"].toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(rig.dir.filePath("claimed.out")), 10000);
+        QVERIFY2(!rig.read("claimed.out").contains("\"allow\""), rig.read("claimed.out").constData());
     }
 
     // An agent working in its own pane (not a task's worker, nor the

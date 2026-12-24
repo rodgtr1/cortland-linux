@@ -1,5 +1,6 @@
 #include "proofdir.h"
 
+#include "approvals.h"
 #include "droppaths.h"
 #include "shellintegration.h"
 
@@ -16,7 +17,16 @@
 
 namespace proofdir {
 
-QString baseDirectory() {
+bool inRepository(const QString& path) {
+    // Links resolved, and the part that isn't there yet kept.
+    for (QString dir = approval::canonical(path);; dir = QFileInfo(dir).path()) {
+        const QFileInfo git(QDir(dir).filePath(QStringLiteral(".git")));  // a file in a worktree
+        if (git.exists() || git.isSymLink()) return true;
+        if (dir == QLatin1String("/") || !dir.startsWith(QLatin1Char('/'))) return false;
+    }
+}
+
+static QString usualBase() {
     const QString pastes = droppaths::pasteDirectory();
     // On a managed remote host Cortland writes nothing in the home folder but
     // its own (docs/cortlandd.md), so the cache folder won't do there.
@@ -24,6 +34,15 @@ QString baseDirectory() {
     if (shellintegration::remoteManagedMode() && (runtime.isEmpty() || !pastes.startsWith(runtime + QLatin1Char('/'))))
         return shellintegration::baseDirectory() + QStringLiteral("/proof");
     return QFileInfo(pastes).path() + QStringLiteral("/proof");
+}
+
+QString baseDirectory() {
+    const QString usual = usualBase();
+    if (!inRepository(usual)) return usual;
+    // $XDG_CACHE_HOME in a checkout, or a home folder kept in git. One level
+    // under /tmp, so nobody else can own a folder above the panes' (ensure
+    // refuses a base that isn't this user's).
+    return QStringLiteral("/tmp/cortland-proof-%1").arg(::getuid());
 }
 
 QString ensure(const QString& paneId, const QString& base) {
@@ -35,12 +54,15 @@ QString ensure(const QString& paneId, const QString& base) {
                              ? paneId
                              : QString::fromLatin1(QCryptographicHash::hash(paneId.toUtf8(), QCryptographicHash::Sha256).toHex());
     const QString dir = base + QLatin1Char('/') + name;
+    if (inRepository(base)) return {};
     if (!droppaths::ensurePrivateDirectory(base) || !droppaths::ensurePrivateDirectory(dir)) return {};
     return QFileInfo(dir).canonicalFilePath();
 }
 
 void keep(const QString& directory) {
-    if (directory.isEmpty() || !droppaths::ensurePrivateDirectory(directory)) return;
+    if (directory.isEmpty() || inRepository(directory)) return;
+    // The base first: made again, it's this user's or nothing.
+    if (!droppaths::ensurePrivateDirectory(QFileInfo(directory).path()) || !droppaths::ensurePrivateDirectory(directory)) return;
     ::utimensat(AT_FDCWD, QFile::encodeName(directory).constData(), nullptr, AT_SYMLINK_NOFOLLOW);
 }
 

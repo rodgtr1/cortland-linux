@@ -8341,6 +8341,91 @@ private slots:
         QVERIFY(panelaunch::prepare(panelaunch::buildSpec({}, req)).mergedEnv.contains("CORTLAND_PROOF_DIR="));
     }
 
+    // In the window (no cortlandd): a pane's own proof folder is let through,
+    // and naming another pane doesn't open that one's.
+    void windowBindsTheProofFolderToTheCaller() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        Automation automation;
+        ApprovalDesk desk;
+        approval::Policy p;
+        p.alwaysAsk = {"*.json"};
+        desk.setPolicy(p);
+        automation.setApprovalDesk(&desk);
+        TestTerminalView a, b;
+        for (TestTerminalView* v : {&a, &b}) {
+            v->classBegin();
+            v->setPaneId(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            v->setSize(QSizeF(800, 500));
+            v->setProperty("shellIntegration", false);
+            v->setProperty("argv", QStringList{"/bin/sh", "-c", "exec sleep 60"});
+            v->setWorkingDirectory(dir.path());
+            v->componentComplete();
+            automation.registerPane(v);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(a.processId() > 0 && b.processId() > 0, 10000);
+        QVERIFY(!a.sandboxed() && !b.sandboxed());
+        QVERIFY(!a.proofDir().isEmpty() && !b.proofDir().isEmpty() && a.proofDir() != b.proofDir());
+        auto tidy = qScopeGuard([x = a.proofDir(), y = b.proofDir()] { QDir().rmdir(x); QDir().rmdir(y); });
+        // Whether an edit asks, sent from `from`'s process and naming `named`.
+        auto asks = [&](qint64 from, const TerminalView& named, const QString& path) {
+            QJsonObject reply;
+            auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+            c->setPeerPid(from);
+            automation.handle(c, QJsonDocument(QJsonObject{{"action", "show_diff"}, {"pane_id", named.paneId()}, {"path", path},
+                                                           {"old", ""}, {"new", "{}"}}).toJson(QJsonDocument::Compact));
+            const QVariantList waiting = desk.pending();
+            for (const QVariant& e : waiting) desk.withdraw(e.toMap().value("id").toInt());
+            return waiting.size() == 1 && !reply.value("accepted").toBool();
+        };
+        QVERIFY(!asks(a.processId(), a, a.proofDir() + "/proof.json"));
+        QVERIFY(!asks(b.processId(), b, b.proofDir() + "/proof.json"));
+        QVERIFY(asks(a.processId(), b, b.proofDir() + "/proof.json"));
+        QVERIFY(asks(a.processId(), a, b.proofDir() + "/proof.json"));
+        QVERIFY(asks(0, b, b.proofDir() + "/proof.json"));  // from no known pane
+        QVERIFY(asks(a.processId(), a, dir.path() + "/proof.json"));
+    }
+
+    // A cache folder inside a checkout or worktree, also through a link, isn't
+    // used: the folder is outside every repository.
+    void proofFolderIsNeverInARepository() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        QVERIFY(QDir().mkpath(base + "/checkout/.git") && QDir().mkpath(base + "/worktree") && QDir().mkpath(base + "/plain"));
+        write(base + "/worktree/.git", "gitdir: /somewhere\n");
+        QVERIFY(QDir().mkpath(base + "/checkout/sub"));
+        QVERIFY(QFile::link(base + "/checkout/sub", base + "/link"));
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR"), cache = qgetenv("XDG_CACHE_HOME");
+        auto restore = qScopeGuard([&] {
+            if (runtime.isNull()) qunsetenv("XDG_RUNTIME_DIR"); else qputenv("XDG_RUNTIME_DIR", runtime);
+            if (cache.isNull()) qunsetenv("XDG_CACHE_HOME"); else qputenv("XDG_CACHE_HOME", cache);
+        });
+        qunsetenv("XDG_RUNTIME_DIR");
+        for (const QString& in : {base + "/checkout/.cache", base + "/worktree/.cache", base + "/link/.cache"}) {
+            qputenv("XDG_CACHE_HOME", in.toUtf8());
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/bash"};
+            req.startDirectory = base + "/checkout";
+            const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
+            QVERIFY(r.ok);
+            QCOMPARE(r.proofDir, QStringLiteral("/tmp/cortland-proof-%1/%2").arg(::getuid()).arg(req.paneId));
+            auto tidy = qScopeGuard([d = r.proofDir] { QDir().rmdir(d); });
+            QVERIFY(r.mergedEnv.contains("CORTLAND_PROOF_DIR=" + r.proofDir));
+            const auto others = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+                                QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+            for (const QString& d : {r.proofDir, QFileInfo(r.proofDir).path()}) QVERIFY(!(QFileInfo(d).permissions() & others));
+            QVERIFY(!QFileInfo::exists(in + "/cortland/proof"));
+            QVERIFY(proofdir::ensure("pane-a", in + "/cortland/proof").isEmpty());  // nor when named
+            QVERIFY(!QFileInfo::exists(in + "/cortland/proof"));
+        }
+        qputenv("XDG_CACHE_HOME", (base + "/plain").toUtf8());
+        QCOMPARE(proofdir::baseDirectory(), base + "/plain/cortland/proof");
+    }
+
     // A real sandboxed pane writes in its folder under the name it was told.
     void sandboxedPaneWritesItsProofFolder() {
         Sandbox::setBwrapPathOverride({});
@@ -10689,7 +10774,7 @@ private slots:
             return pane == "a" ? own : pane == "b" ? other : pane == "swapped" ? base + "/swapped" : QString();
         });
         auto asks = [&](const QString& pane, const QString& path) {
-            const int id = desk.request(pane, path, "", "x", [](bool) {});
+            const int id = desk.request(pane, path, "", "x", [](bool) {}, false, pane);
             if (id > 0) desk.withdraw(id);
             return id > 0;
         };
@@ -10708,6 +10793,12 @@ private slots:
             QVERIFY2(asks("a", other + "/proof.json"), mode);
             QVERIFY2(asks("b", own + "/proof.json"), mode);
             QVERIFY2(asks("none", own + "/proof.json"), mode);
+            // The caller's folder counts, not that of the pane it names.
+            for (const QString& caller : {QString("a"), QString()}) {
+                const int id = desk.request("b", other + "/proof.json", "", "x", [](bool) {}, false, caller);
+                QVERIFY2(id > 0, mode);
+                desk.withdraw(id);
+            }
             // The folder replaced by a link to the project covers nothing.
             QVERIFY2(asks("swapped", base + "/swapped/proof.json"), mode);
         }
@@ -10733,7 +10824,7 @@ private slots:
             QVERIFY(!asks("a", own + "/sub/../proof.json"));
         }
         desk.setPolicy({});
-        QVERIFY(desk.request("a", own + "/notes.txt", "", "x", [](bool) {}, true) > 0);  // as show_diff marks one
+        QVERIFY(desk.request("a", own + "/notes.txt", "", "x", [](bool) {}, true, "a") > 0);  // as show_diff marks one
         const int plain = desk.request("a", proj + "/notes.txt", "", "x", [](bool) {});
         QVERIFY(desk.resolve(plain, true, "session"));
         QCOMPARE(desk.count(), 1);

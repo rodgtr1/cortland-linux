@@ -153,8 +153,11 @@ public:
     // Returns the parked entry's id, or 0 when decided immediately. `mustAsk`
     // parks it as an always_ask path is, whatever the policy says: for a path
     // that was ambiguous (approval::isAmbiguous) as the agent gave it.
+    // `paneId` is what the request says; `callerPane` is the pane its process
+    // really runs in (empty when unknown). Only the caller's proof folder
+    // counts, so naming another pane doesn't open that pane's.
     int request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
-                Completion completion, bool mustAsk = false);
+                Completion completion, bool mustAsk = false, const QString& callerPane = {});
     // The client went away: drop the entry without answering it.
     void withdraw(int id);
     // Resolves every parked request as Cortland closes: normal paths are
@@ -199,10 +202,11 @@ private:
         QString oldText;
         QString newText;
         bool alwaysAsk;
+        QString callerPane;
         Completion completion;
         QDateTime requestedAt = QDateTime::currentDateTimeUtc();
     };
-    approval::Decision decideFor(const QString& paneId, const QString& path) const;
+    approval::Decision decideFor(const QString& paneId, const QString& path, const QString& callerPane) const;
     void finish(int index, bool accepted);
 
     approval::Policy m_policy;

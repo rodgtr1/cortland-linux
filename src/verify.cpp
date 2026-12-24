@@ -935,7 +935,8 @@ QStringList withoutVanishedProofDir(QStringList args) {
         if (args[i] == QLatin1String("--bind") && args[i + 1] == args[i + 2] &&
             !QFileInfo::exists(args[i + 1])) {
             const QString in = QFileInfo(args[i + 1]).path();
-            if (!in.endsWith(QLatin1String("/cortland/proof")) && !in.endsWith(QLatin1String("/cortland/remote/shell/proof")))
+            if (!in.endsWith(QLatin1String("/cortland/proof")) && !in.endsWith(QLatin1String("/cortland/remote/shell/proof")) &&
+                !in.startsWith(QLatin1String("/tmp/cortland-proof-")))
                 continue;
             args.remove(i, 3);
             break;
