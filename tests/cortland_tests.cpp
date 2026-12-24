@@ -86,6 +86,7 @@
 #include "config.h"
 #include "verify.h"
 #include "handoff.h"
+#include "handoffcoordinator.h"
 #include "panelayout.h"
 #include "panelaunch.h"
 #include "panenames.h"
@@ -13638,6 +13639,73 @@ private slots:
         QCOMPARE(handoff::prompt("/x.md", "Dump to {path} now."), QString("Dump to /x.md now."));
         QCOMPARE(handoff::prompt("/x.md", "Summarize."), QString("Summarize. Write the handoff document to /x.md."));
         QCOMPARE(handoff::continuationArgv("codex", "/x.md").first(), QString("codex"));
+    }
+
+    // Continue in Fresh Session pastes its prompt, bracketed when the program
+    // asked for that, and presses Enter on its own afterwards.
+    void handoffPastesItsPrompt_data() {
+        QTest::addColumn<bool>("bracketed");
+        QTest::newRow("bracketed paste") << true;
+        QTest::newRow("plain") << false;
+    }
+    void handoffPastesItsPrompt() {
+        QFETCH(bool, bracketed);
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        const QString got = dir.filePath("got");
+        Automation automation;
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setPaneId("pane-handoff");
+        view.setWorkingDirectory(dir.path());
+        const QString mode = bracketed ? "printf '\\033[?2004h'; " : "";
+        view.setProperty("argv", QStringList{"/bin/sh", "-c", "stty raw -echo; " + mode + "printf READY; exec cat > got"});
+        automation.registerPane(&view);
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("READY"), 15000);
+        view.applyDaemonAgentState({{"state", "done"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}});
+
+        HandoffCoordinator handoffs(&automation);
+        handoffs.setConfiguredPrompt("Dump to {path} now.");
+        QSignalSpy alerts(&handoffs, &HandoffCoordinator::alert);
+        handoffs.start("pane-handoff", "tab");
+        QCOMPARE(alerts.size(), 0);
+        const auto received = [&] {
+            QFile f(got);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        // Wait without running the event loop: Enter's timer can't fire, so
+        // what arrives now is the paste alone.
+        QDeadlineTimer deadline(10000);
+        while (!received().contains("now.") && !deadline.hasExpired()) QThread::msleep(20);
+        QThread::msleep(200);
+        const QByteArray paste = received();
+        const QByteArray start = bracketed ? "\x1b[200~" : "", end = bracketed ? "\x1b[201~" : "";
+        QVERIFY2(paste.startsWith(start + "Dump to " + dir.path().toUtf8() + "/.cortland/handoffs/handoff-"),
+                 paste.toPercentEncoding().constData());
+        QVERIFY2(paste.endsWith(".md now." + end), paste.toPercentEncoding().constData());
+        QTRY_COMPARE_WITH_TIMEOUT(received(), paste + "\r", 10000);
+    }
+
+    // A pane whose program isn't running gets nothing, so no handoff waits on it.
+    void handoffWithNoRunningProgramIsNotKept() {
+        QTemporaryDir dir;
+        Automation automation;
+        TerminalView view;  // never started
+        view.setPaneId("pane-stopped");
+        view.setWorkingDirectory(dir.path());
+        automation.registerPane(&view);
+        view.applyDaemonAgentState({{"state", "done"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}});
+        HandoffCoordinator handoffs(&automation);
+        QSignalSpy alerts(&handoffs, &HandoffCoordinator::alert);
+        handoffs.start("pane-stopped", "tab");
+        handoffs.start("pane-stopped", "tab");  // a kept one would make this silent
+        QCOMPARE(alerts.size(), 2);
+        QCOMPARE(alerts.last().first().toString(), QString("No agent is running in this pane"));
     }
 
     void handoffWaitMachine() {

@@ -54,6 +54,7 @@ HEADERS += \
     ../src/proofcard.h \
     ../src/verify.h \
     ../src/handoff.h \
+    ../src/handoffcoordinator.h \
     ../src/panelayout.h \
     ../src/panelaunch.h \
     ../src/panenames.h \
@@ -144,6 +145,7 @@ SOURCES += \
     ../src/proofcard.cpp \
     ../src/verify.cpp \
     ../src/handoff.cpp \
+    ../src/handoffcoordinator.cpp \
     ../src/panelayout.cpp \
     ../src/panelaunch.cpp \
     ../src/panenames.cpp \
