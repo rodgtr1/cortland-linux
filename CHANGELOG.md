@@ -7,7 +7,7 @@ other changes. Headings: "New features", "Changes and fixes", "Removed".
 
 ## Unreleased
 
-## 1.1.0 (2026-12-23)
+## 1.1.0 (2026-12-24)
 
 ### New features
 
@@ -32,9 +32,11 @@ other changes. Headings: "New features", "Changes and fixes", "Removed".
 Agents and panes
 
 - Auto mode now asks before an agent edits a file outside its project, as Preferences says. To let agents edit certain folders outside it without asking, list them in `auto_allow`
+- The approval card in the Agents panel always says why it's asking, such as a file outside the pane's project. Accept is now Approve, as on the Mac
 - Clicking another pane to switch to it no longer also clicks in the program running there, such as an option in an agent's menu. The next click goes to the program
 - Going to a pane in a split in another tab puts the cursor in that pane, not in the half you used last
 - When a Claude Code turn ends on an API error (no network, a server error), its pane no longer stays on "working"
+- Reopening Cortland no longer shows a red "Command failed" row in the Agents panel for a command that failed before you quit, such as in a tab where a dev server is still running
 - Antigravity's row goes back to working once you answer its question. More agents can run inside another agent's pane without changing its status
 - Text in a terminal pane no longer goes missing now and then when Cortland or an agent reads the pane as it changes, and what they read is no longer out of date
 - End All Sessions in the command palette asks first, with how many sessions are running, and says so when none are or when it couldn't end them. Afterwards it closes the panes whose sessions it ended; editors stay
