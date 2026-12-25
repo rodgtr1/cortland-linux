@@ -7,6 +7,8 @@ other changes. Headings: "New features", "Changes and fixes", "Removed".
 
 ## Unreleased
 
+## 1.1.1 (2026-12-25)
+
 ### Changes and fixes
 
 - Continue in Fresh Session now sends its prompt to Codex, instead of leaving it in its box
