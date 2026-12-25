@@ -1060,6 +1060,21 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
     if (type == QLatin1String("question")) {
         // "sandbox denied: …" as the question makes it a denial (blockedKind).
         const QString question = lastLog(QStringLiteral("question"));
+        // Asked again before the last one was answered: still blocked, on
+        // this one now. It goes where a first one would, unless you already
+        // have the last one: then this one is yours too.
+        if (const QString kind = queue::blockedKind(*item);
+            kind == QLatin1String("question") || kind == QLatin1String("sandbox")) {
+            const bool yours = item->leadAsked.isEmpty();
+            item->reason = queue::shortReason(question);
+            item->leadAsked.clear();
+            item->leadDelivered.clear();
+            item->leadNote.clear();
+            queue::saveItem(qdir, *item);
+            queueEndDraft(qdir, *item);  // a draft was for the last one
+            queueRouteQuestion(root, *item, childId, question, yours);
+            return true;
+        }
         if (queueApply(root, *item, queue::Event::Ask, nullptr, queue::shortReason(question))) {
             queue::saveItem(qdir, *item);
             queueRouteQuestion(root, *item, childId, question);

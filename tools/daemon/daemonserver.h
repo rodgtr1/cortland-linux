@@ -1050,8 +1050,10 @@ private:
     void queueStopReview(const QString& root, queue::Item& item, const QString& why);
     // The lead (docs/queue.md, "The lead"): a worker's question goes to its
     // item's lead first (the planning agent's pane), else to you with why.
-    // `question` is the whole question.
-    void queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane, const QString& question);
+    // `question` is the whole question; `yours`: you have the one it replaces,
+    // so it never goes to the lead.
+    void queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane, const QString& question,
+                            bool yours = false);
     // The lead's question is yours now (it didn't answer in time, its pane
     // closed, or it escalated): `note` shows above the question. An
     // escalation may come with the `reply` the lead proposes you send.
