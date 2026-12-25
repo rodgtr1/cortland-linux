@@ -72,6 +72,10 @@
 #include "sandbox.h"
 #include "sandboxsessions.h"
 #include "bwraptest.h"
+#include "allowedhosts.h"
+#include "egressproxy.h"
+#include "egressrig.h"
+#include "sandboxnet.h"
 #include "searchmodel.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
@@ -87,6 +91,17 @@
 #include "worktrees.h"
 
 namespace {
+
+// At least one from every range EgressProxy must refuse, and its ends.
+QStringList refusedAddresses() {
+    return {"0.0.0.0", "0.1.2.3", "10.0.0.0", "10.255.255.255", "100.64.0.0", "100.127.255.255", "127.0.0.1", "127.255.255.255",
+            "169.254.0.0", "169.254.169.254", "172.16.0.0", "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.1",
+            "192.168.0.0", "192.168.255.255", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "239.255.255.255",
+            "240.0.0.1", "255.255.255.255", "::", "::1", "fc00::1", "fdff:ffff::1", "fe80::1", "febf::1", "fec0::1", "ff02::1",
+            // IPv4 in IPv6: mapped (public ones too), compatible, NAT64, 6to4, Teredo.
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:93.184.215.14", "::127.0.0.1", "::93.184.215.14", "64:ff9b::7f00:1",
+            "64:ff9b::5db8:d70e", "64:ff9b:1::7f00:1", "2002:7f00:1::1", "2001:0:7f00:1::1", "2001:db8::1", "100::1"};
+}
 
 bool processAlive(pid_t pid) {
     if (pid <= 0) return false;
@@ -28539,7 +28554,7 @@ private slots:
         QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
         const QString toolsDir = QFileInfo(daemonBin).absolutePath();
         const QStringList helperNames = {QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
-                                         QStringLiteral("cortland-telemetry")};
+                                         QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-sandbox-net")};
         for (const QString& h : helperNames) {
             QVERIFY2(QFileInfo::exists(toolsDir + QLatin1Char('/') + h),
                      qPrintable(QStringLiteral("missing built helper: %1").arg(h)));
@@ -28578,7 +28593,7 @@ private slots:
         tar.start(QStringLiteral("tar"),
                   {QStringLiteral("-czf"), tarPath, QStringLiteral("-C"), stageDir, QStringLiteral("cortlandd"),
                    QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
-                   QStringLiteral("cortland-telemetry")});
+                   QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-sandbox-net")});
         QVERIFY(tar.waitForFinished(10000) && tar.exitCode() == 0);
 
         QFile tf(tarPath);
@@ -31311,6 +31326,7 @@ private slots:
             {QStringLiteral("src/Shared.c"), "shared\n"},
             {QStringLiteral("tools/cortland-agent-status.pro"), helperPro},
             {QStringLiteral("tools/cortland-ctl.pro"), helperPro},
+            {QStringLiteral("tools/cortland-sandbox-net.pro"), helperPro},
             {QStringLiteral("tools/cortland-telemetry.pro"), helperPro},
             {QStringLiteral("tools/daemon/Zeta.cpp"), "zeta\n"},
             {QStringLiteral("tools/daemon/a_b.cpp"), "a_b\n"},
@@ -31377,6 +31393,464 @@ private slots:
         }
 
         if (!linguistic) QSKIP("only byte-order locales installed: the rest passed, the sort order wasn't put to the test");
+    }
+
+    // --- Allowed hosts, the proxy and its helper (allowedhosts, egressproxy) --------------
+
+    void allowedHostsTakesNamesAndLeadingWildcards() {
+        QStringList errors;
+        const AllowedHosts hosts = AllowedHosts::parse(
+            {"Example.com", "api.example.org:8443", "*.cdn.example.net", "*.example.dev:80", "xn--bcher-kva.example"}, &errors);
+        QCOMPARE(errors, QStringList());
+        QVERIFY(hosts.allows("example.com", 443));
+        QVERIFY(hosts.allows("EXAMPLE.COM", 443));
+        QVERIFY(hosts.allows("xn--bcher-kva.example", 443));
+        QVERIFY(!hosts.allows("example.com", 80));
+        QVERIFY(!hosts.allows("www.example.com", 443));
+        QVERIFY(!hosts.allows("example.com.evil.test", 443));
+        QVERIFY(!hosts.allows("example.com.", 443));
+        QVERIFY(hosts.allows("api.example.org", 8443));
+        QVERIFY(!hosts.allows("api.example.org", 443));
+        QVERIFY(hosts.allows("a.cdn.example.net", 443));
+        QVERIFY(hosts.allows("a.b.cdn.example.net", 443));
+        QVERIFY(!hosts.allows("cdn.example.net", 443));
+        QVERIFY(!hosts.allows(".cdn.example.net", 443));
+        QVERIFY(!hosts.allows("evilcdn.example.net", 443));
+        QVERIFY(hosts.allows("a.example.dev", 80));
+        QVERIFY(!hosts.allows("a.example.dev", 443));
+        QVERIFY(!AllowedHosts().allows("example.com", 443));
+        QVERIFY(!AllowedHosts().allows("", 443));
+    }
+
+    void allowedHostsBadEntryAllowsNothing() {
+        const QStringList bad{
+            "", " ", "*", "*.", "**.example.com", "*example.com", "a*.example.com", "a.*.example.com", "example.*", "*.*.com",
+            ".example.com", "example.com.", "example..com", "-a.example.com", "a-.example.com", " example.com", "example.com ",
+            "example.com,example.org", "exam ple.com", "ex_ample.com", "https://example.com", "https://example.com:443",
+            "example.com/path", "user@example.com", "example.com:", "example.com:0", "example.com:65536", "example.com:0443",
+            "example.com:+443", "example.com:*", "example.com:443:80", "example.com:https", "*:443", "93.184.215.14",
+            "93.184.215.14:443", "*.184.215.14", "127.1", "2130706433", "0x7f000001", "a.0x7f", "[::1]", "[::1]:443", "::1",
+            QStringLiteral("b\u00fccher.example"), QStringLiteral("example.com:\u0664\u0664\u0663"),
+            QStringLiteral("example\u3002com"), QString(64, 'a') + ".com", QString("a.").repeated(130) + "com",
+            QStringLiteral("example.com\nexample.org"), QString(QChar(0))};
+        for (const QString& entry : bad) {
+            QStringList errors;
+            const AllowedHosts hosts = AllowedHosts::parse({entry}, &errors);
+            QVERIFY2(hosts.isEmpty(), qPrintable(entry));
+            QCOMPARE(errors.size(), 1);
+        }
+        // Nor does one change what the entries around it allow.
+        const AllowedHosts mixed = AllowedHosts::parse(QStringList{"example.org"} + bad + QStringList{"*.example.net"});
+        QVERIFY(mixed.allows("example.org", 443));
+        QVERIFY(mixed.allows("a.example.net", 443));
+        QVERIFY(!mixed.allows("example.com", 443));
+        const AllowedHosts good = AllowedHosts::parse({"example.org", "*.example.net"});
+        QVERIFY(mixed.allowsNoMoreThan(good) && good.allowsNoMoreThan(mixed));
+    }
+
+    void allowedHostsComparesLists() {
+        auto within = [](const QStringList& a, const QStringList& b) {
+            return AllowedHosts::parse(a).allowsNoMoreThan(AllowedHosts::parse(b));
+        };
+        QVERIFY(within({}, {}));
+        QVERIFY(within({}, {"example.com"}));
+        QVERIFY(!within({"example.com"}, {}));
+        QVERIFY(within({"example.com"}, {"example.org", "EXAMPLE.com:443"}));
+        QVERIFY(!within({"example.com", "example.org"}, {"example.com"}));
+        // Ports.
+        QVERIFY(!within({"example.com:8443"}, {"example.com"}));
+        QVERIFY(!within({"example.com"}, {"example.com:8443"}));
+        QVERIFY(within({"a.example.com:8443"}, {"*.example.com", "*.example.com:8443"}));
+        QVERIFY(!within({"*.example.com:8443"}, {"*.example.com"}));
+        // Wildcards.
+        QVERIFY(within({"a.example.com", "a.b.example.com"}, {"*.example.com"}));
+        QVERIFY(!within({"example.com"}, {"*.example.com"}));
+        QVERIFY(!within({"badexample.com"}, {"*.example.com"}));
+        QVERIFY(within({"*.example.com"}, {"*.example.com"}));
+        QVERIFY(within({"*.a.example.com"}, {"*.example.com"}));
+        QVERIFY(!within({"*.example.com"}, {"*.a.example.com"}));
+        QVERIFY(!within({"*.example.com"}, {"example.com", "a.example.com", "*.a.example.com", "*.b.example.com"}));
+        QVERIFY(!within({"*.badexample.com"}, {"*.example.com"}));
+        // A dropped entry allows nothing, on either side.
+        QVERIFY(within({"*"}, {}));
+        QVERIFY(!within({"example.com"}, {"*"}));
+    }
+
+    void egressOnlyPublicAddresses() {
+        for (const char* a : {"1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "126.255.255.255",
+                              "128.0.0.0", "169.253.255.255", "169.255.0.0", "172.15.255.255", "172.32.0.0",
+                              "192.167.255.255", "192.169.0.0", "223.255.255.255", "2606:4700:4700::1111", "2a00:1450::1"})
+            QVERIFY2(cortlandd::isPublicAddress(QHostAddress(QString::fromLatin1(a))), a);
+        for (const QString& a : refusedAddresses()) {
+            QVERIFY2(!QHostAddress(a).isNull(), qPrintable(a));
+            QVERIFY2(!cortlandd::isPublicAddress(QHostAddress(a)), qPrintable(a));
+        }
+        QVERIFY(!cortlandd::isPublicAddress(QHostAddress()));
+    }
+
+    void egressReachesAListedHost() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com", "*.example.org:8443"}));
+        rig.serve("example.com");
+        rig.serve("a.example.org", "2606:4700:4700::1111");
+
+        egresstest::Client c(rig.path, egresstest::connectRequest("Example.com:443"));
+        QTRY_COMPARE(c.got, QByteArray("HTTP/1.1 200 Connection established\r\n\r\n"));
+        // Any bytes at all, unchanged, and more than fits in the buffers.
+        QByteArray data;
+        for (int i = 0; i < 1'000'000; ++i) data.append(char(i * 7 + i / 251));
+        c.got.clear();
+        c.send(data);
+        QTRY_COMPARE_WITH_TIMEOUT(c.got.size(), data.size(), 20000);
+        QVERIFY(c.got == data);
+        QCOMPARE(rig.connected, QStringList{"93.184.215.14 443"});
+
+        // What's sent along with the request arrives too, and so does an answer
+        // to a client that has finished sending. HTTP/1.0 is fine.
+        egresstest::Client early(rig.path, "CONNECT a.example.org:8443 HTTP/1.0\r\n\r\nhello");
+        early.finishSending();
+        QTRY_COMPARE(early.got, QByteArray("HTTP/1.1 200 Connection established\r\n\r\nhello"));
+        QTRY_VERIFY(early.ended());
+        QCOMPARE(rig.connected.last(), QStringLiteral("2606:4700:4700::1111 8443"));
+
+        QCOMPARE(rig.proxy->connectionCount(), 1);
+        c.socket.disconnectFromServer();
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+    }
+
+    // Refused before the lookup: a lookup alone tells the name's server something.
+    void egressRefusesWhatIsNotListed() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com", "*.example.org", "93.184.215.14", "*"}));
+        rig.serve("example.com");
+        rig.serve("evil.test");
+        for (const char* target : {"evil.test:443", "www.example.com:443", "example.com:80", "example.org:443",
+                                   "secret-data.evil.test:443", "localhost:443",
+                                   // Addresses, however they're written.
+                                   "93.184.215.14:443", "127.0.0.1:443", "127.1:443", "2130706433:443", "0x7f000001:443",
+                                   "0x7f.1:443", "[::1]:443", "[2606:4700:4700::1111]:443", "::1:443"}) {
+            egresstest::Client c(rig.path, egresstest::connectRequest(target));
+            QTRY_VERIFY2(c.ended(), target);
+            QVERIFY2(c.status() == 403, target + QByteArray(": ") + c.got);
+        }
+        QCOMPARE(rig.lookedUp, QStringList());
+        QCOMPARE(rig.connected, QStringList());
+    }
+
+    void egressRefusesNamesOfNonPublicAddresses() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"*.example.com"}));
+        const QStringList addresses = refusedAddresses();
+        for (int i = 0; i < addresses.size(); ++i) {
+            const QString host = QStringLiteral("h%1.example.com").arg(i);
+            rig.serve(host, addresses[i]);
+            egresstest::Client c(rig.path, egresstest::connectRequest(host.toLatin1() + ":443"));
+            QTRY_VERIFY2(c.ended(), qPrintable(addresses[i]));
+            QVERIFY2(c.status() == 403, qPrintable(addresses[i] + ": " + c.got));
+            QCOMPARE(rig.lookedUp.size(), i + 1);
+        }
+        QCOMPARE(rig.connected, QStringList());
+    }
+
+    // The private ones are never tried, wherever they come and even when no
+    // public one answers. One lookup, whose addresses are the ones used: a name
+    // that would resolve to something else next time gains nothing.
+    void egressUsesOnlyThePublicAddressesOfAName() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"mixed.example.com", "down.example.com"}));
+        rig.serve("mixed.example.com", "10.0.0.5");
+        rig.serve("mixed.example.com", "::ffff:127.0.0.1");
+        rig.serve("mixed.example.com");
+        rig.serve("mixed.example.com", "127.0.0.1");
+        egresstest::Client c(rig.path, egresstest::connectRequest("mixed.example.com:443"));
+        QTRY_COMPARE(c.status(), 200);
+        QCOMPARE(rig.connected, QStringList{"93.184.215.14 443"});
+        QCOMPARE(rig.lookedUp, QStringList{"mixed.example.com"});
+
+        rig.connected.clear();
+        rig.serve("down.example.com", "192.168.1.1");
+        rig.names["down.example.com"] << QHostAddress("93.184.215.99");  // refuses connections
+        rig.serve("down.example.com", "::1");
+        egresstest::Client down(rig.path, egresstest::connectRequest("down.example.com:443"));
+        QTRY_VERIFY(down.ended());
+        QCOMPARE(down.status(), 502);
+        QCOMPARE(rig.connected, QStringList{"93.184.215.99 443"});
+    }
+
+    void egressTellsAHostThatIsDownFromARefusal() {
+        egresstest::Rig rig;
+        rig.limits.connectMs = 200;
+        QVERIFY(rig.start({"*.example.com"}));
+        rig.names["down.example.com"] = {QHostAddress("93.184.215.99")};
+        egresstest::Client down(rig.path, egresstest::connectRequest("down.example.com:443"));
+        QTRY_VERIFY(down.ended());
+        QCOMPARE(down.status(), 502);
+        QVERIFY2(down.got.contains("Connection refused"), down.got);
+
+        egresstest::Client unknown(rig.path, egresstest::connectRequest("unknown.example.com:443"));
+        QTRY_VERIFY(unknown.ended());
+        QCOMPARE(unknown.status(), 502);
+        QVERIFY2(unknown.got.contains("couldn't be found"), unknown.got);
+
+        // The next address is tried when the first one is down.
+        rig.names["second.example.com"] = {QHostAddress("93.184.215.99")};
+        rig.serve("second.example.com");
+        egresstest::Client second(rig.path, egresstest::connectRequest("second.example.com:443"));
+        QTRY_COMPARE(second.status(), 200);
+
+        // One that never answers: a full queue, which drops new connections.
+        const int full = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof at;
+        QCOMPARE(::bind(full, reinterpret_cast<sockaddr*>(&at), sizeof at), 0);
+        QCOMPARE(::listen(full, 0), 0);
+        QCOMPARE(::getsockname(full, reinterpret_cast<sockaddr*>(&at), &size), 0);
+        QList<int> filling;
+        const auto closeAll = qScopeGuard([&] {
+            for (int fd : std::as_const(filling)) ::close(fd);
+            ::close(full);
+        });
+        for (int i = 0; i < 4; ++i) {
+            filling << ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            (void)!::connect(filling.last(), reinterpret_cast<sockaddr*>(&at), sizeof at);
+        }
+        rig.names["silent.example.com"] = {QHostAddress("93.184.215.98")};
+        rig.servers["93.184.215.98"] = ntohs(at.sin_port);
+        egresstest::Client silent(rig.path, egresstest::connectRequest("silent.example.com:443"));
+        QTRY_VERIFY(silent.ended());
+        QCOMPARE(silent.status(), 504);
+    }
+
+    void egressTakesOnlyWellFormedRequests() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com"}));
+        rig.serve("example.com");
+        const QList<QPair<QByteArray, int>> requests{
+            {"\r\n\r\n", 400},
+            {"CONNECT\r\n\r\n", 400},
+            {"CONNECT example.com:443\r\n\r\n", 400},
+            {"CONNECT  example.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443  HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1 \r\n\r\n", 400},
+            {" CONNECT example.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"\r\nCONNECT example.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT\texample.com:443\tHTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/2.0\r\n\r\n", 400},
+            {"CONNECT example.com:443 http/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\nHost: example.com\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\rHost: example.com\r\n\r\n", 400},
+            {QByteArray("CONNECT example.com\0.evil.test:443 HTTP/1.1\r\n\r\n", 49), 400},
+            {"CONNECT example.com HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT :443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com: HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:0 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:0443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:65979 HTTP/1.1\r\n\r\n", 400},  // 443 + 65536
+            {"CONNECT example.com:https HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com.:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT user@example.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com/:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT https://example.com:443 HTTP/1.1\r\n\r\n", 403},  // "https://example.com" has a colon, as IPv6 has
+            {"CONNECT ex%61mple.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT ex\xc3\xa4mple.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nno colon\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nHost : example.com\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n folded\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 400},
+            {"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 405},
+            {"connect example.com:443 HTTP/1.1\r\n\r\n", 405},
+            // Past the limit, ended or not.
+            {"CONNECT example.com:443 HTTP/1.1\r\nX: " + QByteArray(9000, 'x') + "\r\n\r\n", 431},
+            {QByteArray(20000, 'x'), 431},
+        };
+        for (const auto& [request, status] : requests) {
+            egresstest::Client c(rig.path, request);
+            QTRY_VERIFY2(c.ended(), request.left(80));
+            QVERIFY2(c.status() == status, request.left(80) + "\n-> " + c.got);
+        }
+        // One that stops halfway.
+        egresstest::Client half(rig.path, "CONNECT example.com:443 HT");
+        half.finishSending();
+        QTRY_VERIFY(half.ended());
+        QCOMPARE(half.status(), 400);
+        QCOMPARE(rig.lookedUp, QStringList());
+        QCOMPARE(rig.connected, QStringList());
+
+        // In pieces is fine.
+        egresstest::Client slow(rig.path);
+        for (const char ch : egresstest::connectRequest("example.com:443")) {
+            slow.send(QByteArray(1, ch));
+            QCoreApplication::processEvents();
+        }
+        QTRY_COMPARE(slow.status(), 200);
+    }
+
+    void egressLimitsTimeAndNumber() {
+        egresstest::Rig rig;
+        rig.limits.requestMs = 300;
+        rig.limits.openMs = 300;
+        rig.limits.halfClosedMs = 300;
+        rig.limits.maxConnections = 2;
+        rig.lookupMs = 600;
+        QVERIFY(rig.start({"example.com"}));
+        rig.serve("example.com");
+
+        // A trickle doesn't put the end off.
+        egresstest::Client trickle(rig.path);
+        QTimer drip;
+        connect(&drip, &QTimer::timeout, &trickle.socket, [&] { if (!trickle.status()) trickle.send("x"); });
+        drip.start(50);
+        QTRY_VERIFY(trickle.ended());
+        QCOMPARE(trickle.status(), 408);
+
+        // A slow lookup, whose late answer changes nothing.
+        egresstest::Client lookup(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_VERIFY(lookup.ended());
+        QCOMPARE(lookup.status(), 504);
+        QTest::qWait(500);
+        QCOMPARE(rig.connected, QStringList());
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+
+        // An open connection may stay quiet; a third is told there are too many.
+        rig.lookupMs = 0;
+        egresstest::Client a(rig.path, egresstest::connectRequest("example.com:443"));
+        egresstest::Client b(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_VERIFY(a.status() == 200 && b.status() == 200);
+        QTest::qWait(500);
+        QVERIFY(!a.ended() && !b.ended());
+        egresstest::Client third(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_VERIFY(third.ended());
+        QCOMPARE(third.status(), 503);
+        a.socket.disconnectFromServer();
+        QTRY_COMPARE(rig.proxy->connectionCount(), 1);
+        egresstest::Client fourth(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_COMPARE(fourth.status(), 200);
+
+        // A server that never ends its side doesn't keep a finished client's
+        // connection for ever.
+        QTcpServer mute;
+        QVERIFY(mute.listen(QHostAddress::LocalHost));
+        mute.pauseAccepting();  // the kernel connects them all the same
+        rig.servers["93.184.215.14"] = mute.serverPort();
+        b.socket.disconnectFromServer();
+        fourth.socket.disconnectFromServer();
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+        egresstest::Client leaver(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_COMPARE(leaver.status(), 200);
+        leaver.finishSending();
+        QTRY_VERIFY(leaver.ended());
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+    }
+
+    void egressSocketIsThisUsersAndCleanedUp() {
+        const AllowedHosts none;
+        QTemporaryDir dir(QStringLiteral("/tmp/egress-XXXXXX"));
+        const QString path = dir.filePath("made/p.sock");
+        QString error;
+        auto first = std::make_unique<cortlandd::EgressProxy>(none);
+        QVERIFY2(first->listen(path, &error), qPrintable(error));
+        struct stat info{};
+        QCOMPARE(::stat(QFile::encodeName(path).constData(), &info), 0);
+        QCOMPARE(int(info.st_mode & 07777), 0600);
+        QCOMPARE(::stat(QFile::encodeName(dir.filePath("made")).constData(), &info), 0);
+        QCOMPARE(int(info.st_mode & 07777), 0700);
+
+        // Another one takes the path over; the first one's end leaves it there.
+        cortlandd::EgressProxy second(none);
+        QVERIFY2(second.listen(path, &error), qPrintable(error));
+        first.reset();
+        egresstest::Client c(path, egresstest::connectRequest("example.com:443"));
+        QTRY_VERIFY(c.ended());
+        QCOMPARE(c.status(), 403);  // an empty list allows nothing
+        egresstest::Client open(path);
+        QTRY_VERIFY(second.connectionCount() > 0);
+        second.close();
+        QVERIFY(!QFileInfo::exists(path));
+        QCOMPARE(second.connectionCount(), 0);
+        QTRY_VERIFY(open.ended());
+
+        // Never in place of someone's file.
+        QFile file(dir.filePath("file"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(!second.listen(file.fileName(), &error));
+        QVERIFY(file.exists());
+        QVERIFY(!second.listen(dir.filePath(QString(120, 'x')), &error));
+        QVERIFY(!error.isEmpty());
+    }
+
+    // The whole way out of a real sandbox: a program inside, the helper, the
+    // proxy outside and a server on this machine.
+    void sandboxNetHelperIsTheOnlyWayOut() {
+        const QString helper = NestRig::helper(kSandboxNetHelper);
+        QVERIFY2(QFileInfo(helper).isExecutable(), "cortland-sandbox-net not built in build/tools (bin/build)");
+        QProcess usage;
+        usage.start(helper, {"/tmp/x.sock"});
+        QVERIFY(usage.waitForFinished(5000));
+        QCOMPARE(usage.exitCode(), 2);
+        REQUIRE_BWRAP();
+
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com"}));
+        rig.serve("example.com");
+        QTemporaryDir home, workspace;
+        Sandbox::Options opts;
+        opts.homeDir = home.path();
+        opts.workspaceRoot = workspace.path();
+        opts.allowNetwork = false;
+        // The socket's folder, which a cortlandd taking over can bind in again.
+        opts.extraReadOnly = {helper, QFileInfo(rig.path).path()};
+        auto run = [&](const QStringList& command, const QByteArray& typed = {}) {
+            auto p = std::make_unique<QProcess>();
+            p->start(Sandbox::bwrapPath(), Sandbox::buildArgs(command.first(), command.mid(1), opts));
+            p->write(typed);
+            p->closeWriteChannel();
+            [&] { QTRY_VERIFY_WITH_TIMEOUT(p->state() == QProcess::NotRunning, 20000); }();
+            return p;
+        };
+        const QByteArray script =
+            "port=" + QByteArray::number(kSandboxProxyPort) + "\n"
+            "ask() { exec 3<>/dev/tcp/127.0.0.1/$port || return; printf \"CONNECT $1 HTTP/1.1\\r\\n\\r\\n\" >&3; }\n"
+            // Ready at once, with no wait for the helper.
+            "ask example.com:443; read -r line <&3; echo \"listed: $line\"; read -r line <&3\n"
+            "echo ping >&3; read -r line <&3; echo \"echoed: $line\"; exec 3>&-\n"
+            "ask evil.test:443; echo \"unlisted: $(head -n1 <&3)\"; exec 3>&-\n"
+            "(exec 4<>/dev/tcp/127.0.0.1/" + QByteArray::number(rig.echo.serverPort()) +
+            ") 2>/dev/null && echo 'direct: open' || echo 'direct: closed'\n"
+            "read -r line; echo \"typed: $line\"; echo \"args: $0 $1\"\n"
+            // No child it doesn't know of, and none of the helper's files.
+            "read -r kids </proc/$$/task/$$/children; echo \"children: [$kids]\"\n"
+            "for f in /proc/$$/fd/*; do case $(readlink $f) in *socket:*|*pidfd*) echo \"left open: $f\";; esac; done\n"
+            "exit 7\n";
+        const auto p = run({helper, rig.path, "--", "/bin/bash", "-c", script, "zero", "o n e"}, "hi\n");
+        const QByteArray out = p->readAllStandardOutput().replace("\r", ""), err = p->readAllStandardError();
+        QVERIFY2(out.contains("listed: HTTP/1.1 200 Connection established\n"), out + err);
+        QVERIFY2(out.contains("echoed: ping\n"), out + err);
+        QVERIFY2(out.contains("unlisted: HTTP/1.1 403 Forbidden\n"), out + err);
+        QVERIFY2(out.contains("direct: closed\n"), out + err);
+        QVERIFY2(out.contains("typed: hi\n") && out.contains("args: zero o n e\n"), out + err);
+        QVERIFY2(out.contains("children: []\n") && !out.contains("left open"), out + err);
+        QCOMPARE(p->exitCode(), 7);
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+
+        // The background process ends with the program, not only with the
+        // sandbox, and a program that isn't there is reported as a shell would.
+        const QByteArray after =
+            "\"$0\" \"$1\" -- /bin/true; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1\n"
+            "(exec 3<>/dev/tcp/127.0.0.1/" + QByteArray::number(kSandboxProxyPort) +
+            ") 2>/dev/null || { echo ended; break; }; done\n"
+            "\"$0\" \"$1\" -- /no/such; echo \"missing: $?\"\n";
+        const auto q = run({"/bin/bash", "-c", after, helper, rig.path});
+        const QByteArray ended = q->readAllStandardOutput();
+        QVERIFY2(ended.contains("ended\n") && ended.contains("missing: 127\n"), ended + q->readAllStandardError());
+
+        // With no cortlandd behind the socket, an answer all the same.
+        rig.proxy->close();
+        const auto gone = run({helper, rig.path, "--", "/bin/bash", "-c", script, "zero"});
+        const QByteArray without = gone->readAllStandardOutput();
+        QVERIFY2(without.contains("listed: HTTP/1.1 502"), without + gone->readAllStandardError());
     }
 };
 

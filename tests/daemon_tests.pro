@@ -10,9 +10,12 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
     bwraptest.h \
+    egressrig.h \
     ../src/streamscanner.h \
     ../src/agentmail.h \
     ../src/agytrust.h \
+    ../src/allowedhosts.h \
+    ../src/sandboxnet.h \
     ../src/agentstate.h \
     ../src/approvals.h \
     ../src/config.h \
@@ -74,6 +77,8 @@ HEADERS += \
     ../tools/telemetrycore.h \
     ../tools/daemon/daemonserver.h \
     ../tools/daemon/daemonqueue_p.h \
+    ../tools/daemon/egressproxy.h \
+    ../tools/relay.h \
     ../tools/daemon/headlessvt.h
 
 SOURCES += \
@@ -81,6 +86,7 @@ SOURCES += \
     daemon_tests.cpp \
     ../src/agentmail.cpp \
     ../src/agytrust.cpp \
+    ../src/allowedhosts.cpp \
     ../src/agentstate.cpp \
     ../src/approvals.cpp \
     ../src/config.cpp \
@@ -163,4 +169,5 @@ SOURCES += \
     ../tools/daemon/daemoncandidate.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \
+    ../tools/daemon/egressproxy.cpp \
     ../tools/daemon/headlessvt.cpp

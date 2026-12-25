@@ -17,11 +17,13 @@ HEADERS += \
     daemonbridge.h \
     daemonserver.h \
     daemonqueue_p.h \
+    egressproxy.h \
     headlessvt.h \
     ../../src/remotemux.h \
     ../../src/agenthooks.h \
     ../../src/agentmail.h \
     ../../src/agytrust.h \
+    ../../src/allowedhosts.h \
     ../../src/agentstate.h \
     ../../src/approvals.h \
     ../../src/config.h \
@@ -58,6 +60,7 @@ HEADERS += \
     ../../src/proofsite.h \
     ../../src/verify.h \
     ../../src/worktrees.h \
+    ../relay.h \
     ../telemetrycore.h
 
 SOURCES += \
@@ -85,10 +88,12 @@ SOURCES += \
     daemoncandidate.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
+    egressproxy.cpp \
     headlessvt.cpp \
     ../../src/agenthooks.cpp \
     ../../src/agentmail.cpp \
     ../../src/agytrust.cpp \
+    ../../src/allowedhosts.cpp \
     ../../src/agentstate.cpp \
     ../../src/approvals.cpp \
     ../../src/config.cpp \

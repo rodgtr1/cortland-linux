@@ -19,7 +19,7 @@ cd "$ROOT/build"
 qmake6 "$ROOT/cortland.pro"
 make -j"$(nproc)"
 
-# The command-line helpers (cortland-ctl, cortland-agent-status).
+# The command-line helpers (cortland-ctl, cortland-agent-status, ...).
 mkdir -p "$ROOT/build/tools"
 cd "$ROOT/build/tools"
 qmake6 -r "$ROOT/tools/tools.pro"

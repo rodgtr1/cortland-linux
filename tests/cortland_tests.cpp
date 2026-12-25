@@ -17723,7 +17723,8 @@ private slots:
         QVERIFY(tmp.isValid());
         const QString bundle = tmp.path() + "/bundle", root = tmp.path() + "/runtime";
         QVERIFY(QDir().mkpath(bundle));
-        for (const char* f : {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+        for (const char* f : {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl",
+                              "cortland-sandbox-net"})
             QVERIFY(QFile::copy("/bin/sleep", bundle + "/" + f));
 
         QString error;

@@ -18,7 +18,8 @@
 namespace portableruntime {
 namespace {
 
-const char* const kFiles[] = {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl"};
+const char* const kFiles[] = {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl",
+                              "cortland-sandbox-net"};
 const QString kComplete = QStringLiteral(".complete");
 
 QString g_appImage;
