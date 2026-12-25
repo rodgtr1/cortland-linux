@@ -2,6 +2,7 @@
 
 #include "proof.h"
 #include "proofsite.h"
+#include "sandbox.h"
 
 #include <QByteArray>
 #include <QElapsedTimer>
@@ -416,15 +417,19 @@ QString failurePrompt(const QList<CheckResult>& checks, int timeoutSeconds, int 
 bool shouldAutoSend(const Settings& s, int roundsSoFar);
 
 // What sandboxedArgs needs of a pane's own bwrap arguments, to keep once the
-// pane is gone: its mounts, without its environment or its program. Empty when
+// pane is gone: its mounts and the hosts it was limited to, without its
+// environment or its program. Empty when
 // they aren't bwrap's.
 QStringList sandboxMounts(const QStringList& paneArgs);
 // bwrap arguments for running `sh -c command` in `root` inside the same
 // sandbox as a pane, from the pane's own bwrap arguments: its mounts and
-// environment, with --chdir set to root. Empty (and `error` set) when root
+// environment, with --chdir set to root. When the pane may reach only listed
+// hosts (Sandbox::listedHosts), the command goes through `net`, a proxy with
+// that same list; without one it has no network at all. Empty (and `error` set) when root
 // isn't inside the pane's sandbox workspace or the arguments aren't bwrap's.
 QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoot, const QString& root,
-                          const QString& command, QString* error = nullptr);
+                          const QString& command, QString* error = nullptr,
+                          const Sandbox::ListedNetwork* net = nullptr);
 
 QVariantMap toVariant(const CheckResult& c);
 // A check as cortland-ctl verify prints it (snake_case keys), from toVariant.

@@ -420,6 +420,28 @@ bool DaemonSession::sandboxAllowNetwork() const {
     return meta.value(QStringLiteral("sandboxAllowNetwork")).toBool(true);
 }
 
+std::optional<QStringList> DaemonSession::sandboxHosts() const {
+    if (!isSandboxed() || !sandboxAllowNetwork() || !meta.contains(QStringLiteral("sandboxHosts"))) return std::nullopt;
+    return meta.value(QStringLiteral("sandboxHosts")).toVariant().toStringList();
+}
+
+bool DaemonSession::openProxy(QString* error) {
+    const auto hosts = sandboxHosts();
+    if (!hosts) return true;
+    QString why;
+    const QString path = meta.value(QStringLiteral("sandboxProxySocket")).toString();
+    if (path.isEmpty()) why = QStringLiteral("it has no socket path");
+    else proxy = SandboxProxy::open(path, *hosts, &why);
+    if (proxy) return true;
+    if (error) *error = QStringLiteral("the proxy for its allow_hosts couldn't start: %1").arg(why);
+    return false;
+}
+
+void DaemonSession::closeProxy() {
+    if (proxy) proxy->removeFolderToo();
+    proxy.reset();
+}
+
 QString DaemonSession::sandboxRoot() const { return meta.value(QStringLiteral("sandboxRoot")).toString(); }
 
 QString DaemonSession::proofDir() const { return meta.value(QStringLiteral("proofDir")).toString(); }
@@ -881,6 +903,11 @@ bool DaemonServer::takeoverAndListen() {
             }
             st.masterFd = -1;
             st.pidfd = -1;
+            // On the same socket, in the folder its sandbox has mounted. Without
+            // it the pane has no network: never more.
+            if (QString why; !session->exited && !session->openProxy(&why))
+                logMessage(QStringLiteral("cortlandd"),
+                           QStringLiteral("pane %1 is offline: %2").arg(session->paneId(), why));
         } else {
             if (st.masterFd >= 0) {
                 ::close(st.masterFd);
@@ -1182,11 +1209,17 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
         if (!req.argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(req.argv);
         const bool isSandboxed = req.sandboxed.value_or(false);
         meta[QStringLiteral("sandbox")] = isSandboxed;
+        meta.remove(QStringLiteral("sandboxHosts"));
+        meta.remove(QStringLiteral("sandboxProxySocket"));
         if (isSandboxed) {
             meta[QStringLiteral("sandboxRoot")] = launch.sandboxRoot;
             meta[QStringLiteral("sandboxGitCommonDir")] = launch.sandboxGitCommonDir;
             meta[QStringLiteral("sandboxAllowNetwork")] = launch.sandboxAllowNetwork;
             meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
+            if (launch.sandboxHosts) {
+                meta[QStringLiteral("sandboxHosts")] = QJsonArray::fromStringList(*launch.sandboxHosts);
+                meta[QStringLiteral("sandboxProxySocket")] = launch.sandboxProxySocket;
+            }
         }
     }
 
@@ -1210,7 +1243,13 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
         onSessionExited(sessionId, exitCode);
     });
 
+    if (QString why; !session->openProxy(&why)) {
+        delete session;
+        client->sendJson(FrameType::Spawned, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
+        return;
+    }
     if (!session->pty->start(program, args, cwd, env, cols, rows, pixelWidth, pixelHeight)) {
+        session->closeProxy();
         delete session;
         client->sendJson(FrameType::Spawned, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("failed to start PTY")}});
         return;
@@ -1773,6 +1812,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     if (!s) return;
     if (s->agent) s->agent->processExited(s->isWorker());
     if (s->isSandboxed()) sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), true);
+    s->closeProxy();
     dropChecks(s, true);
     onWorkerSessionExited(s, exitCode);
     resolveOutputWaitersOnClose(sessionId);
@@ -1907,6 +1947,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     }
     s->attachments.clear();
     if (terminateProcess && s->pty) s->pty->terminate();
+    s->closeProxy();
     if (terminateProcess && s->isSandboxed()) sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), true);
     // Its pty's exit signal goes with it: a worker that hadn't exited sends
     // no exit event, so a queue item it worked on is told here (before its

@@ -13245,6 +13245,143 @@ private slots:
         QVERIFY(!Sandbox::mayDrive(emptyHome, repo));    // an empty-home sandbox reaches no workspace
         QVERIFY(Sandbox::mayDrive(emptyHome, emptyHome));
         QVERIFY(!Sandbox::mayDrive(emptyHome, plain));
+        // Limited to listed hosts: only what can reach no others.
+        const C some{true, "/r/proj", true, QStringList{"a.test", "*.b.test"}};
+        const C fewer{true, "/r/proj", true, QStringList{"x.b.test"}};
+        const C none{true, "/r/proj", true, QStringList{}};
+        QVERIFY(Sandbox::mayDrive(some, some));
+        QVERIFY(Sandbox::mayDrive(some, fewer));
+        QVERIFY(Sandbox::mayDrive(some, none));
+        QVERIFY(Sandbox::mayDrive(some, repoOffline));
+        QVERIFY(Sandbox::mayDrive(repo, some));
+        QVERIFY(!Sandbox::mayDrive(some, repo));
+        QVERIFY(!Sandbox::mayDrive(fewer, some));
+        QVERIFY(!Sandbox::mayDrive(none, fewer));
+        QVERIFY(!Sandbox::mayDrive(repoOffline, none));
+    }
+
+    // allow_hosts: only a missing key leaves the network open.
+    void sandboxHostListsLimitAndCombine() {
+        using L = std::optional<QStringList>;
+        QCOMPARE(Sandbox::hostList({}), L());
+        QCOMPARE(Sandbox::hostList(QVariantList{}), L(QStringList{}));
+        QCOMPARE(Sandbox::hostList(QVariantList{"a.test", "a.test", " b.test "}), L(QStringList{"a.test", "b.test"}));
+        QCOMPARE(Sandbox::hostList("a.test"), L(QStringList{"a.test"}));
+        QCOMPARE(Sandbox::hostList(true), L(QStringList{}));
+        QCOMPARE(Sandbox::hostList(QVariantList{"a.test b.test"}), L(QStringList{"a.test_b.test"}));  // no host at all
+
+        const L none, a(QStringList{"a.test"}), ab(QStringList{"a.test", "b.test"});
+        QCOMPARE(Sandbox::combineHosts(none, none), none);
+        QCOMPARE(Sandbox::combineHosts(a, none), a);
+        QCOMPARE(Sandbox::combineHosts(none, a), a);
+        QCOMPARE(Sandbox::combineHosts(a, L(QStringList{"b.test", "a.test"})), ab);
+
+        QCOMPARE(Sandbox::hostsAtMost(none, *a), a);
+        QCOMPARE(Sandbox::hostsAtMost(ab, *a), a);
+        QCOMPARE(Sandbox::hostsAtMost(a, *ab), a);
+
+        const auto profiles = Sandbox::parseProfiles(
+            QVariantList{QVariantMap{{"path", "/r/a"}, {"allow_hosts", QVariantList{"a.test"}}}, QVariantMap{{"path", "/r/b"}}}, "/home/u");
+        QCOMPARE(profiles.at(0).hosts, a);
+        QCOMPARE(profiles.at(1).hosts, none);
+
+        // From the file, and a pane's own variables can't name others.
+        QTemporaryDir dir;
+        write(dir.filePath("config.toml"), "[sandbox]\nallow_hosts = []\n");
+        Config config(dir.filePath("config.toml"));
+        QVERIFY(config.sandboxHostsLimited());
+        QVERIFY(config.sandboxHosts().isEmpty());
+        QCOMPARE(panelaunch::configFields(&config).sandboxHosts, L(QStringList{}));
+    }
+
+    // What a limited pane is started with, and what its checks make of it.
+    void limitedSandboxArguments() {
+        QTemporaryDir dir, helpers;
+        const QString ws = QFileInfo(dir.path()).canonicalFilePath() + "/ws";
+        QDir().mkpath(ws);
+        write(helpers.filePath("cortland-sandbox-net"), "#!/bin/sh\n");
+        QFile::setPermissions(helpers.filePath("cortland-sandbox-net"), QFile::ReadOwner | QFile::ExeOwner);
+        Sandbox::setNetHelperFolder([&] { return helpers.path(); });
+        const auto reset = qScopeGuard([] { Sandbox::setNetHelperFolder({}); });
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
+
+        panelaunch::ConfigFields cfg;
+        cfg.sandboxProfiles = QVariantList{QVariantMap{{"path", ws}, {"allow_hosts", QVariantList{"b.test", "10.0.0.1"}}}};
+        panelaunch::Request req;
+        req.paneId = "p";
+        req.startDirectory = ws;
+        req.sandboxed = true;
+        req.argv = {"/bin/true"};
+        req.extraEnv = {"HTTPS_PROXY=http://other:1", "CORTLAND_SANDBOX_HOSTS=evil.test"};
+        const auto prepared = [&] { return panelaunch::prepare(panelaunch::buildSpec(cfg, req)); };
+        const auto envIn = [](const QStringList& args, const QString& name) {
+            QString last;
+            for (qsizetype i = 0; i + 2 < args.size() && args[i] != "--"; ++i)
+                if (args[i] == "--setenv" && args[i + 1] == name) last = args[i + 2];
+            return last;
+        };
+
+        cfg.sandboxHosts = QStringList{"a.test"};
+        panelaunch::Result r = prepared();
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(*r.sandboxHosts, (QStringList{"a.test", "b.test", "10.0.0.1"}));
+        QVERIFY2(r.notice.contains("10.0.0.1"), qPrintable(r.notice));
+        QCOMPARE(Sandbox::listedHosts(r.sandboxArgs), r.sandboxHosts);
+        QVERIFY(r.sandboxArgs.contains("--unshare-net"));
+        QVERIFY(!r.sandboxArgs.contains("/run/systemd/resolve"));
+        for (const char* name : {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"})
+            QCOMPARE(envIn(r.sandboxArgs, name), QString("http://127.0.0.1:19128"));
+        const qsizetype end = r.sandboxArgs.indexOf("--");
+        QCOMPARE(r.sandboxArgs.mid(end + 1, 3), (QStringList{"/.cortland-net/cortland-sandbox-net", "/.cortland-net/proxy/p.sock", "--"}));
+        QCOMPARE(r.sandboxArgs.last(), QString("/bin/true"));
+        QVERIFY(QFile::encodeName(r.sandboxProxySocket).size() < 108);
+        QVERIFY(prepared().sandboxProxySocket != r.sandboxProxySocket);
+
+        // A check: offline without a proxy of its own, and through that one only.
+        const QString root = r.sandboxRoot;
+        for (const QStringList& pane : {r.sandboxArgs, verify::sandboxMounts(r.sandboxArgs)}) {
+            QCOMPARE(Sandbox::listedHosts(pane), r.sandboxHosts);
+            QString error;
+            const QStringList bare = verify::sandboxedArgs(pane, root, root, "true", &error);
+            QVERIFY2(!bare.isEmpty(), qPrintable(error));
+            QVERIFY(bare.contains("--unshare-net") && !bare.join(' ').contains("cortland-net"));
+            const Sandbox::ListedNetwork net{*r.sandboxHosts, "/x/check/p.sock", "/x/helper"};
+            const QStringList check = verify::sandboxedArgs(pane, root, root, "true", &error, &net);
+            QCOMPARE(Sandbox::listedHosts(check), r.sandboxHosts);
+            QCOMPARE(envIn(check, "https_proxy"), QString("http://127.0.0.1:19128"));
+            QVERIFY(check.contains("/x/check") && !check.contains(QFileInfo(r.sandboxProxySocket).path()));
+            QCOMPARE(check.mid(check.indexOf("--") + 1, 4), (QStringList{"/.cortland-net/cortland-sandbox-net", "/.cortland-net/proxy/p.sock", "--", "sh"}));
+        }
+
+        // Opened by a pane that can reach less.
+        req.sandboxConfine = {{"hostsAtMost", QStringList{"a.test"}}};
+        QCOMPARE(*prepared().sandboxHosts, QStringList{"a.test"});
+        cfg.sandboxHosts.reset();
+        cfg.sandboxProfiles.clear();
+        QCOMPARE(*prepared().sandboxHosts, QStringList{"a.test"});
+        req.sandboxConfine.clear();
+        // A session already running, whatever the file says now.
+        req.sandboxHostsKnown = true;
+        req.sandboxHosts = QStringList{"c.test"};
+        QCOMPARE(*prepared().sandboxHosts, QStringList{"c.test"});
+        req.sandboxHostsKnown = false;
+
+        // Without the key, as before; offline, no proxy.
+        r = prepared();
+        QVERIFY(r.ok && !r.sandboxHosts && !Sandbox::listedHosts(r.sandboxArgs));
+        QVERIFY(!r.sandboxArgs.contains("--unshare-net") && !r.sandboxArgs.join(' ').contains("cortland-net/"));
+        cfg.sandboxHosts = QStringList{"a.test"};
+        cfg.sandboxAllowNetwork = false;
+        r = prepared();
+        QVERIFY(r.ok && !r.sandboxHosts && r.sandboxArgs.contains("--unshare-net"));
+        QVERIFY(!Sandbox::listedHosts(r.sandboxArgs));
+        cfg.sandboxAllowNetwork = true;
+
+        // Never open instead.
+        QVERIFY(QFile::remove(helpers.filePath("cortland-sandbox-net")));
+        r = prepared();
+        QVERIFY(!r.ok);
+        QVERIFY2(r.error.contains("cortland-sandbox-net"), qPrintable(r.error));
     }
 
     void sandboxProfilesMatchRepositories() {
@@ -13647,6 +13784,36 @@ private slots:
         QCOMPARE(split.size(), 1);
         QVERIFY(!QFileInfo::exists(worktree::pathForBranch("queue/q2-other", repo)));
         QVERIFY(!QFileInfo::exists(ran));
+    }
+
+    // Its proxy is cortlandd's: without cortlandd it doesn't run in the window
+    // instead, as other panes do.
+    void limitedPaneNeedsCortlandd() {
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
+        QTemporaryDir dir, helpers;
+        write(helpers.filePath("cortland-sandbox-net"), "#!/bin/sh\n");
+        QFile::setPermissions(helpers.filePath("cortland-sandbox-net"), QFile::ReadOwner | QFile::ExeOwner);
+        Sandbox::setNetHelperFolder([&] { return helpers.path(); });
+        const auto reset = qScopeGuard([] { Sandbox::setNetHelperFolder({}); });
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        TestTerminalView view;
+        view.classBegin();
+        view.setPaneId("44444444-4444-4444-8444-444444444431");
+        view.setSize(QSizeF(800, 500));
+        view.setProperty("shellProgram", QStringLiteral("/bin/sh"));
+        view.setProperty("shellIntegration", false);
+        view.setSandboxed(true);
+        view.setProperty("sandboxAllowHostsOnly", true);
+        view.setProperty("sandboxAllowHosts", QStringList{"a.test"});
+        view.setWorkingDirectory(dir.path());
+        view.componentComplete();
+        QTRY_VERIFY2_WITH_TIMEOUT(view.notice().contains("which needs cortlandd"), qPrintable(view.notice()), 10000);
+        QVERIFY(!view.property("running").toBool());
+        QCOMPARE(view.processId(), 0);
+        QCOMPARE(view.sandboxScope().value("hosts").toStringList(), QStringList{"a.test"});
     }
 
     // Beside a sandboxed pane, the window makes a worktree in that pane's
@@ -16338,7 +16505,8 @@ private slots:
                           {QStringLiteral("sandboxAllowNetwork"), false},
                           {QStringLiteral("sandboxRoot"), QStringLiteral("/work/cortland")},
                           {QStringLiteral("sandboxGitCommonDir"), QStringLiteral("/work/cortland/.git")},
-                          {QStringLiteral("sandboxGitConfigProtected"), true}}}});
+                          {QStringLiteral("sandboxGitConfigProtected"), true},
+                          {QStringLiteral("sandboxHosts"), QJsonArray{QStringLiteral("a.test")}}}}});
         mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
                             {QStringLiteral("sessionId"), QStringLiteral("s2")},
                             {QStringLiteral("paneId"), QStringLiteral("p2")},
@@ -16362,6 +16530,7 @@ private slots:
         QVERIFY(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("gitConfigProtected")).toBool());
         QCOMPARE(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("root")).toString(),
                  QStringLiteral("/work/cortland"));
+        QCOMPARE(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("hosts")).toStringList(), QStringList{QStringLiteral("a.test")});
         QCOMPARE(listed.at(1).toMap().value(QStringLiteral("label")).toString(), QStringLiteral("src"));
 
         // Renaming the pane in the other window relabels it.

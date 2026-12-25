@@ -11,7 +11,7 @@ TEMPLATE = app
 # libghostty-vt, fetched and built by bin/fetch-ghostty-vt, linked statically
 # so the package carries no extra shared library.
 GHOSTTY = $$PWD/third_party/ghostty-vt
-INCLUDEPATH += $$GHOSTTY/include $$PWD/tools
+INCLUDEPATH += $$GHOSTTY/include $$PWD/tools $$PWD/src
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 # The built-in editor's tree-sitter grammars, fetched and built by
@@ -19,6 +19,10 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 LIBS += $$PWD/third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
+    src/allowedhosts.h \
+    src/sandboxnet.h \
+    src/sandboxproxy.h \
+    tools/daemon/egressproxy.h \
     src/singleinstance.h \
     src/agenthooks.h \
     src/agentinstaller.h \
@@ -125,6 +129,9 @@ HEADERS += \
     tools/telemetrycore.h
 
 SOURCES += \
+    src/allowedhosts.cpp \
+    src/sandboxproxy.cpp \
+    tools/daemon/egressproxy.cpp \
     src/singleinstance.cpp \
     src/main.cpp \
     src/agenthooks.cpp \

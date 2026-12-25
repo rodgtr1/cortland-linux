@@ -510,8 +510,8 @@ itself. Older windows ignore the new `StateEvent`s.
 
 ## Allowed Hosts for Sandboxed Panes
 
-A sandboxed pane's network is all or nothing today (`allow_network`). These are
-the parts of a third choice, only listed hosts. Nothing starts them yet.
+With `[sandbox] allow_hosts`, a sandboxed pane reaches only the hosts listed
+there (README, "Only the hosts you list").
 
 ```
 program ── 127.0.0.1:19128 ── cortland-sandbox-net ── Unix socket ── EgressProxy ── host
@@ -537,6 +537,22 @@ program ── 127.0.0.1:19128 ── cortland-sandbox-net ── Unix socket �
   is 443 unless given. A bad entry is dropped, so it allows nothing.
 - Mount the socket's folder, not the socket: a `cortlandd` that takes over binds
   a new one at the same path. Connections open during a takeover end.
+- `cortlandd` runs one proxy (`SandboxProxy`, `src/sandboxproxy.h`) for each
+  such pane, wherever it was prepared, on `p.sock` in a new folder under
+  `$XDG_RUNTIME_DIR/cortland-net` (else `/tmp/cortland-net-<uid>`). That folder
+  is mounted at `/.cortland-net/proxy`; the one above it is hidden in every
+  sandbox, as another pane's proxy may allow more. The folder goes when the
+  session ends, not on a takeover.
+- The session's metadata has the list and the path (`sandboxHosts`,
+  `sandboxProxySocket`), so the next `cortlandd` opens the same proxy. It never
+  reads the list from `config.toml` again for a running pane. If it can't open
+  it, the pane is offline.
+- A pane whose proxy or helper is missing isn't started. A window doesn't fall
+  back to running it without `cortlandd`. An older `cortlandd` starts no proxy,
+  so the folder isn't there and `bwrap` fails.
+- A check run in the pane's sandbox, here or in a window, opens a proxy of its
+  own for as long as it runs, with the pane's list. It takes the list from the
+  sandbox's arguments (`CORTLAND_SANDBOX_HOSTS`, `Sandbox::listedHosts`).
 
 ## Window Sync on Attach & Detach
 

@@ -358,6 +358,12 @@ QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSess
                     {QStringLiteral("gitConfigProtected"),
                      meta.value(QStringLiteral("sandboxGitConfigProtected")).toBool()},
                 };
+                if (meta.contains(QStringLiteral("sandboxHosts"))) {
+                    QVariantMap confine = sandbox.value(QStringLiteral("confine")).toMap();
+                    confine[QStringLiteral("hosts")] =
+                        meta.value(QStringLiteral("sandboxHosts")).toVariant().toStringList();
+                    sandbox[QStringLiteral("confine")] = confine;
+                }
             }
         } else {
             bool isBwrap = false;

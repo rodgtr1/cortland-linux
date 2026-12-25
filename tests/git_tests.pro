@@ -5,13 +5,19 @@ QMAKE_CXXFLAGS += -Wno-missing-field-initializers
 TARGET = git_tests
 TEMPLATE = app
 
-INCLUDEPATH += ../src
+INCLUDEPATH += ../src ../tools
 # The fake gh and its JSON answers for the pull request tests.
 DEFINES += GH_FIXTURES=\\\"$$PWD/fixtures/gh\\\"
 # bin/checkout-lock, which the lock wait tests run as bin/build and bin/test do.
 DEFINES += CORTLAND_SOURCE_DIR=\\\"$$PWD/..\\\"
 
 HEADERS += \
+    ../src/allowedhosts.h \
+    ../src/sandboxnet.h \
+    ../src/sandboxproxy.h \
+    ../tools/daemon/egressproxy.h \
+    ../src/droppaths.h \
+    ../src/pathutil.h \
     bwraptest.h \
     ../src/changes.h \
     ../src/changesmodel.h \
@@ -50,6 +56,10 @@ HEADERS += \
     ../src/worktrees.h
 
 SOURCES += \
+    ../src/allowedhosts.cpp \
+    ../src/sandboxproxy.cpp \
+    ../tools/daemon/egressproxy.cpp \
+    ../src/droppaths.cpp \
     git_tests.cpp \
     ../src/changes.cpp \
     ../src/changesmodel.cpp \

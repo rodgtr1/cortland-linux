@@ -9,6 +9,7 @@ INCLUDEPATH += ../src ../tools ../tools/daemon $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    ../src/sandboxproxy.h \
     bwraptest.h \
     egressrig.h \
     ../src/streamscanner.h \
@@ -82,6 +83,7 @@ HEADERS += \
     ../tools/daemon/headlessvt.h
 
 SOURCES += \
+    ../src/sandboxproxy.cpp \
     ../src/streamscanner.cpp \
     daemon_tests.cpp \
     ../src/agentmail.cpp \

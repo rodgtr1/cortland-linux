@@ -86,12 +86,15 @@ Item {
     // extraRo, extraRw}; what's missing follows
     // [sandbox]. `confine` is another sandboxed pane's sandboxScope: the new
     // pane gets exactly that workspace (TerminalView.sandboxConfine).
+    // `hostsAtMost`: the hosts of the sandboxed pane whose program asked for
+    // this one; it can reach no others.
     function addPane(paneId, cwd, command, argv, name, sandbox, sessionId) {
         sandbox = sandbox || {}
+        const confine = sandbox.confine && sandbox.confine.root !== undefined ? Object.assign({}, sandbox.confine) : {}
+        if (sandbox.hostsAtMost !== undefined) confine.hostsAtMost = sandbox.hostsAtMost
         panes.append({ entryId: paneId, startDirectory: cwd || "", startCommand: command || "",
                        startArgv: JSON.stringify(argv || []), startName: name || "",
-                       startConfine: JSON.stringify(sandbox.confine && sandbox.confine.root !== undefined
-                                                    ? sandbox.confine : {}),
+                       startConfine: JSON.stringify(confine),
                        startSandbox: sandbox.sandbox !== undefined ? !!sandbox.sandbox : config.sandboxEnabled,
                        startSandboxNetwork: sandbox.sandboxNetwork !== undefined ? !!sandbox.sandboxNetwork
                                                                                  : config.sandboxAllowNetwork,
@@ -432,6 +435,8 @@ Item {
             sandboxed: startSandbox
             sandboxAllowNetwork: startSandboxNetwork
             sandboxConfine: JSON.parse(startConfine)
+            sandboxAllowHostsOnly: config.sandboxHostsLimited
+            sandboxAllowHosts: config.sandboxHosts
             sandboxExtraRw: config.sandboxExtraRw.concat(JSON.parse(startExtraRw))
             sandboxExtraRo: config.sandboxExtraRo.concat(JSON.parse(startExtraRo))
             sandboxTrustWorkspace: startTrust
@@ -868,7 +873,8 @@ Item {
                 Text {
                     id: sandboxText
                     anchors.centerIn: parent
-                    text: view.sandboxAllowNetwork ? qsTr("Sandboxed") : qsTr("Sandboxed · offline")
+                    text: !view.sandboxAllowNetwork ? qsTr("Sandboxed · offline")
+                        : view.sandboxHostsLimited ? qsTr("Sandboxed · listed hosts") : qsTr("Sandboxed")
                     color: appTheme.accent
                     font.pixelSize: Math.round(10 * config.sidebarTextScale)
                     font.weight: Font.Medium
@@ -878,6 +884,9 @@ Item {
                 ToolTip.delay: 400
                 ToolTip.text: qsTr("Runs in a bwrap sandbox: read-write in %1, no access to the rest of your home.")
                                   .arg(view.sandboxRoot.length > 0 ? view.sandboxRoot : qsTr("its workspace"))
+                              + (!view.sandboxHostsLimited || !view.sandboxAllowNetwork ? ""
+                                 : view.sandboxHosts.length === 0 ? "\n" + qsTr("It can reach no host: allow_hosts is empty.")
+                                 : "\n" + qsTr("It can reach only: %1").arg(view.sandboxHosts.join(", ")))
             }
 
             FindBar {

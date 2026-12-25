@@ -13,6 +13,8 @@ INCLUDEPATH += ../../src .. $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    ../../src/sandboxnet.h \
+    ../../src/sandboxproxy.h \
     ../../src/streamscanner.h \
     daemonbridge.h \
     daemonserver.h \
@@ -64,6 +66,7 @@ HEADERS += \
     ../telemetrycore.h
 
 SOURCES += \
+    ../../src/sandboxproxy.cpp \
     ../../src/streamscanner.cpp \
     main.cpp \
     daemonbridge.cpp \

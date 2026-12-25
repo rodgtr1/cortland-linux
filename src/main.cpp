@@ -391,6 +391,11 @@ int main(int argc, char* argv[]) {
     if (!isRemote) {
         DaemonPty::setSocketPathOverride(daemonSock);
         DaemonPty::setControlSocketPathOverride(resolvedControlSock);
+        // Beside the cortlandd the panes run in, which outlives this window.
+        Sandbox::setNetHelperFolder([] {
+            const QString daemon = DaemonPty::daemonBinaryPath();
+            return daemon.isEmpty() ? QString() : QFileInfo(daemon).path();
+        });
     }
 
     std::unique_ptr<RemoteTransport> remoteTransport;

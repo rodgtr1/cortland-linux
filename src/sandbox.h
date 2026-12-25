@@ -1,5 +1,6 @@
 #pragma once
 
+#include "allowedhosts.h"
 #include "sandboxsessions.h"
 
 #include <QList>
@@ -7,6 +8,9 @@
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
+
+#include <functional>
+#include <optional>
 
 // Sandboxed panes (Linux): a pane's program runs inside bubblewrap, in its own
 // mount namespace that holds the system read-only, the pane's workspace
@@ -27,6 +31,39 @@ QString bwrapPath();
 bool available();
 // For tests: a bwrap to use instead of PATH's ("" restores PATH lookup).
 void setBwrapPathOverride(const QString& path);
+
+// The "only listed hosts" network ([sandbox] allow_hosts): the sandbox has no
+// network, and its programs go through a proxy outside it (sandboxproxy.h).
+struct ListedNetwork {
+    // As listed; one that isn't a host allows nothing (AllowedHosts).
+    QStringList hosts;
+    // The proxy's socket, in a folder of its own. The folder is mounted, so a
+    // cortlandd that takes over can bind it again.
+    QString socketPath;
+    // cortland-sandbox-net (netHelperPath).
+    QString helper;
+};
+// The bwrap arguments for it, to come after every other mount and variable, and
+// what then goes before the program.
+QStringList listedNetworkArgs(const ListedNetwork& net);
+QStringList listedNetworkCommand();
+// The hosts a sandbox with these bwrap arguments was limited to; nullopt when
+// it wasn't (it's offline, or has the whole network).
+std::optional<QStringList> listedHosts(const QStringList& bwrapArgs);
+// `bwrapArgs` (without the program) with none of listedNetworkArgs: offline.
+QStringList withoutListedNetwork(const QStringList& bwrapArgs);
+
+// Where a proxy's socket goes, for a sandbox named `name`, new for each one: in
+// a folder of its own, always short enough for a socket. Its folder's parent is
+// one of listedNetworkFolders.
+QString proxySocketPath(const QString& name);
+// The folders that hold every sandbox's proxy socket. Never visible inside one,
+// even through the person's extra_ro: another's may allow more.
+QStringList listedNetworkFolders();
+// cortland-sandbox-net beside cortlandd: in this program's folder (cortlandd),
+// or in the one setNetHelperFolder names. Empty when it isn't there.
+QString netHelperPath();
+void setNetHelperFolder(std::function<QString()> folder);
 
 struct Options {
     // The repository or worktree root (the pane's directory outside a
@@ -49,6 +86,8 @@ struct Options {
     // reach or control other sessions.
     QString daemonSocketPath;
     bool allowNetwork = true;
+    // Only the listed hosts, whatever allowNetwork says.
+    std::optional<ListedNetwork> listed;
     // From [sandbox] extra_rw / extra_ro (and a matching profile); ~ is
     // expanded and paths that don't exist are skipped.
     QStringList extraReadWrite;
@@ -130,11 +169,14 @@ struct Confinement {
     bool sandboxed = false;
     QString root;
     bool network = true;
+    // With `network`: only these hosts; nullopt for all.
+    std::optional<QStringList> hosts = std::nullopt;
 };
 // Whether a request from `caller` may type into, read, or close `target`:
 // always from an unsandboxed caller; from a sandboxed one, only into a
 // sandboxed target that can't reach more than it can (its workspace is the
-// caller's or inside it, and it's offline if the caller is).
+// caller's or inside it, it's offline if the caller is, and it's limited to
+// hosts the caller can reach too if the caller is limited).
 bool mayDrive(const Confinement& caller, const Confinement& target);
 
 // [[sandbox.profile]]: settings for workspaces under `path` (a repository,
@@ -145,7 +187,29 @@ struct Profile {
     QStringList extraReadOnly;
     QStringList env;
     bool allowNetwork = true;
+    std::optional<QStringList> hosts;  // allow_hosts; nullopt when it isn't there
 };
+// An allow_hosts value from config.toml: nullopt only when the key isn't there.
+// Anything else limits: an empty list, or a value that isn't one, allows nothing.
+// Inline, as Config is built without the rest of this in cortland-api.
+inline std::optional<QStringList> hostList(const QVariant& value) {
+    if (!value.isValid()) return std::nullopt;
+    QStringList out;
+    const QVariantList entries =
+        value.typeId() == QMetaType::QString ? QVariantList{value} : value.toList();
+    for (const QVariant& v : entries) {
+        // One with a space in it can't be a host, and would read as two.
+        const QString host = v.toString().simplified().replace(' ', '_');
+        if (!host.isEmpty() && !out.contains(host)) out << host;
+    }
+    return out;
+}
+// [sandbox] allow_hosts and a profile's together: every host either lists, and
+// no limit only when neither has the key.
+std::optional<QStringList> combineHosts(const std::optional<QStringList>& global,
+                                        const std::optional<QStringList>& profile);
+// `hosts`, unless that is more than `most` allows: then `most`.
+std::optional<QStringList> hostsAtMost(const std::optional<QStringList>& hosts, const QStringList& most);
 QList<Profile> parseProfiles(const QVariantList& list, const QString& homeDir = {});
 // The profile with the longest path holding `workspaceRoot` or
 // `mainRepository`; nullptr when none does.

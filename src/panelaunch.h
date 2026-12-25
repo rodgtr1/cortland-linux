@@ -20,6 +20,7 @@ struct ConfigFields {
     bool shellIntegration = true;
     bool sandboxEnabled = false;
     bool sandboxAllowNetwork = true;
+    std::optional<QStringList> sandboxHosts;  // allow_hosts; nullopt: not limited
     QVariantList sandboxProfiles;
     QStringList sandboxExtraRw;
     QStringList sandboxExtraRo;
@@ -39,7 +40,13 @@ struct Request {
     QString appVersion;
     std::optional<bool> sandboxed;
     std::optional<bool> sandboxAllowNetwork;
+    // {root, gitCommonDir} (Sandbox::place) and hostsAtMost: the hosts of the
+    // sandboxed pane that asked for this one, which it can't go beyond.
     QVariantMap sandboxConfine;
+    // For a session already running, to build its sandbox again: sandboxHosts is
+    // what it started with (nullopt: no limit), whatever config.toml says now.
+    bool sandboxHostsKnown = false;
+    std::optional<QStringList> sandboxHosts;
     // A queue worker: its workspace is trusted in the sandbox's copy of
     // ~/.claude.json, so Claude Code starts without its trust prompt.
     bool sandboxTrustWorkspace = false;
@@ -64,6 +71,8 @@ struct Spec {
     bool shellIntegration = true;
     bool sandboxed = false;
     bool sandboxAllowNetwork = true;
+    std::optional<QStringList> sandboxHosts;  // [sandbox] allow_hosts, or Request::sandboxHosts when known
+    bool sandboxHostsKnown = false;
     QVariantMap sandboxConfine;
     bool sandboxClaudeState = true;  // give the sandbox its own copy of ~/.claude.json
     bool sandboxTrustWorkspace = false;  // Request::sandboxTrustWorkspace
@@ -93,6 +102,10 @@ struct Result {
     QStringList mergedEnv;  // Full merged env ready for Pty::setReplaceEnvironment(true)
     bool scopedToSelf = false;
     bool sandboxAllowNetwork = true;
+    // The only hosts it can reach; nullopt when it's offline or not limited.
+    std::optional<QStringList> sandboxHosts;
+    // With them: where their proxy (SandboxProxy) must listen before this starts.
+    QString sandboxProxySocket;
     QString sandboxRoot;
     QString sandboxGitCommonDir;
     QStringList sandboxArgs;

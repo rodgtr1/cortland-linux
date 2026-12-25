@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include "pathutil.h"
+#include "sandbox.h"
 
 #include <QDir>
 #include <QFile>
@@ -131,6 +132,8 @@ bool Config::flag(const char* section, const char* key, bool fallback) const {
     const QVariant v = value(section, key);
     return v.typeId() == QMetaType::Bool ? v.toBool() : fallback;
 }
+
+QStringList Config::sandboxHosts() const { return Sandbox::hostList(sandboxAllowHosts()).value_or(QStringList()); }
 
 QStringList Config::stringList(const char* section, const char* key) const {
     QStringList out;
@@ -334,6 +337,15 @@ auto_approve = true
 #   dev servers, Ollama). false stops all of this, but a cloud agent then can't
 #   work.
 allow_network = true
+# allow_hosts: with the network on, the only hosts sandboxed panes can reach.
+#   Without this key (as here) they reach any. [] allows none. Entries are
+#   "example.com" (port 443), "example.com:8443" or "*.example.com" (names below
+#   it, not itself), never an address. Such a pane has no localhost or local
+#   network, no SSH and no plain http://: programs go through a proxy that
+#   HTTPS_PROXY points to. A listed host can still receive anything the agent
+#   can read, so list few. It applies to panes started from then on, and to
+#   their checks. The README lists the hosts each agent needs. For example:
+# allow_hosts = ["api.anthropic.com", "platform.claude.com"]
 # extra_rw, extra_ro: more paths to mount read-write or read-only, e.g.
 #   ["~/notes"]. ~ is your home; paths that don't exist are skipped. A saved
 #   login (above) is only mounted when you name the file itself, not its folder.
@@ -346,7 +358,8 @@ extra_ro = []
 env = []
 # Per-repository settings: a [[sandbox.profile]] for a path applies to
 # sandboxed panes in that repository and its worktrees (the longest matching
-# path wins). It adds extra_rw, extra_ro and env, and allow_network = false
+# path wins). It adds extra_rw, extra_ro, env and allow_hosts (if only the
+# profile has allow_hosts, that is the whole list), and allow_network = false
 # keeps its panes offline. Example:
 #   [[sandbox.profile]]
 #   path = "~/Repos/site"

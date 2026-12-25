@@ -2,6 +2,8 @@
 #include "config.h"
 #include "gitservice.h"
 #include "outputfile.h"
+#include "sandboxnet.h"
+#include "sandboxproxy.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -20,6 +22,7 @@
 #include <QScopeGuard>
 #include <QSocketNotifier>
 #include <QUrl>
+#include <QUuid>
 #include <QTimer>
 #include <algorithm>
 #include <csignal>
@@ -1007,11 +1010,15 @@ QStringList withoutPaneEnv(const QStringList& args) {
 QStringList sandboxMounts(const QStringList& paneArgs) {
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end <= 0) return {};
-    return withoutPaneEnv(paneArgs.mid(0, end)) << QStringLiteral("--");
+    QStringList out = withoutPaneEnv(Sandbox::withoutListedNetwork(paneArgs.mid(0, end)));
+    // The one variable kept: without it the sandbox would only be offline.
+    if (const auto hosts = Sandbox::listedHosts(paneArgs))
+        out << QStringLiteral("--setenv") << QLatin1String(kSandboxHostsVariable) << hosts->join(QLatin1Char(' '));
+    return out << QStringLiteral("--");
 }
 
 QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoot, const QString& root,
-                          const QString& command, QString* error) {
+                          const QString& command, QString* error, const Sandbox::ListedNetwork* net) {
     auto fail = [&](const QString& why) {
         if (error) *error = why;
         return QStringList{};
@@ -1025,7 +1032,7 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
     QStringList out = withoutVanishedProtects(
-        withoutVanishedSessions(withoutVanishedProofDir(withoutPaneEnv(paneArgs.mid(0, end)))));
+        withoutVanishedSessions(withoutVanishedProofDir(withoutPaneEnv(Sandbox::withoutListedNetwork(paneArgs.mid(0, end))))));
     bool chdir = false;
     for (qsizetype i = 0; i + 1 < out.size(); ++i) {
         if (out[i] == QLatin1String("--chdir")) {
@@ -1035,7 +1042,10 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
         }
     }
     if (!chdir) out << QStringLiteral("--chdir") << r;
-    out << QStringLiteral("--") << QStringLiteral("sh") << QStringLiteral("-c") << command;
+    if (net) out += Sandbox::listedNetworkArgs(*net);
+    out << QStringLiteral("--");
+    if (net) out += Sandbox::listedNetworkCommand();
+    out << QStringLiteral("sh") << QStringLiteral("-c") << command;
     if (error) error->clear();
     return out;
 }
@@ -1133,6 +1143,24 @@ public:
     // `lockWaitSeconds`.
     void start(const Launch& how, const QString& root, const QString& command, QProcessEnvironment env,
                int timeoutSeconds, int lockWaitSeconds = kDefaultLockWaitSeconds) {
+        // In a sandbox limited to listed hosts: the same limit, or no run.
+        std::optional<Sandbox::ListedNetwork> net;
+        if (const auto hosts = Sandbox::listedHosts(how.sandboxArgs)) {
+            QString why;
+            net = Sandbox::ListedNetwork{
+                *hosts, Sandbox::proxySocketPath(QUuid::createUuid().toString(QUuid::WithoutBraces)), Sandbox::netHelperPath()};
+            if (net->helper.isEmpty()) why = VerifyModel::tr("cortland-sandbox-net isn't installed beside cortlandd");
+            else m_proxy = SandboxProxy::open(net->socketPath, net->hosts, &why);
+            if (!m_proxy) {
+                clock.start();
+                take(VerifyModel::tr("Couldn't start: its sandbox reaches only the hosts in allow_hosts, and the proxy "
+                                     "for them isn't there (%1)").arg(why).toUtf8());
+                // Once whoever started it is done setting up, as if it had run.
+                QTimer::singleShot(0, this, [this] { finish(State::Failed, -1); });
+                return;
+            }
+            m_proxy->removeFolderToo();
+        }
         auto* p = new QProcess;
         m_process = p;
         m_runLeftMs = qint64(timeoutSeconds) * 1000;
@@ -1176,7 +1204,7 @@ public:
         });
         QStringList args;
         if (how.sandboxArgs.isEmpty()) args = {QStringLiteral("-c"), command};
-        else args = sandboxedArgs(how.sandboxArgs, how.sandboxRoot, root, command);
+        else args = sandboxedArgs(how.sandboxArgs, how.sandboxRoot, root, command, nullptr, net ? &*net : nullptr);
         connect(p, &QProcess::readyRead, this, [this, p] {
             if (m_process == p) take(p->readAll());
         });
@@ -1222,6 +1250,7 @@ public:
         m_timer.stop();
         m_waitTimer.stop();
         closeLock();
+        m_proxy.reset();
         if (!m_process) return;
         QProcess* p = m_process;
         m_process = nullptr;
@@ -1323,6 +1352,7 @@ private:
     }
 
     QPointer<QProcess> m_process;
+    std::unique_ptr<SandboxProxy> m_proxy;
     pid_t m_pgid = 0;    // its process group, while there may be anything in it
     QTimer m_timer;      // the run's budget, stopped while it waits
     QTimer m_waitTimer;  // the waits' budget, running while it waits
@@ -2829,6 +2859,9 @@ bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const
     Launch launch;
     QString why;
     if (!launchFor(paneId, root, &launch, &why, sender)) return fail(why);
+    if (Sandbox::listedHosts(launch.sandboxArgs))
+        return fail(tr("the agent's sandbox reaches only the hosts in allow_hosts, on a network of its own, so a "
+                       "browser out here couldn't reach its site"));
     if (launch.sandboxArgs.contains(QStringLiteral("--unshare-net")))
         return fail(tr("the agent's sandbox has no network, so a browser couldn't reach its site (allow_network)"));
     out->program = launch.program;

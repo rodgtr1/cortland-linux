@@ -78,7 +78,8 @@ void inBackground(QObject* owner, Work work, Done done) {
 
 const char* const kSandboxRefusal =
     "Not allowed from a sandboxed pane: it can act only on itself and on sandboxed panes confined at least as "
-    "tightly (the same workspace or one inside it, and offline if it is)";
+    "tightly (the same workspace or one inside it, offline if it is, and limited to hosts it can reach if it is "
+    "limited)";
 
 QString confinedDirectory(const DaemonSession* caller, const QString& requested, const QString& fallback,
                           QString* error) {
@@ -1683,6 +1684,10 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
         meta[QStringLiteral("sandboxRoot")] = launch.sandboxRoot;
         meta[QStringLiteral("sandboxGitCommonDir")] = launch.sandboxGitCommonDir;
         meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
+        if (launch.sandboxHosts) {
+            meta[QStringLiteral("sandboxHosts")] = QJsonArray::fromStringList(*launch.sandboxHosts);
+            meta[QStringLiteral("sandboxProxySocket")] = launch.sandboxProxySocket;
+        }
     }
     if (!worktreeBranch.isEmpty()) meta[QStringLiteral("worktreeBranch")] = worktreeBranch;
     meta[QStringLiteral("startedAtMs")] = session->createdAtMs;
@@ -1697,8 +1702,14 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
     connect(session->pty, &PtyBackend::finished, this,
             [this, sessionId](int exitCode) { onSessionExited(sessionId, exitCode); });
 
+    if (QString why; !session->openProxy(&why)) {
+        if (error) *error = QStringLiteral("The pane didn't start: %1").arg(why);
+        delete session;
+        return nullptr;
+    }
     if (!session->pty->start(launch.program, launch.args, launch.workingDirectory, launch.mergedEnv, 80, 24, 0, 0)) {
         if (error) *error = QStringLiteral("failed to spawn PTY process");
+        session->closeProxy();
         delete session;
         return nullptr;
     }
@@ -1882,6 +1893,8 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     if (conn->restricted() || (callerSession && callerSession->isSandboxed())) {
         sandboxed = true;
         if (!callerSession || !callerSession->sandboxAllowNetwork()) sandboxAllowNetwork = false;
+        if (const auto hosts = callerSession ? callerSession->sandboxHosts() : std::nullopt)
+            sandboxConfine[QStringLiteral("hostsAtMost")] = *hosts;
     }
 
     if (conn->restricted()) {
@@ -2027,7 +2040,10 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
                     return;
                 }
                 QVariantMap c = sandboxConfine;
-                if (confine) c = QVariantMap{{QStringLiteral("root"), *res.value}};
+                if (confine) {
+                    c.remove(QStringLiteral("gitCommonDir"));
+                    c[QStringLiteral("root")] = *res.value;
+                }
                 finishHeadless(*res.value, c);
             });
         return;

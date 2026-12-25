@@ -1191,8 +1191,8 @@ bool DaemonServer::mayDrive(IpcConnection* conn, const DaemonSession* target, co
     if (!conn || !conn->restricted()) return true;
     if (!caller || !caller->isSandboxed() || !target) return false;
     if (caller == target) return true;
-    return Sandbox::mayDrive({caller->isSandboxed(), caller->sandboxRoot(), caller->sandboxAllowNetwork()},
-                             {target->isSandboxed(), target->sandboxRoot(), target->sandboxAllowNetwork()});
+    return Sandbox::mayDrive({caller->isSandboxed(), caller->sandboxRoot(), caller->sandboxAllowNetwork(), caller->sandboxHosts()},
+                             {target->isSandboxed(), target->sandboxRoot(), target->sandboxAllowNetwork(), target->sandboxHosts()});
 }
 
 bool DaemonServer::maySee(IpcConnection* conn, const DaemonSession* target, const DaemonSession* caller) const {
@@ -1713,6 +1713,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QJsonObject info{{QStringLiteral("pane_id"), s->paneId()}, {QStringLiteral("sandboxed"), s->isSandboxed()}};
         if (s->isSandboxed()) {
             info[QStringLiteral("network")] = s->sandboxAllowNetwork();
+            if (const auto hosts = s->sandboxHosts())
+                info[QStringLiteral("allow_hosts")] = QJsonArray::fromStringList(*hosts);
             if (!s->sandboxRoot().isEmpty()) info[QStringLiteral("root")] = s->sandboxRoot();
             info[QStringLiteral("mounts")] = QJsonArray{};
         }

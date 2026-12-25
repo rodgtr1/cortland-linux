@@ -8,6 +8,7 @@
 #include "prooffiles.h"
 #include "panenames.h"
 #include "queue.h"
+#include "sandboxproxy.h"
 #include "streamscanner.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
@@ -31,6 +32,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 
 class AgentStateDetector;
 class ApprovalDesk;
@@ -166,6 +168,8 @@ struct DaemonSession {
     bool checksOver = false;
     // m_turns follows its turns because its checks are cortlandd's.
     bool turnsHere = false;
+    // The way out of a sandbox limited to listed hosts; null for any other.
+    std::unique_ptr<SandboxProxy> proxy;
     // bwrap's arguments, to run a sandboxed session's checks in its sandbox.
     QStringList sandboxArgs;
     qint64 createdAtMs = 0;
@@ -214,6 +218,13 @@ struct DaemonSession {
     bool runsAgent() const;
     bool isSandboxed() const;
     bool sandboxAllowNetwork() const;
+    // The only hosts it can reach; nullopt when it isn't limited to any, or is offline.
+    std::optional<QStringList> sandboxHosts() const;
+    // Starts `proxy` if the session is limited to listed hosts (its meta says
+    // so, and where). False when that fails: don't start it then.
+    bool openProxy(QString* error);
+    // Once nothing in the sandbox runs any more; not when handing it over.
+    void closeProxy();
     QString sandboxRoot() const;
     QString proofDir() const;  // the proof folder it was started with (proofdir.h)
     bool sandboxGitConfigProtected() const;

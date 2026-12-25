@@ -47,6 +47,8 @@ class Config : public QObject {
     Q_PROPERTY(bool sandboxEnabled READ sandboxEnabled NOTIFY changed)
     Q_PROPERTY(bool sandboxAutoApprove READ sandboxAutoApprove NOTIFY changed)
     Q_PROPERTY(bool sandboxAllowNetwork READ sandboxAllowNetwork NOTIFY changed)
+    Q_PROPERTY(bool sandboxHostsLimited READ sandboxHostsLimited NOTIFY changed)
+    Q_PROPERTY(QStringList sandboxHosts READ sandboxHosts NOTIFY changed)
     Q_PROPERTY(QStringList sandboxExtraRw READ sandboxExtraRw NOTIFY changed)
     Q_PROPERTY(QStringList sandboxExtraRo READ sandboxExtraRo NOTIFY changed)
     Q_PROPERTY(QStringList sandboxEnv READ sandboxEnv NOTIFY changed)
@@ -182,6 +184,11 @@ public:
     }
     bool sandboxAutoApprove() const { return flag("sandbox", "auto_approve", true); }
     bool sandboxAllowNetwork() const { return flag("sandbox", "allow_network", true); }
+    // allow_hosts: limited once the key is there, whatever its value
+    // (Sandbox::hostList).
+    QVariant sandboxAllowHosts() const { return value("sandbox", "allow_hosts"); }
+    bool sandboxHostsLimited() const { return sandboxAllowHosts().isValid(); }
+    QStringList sandboxHosts() const;
     QStringList sandboxExtraRw() const { return stringList("sandbox", "extra_rw"); }
     QStringList sandboxExtraRo() const { return stringList("sandbox", "extra_ro"); }
     // env: variables passed into sandboxes beyond the allowlist.

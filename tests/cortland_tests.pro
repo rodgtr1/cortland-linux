@@ -15,6 +15,10 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 LIBS += $$PWD/../third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
+    ../src/allowedhosts.h \
+    ../src/sandboxnet.h \
+    ../src/sandboxproxy.h \
+    ../tools/daemon/egressproxy.h \
     bwraptest.h \
     nestedfixstack.h \
     ../src/singleinstance.h \
@@ -108,6 +112,9 @@ HEADERS += \
     ../tools/barstatus.h
 
 SOURCES += \
+    ../src/allowedhosts.cpp \
+    ../src/sandboxproxy.cpp \
+    ../tools/daemon/egressproxy.cpp \
     ../src/singleinstance.cpp \
     cortland_tests.cpp \
     ../src/agenthooks.cpp \

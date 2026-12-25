@@ -2337,6 +2337,7 @@ QVariantMap Automation::sandboxOptions(IpcConnection* c, const QJsonObject& r) c
     if ((c && c->restricted()) || (caller && caller->sandboxed())) {
         options["sandbox"] = true;
         if (!caller || !caller->sandboxAllowNetwork()) options["sandboxNetwork"] = false;
+        if (caller && caller->sandboxHosts()) options["hostsAtMost"] = *caller->sandboxHosts();
         return options;
     }
     // A queue worker's start (cortlandd's task_spawn for the queue): its
@@ -2368,11 +2369,13 @@ Sandbox::Confinement confinementOf(const TerminalView* v) {
     c.sandboxed = v->sandboxed();
     c.root = v->sandboxRoot();
     c.network = !v->sandboxed() || v->sandboxAllowNetwork();
+    c.hosts = v->sandboxHosts();
     return c;
 }
 const char* const kSandboxRefusal =
     "Not allowed from a sandboxed pane: it can act only on itself and on sandboxed panes confined at least as "
-    "tightly (the same workspace or one inside it, and offline if it is)";
+    "tightly (the same workspace or one inside it, offline if it is, and limited to hosts it can reach if it is "
+    "limited)";
 } // namespace
 
 TerminalView* Automation::sandboxCaller(IpcConnection* c) const {
@@ -3281,6 +3284,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         QJsonObject info{{"pane_id", v->paneId()}, {"sandboxed", v->sandboxed()}};
         if (v->sandboxed()) {
             info["network"] = v->sandboxAllowNetwork();
+            if (v->sandboxHosts()) info["allow_hosts"] = QJsonArray::fromStringList(*v->sandboxHosts());
             if (!v->sandboxRoot().isEmpty()) info["root"] = v->sandboxRoot();
             info["mounts"] = QJsonArray::fromVariantList(Sandbox::describeMounts(v->sandboxArgs()));
         }

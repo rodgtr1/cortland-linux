@@ -6,6 +6,7 @@
 #include "proofdir.h"
 #include "ptyprocess.h"
 #include "sandbox.h"
+#include "sandboxnet.h"
 #include "shellintegration.h"
 
 #include <QCoreApplication>
@@ -14,6 +15,7 @@
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
+#include <QUuid>
 
 #include <sys/stat.h>
 
@@ -48,6 +50,7 @@ ConfigFields configFields(const Config* config) {
     cfg.shellIntegration = config->shellIntegration();
     cfg.sandboxEnabled = config->sandboxEnabled();
     cfg.sandboxAllowNetwork = config->sandboxAllowNetwork();
+    if (config->sandboxHostsLimited()) cfg.sandboxHosts = config->sandboxHosts();
     cfg.sandboxProfiles = config->sandboxProfiles();
     cfg.sandboxExtraRw = config->sandboxExtraRw();
     cfg.sandboxExtraRo = config->sandboxExtraRo();
@@ -72,6 +75,8 @@ Spec buildSpec(const ConfigFields& cfg, const Request& req) {
     spec.shellIntegration = cfg.shellIntegration;
     spec.sandboxed = req.sandboxed.value_or(cfg.sandboxEnabled);
     spec.sandboxAllowNetwork = req.sandboxAllowNetwork.value_or(cfg.sandboxAllowNetwork);
+    spec.sandboxHostsKnown = req.sandboxHostsKnown;
+    spec.sandboxHosts = req.sandboxHostsKnown ? req.sandboxHosts : cfg.sandboxHosts;
     spec.sandboxConfine = req.sandboxConfine;
     spec.sandboxProfiles = cfg.sandboxProfiles;
     spec.sandboxExtraRw = cfg.sandboxExtraRw + req.sandboxExtraRw;
@@ -178,6 +183,34 @@ Result prepare(const Spec& spec) {
             out.sandboxAllowNetwork = false;
         }
         opts.allowNetwork = out.sandboxAllowNetwork;
+
+        // They hold a socket for each sandbox, so extra_ro or extra_rw must not
+        // show them, and only what exists can be covered.
+        for (const QString& folder : Sandbox::listedNetworkFolders()) droppaths::ensurePrivateDirectory(folder);
+        QStringList hostProblems;
+        if (opts.allowNetwork) {
+            const QString most = QStringLiteral("hostsAtMost");
+            std::optional<QStringList> hosts = spec.sandboxHosts;
+            if (!spec.sandboxHostsKnown) {
+                hosts = Sandbox::combineHosts(hosts, profile ? profile->hosts : std::nullopt);
+                if (spec.sandboxConfine.contains(most))
+                    hosts = Sandbox::hostsAtMost(hosts, spec.sandboxConfine.value(most).toStringList());
+            }
+            if (hosts) {
+                const QString helper = Sandbox::netHelperPath();
+                if (helper.isEmpty()) {
+                    out.error = QStringLiteral(
+                        "This pane didn't start: allow_hosts in config.toml limits its network, and the program "
+                        "that does it, cortland-sandbox-net, isn't installed beside cortlandd. Reinstall Cortland.");
+                    out.notice = out.error;
+                    return out;
+                }
+                AllowedHosts::parse(*hosts, &hostProblems);
+                out.sandboxHosts = hosts;
+                out.sandboxProxySocket = Sandbox::proxySocketPath(QUuid::createUuid().toString(QUuid::WithoutBraces));
+                opts.listed = Sandbox::ListedNetwork{*hosts, out.sandboxProxySocket, helper};
+            }
+        }
         opts.extraReadWrite = spec.sandboxExtraRw + (profile ? profile->extraReadWrite : QStringList{});
         opts.proofDir = out.proofDir;
         droppaths::ensurePrivateDirectory(droppaths::pasteDirectory());
@@ -214,7 +247,7 @@ Result prepare(const Spec& spec) {
         const QStringList cortlandEnv = env.mid(spec.extraEnv.size());
         QStringList reserved = envKeys(cortlandEnv);
         reserved << QStringLiteral("CORTLAND_SANDBOX") << QStringLiteral("CORTLAND_SANDBOX_ROOT")
-                 << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE");
+                 << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE") << QLatin1String(kSandboxHostsVariable);
         for (const QString& e : spec.extraEnv) {
             const qsizetype eq = e.indexOf(QLatin1Char('='));
             if (eq > 0 && !reserved.contains(e.left(eq))) opts.setEnv << e;
@@ -225,6 +258,8 @@ Result prepare(const Spec& spec) {
         QStringList keep = spec.sandboxEnv + (profile ? profile->env : QStringList{});
         keep += envKeys(env);
         opts.unsetEnv = Sandbox::envToUnset(names, keep);
+        // An outer sandbox's, if Cortland itself runs in one.
+        if (names.contains(QLatin1String(kSandboxHostsVariable))) opts.unsetEnv << QLatin1String(kSandboxHostsVariable);
 
         Sandbox::ensureProtectedPlaceholders(opts);
         args = Sandbox::buildArgs(program, args, opts);
@@ -243,6 +278,9 @@ Result prepare(const Spec& spec) {
             << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + stateBase + QStringLiteral("/approval-mode-sandbox");
 
         QStringList notices;
+        if (!hostProblems.isEmpty())
+            notices << QStringLiteral("In allow_hosts in config.toml, these allow nothing: %1.")
+                           .arg(hostProblems.join(QStringLiteral("; ")));
         if (out.sandboxRoot.isEmpty()) {
             notices << QStringLiteral(
                 "Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
@@ -259,7 +297,7 @@ Result prepare(const Spec& spec) {
                 "Claude Code starts here without your settings from ~/.claude.json, which couldn't be read (%1).")
                            .arg(claudeStateProblem);
         }
-        if (opts.allowNetwork && !(out.scopedToSelf && Pty::canScopeToSelf())) {
+        if (opts.allowNetwork && !opts.listed && !(out.scopedToSelf && Pty::canScopeToSelf())) {
             notices << QStringLiteral(
                 "This kernel can't keep the sandbox from abstract sockets outside it, such as X11's (that needs "
                 "Linux 6.12 or later, and bwrap without setuid). An offline sandboxed pane is fully isolated.");

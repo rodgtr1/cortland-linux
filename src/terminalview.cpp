@@ -391,11 +391,23 @@ void TerminalView::setSandboxAllowNetwork(bool on) {
 
 QVariantMap TerminalView::sandboxScope() const {
     if (!m_sandboxed || !m_started) return {};
-    return {{QStringLiteral("root"), m_sandboxRoot},
+    QVariantMap out{{QStringLiteral("root"), m_sandboxRoot},
             {QStringLiteral("gitCommonDir"), m_sandboxGitCommonDir},
             // For this session attached again; a pane started with this scope
             // works out its own.
             {QStringLiteral("gitConfigProtected"), m_sandboxGitConfigProtected}};
+    // Likewise.
+    if (m_sandboxHosts) out[QStringLiteral("hosts")] = *m_sandboxHosts;
+    return out;
+}
+
+void TerminalView::setSandboxConfine(const QVariantMap& confine) {
+    if (m_started) return;
+    m_sandboxConfine = confine;
+    // A running session's, until this has attached to it.
+    m_sandboxHosts.reset();
+    if (confine.contains(QStringLiteral("hosts"))) m_sandboxHosts = confine.value(QStringLiteral("hosts")).toStringList();
+    emit sandboxedChanged();
 }
 
 QString TerminalView::gitDirectory() const {
@@ -580,6 +592,7 @@ panelaunch::ConfigFields TerminalView::launchConfig() const {
     launchCfg.shellIntegration = m_shellIntegration;
     launchCfg.sandboxEnabled = m_sandboxed;
     launchCfg.sandboxAllowNetwork = m_sandboxAllowNetwork;
+    if (m_sandboxAllowHostsOnly) launchCfg.sandboxHosts = m_sandboxAllowHosts;
     launchCfg.sandboxProfiles = m_sandboxProfiles;
     launchCfg.sandboxExtraRw = m_sandboxExtraRw;
     launchCfg.sandboxExtraRo = m_sandboxExtraRo;
@@ -603,6 +616,8 @@ void TerminalView::rebuildSandboxArgs() {
     req.sandboxed = true;
     req.sandboxAllowNetwork = m_sandboxAllowNetwork;
     req.sandboxConfine = m_sandboxConfine;
+    req.sandboxHostsKnown = true;
+    req.sandboxHosts = m_sandboxHosts;
     panelaunch::Spec spec = panelaunch::buildSpec(launchConfig(), req);
     spec.sandboxClaudeState = false;  // the running agent has it
     const panelaunch::Result built = panelaunch::prepare(spec);
@@ -703,6 +718,22 @@ void TerminalView::onDaemonStartFailed(DaemonPty* daemon, QString err) {
     const QByteArray queuedInput = daemon->takePendingInput();
     const PendingLaunch pending = m_pendingLaunch.value_or(PendingLaunch{});
     m_pendingLaunch.reset();
+
+    // The proxy for its hosts is cortlandd's: a pane started here would have no
+    // network, and one started without the limit is never the answer.
+    if (sandboxHostsLimited() && !isVersionMismatch) {
+        err = tr("This pane didn't start: allow_hosts in config.toml limits its network, which needs cortlandd (%1)").arg(err);
+        qWarning("cortlandd: %s", qPrintable(err));
+        cortlandd::logMessage(QStringLiteral("terminalview"), err);
+        attachBackend(nullptr);
+        setNotice(err);
+        m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(err).toUtf8());
+        emit runningChanged();
+        emit gridChanged();
+        requestFrame();
+        if (!m_argv.isEmpty()) emit finished(127);  // as when prepare() fails
+        return;
+    }
 
     if (isVersionMismatch || DaemonPty::isRemoteMode()) {
         qWarning("cortlandd: %s", qPrintable(err));
@@ -851,6 +882,7 @@ void TerminalView::start() {
     m_proofDir = launch.proofDir;
     if (m_sandboxed) {
         m_sandboxAllowNetwork = launch.sandboxAllowNetwork;
+        m_sandboxHosts = launch.sandboxHosts;
         m_sandboxArgs = launch.sandboxArgs;
         m_scopedToSelf = launch.scopedToSelf;
         m_sandboxRoot = launch.sandboxRoot;
@@ -880,6 +912,10 @@ void TerminalView::start() {
         meta[QStringLiteral("sandboxRoot")] = m_sandboxRoot;
         meta[QStringLiteral("sandboxGitCommonDir")] = m_sandboxGitCommonDir;
         meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
+        if (launch.sandboxHosts) {
+            meta[QStringLiteral("sandboxHosts")] = QJsonArray::fromStringList(*launch.sandboxHosts);
+            meta[QStringLiteral("sandboxProxySocket")] = launch.sandboxProxySocket;
+        }
     }
     if (m_inWorktree && !m_branch.isEmpty()) meta[QStringLiteral("worktreeBranch")] = m_branch;
     daemon->setSpawnMetadata(meta);
@@ -2052,7 +2088,7 @@ void TerminalView::setServerUrl(const QString& url) {
 void TerminalView::offerServer(const QString& output) {
     // Old output says nothing about now, and in a remote window or a sandbox
     // without network, localhost isn't this computer's.
-    if (replaying() || DaemonPty::isRemoteMode() || (m_sandboxed && !m_sandboxAllowNetwork)) return;
+    if (replaying() || DaemonPty::isRemoteMode() || (m_sandboxed && (!m_sandboxAllowNetwork || m_sandboxHosts))) return;
     if (const QString url = m_serverBanner.feed(output); !url.isEmpty()) setServerUrl(url);
 }
 

@@ -74,9 +74,9 @@ Every request on the sandbox socket is **restricted**, whatever it claims:
 | Rule | Detail |
 |---|---|
 | Caller | Found from `SO_PEERCRED`'s pid, walking up to a pane's root process. If no sandboxed pane is found, every action that touches a pane fails. |
-| Driving (`pane_focus`, `pane_close`, `pane_send_text`, `pane_run`, `pane_send_key`, `pane_read`, `pane_rename`, `wait_output`, `agent_status`, `report_telemetry`, `reset_telemetry`, `task_accept`, `task_close`, `show_diff`) | Only its own pane, or a sandboxed pane whose workspace is the caller's or inside it and that is offline if the caller is. Otherwise `"Not allowed from a sandboxed pane: ..."`. |
+| Driving (`pane_focus`, `pane_close`, `pane_send_text`, `pane_run`, `pane_send_key`, `pane_read`, `pane_rename`, `wait_output`, `agent_status`, `report_telemetry`, `reset_telemetry`, `task_accept`, `task_close`, `show_diff`) | Only its own pane, or a sandboxed pane whose workspace is the caller's or inside it and that is offline if the caller is and, if the caller is limited to listed hosts, limited to hosts the caller can reach too. Otherwise `"Not allowed from a sandboxed pane: ..."`. |
 | Seeing (`pane_list`, `agent_list`, `status_summary`, `pane_current`, `wait_agent_status`, `pane_message`, `pane_sandbox_info`, `events`) | What it may drive, plus its lead (the pane it reports to, or its task's lead). Lists and event streams leave the rest out. |
-| New panes (`pane_split`, `new_tab`, `task_spawn`) | Always sandboxed, offline if the caller is. `cwd` must be inside the caller's workspace; without one, the new pane opens in the source pane's directory if that is inside it, else the workspace. The new pane's workspace is the source pane's (for `new_tab`, the caller's), never one worked out from the directory, which is re-checked when the pane starts. `worktree` creates or reuses a worktree of the caller's own repository, only when that repository's git config is mounted read-only in the caller, and only at the path Cortland gives the branch (`<repo>.worktrees/<branch>`); a branch checked out anywhere else fails. That worktree is the new pane's workspace. |
+| New panes (`pane_split`, `new_tab`, `task_spawn`) | Always sandboxed, offline if the caller is, and never able to reach a host a limited caller can't. `cwd` must be inside the caller's workspace; without one, the new pane opens in the source pane's directory if that is inside it, else the workspace. The new pane's workspace is the source pane's (for `new_tab`, the caller's), never one worked out from the directory, which is re-checked when the pane starts. `worktree` creates or reuses a worktree of the caller's own repository, only when that repository's git config is mounted read-only in the caller, and only at the path Cortland gives the branch (`<repo>.worktrees/<branch>`); a branch checked out anywhere else fails. That worktree is the new pane's workspace. |
 | Worktrees | `worktree_list` only for its own repository, listed from its workspace root, and only when that repository's git config is mounted read-only in the caller; `worktree_remove` and `worktree_prune` always fail. |
 | Diffs | `show_diff` needs a `pane_id` the caller may drive (an unscoped request is refused), and its `path` must be inside the caller's workspace, whether it asks for an approval or only opens the file. |
 | Tasks | A sandboxed pane manages only tasks it leads; it never counts as the person. Tasks it neither leads nor works on don't exist for it (`task_note`, `task_status` say `No task ...`). |
@@ -541,7 +541,7 @@ the focused pane. Without the variable, it means the focused pane.
 | `focus` | bool | no | `true` | Whether to focus the new pane. |
 | `worktree` | string | no | none | Branch name, checked with the branch rule. It overrides `cwd` (see below). |
 | `sandbox` | bool | no | the source pane's, else `[sandbox] enabled` | Linux only, ignored on macOS. Runs the new pane inside bwrap: the system read-only, its repository or worktree read-write, an empty home with only shell startup files and agent state. A request from a sandboxed pane always gets a sandboxed pane. |
-| `sandbox_network` | bool | no | `[sandbox] allow_network` | Linux only. `false` also cuts the sandboxed pane off from the network. A request from an offline sandboxed pane can't turn it back on. |
+| `sandbox_network` | bool | no | `[sandbox] allow_network` | Linux only. `false` also cuts the sandboxed pane off from the network. A request from an offline sandboxed pane can't turn it back on, and `true` doesn't lift `[sandbox] allow_hosts`. |
 | `sandbox_trust` | bool | no | `false` | Linux only; what the queue's runner sends for its workers (§13.9). Marks the new sandboxed pane's workspace trusted (`projects[<path>].hasTrustDialogAccepted`) in the sandbox's private copy of `~/.claude.json`, so Claude Code starts without its folder trust prompt. The real file is never changed. Ignored from a sandboxed pane or the sandbox socket. |
 | `env` | array of strings | no | none | `"KEY=VALUE"` entries (each under 4096 characters) for the new pane's environment; Cortland's own variables (`CORTLAND_*`, `TERM_PROGRAM`) win over them. In a sandboxed pane they are kept inside but never in bwrap's own environment: they're passed as `bwrap --setenv`, after the allowlist's `--unsetenv`s. Ignored from a sandboxed pane or the sandbox socket, by the window and by cortlandd's headless splits alike. |
 | `sandbox_ro` / `sandbox_rw` | array of strings | no | none | Linux only. Absolute paths mounted read-only / read-write in this pane's sandbox on top of `[sandbox] extra_ro` / `extra_rw`. Ignored from a sandboxed pane or the sandbox socket. |
@@ -624,6 +624,7 @@ has been replaced by a link. The `codex` wrapper and shims let Codex write in
 | `pane_id` | string | no | the caller's pane on the sandbox socket, else the focused pane | |
 
 Result: `{pane_id, sandboxed}`, and for a sandboxed pane `network` (bool),
+`allow_hosts` (the only hosts it can reach; absent when it isn't limited),
 `root` (the workspace mounted read-write, absent when none is), and `mounts`:
 `[{path, mode, source?}]`, mode `rw`, `ro` or `tmpfs`, in mount order (a
 later entry is mounted over an earlier one). `cortland-ctl pane sandbox-info
@@ -2385,7 +2386,7 @@ waits, up to 30 s, then is refused with "Cortland couldn't check this
 repository's settings in time"; a newer proof from the pane drops the wait,
 and the pane closing or Cortland stopping answers it with an error. `serve` starts in the
 caller's checkout as a proof command would (its sandbox, refused when that
-sandbox has no network; the checks' environment plus `CORTLAND_PROOF=1`, its
+sandbox has no network or only listed hosts; the checks' environment plus `CORTLAND_PROOF=1`, its
 own process group), after checking nothing answers at `url` already;
 `[proof] serve_timeout` (default 60 s, 1–600) bounds the wait for `url` to
 answer any HTTP response. A headless Chrome, Chromium, Brave or Edge (first

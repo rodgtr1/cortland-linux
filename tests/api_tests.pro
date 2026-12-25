@@ -9,6 +9,7 @@ TEMPLATE = app
 INCLUDEPATH += ../tools/api ../src
 
 HEADERS += \
+    ../src/allowedhosts.h \
     bwraptest.h \
     ../tools/api/http.h \
     ../tools/api/checks.h \
@@ -19,6 +20,7 @@ HEADERS += \
     ../src/sandboxsessions.h
 
 SOURCES += \
+    ../src/allowedhosts.cpp \
     api_tests.cpp \
     ../tools/api/http.cpp \
     ../tools/api/checks.cpp \

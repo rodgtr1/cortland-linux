@@ -76,6 +76,7 @@
 #include "egressproxy.h"
 #include "egressrig.h"
 #include "sandboxnet.h"
+#include "sandboxproxy.h"
 #include "searchmodel.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
@@ -633,6 +634,90 @@ struct HeadlessChecksRig {
     }
     bool waitState(const char* want, int wantTries = -1) {
         return QTest::qWaitFor([&] { return state() == QLatin1String(want) && (wantTries < 0 || tries() == wantTries); }, 10000);
+    }
+};
+
+// [sandbox] allow_hosts, whole: a real cortlandd, sandbox and helper, with
+// `echo` standing in for every host on the internet.
+struct ListedRig {
+    HeadlessChecksRig rig;
+    egresstest::EchoServer echo;
+    QByteArray oldRuntime = qgetenv("XDG_RUNTIME_DIR");
+    bool hadRuntime = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+
+    ListedRig() {
+        const QString run = rig.dir.filePath(QStringLiteral("run"));
+        QDir().mkpath(run);
+        QFile::setPermissions(run, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("XDG_RUNTIME_DIR", run.toUtf8());
+        Sandbox::setNetHelperFolder(
+            [] { return QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools")); });
+        SandboxProxy::setMakeForTest([port = echo.serverPort()](const AllowedHosts& hosts) {
+            return std::make_unique<cortlandd::EgressProxy>(
+                hosts,
+                [](const QString&, QObject* context, cortlandd::EgressProxy::Resolved done) {
+                    QTimer::singleShot(0, context, [done] { done({QHostAddress(QStringLiteral("93.184.215.14"))}); });
+                },
+                [port](const QHostAddress&, quint16) {
+                    sockaddr_in to{};
+                    to.sin_family = AF_INET;
+                    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    to.sin_port = htons(port);
+                    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+                    (void)!::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof to);
+                    return fd;
+                },
+                cortlandd::EgressProxy::Limits{});
+        });
+        // What a program can reach, one line each, into $1.
+        rig.write(QStringLiteral("repo/probe.sh"),
+                  "at=${HTTPS_PROXY#http://}\n"
+                  "ask() {\n"
+                  "  (exec 3<>/dev/tcp/${at%:*}/${at#*:} || exit 1\n"
+                  "   printf 'CONNECT %s HTTP/1.1\\r\\n\\r\\n' \"$1\" >&3; read -t 10 -r line <&3; read -t 10 -r _ <&3\n"
+                  "   case $line in *' 200 '*) echo ping >&3; read -t 10 -r back <&3;; esac\n"
+                  "   echo \"$1 ${line%$'\\r'} $back\") 2>/dev/null || echo \"$1 no proxy\"\n"
+                  "}\n"
+                  "direct() { (exec 3<>/dev/tcp/$1/$2) 2>/dev/null && echo \"direct $1 open\" || echo \"direct $1 closed\"; }\n"
+                  "{ ask good.test:443; ask evil.test:443; ask good.test:22\n"
+                  "  direct 127.0.0.1 " + QByteArray::number(echo.serverPort()) + "; direct 93.184.215.14 443\n"
+                  "  echo \"hosts [$CORTLAND_SANDBOX_HOSTS]\"\n"
+                  "  echo \"sockets $(find \"$RUN_DIR\" /tmp/cortland-net-* -name p.sock 2>/dev/null | wc -l)\"\n"
+                  "  [ -d \"$RUN_DIR\" ] && echo 'run folder there'\n"
+                  "} > \"$1.part\"; mv \"$1.part\" \"$1\"\n");
+        config("allow_hosts = [\"good.test\"]\nextra_ro = [\"" + run.toUtf8() + "\"]\n");
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                  "commands = [{ name = \"net\", run = \"RUN_DIR=" + run.toUtf8() + " bash probe.sh check.txt\" }]\n");
+    }
+    ~ListedRig() {
+        SandboxProxy::setMakeForTest({});
+        Sandbox::setNetHelperFolder({});
+        if (hadRuntime) qputenv("XDG_RUNTIME_DIR", oldRuntime); else qunsetenv("XDG_RUNTIME_DIR");
+    }
+    void config(const QByteArray& sandbox) {
+        rig.write(QStringLiteral("config.toml"), "[shell]\nprogram = \"/bin/bash\"\n[sandbox]\n" + sandbox);
+    }
+    // What probe.sh left in `name`, which it's deleted from.
+    QByteArray probed(const QString& name) {
+        const QString path = QStringLiteral("repo/") + name;
+        (void)QTest::qWaitFor([&] { return QFileInfo::exists(rig.dir.filePath(path)); }, 30000);
+        const QByteArray out = rig.read(path);
+        rig.remove(path);
+        return out;
+    }
+    // From the pane's shell, at its prompt.
+    QByteArray fromPane(DaemonPty& pane) {
+        pane.write("RUN_DIR=" + qgetenv("XDG_RUNTIME_DIR") + " bash probe.sh pane.txt\n");
+        return probed(QStringLiteral("pane.txt"));
+    }
+    QByteArray fromCheck() {
+        const QJsonObject r = rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                       {QStringLiteral("pane_id"), rig.pane}, {QStringLiteral("wait"), true}});
+        const QByteArray out = probed(QStringLiteral("check.txt"));
+        return out.isEmpty() ? QJsonDocument(r).toJson() : out;
+    }
+    QStringList proxyFolders() const {
+        return QDir(rig.dir.filePath(QStringLiteral("run/cortland-net"))).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     }
 };
 
@@ -31851,6 +31936,213 @@ private slots:
         const auto gone = run({helper, rig.path, "--", "/bin/bash", "-c", script, "zero"});
         const QByteArray without = gone->readAllStandardOutput();
         QVERIFY2(without.contains("listed: HTTP/1.1 502"), without + gone->readAllStandardError());
+    }
+
+    void limitedPaneReachesOnlyItsHosts() {
+        QVERIFY2(QFileInfo(NestRig::helper(kSandboxNetHelper)).isExecutable(), "cortland-sandbox-net not built in build/tools (bin/build)");
+        REQUIRE_BWRAP();
+        ListedRig l;
+        wire(l.rig);
+        QVERIFY(l.echo.serverPort());
+        QVERIFY(l.rig.listen());
+        l.rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        const QByteArray limited =
+            "good.test:443 HTTP/1.1 200 Connection established ping\n"
+            "evil.test:443 HTTP/1.1 403 Forbidden \n"
+            "good.test:22 HTTP/1.1 403 Forbidden \n"
+            "direct 127.0.0.1 closed\n"
+            "direct 93.184.215.14 closed\n"
+            "hosts [good.test]\n"
+            "sockets 0\n"
+            "run folder there\n";
+        // sandbox_network true doesn't lift the list.
+        QVERIFY(l.rig.spawn({{QStringLiteral("sandbox"), true}, {QStringLiteral("sandbox_network"), true},
+                             {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/bash"), QStringLiteral("--norc"),
+                                                                    QStringLiteral("--noprofile"), QStringLiteral("-i")}}}));
+        makeTaskWorker(l.rig, QStringLiteral("qlims"));  // its checks are cortlandd's
+        const QStringList folders = l.proxyFolders();
+        QCOMPARE(folders.size(), 1);
+        std::unique_ptr<TestDaemon> old;
+        {
+            DaemonPty pane;
+            QByteArray shown;
+            connect(&pane, &PtyBackend::output, this, [&](const QByteArray& d) { shown += d; });
+            QVERIFY(pane.attach(l.rig.session, 80, 24, 0, 0));
+            QCOMPARE(l.fromPane(pane), limited);
+
+            // The shell has its terminal, and what runs in it is seen.
+            const pid_t root = pane.pid();
+            QTRY_VERIFY_WITH_TIMEOUT(!ptyutil::isProcessBusy(root, -1, false), 5000);
+            pane.write("sleep 60\n");
+            QTRY_VERIFY_WITH_TIMEOUT(ptyutil::isProcessBusy(root, -1, false), 5000);
+            pane.write("\x1a");
+            QTRY_VERIFY2_WITH_TIMEOUT(shown.contains("Stopped"), shown.constData(), 5000);
+            pane.write("kill %1; wait\n");
+            QTRY_VERIFY_WITH_TIMEOUT(!ptyutil::isProcessBusy(root, -1, false), 5000);
+
+            const QJsonObject info = l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")},
+                                                {QStringLiteral("pane_id"), l.rig.pane}})
+                                         .value(QStringLiteral("result")).toObject();
+            QCOMPARE(info.value(QStringLiteral("network")).toBool(), true);
+            QCOMPARE(info.value(QStringLiteral("allow_hosts")).toArray(), QJsonArray{QStringLiteral("good.test")});
+        }
+        QCOMPARE(l.fromCheck(), limited);
+        QCOMPARE(l.proxyFolders(), folders);  // the check's own is gone
+
+        // The file now allows more, and another cortlandd takes over: a pane
+        // already running keeps what it had, and so do its checks.
+        l.config("allow_hosts = [\"good.test\", \"evil.test\"]\nextra_ro = [\"" + qgetenv("XDG_RUNTIME_DIR") + "\"]\n");
+        auto next = std::make_unique<TestDaemon>(l.rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                 cortlandd::kMaxRetainedExitedSessions, l.rig.ctrl,
+                                                 l.rig.dir.filePath(QStringLiteral("config.toml")));
+        next->setBuildIdForTest(QStringLiteral("new-build"));
+        bool ok = false;
+        QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+        old = std::exchange(l.rig.daemon, std::move(next));  // its thread is the sandbox's parent
+        QVERIFY(ok);
+        QCOMPARE(l.proxyFolders(), folders);
+        {
+            DaemonPty pane;
+            QVERIFY(pane.attach(l.rig.session, 80, 24, 0, 0));
+            QCOMPARE(l.fromPane(pane), limited);
+            QCOMPARE(l.fromCheck(), limited);
+
+            // With the helper gone there's nothing, not everything.
+            pane.write("for p in /proc/[0-9]*; do case $(cat $p/comm) in cortland-sandbo*) kill -9 ${p#/proc/};; esac; done\n");
+            const QByteArray offline = l.fromPane(pane);
+            QVERIFY2(offline.startsWith("good.test:443 no proxy\nevil.test:443 no proxy\n"), offline.constData());
+            QVERIFY2(offline.contains("direct 127.0.0.1 closed\ndirect 93.184.215.14 closed\n"), offline.constData());
+            // A check has a helper of its own.
+            QCOMPARE(l.fromCheck(), limited);
+            // Nor does it run without one.
+            Sandbox::setNetHelperFolder([&] { return l.rig.repo; });
+            const QByteArray refused = QJsonDocument(l.rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                                                {QStringLiteral("pane_id"), l.rig.pane},
+                                                                {QStringLiteral("wait"), true}})).toJson();
+            QVERIFY2(refused.contains("cortland-sandbox-net isn't installed"), refused.constData());
+            QVERIFY(!QFileInfo::exists(l.rig.repo + QStringLiteral("/check.txt")));
+            pane.write("exit\n");
+            QTRY_VERIFY_WITH_TIMEOUT(l.proxyFolders().isEmpty(), 10000);
+        }
+        DaemonPty::killAllSessions(l.rig.sock);
+    }
+
+    // Never with an open network instead: without the proxy or the helper the
+    // pane doesn't start, and says why. allow_network = false still wins.
+    void limitedPaneNeedsItsProxy() {
+        REQUIRE_BWRAP();
+        ListedRig l;
+        wire(l.rig);
+        QVERIFY(l.rig.listen());
+        const auto split = [&] {
+            return l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_split")}, {QStringLiteral("pane_id"), l.rig.leadPane},
+                              {QStringLiteral("direction"), QStringLiteral("right")}, {QStringLiteral("headless"), true},
+                              {QStringLiteral("cwd"), l.rig.repo}, {QStringLiteral("sandbox"), true},
+                              {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("-c"),
+                                                                     QStringLiteral("touch started; exec sleep 60")}}});
+        };
+        DaemonPty lead;
+        lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), l.rig.leadPane}, {QStringLiteral("cwd"), l.rig.repo}});
+        QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, l.rig.repo, {}, 80, 24, 0, 0));
+
+        // Something else where the sockets' folder goes.
+        QDir(l.rig.dir.filePath(QStringLiteral("run/cortland-net"))).removeRecursively();
+        l.rig.write(QStringLiteral("run/cortland-net"), "");
+        QJsonObject r = split();
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(r.value(QStringLiteral("error")).toString().contains(QStringLiteral("the proxy for its allow_hosts couldn't start")),
+                 qPrintable(r.value(QStringLiteral("error")).toString()));
+        l.rig.remove(QStringLiteral("run/cortland-net"));
+
+        // The same from a window, which prepares the pane itself.
+        DaemonPty shown;
+        shown.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), QStringLiteral("limited")}, {QStringLiteral("sandbox"), true},
+                                           {QStringLiteral("sandboxHosts"), QJsonArray{QStringLiteral("good.test")}},
+                                           {QStringLiteral("sandboxProxySocket"), l.rig.dir.filePath(QStringLiteral("config.toml/x/p.sock"))}});
+        QVERIFY(!shown.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("touch started")}, l.rig.repo, {}, 80, 24, 0, 0));
+        QVERIFY2(shown.lastError().contains(QStringLiteral("allow_hosts")), qPrintable(shown.lastError()));
+
+        Sandbox::setNetHelperFolder([&] { return l.rig.repo; });
+        r = split();
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(r.value(QStringLiteral("error")).toString().contains(QStringLiteral("cortland-sandbox-net")),
+                 qPrintable(r.value(QStringLiteral("error")).toString()));
+        QTest::qWait(300);
+        QVERIFY(!QFileInfo::exists(l.rig.repo + QStringLiteral("/started")));
+
+        // Offline needs neither.
+        l.config("allow_network = false\nallow_hosts = [\"good.test\"]\n");
+        // Once cortlandd has seen the change.
+        QTRY_VERIFY_WITH_TIMEOUT((r = split()).value(QStringLiteral("ok")).toBool(), 10000);
+        l.rig.pane = r.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject()
+                         .value(QStringLiteral("pane_id")).toString();
+        const QJsonObject info = l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")},
+                                            {QStringLiteral("pane_id"), l.rig.pane}}).value(QStringLiteral("result")).toObject();
+        QCOMPARE(info.value(QStringLiteral("network")).toBool(true), false);
+        QVERIFY(!info.contains(QStringLiteral("allow_hosts")));
+        QVERIFY(l.proxyFolders().isEmpty());
+        DaemonPty::killAllSessions(l.rig.sock);
+    }
+
+    // A program limited to some hosts can't reach more through another pane: not
+    // by driving one that can, nor by opening one.
+    void limitedPaneCantUseAWiderOne() {
+        REQUIRE_BWRAP();
+        const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        if (python.isEmpty()) QSKIP("python3 isn't installed");
+        ListedRig l;
+        wire(l.rig);
+        l.config("allow_hosts = [\"good.test\", \"evil.test\"]\n");
+        QVERIFY(l.rig.listen());
+        QVERIFY(l.rig.spawn({{QStringLiteral("sandbox"), true}}));
+        const QString wider = l.rig.pane;
+        l.rig.write(QStringLiteral("send.py"),
+                    "import socket, sys\n"
+                    "for i, line in enumerate(open(sys.argv[2], 'rb')):\n"
+                    "    s = socket.socket(socket.AF_UNIX)\n"
+                    "    s.connect(sys.argv[1])\n"
+                    "    s.sendall(line)\n"
+                    "    reply = b''\n"
+                    "    while not reply.endswith(b'\\n'):\n"
+                    "        chunk = s.recv(65536)\n"
+                    "        if not chunk: break\n"
+                    "        reply += chunk\n"
+                    "    open(sys.argv[3], 'ab').write(reply)\n"
+                    "open(sys.argv[3] + '.done', 'wb')\n");
+        const QString caller = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto line = [](const QJsonObject& r) { return QJsonDocument(r).toJson(QJsonDocument::Compact) + '\n'; };
+        l.rig.write(QStringLiteral("asks.json"),
+                    line({{QStringLiteral("action"), QStringLiteral("pane_run")}, {QStringLiteral("pane_id"), wider},
+                          {QStringLiteral("text"), QStringLiteral("echo hi")}}) +
+                        line({{QStringLiteral("action"), QStringLiteral("pane_split")}, {QStringLiteral("pane_id"), caller},
+                              {QStringLiteral("direction"), QStringLiteral("right")}, {QStringLiteral("headless"), true},
+                              {QStringLiteral("sandbox_network"), true}, {QStringLiteral("cwd"), l.rig.repo},
+                              {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sleep"), QStringLiteral("60")}}}));
+        DaemonPty pane;
+        const QString d = l.rig.dir.path();
+        pane.setSpawnMetadata(QJsonObject{
+            {QStringLiteral("paneId"), caller}, {QStringLiteral("cwd"), l.rig.repo}, {QStringLiteral("sandbox"), true},
+            {QStringLiteral("sandboxRoot"), QFileInfo(l.rig.repo).canonicalFilePath()},
+            {QStringLiteral("sandboxHosts"), QJsonArray{QStringLiteral("good.test")}},
+            {QStringLiteral("sandboxProxySocket"), Sandbox::proxySocketPath(caller)}});
+        QVERIFY2(pane.start(QStringLiteral("/bin/sh"),
+                            {QStringLiteral("-c"), QStringLiteral("'%1' %2/send.py %3 %2/asks.json %2/replies; exec sleep 60")
+                                                       .arg(python, d, l.rig.ctrl)},
+                            l.rig.repo, {}, 80, 24, 0, 0),
+                 qPrintable(pane.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(d + QStringLiteral("/replies.done")), 20000);
+        const QList<QByteArray> replies = l.rig.read(QStringLiteral("replies")).split('\n');
+        QVERIFY2(replies.at(0).contains("Not allowed from a sandboxed pane"), replies.at(0).constData());
+        const QString made = QJsonDocument::fromJson(replies.at(1)).object().value(QStringLiteral("result")).toObject()
+                                 .value(QStringLiteral("pane")).toObject().value(QStringLiteral("pane_id")).toString();
+        QVERIFY2(!made.isEmpty(), replies.at(1).constData());
+        const auto hostsOf = [&](const QString& id) {
+            return l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")}, {QStringLiteral("pane_id"), id}})
+                .value(QStringLiteral("result")).toObject().value(QStringLiteral("allow_hosts")).toArray();
+        };
+        QCOMPARE(hostsOf(made), QJsonArray{QStringLiteral("good.test")});
+        QCOMPARE(hostsOf(wider).size(), 2);
+        DaemonPty::killAllSessions(l.rig.sock);
     }
 };
 

@@ -1,7 +1,10 @@
 #include "sandbox.h"
 
 #include "pathutil.h"
+#include "sandboxnet.h"
 
+#include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -14,12 +17,16 @@
 #include <QStandardPaths>
 #include <QVariantMap>
 
+#include <algorithm>
 #include <filesystem>
+#include <sys/un.h>
+#include <unistd.h>
 
 namespace Sandbox {
 namespace {
 
 QString g_bwrapOverride;
+std::function<QString()> g_netHelperFolder;
 
 // The system, read-only. A merged-/usr link (/bin -> usr/bin) is recreated as
 // the same link rather than mounted twice.
@@ -442,6 +449,91 @@ QString bwrapPath() {
 
 bool available() { return !bwrapPath().isEmpty(); }
 
+QStringList listedNetworkFolders() {
+    QStringList out;
+    const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (runtime.startsWith('/')) out << QDir::cleanPath(runtime) + QStringLiteral("/cortland-net");
+    out << QStringLiteral("/tmp/cortland-net-%1").arg(::getuid());
+    return out;
+}
+
+QString proxySocketPath(const QString& name) {
+    const QString folder =
+        QString::fromLatin1(QCryptographicHash::hash(name.toUtf8(), QCryptographicHash::Sha256).toHex().left(24));
+    QString path;
+    // The last one is always short enough.
+    for (const QString& base : listedNetworkFolders()) {
+        path = base + '/' + folder + '/' + QLatin1String(kSandboxProxySocket);
+        if (size_t(QFile::encodeName(path).size()) < sizeof(sockaddr_un::sun_path)) break;
+    }
+    return path;
+}
+
+void setNetHelperFolder(std::function<QString()> folder) { g_netHelperFolder = std::move(folder); }
+
+QString netHelperPath() {
+    const QString folder = g_netHelperFolder ? g_netHelperFolder() : QCoreApplication::applicationDirPath();
+    if (folder.isEmpty()) return {};
+    const QString path = folder + '/' + QLatin1String(kSandboxNetHelper);
+    return QFileInfo(path).isExecutable() ? path : QString();
+}
+
+QStringList listedNetworkArgs(const ListedNetwork& net) {
+    const QString inside = QLatin1String(kSandboxNetInside);
+    const QString proxy = QStringLiteral("http://127.0.0.1:%1").arg(kSandboxProxyPort);
+    QStringList out{QStringLiteral("--ro-bind"), QFileInfo(net.socketPath).path(), inside + QStringLiteral("/proxy"),
+                    QStringLiteral("--ro-bind"), net.helper, inside + '/' + QLatin1String(kSandboxNetHelper)};
+    for (const char* name : {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"})
+        out << QStringLiteral("--setenv") << QLatin1String(name) << proxy;
+    // The sandbox's own localhost, where a server started inside is: the proxy
+    // takes no address.
+    for (const char* name : {"NO_PROXY", "no_proxy"})
+        out << QStringLiteral("--setenv") << QLatin1String(name) << QStringLiteral("localhost,127.0.0.1,::1");
+    out << QStringLiteral("--setenv") << QLatin1String(kSandboxHostsVariable) << net.hosts.join(' ');
+    return out;
+}
+
+QStringList listedNetworkCommand() {
+    const QString inside = QLatin1String(kSandboxNetInside);
+    return {inside + '/' + QLatin1String(kSandboxNetHelper), inside + QStringLiteral("/proxy/") + QLatin1String(kSandboxProxySocket),
+            QStringLiteral("--")};
+}
+
+namespace {
+
+// How many operands follow a bwrap flag that buildArgs writes.
+int operandsOf(const QString& flag) {
+    static const QSet<QString> two = {"--bind", "--ro-bind", "--ro-bind-try", "--symlink", "--setenv"};
+    static const QSet<QString> one = {"--tmpfs", "--dev", "--proc", "--chdir", "--unsetenv"};
+    return two.contains(flag) ? 2 : one.contains(flag) ? 1 : 0;
+}
+
+}  // namespace
+
+std::optional<QStringList> listedHosts(const QStringList& a) {
+    std::optional<QStringList> out;
+    for (qsizetype i = 0; i < a.size() && a[i] != QLatin1String("--"); i += 1 + operandsOf(a[i]))
+        if (a[i] == QLatin1String("--setenv") && a.value(i + 1) == QLatin1String(kSandboxHostsVariable))
+            out = a.value(i + 2).split(' ', Qt::SkipEmptyParts);
+    return out;
+}
+
+QStringList withoutListedNetwork(const QStringList& a) {
+    static const QSet<QString> ours = {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy",
+                                       "https_proxy", "NO_PROXY",   "no_proxy", kSandboxHostsVariable};
+    if (!listedHosts(a)) return a;
+    QStringList out;
+    for (qsizetype i = 0; i < a.size();) {
+        const qsizetype size = 1 + operandsOf(a[i]);
+        const bool mount = a[i] == QLatin1String("--ro-bind") &&
+                           within(a.value(i + 2), QLatin1String(kSandboxNetInside));
+        const bool variable = a[i] == QLatin1String("--setenv") && ours.contains(a.value(i + 1));
+        if (!mount && !variable) out += a.mid(i, size);
+        i += size;
+    }
+    return out;
+}
+
 const QStringList& sensitiveHomePaths() {
     static const QStringList paths = {
         ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".config/gh", ".docker", ".password-store",
@@ -556,7 +648,7 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     out << "--tmpfs" << home;
 
     Mounts m;
-    if (opts.allowNetwork) {
+    if (opts.allowNetwork && !opts.listed) {
         // /etc/resolv.conf is often a link into /run (systemd-resolved,
         // NetworkManager); its target has to be there for DNS to work.
         const QString resolv = QFileInfo(QStringLiteral("/etc/resolv.conf")).canonicalFilePath();
@@ -722,6 +814,11 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     // tells these from the sockets' covers (withoutVanishedProtects).
     for (const QString& path : exposures(systemMounts + mounts, hidden)) out << "--ro-bind-try" << "/dev/null" << path;
     for (const QString& path : std::as_const(foreign)) out << "--ro-bind-try" << "/dev/null" << path;
+    // Nor the other sandboxes' proxies, which may allow more hosts than this one's.
+    QSet<QString> proxies;
+    for (const QString& folder : listedNetworkFolders())
+        if (const QString real = QFileInfo(folder).canonicalFilePath(); !real.isEmpty()) proxies.insert(real);
+    for (const QString& path : exposures(mounts, proxies)) out << "--tmpfs" << path;
     for (int i = 0; i + 1 < links.size(); i += 2) out << "--symlink" << links[i] << links[i + 1];
 
     for (const QString& name : opts.unsetEnv) out << "--unsetenv" << name;
@@ -729,13 +826,16 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         const qsizetype eq = e.indexOf('=');
         if (eq > 0) out << "--setenv" << e.left(eq) << e.mid(eq + 1);
     }
-    if (!opts.allowNetwork) out << "--unshare-net";
+    if (opts.listed) out += listedNetworkArgs(*opts.listed);
+    if (!opts.allowNetwork || opts.listed) out << "--unshare-net";
     out << "--unshare-pid" << "--unshare-ipc" << "--die-with-parent";
     const QString chdir = !opts.workingDirectory.isEmpty() ? opts.workingDirectory
                         : mounted                          ? workspace
                                                            : home;
     out << "--chdir" << QDir::cleanPath(chdir);
-    out << "--" << program;
+    out << "--";
+    if (opts.listed) out += listedNetworkCommand();
+    out << program;
     out += args;
     return out;
 }
@@ -834,9 +934,25 @@ bool mayDrive(const Confinement& caller, const Confinement& target) {
     if (!caller.sandboxed) return true;
     if (!target.sandboxed) return false;
     if (caller.network == false && target.network) return false;
+    if (caller.network && caller.hosts && target.network &&
+        !(target.hosts && AllowedHosts::parse(*target.hosts).allowsNoMoreThan(AllowedHosts::parse(*caller.hosts))))
+        return false;
     if (target.root.isEmpty()) return true;  // reaches no workspace at all
     if (caller.root.isEmpty()) return false;
     return within(QDir::cleanPath(target.root), QDir::cleanPath(caller.root));
+}
+
+std::optional<QStringList> combineHosts(const std::optional<QStringList>& global,
+                                        const std::optional<QStringList>& profile) {
+    if (!global || !profile) return global ? global : profile;
+    QStringList out = *global + *profile;
+    out.removeDuplicates();
+    return out;
+}
+
+std::optional<QStringList> hostsAtMost(const std::optional<QStringList>& hosts, const QStringList& most) {
+    if (hosts && AllowedHosts::parse(*hosts).allowsNoMoreThan(AllowedHosts::parse(most))) return hosts;
+    return most;
 }
 
 QList<Profile> parseProfiles(const QVariantList& list, const QString& homeDir) {
@@ -858,6 +974,7 @@ QList<Profile> parseProfiles(const QVariantList& list, const QString& homeDir) {
         p.extraReadOnly = strings(map.value("extra_ro"));
         p.env = strings(map.value("env"));
         if (map.value("allow_network").typeId() == QMetaType::Bool) p.allowNetwork = map.value("allow_network").toBool();
+        p.hosts = hostList(map.value("allow_hosts"));
         out << p;
     }
     return out;
