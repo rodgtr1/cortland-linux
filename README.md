@@ -85,15 +85,35 @@ and building from source.
   a branch as a new worktree, and **Finish** opens its PR, merges it, or
   removes it.
 - **Sandboxed panes.** A pane can run in a bubblewrap sandbox: read-write in
-  its repository or worktree, read-only system, and an empty home without
-  `~/.ssh`, `~/.aws`, or the rest of your files. It can also run offline.
+  its repository or worktree, read-only system, and a home holding only what
+  shells and agents need, without `~/.ssh`, `~/.aws`, or your other files.
   Agent and git settings that could run code later on your machine are
-  read-only inside it. Needs `bwrap` (the `bubblewrap` package).
-  One limit: those settings files sit in folders the sandbox can write to
-  (`.git`, `~/.claude`, `~/.codex`, and the like), and each is kept read-only
-  by its own mount. A program outside the sandbox that replaces such a file
-  rather than editing it in place (as `git config`, `git push -u` and many
-  editors do) removes that mount in sandboxes already running, so the new
+  read-only inside it. Needs `bwrap` (the `bubblewrap` package). Ordinary
+  panes aren't sandboxed unless you set `[sandbox] enabled = true`; queue
+  workers are by default. What a sandboxed pane can still reach:
+  - **Agents' own folders** (`~/.claude`, `~/.codex`, and the like), with
+    their logins and the transcripts of your other projects.
+  - **The network**, on by default, so an agent misled by something it reads
+    could send out anything it can read. It also reaches services on this
+    machine's localhost and your local network, such as databases, dev
+    servers and Ollama. `allow_network = false` stops all of this, but a
+    cloud agent then can't work.
+  - **Secrets in shell and tool settings.** Shell startup files are readable,
+    so secrets exported in them are too. So are `~/.config/git` and
+    `~/.cargo`, which can hold saved logins, and a token embedded in a git
+    remote's URL.
+  - **The repository's other branches.** A linked worktree shares its
+    repository's `.git`. Config and hooks there are read-only, but an agent
+    can still change other branches.
+
+  Edits inside the workspace are approved without review by default; set
+  `auto_approve = false` to change that.
+
+  One more limit: the read-only settings files sit in folders the sandbox can
+  write to (`.git`, `~/.claude`, `~/.codex`, and the like), and each is kept
+  read-only by its own mount. A program outside the sandbox that replaces such
+  a file rather than editing it in place (as `git config`, `git push -u` and
+  many editors do) removes that mount in sandboxes already running, so the new
   file is writable in them until they restart. Cortland's own pushes leave
   `.git/config` alone when the branch already tracks the right place.
 - **The rest of an editor's sidebar.** Files (with git status), Search
