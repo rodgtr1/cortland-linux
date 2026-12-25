@@ -12,6 +12,7 @@ DEFINES += GH_FIXTURES=\\\"$$PWD/fixtures/gh\\\"
 DEFINES += CORTLAND_SOURCE_DIR=\\\"$$PWD/..\\\"
 
 HEADERS += \
+    bwraptest.h \
     ../src/changes.h \
     ../src/changesmodel.h \
     ../src/gitdiff.h \

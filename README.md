@@ -938,7 +938,9 @@ turn should, so keep it out of `.cortland/verify.toml`.
 
 `bin/test` splits its large suites (`app`, `daemon`) over parallel processes: a
 third of the CPUs, rounded up, and at most 4. `CORTLAND_TEST_JOBS=<n>` sets how
-many; `1` runs each suite in one process.
+many; `1` runs each suite in one process. Tests that start a real sandbox are
+skipped where `bwrap` can't make one; `CORTLAND_REQUIRE_BWRAP=1` fails them
+instead, as the job on GitHub does.
 
 With `ccache` installed, `bin/build` and `bin/test` use it automatically, so
 a new git worktree reuses what another one compiled (`CCACHE_DISABLE=1` turns

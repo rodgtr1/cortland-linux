@@ -3,6 +3,7 @@
 #include "config.h"
 #include "http.h"
 #include "sandbox.h"
+#include "bwraptest.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -1088,23 +1089,18 @@ private slots:
             QVERIFY2(a != home + QStringLiteral("/.local"), qPrintable(a));
         }
 
-        // If bwrap can create user namespaces here, start a sandboxed process
-        // BEFORE api.sock is created, then start ApiServer, then verify the
-        // already-running sandboxed process cannot see api.sock or the token.
-        bool canBwrap = false;
-        if (Sandbox::available()) {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-            probe.waitForFinished(3000);
-            canBwrap = (probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0);
-        }
+        // Start a sandboxed process BEFORE api.sock is created, then start
+        // ApiServer, then verify the already-running sandboxed process cannot
+        // see api.sock or the token. Without bwrap the rest is still checked,
+        // and the test skips (or fails) at its end.
+        const QString noBwrap = bwraptest::unusable();
         const QString probeScript =
             QStringLiteral("test -e \"%1\" && echo VISIBLE || echo HIDDEN; "
                            "cat \"%2\" 2>/dev/null || echo UNREADABLE")
                 .arg(env.apiSock, tokenPath);
 
         QProcess boxed;
-        if (canBwrap) {
+        if (noBwrap.isEmpty()) {
             boxed.start(Sandbox::bwrapPath(),
                         Sandbox::buildArgs("/bin/sh", {"-c", QStringLiteral("read line; ") + probeScript}, so));
             QVERIFY(boxed.waitForStarted(3000));
@@ -1148,7 +1144,7 @@ private slots:
                                            {"Authorization", "Bearer " + token}}));
             QCOMPARE(ok.status, 200);
 
-            if (canBwrap) {
+            if (noBwrap.isEmpty()) {
                 boxed.write("go\n");
                 boxed.closeWriteChannel();
                 QVERIFY(boxed.waitForFinished(3000));
@@ -1163,13 +1159,12 @@ private slots:
                 const QString laterOut = QString::fromUtf8(later.readAllStandardOutput());
                 QVERIFY2(!laterOut.contains(QString::fromLatin1(token)), qPrintable(laterOut));
                 QCOMPARE(laterOut.trimmed(), QStringLiteral("HIDDEN\nUNREADABLE"));
-            } else {
-                qWarning("bwrap can't run here: the sandboxed reads weren't tried");
             }
         }
 
         // Clean shutdown unlinks api.sock.
         QVERIFY(!QFileInfo::exists(env.apiSock));
+        if (!noBwrap.isEmpty()) NO_BWRAP(noBwrap);  // the sandboxed reads weren't tried
     }
 
     void configRemoteDefaultsAndRoundTrip() {

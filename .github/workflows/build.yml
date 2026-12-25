@@ -47,10 +47,57 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    container: ghcr.io/archlinux/archlinux:latest
+    container:
+      image: ghcr.io/archlinux/archlinux:latest
+      # What bwrap needs to make a sandbox in here as a normal user, short of
+      # --privileged. None of it gives that user a capability: only root in the
+      # container has MAC_ADMIN, and only the sandbox check below uses it.
+      #   seccomp    Docker's filter refuses new user namespaces and pivot_root.
+      #   apparmor   Docker's profile refuses every mount.
+      #   systempaths  Docker covers parts of /proc, and the kernel then refuses
+      #              a fresh /proc in a sandbox. It also makes /proc/sys writable.
+      #   MAC_ADMIN  to turn off Ubuntu's limit on unprivileged user namespaces,
+      #              a setting of the runner's kernel. The runner is ours alone
+      #              and is thrown away after the job.
+      options: >-
+        --security-opt seccomp=unconfined
+        --security-opt apparmor=unconfined
+        --security-opt systempaths=unconfined
+        --cap-add MAC_ADMIN
     steps:
+      # bubblewrap is only an optional dependency of the package, so it isn't
+      # in the list read from the PKGBUILD below.
       - name: Install base tools
-        run: pacman -Syu --noconfirm --needed git base-devel ccache
+        run: pacman -Syu --noconfirm --needed git base-devel ccache bubblewrap
+
+      # The build and the tests run as this user: root gets past file
+      # permissions, and its bwrap needs no unprivileged user namespace.
+      - name: Create a normal user
+        run: useradd -m builder
+
+      # A sandbox with the mounts and namespaces Sandbox::buildArgs asks for
+      # (src/sandbox.cpp), so a container that can't make one fails here and not
+      # after the build.
+      - name: Check that a sandbox starts
+        run: |
+          limit=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$limit" ] && ! echo 0 > "$limit"; then
+            echo "::warning::Couldn't turn off $limit, so bwrap may not work"
+          fi
+          set -- --ro-bind /usr /usr --ro-bind /etc /etc
+          for link in /bin /sbin /lib /lib64; do
+            set -- "$@" --symlink "$(readlink "$link")" "$link"
+          done
+          set -- "$@" --dev /dev --proc /proc --tmpfs /tmp --tmpfs /home/builder \
+            --unshare-pid --unshare-ipc --die-with-parent --chdir /home/builder
+          for net in "" --unshare-net; do
+            if ! runuser -u builder -- bwrap "$@" $net -- \
+                /bin/sh -c 'test "$(id -u)" != 0 && test -r /proc/self/status && touch /tmp/x ./x'; then
+              echo "::error::bwrap can't start a sandbox in this container${net:+ with $net}: see its message above, and the container's options in build.yml"
+              exit 1
+            fi
+          done
+          echo "Sandboxes start, with and without a network"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -101,15 +148,29 @@ jobs:
       - name: Test the release script
         run: sh tests/release_test.sh
 
+      # Everything up to here ran as root, the restored caches included. Root
+      # still runs git below, which refuses a checkout another user owns.
+      - name: Give the checkout to the normal user
+        run: |
+          chown -R builder "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # runuser keeps the environment, so PATH and CCACHE_* reach the build;
+      # only what names the user changes. The build isn't root's either: git
+      # and the build id it goes into are then the same for both steps.
       - name: Build
-        run: bin/build
+        run: runuser -u builder -- env HOME=/home/builder USER=builder LOGNAME=builder bin/build
 
       - name: Test
+        env:
+          # A test that needs a real sandbox fails without one, never skips.
+          CORTLAND_REQUIRE_BWRAP: 1
         run: |
-          git config --global user.name CI
-          git config --global user.email ci@example.invalid
-          git config --global init.defaultBranch main
-          bin/test
+          as_builder() { runuser -u builder -- env HOME=/home/builder USER=builder LOGNAME=builder "$@"; }
+          as_builder git config --global user.name CI
+          as_builder git config --global user.email ci@example.invalid
+          as_builder git config --global init.defaultBranch main
+          as_builder bin/test
 
       - name: Show ccache hits
         if: always()
@@ -147,6 +208,5 @@ jobs:
         if: steps.packaging.outputs.changed == 'true' && github.event_name != 'pull_request'
         # makepkg refuses to run as root.
         run: |
-          useradd -m builder
           chown -R builder "$GITHUB_WORKSPACE"
           su builder -c "cd '$GITHUB_WORKSPACE/pkgbuild' && makepkg -f --nodeps"

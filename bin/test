@@ -13,6 +13,9 @@
 # CPUs, rounded up, and at most 4. CORTLAND_TEST_JOBS=<n> sets how many; 1 runs
 # every suite in one process, its output shown as it comes.
 #
+# Tests that start a real sandbox are skipped where bwrap can't make one.
+# CORTLAND_REQUIRE_BWRAP=1 fails them instead, as CI does.
+#
 # Every suite asked for is built before the first one runs; one that fails to
 # build stops it there. tests/bin_test.sh covers this script with stub tools.
 #
@@ -74,6 +77,8 @@ find "$ROOT/build" -name '*.o' -empty -delete
 
 # What a suite's result depends on besides its own binary.
 inputs() {
+    # A pass with the sandbox tests skipped isn't one where they had to run.
+    printf %s "${CORTLAND_REQUIRE_BWRAP:-}"
     find "$ROOT/tests/fixtures" -type f 2>/dev/null | sort | xargs cat 2>/dev/null
     if [ "$1" = daemon ]; then
         for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl \

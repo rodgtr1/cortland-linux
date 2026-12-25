@@ -9,6 +9,7 @@ INCLUDEPATH += ../src ../tools ../tools/daemon $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    bwraptest.h \
     ../src/streamscanner.h \
     ../src/agentmail.h \
     ../src/agytrust.h \

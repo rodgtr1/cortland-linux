@@ -1054,8 +1054,8 @@ private slots:
                  QStringLiteral("No write permission"));
 
         // 1. Local read-only file opens read-only with visible reason and refuses edits/saves.
-        // Root can write a file with no write bits (CI runs as root in a container),
-        // so there the file is rightly writable; only the remote half runs.
+        // Root can write a file with no write bits, so for root the
+        // file is rightly writable and only the remote half runs.
         std::unique_ptr<QQuickItem> edit(makeTextEdit());
         QVERIFY(edit != nullptr);
         if (::geteuid() != 0) {

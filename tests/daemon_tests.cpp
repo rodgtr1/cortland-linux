@@ -70,6 +70,7 @@
 #include "remoteworkspacebackend.h"
 #include "riskcenter.h"
 #include "sandbox.h"
+#include "bwraptest.h"
 #include "searchmodel.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
@@ -161,18 +162,6 @@ pid_t daemonPidAt(const QString& sock) {
     }
     ::close(fd);
     return pid;
-}
-
-// bwrap that can make the namespaces a sandboxed pane needs, or why not.
-QString bwrapUnusable() {
-    if (!Sandbox::available()) return QStringLiteral("bwrap not installed");
-    QProcess probe;
-    probe.start(Sandbox::bwrapPath(), {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
-                                       QStringLiteral("--unshare-pid"), QStringLiteral("--die-with-parent"),
-                                       QStringLiteral("--"), QStringLiteral("/bin/true")});
-    if (!probe.waitForFinished(3000) || probe.exitCode() != 0)
-        return QStringLiteral("bwrap can't create namespaces here (user namespaces blocked)");
-    return {};
 }
 
 // A fake agent's shell (bash or sh), as its hooks would report it: mail is
@@ -1980,21 +1969,14 @@ private slots:
         }
         QVERIFY2(masked, qPrintable(args.join(' ')));
 
-        // If bwrap works in this environment, verify from inside the sandbox
-        // that the daemon socket path is NOT a Unix socket (masked by /dev/null).
-        if (Sandbox::available()) {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(),
-                        {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
-                         QStringLiteral("--unshare-pid"), QStringLiteral("--"), QStringLiteral("/bin/true")});
-            if (probe.waitForFinished(3000) && probe.exitCode() == 0) {
-                QProcess p;
-                const QString check = QStringLiteral("test ! -S '%1' && test -c '%1'").arg(sock);
-                p.start(Sandbox::bwrapPath(), Sandbox::buildArgs(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), check}, opts));
-                QVERIFY(p.waitForFinished(5000));
-                QCOMPARE(p.exitCode(), 0);
-            }
-        }
+        // From inside a real sandbox: the daemon socket path is NOT a Unix
+        // socket (masked by /dev/null).
+        REQUIRE_BWRAP();
+        QProcess p;
+        const QString check = QStringLiteral("test ! -S '%1' && test -c '%1'").arg(sock);
+        p.start(Sandbox::bwrapPath(), Sandbox::buildArgs(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), check}, opts));
+        QVERIFY(p.waitForFinished(5000));
+        QCOMPARE(p.exitCode(), 0);
     }
 
     void configKeepRunningOnQuit() {
@@ -2416,12 +2398,7 @@ private slots:
     }
 
     void sandboxedBusyVsIdleDetection() {
-        if (!Sandbox::available()) QSKIP("bwrap not installed");
-        QProcess probe;
-        probe.start(Sandbox::bwrapPath(),
-                    {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
-                     QStringLiteral("--unshare-pid"), QStringLiteral("--"), QStringLiteral("/bin/true")});
-        if (!probe.waitForFinished(3000) || probe.exitCode() != 0) QSKIP("bwrap user namespaces unavailable here");
+        REQUIRE_BWRAP();
 
         QTemporaryDir dir(QStringLiteral("/tmp/cd-sbbusy-XXXXXX"));
         QVERIFY(dir.isValid());
@@ -2678,7 +2655,7 @@ private slots:
     // sandbox parent, not the old daemon, so the old daemon's exit kills
     // nothing, and output written after the takeover reaches the new daemon.
     void sandboxedSessionSurvivesTakeover() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
         if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
 
@@ -2799,7 +2776,7 @@ private slots:
     // socket is what it reaches, and pane_run from it into an unsandboxed
     // pane is refused, as before the takeover.
     void sandboxedCallerStaysRestrictedAfterTakeover() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
         if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
         const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
@@ -2995,7 +2972,7 @@ private slots:
     // dropped, as the window drops it, so it never reaches the new pane or
     // the bwrap that starts it.
     void headlessSplitIgnoresEnvFromASandbox() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
         if (python.isEmpty()) QSKIP("python3 isn't installed");
         HeadlessChecksRig rig;
@@ -3068,12 +3045,9 @@ private slots:
             QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 60")}, rig.repo,
                                {}, 80, 24, 0, 0));
         }
-        const bool canSandbox = bwrapUnusable().isEmpty();
+        const QString noBwrap = bwraptest::unusable();
         for (const bool sandboxed : {false, true}) {
-            if (sandboxed && !canSandbox) {
-                qInfo("bwrap unusable here: only the unsandboxed split is checked");
-                continue;
-            }
+            if (sandboxed && !noBwrap.isEmpty()) continue;  // skips (or fails) below
             const QString name = sandboxed ? QStringLiteral("sandboxed.env") : QStringLiteral("plain.env");
             const QString out = rig.repo + QLatin1Char('/') + name;
             const QJsonObject made = rig.ipc(
@@ -3102,7 +3076,7 @@ private slots:
         // What the launcher gets for a sandboxed pane: the pane's own
         // variables only as --setenv (after the --unsetenvs), not in the
         // environment bwrap itself starts with.
-        if (!canSandbox) return;
+        if (!noBwrap.isEmpty()) NO_BWRAP(noBwrap);
         panelaunch::Request req;
         req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         req.startDirectory = rig.repo;
@@ -3234,7 +3208,7 @@ private slots:
     // processes that ignore SIGHUP or left the session with setsid. Nothing
     // in its pid namespace is left running.
     void sandboxedSessionDiesWithKilledDaemon() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
         if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
         if (QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()) QSKIP("setsid not installed");
@@ -14660,7 +14634,7 @@ private slots:
     // verify.toml that came from a remote isn't run until it's allowed, and
     // an agent's pane can't ask.
     void queueMergeCheckKeepsTheTrustControls() {
-        if (!Sandbox::available()) QSKIP("bubblewrap isn't installed");
+        REQUIRE_BWRAP();
         MergeRig m;
         wire(m.rig);
         const QByteArray repo = QFileInfo(m.rig.repo).canonicalFilePath().toUtf8();
@@ -21966,7 +21940,7 @@ private slots:
     // was upgraded and builds the sandbox's arguments again. The run the
     // upgrade stopped starts again in the new one.
     void queueWorkerInATabStaysInTheSandbox() {
-        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap isn't installed");
+        REQUIRE_BWRAP();
         HeadlessChecksRig rig;
         wire(rig);
         rig.write(QStringLiteral("secret"), "host\n");
@@ -21978,9 +21952,9 @@ private slots:
         QVERIFY(rig.spawn({{QStringLiteral("sandbox"), true},
                            {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/cat")}}}));
         QTest::qWait(500);
-        if (rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
-                .value(QStringLiteral("panes")).toArray().size() < 2)
-            QSKIP("bubblewrap can't run here");
+        // Still there: its sandbox started.
+        QCOMPARE_GE(rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
+                        .value(QStringLiteral("panes")).toArray().size(), 2);
         makeTaskWorker(rig, QStringLiteral("qsand"));
         {
             DaemonPty tab;
@@ -23997,7 +23971,7 @@ exec sleep 120
     // takeover: what's outside its workspace can't be read or written. When
     // the sandbox can't be had, nothing runs.
     void proofOfASandboxedAgentRunsAgainInItsSandbox() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
         HeadlessChecksRig rig;
         wire(rig);
@@ -24563,7 +24537,7 @@ exec sleep 120
 
     // A sandboxed worker's checks see what it sees, not the host.
     void headlessChecksStayInTheSandbox() {
-        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap isn't installed");
+        REQUIRE_BWRAP();
         HeadlessChecksRig rig;
         wire(rig);
         rig.write(QStringLiteral("secret"), "host\n");
@@ -24574,9 +24548,9 @@ exec sleep 120
         QVERIFY(rig.spawn({{QStringLiteral("sandbox"), true},
                            {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/cat")}}}));
         QTest::qWait(500);
-        if (rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
-                .value(QStringLiteral("panes")).toArray().size() < 2)
-            QSKIP("bubblewrap can't run here");
+        // Still there: its sandbox started.
+        QCOMPARE_GE(rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
+                        .value(QStringLiteral("panes")).toArray().size(), 2);
         QVERIFY(rig.turn("x\n"));
         QVERIFY(rig.waitState("passed", 1));
         QVERIFY(QFileInfo::exists(rig.repo + QStringLiteral("/ran.txt")));
@@ -25515,37 +25489,32 @@ while True:
         }
         QVERIFY(maskedDaemonSock);
 
-        // If bwrap works on this machine, also verify end-to-end that a remote
-        // sandboxed pane spawned through RemoteTransport cannot see/connect to
-        // remoteSock and has CORTLAND_DAEMON_SOCKET unset.
-        const QString bwrap = Sandbox::bwrapPath();
-        if (!bwrap.isEmpty()) {
-            QProcess probe;
-            probe.start(bwrap, {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
-                                QStringLiteral("--"), QStringLiteral("/bin/true")});
-            if (probe.waitForFinished(2000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
-                DaemonPty sbxPty;
-                sbxPty.setServerPrepare(true);
-                sbxPty.setServerSpawnOptions({{QStringLiteral("sandbox"), true},
-                                              {QStringLiteral("sandboxAllowNetwork"), false}});
-                QByteArray out;
-                connect(&sbxPty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
-                const QString checkCmd = QStringLiteral(
-                    "echo ENV=$CORTLAND_DAEMON_SOCKET; "
-                    "if [ -S '%1' ]; then echo SOCK=VISIBLE; else echo SOCK=BLOCKED; fi")
-                                             .arg(remoteSock);
-                QVERIFY2(sbxPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), checkCmd}, workspace, {}, 80,
-                                      24, 0, 0),
-                         qPrintable(sbxPty.lastError()));
-                QTRY_VERIFY_WITH_TIMEOUT(out.contains("SOCK="), 5000);
-                QVERIFY2(out.contains("ENV=\r\n") || out.contains("ENV=\n"), qPrintable(QString::fromUtf8(out)));
-                QVERIFY2(out.contains("SOCK=BLOCKED"), qPrintable(QString::fromUtf8(out)));
-                sbxPty.closeSession();
-            }
+        // End-to-end: a remote sandboxed pane spawned through RemoteTransport
+        // cannot see/connect to remoteSock and has CORTLAND_DAEMON_SOCKET unset.
+        const QString noBwrap = bwraptest::unusable();
+        if (noBwrap.isEmpty()) {
+            DaemonPty sbxPty;
+            sbxPty.setServerPrepare(true);
+            sbxPty.setServerSpawnOptions({{QStringLiteral("sandbox"), true},
+                                          {QStringLiteral("sandboxAllowNetwork"), false}});
+            QByteArray out;
+            connect(&sbxPty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+            const QString checkCmd = QStringLiteral(
+                "echo ENV=$CORTLAND_DAEMON_SOCKET; "
+                "if [ -S '%1' ]; then echo SOCK=VISIBLE; else echo SOCK=BLOCKED; fi")
+                                         .arg(remoteSock);
+            QVERIFY2(sbxPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), checkCmd}, workspace, {}, 80,
+                                  24, 0, 0),
+                     qPrintable(sbxPty.lastError()));
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("SOCK="), 5000);
+            QVERIFY2(out.contains("ENV=\r\n") || out.contains("ENV=\n"), qPrintable(QString::fromUtf8(out)));
+            QVERIFY2(out.contains("SOCK=BLOCKED"), qPrintable(QString::fromUtf8(out)));
+            sbxPty.closeSession();
         }
 
         DaemonPty::setRemoteTransport(nullptr);
         transport.stop();
+        if (!noBwrap.isEmpty()) NO_BWRAP(noBwrap);
     }
 
     static QString findBuiltCortlandGuiBin() {
@@ -27364,8 +27333,8 @@ private slots:
         });
 
         // 1. Remote read_file / stat report writable accurately via access(W_OK).
-        // Root can write a file with no write bits (CI runs as root in a
-        // container), so there the read-only file is rightly writable.
+        // Root can write a file with no write bits, so for root the read-only
+        // file is rightly writable.
         const bool asRoot = ::geteuid() == 0;
         const workspace::StatResult roStat = backend.stat(fakeHome, roFile);
         QVERIFY2(roStat.ok, qPrintable(roStat.error));

@@ -67,6 +67,7 @@
 #include "serverbanner.h"
 #include "remotetransport.h"
 #include "sandbox.h"
+#include "bwraptest.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
 #include "droppaths.h"
@@ -9354,9 +9355,7 @@ private slots:
     // A real sandboxed pane writes in its folder under the name it was told.
     void sandboxedPaneWritesItsProofFolder() {
         Sandbox::setBwrapPathOverride({});
-        QProcess probe;
-        probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-        if (!probe.waitForFinished(10000) || probe.exitCode() != 0) QSKIP("bwrap can't create namespaces here");
+        REQUIRE_BWRAP();
         QTemporaryDir dir;
         const QString base = QFileInfo(dir.path()).canonicalFilePath();
         const QByteArray home = qgetenv("HOME"), runtime = qgetenv("XDG_RUNTIME_DIR");
@@ -12119,14 +12118,7 @@ private slots:
 
     void sandboxLiveConfinesFiles() {
         Sandbox::setBwrapPathOverride({});
-        if (!Sandbox::available()) QSKIP("bwrap not installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-            probe.waitForFinished(10000);
-            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
-                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
-        }
+        REQUIRE_BWRAP();
         QTemporaryDir dir;
         const QString base = QFileInfo(dir.path()).canonicalFilePath();
         const QString home = base + "/home";
@@ -12214,14 +12206,7 @@ private slots:
     // what the sandbox writes there is gone with it.
     void sandboxLiveShellSnapshotsArePrivate() {
         Sandbox::setBwrapPathOverride({});
-        if (!Sandbox::available()) QSKIP("bwrap not installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-            probe.waitForFinished(10000);
-            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
-                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
-        }
+        REQUIRE_BWRAP();
         QTemporaryDir dir;
         const QString base = QFileInfo(dir.path()).canonicalFilePath();
         const QString home = base + "/home";
@@ -12290,15 +12275,8 @@ private slots:
     // can't be added to, even where they didn't exist.
     void sandboxLiveGitStillWorks() {
         Sandbox::setBwrapPathOverride({});
-        if (!Sandbox::available()) QSKIP("bwrap not installed");
+        REQUIRE_BWRAP();
         if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-            probe.waitForFinished(10000);
-            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
-                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
-        }
         QTemporaryDir dir;
         const QString base = QFileInfo(dir.path()).canonicalFilePath();
         const QString home = base + "/home";

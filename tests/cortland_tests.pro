@@ -15,6 +15,7 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 LIBS += $$PWD/../third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
+    bwraptest.h \
     nestedfixstack.h \
     ../src/singleinstance.h \
     ../src/agenthooks.h \

@@ -9,6 +9,7 @@ TEMPLATE = app
 INCLUDEPATH += ../tools/api ../src
 
 HEADERS += \
+    bwraptest.h \
     ../tools/api/http.h \
     ../tools/api/checks.h \
     ../tools/api/apiserver.h \
