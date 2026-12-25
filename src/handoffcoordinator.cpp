@@ -37,20 +37,21 @@ void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
                              "where the pane is."));
 
     const QDateTime now = QDateTime::currentDateTime();
-    auto* r = new Running{paneId,
-                          handoff::path(cwd, now),
-                          cwd,
-                          handoff::agentFor(m_automation->telemetry(paneId).value("model").toString(),
-                                            view->foregroundProcess(), m_automation->reportedAgent(paneId)),
-                          tabTitle,
-                          handoff::WaitMachine(now),
-                          new QTimer(this)};
+    const QString path = handoff::path(cwd, now);
+    const QString agent = handoff::agentFor(m_automation->telemetry(paneId).value("model").toString(),
+                                            view->foregroundProcess(), m_automation->reportedAgent(paneId));
+    // Sent as a paste, with Enter on its own after it: Codex can take a fast
+    // burst of plain bytes for a paste and turn an Enter that follows into a
+    // newline. False means nothing was sent, so there is nothing to wait for.
+    if (!m_automation->sendToAgent(paneId, handoff::prompt(path, m_prompt)))
+        return emit alert(tr("No agent is running in this pane"),
+                          tr("Continue in Fresh Session hands an agent's work to a new session. Start Claude Code, "
+                             "Codex, agy, or Pi in the pane first."));
+    auto* r = new Running{paneId, path, cwd, agent, tabTitle, handoff::WaitMachine(now), new QTimer(this)};
     m_running.insert(paneId, r);
-
-    // Agent CLIs treat a burst of input as a paste and would swallow an Enter
-    // inside it, so Enter goes separately.
-    view->sendText(handoff::prompt(r->path, m_prompt));
-    QTimer::singleShot(150, view, [view] { view->sendText("\r"); });
+    // With no hooks, the paste counts as input and has already made the pane
+    // working, before anything here listens: take the state as it is now.
+    r->machine.onState(view->agentState(), now);
 
     connect(view, &TerminalView::agentStateChanged, r->timer, [this, paneId, view] {
         if (auto* run = m_running.value(paneId))
