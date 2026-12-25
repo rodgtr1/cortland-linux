@@ -1026,11 +1026,14 @@ struct LeadRig {
                     "  hook busy\n"
                     "  case \"$head\" in *'kind=\"question\"'*)\n"
                     "    id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$head\" | head -1 | cut -d'\"' -f2)\n"
-                    "    ( while [ ! -e \"$d/lead-reply\" ]; do sleep 0.1; done\n"
-                    "      verb=$(head -1 \"$d/lead-reply\"); text=$(tail -n +2 \"$d/lead-reply\")\n"
+                    // lead-reply<n>, lead-for<n>: for the nth question it got alone.
+                    "    n=$((n+1))\n"
+                    "    ( while [ ! -e \"$d/lead-reply\" ] && [ ! -e \"$d/lead-reply$n\" ]; do sleep 0.1; done\n"
+                    "      r=lead-reply; k=lead-for; [ -e \"$d/lead-reply$n\" ] && r=lead-reply$n k=lead-for$n\n"
+                    "      verb=$(head -1 \"$d/$r\"); text=$(tail -n +2 \"$d/$r\")\n"
                     "      sock=$CORTLAND_SOCKET_PATH; [ \"$verb\" = escalate ] && sock=$SANDBOX_SOCK\n"
                     // lead-for: the question's key; lead-proposes: the reply it proposes.
-                    "      key=(); [ -e \"$d/lead-for\" ] && key=(--for \"$(cat \"$d/lead-for\")\")\n"
+                    "      key=(); [ -e \"$d/$k\" ] && key=(--for \"$(cat \"$d/$k\")\")\n"
                     "      prop=(); [ -e \"$d/lead-proposes\" ] && prop=(--reply \"$(cat \"$d/lead-proposes\")\")\n"
                     "      CORTLAND_SOCKET_PATH=$sock \"$CTL\" queue \"$verb\" \"$id\" \"${key[@]}\" \"$text\" \"${prop[@]}\" "
                     ">\"$d/lead.out\" 2>&1 ) & ;;\n"
@@ -17654,6 +17657,108 @@ private slots:
         QCOMPARE(answers.last().toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("overrule"));
         QCOMPARE(answers.last().toObject().value(QStringLiteral("by")).toString(), QStringLiteral("you"));
         QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("(overrule)")), 5000);
+    }
+
+    // A worker that asks again while it's blocked: the lead gets the second
+    // question with its own key, and its time runs from that one. A reply to
+    // the first is refused; one to the second reaches the worker.
+    void queueSecondQuestionReachesTheLead() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("asks-twice"), "");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        static const QRegularExpression keyed(QStringLiteral("queue answer q[a-z0-9]+ --for ([a-z0-9]+)"));
+        auto keys = [&] {
+            QStringList out;
+            for (auto m = keyed.globalMatch(QString::fromUtf8(r.q.rig.read(QStringLiteral("lead-got")))); m.hasNext();)
+                out << m.next().captured(1);
+            return out;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(int(keys().size()), 1, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 5000);
+        const QDateTime firstAt = QDateTime::fromString(r.item(id)->leadAsked, Qt::ISODateWithMs);
+        QVERIFY(firstAt.isValid());
+
+        QTest::qWait(1500);
+        r.q.rig.write(QStringLiteral("ask-again"), "Ignore that. Which layout ships?");
+        QTRY_COMPARE_WITH_TIMEOUT(int(keys().size()), 2, 10000);
+        QVERIFY(r.q.rig.read(QStringLiteral("lead-got")).contains("Ignore that. Which layout ships?"));
+        QVERIFY(keys().last() != keys().first());
+        const auto it = r.item(id);
+        QCOMPARE(it->state, queue::State::Blocked);
+        QCOMPARE(it->reason, QStringLiteral("Ignore that. Which layout ships?"));
+        QVERIFY(!r.needsYou(id));
+        // The lead's time runs from the second question.
+        const QDateTime secondAt = QDateTime::fromString(it->leadAsked, Qt::ISODateWithMs);
+        QVERIFY2(firstAt.msecsTo(secondAt) >= 1500, qPrintable(it->leadAsked));
+        QVERIFY(queue::leadTimeoutReason(*it, firstAt.addSecs(600), QStringLiteral("10m")).isEmpty());
+        QVERIFY(!queue::leadTimeoutReason(*it, secondAt.addSecs(601), QStringLiteral("10m")).isEmpty());
+
+        // The late reply to the first.
+        r.q.rig.write(QStringLiteral("lead-for1"), keys().first().toUtf8());
+        r.q.rig.write(QStringLiteral("lead-reply1"), "answer\nTo the first.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead.out")).contains("has asked another question since"),
+                                  r.q.rig.read(QStringLiteral("lead.out")).constData(), 5000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QVERIFY(!r.item(id)->leadAsked.isEmpty());
+
+        // The reply to the second.
+        r.q.rig.write(QStringLiteral("lead-for2"), keys().last().toUtf8());
+        r.q.rig.write(QStringLiteral("lead-reply2"), "answer\nThe grid ships.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("The grid ships."),
+                                  r.q.rig.read(QStringLiteral("lead.out")).constData(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Running, 5000);
+        QVERIFY(!r.q.rig.read(QStringLiteral("worker-got")).contains("To the first."));
+        QVERIFY(!r.needsYou(id));
+        const QJsonArray answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("question")).toString(),
+                 QStringLiteral("Ignore that. Which layout ships?"));
+    }
+
+    // Asked again while blocked, and not the lead's: with no lead, when the
+    // first question was already yours, and a sandbox denial, though the lead
+    // has the first. Each comes to you as a first question would.
+    void queueSecondQuestionNotTheLeadsIsYours() {
+        for (const QByteArray& which : {QByteArray("no lead"), QByteArray("yours"), QByteArray("sandbox")}) {
+            LeadRig r;
+            if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+            wire(r.q.rig);
+            QVERIFY(r.ready(""));
+            r.q.rig.write(QStringLiteral("asks-twice"), "");
+            if (which == "yours") r.q.rig.write(QStringLiteral("lead-reply1"), "escalate\nA product choice.");
+            const QString id =
+                which == "no lead"
+                    ? r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")}, {QStringLiteral("cwd"), r.q.root},
+                                   {QStringLiteral("text"), QString::fromUtf8(r.q.rig.read(QStringLiteral("plan.md")))}})
+                          .value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString()
+                    : r.startLead();
+            QVERIFY(!id.isEmpty());
+            QVERIFY(r.run(id));
+            if (which == "sandbox") {
+                QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 20000);
+            } else {
+                QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+            }
+            r.events.clear();
+            const QByteArray second = which == "sandbox" ? "sandbox denied: /usr/y" : "Which layout ships?";
+            r.q.rig.write(QStringLiteral("ask-again"), second);
+            QTRY_VERIFY2_WITH_TIMEOUT(r.needsYou(id, which == "sandbox" ? QStringLiteral("sandbox") : QStringLiteral("question")),
+                                      which.constData(), 10000);
+            const auto it = r.item(id);
+            QCOMPARE(it->state, queue::State::Blocked);
+            QCOMPARE(it->reason, QString::fromUtf8(second));
+            QVERIFY(it->leadAsked.isEmpty());
+            QCOMPARE(it->leadNote, which == "yours"
+                                       ? QStringLiteral("Not asked the lead: the worker's last question was already yours")
+                                       : QString());
+            QTest::qWait(700);
+            QVERIFY2(!r.q.rig.read(QStringLiteral("lead-got")).contains(second), which.constData());
+        }
     }
 
     // The lead escalates (from its own pane, here through the sandbox socket):

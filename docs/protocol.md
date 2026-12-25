@@ -3244,4 +3244,7 @@ answered") or after `[queue] lead_timeout` (a duration, default `10m`; "The
 lead didn't answer within 10m"), logged as `fallback` in the answers. An
 answer to the worker by any path (the person's `pane_message`, the lead's
 `queue_answer`) clears `lead_asked` and `lead_note`, as do a new question and
-a retry.
+a retry. A new question while the item is still blocked on one replaces it
+(`reason`) and is routed the same way, with a new `lead_asked` and key; if the
+one it replaces was the person's, so is the new one (`lead_note` "Not asked the
+lead: the worker's last question was already yours").

@@ -1855,6 +1855,10 @@ questions; the reviewer checks the work.
   "Cortland couldn't confirm the question to the lead was sent: …"). Prompts in
   the worker's pane, sandbox denials ("sandbox denied: …" questions too),
   usage limits and API errors are always yours.
+- **Asked again before an answer:** the worker's new question replaces the one
+  it waits on. If the lead has that one, it gets the new one too, with its own
+  key, and `lead_timeout` starts over. If that one had come to you, so does the
+  new one ("Not asked the lead: the worker's last question was already yours").
 - **Its reply,** from the lead's own pane only (the item's recorded lead; its
   sandbox socket too), never the worker's or another pane's:
   - `cortland-ctl queue answer <id> "<answer>"`: what the plan settles. It
