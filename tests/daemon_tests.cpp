@@ -70,6 +70,7 @@
 #include "remoteworkspacebackend.h"
 #include "riskcenter.h"
 #include "sandbox.h"
+#include "sandboxsessions.h"
 #include "bwraptest.h"
 #include "searchmodel.h"
 #include "sessionstore.h"
@@ -1977,6 +1978,64 @@ private slots:
         p.start(Sandbox::bwrapPath(), Sandbox::buildArgs(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), check}, opts));
         QVERIFY(p.waitForFinished(5000));
         QCOMPARE(p.exitCode(), 0);
+    }
+
+    // What an agent writes in a sandboxed pane, in a folder without
+    // conversations when the pane started, is put where Claude Code and Session
+    // Recall look for it: once the agent says where its log is, and when the
+    // pane ends.
+    void sandboxedPaneKeepsLaterConversations() {
+        REQUIRE_BWRAP();
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-sbses-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + QStringLiteral("/home");
+        const QString ws = home + QStringLiteral("/ws");
+        QVERIFY(QDir().mkpath(ws + QStringLiteral("/sub")) && QDir().mkpath(home + QStringLiteral("/.claude")));
+        const QByteArray oldHome = qgetenv("HOME");
+        const auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString sock = dir.filePath(QStringLiteral("d.sock")), ctrl = dir.filePath(QStringLiteral("c.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions, ctrl,
+                          dir.filePath(QStringLiteral("config.toml")));
+        DaemonPty::setSocketPathOverride(sock);
+        QVERIFY(server.listen());
+
+        const QString projects = home + QStringLiteral("/.claude/projects/");
+        const QString first = projects + sandboxsessions::claudeFolderName(ws + QStringLiteral("/sub")) + QStringLiteral("/one.jsonl");
+        const QString last = projects + sandboxsessions::claudeFolderName(ws + QStringLiteral("/made")) + QStringLiteral("/two.jsonl");
+        const QString write = QStringLiteral("mkdir -p \"$(dirname %1)\"; echo '{\"cwd\":\"%2\"}' > %1; ");
+        panelaunch::Request req;
+        req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        req.baseEnv = {QStringLiteral("PATH=/usr/bin:/bin"), QStringLiteral("SHELL=/bin/sh"), QStringLiteral("HOME=") + home};
+        req.startDirectory = ws;
+        req.sandboxed = true;
+        req.command = write.arg(first, ws + QStringLiteral("/sub")) + QStringLiteral("echo READY; read go; ") +
+                      write.arg(last, ws + QStringLiteral("/made"));
+        const panelaunch::Result launch = panelaunch::prepare(panelaunch::buildSpec({}, req));
+        QVERIFY2(launch.ok, qPrintable(launch.error));
+        const auto tidy = qScopeGuard([&] { QDir(launch.proofDir).removeRecursively(); });
+
+        DaemonPty pty;
+        QByteArray out;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out += d; });
+        pty.setSpawnMetadata({{QStringLiteral("paneId"), req.paneId}, {QStringLiteral("sandbox"), true},
+                              {QStringLiteral("sandboxRoot"), launch.sandboxRoot}});
+        QVERIFY2(pty.start(launch.program, launch.args, launch.workingDirectory, launch.env, 80, 24, 0, 0), qPrintable(pty.lastError()));
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("READY"), out.constData(), 10000);
+        QVERIFY(!QFileInfo::exists(first));
+
+        QLocalSocket hook;
+        hook.connectToServer(ctrl);
+        QVERIFY(hook.waitForConnected(3000));
+        hook.write(QJsonDocument(QJsonObject{{QStringLiteral("action"), QStringLiteral("reset_telemetry")},
+                                             {QStringLiteral("pane_id"), req.paneId},
+                                             {QStringLiteral("agent"), QStringLiteral("claude")},
+                                             {QStringLiteral("log_path"), first}}).toJson(QJsonDocument::Compact) + '\n');
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(first), 5000);
+
+        pty.write("\n");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(last), 10000);
+        pty.closeSession();
     }
 
     void configKeepRunningOnQuit() {

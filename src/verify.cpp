@@ -953,6 +953,31 @@ QStringList withoutVanishedProofDir(QStringList args) {
     return args;
 }
 
+// Agents' conversations (sandboxsessions.h). A pane's own folder for them is
+// deleted some time after it: an empty one does for a check. A folder of the
+// workspace's that the agent tidied away since has nothing to show.
+QStringList withoutVanishedSessions(const QStringList& args) {
+    QStringList out;
+    for (qsizetype i = 0; i < args.size(); ++i) {
+        if (args[i] != QLatin1String("--bind") || i + 2 >= args.size() || QFileInfo::exists(args[i + 1])) {
+            out << args[i];
+            continue;
+        }
+        const QString &from = args[i + 1], &to = args[i + 2];
+        const bool inStore = to.contains(QLatin1String("/.claude/projects/")) ||
+                             to.contains(QLatin1String("/.pi/agent/sessions/"));
+        if (from.contains(QLatin1String("/sandbox-sessions/"))) {
+            if (from.endsWith(QLatin1String("/history.jsonl")))
+                out << QStringLiteral("--ro-bind") << QStringLiteral("/dev/null") << to;
+            else out << QStringLiteral("--tmpfs") << to;
+        } else if (from != to || !inStore) {
+            out << args[i] << from << to;
+        }
+        i += 2;
+    }
+    return out;
+}
+
 // The pane's own variables (--setenv NAME VALUE, from its request's env)
 // taken out: the checks don't get them, as they don't in a sandbox built
 // again after a takeover, and no value is left to be read as a flag.
@@ -999,7 +1024,8 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
         return fail(QStringLiteral("this repository isn't its sandbox's workspace"));
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
-    QStringList out = withoutVanishedProtects(withoutVanishedProofDir(withoutPaneEnv(paneArgs.mid(0, end))));
+    QStringList out = withoutVanishedProtects(
+        withoutVanishedSessions(withoutVanishedProofDir(withoutPaneEnv(paneArgs.mid(0, end)))));
     bool chdir = false;
     for (qsizetype i = 0; i + 1 < out.size(); ++i) {
         if (out[i] == QLatin1String("--chdir")) {

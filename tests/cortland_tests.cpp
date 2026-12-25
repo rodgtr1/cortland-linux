@@ -67,6 +67,7 @@
 #include "serverbanner.h"
 #include "remotetransport.h"
 #include "sandbox.h"
+#include "sandboxsessions.h"
 #include "bwraptest.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
@@ -12607,6 +12608,220 @@ private slots:
                  QStringList{home + "/proj/.bare"});
     }
 
+    // How each agent names a directory's folder, checked against Claude Code
+    // 2.1.358 and Pi 1.11.0.
+    void sandboxSessionFolderNames() {
+        using namespace sandboxsessions;
+        QCOMPARE(claudeFolderName("/w/app/a_b.c d/ünï"), "-w-app-a-b-c-d--n-");
+        QCOMPARE(claudeFolderName("/home/u/code.worktrees/x"), "-home-u-code-worktrees-x");
+        QCOMPARE(claudeFolderName("/" + QString(199, 'x')).size(), 200);
+        const QString path = "/tmp/claude-1000/s/150807591022/scratchpad/lab/home/w/" + QString(120, 'x') + '/' + QString(120, 'y');
+        const QString cut = claudeFolderName(path);
+        QCOMPARE(cut.size(), 200 + 7);
+        QVERIFY(cut.endsWith("yyy-uigkhi"));
+        QCOMPARE(piFolderName("/w/app/a_b.c d/ünï"), "--w-app-a_b.c d-ünï--");
+        QCOMPARE(piFolderName("/w/x:y"), "--w-x-y--");
+    }
+
+    // Live: a pane sees its workspace's Claude Code and Pi conversations and
+    // no other project's, and what's written there is on the host.
+    void sandboxLiveShowsOnlyThisProjectsConversations() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString claude = home + "/.claude/projects", pi = home + "/.pi/agent/sessions";
+        const QString app = home + "/w/app", wt = home + "/w/tree";
+        for (const QString& d : {app + "/src", app + "/new", app + "/old", app + "-old", app + ".x", app + "/x", home + "/w/other"})
+            QVERIFY(QDir().mkpath(d));
+        auto git = [&](const QStringList& a) {
+            QProcess p;
+            p.setWorkingDirectory(app);
+            p.start("git", QStringList{"-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"} + a);
+            return p.waitForFinished() && p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        QVERIFY(git({"commit", "-q", "--allow-empty", "-m", "init"}));
+        QVERIFY(git({"worktree", "add", "-q", "-b", "tree", wt}));
+
+        auto line = [](const QString& cwd, const QString& text) {
+            return QJsonDocument(QJsonObject{{"cwd", cwd}, {"text", text}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        using sandboxsessions::claudeFolderName;
+        using sandboxsessions::piFolderName;
+        auto claudeFile = [&](const QString& cwd, const QString& id) { return claude + '/' + claudeFolderName(cwd) + '/' + id + ".jsonl"; };
+        auto piFile = [&](const QString& cwd, const QString& id) { return pi + '/' + piFolderName(cwd) + '/' + id + ".jsonl"; };
+        auto save = [&](const QString& path, const QByteArray& data) {
+            QDir().mkpath(QFileInfo(path).path());
+            write(path, data);
+        };
+        const QList<std::pair<QString, QString>> all = {{app, "MINE-ROOT"}, {app + "/src", "MINE-SRC"}, {wt, "TREE"},
+                                                        {home + "/w/other", "SECRET-OTHER"},
+                                                        {app + "-old", "SECRET-SIMILAR"},
+                                                        {home + "/w/app_b", "SECRET-GONE"}};  // no longer on disk
+        for (const auto& [cwd, text] : all) {
+            save(claudeFile(cwd, text), line(cwd, text));
+            save(piFile(cwd, text), line(cwd, text));
+        }
+        // app.x has the name of app/x: one folder holding both.
+        QCOMPARE(claudeFolderName(app + ".x"), claudeFolderName(app + "/x"));
+        save(claudeFile(app + ".x", "dot"), line(app + ".x", "SECRET-DOT"));
+        // A path with the very name of the workspace's shares its folder.
+        const QString twin = home + "/w-app";
+        QCOMPARE(claudeFolderName(twin), claudeFolderName(app));
+        save(claudeFile(twin, "twin"), line(twin, "SECRET-TWIN"));
+        save(claude + '/' + claudeFolderName(twin) + "/twin/tool-results/1.txt", "SECRET-TWIN");
+        save(claude + '/' + claudeFolderName(app) + "/memory/MEMORY.md", "MEMORY-MAIN");
+        // Everything else Claude Code keeps for all projects together.
+        save(home + "/.claude/history.jsonl",
+             "{\"display\":\"SECRET-PROMPT\",\"project\":\"" + (home + "/w/other").toUtf8() + "\"}\n{\"display\":\"MY-PROMPT\",\"project\":\"" +
+                 app.toUtf8() + "\"}\n{\"display\":\"SECRET-PROMPT\",\"project\":\"" + (app + "-old").toUtf8() + "\"}\n");
+        for (const char* d : {"file-history/s", "paste-cache", "image-cache", "plans", "tasks/s", "todos", "teams", "sessions",
+                              "ide", "debug", "telemetry", "usage-data"})
+            save(home + "/.claude/" + d + "/f", "SECRET-STATE");
+
+        panelaunch::Result pane;
+        QString text;
+        panelaunch::ConfigFields cfg;
+        QStringList dirs;
+        auto tidyPanes = qScopeGuard([&] {
+            for (const QString& d : dirs)
+                if (!d.isEmpty()) QDir(d).removeRecursively();
+        });
+        auto exec = [&](const QString& program, const QStringList& args) {
+            QProcess p;
+            QProcessEnvironment env;
+            for (const QString& e : pane.mergedEnv) env.insert(e.section('=', 0, 0), e.section('=', 1));
+            p.setProcessEnvironment(env);
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(program, args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto run = [&](const QString& directory, const QString& script) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.command = script;
+            pane = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+            dirs << pane.proofDir;
+            const int code = pane.ok ? exec(pane.program, pane.args) : -2;
+            // What cortlandd does when the pane ends.
+            sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), req.paneId, true);
+            return code;
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        const QString everything = "ls -RA ~/.claude ~/.pi; grep -rh . ~/.claude ~/.pi 2>/dev/null; true";
+
+        for (const QString& start : {app, app + "/src"}) {
+            QCOMPARE(run(start, everything), 0);
+            for (const char* mine : {"MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT"})
+                QVERIFY2(text.contains(mine), qPrintable(mine + (" missing: " + text)));
+            QVERIFY2(!text.contains("SECRET"), qPrintable(text));
+            QVERIFY2(!text.contains("other") && !text.contains("TREE"), qPrintable(text));
+        }
+        // By name, the other projects' aren't there.
+        for (const QString& f : {claudeFile(home + "/w/other", "SECRET-OTHER"), claudeFile(app + "-old", "SECRET-SIMILAR"),
+                                 claudeFile(app + ".x", "dot"), claudeFile(twin, "twin"), piFile(home + "/w/other", "SECRET-OTHER")})
+            QVERIFY2(run(app, "cat " + f) != 0 && !text.contains("\"text\""), qPrintable(f + text));
+        // An append is in the real file at once, as is a new conversation.
+        QCOMPARE(run(app, "echo APPENDED >> " + claudeFile(app, "MINE-ROOT") + " && echo APPENDED >> " + piFile(app, "MINE-ROOT") +
+                              " && echo NEW > " + claudeFile(app + "/src", "new")), 0);
+        QVERIFY(content(claudeFile(app, "MINE-ROOT")).endsWith("APPENDED\n"));
+        QVERIFY(content(piFile(app, "MINE-ROOT")).endsWith("APPENDED\n"));
+        QCOMPARE(content(claudeFile(app + "/src", "new")), "NEW\n");
+
+        // A worktree: its own, and of the main checkout only Claude's memory.
+        QCOMPARE(run(wt, everything + "; echo KEPT >> " + claude + '/' + claudeFolderName(app) + "/memory/MEMORY.md"), 0);
+        QVERIFY2(text.contains("TREE") && text.contains("MEMORY-MAIN"), qPrintable(text));
+        QVERIFY2(!text.contains("MINE-") && !text.contains("SECRET") && !text.contains("MY-PROMPT"), qPrintable(text));
+        QVERIFY(content(claude + '/' + claudeFolderName(app) + "/memory/MEMORY.md").contains("KEPT"));
+
+        // An agent started in a folder without conversations yet, after the
+        // pane was: its transcript is on the host too, in that folder's own
+        // place, and only then can the next pane see it.
+        QVERIFY(!QFileInfo::exists(claude + '/' + claudeFolderName(app + "/new")));
+        auto begin = [&](const QString& file, const QString& cwd) {
+            return "mkdir -p " + QFileInfo(file).path() + " && echo '" + line(cwd, "LATER").trimmed() + "' > " + file;
+        };
+        QCOMPARE(run(app, begin(claudeFile(app + "/new", "later"), app + "/new") + " && " + begin(piFile(app + "/new", "later"), app + "/new")), 0);
+        QVERIFY(content(claudeFile(app + "/new", "later")).contains("LATER"));
+        QVERIFY(content(piFile(app + "/new", "later")).contains("LATER"));
+        QCOMPARE(run(app, "cat " + claudeFile(app + "/new", "later")), 0);
+        // Where that place could be another project's, the root's folder takes it.
+        QCOMPARE(run(app, begin(claudeFile(app + "/old", "mixed"), app + "/old")), 0);
+        QVERIFY(!QFileInfo::exists(claudeFile(app + "-old", "mixed")));
+        QVERIFY(content(claudeFile(app, "mixed")).contains("LATER"));
+        // So does it for one started in such a folder, or claiming another's.
+        QCOMPARE(run(app + "/old", everything + "; " + begin(claudeFile(home + "/w/other", "planted"), home + "/w/other")), 0);
+        QVERIFY2(!text.contains("SECRET"), qPrintable(text));
+        QVERIFY(!QFileInfo::exists(claudeFile(home + "/w/other", "planted")));
+        QVERIFY(QFileInfo::exists(claudeFile(app, "planted")));
+
+        // Published while the pane runs, a transcript goes on growing on the
+        // host; a link the sandbox made isn't followed.
+        const QString base = panelaunch::sandboxSessionsBase();
+        const QString own = sandboxsessions::preparePane(base, "live", {home, app, app, {}});
+        QVERIFY(!own.isEmpty());
+        const QString there = own + "/claude/" + claudeFolderName(app + "/x/deep");
+        save(there + "/grow.jsonl", line(app + "/x/deep", "ONE"));
+        save(home + "/private/key", "PRIVATE");
+        QVERIFY(QFile::link(home + "/private", there + "/dir"));
+        QVERIFY(QFile::link(home + "/private/key", there + "/key.jsonl"));
+        sandboxsessions::publish(own, false);
+        QFile grow(there + "/grow.jsonl");
+        QVERIFY(grow.open(QIODevice::Append));
+        grow.write("TWO\n");
+        grow.close();
+        // app.x is beside it, so app/x/deep's name isn't surely the workspace's.
+        QVERIFY(content(claudeFile(app, "grow")).endsWith("TWO\n"));
+        for (const char* f : {"/dir", "/key.jsonl"})
+            QVERIFY(!QFileInfo(claude + '/' + claudeFolderName(app) + f).exists());
+        // Never over another file of the same name; the pane's stays then.
+        save(there + "/twin.jsonl", line(app + "/x/deep", "CLASH"));
+        QVERIFY(!sandboxsessions::publish(own, true));
+        QVERIFY(content(claudeFile(twin, "twin")).contains("SECRET-TWIN"));
+        QVERIFY(sandboxsessions::tidy(base, {}, -60) > 0);  // every other pane's
+        QCOMPARE(QDir(base).entryList(QDir::Dirs | QDir::NoDotAndDotDot), QStringList{"live"});
+        QVERIFY(QFileInfo::exists(there + "/twin.jsonl"));
+
+        // A check with the pane's kept arguments sees the same, also once the
+        // pane's own folder and an emptied session folder are gone.
+        QCOMPARE(run(app, "true"), 0);
+        const QStringList kept = pane.sandboxArgs;
+        for (int i = 0; i < 2; ++i) {
+            QString error;
+            const QStringList check = verify::sandboxedArgs(kept, app, app, everything, &error);
+            QVERIFY2(!check.isEmpty(), qPrintable(error));
+            QCOMPARE(exec(pane.program, check), 0);
+            QVERIFY2(text.contains("MINE-ROOT") && text.contains("MINE-SRC") == (i == 0), qPrintable(text));
+            QVERIFY2(!text.contains("SECRET"), qPrintable(text));
+            QVERIFY(QDir(base).removeRecursively() && QDir(claude + '/' + claudeFolderName(app + "/src")).removeRecursively() &&
+                    QDir(pi + '/' + piFolderName(app + "/src")).removeRecursively());
+        }
+
+        // The person's extras open what's hidden.
+        const QString other = claudeFile(home + "/w/other", "SECRET-OTHER");
+        cfg.sandboxExtraRo = {QFileInfo(other).path(), "~/.claude/plans"};
+        QCOMPARE(run(app, "cat " + other + " ~/.claude/plans/f && ! echo x >> " + other), 0);
+        QVERIFY(run(app, "cat " + claudeFile(app + "-old", "SECRET-SIMILAR")) != 0);
+        cfg.sandboxExtraRo.clear();
+        cfg.sandboxExtraRw = {"~/.claude/projects", "~/.claude/history.jsonl"};
+        QCOMPARE(run(app, "grep SECRET-PROMPT ~/.claude/history.jsonl && echo MORE >> " + other + " && cat " +
+                              claudeFile(app + "-old", "SECRET-SIMILAR") + ' ' + claudeFile(twin, "twin") + ' ' + claude + '/' + claudeFolderName(twin) + "/twin/tool-results/1.txt"), 0);
+        QVERIFY(content(other).endsWith("MORE\n"));
+    }
+
     void sandboxTrustsWorkspaceInTheCopy() {
         QTemporaryDir dir;
         const QString state = dir.path() + "/copy.claude.json";
@@ -12913,9 +13128,11 @@ private slots:
         // folder an agent is asked to write, inside the read-only .cortland,
         // and the agents' own private state (shell snapshots and the like),
         // a private tmpfs.
-        const QStringList privateState = {home + "/.claude/shell-snapshots", home + "/.claude/session-env",
-                                          home + "/.claude/jobs", home + "/.claude/daemon",
-                                          home + "/.claude/backups", home + "/.codex/shell_snapshots"};
+        QStringList privateState = {home + "/.codex/shell_snapshots", home + "/.claude/projects", home + "/.pi/agent/sessions"};
+        for (const char* d : {"shell-snapshots", "session-env", "jobs", "daemon", "backups", "file-history", "paste-cache",
+                              "image-cache", "plans", "tasks", "todos", "teams", "sessions", "ide", "debug", "telemetry",
+                              "usage-data"})
+            privateState << home + "/.claude/" + d;
         for (const QString& p : privateState) QVERIFY2(created.contains(p), qPrintable(p));
         for (const QString& p : created) {
             if (privateState.contains(p)) {
@@ -12923,7 +13140,13 @@ private slots:
                 QVERIFY2(!joined.contains("bind " + p + " "), qPrintable(p));
                 continue;
             }
-            const QString flag = p == ws + "/.cortland/handoffs" ? "--bind " : "--ro-bind ";
+            if (p == home + "/.claude/history.jsonl") {
+                QVERIFY(joined.contains("--ro-bind /dev/null " + p));
+                continue;
+            }
+            const bool writable = p == ws + "/.cortland/handoffs" || p.startsWith(home + "/.claude/projects/") ||
+                                  p.startsWith(home + "/.pi/agent/sessions/");
+            const QString flag = writable ? "--bind " : "--ro-bind ";
             QVERIFY2(joined.contains(flag + p + " " + p), qPrintable(p));
         }
         QVERIFY(joined.contains("--bind " + home + "/.antigravity " + home + "/.antigravity"));

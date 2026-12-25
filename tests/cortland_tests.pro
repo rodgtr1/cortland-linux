@@ -38,6 +38,7 @@ HEADERS += \
     ../src/sizeclaim.h \
     ../tools/telemetrycore.h \
     ../src/sandbox.h \
+    ../src/sandboxsessions.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
     ../src/serverbanner.h \
@@ -129,6 +130,7 @@ SOURCES += \
     ../src/multiwindow.cpp \
     ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
+    ../src/sandboxsessions.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
     ../src/serverbanner.cpp \

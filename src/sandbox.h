@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sandboxsessions.h"
+
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -68,6 +70,11 @@ struct Options {
     // keeps its state there, but also its MCP servers, so the real file is
     // never handed in. Changes are discarded.
     QString claudeStateCopy;
+    // The pane's own folder for conversations (sandboxsessions::preparePane),
+    // which takes the place of the folders holding every project's; what's
+    // written there is linked into the real ones. Empty: a private tmpfs does,
+    // and what no mounted folder holds is discarded.
+    QString sessionsDir;
     // The home directory to rebuild; QDir::homePath() when empty. (Tests
     // point it at a scratch home.)
     QString homeDir;
@@ -79,6 +86,8 @@ QString resolveGitCommonDir(const QString& workspaceRoot);
 // The repository or worktree root containing `directory`, or `directory`
 // itself when it isn't in one.
 QString workspaceRootFor(const QString& directory);
+// What `opts` mounts, for deciding whose conversations a pane sees.
+sandboxsessions::Workspace sessionWorkspace(const Options& opts);
 // Where a sandboxed pane starts and what it mounts. `confine` (a pane's
 // sandboxConfine) is {root, gitCommonDir}: when it has `root`, the workspace
 // is exactly that (none when it is empty or gone) and the start directory
@@ -104,7 +113,8 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
 // that's missing (an empty settings file, an empty hooks folder), so that
 // buildArgs can mount them read-only: otherwise a sandboxed program could
 // create them and have them read later outside. Only inside folders that
-// already exist; returns what it created.
+// already exist; returns what it created. Also makes the workspace's folders
+// for agents' conversations (sandboxsessions::stores), so they can be mounted.
 QStringList ensureProtectedPlaceholders(const Options& opts);
 
 // Home-relative paths that are never mounted unless listed explicitly.

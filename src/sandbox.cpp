@@ -153,13 +153,25 @@ const AgentConfig kAgentConfig[] = {
 // Shared with the person's own sessions outside, a sandbox could have one of
 // those run its commands, so each sandbox gets a private, empty, writable
 // tmpfs there instead: its agents still work, and it never sees or touches
-// the host's. (Transcripts, history and auth stay shared.)
-// backups is there for another reason: Claude Code keeps whole copies of
-// ~/.claude.json in it, with every project that claudeStateCopy leaves out.
+// the host's. (Auth stays shared; so do the workspace's own conversations,
+// kSessionHistory and sandboxsessions.h.)
+// The rest is there because it holds other projects' content, and Claude Code
+// runs without it: whole copies of ~/.claude.json, with every project that
+// claudeStateCopy leaves out (backups); files as they were before edits, by
+// conversation (file-history); large pastes and images; plans and task lists;
+// running sessions and editors, with their folders and keys (sessions, ide);
+// logs and reports.
 const char* const kAgentPrivateState[] = {
     ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".claude/backups",
+    ".claude/file-history", ".claude/paste-cache", ".claude/image-cache", ".claude/plans", ".claude/tasks",
+    ".claude/todos", ".claude/teams", ".claude/sessions", ".claude/ide", ".claude/debug", ".claude/telemetry",
+    ".claude/usage-data",
     ".codex/shell_snapshots",
 };
+// Every prompt typed to Claude Code, whatever the project: a sandbox gets a
+// copy with its workspace's (sandboxsessions::preparePane), and what it adds
+// is discarded.
+const char* const kSessionHistory = ".claude/history.jsonl";
 // Agent folders whose top-level scripts (a status line command, say) are
 // read-only too.
 const char* const kAgentDirs[] = {".claude", ".codex", ".gemini", ".gemini/antigravity-cli", ".pi/agent", ".antigravity"};
@@ -205,6 +217,8 @@ struct Bind {
     // A folder brought in entry by entry, without the credentials in it
     // (splitFolder), rather than whole.
     bool split = false;
+    // Stands in for something hidden, which the person's extras can open.
+    bool cover = false;
 };
 
 struct Mounts {
@@ -223,7 +237,7 @@ struct Mounts {
         if (p.isEmpty()) return;
         auto it = binds.find(p);
         if (it == binds.end()) binds.insert(p, {p, writable});
-        else if (it->tmpfs) *it = {p, writable};  // the person's extras can open it up again
+        else if (it->tmpfs || it->cover) *it = {p, writable};  // the person's extras can open it up again
         else {
             it->writable = it->writable || writable;
             it->split = false;  // asked for whole: the workspace, or the person's extras
@@ -256,6 +270,10 @@ struct Mounts {
     void addFrom(const QString& source, const QString& destination, bool writable) {
         if (!QFileInfo::exists(source)) return;
         binds.insert(QDir::cleanPath(destination), {source, writable});
+    }
+    void cover(const QString& source, const QString& destination, bool writable) {
+        addFrom(source, destination, writable);
+        if (const auto it = binds.find(QDir::cleanPath(destination)); it != binds.end()) it->cover = true;
     }
 };
 
@@ -402,6 +420,16 @@ QString gitDirFromFile(const QString& workspace) {
     return QDir::cleanPath(gitDir);
 }
 
+// Where Claude Code keeps the rest of a conversation: the folder of its name.
+QString besideTranscript(const QString& file) { return file.chopped(int(qstrlen(".jsonl"))); }
+
+// Where Claude Code files what belongs to a linked worktree's repository: the
+// main checkout, or a bare repository's own folder.
+QString mainCheckoutOf(const QString& gitCommonDir) {
+    const QFileInfo common(QDir::cleanPath(gitCommonDir));
+    return common.fileName() == QLatin1String(".git") ? common.path() : common.filePath();
+}
+
 } // namespace
 
 void setBwrapPathOverride(const QString& path) { g_bwrapOverride = path; }
@@ -490,6 +518,25 @@ bool mountsWorkspace(const QString& workspaceRoot, const QString& homeDir) {
     return canonicalHome.isEmpty() || !within(canonicalHome, workspace);
 }
 
+sandboxsessions::Workspace sessionWorkspace(const Options& opts) {
+    auto real = [](const QString& path) {
+        const QString canonical = path.isEmpty() ? QString() : QFileInfo(path).canonicalFilePath();
+        return canonical.isEmpty() ? path.isEmpty() ? QString() : QDir::cleanPath(path) : canonical;
+    };
+    sandboxsessions::Workspace w;
+    w.home = QDir::cleanPath(opts.homeDir.isEmpty() ? QDir::homePath() : opts.homeDir);
+    const bool mounted = mountsWorkspace(opts.workspaceRoot, w.home);
+    if (mounted) w.root = real(opts.workspaceRoot);
+    w.workingDirectory = !opts.workingDirectory.isEmpty() ? real(opts.workingDirectory) : mounted ? w.root : real(w.home);
+    if (mounted && !opts.gitCommonDir.isEmpty()) {
+        // A submodule's gitdir is a repository of its own; a linked worktree's
+        // is inside the one it shares.
+        const QString common = real(opts.gitCommonDir);
+        if (real(gitDirFromFile(w.root)) != common) w.mainCheckout = mainCheckoutOf(common);
+    }
+    return w;
+}
+
 QStringList buildArgs(const QString& program, const QStringList& args, const Options& opts) {
     const QString home = QDir::cleanPath(opts.homeDir.isEmpty() ? QDir::homePath() : opts.homeDir);
     QStringList out;
@@ -530,6 +577,25 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
             if (isScript(f)) m.protect(f.absoluteFilePath());
     }
     for (const char* rel : kAgentPrivateState) m.privateTmpfs(home + '/' + QLatin1String(rel));
+
+    // Claude Code's and Pi's conversations: the folder with every project's is
+    // covered, and the workspace's own mounted back over that.
+    const QList<sandboxsessions::Store> sessions = sandboxsessions::stores(sessionWorkspace(opts));
+    for (const sandboxsessions::Store& store : sessions) {
+        const QFileInfo parent(store.parent);
+        // bwrap can't mount over a link: cover what it leads to.
+        const QString path = parent.isSymLink() && parent.isDir() ? parent.canonicalFilePath() : store.parent;
+        const QString own = opts.sessionsDir + '/' + store.name;
+        if (!opts.sessionsDir.isEmpty() && QFileInfo(own).isDir()) m.cover(own, path, true);
+        else m.privateTmpfs(path);
+        for (const QString& folder : store.folders) m.add(folder, true);
+        for (const QString& file : store.foreign) m.privateTmpfs(besideTranscript(file));
+    }
+    if (const QString history = home + '/' + QLatin1String(kSessionHistory); QFileInfo::exists(history)) {
+        const QString copy = sandboxsessions::historyCopy(opts.sessionsDir);
+        const bool copied = !opts.sessionsDir.isEmpty() && QFileInfo(copy).isFile();
+        m.cover(copied ? copy : QStringLiteral("/dev/null"), history, copied);
+    }
 
     // The workspace, unless it is home itself or holds it: that would hand
     // the whole home back.
@@ -580,8 +646,17 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     QSet<QString> hidden;
     for (const char* rel : kHomeCredentials) findCredentials(home, QString::fromLatin1(rel).split('/'), hidden);
     QSet<QString> opened;
+    QStringList foreign;
+    for (const sandboxsessions::Store& store : sessions) foreign += store.foreign;
     auto addExtra = [&](const QString& extra, bool writable) {
         const QString path = QDir::cleanPath(expandHome(extra.trimmed(), home));
+        // A conversation, its folder, or the folder with every project's.
+        for (const sandboxsessions::Store& store : sessions)
+            if (within(path, store.parent)) foreign.removeIf([&](const QString& file) {
+                if (!within(file, path)) return false;
+                m.binds.remove(besideTranscript(file));
+                return true;
+            });
         const QFileInfo info(path);
         const QString real = info.canonicalFilePath();
         if (!hidden.contains(real)) return m.add(path, writable);
@@ -646,6 +721,7 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     // Over everything mounted above, so nothing uncovers one. The -try only
     // tells these from the sockets' covers (withoutVanishedProtects).
     for (const QString& path : exposures(systemMounts + mounts, hidden)) out << "--ro-bind-try" << "/dev/null" << path;
+    for (const QString& path : std::as_const(foreign)) out << "--ro-bind-try" << "/dev/null" << path;
     for (int i = 0; i + 1 < links.size(); i += 2) out << "--symlink" << links[i] << links[i + 1];
 
     for (const QString& name : opts.unsetEnv) out << "--unsetenv" << name;
@@ -663,6 +739,20 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     out += args;
     return out;
 }
+
+namespace {
+
+// With the folders above it, private like the agents' own.
+void makeSessionFolder(const QString& path, QStringList& created) {
+    if (QFileInfo::exists(path) || QFileInfo(path).isSymLink()) return;
+    const QString parent = QFileInfo(path).path();
+    makeSessionFolder(parent, created);
+    if (!QDir().mkdir(path)) return;
+    QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    created << path;
+}
+
+}  // namespace
 
 QStringList ensureProtectedPlaceholders(const Options& opts) {
     const QString home = QDir::cleanPath(opts.homeDir.isEmpty() ? QDir::homePath() : opts.homeDir);
@@ -688,6 +778,11 @@ QStringList ensureProtectedPlaceholders(const Options& opts) {
     // (inside a read-write folder, that would be on the host) and a sandbox
     // can't replace a missing one with a link.
     for (const char* rel : kAgentPrivateState) make(home + '/' + QLatin1String(rel), nullptr);
+    // Or the sandbox's own would be created there, for every later one to read.
+    make(home + '/' + QLatin1String(kSessionHistory), "");
+    // What an agent writes in a folder that isn't mounted from here isn't kept.
+    for (const sandboxsessions::Store& store : sandboxsessions::stores(sessionWorkspace(opts)))
+        for (const QString& folder : QStringList{store.parent} + store.folders) makeSessionFolder(folder, created);
     const QString workspace = QDir::cleanPath(opts.workspaceRoot);
     if (mountsWorkspace(workspace, home)) {
         for (const char* rel : kWorkspaceConfigDirs) make(workspace + '/' + QLatin1String(rel), nullptr);
@@ -821,10 +916,7 @@ bool writeClaudeStateCopy(const QString& stateFile, const QString& copy, const P
     // worktree's under the main checkout's (a bare repository's own folder).
     const QString workspace = QDir::cleanPath(placement.workspaceRoot);
     QStringList own{workspace, QDir::cleanPath(placement.workingDirectory)};
-    if (!placement.gitCommonDir.isEmpty()) {
-        const QFileInfo common(QDir::cleanPath(placement.gitCommonDir));
-        own << (common.fileName() == QLatin1String(".git") ? common.path() : common.filePath());
-    }
+    if (!placement.gitCommonDir.isEmpty()) own << mainCheckoutOf(placement.gitCommonDir);
     const bool mounted = mountsWorkspace(workspace, homeDir);
     auto isOwn = [&](const QString& path) {
         return own.contains(path) || (mounted && within(path, workspace));

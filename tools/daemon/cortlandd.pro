@@ -39,6 +39,7 @@ HEADERS += \
     ../../src/riskalarm.h \
     ../../src/riskscan.h \
     ../../src/sandbox.h \
+    ../../src/sandboxsessions.h \
     ../../src/searchcore.h \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
@@ -103,6 +104,7 @@ SOURCES += \
     ../../src/riskalarm.cpp \
     ../../src/riskscan.cpp \
     ../../src/sandbox.cpp \
+    ../../src/sandboxsessions.cpp \
     ../../src/searchcore.cpp \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \

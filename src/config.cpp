@@ -310,8 +310,9 @@ worktree_auto_approve = false
 # repository or worktree read-write, and a home holding only what shells and
 # agents need: not ~/.ssh, ~/.aws, ~/.gnupg, or your other files, unless you
 # add them below. It can still read:
-#   - agents' own folders (~/.claude, ~/.codex, ...), with their logins and
-#     the transcripts of your other projects;
+#   - agents' own folders (~/.claude, ~/.codex, ...), with their logins. Of
+#     Claude Code's and Pi's conversations, only this project's; of other
+#     agents', all;
 #   - shell startup files and tools' settings (~/.config/git/config,
 #     ~/.cargo/config.toml, ...), with any secrets in them, and a token embedded
 #     in a git remote's URL. Logins those tools save in a file of their own
@@ -336,6 +337,7 @@ allow_network = true
 # extra_rw, extra_ro: more paths to mount read-write or read-only, e.g.
 #   ["~/notes"]. ~ is your home; paths that don't exist are skipped. A saved
 #   login (above) is only mounted when you name the file itself, not its folder.
+#   "~/.claude/projects" shows every project's Claude Code conversations.
 extra_rw = []
 extra_ro = []
 # env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,

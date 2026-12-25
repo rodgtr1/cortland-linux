@@ -91,6 +91,7 @@ HEADERS += \
     src/markdowntext.h \
     src/sessionstore.h \
     src/sandbox.h \
+    src/sandboxsessions.h \
     src/shellintegration.h \
     src/keymap.h \
     src/notifier.h \
@@ -195,6 +196,7 @@ SOURCES += \
     src/markdowntext.cpp \
     src/sessionstore.cpp \
     src/sandbox.cpp \
+    src/sandboxsessions.cpp \
     src/shellintegration.cpp \
     src/keymap.cpp \
     src/notifier.cpp \

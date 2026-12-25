@@ -11,6 +11,7 @@
 #include "proofdir.h"
 #include "ptyprocess.h"
 #include "riskalarm.h"
+#include "sandboxsessions.h"
 #include "turncoordinator.h"
 #include "verify.h"
 
@@ -1771,6 +1772,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s) return;
     if (s->agent) s->agent->processExited(s->isWorker());
+    if (s->isSandboxed()) sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), true);
     dropChecks(s, true);
     onWorkerSessionExited(s, exitCode);
     resolveOutputWaitersOnClose(sessionId);
@@ -1824,6 +1826,9 @@ void DaemonServer::tidyProofDirs() {
     for (const DaemonSession* s : std::as_const(m_sessions)) proofdir::keep(s->proofDir());
     proofdir::pruneOld();
     tidyProofFiles();
+    QStringList live;
+    for (const DaemonSession* s : std::as_const(m_sessions)) live << s->paneId();
+    sandboxsessions::tidy(panelaunch::sandboxSessionsBase(), live);
 }
 
 void DaemonServer::tidyProofFiles() {
@@ -1902,6 +1907,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     }
     s->attachments.clear();
     if (terminateProcess && s->pty) s->pty->terminate();
+    if (terminateProcess && s->isSandboxed()) sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), true);
     // Its pty's exit signal goes with it: a worker that hadn't exited sends
     // no exit event, so a queue item it worked on is told here (before its
     // task's pane mapping is forgotten).

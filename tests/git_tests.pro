@@ -46,6 +46,7 @@ HEADERS += \
     ../src/proofcard.h \
     ../src/verify.h \
     ../src/sandbox.h \
+    ../src/sandboxsessions.h \
     ../src/worktrees.h
 
 SOURCES += \
@@ -83,4 +84,5 @@ SOURCES += \
     ../src/proofcard.cpp \
     ../src/verify.cpp \
     ../src/sandbox.cpp \
+    ../src/sandboxsessions.cpp \
     ../src/worktrees.cpp

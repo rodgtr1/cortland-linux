@@ -48,6 +48,7 @@ HEADERS += \
     ../src/riskcenter.h \
     ../src/riskscan.h \
     ../src/sandbox.h \
+    ../src/sandboxsessions.h \
     ../src/sessionstore.h \
     ../src/agenthooks.h \
     ../src/shellintegration.h \
@@ -111,6 +112,7 @@ SOURCES += \
     ../src/riskcenter.cpp \
     ../src/riskscan.cpp \
     ../src/sandbox.cpp \
+    ../src/sandboxsessions.cpp \
     ../src/sessionstore.cpp \
     ../src/agenthooks.cpp \
     ../src/shellintegration.cpp \

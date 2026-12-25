@@ -15,7 +15,8 @@ HEADERS += \
     ../tools/api/apiserver.h \
     ../src/config.h \
     ../src/pathutil.h \
-    ../src/sandbox.h
+    ../src/sandbox.h \
+    ../src/sandboxsessions.h
 
 SOURCES += \
     api_tests.cpp \
@@ -23,4 +24,5 @@ SOURCES += \
     ../tools/api/checks.cpp \
     ../tools/api/apiserver.cpp \
     ../src/config.cpp \
-    ../src/sandbox.cpp
+    ../src/sandbox.cpp \
+    ../src/sandboxsessions.cpp

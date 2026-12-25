@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "droppaths.h"
+#include "pathutil.h"
 #include "proofdir.h"
 #include "ptyprocess.h"
 #include "sandbox.h"
@@ -95,6 +96,12 @@ bool isGitConfigProtected(const QString& workspaceRoot, const QString& gitCommon
     return false;
 }
 
+QString sandboxSessionsBase() {
+    // On a managed remote host Cortland writes only in its own folder (docs/cortlandd.md).
+    return (shellintegration::remoteManagedMode() ? shellintegration::baseDirectory() : pathutil::stateDir()) +
+           QStringLiteral("/sandbox-sessions");
+}
+
 Result prepare(const Spec& spec) {
     Result out;
     const QStringList baseEnv =
@@ -177,6 +184,10 @@ Result prepare(const Spec& spec) {
         opts.extraReadOnly = spec.sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
                              QStringList{droppaths::pasteDirectory()};
 
+        // What this pane's own files are named for.
+        const QString owner = !spec.paneId.isEmpty() ? spec.paneId : QString::number(QCoreApplication::applicationPid());
+        opts.sessionsDir = sandboxsessions::preparePane(sandboxSessionsBase(), owner, Sandbox::sessionWorkspace(opts));
+
         QString claudeStateProblem;
         const QString state = home + QStringLiteral("/.claude.json");
         if (spec.sandboxClaudeState && QFileInfo(state).isFile()) {
@@ -185,9 +196,6 @@ Result prepare(const Spec& spec) {
                 (runtime.isEmpty() ? QDir::tempPath() : runtime) + QStringLiteral("/cortland-sandbox");
             QDir().mkpath(folder);
             QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
-            const QString owner = !spec.paneId.isEmpty()
-                                      ? spec.paneId
-                                      : QString::number(QCoreApplication::applicationPid());
             const QString copy = folder + QLatin1Char('/') + owner + QStringLiteral(".claude.json");
             if (Sandbox::writeClaudeStateCopy(state, copy, placement, home, &claudeStateProblem)) {
                 opts.claudeStateCopy = copy;
@@ -239,6 +247,12 @@ Result prepare(const Spec& spec) {
             notices << QStringLiteral(
                 "Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
                 "pane in a project folder to work on its files.");
+        }
+        if (opts.sessionsDir.isEmpty()) {
+            notices << QStringLiteral(
+                "A conversation that Claude Code or Pi starts in another folder than this one won't be kept: %1 "
+                "can't be written.")
+                           .arg(sandboxSessionsBase());
         }
         if (!claudeStateProblem.isEmpty()) {
             notices << QStringLiteral(

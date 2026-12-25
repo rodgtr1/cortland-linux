@@ -92,7 +92,13 @@ and building from source.
   panes aren't sandboxed unless you set `[sandbox] enabled = true`; queue
   workers are by default. What a sandboxed pane can still reach:
   - **Agents' own folders** (`~/.claude`, `~/.codex`, and the like), with
-    their logins and the transcripts of your other projects.
+    their logins. Claude Code and Pi see only this project's conversations
+    there (see below). Codex, Gemini and Antigravity don't keep theirs by
+    project, so those of your other projects can be read, as can Codex's
+    `config.toml`. So can a few files that name your other projects without
+    their content (Pi's `trust.json`, Claude Code's list of plugins), and the
+    memory your own Claude Code subagents keep for all projects
+    (`~/.claude/agent-memory`).
   - **The network**, on by default, so an agent misled by something it reads
     could send out anything it can read. It also reaches services on this
     machine's localhost and your local network, such as databases, dev
@@ -116,6 +122,33 @@ and building from source.
 
   Edits inside the workspace are approved without review by default; set
   `auto_approve = false` to change that.
+
+  Claude Code and Pi keep a folder of conversations for each directory they're
+  started in. A sandboxed pane has those of its workspace and the directories
+  inside it, and writes to the real ones, so Session Recall and `--resume` work
+  as they do outside:
+  - **In a linked worktree**, the main checkout's conversations stay hidden. Of
+    its folder only Claude Code's memory is there, since that is where Claude
+    Code keeps a worktree's memory.
+  - **When a folder could be another project's, it's hidden.** The names are
+    ambiguous: `app-old` and `app/old` get the same one. What an agent writes in
+    `app/old` then goes to the workspace's own folder. If another project's path
+    gives exactly the workspace's name (`my.app` and `my-app`), the two share a
+    folder, and its conversations from before the pane started are hidden.
+  - **An agent started in a directory with no conversations yet** has its
+    transcript put in the real folder when it reports to Cortland, or at the
+    latest when the pane closes. Until then it's under
+    `~/.local/state/cortland/sandbox-sessions`.
+  - **The rest of what Claude Code keeps for all projects together** is private
+    to the pane, starts empty and is discarded with it: file checkpoints, pasted
+    text and images, plans, task lists, running sessions, editor connections,
+    logs and usage reports. So `/rewind` in a resumed conversation can't restore
+    files from before the pane started. Prompt history starts with this
+    project's prompts, and those typed in the pane aren't added to it.
+
+  Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
+  `~/.claude/projects`, `~/.claude/plans` or `~/.claude/history.jsonl`; naming
+  `~/.claude` isn't enough.
 
   One more limit: the read-only settings files sit in folders the sandbox can
   write to (`.git`, `~/.claude`, `~/.codex`, and the like), and each is kept

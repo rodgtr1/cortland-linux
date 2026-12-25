@@ -101,6 +101,10 @@ struct Result {
     QString proofDir;  // the pane's proof folder (proofdir.h), $CORTLAND_PROOF_DIR; empty without a pane id
 };
 
+// Where sandboxed panes' own folders for agents' conversations are
+// (sandboxsessions::preparePane).
+QString sandboxSessionsBase();
+
 // Prepares program, args, workingDirectory, env, mergedEnv, and sandbox
 // settings for a new pane.
 Result prepare(const Spec& spec);

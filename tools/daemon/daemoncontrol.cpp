@@ -12,7 +12,9 @@
 #include "ipcserver.h"
 #include "panenames.h"
 #include "ptyprocess.h"
+#include "panelaunch.h"
 #include "sandbox.h"
+#include "sandboxsessions.h"
 #include "shellintegration.h"
 #include "verify.h"
 
@@ -1755,6 +1757,10 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (s) {
             if (!logPath.isEmpty() && logPath.size() <= 4096) s->logPath = logPath;
             else if (action == QLatin1String("reset_telemetry")) s->logPath.clear();
+            // Begun where no folder was mounted: its transcript is put where
+            // everything here looks for it.
+            if (s->isSandboxed() && !s->logPath.isEmpty() && !QFileInfo::exists(s->logPath))
+                sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), paneId, false);
             // A queue worker's or reviewer's conversation, once its transcript says (docs/queue.md, "Resume").
             if (!s->logPath.isEmpty() && isQueueLead(m_parentOf.value(paneId))) queueRecordConversation(paneId);
         }
