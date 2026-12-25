@@ -99,9 +99,17 @@ and building from source.
     servers and Ollama. `allow_network = false` stops all of this, but a
     cloud agent then can't work.
   - **Secrets in shell and tool settings.** Shell startup files are readable,
-    so secrets exported in them are too. So are `~/.config/git` and
-    `~/.cargo`, which can hold saved logins, and a token embedded in a git
-    remote's URL.
+    so secrets exported in them are too. So are tools' settings files, such as
+    `~/.config/git/config` and `~/.cargo/config.toml`, with any token written
+    in them, and a token embedded in a git remote's URL. Logins that git,
+    Cargo, mise and npm save in a file of their own (such as
+    `~/.config/git/credentials` and `~/.cargo/credentials.toml`) can't be read
+    inside. To allow one, name that file in `extra_ro` or `extra_rw`; naming
+    the folder it's in isn't enough.
+  - **Your user-level MCP servers.** Claude Code gets a private copy of
+    `~/.claude.json` with only this project's entry. The MCP servers you added
+    for all projects (`claude mcp add --scope user`) stay in it, with their
+    `env` and headers, since you chose them for every project.
   - **The repository's other branches.** A linked worktree shares its
     repository's `.git`. Config and hooks there are read-only, but an agent
     can still change other branches.
@@ -115,7 +123,11 @@ and building from source.
   a file rather than editing it in place (as `git config`, `git push -u` and
   many editors do) removes that mount in sandboxes already running, so the new
   file is writable in them until they restart. Cortland's own pushes leave
-  `.git/config` alone when the branch already tracks the right place.
+  `.git/config` alone when the branch already tracks the right place. The same
+  goes for a saved login in a folder you add with `extra_ro` or `extra_rw`, or
+  that is part of the workspace, and for npm's (in a Node install's
+  `etc/npmrc`): one replaced or first saved while a sandbox runs can be read in
+  it until it restarts.
 - **The rest of an editor's sidebar.** Files (with git status), Search
   (ripgrep), quick open (`Ctrl+Shift+O`), and a command palette
   (`Ctrl+Shift+P`) that also runs your tagged skills.

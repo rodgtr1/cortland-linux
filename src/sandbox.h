@@ -9,8 +9,9 @@
 // Sandboxed panes (Linux): a pane's program runs inside bubblewrap, in its own
 // mount namespace that holds the system read-only, the pane's workspace
 // read-write, and a fresh, empty home with only what shells and agents need
-// mounted back into it. Credentials (~/.ssh, ~/.aws, ~/.gnupg, ...) and the
-// rest of home are never there unless the person lists them in config.toml.
+// mounted back into it. Credentials (~/.ssh, ~/.aws, ~/.gnupg, a login saved in
+// ~/.cargo, ...) and the rest of home are never there unless the person lists
+// them in config.toml.
 //
 // What's writable inside is kept from becoming a way to run something later
 // outside: git's config and hooks, agents' settings, hooks, skills and
@@ -62,9 +63,10 @@ struct Options {
     // values are on bwrap's command line, where the person's other processes
     // can read them (as they can the pane's own environment).
     QStringList setEnv;
-    // A private copy of ~/.claude.json for this pane, mounted read-write in
-    // its place: Claude Code keeps its state there, but also its MCP servers,
-    // so the real file is never handed in. Changes are discarded.
+    // A private copy of ~/.claude.json for this pane, without other projects
+    // (writeClaudeStateCopy), mounted read-write in its place: Claude Code
+    // keeps its state there, but also its MCP servers, so the real file is
+    // never handed in. Changes are discarded.
     QString claudeStateCopy;
     // The home directory to rebuild; QDir::homePath() when empty. (Tests
     // point it at a scratch home.)
@@ -139,6 +141,17 @@ QList<Profile> parseProfiles(const QVariantList& list, const QString& homeDir = 
 // `mainRepository`; nullptr when none does.
 const Profile* matchProfile(const QList<Profile>& profiles, const QString& workspaceRoot,
                             const QString& mainRepository);
+
+// Writes `copy`, a sandbox's private stand-in for ~/.claude.json
+// (claudeStateCopy; `stateFile` is only read). Of `projects` it keeps the
+// workspace's entries, and for a linked worktree the main repository's, where
+// Claude Code files a worktree's settings; of a folder around those, only that
+// it is trusted. Paths of other checkouts go too. The rest stays as it was,
+// with the user-level MCP servers and their keys. When the file can't be read
+// or isn't JSON, the copy is an empty object and `problem` says why, never the
+// file as it is. False when no copy was written.
+bool writeClaudeStateCopy(const QString& stateFile, const QString& copy, const Placement& placement,
+                          const QString& homeDir = {}, QString* problem = nullptr);
 
 // Marks each of `dirs` trusted (projects[<dir>].hasTrustDialogAccepted) in
 // a Claude Code state file, so Claude Code starts there without its folder

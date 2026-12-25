@@ -7,7 +7,6 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QProcess>
-#include <QProcessEnvironment>
 #include <QCoreApplication>
 #include <QStandardPaths>
 #include <QMetaMethod>
@@ -47,7 +46,6 @@
 #include <QUrl>
 #include <bit>
 #include <cmath>
-#include <sys/stat.h>
 #include <unistd.h>
 
 
@@ -403,96 +401,6 @@ QVariantMap TerminalView::sandboxScope() const {
 QString TerminalView::gitDirectory() const {
     if (!m_sandboxed) return workingDirectory();
     return m_sandboxGitConfigProtected ? m_sandboxRoot : QString();
-}
-
-bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList& env, QString& dir) {
-    if (!m_sandboxed) return true;
-    if (!Sandbox::available()) {
-        // Never run unsandboxed: a worker asked to be sandboxed (an agent in
-        // its bypass mode, say) would otherwise run on the host.
-        setNotice(tr("This pane didn't start: sandboxing needs bubblewrap. Install the bubblewrap package "
-                     "(it provides bwrap), then open a new sandboxed pane."));
-        return false;
-    }
-    const QString home = QDir::homePath();
-    // The workspace comes from the confinement when there is one, never from
-    // a start directory a sandboxed program could have chosen (Sandbox::place).
-    const Sandbox::Placement placement = Sandbox::place(dir, m_sandboxConfine);
-    Sandbox::Options opts;
-    opts.workspaceRoot = placement.workspaceRoot;
-    opts.gitCommonDir = placement.gitCommonDir;
-    opts.workingDirectory = placement.workingDirectory;
-    dir = placement.workingDirectory;
-    opts.socketPath = Automation::socketPath();
-    opts.sandboxSocketPath = Automation::sandboxSocketPath();
-    opts.daemonSocketPath = DaemonPty::socketPath();
-
-    // A [[sandbox.profile]] for this repository adds paths and variables,
-    // and can only take the network away.
-    const QString mainRepo = opts.gitCommonDir.isEmpty() ? opts.workspaceRoot : QFileInfo(opts.gitCommonDir).absolutePath();
-    const QList<Sandbox::Profile> profiles = Sandbox::parseProfiles(m_sandboxProfiles);
-    const Sandbox::Profile* profile = Sandbox::matchProfile(profiles, opts.workspaceRoot, mainRepo);
-    if (profile && !profile->allowNetwork && m_sandboxAllowNetwork) {
-        m_sandboxAllowNetwork = false;
-        emit sandboxedChanged();
-    }
-    opts.allowNetwork = m_sandboxAllowNetwork;
-    opts.extraReadWrite = m_sandboxExtraRw + (profile ? profile->extraReadWrite : QStringList{});
-    opts.proofDir = proofdir::ensure(m_paneId);
-    // Pasted and dropped images are saved here and typed in as paths.
-    droppaths::ensurePrivateDirectory(droppaths::pasteDirectory());
-    opts.extraReadOnly = m_sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
-                         QStringList{droppaths::pasteDirectory()};
-
-    // Claude Code's state file, as a private copy (sandbox.h).
-    const QString state = home + QStringLiteral("/.claude.json");
-    if (QFileInfo(state).isFile()) {
-        const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-        const QString folder = (runtime.isEmpty() ? QDir::tempPath() : runtime) + QStringLiteral("/cortland-sandbox");
-        QDir().mkpath(folder);
-        QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
-        const QString owner = !m_paneId.isEmpty() ? m_paneId
-                              : QString::number(QCoreApplication::applicationPid()) + '-' + QString::number(quintptr(this), 16);
-        const QString copy = folder + '/' + owner + QStringLiteral(".claude.json");
-        QFile::remove(copy);
-        if (QFile::copy(state, copy)) {
-            QFile::setPermissions(copy, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-            opts.claudeStateCopy = copy;
-            m_claudeStateCopy = copy;
-        }
-    }
-
-    // Only an allowlist of the environment goes in; Cortland's own variables
-    // and [sandbox] env (and the profile's) are kept.
-    QStringList names = QProcessEnvironment::systemEnvironment().keys();
-    QStringList keep = m_sandboxEnv + (profile ? profile->env : QStringList{});
-    for (const QString& e : env) keep << e.section('=', 0, 0);
-    opts.unsetEnv = Sandbox::envToUnset(names, keep);
-
-    Sandbox::ensureProtectedPlaceholders(opts);
-    args = Sandbox::buildArgs(program, args, opts);
-    program = Sandbox::bwrapPath();
-    m_sandboxArgs = args;
-    // Setuid bwrap would lose its privileges under no_new_privs.
-    struct stat st {};
-    m_scopedToSelf = ::stat(QFile::encodeName(program).constData(), &st) == 0 && !(st.st_mode & S_ISUID);
-    m_sandboxRoot = Sandbox::mountsWorkspace(opts.workspaceRoot) ? opts.workspaceRoot : QString();
-    m_sandboxGitCommonDir = m_sandboxRoot.isEmpty() ? QString() : opts.gitCommonDir;
-    const QString config = home + QStringLiteral("/.config/cortland");
-    env << QStringLiteral("CORTLAND_SANDBOX=1") << QStringLiteral("CORTLAND_SANDBOX_ROOT=") + m_sandboxRoot
-        << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode-sandbox");
-    emit sandboxedChanged();
-    QStringList notices;
-    if (m_sandboxRoot.isEmpty())
-        notices << tr("Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
-                      "pane in a project folder to work on its files.");
-    // With the network shared, only Landlock keeps abstract unix sockets
-    // made outside (X11's, some D-Bus setups) out of reach.
-    if (opts.allowNetwork && !(m_scopedToSelf && Pty::canScopeToSelf()))
-        notices << tr("This kernel can't keep the sandbox from abstract sockets outside it, such as X11's (that needs "
-                      "Linux 6.12 or later, and bwrap without setuid). An offline sandboxed pane is fully isolated.");
-    if (!notices.isEmpty()) setNotice(notices.join(QLatin1Char(' ')));
-    return true;
 }
 
 QString TerminalView::foregroundProcess() const { return m_running && m_pty ? m_pty->foregroundProcessName() : QString(); }

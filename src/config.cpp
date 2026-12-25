@@ -312,8 +312,12 @@ worktree_auto_approve = false
 # add them below. It can still read:
 #   - agents' own folders (~/.claude, ~/.codex, ...), with their logins and
 #     the transcripts of your other projects;
-#   - shell startup files and tool folders (~/.config/git, ~/.cargo, ...), with
-#     any secrets in them, and a token embedded in a git remote's URL.
+#   - shell startup files and tools' settings (~/.config/git/config,
+#     ~/.cargo/config.toml, ...), with any secrets in them, and a token embedded
+#     in a git remote's URL. Logins those tools save in a file of their own
+#     (~/.config/git/credentials, ~/.cargo/credentials.toml, ...) stay out;
+#   - your user-level MCP servers' settings from ~/.claude.json, with their env
+#     and headers. Your other projects' entries there stay out.
 # A linked worktree shares its repository's .git: config and hooks are
 # read-only, but an agent can still change other branches there.
 # enabled: true | false. New panes start sandboxed. When false, ordinary panes
@@ -330,7 +334,8 @@ auto_approve = true
 #   work.
 allow_network = true
 # extra_rw, extra_ro: more paths to mount read-write or read-only, e.g.
-#   ["~/notes"]. ~ is your home; paths that don't exist are skipped.
+#   ["~/notes"]. ~ is your home; paths that don't exist are skipped. A saved
+#   login (above) is only mounted when you name the file itself, not its folder.
 extra_rw = []
 extra_ro = []
 # env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,

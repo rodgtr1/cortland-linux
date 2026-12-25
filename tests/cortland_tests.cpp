@@ -12334,6 +12334,279 @@ private slots:
         QVERIFY(!QFileInfo::exists(wt + "/.claude/settings.local.json"));
     }
 
+    // Live: logins saved in the tool folders that are mounted can't be read by
+    // any path, while git and cargo keep their settings.
+    void sandboxLiveHidesSavedLogins() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString ws = base + "/proj";
+        const QString node = home + "/.local/share/mise/installs/node/26.1.0";
+        for (const QString& d : {ws, home + "/.cargo/bin", home + "/.cargo/registry", home + "/.config/git",
+                                 home + "/.config/mise", node + "/etc", node + "/bin", home + "/.npm-global/etc"})
+            QVERIFY(QDir().mkpath(d));
+        const QStringList logins = {home + "/.cargo/credentials.toml", home + "/.cargo/credentials",
+                                    home + "/.config/git/credentials", home + "/.config/mise/github_tokens.toml",
+                                    home + "/.config/mise/age.txt", node + "/etc/npmrc", home + "/.npm-global/etc/npmrc"};
+        for (const QString& p : logins) write(p, "LOGIN-SECRET\n");
+        write(home + "/.cargo/config.toml", "CARGO-SETTINGS\n");
+        write(home + "/.cargo/bin/tool", "CARGO-TOOL\n");
+        write(home + "/.cargo/registry/index", "CARGO-INDEX\n");
+        write(home + "/.config/git/config", "[alias]\n\tfromhome = status\n[credential]\n\thelper = store\n");
+        write(home + "/.config/git/ignore", "*.ignored\n");
+        write(home + "/.config/mise/config.toml", "MISE-SETTINGS\n");
+        write(node + "/bin/node", "NODE\n");
+        Sandbox::Options plain;
+        plain.homeDir = home;
+        plain.workspaceRoot = ws;
+        QString text;
+        auto run = [&](const Sandbox::Options& o, const QString& script) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", home);
+            for (const char* v : {"XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"}) env.remove(v);
+            p.setProcessEnvironment(env);
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", script}, o));
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        // Every readable file under home and the workspace, so also by
+        // another name; the last line shows that the sandbox ran.
+        const QString everything = "cat " + logins.join(' ') + "; grep -rs SECRET " + home + ' ' + base + "; echo RAN";
+        auto hides = [&](const Sandbox::Options& o) {
+            return run(o, everything) == 0 && text.endsWith("RAN\n") && !text.contains("LOGIN-SECRET");
+        };
+        auto reads = [&](const Sandbox::Options& o, const QString& path) {
+            return run(o, "cat " + path) == 0 && text.contains("LOGIN-SECRET");
+        };
+        QVERIFY2(hides(plain), qPrintable(text));
+
+        // What the tools need is there, and read-only.
+        QCOMPARE(run(plain, "cat ~/.cargo/config.toml ~/.cargo/bin/tool ~/.cargo/registry/index "
+                            "~/.config/mise/config.toml " + node + "/bin/node"), 0);
+        QCOMPARE(text, QString("CARGO-SETTINGS\nCARGO-TOOL\nCARGO-INDEX\nMISE-SETTINGS\nNODE\n"));
+        QVERIFY(run(plain, "echo x >> ~/.cargo/config.toml") != 0);
+        QVERIFY(run(plain, "echo x > ~/.cargo/bin/planted") != 0);
+        QVERIFY(run(plain, "echo x >> ~/.config/git/config") != 0);
+        if (!QStandardPaths::findExecutable("git").isEmpty()) {
+            QCOMPARE(run(plain, "git init -q . && touch a.ignored && git fromhome --short && "
+                                "printf 'protocol=https\nhost=x\n\n' | git credential-store get"), 0);
+            QVERIFY2(text.isEmpty(), qPrintable(text));  // the ignore file applied, and no login came back
+        }
+
+        // A login saved after the sandbox started, the way git and cargo do
+        // it (a new file renamed into place), doesn't show up either.
+        {
+            QProcess p;
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", "echo UP; read l; " + everything}, plain));
+            QVERIFY(p.waitForReadyRead(20000));
+            for (const QString& name : {home + "/.config/git/credentials", home + "/.cargo/credentials.toml"}) {
+                write(name + ".lock", "LOGIN-SECRET\n");
+                QVERIFY(QFile::remove(name) && QFile::rename(name + ".lock", name));
+            }
+            p.write("\n");
+            QVERIFY(p.waitForFinished(20000));
+            const QString out = QString::fromUtf8(p.readAll());
+            QVERIFY2(out.endsWith("RAN\n") && !out.contains("LOGIN-SECRET"), qPrintable(out));
+        }
+
+        // Mounts around them don't uncover them: a person's extra folder, a
+        // workspace that holds one, or a folder reached by another name.
+        Sandbox::Options o = plain;
+        o.extraReadWrite = {"~/.cargo", "~/.config"};
+        QVERIFY2(hides(o), qPrintable(text));
+        QCOMPARE(run(o, "echo x > ~/.cargo/registry/new"), 0);  // the folder itself was opened
+        o = plain;
+        o.extraReadOnly = {"~/.cargo", "~/.config", "~/.local"};
+        QVERIFY2(hides(o), qPrintable(text));
+        o = plain;
+        o.workspaceRoot = home + "/.config";
+        QVERIFY2(hides(o), qPrintable(text));
+        QVERIFY(run(o, "echo x > ~/.config/git/attributes") != 0);  // still read-only in there
+        QVERIFY(QFile::link(home + "/.cargo", base + "/alias"));
+        o = plain;
+        o.extraReadOnly = {base + "/alias"};
+        QVERIFY2(hides(o), qPrintable(text));
+        QCOMPARE(run(o, "cat " + base + "/alias/config.toml"), 0);
+
+        // Naming the file itself opens it, and only it.
+        for (const QString& p : logins) {
+            o = plain;
+            o.extraReadOnly = {p};
+            QVERIFY2(reads(o, p), qPrintable(p + ": " + text));
+            QVERIFY(run(o, "echo x >> " + p) != 0);
+            for (const QString& other : logins)
+                if (other != p) QVERIFY2(!reads(o, other), qPrintable(other));
+        }
+        o = plain;
+        o.extraReadWrite = {"~/.cargo", "~/.cargo/credentials.toml"};
+        QVERIFY2(reads(o, home + "/.cargo/credentials.toml"), qPrintable(text));
+        QCOMPARE(run(o, "echo LOGIN-SECRET > ~/.cargo/credentials.toml"), 0);
+
+        // A link to a file kept elsewhere, in a folder that's mounted too, and
+        // a linked folder, as dotfile managers make them.
+        const QString dotfiles = base + "/dotfiles";
+        QVERIFY(QDir().mkpath(dotfiles));
+        for (const QString& name : {QString("/.cargo/credentials.toml"), QString("/.config/git")}) {
+            const QString kept = dotfiles + '/' + name.section('/', -1);
+            QVERIFY(QFile::rename(home + name, kept) && QFile::link(kept, home + name));
+        }
+        QVERIFY2(hides(plain), qPrintable(text));  // its target isn't mounted at all
+        for (const bool whole : {false, true}) {
+            o = plain;
+            o.extraReadOnly = {dotfiles};
+            if (whole) o.extraReadWrite = {"~/.cargo"};
+            QVERIFY2(hides(o), qPrintable(text));
+            o.workspaceRoot = dotfiles;
+            o.extraReadOnly.clear();
+            QVERIFY2(hides(o), qPrintable(text));
+            QCOMPARE(run(o, "echo x > new && cat ~/.config/git/ignore"), 0);
+            for (const QString& p : {home + "/.cargo/credentials.toml", home + "/.config/git/credentials"}) {
+                o.extraReadOnly = {p};
+                QVERIFY2(reads(o, p), qPrintable(p + ": " + text));
+            }
+        }
+        // Checks reuse the pane's mounts: a login removed since doesn't stop them.
+        o = plain;
+        o.extraReadWrite = {"~/.cargo"};
+        const QStringList kept = Sandbox::buildArgs("/bin/sh", {}, o);
+        QVERIFY(QFile::remove(home + "/.cargo/credentials") && QFile::remove(home + "/.cargo/config.toml") &&
+                QFile::remove(node + "/etc/npmrc"));
+        QProcess check;
+        check.start(Sandbox::bwrapPath(), verify::sandboxedArgs(kept, ws, ws, "echo RAN"));
+        QVERIFY(check.waitForFinished(20000));
+        QCOMPARE(check.readAllStandardOutput(), QByteArray("RAN\n"));
+        QVERIFY(!QFileInfo::exists(home + "/.cargo/credentials"));
+    }
+
+    // Live, as a pane is really started: ~/.claude.json inside has this
+    // project and the person's own MCP servers, and no other project.
+    void sandboxLiveClaudeStateHasOnlyThisProject() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString repo = home + "/code/mine";
+        const QString wt = home + "/code/mine.worktrees/feat";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        QVERIFY(QDir().mkpath(repo + "/src") && QDir().mkpath(home + "/.claude/backups"));
+        auto git = [&](const QStringList& a) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", QStringList{"-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"} + a);
+            return p.waitForFinished() && p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        QVERIFY(git({"commit", "-q", "--allow-empty", "-m", "init"}));
+        QVERIFY(git({"worktree", "add", "-q", "-b", "feat", wt}));
+
+        auto server = [](const QString& secret) {
+            return QJsonObject{{"s", QJsonObject{{"command", "x"}, {"env", QJsonObject{{"TOKEN", secret}}}}}};
+        };
+        const QString other = home + "/code/OTHER-PROJECT";
+        QJsonObject projects;
+        projects[repo] = QJsonObject{{"mcpServers", server("MINE")}, {"hasTrustDialogAccepted", true}};
+        projects[repo + "/src"] = QJsonObject{{"note", "SUBFOLDER"}};
+        projects[other] = QJsonObject{{"mcpServers", server("OTHER-SECRET")}, {"hasTrustDialogAccepted", true}};
+        projects[repo + "-2"] = QJsonObject{{"mcpServers", server("OTHER-SECRET")}};
+        projects[home + "/code"] = QJsonObject{{"mcpServers", server("OTHER-SECRET")}, {"hasTrustDialogAccepted", true}};
+        const QByteArray real = QJsonDocument(QJsonObject{
+            {"numStartups", 7},
+            {"mcpServers", server("USER-LEVEL")},
+            {"githubRepoPaths", QJsonObject{{"me/mine", QJsonArray{repo, other}}, {"me/other", QJsonArray{other}}}},
+            {"otherHostRepoPaths", QJsonObject{{"me/other", other}}},
+            {"projects", projects}}).toJson();
+        const QString state = home + "/.claude.json";
+        const QString backup = home + "/.claude/backups/.claude.json.backup.1";
+
+        QString notice, text;
+        auto run = [&](const QByteArray& content, const QString& directory, bool trust = false) {
+            write(state, content);
+            write(backup, content);
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.sandboxTrustWorkspace = trust;
+            // What Claude Code writes there stays inside.
+            req.command = "cat ~/.claude.json; cat ~/.claude/backups/.claude.json.backup.1; ls -A ~/.claude/backups; "
+                          "echo CHANGED > ~/.claude.json; echo CHANGED > ~/.claude/backups/new";
+            const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
+            auto tidy = qScopeGuard([&] {
+                if (!r.claudeStateCopy.isEmpty()) QFile::remove(r.claudeStateCopy);
+                if (!r.proofDir.isEmpty()) QDir(r.proofDir).removeRecursively();
+            });
+            notice = r.notice;
+            if (!r.ok || r.claudeStateCopy.isEmpty()) return QJsonObject{};
+            if (QFile::permissions(r.claudeStateCopy) & (QFileDevice::ReadGroup | QFileDevice::ReadOther)) return QJsonObject{};
+            QProcess p;
+            QProcessEnvironment env;
+            for (const QString& e : r.mergedEnv) env.insert(e.section('=', 0, 0), e.section('=', 1));
+            p.setProcessEnvironment(env);
+            p.start(r.program, r.args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAllStandardOutput());
+            // Never the real file or its backup.
+            for (const QString& path : {state, backup}) {
+                QFile f(path);
+                if (!f.open(QIODevice::ReadOnly) || f.readAll() != content) return QJsonObject{{"changed", path}};
+            }
+            if (QFileInfo::exists(home + "/.claude/backups/new")) return QJsonObject{{"changed", "backups"}};
+            QJsonObject got = QJsonDocument::fromJson(text.toUtf8()).object();
+            got["ran"] = p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+            return got;
+        };
+        for (const QString& directory : {repo, repo + "/src", wt}) {
+            const QJsonObject got = run(real, directory);
+            QVERIFY2(got.value("ran").toBool(), qPrintable(directory + ": " + text));
+            QVERIFY2(!text.contains("OTHER"), qPrintable(text));
+            QCOMPARE(got.value("numStartups").toInt(), 7);
+            QCOMPARE(got.value("mcpServers").toObject(), server("USER-LEVEL"));
+            const QJsonObject kept = got.value("projects").toObject();
+            // The main checkout's entry, in its worktree too: where Claude
+            // Code looks for a worktree's settings.
+            QCOMPARE(kept.value(repo), projects.value(repo));
+            QCOMPARE(kept.contains(repo + "/src"), directory != wt);
+            QVERIFY(!kept.contains(repo + "-2"));
+            // Of a folder around it, only that it's trusted.
+            QCOMPARE(kept.value(home + "/code").toObject(), (QJsonObject{{"hasTrustDialogAccepted", true}}));
+            QCOMPARE(got.value("githubRepoPaths").toObject(), (QJsonObject{{"me/mine", QJsonArray{repo}}}));
+        }
+        // A home folder as the workspace holds every project: none is kept.
+        QVERIFY(run(real, home).value("ran").toBool());
+        QVERIFY2(!text.contains("OTHER-") && !text.contains("MINE"), qPrintable(text));
+
+        // Unreadable: nothing of it goes in, the pane says so, and a queue
+        // worker still starts trusted.
+        for (const QByteArray& broken : {real.left(real.size() - 5), QByteArray("[\"OTHER-SECRET\"]"), QByteArray()}) {
+            const QJsonObject got = run(broken, wt, true);
+            QVERIFY2(got.value("ran").toBool(), qPrintable(text));
+            QVERIFY2(!text.contains("OTHER") && !text.contains("USER-LEVEL"), qPrintable(text));
+            QVERIFY(got.value("projects").toObject().value(wt).toObject().value("hasTrustDialogAccepted").toBool());
+            QVERIFY2(notice.contains(".claude.json"), qPrintable(notice));
+        }
+
+        // A bare repository's worktree: its settings are under the bare folder.
+        Sandbox::Placement bare{home + "/wt", home + "/proj/.bare", home + "/wt"};
+        write(state, QJsonDocument(QJsonObject{{"projects", QJsonObject{{home + "/proj/.bare", QJsonObject{{"n", 1}}},
+                                                                       {home + "/proj", QJsonObject{{"n", 2}}}}}}).toJson());
+        QVERIFY(Sandbox::writeClaudeStateCopy(state, base + "/copy.json", bare, home));
+        QFile f(base + "/copy.json");
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(f.readAll()).object().value("projects").toObject().keys(),
+                 QStringList{home + "/proj/.bare"});
+    }
+
     void sandboxTrustsWorkspaceInTheCopy() {
         QTemporaryDir dir;
         const QString state = dir.path() + "/copy.claude.json";
@@ -12642,7 +12915,7 @@ private slots:
         // a private tmpfs.
         const QStringList privateState = {home + "/.claude/shell-snapshots", home + "/.claude/session-env",
                                           home + "/.claude/jobs", home + "/.claude/daemon",
-                                          home + "/.codex/shell_snapshots"};
+                                          home + "/.claude/backups", home + "/.codex/shell_snapshots"};
         for (const QString& p : privateState) QVERIFY2(created.contains(p), qPrintable(p));
         for (const QString& p : created) {
             if (privateState.contains(p)) {

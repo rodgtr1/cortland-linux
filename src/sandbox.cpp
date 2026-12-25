@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
@@ -12,6 +13,8 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QVariantMap>
+
+#include <filesystem>
 
 namespace Sandbox {
 namespace {
@@ -40,6 +43,27 @@ const char* const kHomeReadOnly[] = {
     // Where agents and their runtimes are installed.
     ".local/bin", ".local/share/mise", ".local/share/claude", ".local/share/pnpm", ".local/share/fnm",
     ".nvm", ".bun", ".volta", ".cargo", ".rustup", ".npm-global", ".pyenv", ".fnm", ".asdf", ".sdkman",
+};
+
+// Files in the folders above that hold nothing but logins and tokens, or (an
+// npmrc) are where a login is saved: never readable inside, unless the
+// person's extra_ro / extra_rw names the file itself. `*` is any one folder.
+// Settings files that may also hold a token (~/.cargo/config.toml, git's
+// config) aren't here: the tools don't work as the person set them up
+// without those.
+const char* const kHomeCredentials[] = {
+    ".cargo/credentials.toml", ".cargo/credentials",
+    ".config/git/credentials",
+    // mise's own tokens, and the key that decrypts secrets in its settings.
+    ".config/mise/github_tokens.toml", ".config/mise/gitlab_tokens.toml", ".config/mise/forgejo_tokens.toml",
+    ".config/mise/age.txt",
+    // Cargo's home when asdf installs Rust.
+    ".asdf/installs/rust/*/credentials.toml", ".asdf/installs/rust/*/credentials",
+    // `npm login --location=global`, for each installed Node.
+    ".npm-global/etc/npmrc", ".nvm/versions/node/*/etc/npmrc", ".local/share/mise/installs/node/*/etc/npmrc",
+    ".local/share/fnm/node-versions/*/installation/etc/npmrc", ".fnm/node-versions/*/installation/etc/npmrc",
+    ".volta/tools/image/node/*/etc/npmrc", ".asdf/installs/nodejs/*/etc/npmrc",
+    ".local/share/pnpm/nodejs/*/etc/npmrc",
 };
 
 // Agent state and auth: read-write, or the agents can't run. (Their
@@ -130,8 +154,11 @@ const AgentConfig kAgentConfig[] = {
 // those run its commands, so each sandbox gets a private, empty, writable
 // tmpfs there instead: its agents still work, and it never sees or touches
 // the host's. (Transcripts, history and auth stay shared.)
+// backups is there for another reason: Claude Code keeps whole copies of
+// ~/.claude.json in it, with every project that claudeStateCopy leaves out.
 const char* const kAgentPrivateState[] = {
-    ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".codex/shell_snapshots",
+    ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".claude/backups",
+    ".codex/shell_snapshots",
 };
 // Agent folders whose top-level scripts (a status line command, say) are
 // read-only too.
@@ -175,6 +202,9 @@ struct Bind {
     QString source;
     bool writable = false;
     bool tmpfs = false;  // a private empty tmpfs (--tmpfs), no source
+    // A folder brought in entry by entry, without the credentials in it
+    // (splitFolder), rather than whole.
+    bool split = false;
 };
 
 struct Mounts {
@@ -194,7 +224,16 @@ struct Mounts {
         auto it = binds.find(p);
         if (it == binds.end()) binds.insert(p, {p, writable});
         else if (it->tmpfs) *it = {p, writable};  // the person's extras can open it up again
-        else it->writable = it->writable || writable;
+        else {
+            it->writable = it->writable || writable;
+            it->split = false;  // asked for whole: the workspace, or the person's extras
+        }
+    }
+    // Whether something else mounted brings `path` in too.
+    bool enclosed(const QString& path) const {
+        for (auto it = binds.cbegin(); it != binds.cend(); ++it)
+            if (!it->tmpfs && it.key() != path && within(path, it.key())) return true;
+        return false;
     }
     // A private, empty, writable tmpfs at `path`, over whatever a folder
     // around it brings in. Only inside a folder that exists (anywhere else
@@ -219,6 +258,74 @@ struct Mounts {
         binds.insert(QDir::cleanPath(destination), {source, writable});
     }
 };
+
+// The files a kHomeCredentials entry names, by their real paths.
+void findCredentials(const QString& dir, const QStringList& parts, QSet<QString>& out) {
+    if (parts.size() == 1) {
+        const QFileInfo f(dir + '/' + parts.first());
+        if (f.isFile()) out.insert(f.canonicalFilePath());
+        return;
+    }
+    if (parts.first() != QLatin1String("*")) {
+        findCredentials(dir + '/' + parts.first(), parts.mid(1), out);
+        return;
+    }
+    for (const QString& name : QDir(dir).entryList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot))
+        findCredentials(dir + '/' + name, parts.mid(1), out);
+}
+
+// Whether credentials are kept right in this kHomeReadOnly folder.
+bool holdsCredentials(const QString& rel) {
+    for (const char* c : kHomeCredentials)
+        if (QLatin1String(c).size() > rel.size() && QString::fromLatin1(c).section('/', 0, -2) == rel) return true;
+    return false;
+}
+
+struct Mount {
+    QString flag;
+    QString source;  // for --symlink, what the link says
+    QString destination;
+};
+
+// The entries of a folder in home, one mount each, but for the credentials.
+// Mounting the folder and covering those isn't enough: a cover comes off when
+// a tool outside replaces the file (git's credential store does so whenever it
+// saves), and a login made later was never covered. An entry that goes away
+// (a lock, a journal) mustn't stop the sandbox or its checks: --ro-bind-try.
+// A link stays a link, so it reaches only what's there inside.
+QList<Mount> splitFolder(const QString& path, const Mounts& m, const QSet<QString>& hidden) {
+    QList<Mount> out;
+    for (const QFileInfo& f : QDir(path).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot)) {
+        const QString p = path + '/' + f.fileName();
+        if (m.binds.contains(p)) continue;  // the person's extras
+        if (f.isSymLink()) {
+            std::error_code error;
+            const auto target = std::filesystem::read_symlink(QFile::encodeName(p).toStdString(), error);
+            if (!error) out.append({QStringLiteral("--symlink"), QFile::decodeName(target.c_str()), p});
+        } else if (!hidden.contains(f.canonicalFilePath())) {
+            out.append({QStringLiteral("--ro-bind-try"), p, p});
+        }
+    }
+    return out;
+}
+
+// Where `mounts` would show a file of `hidden`, whatever path leads to it: a
+// folder mounted under another name, or the file a link leads to.
+QStringList exposures(const QList<Mount>& mounts, const QSet<QString>& hidden) {
+    QSet<QString> out;
+    if (hidden.isEmpty()) return {};
+    for (const Mount& mount : mounts) {
+        if (!mount.flag.contains(QLatin1String("bind"))) continue;
+        const QString source = QFileInfo(mount.source).canonicalFilePath();
+        if (source.isEmpty()) continue;
+        for (const QString& file : hidden)
+            if (within(file, source))
+                out.insert(QDir::cleanPath(mount.destination + '/' + file.mid(source.size())));
+    }
+    QStringList sorted(out.cbegin(), out.cend());
+    sorted.sort();
+    return sorted;
+}
 
 bool isScript(const QFileInfo& f) {
     static const QStringList suffixes = {"sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl"};
@@ -386,12 +493,16 @@ bool mountsWorkspace(const QString& workspaceRoot, const QString& homeDir) {
 QStringList buildArgs(const QString& program, const QStringList& args, const Options& opts) {
     const QString home = QDir::cleanPath(opts.homeDir.isEmpty() ? QDir::homePath() : opts.homeDir);
     QStringList out;
+    QList<Mount> systemMounts, mounts;
 
     for (const char* root : kSystemRoots) {
         const QString path = QString::fromLatin1(root);
         const QFileInfo info(path);
         if (info.isSymLink()) out << "--symlink" << info.symLinkTarget() << path;
-        else if (info.isDir()) out << "--ro-bind" << path << path;
+        else if (info.isDir()) {
+            out << "--ro-bind" << path << path;
+            systemMounts.append({QStringLiteral("--ro-bind"), path, path});
+        }
     }
     out << "--dev" << "/dev" << "--proc" << "/proc" << "--tmpfs" << "/tmp";
     // Home starts empty; only what's listed below comes back into it.
@@ -405,7 +516,12 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         if (resolv.startsWith("/run/")) m.add(QFileInfo(resolv).absolutePath(), false);
         m.add(QStringLiteral("/run/systemd/resolve"), false);
     }
-    for (const char* rel : kHomeReadOnly) m.add(home + '/' + QLatin1String(rel), false);
+    for (const char* rel : kHomeReadOnly) {
+        const QString path = home + '/' + QLatin1String(rel);
+        m.add(path, false);
+        if (const auto it = m.binds.find(path); it != m.binds.end())
+            it->split = QFileInfo(path).isDir() && holdsCredentials(QLatin1String(rel));
+    }
     for (const char* rel : kHomeReadWrite) m.add(home + '/' + QLatin1String(rel), true);
     for (const AgentConfig& c : kAgentConfig) m.protect(home + '/' + QLatin1String(c.path));
     for (const char* rel : kAgentDirs) {
@@ -459,9 +575,24 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     if (!opts.claudeStateCopy.isEmpty()) m.addFrom(opts.claudeStateCopy, home + "/.claude.json", true);
 
     // The person's own additions, which may include anything, even what's
-    // otherwise kept out.
-    for (const QString& p : opts.extraReadOnly) m.add(expandHome(p.trimmed(), home), false);
-    for (const QString& p : opts.extraReadWrite) m.add(expandHome(p.trimmed(), home), true);
+    // otherwise kept out. A credential file only when it's named itself: a
+    // folder around it says nothing about wanting the login inside.
+    QSet<QString> hidden;
+    for (const char* rel : kHomeCredentials) findCredentials(home, QString::fromLatin1(rel).split('/'), hidden);
+    QSet<QString> opened;
+    auto addExtra = [&](const QString& extra, bool writable) {
+        const QString path = QDir::cleanPath(expandHome(extra.trimmed(), home));
+        const QFileInfo info(path);
+        const QString real = info.canonicalFilePath();
+        if (!hidden.contains(real)) return m.add(path, writable);
+        opened.insert(real);
+        // For a link, what it leads to: bwrap can't mount over the link.
+        if (info.isSymLink()) m.add(real, writable);
+        if (!info.isSymLink() || !m.enclosed(path)) m.add(path, writable);
+    };
+    for (const QString& p : opts.extraReadOnly) addExtra(p, false);
+    for (const QString& p : opts.extraReadWrite) addExtra(p, true);
+    hidden -= opened;
     if (!opts.proofDir.isEmpty()) m.add(opts.proofDir, true);
 
     // The control socket: the restricted one, at the path programs inside
@@ -502,9 +633,19 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         m.addFrom(QStringLiteral("/dev/null"), opts.daemonSocketPath, false);
 
     for (auto it = m.binds.cbegin(); it != m.binds.cend(); ++it) {
-        if (it->tmpfs) out << "--tmpfs" << it.key();
-        else out << (it->writable ? "--bind" : "--ro-bind") << it->source << it.key();
+        // Split only where home's own tmpfs is around it: in a workspace that
+        // holds the folder, what isn't mounted read-only could be written.
+        if (it->tmpfs) mounts.append({QStringLiteral("--tmpfs"), QString(), it.key()});
+        else if (it->split && !m.enclosed(it.key())) mounts += splitFolder(it.key(), m, hidden);
+        else mounts.append({it->writable ? QStringLiteral("--bind") : QStringLiteral("--ro-bind"), it->source, it.key()});
     }
+    for (const Mount& mount : std::as_const(mounts)) {
+        if (mount.flag == QLatin1String("--tmpfs")) out << mount.flag << mount.destination;
+        else out << mount.flag << mount.source << mount.destination;
+    }
+    // Over everything mounted above, so nothing uncovers one. The -try only
+    // tells these from the sockets' covers (withoutVanishedProtects).
+    for (const QString& path : exposures(systemMounts + mounts, hidden)) out << "--ro-bind-try" << "/dev/null" << path;
     for (int i = 0; i + 1 < links.size(); i += 2) out << "--symlink" << links[i] << links[i + 1];
 
     for (const QString& name : opts.unsetEnv) out << "--unsetenv" << name;
@@ -644,7 +785,7 @@ QVariantList describeMounts(const QStringList& a) {
     for (int i = 0; i < a.size(); ++i) {
         const QString& flag = a[i];
         if (flag == "--") break;
-        if ((flag == "--bind" || flag == "--ro-bind") && i + 2 < a.size()) {
+        if ((flag == "--bind" || flag == "--ro-bind" || flag == "--ro-bind-try") && i + 2 < a.size()) {
             QVariantMap m{{"path", a[i + 2]}, {"mode", flag == "--bind" ? "rw" : "ro"}};
             if (a[i + 1] != a[i + 2]) m["source"] = a[i + 1];
             out << m;
@@ -659,6 +800,71 @@ QVariantList describeMounts(const QStringList& a) {
         }
     }
     return out;
+}
+
+bool writeClaudeStateCopy(const QString& stateFile, const QString& copy, const Placement& placement,
+                          const QString& homeDir, QString* problem) {
+    if (problem) problem->clear();
+    QJsonObject root;
+    QFile in(stateFile);
+    QJsonParseError parse{};
+    if (!in.open(QIODevice::ReadOnly)) {
+        if (problem) *problem = in.errorString();
+    } else {
+        const QJsonDocument doc = QJsonDocument::fromJson(in.readAll(), &parse);
+        if (doc.isObject()) root = doc.object();
+        else if (problem)
+            *problem = parse.error == QJsonParseError::NoError ? QStringLiteral("not a JSON object") : parse.errorString();
+    }
+
+    // Claude Code files a repository's settings under its root, and a linked
+    // worktree's under the main checkout's (a bare repository's own folder).
+    const QString workspace = QDir::cleanPath(placement.workspaceRoot);
+    QStringList own{workspace, QDir::cleanPath(placement.workingDirectory)};
+    if (!placement.gitCommonDir.isEmpty()) {
+        const QFileInfo common(QDir::cleanPath(placement.gitCommonDir));
+        own << (common.fileName() == QLatin1String(".git") ? common.path() : common.filePath());
+    }
+    const bool mounted = mountsWorkspace(workspace, homeDir);
+    auto isOwn = [&](const QString& path) {
+        return own.contains(path) || (mounted && within(path, workspace));
+    };
+    const QString trusted = QStringLiteral("hasTrustDialogAccepted");
+    QJsonObject projects;
+    const QJsonObject all = root.value(QStringLiteral("projects")).toObject();
+    for (auto it = all.begin(); it != all.end(); ++it) {
+        if (isOwn(it.key())) {
+            projects[it.key()] = it.value();
+        } else if (it.value().toObject().value(trusted).toBool()) {
+            // Trusting a folder covers what's in it: only that is kept.
+            for (const QString& dir : std::as_const(own))
+                if (within(dir, it.key())) projects[it.key()] = QJsonObject{{trusted, true}};
+        }
+    }
+    if (root.contains(QStringLiteral("projects"))) root[QStringLiteral("projects")] = projects;
+
+    // Where the person's GitHub repositories are checked out, here and on
+    // other machines.
+    const QString repoPaths = QStringLiteral("githubRepoPaths");
+    if (root.contains(repoPaths)) {
+        QJsonObject kept;
+        const QJsonObject repos = root.value(repoPaths).toObject();
+        for (auto it = repos.begin(); it != repos.end(); ++it) {
+            QJsonArray paths;
+            for (const QJsonValue& path : it.value().toArray())
+                if (isOwn(path.toString())) paths.append(path);
+            if (!paths.isEmpty()) kept[it.key()] = paths;
+        }
+        root[repoPaths] = kept;
+    }
+    root.remove(QStringLiteral("otherHostRepoPaths"));
+
+    QFile::remove(copy);
+    QSaveFile out(copy);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    return out.commit();
 }
 
 bool trustInClaudeState(const QString& stateFile, const QStringList& dirs, QString* error) {

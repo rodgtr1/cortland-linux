@@ -401,9 +401,6 @@ private:
     void userInput(const QByteArray& bytes);
     void finishRecord(int exitCode);
     QStringList paneEnvironment() const;
-    // Wraps the program in bwrap for a sandboxed pane, and settles `dir`.
-    // False when the pane must not start (no bwrap).
-    bool applySandbox(QString& program, QStringList& args, QStringList& env, QString& dir);
     // The pane's shell: the root process, or the first one inside bwrap.
     pid_t shellPid() const;
     void updateMetrics();

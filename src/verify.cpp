@@ -918,6 +918,13 @@ QStringList withoutVanishedProtects(const QStringList& args) {
     };
     QStringList out;
     for (qsizetype i = 0; i < args.size(); ++i) {
+        // The cover over a credential file (Sandbox::buildArgs) that was removed
+        // or logged out of since: nothing to cover, and nowhere to put it.
+        if (args[i] == QLatin1String("--ro-bind-try") && i + 2 < args.size() &&
+            args[i + 1] == QLatin1String("/dev/null") && !QFileInfo::exists(args[i + 2])) {
+            i += 2;
+            continue;
+        }
         if (args[i] == QLatin1String("--ro-bind") && i + 2 < args.size() && args[i + 1] == args[i + 2] &&
             args[i + 1].startsWith(QLatin1Char('/')) && !QFileInfo::exists(args[i + 1]) &&
             enclosingReadOnly(args[i + 2])) {
@@ -954,8 +961,8 @@ QStringList withoutPaneEnv(const QStringList& args) {
     for (qsizetype i = 0; i < args.size(); ++i) {
         const QString& flag = args[i];
         int operands = 0;
-        if (flag == QLatin1String("--bind") || flag == QLatin1String("--ro-bind") || flag == QLatin1String("--symlink") ||
-            flag == QLatin1String("--setenv"))
+        if (flag == QLatin1String("--bind") || flag == QLatin1String("--ro-bind") ||
+            flag == QLatin1String("--ro-bind-try") || flag == QLatin1String("--symlink") || flag == QLatin1String("--setenv"))
             operands = 2;
         else if (flag == QLatin1String("--tmpfs") || flag == QLatin1String("--dev") || flag == QLatin1String("--proc") ||
                  flag == QLatin1String("--chdir") || flag == QLatin1String("--unsetenv"))

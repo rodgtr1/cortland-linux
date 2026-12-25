@@ -177,6 +177,7 @@ Result prepare(const Spec& spec) {
         opts.extraReadOnly = spec.sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
                              QStringList{droppaths::pasteDirectory()};
 
+        QString claudeStateProblem;
         const QString state = home + QStringLiteral("/.claude.json");
         if (spec.sandboxClaudeState && QFileInfo(state).isFile()) {
             const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
@@ -188,9 +189,7 @@ Result prepare(const Spec& spec) {
                                       ? spec.paneId
                                       : QString::number(QCoreApplication::applicationPid());
             const QString copy = folder + QLatin1Char('/') + owner + QStringLiteral(".claude.json");
-            QFile::remove(copy);
-            if (QFile::copy(state, copy)) {
-                QFile::setPermissions(copy, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            if (Sandbox::writeClaudeStateCopy(state, copy, placement, home, &claudeStateProblem)) {
                 opts.claudeStateCopy = copy;
                 out.claudeStateCopy = copy;
                 // Only in this copy: the real file is never changed.
@@ -240,6 +239,11 @@ Result prepare(const Spec& spec) {
             notices << QStringLiteral(
                 "Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
                 "pane in a project folder to work on its files.");
+        }
+        if (!claudeStateProblem.isEmpty()) {
+            notices << QStringLiteral(
+                "Claude Code starts here without your settings from ~/.claude.json, which couldn't be read (%1).")
+                           .arg(claudeStateProblem);
         }
         if (opts.allowNetwork && !(out.scopedToSelf && Pty::canScopeToSelf())) {
             notices << QStringLiteral(
