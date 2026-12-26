@@ -372,9 +372,12 @@ bool EgressProxy::listen(const QString& socketPath, QString* error) {
         return failed(QStringLiteral("the path is empty or too long for a socket"));
     std::memcpy(addr.sun_path, path.constData(), size_t(path.size()));
 
+    // Made for this user only from the start. QDir::mkpath can't do that in the
+    // Qt 6.7 that packaged cortlandds are built with.
     const QString folder = QFileInfo(socketPath).absolutePath();
     if (!QFileInfo::exists(folder) &&
-        !QDir().mkpath(folder, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner))
+        (!QDir().mkpath(QFileInfo(folder).path()) ||
+         (::mkdir(QFile::encodeName(folder).constData(), 0700) != 0 && errno != EEXIST)))
         return failed(QStringLiteral("can't create its folder"));
     struct stat info{};
     if (::lstat(path.constData(), &info) == 0) {
