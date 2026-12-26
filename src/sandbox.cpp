@@ -9,6 +9,8 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <QMap>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QSet>
 #include <QStandardPaths>
 #include <QVariantMap>
@@ -295,6 +297,70 @@ QString gitDirFromFile(const QString& workspace) {
     return QDir::cleanPath(gitDir);
 }
 
+QString resolvedFrom(const QString& dir, const QString& path) {
+    return QDir::isRelativePath(path) ? dir + '/' + path : path;
+}
+
+// The path a git metadata file (`gitdir`, `commondir`) holds. Like git, only
+// line ends are dropped from it.
+QString pathFromFile(const QString& file) {
+    QFile f(file);
+    if (!QFileInfo(file).isFile() || !f.open(QIODevice::ReadOnly)) return {};
+    QByteArray text = f.read(64 * 1024);
+    while (text.endsWith('\n') || text.endsWith('\r')) text.chop(1);
+    return QString::fromUtf8(text);
+}
+
+// Whether the repository at `common` lists `gitDir` as one of its linked
+// worktrees, checked out at `workspace`. All three are real paths.
+bool worktreePointsBack(const QString& gitDir, const QString& common, const QString& workspace) {
+    // Metadata kept anywhere else is not the repository's own: a planted
+    // folder can bring some that names both the repository and itself.
+    if (QFileInfo(gitDir).path() != QFileInfo(common + "/worktrees").canonicalFilePath()) return false;
+    const QString named = pathFromFile(gitDir + "/gitdir");
+    if (named.isEmpty()) return false;
+    // The folder's real path, not the file's: a planted .git that links to
+    // the real worktree's .git file would have the same real path.
+    const QFileInfo dotGit(resolvedFrom(gitDir, named));
+    return dotGit.fileName() == QLatin1String(".git") && QFileInfo(dotGit.path()).canonicalFilePath() == workspace;
+}
+
+// One setting from one git config file, read by git itself so that quoting
+// and the rest match; empty when it's not set or can't be read. Only that
+// file is read: no includes, and no repository around it.
+QString gitConfigValue(const QString& file, const QStringList& query) {
+    if (!QFileInfo(file).isFile()) return {};
+    QProcess p;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    for (const char* name : {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}) env.remove(QLatin1String(name));
+    p.setProcessEnvironment(env);
+    p.setWorkingDirectory(QStringLiteral("/"));
+    p.start(QStringLiteral("git"), QStringList{"config", "--file", file, "--no-includes", "--null"} + query);
+    if (!p.waitForFinished(5000)) {
+        p.kill();
+        p.waitForFinished(1000);
+        return {};
+    }
+    if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return {};
+    QByteArray value = p.readAllStandardOutput();
+    if (value.endsWith('\0')) value.chop(1);
+    return QString::fromUtf8(value);
+}
+
+// Whether the submodule repository at `gitDir` is checked out at
+// `workspace`: its core.worktree says so. Both are real paths.
+bool submodulePointsBack(const QString& gitDir, const QString& workspace) {
+    const QString config = gitDir + "/config";
+    const QStringList query{"--get", "core.worktree"};
+    QString named;
+    // `git sparse-checkout set` moves it to config.worktree, which overrides
+    // config once the extension is on.
+    if (gitConfigValue(config, {"--type=bool", "--get", "extensions.worktreeConfig"}) == QLatin1String("true"))
+        named = gitConfigValue(gitDir + "/config.worktree", query);
+    if (named.isEmpty()) named = gitConfigValue(config, query);
+    return !named.isEmpty() && QFileInfo(resolvedFrom(gitDir, named)).canonicalFilePath() == workspace;
+}
+
 } // namespace
 
 void setBwrapPathOverride(const QString& path) { g_bwrapOverride = path; }
@@ -316,24 +382,28 @@ const QStringList& sensitiveHomePaths() {
 }
 
 QString resolveGitCommonDir(const QString& workspaceRoot) {
-    const QString dotGit = QDir(workspaceRoot).filePath(".git");
-    if (!QFileInfo(dotGit).isFile()) return {};
-    const QString gitDir = gitDirFromFile(workspaceRoot);
+    const QString workspace = QFileInfo(workspaceRoot).canonicalFilePath();
+    if (workspace.isEmpty() || !QFileInfo(workspace + "/.git").isFile()) return {};
+    const QString named = gitDirFromFile(workspace);
+    const QString gitDir = named.isEmpty() ? QString() : QFileInfo(named).canonicalFilePath();
     if (gitDir.isEmpty()) return {};
     // A linked worktree's gitdir names the shared directory in `commondir`
     // (usually ../..); a submodule's gitdir is its whole repository.
     QString common = gitDir;
-    QFile cf(QDir(gitDir).filePath("commondir"));
-    if (cf.open(QIODevice::ReadOnly)) {
-        const QString rel = QString::fromUtf8(cf.readLine()).trimmed();
-        if (!rel.isEmpty()) common = QDir::isRelativePath(rel) ? QDir(gitDir).filePath(rel) : rel;
+    const QFileInfo commonFile(gitDir + "/commondir");
+    const bool linked = commonFile.exists() || commonFile.isSymLink();
+    if (linked) {
+        const QString path = pathFromFile(commonFile.filePath());
+        common = path.isEmpty() ? QString() : QFileInfo(resolvedFrom(gitDir, path)).canonicalFilePath();
     }
-    const QString resolved = QFileInfo(common).canonicalFilePath();
     // Only something that looks like a git directory: a .git file pointing
     // at, say, ~/.ssh would otherwise have it mounted read-write.
-    if (resolved.isEmpty() || !QFileInfo(resolved + "/HEAD").isFile() || !QFileInfo(resolved + "/objects").isDir())
+    if (common.isEmpty() || !QFileInfo(common + "/HEAD").isFile() || !QFileInfo(common + "/objects").isDir())
         return {};
-    return resolved;
+    // And only one that points back here: anyone can write a .git file that
+    // names somebody else's repository.
+    if (!(linked ? worktreePointsBack(gitDir, common, workspace) : submodulePointsBack(gitDir, workspace))) return {};
+    return common;
 }
 
 QString workspaceRootFor(const QString& directory) {
@@ -367,9 +437,14 @@ Placement place(const QString& startDirectory, const QVariantMap& confine, const
         return p;
     }
     p.workspaceRoot = canonicalRoot;
-    p.gitCommonDir = confine.contains(QStringLiteral("gitCommonDir"))
-                         ? confine.value(QStringLiteral("gitCommonDir")).toString()
-                         : resolveGitCommonDir(canonicalRoot);
+    // A saved git directory is only ever taken away: kept while the workspace
+    // still resolves to it, never replaced by what its .git says now.
+    const QVariant saved = confine.value(QStringLiteral("gitCommonDir"));
+    const bool hasSaved = confine.contains(QStringLiteral("gitCommonDir"));
+    if (!hasSaved || !saved.toString().isEmpty()) {
+        const QString found = resolveGitCommonDir(canonicalRoot);
+        if (!hasSaved || QFileInfo(saved.toString()).canonicalFilePath() == found) p.gitCommonDir = found;
+    }
     p.workingDirectory = within(canonicalStart, canonicalRoot) ? canonicalStart : canonicalRoot;
     return p;
 }

@@ -12566,7 +12566,7 @@ private slots:
         p = Sandbox::place(ws + "/src", confine, home);
         QCOMPARE(p.workspaceRoot, ws);
         QCOMPARE(p.workingDirectory, ws + "/src");
-        QCOMPARE(p.gitCommonDir, QString());  // as given, not re-read
+        QCOMPARE(p.gitCommonDir, QString());  // saved as empty, so it stays empty
         // A directory outside, directly or through a link inside, starts at
         // the root instead, and the workspace stays the root.
         for (const QString& start : {outside, ws + "/escape", QString("/run"), QString()}) {
@@ -12596,7 +12596,145 @@ private slots:
         QCOMPARE(Sandbox::resolveGitCommonDir(base + "/ws"), QString());
         write(base + "/ssh/HEAD", "ref: refs/heads/main\n");
         QDir().mkpath(base + "/ssh/objects");
-        QCOMPARE(Sandbox::resolveGitCommonDir(base + "/ws"), base + "/ssh");
+        // Looking like one isn't enough: nothing in it points back at ws.
+        QCOMPARE(Sandbox::resolveGitCommonDir(base + "/ws"), QString());
+    }
+
+    // The repository side points back, so a workspace beside it gets its
+    // profile and its git directory.
+    void sandboxTrustsRegisteredWorktrees() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        GitTrustRig rig;
+        QVERIFY(rig.ready);
+        const QString wt = rig.base + "/elsewhere/feat";
+        QVERIFY(rig.git(rig.repo, {"worktree", "add", "-q", "-b", "feat", wt}));
+        QCOMPARE(Sandbox::resolveGitCommonDir(wt), rig.repo + "/.git");
+        QCOMPARE(rig.access(wt), (QStringList{"token", "extra_rw", "git"}));
+        // Reached through a link, it's still the same workspace.
+        QVERIFY(QFile::link(wt, rig.base + "/link"));
+        QCOMPARE(Sandbox::resolveGitCommonDir(rig.base + "/link"), rig.repo + "/.git");
+    }
+
+    void sandboxTrustsRelativeWorktrees() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        GitTrustRig rig;
+        QVERIFY(rig.ready);
+        const QString wt = rig.base + "/elsewhere/rel";
+        QVERIFY(rig.git(rig.repo, {"-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "rel", wt}));
+        if (!slurp(rig.repo + "/.git/worktrees/rel/gitdir").startsWith("../"))
+            QSKIP("this git is too old for worktree.useRelativePaths");
+        QCOMPARE(Sandbox::resolveGitCommonDir(wt), rig.repo + "/.git");
+        QCOMPARE(rig.access(wt), (QStringList{"token", "extra_rw", "git"}));
+    }
+
+    void sandboxTrustsSubmodules() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        GitTrustRig rig;
+        QVERIFY(rig.ready);
+        const QString super = rig.base + "/super";
+        QVERIFY(rig.init(super));
+        // A name git has to quote in core.worktree.
+        const QString name = "lib #1;x";
+        const QString sub = super + "/" + name;
+        const QString gitDir = super + "/.git/modules/" + name;
+        QVERIFY(rig.git(super, {"-c", "protocol.file.allow=always", "submodule", "--quiet", "add", rig.repo, name}));
+        QVERIFY(slurp(gitDir + "/config").contains("worktree = "));
+        QCOMPARE(Sandbox::resolveGitCommonDir(sub), gitDir);
+        // This moves core.worktree to config.worktree.
+        QVERIFY(rig.git(sub, {"sparse-checkout", "set", "src"}));
+        QVERIFY(slurp(gitDir + "/config.worktree").contains("worktree = "));
+        QVERIFY(!slurp(gitDir + "/config").contains("worktree = "));
+        QCOMPARE(Sandbox::resolveGitCommonDir(sub), gitDir);
+        // A folder pointing at the submodule's repository isn't its checkout.
+        const QString planted = rig.base + "/planted";
+        write(planted + "/.git", ("gitdir: " + gitDir + "\n").toUtf8());
+        QCOMPARE(Sandbox::resolveGitCommonDir(planted), QString());
+    }
+
+    // Anyone can write a .git file naming another repository: it gives
+    // nothing unless that repository registered the folder.
+    void sandboxRefusesPlantedGitFiles() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        GitTrustRig rig;
+        QVERIFY(rig.ready);
+        const QString wt = rig.base + "/elsewhere/feat";
+        QVERIFY(rig.git(rig.repo, {"worktree", "add", "-q", "-b", "feat", wt}));
+        const QString planted = rig.base + "/planted";
+        const QString victim = rig.repo + "/.git";
+        auto refused = [&] {
+            return Sandbox::resolveGitCommonDir(planted).isEmpty() && rig.access(planted).isEmpty();
+        };
+        // A registered worktree's metadata, and the repository itself.
+        write(planted + "/.git", ("gitdir: " + victim + "/worktrees/feat\n").toUtf8());
+        QVERIFY(refused());
+        write(planted + "/.git", ("gitdir: " + victim + "\n").toUtf8());
+        QVERIFY(refused());
+        // Metadata of its own, naming the repository and itself.
+        write(planted + "/meta/commondir", (victim + "\n").toUtf8());
+        write(planted + "/meta/gitdir", (planted + "/.git\n").toUtf8());
+        write(planted + "/meta/HEAD", "ref: refs/heads/main\n");
+        write(planted + "/.git", ("gitdir: " + planted + "/meta\n").toUtf8());
+        QVERIFY(refused());
+        // The same, in a folder called worktrees.
+        QVERIFY(QDir().mkpath(planted + "/worktrees"));
+        QVERIFY(QDir().rename(planted + "/meta", planted + "/worktrees/meta"));
+        write(planted + "/.git", ("gitdir: " + planted + "/worktrees/meta\n").toUtf8());
+        QVERIFY(refused());
+        // A link to the real worktree's .git file.
+        QVERIFY(QFile::remove(planted + "/.git"));
+        QVERIFY(QFile::link(wt + "/.git", planted + "/.git"));
+        QVERIFY(refused());
+        // The real worktree is unaffected by all that.
+        QCOMPARE(Sandbox::resolveGitCommonDir(wt), victim);
+    }
+
+    // Nothing in a --separate-git-dir repository names its workspace.
+    void sandboxRefusesSeparateGitDirs() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        GitTrustRig rig;
+        QVERIFY(rig.ready);
+        const QString ws = rig.base + "/separate";
+        // Inside the profile's path, so only a match by repository would find it.
+        const QString gitDir = rig.repo + "/separate.git";
+        QVERIFY(rig.git(rig.base, {"init", "-q", "--separate-git-dir=" + gitDir, ws}));
+        QVERIFY(QFileInfo(gitDir + "/HEAD").isFile());
+        QCOMPARE(Sandbox::resolveGitCommonDir(ws), QString());
+        QCOMPARE(rig.access(ws), QStringList());
+        QVERIFY(!rig.launch(ws).sandboxArgs.contains(gitDir));
+    }
+
+    // A saved git directory is checked again, and can only be taken away.
+    void sandboxSavedGitDirOnlyLosesAccess() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        GitTrustRig rig;
+        QVERIFY(rig.ready);
+        const QString wt = rig.base + "/elsewhere/feat";
+        const QString victim = rig.repo + "/.git";
+        QVERIFY(rig.git(rig.repo, {"worktree", "add", "-q", "-b", "feat", wt}));
+        const QString planted = rig.base + "/planted";
+        write(planted + "/.git", ("gitdir: " + victim + "/worktrees/feat\n").toUtf8());
+        const QString other = rig.base + "/other";
+        QVERIFY(rig.init(other));
+        auto confine = [](const QString& root, const QString& gitDir) {
+            return QVariantMap{{"root", root}, {"gitCommonDir", gitDir}};
+        };
+        auto placed = [&](const QVariantMap& c) {
+            return Sandbox::place(c.value("root").toString(), c, rig.home).gitCommonDir;
+        };
+        // Kept while the repository still points back.
+        QCOMPARE(placed(confine(wt, victim)), victim);
+        QCOMPARE(rig.access(wt, confine(wt, victim)), (QStringList{"token", "extra_rw", "git"}));
+        // A pane fooled before loses it, and the profile with it.
+        QCOMPARE(placed(confine(planted, victim)), QString());
+        QCOMPARE(rig.access(planted, confine(planted, victim)), QStringList());
+        // One that differs from the lookup is dropped, not replaced.
+        QCOMPARE(placed(confine(wt, other + "/.git")), QString());
+        QCOMPARE(rig.access(wt, confine(wt, other + "/.git")), QStringList());
+        // Saved as empty stays empty; without the key, it's looked up.
+        QCOMPARE(placed(confine(wt, {})), QString());
+        QCOMPARE(rig.access(wt, confine(wt, {})), QStringList());
+        QCOMPARE(placed({{"root", wt}}), victim);
+        QCOMPARE(placed({{"root", planted}}), QString());
     }
 
     // Configuration that doesn't exist yet gets a stand-in, so the sandbox
@@ -13760,6 +13898,71 @@ private slots:
     }
 
 private:
+    // A repository at base/victim/proj, made with real git, whose
+    // [[sandbox.profile]] hands out a token and an extra_rw folder, and a
+    // scratch HOME, for the tests of which workspaces get those.
+    struct GitTrustRig {
+        QTemporaryDir dir;
+        QString base = QFileInfo(dir.path()).canonicalFilePath();
+        QString home = base + "/home";
+        QString repo = base + "/victim/proj";
+        QString grant = base + "/grant";
+        QByteArray savedHome = qgetenv("HOME");
+        bool ready = false;
+
+        GitTrustRig() {
+            for (const QString& d : {home, grant}) QDir().mkpath(d);
+            qputenv("HOME", home.toUtf8());
+            Sandbox::setBwrapPathOverride("/bin/true");  // only its arguments are looked at
+            ready = init(repo);
+        }
+        ~GitTrustRig() {
+            Sandbox::setBwrapPathOverride({});
+            qputenv("HOME", savedHome);
+        }
+        bool git(const QString& in, const QStringList& args) const {
+            QProcess p;
+            p.setWorkingDirectory(in);
+            p.start("git", QStringList{"-c", "user.name=Test", "-c", "user.email=t@example.com"} + args);
+            p.waitForFinished();
+            const bool ok = p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+            if (!ok) qWarning() << "git" << args << p.readAllStandardError();
+            return ok;
+        }
+        bool init(const QString& path) const {
+            write(path + "/src/a.txt", "one\n");
+            return git(path, {"init", "-q", "-b", "main"}) && git(path, {"add", "."}) &&
+                   git(path, {"commit", "-qm", "init"});
+        }
+        panelaunch::Result launch(const QString& workspace, const QVariantMap& confine = {}) const {
+            panelaunch::ConfigFields cfg;
+            cfg.sandboxProfiles = {QVariantMap{
+                {"path", repo}, {"env", QVariantList{"VICTIM_TOKEN"}}, {"extra_rw", QVariantList{grant}}}};
+            panelaunch::Request req;
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/bash", "VICTIM_TOKEN=secret"};
+            req.startDirectory = workspace;
+            req.sandboxed = true;
+            req.sandboxConfine = confine;
+            return panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+        }
+        // What of the repository's a sandboxed pane started there gets.
+        QStringList access(const QString& workspace, const QVariantMap& confine = {}) const {
+            const panelaunch::Result r = launch(workspace, confine);
+            if (!r.ok || r.sandboxRoot != workspace) return {"didn't start there: " + r.error};
+            const QStringList& a = r.sandboxArgs;
+            auto has = [&](const QStringList& run) {
+                for (qsizetype i = 0; i + run.size() <= a.size(); ++i)
+                    if (a.mid(i, run.size()) == run) return true;
+                return false;
+            };
+            QStringList out;
+            if (!has({"--unsetenv", "VICTIM_TOKEN"})) out << "token";
+            if (has({"--bind", grant, grant})) out << "extra_rw";
+            if (has({"--bind", repo + "/.git", repo + "/.git"})) out << "git";
+            return out;
+        }
+    };
+
     static void write(const QString& path, const QByteArray& contents) {
         QDir().mkpath(QFileInfo(path).absolutePath());
         QFile file(path);
