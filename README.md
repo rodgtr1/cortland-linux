@@ -92,13 +92,13 @@ and building from source.
   panes aren't sandboxed unless you set `[sandbox] enabled = true`; queue
   workers are by default. What a sandboxed pane can still reach:
   - **Agents' own folders** (`~/.claude`, `~/.codex`, and the like), with
-    their logins. Claude Code and Pi see only this project's conversations
-    there (see below). Codex, Gemini and Antigravity don't keep theirs by
-    project, so those of your other projects can be read, as can Codex's
-    `config.toml`. So can a few files that name your other projects without
-    their content (Pi's `trust.json`, Claude Code's list of plugins), and the
-    memory your own Claude Code subagents keep for all projects
-    (`~/.claude/agent-memory`).
+    their logins (Codex's without the part that can renew it). Claude Code, Pi
+    and Codex see only this project's conversations there (see below). Gemini
+    and Antigravity don't keep theirs by project, so those of your other
+    projects can be read. So can a few files that name your other projects
+    without their content (Codex's `config.toml`, Pi's `trust.json`, Claude
+    Code's list of plugins), and the memory your own Claude Code subagents keep
+    for all projects (`~/.claude/agent-memory`).
   - **The network**, on by default, so an agent misled by something it reads
     could send out anything it can read. It also reaches services on this
     machine's localhost and your local network, such as databases, dev
@@ -147,12 +147,42 @@ and building from source.
     files from before the pane started. Prompt history starts with this
     project's prompts, and those typed in the pane aren't added to it.
 
+  Codex keeps every project's conversations, prompts and databases together.
+  So a sandboxed pane has another folder in place of `~/.codex`, shared by the
+  sandboxed panes of its workspace and kept between them, under
+  `~/.local/state/cortland/sandbox-agents`:
+  - **Conversations** started in the workspace are there, and stay in
+    `~/.codex/sessions` too: each is one file with two names. Session Recall and
+    `codex resume <id>` find them inside and outside. One begun in a sandbox is
+    put in the real folder when Codex reports to Cortland, or at the latest when
+    the pane closes. The list that `codex resume` shows may leave one out until
+    it has been resumed once by its id.
+  - **Hidden even though they're this project's:** conversations that Codex has
+    compressed (it does so to ones unused for a week; resume one outside to
+    unpack it) and archived ones. Prompts you type in sandboxed panes stay in
+    that workspace's own history. If you delete a conversation outside, the
+    workspace's sandboxed panes still have it.
+  - **Your settings** (`config.toml`, `AGENTS.md`, rules, prompts, skills,
+    hooks, plugins, and scripts right in `~/.codex`) are there, read-only. Codex
+    can't add or update a plugin in a sandbox.
+  - **Your login** is copied in without its refresh token, so nothing inside can
+    renew it or change the one you use. When it's about to expire (about every
+    10 days) and a sandboxed pane uses Codex, Cortland starts your own Codex in
+    the background, outside the sandbox and away from any project, to renew it.
+    It does nothing else there and is then stopped. After three failures it
+    stops trying until you sign in again. Codex inside then says that its access
+    token couldn't be refreshed: sign in in an ordinary pane, and it carries on.
+    A sign-in inside a sandbox isn't kept, and signing out outside removes the
+    copies. Logins to MCP servers that Codex saved in a file are copied the same
+    way, but Cortland doesn't renew those.
+
   Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
-  `~/.claude/projects`, `~/.claude/plans` or `~/.claude/history.jsonl`; naming
-  `~/.claude` isn't enough.
+  `~/.claude/projects`, `~/.claude/plans`, `~/.claude/history.jsonl` or
+  `~/.codex/sessions`; naming `~/.claude` isn't enough. Naming `~/.codex` in
+  `extra_rw` gives sandboxed panes the real one, with everything in it.
 
   One more limit: the read-only settings files sit in folders the sandbox can
-  write to (`.git`, `~/.claude`, `~/.codex`, and the like), and each is kept
+  write to (`.git`, `~/.claude`, `~/.gemini`, and the like), and each is kept
   read-only by its own mount. A program outside the sandbox that replaces such
   a file rather than editing it in place (as `git config`, `git push -u` and
   many editors do) removes that mount in sandboxes already running, so the new

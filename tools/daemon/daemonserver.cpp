@@ -11,6 +11,7 @@
 #include "proofdir.h"
 #include "ptyprocess.h"
 #include "riskalarm.h"
+#include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "turncoordinator.h"
 #include "verify.h"
@@ -554,6 +555,21 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
         tidyProofDirs();
     });
     m_proofDirTimer.start();
+    // Of the panes that ended while no cortlandd ran, and the login's copies.
+    m_codexLogin = new CodexLogin(panelaunch::sandboxAgentsBase(), QDir::homePath(),
+        [this] {
+            return std::any_of(m_sessions.cbegin(), m_sessions.cend(), [](const DaemonSession* s) {
+                return s->isSandboxed() && !s->exited && codexsandbox::used(panelaunch::sandboxAgentsBase(), s->sandboxRoot());
+            });
+        },
+        [this] {
+            if (m_windowEnv.isEmpty()) return QProcessEnvironment::systemEnvironment();
+            QProcessEnvironment env;
+            for (const QString& e : std::as_const(m_windowEnv))
+                env.insert(e.section(QLatin1Char('='), 0, 0), e.section(QLatin1Char('='), 1));
+            return env;
+        }, this);
+    connect(m_codexLogin, &CodexLogin::log, this, [](const QString& m) { logMessage(QStringLiteral("cortlandd"), m); });
     m_fsPool.setMaxThreadCount(4);
     initStateSubsystem();
 }
@@ -1833,7 +1849,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s) return;
     if (s->agent) s->agent->processExited(s->isWorker());
-    if (s->isSandboxed()) sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), true);
+    if (s->isSandboxed()) publishConversations(s, true);
     s->closeProxy();
     dropChecks(s, true);
     onWorkerSessionExited(s, exitCode);
@@ -1891,6 +1907,15 @@ void DaemonServer::tidyProofDirs() {
     QStringList live;
     for (const DaemonSession* s : std::as_const(m_sessions)) live << s->paneId();
     sandboxsessions::tidy(panelaunch::sandboxSessionsBase(), live);
+    QStringList roots;
+    for (const DaemonSession* s : std::as_const(m_sessions))
+        if (s->isSandboxed() && !s->exited) roots << s->sandboxRoot();
+    codexsandbox::tidy(panelaunch::sandboxAgentsBase(), roots);
+}
+
+void DaemonServer::publishConversations(const DaemonSession* s, bool closing) {
+    sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), closing);
+    codexsandbox::publish(panelaunch::sandboxAgentsBase(), s->sandboxRoot(), closing);
 }
 
 void DaemonServer::tidyProofFiles() {
@@ -1970,7 +1995,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     s->attachments.clear();
     if (terminateProcess && s->pty) s->pty->terminate();
     s->closeProxy();
-    if (terminateProcess && s->isSandboxed()) sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), true);
+    if (terminateProcess && s->isSandboxed()) publishConversations(s, true);
     // Its pty's exit signal goes with it: a worker that hadn't exited sends
     // no exit event, so a queue item it worked on is told here (before its
     // task's pane mapping is forgotten).

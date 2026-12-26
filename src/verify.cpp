@@ -973,6 +973,8 @@ QStringList withoutVanishedSessions(const QStringList& args) {
             if (from.endsWith(QLatin1String("/history.jsonl")))
                 out << QStringLiteral("--ro-bind") << QStringLiteral("/dev/null") << to;
             else out << QStringLiteral("--tmpfs") << to;
+        } else if (from.contains(QLatin1String("/sandbox-agents/"))) {
+            out << QStringLiteral("--tmpfs") << to;  // the workspace's own (codexsandbox.h)
         } else if (from != to || !inStore) {
             out << args[i] << from << to;
         }

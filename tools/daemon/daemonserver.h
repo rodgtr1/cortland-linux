@@ -1,6 +1,7 @@
 #pragma once
 
 #include "agentmail.h"
+#include "codexlogin.h"
 #include "daemonprotocol.h"
 #include "headlessvt.h"
 #include "proof.h"
@@ -393,6 +394,8 @@ private:
     void pruneExitedSessions();
     // Marks this daemon's panes' proof folders as in use, then deletes old ones.
     void tidyProofDirs();
+    // Puts what a sandboxed pane's agents wrote where they are looked for outside.
+    void publishConversations(const DaemonSession* s, bool closing);
     // The same for proofs' own files (prooffiles.h): those of the ones that
     // can still be opened stay.
     void tidyProofFiles();
@@ -1484,6 +1487,7 @@ private:
     QTimer m_idleTimer;
     QTimer m_exitedPruneTimer;
     QTimer m_proofDirTimer{this};
+    CodexLogin* m_codexLogin = nullptr;
     // Task files changed by log entries, written together a moment later
     // (250 ms) instead of once per entry; see markTaskDirty.
     QTimer m_taskSaveTimer;

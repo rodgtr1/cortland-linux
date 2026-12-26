@@ -1802,7 +1802,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             // Begun where no folder was mounted: its transcript is put where
             // everything here looks for it.
             if (s->isSandboxed() && !s->logPath.isEmpty() && !QFileInfo::exists(s->logPath))
-                sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), paneId, false);
+                publishConversations(s, false);
             // A queue worker's or reviewer's conversation, once its transcript says (docs/queue.md, "Resume").
             if (!s->logPath.isEmpty() && isQueueLead(m_parentOf.value(paneId))) queueRecordConversation(paneId);
         }

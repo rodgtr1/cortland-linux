@@ -67,6 +67,7 @@
 #include "serverbanner.h"
 #include "remotetransport.h"
 #include "sandbox.h"
+#include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "bwraptest.h"
 #include "textdiff.h"
@@ -11999,7 +12000,12 @@ private slots:
         QVERIFY(has("--bind", home + "/.claude"));
         // ~/.claude.json holds MCP servers: never the real file, only a copy.
         QVERIFY(!joined.contains(home + "/.claude.json"));
-        QVERIFY(has("--bind", home + "/.codex"));
+        // Codex's holds every project's conversations: the workspace's own
+        // folder is in its place, or nothing.
+        QVERIFY(!joined.contains("--bind\n" + home + "/.codex\n") && joined.contains("--tmpfs\n" + home + "/.codex\n"));
+        Sandbox::Options withCodex = o;
+        withCodex.codexDir = ws;
+        QVERIFY(Sandbox::buildArgs("/bin/sh", {}, withCodex).join('\n').contains("--bind\n" + ws + '\n' + home + "/.codex\n"));
         QVERIFY(has("--ro-bind", home + "/.bashrc"));
         QVERIFY(has("--ro-bind", home + "/.local/bin"));
         // Cortland's folder is never mounted whole (the real socket is in
@@ -12261,14 +12267,17 @@ private slots:
 
         // Where the host has no snapshot folder yet: it's made first, empty,
         // and the sandbox still gets its own, writable, without adding to it.
-        QDir(home + "/.codex/shell_snapshots").removeRecursively();
-        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).contains(home + "/.codex/shell_snapshots"));
-        QCOMPARE(run("echo own > " + home + "/.codex/shell_snapshots/snapshot.sh"), 0);
-        QVERIFY(hostFiles(home + "/.codex/shell_snapshots").isEmpty());
+        const QString claudes = snapshotDirs.first();
+        QDir(claudes).removeRecursively();
+        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).contains(claudes));
+        QCOMPARE(run("echo own > " + claudes + "/snapshot.sh"), 0);
+        QVERIFY(hostFiles(claudes).isEmpty());
         // And where nothing made it: bwrap makes the mount point itself.
-        QDir(home + "/.codex/shell_snapshots").removeRecursively();
-        QCOMPARE(run("echo own > " + home + "/.codex/shell_snapshots/snapshot.sh"), 0);
-        QVERIFY(hostFiles(home + "/.codex/shell_snapshots").isEmpty());
+        for (const QString& d : snapshotDirs) {
+            QDir(d).removeRecursively();
+            QCOMPARE(run("echo own > " + d + "/snapshot.sh"), 0);
+            QVERIFY(hostFiles(d).isEmpty());
+        }
     }
 
     // Real git under bwrap: commits work in the main checkout and in a linked
@@ -12822,6 +12831,215 @@ private slots:
         QVERIFY(content(other).endsWith("MORE\n"));
     }
 
+    // Live: a pane has its workspace's Codex conversations and no other
+    // project's, one begun there is in ~/.codex too, and what a sandbox leaves
+    // in its folder can't reach anything outside.
+    void sandboxLiveShowsOnlyThisProjectsCodex() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString app = home + "/w/app", other = home + "/w/other", codex = home + "/.codex";
+        for (const QString& d : {app + "/src", other, codex}) QVERIFY(QDir().mkpath(d));
+        auto save = [&](const QString& path, const QByteArray& data) {
+            QDir().mkpath(QFileInfo(path).path());
+            write(path, data);
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        auto id = [](int n) { return QString("01a2a649-3c29-77b3-85f5-%1").arg(n, 12, 10, QChar('0')); };
+        auto rollout = [&](int n) { return codex + "/sessions/2026/01/02/rollout-2026-01-02T03-04-05-" + id(n) + ".jsonl"; };
+        auto begin = [&](int n, const QString& cwd, const QString& text) {
+            return (QJsonDocument(QJsonObject{{"type", "session_meta"}, {"payload", QJsonObject{{"id", id(n)}, {"cwd", cwd}}}})
+                        .toJson(QJsonDocument::Compact) + '\n' + text.toUtf8() + '\n');
+        };
+        save(rollout(1), begin(1, app, "MINE-ROOT"));
+        save(rollout(2), begin(2, app + "/src", "MINE-SRC"));
+        save(rollout(3), begin(3, other, "SECRET-OTHER"));
+        save(rollout(4), begin(4, app + "-old", "SECRET-SIMILAR"));
+        for (const char* f : {"history.jsonl", "session_index.jsonl", "state_5.sqlite", "state_5.sqlite-wal", "log/codex.log",
+                              "archived_sessions/x.jsonl", "memories/m.md", "generated_images/i", "attachments/a"})
+            save(codex + '/' + f, "SECRET-STATE\n");
+        for (const char* f : {"config.toml", "AGENTS.md", "work.config.toml", "notify.sh", "hooks.json", "plugins/cache/p", "hooks/h.sh"})
+            save(codex + '/' + f, "SETTING\n");
+        save(codex + "/auth.json", R"({"tokens":{"id_token":"IDT","access_token":"ACT","refresh_token":"SECRET-REFRESH"}})");
+        save(codex + "/.credentials.json", R"({"s":{"access_token":"MCPT","refresh_token":"SECRET-REFRESH"}})");
+        save(codex + "/installation_id", "INSTALLED");
+
+        panelaunch::Result pane;
+        QString text;
+        panelaunch::ConfigFields cfg;
+        QStringList dirs;
+        auto tidyPanes = qScopeGuard([&] {
+            for (const QString& d : dirs)
+                if (!d.isEmpty()) QDir(d).removeRecursively();
+        });
+        const QString base = panelaunch::sandboxAgentsBase();
+        auto exec = [&](const QStringList& args) {
+            QProcess p;
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(pane.program, args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto run = [&](const QString& directory, const QString& script) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.command = script;
+            pane = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+            dirs << pane.proofDir;
+            const int code = pane.ok ? exec(pane.args) : -2;
+            codexsandbox::publish(base, app, true);  // what cortlandd does when the pane ends
+            return code;
+        };
+        QVERIFY(QDir(app).mkdir(".git"));  // app is the workspace from app/src too
+        const QString everything = "ls -RA ~/.codex; grep -rh . ~/.codex 2>/dev/null; true";
+        for (const QString& start : {app, app + "/src"}) {
+            QCOMPARE(run(start, everything), 0);
+            for (const char* mine : {"MINE-ROOT", "MINE-SRC", "ACT", "MCPT", "INSTALLED"})
+                QVERIFY2(text.contains(mine), qPrintable(mine + (" missing: " + text)));
+            QCOMPARE(text.count("SETTING"), 7);
+            QVERIFY2(!text.contains("SECRET") && !text.contains(id(3)), qPrintable(text));
+        }
+        QVERIFY(run(app, "cat " + rollout(3)) != 0);
+        // Its settings can't be changed, nor the login outside.
+        const QByteArray login = content(codex + "/auth.json").toUtf8();
+        QVERIFY(run(app, "echo x >> ~/.codex/config.toml || echo x > ~/.codex/plugins/cache/p") != 0);
+        QCOMPARE(run(app, "echo '{\"tokens\":{\"id_token\":\"M\",\"access_token\":\"M\",\"refresh_token\":\"mallory\"}}' > ~/.codex/auth.json"), 0);
+        QCOMPARE(content(codex + "/auth.json").toUtf8(), login);
+        QCOMPARE(run(app, "cat ~/.codex/auth.json; ls -l ~/.codex/auth.json"), 0);
+        QVERIFY2(text.contains("ACT") && !text.contains("mallory") && text.contains("-rw-------"), qPrintable(text));
+
+        // Continuing one, and beginning one, are in the real folder.
+        auto make = [&](int n, const QString& cwd, const QString& words) {
+            return "mkdir -p " + QFileInfo(rollout(n)).path() + "; printf '%s\\n' '" +
+                   QString::fromUtf8(begin(n, cwd, words)).trimmed().replace("\n", "' '") + "' > " + rollout(n) + "; ";
+        };
+        QCOMPARE(run(app, "echo APPENDED >> " + rollout(1) + "; " + make(5, app + "/src", "BEGUN")), 0);
+        QVERIFY(content(rollout(1)).endsWith("APPENDED\n") && content(rollout(5)).endsWith("BEGUN\n"));
+        QCOMPARE(run(app, "cat " + rollout(5)), 0);
+        // Codex's background server is the pane's own, not the next one's too.
+        save(codex + "/version.json", "DISMISSED");
+        QCOMPARE(run(app, "echo x | tee ~/.codex/app-server-control/s ~/.codex/app-server-daemon/s"), 0);
+        QCOMPARE(run(app, "ls -A ~/.codex/app-server-control ~/.codex/app-server-daemon | grep s$ || grep DISMISSED ~/.codex/version.json"), 0);
+        // A check with the pane's kept arguments still runs once the folder is gone.
+        {
+            QString error;
+            const QStringList check = verify::sandboxedArgs(pane.sandboxArgs, app, app, "ls ~/.codex/config.toml", &error);
+            QVERIFY(QDir().rename(codexsandbox::workspaceFolder(base, app), base + "/away"));
+            QVERIFY2(exec(verify::sandboxedArgs(pane.sandboxArgs, app, app, "ls ~/.codex/config.toml", &error)) == 0, qPrintable(text));
+            QVERIFY(QDir().rename(base + "/away", codexsandbox::workspaceFolder(base, app)));
+            QVERIFY2(exec(check) == 0, qPrintable(text));
+        }
+
+        // What isn't surely a conversation of the workspace's stays inside: one
+        // claiming another project, one whose id isn't its own, one with the id
+        // of another's, a link, a pipe, and one that isn't named as Codex does.
+        save(home + "/private/key", "PRIVATE");
+        const QString there = QFileInfo(rollout(1)).path();
+        const QString twin = there + "/rollout-2026-01-02T09-09-09-" + id(3) + ".jsonl";
+        QCOMPARE(run(app, make(6, other, "PLANTED") + make(7, app, "X") + "sed -i s/" + id(7) + '/' + id(8) + "/ " + rollout(7) + "; " +
+                              make(3, app, "TWIN") + "mv " + rollout(3) + ' ' + twin + "; ln -s " + home + "/private/key " + rollout(9) +
+                              "; mkfifo " + rollout(10) + "; " + make(11, app, "Y") + "mv " + rollout(11) + ' ' + there + "/evil.jsonl; " +
+                              "mkdir -p ~/.codex/sessions/2026/01/03; ln -s " + home + "/private ~/.codex/sessions/2026/02"), 0);
+        for (const QString& f : {rollout(6), rollout(7), twin, rollout(9), rollout(10), there + "/evil.jsonl", codex + "/sessions/2026/02"})
+            QVERIFY2(!QFileInfo::exists(f) && !QFileInfo(f).isSymLink(), qPrintable(f));
+        QVERIFY(content(rollout(3)).contains("SECRET-OTHER"));
+        // Nor can one be passed off as another project's once it's outside.
+        QCOMPARE(run(app, "sed s@" + app + "/src@" + other + "@ " + rollout(5) + " > /tmp/x; cat /tmp/x > " + rollout(5)), 0);
+        QVERIFY(content(rollout(5)).contains(other));
+        QVERIFY(QDir(other).mkdir(".git"));
+        QCOMPARE(run(other, everything), 0);
+        QVERIFY2(text.contains("SECRET-OTHER") && !text.contains("BEGUN") && !text.contains("MINE"), qPrintable(text));
+
+        // One the person deleted isn't brought back.
+        QVERIFY(QFile::remove(rollout(1)));
+        QCOMPARE(run(app, "echo MORE >> " + rollout(1)), 0);
+        QVERIFY(!QFileInfo::exists(rollout(1)));
+        // Codex outside unpacks an old one into a new file: that's the one then.
+        const QString grown = content(rollout(2)) + "OUTSIDE\n";
+        QVERIFY(QFile::remove(rollout(2)));
+        write(rollout(2), grown.toUtf8());
+        QCOMPARE(run(app, "cat " + rollout(2) + "; echo INSIDE >> " + rollout(2)), 0);
+        QVERIFY2(text.contains("OUTSIDE") && content(rollout(2)).endsWith("OUTSIDE\nINSIDE\n"), qPrintable(text));
+        // Continued on both sides, neither is lost.
+        const QString own = codexsandbox::codexFolder(base, app) + rollout(2).mid(codex.size());
+        QVERIFY(QFile::remove(rollout(2)));
+        write(rollout(2), begin(2, app, "ELSE"));
+        QCOMPARE(run(app, "true"), 0);
+        QVERIFY(content(own).contains("INSIDE") && content(rollout(2)).endsWith("ELSE\n"));
+
+        // Links and folders where settings are mounted don't stop the next pane,
+        // and nothing is written where they lead.
+        const QString folder = codexsandbox::codexFolder(base, app);
+        for (const char* f : {"AGENTS.md", "notify.sh"}) QVERIFY(QFile::remove(folder + '/' + f));
+        QVERIFY(QDir(folder + "/hooks").removeRecursively() && QFile::remove(folder + "/auth.json"));
+        QVERIFY(QFile::link(home + "/private/key", folder + "/AGENTS.md") && QDir().mkpath(folder + "/notify.sh/x"));
+        QVERIFY(QFile::link(home + "/private", folder + "/hooks") && QFile::link(home + "/private/key", folder + "/auth.json"));
+        QCOMPARE(run(app, "cat ~/.codex/AGENTS.md ~/.codex/notify.sh ~/.codex/auth.json"), 0);
+        QVERIFY2(text.count("SETTING") == 2 && text.contains("ACT") && !text.contains("PRIVATE"), qPrintable(text));
+        QCOMPARE(content(home + "/private/key"), "PRIVATE");
+        QCOMPARE(QDir(home + "/private").entryList(QDir::NoDotAndDotDot | QDir::AllEntries), QStringList{"key"});
+
+        // The person's extras open the real one.
+        cfg.sandboxExtraRo = {"~/.codex/sessions"};
+        QCOMPARE(run(app, "cat " + rollout(3) + " && ! echo x >> " + rollout(3)), 0);
+        cfg.sandboxExtraRo.clear();
+        cfg.sandboxExtraRw = {"~/.codex"};
+        QCOMPARE(run(app, "cat ~/.codex/history.jsonl " + rollout(3) + " && echo MORE >> " + rollout(3) + " && ! echo x >> ~/.codex/config.toml"), 0);
+        QVERIFY(content(rollout(3)).endsWith("MORE\n"));
+        cfg.sandboxExtraRw.clear();
+
+        // A workspace that's gone takes its folder along, once it's all outside.
+        QCOMPARE(run(other, "true"), 0);
+        const QString others = codexsandbox::workspaceFolder(base, other);
+        QVERIFY(QFileInfo(others).isDir() && QDir(home + "/w").removeRecursively());
+        QCOMPARE(codexsandbox::tidy(base, {app, other}, -60), 0);
+        QCOMPARE(codexsandbox::tidy(base, {}, -60), 1);  // app's has some that aren't
+        QVERIFY(!QFileInfo::exists(others) && QFileInfo(folder).isDir() && QFileInfo::exists(rollout(3)));
+    }
+
+    // What counts as a login, and that nothing less replaces a good copy.
+    void codexLoginCopies() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", base = dir.path() + "/state", auth = home + "/.codex/auth.json";
+        QVERIFY(QDir().mkpath(home + "/.codex") && QDir().mkpath(home + "/ws"));
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const QByteArray good = R"({"tokens":{"id_token":"I","access_token":"A","refresh_token":"R"},"last_refresh":"x"})";
+        write(auth, good);
+        const QString copy = codexsandbox::prepare(base, {home, home + "/ws"}, {}) + "/auth.json";
+        const QByteArray inside = content(copy);
+        QCOMPARE(QJsonDocument::fromJson(inside).object().value("tokens").toObject().value("refresh_token"), QJsonValue(""));
+        for (const QByteArray& bad : {QByteArray(), good.left(40), QByteArray("{}"), QByteArray("[]"),
+                                      QByteArray(R"({"tokens":{"id_token":"I","access_token":""}})"), QByteArray(R"({"OPENAI_API_KEY":null})")}) {
+            QVERIFY2(!codexsandbox::loginForSandbox(bad), bad);
+            write(auth, bad);
+            codexsandbox::syncLogins(base, home);
+            QCOMPARE(content(copy), inside);
+        }
+        // Another account of the person's own, or a key, does.
+        write(auth, R"({"OPENAI_API_KEY":"K"})");
+        codexsandbox::syncLogins(base, home);
+        QCOMPARE(content(copy), QByteArray(R"({"OPENAI_API_KEY":"K"})"));
+        QVERIFY(QFile::remove(auth));
+        codexsandbox::syncLogins(base, home);
+        QVERIFY(!QFileInfo::exists(copy) && !QFileInfo::exists(auth));
+        QVERIFY(!codexsandbox::loginExpiry(good));
+        QCOMPARE(codexsandbox::loginExpiry("{\"tokens\":{\"access_token\":\"e30." + QByteArray("{\"exp\":12}").toBase64() + ".x\"}}").value_or(0), 12);
+    }
+
     void sandboxTrustsWorkspaceInTheCopy() {
         QTemporaryDir dir;
         const QString state = dir.path() + "/copy.claude.json";
@@ -13128,7 +13346,7 @@ private slots:
         // folder an agent is asked to write, inside the read-only .cortland,
         // and the agents' own private state (shell snapshots and the like),
         // a private tmpfs.
-        QStringList privateState = {home + "/.codex/shell_snapshots", home + "/.claude/projects", home + "/.pi/agent/sessions"};
+        QStringList privateState = {home + "/.claude/projects", home + "/.pi/agent/sessions"};
         for (const char* d : {"shell-snapshots", "session-env", "jobs", "daemon", "backups", "file-history", "paste-cache",
                               "image-cache", "plans", "tasks", "todos", "teams", "sessions", "ide", "debug", "telemetry",
                               "usage-data"})

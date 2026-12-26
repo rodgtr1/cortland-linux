@@ -52,7 +52,7 @@ HEADERS += \
     ../src/riskcenter.h \
     ../src/riskscan.h \
     ../src/sandbox.h \
-    ../src/sandboxsessions.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/privatefiles.h \
     ../src/sessionstore.h \
     ../src/agenthooks.h \
     ../src/shellintegration.h \
@@ -78,7 +78,7 @@ HEADERS += \
     ../tools/telemetrycore.h \
     ../tools/daemon/daemonserver.h \
     ../tools/daemon/daemonqueue_p.h \
-    ../tools/daemon/egressproxy.h \
+    ../tools/daemon/egressproxy.h ../tools/daemon/codexlogin.h \
     ../tools/relay.h \
     ../tools/daemon/headlessvt.h
 
@@ -120,7 +120,7 @@ SOURCES += \
     ../src/riskcenter.cpp \
     ../src/riskscan.cpp \
     ../src/sandbox.cpp \
-    ../src/sandboxsessions.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/privatefiles.cpp \
     ../src/sessionstore.cpp \
     ../src/agenthooks.cpp \
     ../src/shellintegration.cpp \
@@ -171,5 +171,5 @@ SOURCES += \
     ../tools/daemon/daemoncandidate.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \
-    ../tools/daemon/egressproxy.cpp \
+    ../tools/daemon/egressproxy.cpp ../tools/daemon/codexlogin.cpp \
     ../tools/daemon/headlessvt.cpp

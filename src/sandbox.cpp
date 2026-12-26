@@ -79,8 +79,12 @@ const char* const kHomeCredentials[] = {
 // a tmpfs), so it can't leave anything behind, such as a poisoned npx cache
 // entry, that a tool outside would load or run.
 const char* const kHomeReadWrite[] = {
-    ".claude", ".codex", ".pi", ".gemini", ".antigravity",
+    ".claude", ".pi", ".gemini", ".antigravity",
 };
+// Codex keeps every project's conversations, prompts and databases together,
+// so its folder isn't mounted: the workspace's own takes its place
+// (codexsandbox.h), with only the settings of kAgentConfig and codexSettings.
+const char* const kCodex = ".codex";
 
 // Inside the agent folders above: settings, hooks, instructions, skills,
 // plugins and installs, which an agent outside the sandbox would load or
@@ -122,6 +126,15 @@ const AgentConfig kAgentConfig[] = {
     {".codex/skills", Kind::Folder},
     {".codex/hooks.json", Kind::File, "{\"hooks\": {}}\n"},
     {".codex/packages", Kind::NoStandIn},
+    {".codex/plugins", Kind::NoStandIn},
+    {".codex/vendor_imports", Kind::NoStandIn},
+    {".codex/.tmp/marketplaces", Kind::NoStandIn},
+    {".codex/.tmp/bundled-marketplaces", Kind::NoStandIn},
+    {".codex/agents", Kind::NoStandIn},
+    {".codex/themes", Kind::NoStandIn},
+    {".codex/hooks", Kind::NoStandIn},
+    {".codex/bin", Kind::NoStandIn},
+    {".codex/scripts", Kind::NoStandIn},
     // Gemini and Antigravity's CLI.
     {".gemini/settings.json", Kind::File, "{}\n"},
     {".gemini/GEMINI.md", Kind::File},
@@ -173,8 +186,11 @@ const char* const kAgentPrivateState[] = {
     ".claude/file-history", ".claude/paste-cache", ".claude/image-cache", ".claude/plans", ".claude/tasks",
     ".claude/todos", ".claude/teams", ".claude/sessions", ".claude/ide", ".claude/debug", ".claude/telemetry",
     ".claude/usage-data",
-    ".codex/shell_snapshots",
 };
+// The same in Codex's folder: scripts its shells source, and the socket and
+// state of the background server that its windows share. With one of those for
+// a whole workspace, a pane's Codex would run in another pane's sandbox.
+const char* const kCodexPrivateState[] = {".codex/shell_snapshots", ".codex/app-server-control", ".codex/app-server-daemon"};
 // Every prompt typed to Claude Code, whatever the project: a sandbox gets a
 // copy with its workspace's (sandboxsessions::preparePane), and what it adds
 // is discarded.
@@ -355,6 +371,17 @@ QStringList exposures(const QList<Mount>& mounts, const QSet<QString>& hidden) {
 bool isScript(const QFileInfo& f) {
     static const QStringList suffixes = {"sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl"};
     return f.isFile() && (f.isExecutable() || suffixes.contains(f.suffix().toLower()));
+}
+
+// Files right in ~/.codex that its settings name or are: profiles
+// (<name>.config.toml), instructions, and scripts such as a notify command.
+// Codex's own data there is never one of these.
+QStringList codexSettings(const QString& home) {
+    QStringList out;
+    const QDir dir(home + '/' + QLatin1String(kCodex));
+    for (const QFileInfo& f : dir.entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot))
+        if (isScript(f) || f.suffix() == QLatin1String("toml") || f.suffix() == QLatin1String("md")) out << f.absoluteFilePath();
+    return out;
 }
 
 // The git directories of a repository's submodules (.git/modules/..., nested
@@ -629,6 +656,20 @@ sandboxsessions::Workspace sessionWorkspace(const Options& opts) {
     return w;
 }
 
+QList<codexsandbox::MountPoint> codexMounts(const QString& homeDir) {
+    const QString home = QDir::cleanPath(homeDir.isEmpty() ? QDir::homePath() : homeDir);
+    const QString prefix = QLatin1String(kCodex) + QLatin1Char('/');
+    QList<codexsandbox::MountPoint> out;
+    auto add = [&](const QString& rel) {
+        if (const QFileInfo f(home + '/' + rel); rel.startsWith(prefix) && f.exists())
+            out.append({rel.mid(prefix.size()), f.isDir()});
+    };
+    for (const QString& path : codexSettings(home)) add(path.mid(home.size() + 1));
+    for (const AgentConfig& c : kAgentConfig) add(QLatin1String(c.path));
+    for (const char* rel : kCodexPrivateState) out.append({QString::fromLatin1(rel).mid(prefix.size()), true});
+    return out;
+}
+
 QStringList buildArgs(const QString& program, const QStringList& args, const Options& opts) {
     const QString home = QDir::cleanPath(opts.homeDir.isEmpty() ? QDir::homePath() : opts.homeDir);
     QStringList out;
@@ -662,6 +703,12 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
             it->split = QFileInfo(path).isDir() && holdsCredentials(QLatin1String(rel));
     }
     for (const char* rel : kHomeReadWrite) m.add(home + '/' + QLatin1String(rel), true);
+    if (const QString codex = home + '/' + QLatin1String(kCodex); QFileInfo(codex).isDir()) {
+        if (!opts.codexDir.isEmpty()) m.cover(opts.codexDir, codex, true);
+        else m.binds.insert(codex, {QString(), true, true});
+        for (const QString& path : codexSettings(home)) m.protect(path);
+        for (const char* rel : kCodexPrivateState) m.privateTmpfs(home + '/' + QLatin1String(rel));
+    }
     for (const AgentConfig& c : kAgentConfig) m.protect(home + '/' + QLatin1String(c.path));
     for (const char* rel : kAgentDirs) {
         const QDir dir(home + '/' + QLatin1String(rel));

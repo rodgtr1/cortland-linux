@@ -118,6 +118,10 @@ struct Result {
 // (sandboxsessions::preparePane).
 QString sandboxSessionsBase();
 
+// Where the folders are that take the place of agents' own in the sandboxes of
+// each workspace (codexsandbox::prepare).
+QString sandboxAgentsBase();
+
 // Prepares program, args, workingDirectory, env, mergedEnv, and sandbox
 // settings for a new pane.
 Result prepare(const Spec& spec);

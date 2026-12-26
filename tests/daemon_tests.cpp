@@ -70,6 +70,8 @@
 #include "remoteworkspacebackend.h"
 #include "riskcenter.h"
 #include "sandbox.h"
+#include "codexlogin.h"
+#include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "bwraptest.h"
 #include "allowedhosts.h"
@@ -1683,6 +1685,9 @@ private slots:
     // and retry, and agy spawns in a worktree all reach them, in any test.
     void initTestCase() {
         QVERIFY(m_agyHome.isValid());
+        // cortlandd watches ~/.codex and renews the login there: never the
+        // person's own.
+        qputenv("HOME", m_agyHome.path().toLocal8Bit());
         agytrust::setHomeForTesting(m_agyHome.path());
         QVERIFY(agytrust::settingsPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
         QVERIFY(agytrust::ledgerPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
@@ -2128,7 +2133,8 @@ private slots:
         QVERIFY(dir.isValid());
         const QString home = QFileInfo(dir.path()).canonicalFilePath() + QStringLiteral("/home");
         const QString ws = home + QStringLiteral("/ws");
-        QVERIFY(QDir().mkpath(ws + QStringLiteral("/sub")) && QDir().mkpath(home + QStringLiteral("/.claude")));
+        QVERIFY(QDir().mkpath(ws + QStringLiteral("/sub")) && QDir().mkpath(home + QStringLiteral("/.claude")) &&
+                QDir().mkpath(home + QStringLiteral("/.codex")));
         const QByteArray oldHome = qgetenv("HOME");
         const auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
         qputenv("HOME", home.toUtf8());
@@ -2147,8 +2153,16 @@ private slots:
         req.baseEnv = {QStringLiteral("PATH=/usr/bin:/bin"), QStringLiteral("SHELL=/bin/sh"), QStringLiteral("HOME=") + home};
         req.startDirectory = ws;
         req.sandboxed = true;
-        req.command = write.arg(first, ws + QStringLiteral("/sub")) + QStringLiteral("echo READY; read go; ") +
-                      write.arg(last, ws + QStringLiteral("/made"));
+        // Codex's, whose folder is the workspace's own inside.
+        const auto rollout = [&](int n) {
+            return home + QStringLiteral("/.codex/sessions/2026/01/02/rollout-2026-01-02T03-04-05-01a2a649-3c29-77b3-85f5-00000000000%1.jsonl").arg(n);
+        };
+        const auto writeCodex = [&](int n) {
+            return QStringLiteral("mkdir -p \"$(dirname %1)\"; echo '{\"type\":\"session_meta\",\"payload\":{\"id\":\"01a2a649-3c29-77b3-85f5-00000000000%2\",\"cwd\":\"%3\"}}' > %1; ")
+                .arg(rollout(n)).arg(n).arg(ws);
+        };
+        req.command = write.arg(first, ws + QStringLiteral("/sub")) + writeCodex(1) + QStringLiteral("echo READY; read go; ") +
+                      write.arg(last, ws + QStringLiteral("/made")) + writeCodex(2);
         const panelaunch::Result launch = panelaunch::prepare(panelaunch::buildSpec({}, req));
         QVERIFY2(launch.ok, qPrintable(launch.error));
         const auto tidy = qScopeGuard([&] { QDir(launch.proofDir).removeRecursively(); });
@@ -2160,7 +2174,7 @@ private slots:
                               {QStringLiteral("sandboxRoot"), launch.sandboxRoot}});
         QVERIFY2(pty.start(launch.program, launch.args, launch.workingDirectory, launch.env, 80, 24, 0, 0), qPrintable(pty.lastError()));
         QTRY_VERIFY2_WITH_TIMEOUT(out.contains("READY"), out.constData(), 10000);
-        QVERIFY(!QFileInfo::exists(first));
+        QVERIFY(!QFileInfo::exists(first) && !QFileInfo::exists(rollout(1)));
 
         QLocalSocket hook;
         hook.connectToServer(ctrl);
@@ -2169,11 +2183,154 @@ private slots:
                                              {QStringLiteral("pane_id"), req.paneId},
                                              {QStringLiteral("agent"), QStringLiteral("claude")},
                                              {QStringLiteral("log_path"), first}}).toJson(QJsonDocument::Compact) + '\n');
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(first), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(first) && QFileInfo::exists(rollout(1)), 5000);
 
         pty.write("\n");
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(last), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(last) && QFileInfo::exists(rollout(2)), 10000);
         pty.closeSession();
+    }
+
+    // A saved ChatGPT login; expires `in` seconds from now.
+    static QByteArray codexLogin(const QString& who, qint64 in, const QString& refresh) {
+        auto part = [](const QJsonObject& o) {
+            return QJsonDocument(o).toJson(QJsonDocument::Compact).toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+        };
+        const QByteArray jwt = part({{QStringLiteral("alg"), QStringLiteral("none")}}) + '.' +
+                               part({{QStringLiteral("sub"), who}, {QStringLiteral("exp"), QDateTime::currentSecsSinceEpoch() + in}}) + ".c2ln";
+        return QJsonDocument(QJsonObject{{QStringLiteral("auth_mode"), QStringLiteral("chatgpt")},
+                                         {QStringLiteral("tokens"), QJsonObject{{QStringLiteral("id_token"), QString::fromLatin1(jwt)},
+                                                                                {QStringLiteral("access_token"), QString::fromLatin1(jwt)},
+                                                                                {QStringLiteral("refresh_token"), refresh},
+                                                                                {QStringLiteral("account_id"), QStringLiteral("acct-") + who}}}}).toJson();
+    }
+
+    // The person's own Codex renews the login, away from any project, and every
+    // workspace's sandboxes get it without the refresh token.
+    void codexLoginIsRenewedOutsideForEverySandbox() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + QStringLiteral("/home"), base = home + QStringLiteral("/state");
+        const QString auth = home + QStringLiteral("/.codex/auth.json"), next = home + QStringLiteral("/next.json");
+        const QString seen = home + QStringLiteral("/seen"), bin = home + QStringLiteral("/bin");
+        QVERIFY(QDir().mkpath(home + QStringLiteral("/.codex")) && QDir().mkpath(bin));
+        auto write = [](const QString& path, const QByteArray& data) {
+            QSaveFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.commit();
+        };
+        auto read = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        // Answers as `codex app-server` does; saves the new login as Codex does.
+        QVERIFY(write(bin + QStringLiteral("/codex"),
+                      "#!/bin/sh\n{ echo \"run $(pwd) home=$CODEX_HOME key=$OPENAI_API_KEY pane=$CORTLAND_PANE_ID files=$(ls -A)\"; echo \"args $*\"; } >> \"$HOME/seen\"\n"
+                      "while read -r line; do case $line in\n"
+                      "*initialize\\\"*) echo '{\"id\":1,\"result\":{}}' ;;\n"
+                      "*account/read*) echo \"asked $line\" >> \"$HOME/seen\"; [ -e \"$HOME/hang\" ] && { sleep 60 & echo $! > \"$HOME/child\"; wait; }\n"
+                      "  [ -e \"$HOME/next.json\" ] && mv \"$HOME/next.json\" \"$CODEX_HOME/auth.json\"; echo '{\"id\":2,\"error\":{}}' ;;\n"
+                      "esac; done\necho ended >> \"$HOME/seen\"\n"));
+        QFile::setPermissions(bin + QStringLiteral("/codex"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QStringList copies;
+        for (const char* ws : {"/a", "/b", "/c"}) {
+            const QString root = home + QLatin1String(ws);
+            QVERIFY(QDir().mkpath(root));
+            copies << codexsandbox::prepare(base, {home, root}, {}) + QStringLiteral("/auth.json");
+        }
+        auto everywhere = [&](const QByteArray& login) {
+            const QByteArray want = codexsandbox::loginForSandbox(login).value_or("?");
+            return std::all_of(copies.cbegin(), copies.cend(), [&](const QString& c) { return read(c) == want; });
+        };
+
+        bool needed = true;
+        QStringList logged;
+        const auto environment = [&] {
+            QProcessEnvironment e;
+            e.insert(QStringLiteral("PATH"), bin + QStringLiteral(":/usr/bin:/bin"));
+            e.insert(QStringLiteral("OPENAI_API_KEY"), QStringLiteral("other"));
+            e.insert(QStringLiteral("CORTLAND_PANE_ID"), QStringLiteral("p"));
+            return e;
+        };
+        CodexLogin keeper(base, home, [&] { return needed; }, environment);
+        CodexLogin second(base, home, [&] { return needed; }, environment);  // another cortlandd
+        connect(&keeper, &CodexLogin::log, this, [&](const QString& m) { logged << m; });
+        CodexLogin::Limits limits;
+        limits.pauseSeconds = 0;
+        keeper.setLimits(limits);
+        second.setLimits(limits);
+        QSignalSpy done(&keeper, &CodexLogin::renewed);
+
+        // With time left, or with no sandbox to need it, Codex isn't started.
+        const QByteArray fresh = codexLogin(QStringLiteral("alice"), 3600, QStringLiteral("SECRET-R0"));
+        QVERIFY(write(auth, fresh));
+        keeper.check();
+        QVERIFY(!keeper.renewing() && everywhere(fresh));
+        for (const QString& c : std::as_const(copies)) {
+            QVERIFY(!read(c).contains("SECRET"));
+            QCOMPARE(QFile::permissions(c) & 0x0077, QFileDevice::Permissions());
+        }
+        const QByteArray old = codexLogin(QStringLiteral("alice"), 60, QStringLiteral("SECRET-R1"));
+        QVERIFY(write(auth, old));
+        needed = false;
+        keeper.check();
+        QVERIFY(!keeper.renewing() && everywhere(old));
+
+        // Then once, however many ask, and all the workspaces get the result.
+        needed = true;
+        const QByteArray renewed = codexLogin(QStringLiteral("alice"), 864000, QStringLiteral("SECRET-R2"));
+        QVERIFY(write(next, renewed));
+        keeper.check();
+        second.check();
+        keeper.check();
+        QVERIFY(keeper.renewing() && !second.renewing());
+        QVERIFY(done.wait(10000));
+        QCOMPARE(done.takeFirst().at(0).toBool(), true);
+        QCOMPARE(read(auth), renewed);
+        QVERIFY(everywhere(renewed));
+        const QByteArray log = read(seen);
+        QCOMPARE(log.count("run "), 1);
+        QVERIFY2(log.contains("run " + (base + QStringLiteral("/codex-renewal home=") + home).toUtf8() + "/.codex key= pane= files=\n"), log);
+        QVERIFY2(log.count("asked ") == 1 && log.contains("\"refreshToken\":true") && log.contains("mcp_servers={}"), log);
+        QTRY_VERIFY(read(seen).contains("ended"));
+
+        // Signing out takes the copies away, and nothing brings a login back.
+        QVERIFY(QFile::remove(auth));
+        QTRY_VERIFY_WITH_TIMEOUT(std::none_of(copies.cbegin(), copies.cend(), [](const QString& c) { return QFileInfo::exists(c); }), 5000);
+        QVERIFY(write(copies[0], renewed));  // one left over, or made by a sandbox
+        keeper.check();
+        QVERIFY(!QFileInfo::exists(auth) && !QFileInfo::exists(copies[0]));
+
+        // One that can't be renewed is tried only so often, whoever asks.
+        QVERIFY(QFile::remove(seen));
+        QVERIFY(write(auth, codexLogin(QStringLiteral("alice"), -60, QStringLiteral("SECRET-R3"))));
+        for (int i = 0; i < 3; ++i) {
+            keeper.check();
+            QVERIFY(keeper.renewing());
+            QVERIFY(done.wait(10000));
+            QCOMPARE(done.takeFirst().at(0).toBool(), false);
+        }
+        for (CodexLogin* k : {&keeper, &second}) {
+            k->check();
+            QVERIFY(!k->renewing());
+        }
+        QCOMPARE(read(seen).count("run "), 3);
+        // A new sign-in is another login; but never two tries close together.
+        limits.pauseSeconds = 300;
+        limits.timeoutMs = 700;
+        keeper.setLimits(limits);
+        QVERIFY(write(auth, codexLogin(QStringLiteral("alice"), 60, QStringLiteral("SECRET-R4"))));
+        keeper.check();
+        QVERIFY(!keeper.renewing());
+        // One that hangs is stopped, with what it started.
+        limits.pauseSeconds = 0;
+        keeper.setLimits(limits);
+        QVERIFY(write(home + QStringLiteral("/hang"), "x"));
+        keeper.check();
+        QVERIFY(keeper.renewing());
+        QVERIFY(done.wait(10000));
+        const pid_t child = pid_t(read(home + QStringLiteral("/child")).trimmed().toInt());
+        QVERIFY(child > 1);
+        QTRY_VERIFY(::kill(child, 0) != 0 || read(QStringLiteral("/proc/%1/stat").arg(child)).contains(") Z "));
+        QVERIFY(!logged.isEmpty());
+        QVERIFY2(!logged.join('\n').contains(QStringLiteral("SECRET")) && !logged.join('\n').contains(QStringLiteral("eyJ")), qPrintable(logged.join('\n')));
     }
 
     void configKeepRunningOnQuit() {

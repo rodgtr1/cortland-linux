@@ -1,6 +1,7 @@
 #pragma once
 
 #include "allowedhosts.h"
+#include "codexsandbox.h"
 #include "sandboxsessions.h"
 
 #include <QList>
@@ -114,6 +115,9 @@ struct Options {
     // written there is linked into the real ones. Empty: a private tmpfs does,
     // and what no mounted folder holds is discarded.
     QString sessionsDir;
+    // The workspace's own stand-in for ~/.codex (codexsandbox::prepare). Empty:
+    // a private tmpfs is, without a login, and what Codex saves is discarded.
+    QString codexDir;
     // The home directory to rebuild; QDir::homePath() when empty. (Tests
     // point it at a scratch home.)
     QString homeDir;
@@ -127,6 +131,8 @@ QString resolveGitCommonDir(const QString& workspaceRoot);
 QString workspaceRootFor(const QString& directory);
 // What `opts` mounts, for deciding whose conversations a pane sees.
 sandboxsessions::Workspace sessionWorkspace(const Options& opts);
+// What buildArgs mounts inside ~/.codex, for codexsandbox::prepare.
+QList<codexsandbox::MountPoint> codexMounts(const QString& homeDir = {});
 // Where a sandboxed pane starts and what it mounts. `confine` (a pane's
 // sandboxConfine) is {root, gitCommonDir}: when it has `root`, the workspace
 // is exactly that (none when it is empty or gone) and the start directory

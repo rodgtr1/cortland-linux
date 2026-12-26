@@ -10,6 +10,7 @@
 #include "shellintegration.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -101,11 +102,17 @@ bool isGitConfigProtected(const QString& workspaceRoot, const QString& gitCommon
     return false;
 }
 
-QString sandboxSessionsBase() {
-    // On a managed remote host Cortland writes only in its own folder (docs/cortlandd.md).
-    return (shellintegration::remoteManagedMode() ? shellintegration::baseDirectory() : pathutil::stateDir()) +
-           QStringLiteral("/sandbox-sessions");
+namespace {
+
+// On a managed remote host Cortland writes only in its own folder (docs/cortlandd.md).
+QString stateFolder() {
+    return shellintegration::remoteManagedMode() ? shellintegration::baseDirectory() : pathutil::stateDir();
 }
+
+}  // namespace
+
+QString sandboxSessionsBase() { return stateFolder() + QStringLiteral("/sandbox-sessions"); }
+QString sandboxAgentsBase() { return stateFolder() + QStringLiteral("/sandbox-agents"); }
 
 Result prepare(const Spec& spec) {
     Result out;
@@ -219,7 +226,8 @@ Result prepare(const Spec& spec) {
 
         // What this pane's own files are named for.
         const QString owner = !spec.paneId.isEmpty() ? spec.paneId : QString::number(QCoreApplication::applicationPid());
-        opts.sessionsDir = sandboxsessions::preparePane(sandboxSessionsBase(), owner, Sandbox::sessionWorkspace(opts));
+        const sandboxsessions::Workspace workspace = Sandbox::sessionWorkspace(opts);
+        opts.sessionsDir = sandboxsessions::preparePane(sandboxSessionsBase(), owner, workspace);
 
         QString claudeStateProblem;
         const QString state = home + QStringLiteral("/.claude.json");
@@ -262,6 +270,8 @@ Result prepare(const Spec& spec) {
         if (names.contains(QLatin1String(kSandboxHostsVariable))) opts.unsetEnv << QLatin1String(kSandboxHostsVariable);
 
         Sandbox::ensureProtectedPlaceholders(opts);
+        QString codexProblem;
+        opts.codexDir = codexsandbox::prepare(sandboxAgentsBase(), {workspace.home, workspace.root}, Sandbox::codexMounts(), &codexProblem);
         args = Sandbox::buildArgs(program, args, opts);
         program = Sandbox::bwrapPath();
         out.sandboxArgs = args;
@@ -291,6 +301,13 @@ Result prepare(const Spec& spec) {
                 "A conversation that Claude Code or Pi starts in another folder than this one won't be kept: %1 "
                 "can't be written.")
                            .arg(sandboxSessionsBase());
+        }
+        if (!codexProblem.isEmpty()) notices << codexProblem;
+        if (const auto expires = codexsandbox::loginExpiry(codexsandbox::savedLogin(home));
+            !opts.codexDir.isEmpty() && expires && *expires <= QDateTime::currentSecsSinceEpoch()) {
+            notices << QStringLiteral(
+                "Codex's login has expired. Cortland tries to renew it; if Codex still asks you to sign in, do that "
+                "in an ordinary pane, as a sign-in inside a sandbox isn't kept.");
         }
         if (!claudeStateProblem.isEmpty()) {
             notices << QStringLiteral(

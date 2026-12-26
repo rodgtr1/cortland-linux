@@ -18,7 +18,7 @@ HEADERS += \
     ../src/allowedhosts.h \
     ../src/sandboxnet.h \
     ../src/sandboxproxy.h \
-    ../tools/daemon/egressproxy.h \
+    ../tools/daemon/egressproxy.h ../tools/daemon/codexlogin.h \
     bwraptest.h \
     nestedfixstack.h \
     ../src/singleinstance.h \
@@ -42,7 +42,7 @@ HEADERS += \
     ../src/sizeclaim.h \
     ../tools/telemetrycore.h \
     ../src/sandbox.h \
-    ../src/sandboxsessions.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/privatefiles.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
     ../src/serverbanner.h \
@@ -114,7 +114,7 @@ HEADERS += \
 SOURCES += \
     ../src/allowedhosts.cpp \
     ../src/sandboxproxy.cpp \
-    ../tools/daemon/egressproxy.cpp \
+    ../tools/daemon/egressproxy.cpp ../tools/daemon/codexlogin.cpp \
     ../src/singleinstance.cpp \
     cortland_tests.cpp \
     ../src/agenthooks.cpp \
@@ -137,7 +137,7 @@ SOURCES += \
     ../src/multiwindow.cpp \
     ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
-    ../src/sandboxsessions.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/privatefiles.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
     ../src/serverbanner.cpp \
