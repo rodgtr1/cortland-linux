@@ -65,6 +65,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "sandbox.h"
+#include "bwraptest.h"
 #include "worktrees.h"
 #include <QProcess>
 
@@ -9513,12 +9514,7 @@ max_auto_rounds = 3
     // own arguments: it can write in its checkout, but not outside it, and
     // doesn't see what the sandbox hides from home.
     void proofCommandsOfASandboxedAgentStayInItsSandbox() {
-        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--", "true"});
-            if (!probe.waitForFinished(5000) || probe.exitCode() != 0) QSKIP("bwrap can't create a sandbox here");
-        }
+        REQUIRE_BWRAP();
         VerifyRig rig;
         QTemporaryDir homeDir;
         const QString home = QFileInfo(homeDir.path()).canonicalFilePath();
@@ -9559,12 +9555,7 @@ max_auto_rounds = 3
     // base's worktree bound in: they can write there, not outside it, and
     // not the .git file that tells git out here where the base's data is.
     void verifyBaselineOfASandboxedWorkerStaysInItsSandbox() {
-        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--", "true"});
-            if (!probe.waitForFinished(5000) || probe.exitCode() != 0) QSKIP("bwrap can't create a sandbox here");
-        }
+        REQUIRE_BWRAP();
         VerifyRig rig;
         QTemporaryDir homeDir;
         const QString home = QFileInfo(homeDir.path()).canonicalFilePath();
@@ -9616,12 +9607,7 @@ max_auto_rounds = 3
     // write in the repository, but not outside it, and doesn't see what the
     // sandbox hides from home.
     void verifySandboxedChecksRunInThePaneSandbox() {
-        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--", "true"});
-            if (!probe.waitForFinished(5000) || probe.exitCode() != 0) QSKIP("bwrap can't create a sandbox here");
-        }
+        REQUIRE_BWRAP();
         VerifyRig rig;
         QTemporaryDir homeDir;
         const QString home = QFileInfo(homeDir.path()).canonicalFilePath();

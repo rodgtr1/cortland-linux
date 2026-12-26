@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include "pathutil.h"
+#include "sandbox.h"
 
 #include <QDir>
 #include <QFile>
@@ -131,6 +132,8 @@ bool Config::flag(const char* section, const char* key, bool fallback) const {
     const QVariant v = value(section, key);
     return v.typeId() == QMetaType::Bool ? v.toBool() : fallback;
 }
+
+QStringList Config::sandboxHosts() const { return Sandbox::hostList(sandboxAllowHosts()).value_or(QStringList()); }
 
 QStringList Config::stringList(const char* section, const char* key) const {
     QStringList out;
@@ -307,19 +310,46 @@ worktree_auto_approve = false
 [sandbox]
 # Sandboxed panes (Linux only; needs bubblewrap, the `bwrap` command). A
 # sandboxed pane's shell and agents see the system read-only, the pane's
-# repository or worktree read-write, and an empty home holding only shell
-# startup files and agent state (~/.claude, ~/.codex, ...): never ~/.ssh,
-# ~/.aws, ~/.gnupg, or the rest of home.
-# enabled: true | false. New panes start sandboxed.
+# repository or worktree read-write, and a home holding only what shells and
+# agents need: not ~/.ssh, ~/.aws, ~/.gnupg, or your other files, unless you
+# add them below. It can still read:
+#   - agents' own folders (~/.claude, ~/.codex, ...), with their logins. Of
+#     Claude Code's, Pi's, Codex's and agy's conversations, only this
+#     project's; of other agents', all;
+#   - shell startup files and tools' settings (~/.config/git/config,
+#     ~/.cargo/config.toml, ...), with any secrets in them, and a token embedded
+#     in a git remote's URL. Logins those tools save in a file of their own
+#     (~/.config/git/credentials, ~/.cargo/credentials.toml, ...) stay out;
+#   - your user-level MCP servers' settings from ~/.claude.json, with their env
+#     and headers. Your other projects' entries there stay out.
+# A linked worktree shares its repository's .git: config and hooks are
+# read-only, but an agent can still change other branches there.
+# enabled: true | false. New panes start sandboxed. When false, ordinary panes
+#   aren't sandboxed; queue workers still are, unless their item says not to.
 enabled = false
 # auto_approve: true | false. Agent edits inside a sandboxed pane's workspace
 #   are approved without review (always_ask still asks), and agents started
 #   there begin in auto mode.
 auto_approve = true
-# allow_network: true | false. Sandboxed panes keep network access.
+# allow_network: true | false. Sandboxed panes keep network access, so an agent
+#   misled by something it reads could send out anything it can read. They also
+#   reach services on this machine's localhost and the local network (databases,
+#   dev servers, Ollama). false stops all of this, but a cloud agent then can't
+#   work.
 allow_network = true
+# allow_hosts: with the network on, the only hosts sandboxed panes can reach.
+#   Without this key (as here) they reach any. [] allows none. Entries are
+#   "example.com" (port 443), "example.com:8443" or "*.example.com" (names below
+#   it, not itself), never an address. Such a pane has no localhost or local
+#   network, no SSH and no plain http://: programs go through a proxy that
+#   HTTPS_PROXY points to. A listed host can still receive anything the agent
+#   can read, so list few. It applies to panes started from then on, and to
+#   their checks. The README lists the hosts each agent needs. For example:
+# allow_hosts = ["api.anthropic.com", "platform.claude.com"]
 # extra_rw, extra_ro: more paths to mount read-write or read-only, e.g.
-#   ["~/notes"]. ~ is your home; paths that don't exist are skipped.
+#   ["~/notes"]. ~ is your home; paths that don't exist are skipped. A saved
+#   login (above) is only mounted when you name the file itself, not its folder.
+#   "~/.claude/projects" shows every project's Claude Code conversations.
 extra_rw = []
 extra_ro = []
 # env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,
@@ -328,7 +358,8 @@ extra_ro = []
 env = []
 # Per-repository settings: a [[sandbox.profile]] for a path applies to
 # sandboxed panes in that repository and its worktrees (the longest matching
-# path wins). It adds extra_rw, extra_ro and env, and allow_network = false
+# path wins). It adds extra_rw, extra_ro, env and allow_hosts (if only the
+# profile has allow_hosts, that is the whole list), and allow_network = false
 # keeps its panes offline. Example:
 #   [[sandbox.profile]]
 #   path = "~/Repos/site"

@@ -1258,6 +1258,42 @@ QString overBudgetReason(const Item& item, double costUsd);
 // ends without a report.
 QString rateLimitLine(const QString& screen);
 QString sandboxDenialLine(const QString& screen);
+// The host a "sandbox denied: <host>" reason names, as Cortland writes it when
+// the worker was stopped by one its sandbox refused ("example.com",
+// "example.com:8443"); empty for any other reason.
+QString deniedHost(const Item& item);
+// The line on a worker's screen saying the network failed, however its agent
+// or a tool puts it; empty when there's none, or when a server answered (an
+// "API Error: 529 …").
+QString networkErrorLine(const QString& screen);
+
+// What the proxy of a sandbox limited to listed hosts saw during one turn of
+// the agent in it, to tell a turn that a refused host stopped from one that
+// got past it.
+class NetworkTurn {
+public:
+    void refused(const QString& host);  // RefusedHosts::Host::entry
+    void received() { m_received = true; }  // from a listed host
+    void agentBusy();  // a hook's report: a tool about to run, or done
+    // A turn is over, or it isn't known what it has seen so far.
+    void restart(bool received = false);
+    // The refused host this turn, over now, was stopped by; empty when none.
+    // One the agent carried on after, using other tools, never counts. Of the
+    // rest one does when no listed host sent anything all turn (the agent never
+    // reached its model, whatever its screen says), or when the screen it ended
+    // on names it or shows a network error.
+    QString stoppedBy(const QString& screen) const;
+
+private:
+    struct Refusal {
+        QString host;
+        int count = 0;
+        int busyAfter = 0;  // agentBusy() since the last time
+    };
+    QList<Refusal> m_refusals;  // the latest last
+    bool m_received = false;
+};
+
 // The "API Error: …" its turn ended on, without the symbols before it and
 // with the row it wrapped onto; empty when there's none. A 429 matches too:
 // ask rateLimitLine first.

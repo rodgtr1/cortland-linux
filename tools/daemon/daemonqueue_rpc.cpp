@@ -969,6 +969,24 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                 item[QStringLiteral("draft")] = d;
                         }
                     }
+                    // Stopped by a host its sandbox refused, and all it refused.
+                    // Not for a sandboxed caller, who may not see that pane:
+                    // the lines have config.toml's lists in them.
+                    const bool own = !c->restricted();
+                    if (const DaemonSession* s = own ? findSessionByPaneId(item.value(QStringLiteral("pane")).toString()) : nullptr) {
+                        addRefusedHosts(s, item);
+                        if (s->isSandboxed())
+                            item[QStringLiteral("network_mode")] =
+                                Sandbox::networkMode(s->sandboxAllowNetwork(), s->sandboxHosts().has_value());
+                    }
+                    if (const QString host = cur ? queue::deniedHost(*cur) : QString(); !host.isEmpty()) {
+                        item[QStringLiteral("denied_host")] = host;
+                        // Its pane is gone, and what it was refused with it.
+                        const RefusedHosts one = RefusedHosts::ofEntry(host);
+                        if (own && !item.contains(QStringLiteral("refused_hosts")) && !one.isEmpty())
+                            item[QStringLiteral("refused_hosts")] =
+                                describeRefused(one, {}, cur->worktree, Sandbox::resolveGitCommonDir(cur->worktree));
+                    }
                     if (!kind.isEmpty() && kind != QLatin1String("question")) {
                         if (const DaemonSession* s = findSessionByPaneId(item.value(QStringLiteral("pane")).toString()))
                             item[QStringLiteral("screen")] =
@@ -1982,7 +2000,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         if (action == QLatin1String("queue_allow")) {
             const QString path = QDir::cleanPath(r.value(QStringLiteral("path")).toString().trimmed());
             if (!path.startsWith(QLatin1Char('/')) || !QFileInfo::exists(path))
-                return fail(QStringLiteral("queue allow needs an existing absolute path"));
+                return fail(QStringLiteral("queue allow needs an existing absolute path (a host goes in allow_hosts in "
+                                           "config.toml, for every sandboxed pane)"));
             // As written, and where it leads (a link to / or the home is the same
             // as naming it), as sandboxAllowError checks it at start.
             const QString canonical = QFileInfo(path).canonicalFilePath();

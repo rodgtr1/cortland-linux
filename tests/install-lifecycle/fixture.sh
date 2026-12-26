@@ -59,7 +59,7 @@ make_appimage() { # version build [flaw]
     printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/cortland" "$@"\n' >"$tree/AppRun"
     printf '#!/bin/sh\n# fixture cortland %s\n[ "$1" = --version ] && { echo "cortland %s"; exit 0; }\necho "cortland %s $*"\n' \
         "$b" "$v" "$b" >"$tree/usr/bin/cortland"
-    for h in cortlandd cortland-ctl cortland-agent-status cortland-telemetry ${flaw:+$([ "$flaw" = mcp ] && echo cortland-mcp)}; do
+    for h in cortlandd cortland-ctl cortland-agent-status cortland-telemetry cortland-sandbox-net ${flaw:+$([ "$flaw" = mcp ] && echo cortland-mcp)}; do
         printf '#!/bin/sh\n# fixture %s %s\necho "%s %s"\n' "$h" "$b" "$h" "$b" >"$tree/usr/bin/$h"
     done
     chmod 755 "$tree/AppRun" "$tree"/usr/bin/*
@@ -90,7 +90,7 @@ EOF
 simulate_start() { # build [extra helpers...]
     local b="$1" f d e used; shift
     mkdir -p "$RT/$b" "$BIN"
-    for f in cortlandd cortland-agent-status cortland-telemetry cortland-ctl; do cp "$APPS/$b/usr/bin/$f" "$RT/$b/$f"; done
+    for f in cortlandd cortland-agent-status cortland-telemetry cortland-ctl cortland-sandbox-net; do cp "$APPS/$b/usr/bin/$f" "$RT/$b/$f"; done
     printf '%s\n' "$b" >"$RT/$b/.complete"
     ln -sfn "$b" "$RT/current"
     for d in "$RT"/*; do

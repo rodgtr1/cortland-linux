@@ -1081,7 +1081,7 @@ Dialog {
                             section: "sandbox"; key: "allow_network"; fallback: true
                             text: qsTr("Allow network in sandboxed panes")
                         }
-                        Help { text: qsTr("Agents need the network to reach their model. Turn off to open new sandboxed panes offline.") }
+                        Help { text: qsTr("Agents need the network to reach their model. Turn off to open new sandboxed panes offline, or limit them to the hosts you list with allow_hosts under [sandbox] in config.toml.") }
                         Check {
                             enabled: automation.sandboxAvailable
                             section: "sandbox"; key: "enabled"; fallback: false

@@ -27,7 +27,7 @@ absolute path, otherwise `~/.local/share`.
 | `~/.local/bin/cortland` (script: `exec "$DATA/cortland/app/current/AppRun"`) | install.sh, every run | install.sh (it contains `install.sh`) | Yes, only if it contains `install.sh` |
 | `$DATA/applications/cortland.desktop` (`Exec=` rewritten to `~/.local/bin/cortland`) | install.sh | install.sh | Yes |
 | `$DATA/icons/hicolor/512x512/apps/cortland.png` | install.sh | install.sh | Yes |
-| `$DATA/cortland/runtime/<build id>/` (`cortlandd`, `cortland-ctl`, `cortland-agent-status`, `cortland-telemetry`, `.complete`) | the app, at every start | the app | Yes |
+| `$DATA/cortland/runtime/<build id>/` (`cortlandd`, `cortland-ctl`, `cortland-agent-status`, `cortland-telemetry`, `cortland-sandbox-net`, `.complete`) | the app, at every start | the app | Yes |
 | `$DATA/cortland/runtime/current` → `<build id>` | the app, at every start | the app | Yes |
 | `~/.local/bin/cortland-ctl`, `cortland-agent-status`, `cortland-telemetry` | install.sh links them into `app/current/usr/bin/` if nothing is there; the app copies its own there at start if the content differs | install.sh or the app | Links into `$DATA/cortland/`, and copies identical to one in `runtime/*/` or `app/*/usr/bin/`; anything else stays, and uninstall names it |
 | `~/.local/bin/cortland-mcp` (v0.1.x builds only; no release ships it now) | the v0.1.x app, at start | nothing since `038438e` | A link into `$DATA/cortland/`, or a copy identical to one there (a v0.1.x `app/*/usr/bin/` or `runtime/*/`) or to the Arch package's; anything else stays, and uninstall names it. Once the v0.1.x build it came from is pruned there is nothing to compare it with, so it stays |

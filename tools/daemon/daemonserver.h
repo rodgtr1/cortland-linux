@@ -1,6 +1,7 @@
 #pragma once
 
 #include "agentmail.h"
+#include "codexlogin.h"
 #include "daemonprotocol.h"
 #include "headlessvt.h"
 #include "proof.h"
@@ -8,6 +9,7 @@
 #include "prooffiles.h"
 #include "panenames.h"
 #include "queue.h"
+#include "sandboxproxy.h"
 #include "streamscanner.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
@@ -31,6 +33,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 
 class AgentStateDetector;
 class ApprovalDesk;
@@ -166,6 +169,15 @@ struct DaemonSession {
     bool checksOver = false;
     // m_turns follows its turns because its checks are cortlandd's.
     bool turnsHere = false;
+    // The way out of a sandbox limited to listed hosts; null for any other.
+    std::unique_ptr<SandboxProxy> proxy;
+    // The hosts it refused, for as long as the session is kept, and what it saw
+    // this turn (for a queue worker or reviewer that stops).
+    RefusedHosts refusedHosts;
+    queue::NetworkTurn networkTurn;
+    std::function<void()> onHostRefused;  // cortlandd tells the windows
+    // An agent's status report, from its hooks.
+    void agentToken(const QString& token);
     // bwrap's arguments, to run a sandboxed session's checks in its sandbox.
     QStringList sandboxArgs;
     qint64 createdAtMs = 0;
@@ -214,6 +226,13 @@ struct DaemonSession {
     bool runsAgent() const;
     bool isSandboxed() const;
     bool sandboxAllowNetwork() const;
+    // The only hosts it can reach; nullopt when it isn't limited to any, or is offline.
+    std::optional<QStringList> sandboxHosts() const;
+    // Starts `proxy` if the session is limited to listed hosts (its meta says
+    // so, and where). False when that fails: don't start it then.
+    bool openProxy(QString* error);
+    // Once nothing in the sandbox runs any more; not when handing it over.
+    void closeProxy();
     QString sandboxRoot() const;
     QString proofDir() const;  // the proof folder it was started with (proofdir.h)
     bool sandboxGitConfigProtected() const;
@@ -375,6 +394,11 @@ private:
     void pruneExitedSessions();
     // Marks this daemon's panes' proof folders as in use, then deletes old ones.
     void tidyProofDirs();
+    // Puts what a sandboxed pane's agents wrote where they are looked for outside.
+    void publishConversations(const DaemonSession* s, bool closing);
+    // Has the agy conversations of a workspace's sandboxes shown outside again
+    // once the last has ended, which takes a moment after its pane's.
+    void showAgyConversations(const QString& root, const QString& paneId, int tries = 5);
     // The same for proofs' own files (prooffiles.h): those of the ones that
     // can still be opened stay.
     void tidyProofFiles();
@@ -403,6 +427,14 @@ private:
     void pushApprovalsChanged();
     void pushApprovalModeEvent(const QString& changedBy, bool force, DaemonClient* except = nullptr);
     void pushStateEventExcept(const QJsonObject& event, DaemonClient* except);
+    // Adds refused_hosts (Sandbox::describeRefused, as config.toml is now) and
+    // refused_dropped to `to`, when the session's sandbox refused any.
+    void addRefusedHosts(const DaemonSession* s, QJsonObject& to) const;
+    QJsonArray describeRefused(const RefusedHosts& refused, const QStringList& paneHosts, const QString& workspace,
+                               const QString& gitCommonDir) const;
+    // To the windows, soon: a program that keeps trying makes one event of many.
+    void refusedHostsChanged(const QString& sessionId);
+    QSet<QString> m_refusedToPush;
     // The full tasks snapshot (as on attach); used when several tasks change.
     void pushTasksState();
     // Only what changed: one task (or the id of one dropped from memory),
@@ -1042,6 +1074,11 @@ private:
                                   const QString& by, const QString& forYou = QString(), const QString& head = QString());
     // What the item's reviewer sends its lead: a report or question isn't a
     // verdict, an exit or a second turn without one hands it to you.
+    // The host refused by its sandbox that stopped the pane's turn, just over
+    // (NetworkTurn::stoppedBy); empty when none did.
+    QString queueRefusedHost(const QString& paneId) const;
+    // Blocks a running item whose worker one stopped, as "sandbox denied: <host>".
+    bool queueStoppedByHost(const QString& root, queue::Item& item, const QString& paneId);
     void queueReviewerEvent(const QString& root, taskboard::Task& task, taskboard::Worker& reviewer,
                             const QJsonObject& event);
     // Stops the item's running (or starting) review (you acted first): its
@@ -1455,6 +1492,11 @@ private:
     QTimer m_idleTimer;
     QTimer m_exitedPruneTimer;
     QTimer m_proofDirTimer{this};
+    CodexLogin* m_codexLogin = nullptr;
+    // agy's login copies, and links a crash or a pane that never started left out.
+    QTimer m_agyTimer{this};
+    QFileSystemWatcher m_agyWatcher{this};
+    QTimer m_agySettle{this};
     // Task files changed by log entries, written together a moment later
     // (250 ms) instead of once per entry; see markTaskDirty.
     QTimer m_taskSaveTimer;

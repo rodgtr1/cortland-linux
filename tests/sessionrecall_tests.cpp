@@ -124,8 +124,9 @@ class SessionRecallTests : public QObject {
     // and, when `cwd` is set, its row in conversation_summaries.db (agy's real
     // schema, trimmed to the columns Cortland reads).
     QString writeAgyConversation(const QString& id, const QByteArray& transcript, const QString& cwd = {},
-                                 const QString& title = {}, const QString& parent = {}) {
-        const QString root = tmp("home/.gemini/antigravity-cli");
+                                 const QString& title = {}, const QString& parent = {},
+                                 const QString& in = "home/.gemini/antigravity-cli") {
+        const QString root = tmp(in);
         const QString path = root + "/brain/" + id + "/.system_generated/logs/transcript_full.jsonl";
         writeFile(path, transcript);
         if (!cwd.isEmpty()) {
@@ -564,6 +565,48 @@ private slots:
         r = scanner::parseAgyTranscript(writeAgyConversation(
             "c", jsonl({agyPrompt(0, "look into this for me", last)}), "/repo", {}, "a"));
         QVERIFY(r->lastPrompt.isEmpty());
+    }
+
+    // Those of sandboxed panes are in folders of their own. One is listed once,
+    // linked into agy's or not, and nothing is read through a sandbox's links.
+    void agyConversationsOfSandboxedPanes() {
+        const QString workspace = "home/.local/state/cortland/sandbox-agents/abc", folder = workspace + "/agy/1/.gemini/antigravity-cli";
+        writeFile(tmp(workspace + "/workspace.json"), QJsonDocument(QJsonObject{{"root", "/code/shop"}}).toJson());
+        const QString outside = writeAgyConversation("out", agyTranscript("ordinary"), "/repo");
+        const QString named = writeAgyConversation("named", agyTranscript("sandboxed"), "/code/shop/sub", "Its title", {}, folder);
+        const QString plain = writeAgyConversation("plain", agyTranscript("no summary"), {}, {}, {}, folder);
+        const QString agy = tmp("home/.gemini/antigravity-cli/brain/"), brain = tmp(folder + "/brain/");
+        QVERIFY(QFile::link(brain + "named", agy + "named"));
+        const Roots roots = Roots::forHome(tmp("home"));
+        const auto found = [&] {
+            QHash<QString, Record> out;
+            for (const Record& r : scanner::scan(roots)) {
+                if (out.contains(r.resumeId)) return QHash<QString, Record>();
+                out.insert(r.resumeId, r);
+            }
+            return out;
+        };
+        auto all = found();
+        QCOMPARE(all.size(), 3);
+        QCOMPARE(all["out"].logPath, outside);
+        QCOMPARE(all["named"].logPath, named);
+        QCOMPARE(all["named"].aiTitle, "Its title");
+        QCOMPARE(all["named"].cwd, "/code/shop/sub");
+        QCOMPARE(all["plain"].logPath, plain);
+        QCOMPARE(all["plain"].cwd, "/code/shop");
+        QCOMPARE(agentForLog(plain, roots), std::optional<Agent>(Agent::Agy));
+        QCOMPARE(agentForLog(agy + "named/.system_generated/logs/transcript_full.jsonl", roots), std::optional<Agent>(Agent::Agy));
+        // Reading the summaries leaves nothing in the sandbox's folder.
+        QVERIFY(QDir(tmp(folder)).entryList({"*-shm", "*-wal"}).isEmpty());
+
+        QVERIFY(QFile::remove(plain) && QFile::link(outside, plain));
+        QVERIFY(QFile::link(agy + "out", brain + "swapped"));
+        const QString db = tmp(folder + "/conversation_summaries.db");
+        QVERIFY(QFile::remove(db) && QFile::link(tmp("home/.gemini/antigravity-cli/conversation_summaries.db"), db));
+        all = found();
+        QCOMPARE(all.size(), 2);
+        QCOMPARE(all["named"].cwd, "/code/shop");
+        QVERIFY(!agentForLog(brain + "x.txt", roots));
     }
 
     void lastMessageIsLeftOutWhenItRepeatsTheTitle() {

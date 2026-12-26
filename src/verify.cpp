@@ -2,6 +2,8 @@
 #include "config.h"
 #include "gitservice.h"
 #include "outputfile.h"
+#include "sandboxnet.h"
+#include "sandboxproxy.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -20,6 +22,7 @@
 #include <QScopeGuard>
 #include <QSocketNotifier>
 #include <QUrl>
+#include <QUuid>
 #include <QTimer>
 #include <algorithm>
 #include <csignal>
@@ -918,6 +921,13 @@ QStringList withoutVanishedProtects(const QStringList& args) {
     };
     QStringList out;
     for (qsizetype i = 0; i < args.size(); ++i) {
+        // The cover over a credential file (Sandbox::buildArgs) that was removed
+        // or logged out of since: nothing to cover, and nowhere to put it.
+        if (args[i] == QLatin1String("--ro-bind-try") && i + 2 < args.size() &&
+            args[i + 1] == QLatin1String("/dev/null") && !QFileInfo::exists(args[i + 2])) {
+            i += 2;
+            continue;
+        }
         if (args[i] == QLatin1String("--ro-bind") && i + 2 < args.size() && args[i + 1] == args[i + 2] &&
             args[i + 1].startsWith(QLatin1Char('/')) && !QFileInfo::exists(args[i + 1]) &&
             enclosingReadOnly(args[i + 2])) {
@@ -946,6 +956,33 @@ QStringList withoutVanishedProofDir(QStringList args) {
     return args;
 }
 
+// Agents' conversations (sandboxsessions.h). A pane's own folder for them is
+// deleted some time after it: an empty one does for a check. A folder of the
+// workspace's that the agent tidied away since has nothing to show.
+QStringList withoutVanishedSessions(const QStringList& args) {
+    QStringList out;
+    for (qsizetype i = 0; i < args.size(); ++i) {
+        if (args[i] != QLatin1String("--bind") || i + 2 >= args.size() || QFileInfo::exists(args[i + 1])) {
+            out << args[i];
+            continue;
+        }
+        const QString &from = args[i + 1], &to = args[i + 2];
+        const bool inStore = to.contains(QLatin1String("/.claude/projects/")) ||
+                             to.contains(QLatin1String("/.pi/agent/sessions/"));
+        if (from.contains(QLatin1String("/sandbox-sessions/"))) {
+            if (from.endsWith(QLatin1String("/history.jsonl")))
+                out << QStringLiteral("--ro-bind") << QStringLiteral("/dev/null") << to;
+            else out << QStringLiteral("--tmpfs") << to;
+        } else if (from.contains(QLatin1String("/sandbox-agents/"))) {
+            out << QStringLiteral("--tmpfs") << to;  // the workspace's own (codexsandbox.h)
+        } else if (from != to || !inStore) {
+            out << args[i] << from << to;
+        }
+        i += 2;
+    }
+    return out;
+}
+
 // The pane's own variables (--setenv NAME VALUE, from its request's env)
 // taken out: the checks don't get them, as they don't in a sandbox built
 // again after a takeover, and no value is left to be read as a flag.
@@ -954,8 +991,8 @@ QStringList withoutPaneEnv(const QStringList& args) {
     for (qsizetype i = 0; i < args.size(); ++i) {
         const QString& flag = args[i];
         int operands = 0;
-        if (flag == QLatin1String("--bind") || flag == QLatin1String("--ro-bind") || flag == QLatin1String("--symlink") ||
-            flag == QLatin1String("--setenv"))
+        if (flag == QLatin1String("--bind") || flag == QLatin1String("--ro-bind") ||
+            flag == QLatin1String("--ro-bind-try") || flag == QLatin1String("--symlink") || flag == QLatin1String("--setenv"))
             operands = 2;
         else if (flag == QLatin1String("--tmpfs") || flag == QLatin1String("--dev") || flag == QLatin1String("--proc") ||
                  flag == QLatin1String("--chdir") || flag == QLatin1String("--unsetenv"))
@@ -975,11 +1012,15 @@ QStringList withoutPaneEnv(const QStringList& args) {
 QStringList sandboxMounts(const QStringList& paneArgs) {
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end <= 0) return {};
-    return withoutPaneEnv(paneArgs.mid(0, end)) << QStringLiteral("--");
+    QStringList out = withoutPaneEnv(Sandbox::withoutAgy(Sandbox::withoutListedNetwork(paneArgs.mid(0, end))));
+    // The one variable kept: without it the sandbox would only be offline.
+    if (const auto hosts = Sandbox::listedHosts(paneArgs))
+        out << QStringLiteral("--setenv") << QLatin1String(kSandboxHostsVariable) << hosts->join(QLatin1Char(' '));
+    return out << QStringLiteral("--");
 }
 
 QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoot, const QString& root,
-                          const QString& command, QString* error) {
+                          const QString& command, QString* error, const Sandbox::ListedNetwork* net) {
     auto fail = [&](const QString& why) {
         if (error) *error = why;
         return QStringList{};
@@ -992,7 +1033,8 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
         return fail(QStringLiteral("this repository isn't its sandbox's workspace"));
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
-    QStringList out = withoutVanishedProtects(withoutVanishedProofDir(withoutPaneEnv(paneArgs.mid(0, end))));
+    QStringList out = withoutVanishedProtects(
+        withoutVanishedSessions(withoutVanishedProofDir(withoutPaneEnv(Sandbox::withoutAgy(Sandbox::withoutListedNetwork(paneArgs.mid(0, end)))))));
     bool chdir = false;
     for (qsizetype i = 0; i + 1 < out.size(); ++i) {
         if (out[i] == QLatin1String("--chdir")) {
@@ -1002,7 +1044,10 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
         }
     }
     if (!chdir) out << QStringLiteral("--chdir") << r;
-    out << QStringLiteral("--") << QStringLiteral("sh") << QStringLiteral("-c") << command;
+    if (net) out += Sandbox::listedNetworkArgs(*net);
+    out << QStringLiteral("--");
+    if (net) out += Sandbox::listedNetworkCommand();
+    out << QStringLiteral("sh") << QStringLiteral("-c") << command;
     if (error) error->clear();
     return out;
 }
@@ -1100,6 +1145,25 @@ public:
     // `lockWaitSeconds`.
     void start(const Launch& how, const QString& root, const QString& command, QProcessEnvironment env,
                int timeoutSeconds, int lockWaitSeconds = kDefaultLockWaitSeconds) {
+        // In a sandbox limited to listed hosts: the same limit, or no run.
+        std::optional<Sandbox::ListedNetwork> net;
+        if (const auto hosts = Sandbox::listedHosts(how.sandboxArgs)) {
+            QString why;
+            net = Sandbox::ListedNetwork{
+                *hosts, Sandbox::proxySocketPath(QUuid::createUuid().toString(QUuid::WithoutBraces)), Sandbox::netHelperPath()};
+            if (net->helper.isEmpty()) why = VerifyModel::tr("cortland-sandbox-net isn't installed beside cortlandd");
+            else m_proxy = SandboxProxy::open(net->socketPath, net->hosts, &why);
+            if (!m_proxy) {
+                clock.start();
+                take(VerifyModel::tr("Couldn't start: its sandbox reaches only the hosts in allow_hosts, and the proxy "
+                                     "for them isn't there (%1)").arg(why).toUtf8());
+                // Once whoever started it is done setting up, as if it had run.
+                QTimer::singleShot(0, this, [this] { finish(State::Failed, -1); });
+                return;
+            }
+            m_proxy->removeFolderToo();
+            m_proxy->watch([this](const QString& host, quint16 port) { m_refused.add(host, port); });
+        }
         auto* p = new QProcess;
         m_process = p;
         m_runLeftMs = qint64(timeoutSeconds) * 1000;
@@ -1143,7 +1207,7 @@ public:
         });
         QStringList args;
         if (how.sandboxArgs.isEmpty()) args = {QStringLiteral("-c"), command};
-        else args = sandboxedArgs(how.sandboxArgs, how.sandboxRoot, root, command);
+        else args = sandboxedArgs(how.sandboxArgs, how.sandboxRoot, root, command, nullptr, net ? &*net : nullptr);
         connect(p, &QProcess::readyRead, this, [this, p] {
             if (m_process == p) take(p->readAll());
         });
@@ -1189,6 +1253,7 @@ public:
         m_timer.stop();
         m_waitTimer.stop();
         closeLock();
+        m_proxy.reset();
         if (!m_process) return;
         QProcess* p = m_process;
         m_process = nullptr;
@@ -1284,12 +1349,20 @@ private:
             m_waitedMs += m_waitClock.elapsed();
             m_waits = 0;
         }
+        // A command seldom says why the network failed.
+        if (s != State::Passed && !m_refused.isEmpty()) {
+            QStringList names;
+            for (const RefusedHosts::Host& h : m_refused.hosts()) names << h.entry();
+            take(VerifyModel::tr("\nCortland: its sandbox refused %1 (allow_hosts in config.toml).\n").arg(names.join(QStringLiteral(", "))).toUtf8());
+        }
         // Whatever it left behind in its group goes with it.
         stop();
         if (done) done(s, exitCode);
     }
 
     QPointer<QProcess> m_process;
+    std::unique_ptr<SandboxProxy> m_proxy;
+    RefusedHosts m_refused;  // by it
     pid_t m_pgid = 0;    // its process group, while there may be anything in it
     QTimer m_timer;      // the run's budget, stopped while it waits
     QTimer m_waitTimer;  // the waits' budget, running while it waits
@@ -2796,6 +2869,9 @@ bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const
     Launch launch;
     QString why;
     if (!launchFor(paneId, root, &launch, &why, sender)) return fail(why);
+    if (Sandbox::listedHosts(launch.sandboxArgs))
+        return fail(tr("the agent's sandbox reaches only the hosts in allow_hosts, on a network of its own, so a "
+                       "browser out here couldn't reach its site"));
     if (launch.sandboxArgs.contains(QStringLiteral("--unshare-net")))
         return fail(tr("the agent's sandbox has no network, so a browser couldn't reach its site (allow_network)"));
     out->program = launch.program;

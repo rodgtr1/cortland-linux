@@ -127,7 +127,7 @@ case "\$1" in
     -U) mkdir -p "\$DB" "\$PKGROOT/usr/bin"; cp "\$2" "\$DB/cortland"; rm -f "\$PKGROOT/usr/bin/cortland-mcp"
         # v0.1.x packages also shipped /usr/bin/cortland-mcp.
         extra=""; grep -q ' 0\.1\.' "\$2" && extra=cortland-mcp
-        for h in cortland cortlandd cortland-ctl cortland-agent-status cortland-telemetry \$extra; do
+        for h in cortland cortlandd cortland-ctl cortland-agent-status cortland-telemetry cortland-sandbox-net \$extra; do
             printf '#!/bin/sh\\n# package %s, %s\\n' "\$h" "\$(cat "\$2")" >"\$PKGROOT/usr/bin/\$h"
         done ;;
     *) exit 1 ;;

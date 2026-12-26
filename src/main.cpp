@@ -31,6 +31,8 @@
 #include <memory>
 #include <unistd.h>
 
+#include "agysandbox.h"
+#include "panelaunch.h"
 #include "agentinstaller.h"
 #include "approvals.h"
 #include "automation.h"
@@ -391,6 +393,11 @@ int main(int argc, char* argv[]) {
     if (!isRemote) {
         DaemonPty::setSocketPathOverride(daemonSock);
         DaemonPty::setControlSocketPathOverride(resolvedControlSock);
+        // Beside the cortlandd the panes run in, which outlives this window.
+        Sandbox::setNetHelperFolder([] {
+            const QString daemon = DaemonPty::daemonBinaryPath();
+            return daemon.isEmpty() ? QString() : QFileInfo(daemon).path();
+        });
     }
 
     std::unique_ptr<RemoteTransport> remoteTransport;
@@ -924,6 +931,10 @@ int main(int argc, char* argv[]) {
     HandoffCoordinator handoffs(&automation);
     // CORTLAND_RECALL_HOME points Session Recall at another home's logs (tests).
     SessionRecallModel recall(qEnvironmentVariable("CORTLAND_RECALL_HOME"));
+    recall.setWhyNot([](const sessionrecall::Record& r) {
+        return r.agent == sessionrecall::Agent::Agy
+            ? agysandbox::whyNotOutside(panelaunch::sandboxAgentsBase(), QDir::homePath(), r.resumeId) : QString();
+    });
     recall.setRunningPane([&automation](const QString& logPath) { return automation.paneRunningSession(logPath); });
     auto applyHandoff = [&] { handoffs.setConfiguredPrompt(config.value("handoff", "prompt").toString()); };
     QObject::connect(&config, &Config::changed, &handoffs, applyHandoff);

@@ -114,6 +114,9 @@ echo '{}' | timeout 5 "$HOME/.local/bin/cortland-agent-status" idle >/dev/null 2
 pass "helpers in ~/.local/bin are static (no Qt, no ICU) and run"
 if ldd "$RT/$BUILD/cortlandd" 2>&1 | grep -qi 'qt\|icu\|not found'; then fail "cortlandd links Qt/ICU"; fi
 pass "cortlandd is static (no Qt, no ICU)"
+[ -x "$RT/$BUILD/cortland-sandbox-net" ] || fail "no cortland-sandbox-net beside cortlandd"
+"$RT/$BUILD/cortland-sandbox-net" 2>&1 | grep -q '^usage:' || fail "cortland-sandbox-net doesn't run"
+pass "cortland-sandbox-net is beside cortlandd and runs"
 
 # What the bundled Qt still wants from the host (for the report).
 mkdir -p "$S/x" && (cd "$S/x" && "$HOME/Cortland.AppImage" --appimage-extract >/dev/null)

@@ -16,6 +16,27 @@ namespace {
 // The approval-mode helper and claude/codex/agy wrappers, shared by both
 // shells. claude and codex are identical to the Mac app's, so an agent behaves
 // the same on both; agy is Linux-only for now.
+// Says why agy can't resume a conversation that is kept in a sandbox's folder
+// (agysandbox.h) and has no link outside now: agy itself only says it isn't
+// found. In a sandbox there is nothing to find, so this says nothing there.
+const char* kAgyElsewhere = R"SH(
+__cortland_agy_elsewhere() {
+    local arg prev="" id="" states db root
+    for arg in "$@"; do
+        case "$prev" in --conversation|--resume|-r) id="$arg" ;; esac
+        case "$arg" in --conversation=*|--resume=*) id="${arg#*=}" ;; esac
+        prev="$arg"
+    done
+    case "$id" in ""|*[!0-9a-f-]*) return 1 ;; esac
+    [ -e "$HOME/.gemini/antigravity-cli/conversations/$id.db" ] && return 1
+    states="$HOME/.local/state/cortland/sandbox-agents"
+    db="$(command find "$states" -mindepth 7 -maxdepth 7 -type f -path "*/agy/*/conversations/$id.db" 2>/dev/null | command head -n 1)"
+    [ -n "$db" ] || return 1
+    root="$(command sed -n 's/^ *"root": "\(.*\)",\{0,1\}$/\1/p' "${db%/agy/*}/workspace.json" 2>/dev/null)"
+    printf '%s\n' "This agy conversation belongs to the sandboxed panes of ${root:-another workspace}. If one is still open, close them all and try again in a moment. Or resume it in a sandboxed pane there." >&2
+}
+)SH";
+
 const char* kWrappers = R"SH(
 # Resolve the approval mode at agent launch, not pane launch. Preferences writes
 # one data-only word atomically; the env value is a fallback if it is unreadable.
@@ -108,6 +129,7 @@ codex() {
 # choose Default explicitly; it has no --mode value, only the setting.
 agy() {
     local arg mode
+    __cortland_agy_elsewhere "$@" && return 1
     for arg in "$@"; do
         case "$arg" in
             --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) command agy "$@"; return ;;
@@ -366,6 +388,7 @@ esac
 )SH";
 
 const char* kAgyShim = R"SH(
+__cortland_agy_elsewhere "$@" && exit 1
 for arg in "$@"; do
     case "$arg" in
         --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) exec agy "$@" ;;
@@ -560,13 +583,13 @@ QString shimDirectory() { return baseDirectory() + QStringLiteral("/shims"); }
 QString agentsDirectory() { return baseDirectory() + QStringLiteral("/agents"); }
 
 QString bashScript() {
-    QString out = QString::fromUtf8(kBash) + QString::fromUtf8(kWrappers);
+    QString out = QString::fromUtf8(kBash) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kWrappers);
     if (g_remoteManagedMode) out += QString::fromUtf8(kRemotePathPrepend);
     return out;
 }
 
 QString zshScript() {
-    QString out = QString::fromUtf8(kZsh) + QString::fromUtf8(kWrappers);
+    QString out = QString::fromUtf8(kZsh) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kWrappers);
     if (g_remoteManagedMode) out += QString::fromUtf8(kRemotePathPrepend);
     return out;
 }
@@ -582,7 +605,7 @@ void install() {
     writeFile(shimDirectory() + "/claude", shim("claude", g_remoteManagedMode ? kClaudeRemoteShim : kClaudeShim), true);
     writeFile(shimDirectory() + "/codex", shim("codex", g_remoteManagedMode ? QByteArray(kCodexProof) + kCodexRemoteShim
                                                                : QByteArray(kCodexShim) + kCodexProof + kCodexShimRun), true);
-    writeFile(shimDirectory() + "/agy", shim("agy", kAgyShim), true);
+    writeFile(shimDirectory() + "/agy", shim("agy", QByteArray(kAgyElsewhere) + kAgyShim), true);
     if (g_remoteManagedMode && !g_remoteHelperDir.isEmpty()) {
         QDir().mkpath(agentsDirectory());
         writeFile(agentsDirectory() + QStringLiteral("/claude-settings.json"),

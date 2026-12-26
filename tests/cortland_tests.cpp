@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <QDir>
 #include <QDirIterator>
 #include <QPainter>
@@ -43,6 +45,7 @@
 #include <optional>
 #include <cstring>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "agenthooks.h"
@@ -67,6 +70,10 @@
 #include "serverbanner.h"
 #include "remotetransport.h"
 #include "sandbox.h"
+#include "agysandbox.h"
+#include "codexsandbox.h"
+#include "sandboxsessions.h"
+#include "bwraptest.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
 #include "droppaths.h"
@@ -121,6 +128,18 @@
 #include <QAccessible>
 #include <QDesktopServices>
 #include <QImage>
+
+// Every linkat() in this program goes through here, so a test can act between
+// a file being checked and linked. What it returns is the errno to fail with; 0
+// lets the call go on.
+static std::function<int()> g_beforeLinkat;
+extern "C" int linkat(int from, const char* name, int to, const char* newName, int flags) noexcept {
+    if (const int error = g_beforeLinkat ? g_beforeLinkat() : 0) {
+        errno = error;
+        return -1;
+    }
+    return int(::syscall(SYS_linkat, from, name, to, newName, flags));
+}
 
 // Catches the URLs Qt.openUrlExternally opens (QDesktopServices' handler for
 // a scheme), so a test sees them and nothing opens.
@@ -1403,8 +1422,15 @@ struct KeptRig {
 class CortlandTests : public QObject {
     Q_OBJECT
 
+    QTemporaryDir m_home;
+
 private slots:
     void initTestCase() {
+        // Nor the person's own files: a sandboxed pane's agents get copies of
+        // the logins in $HOME, and folders in its state folder.
+        QVERIFY(m_home.isValid());
+        qputenv("HOME", m_home.path().toLocal8Bit());
+        for (const char* v : {"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"}) qunsetenv(v);
         // Never touch the user's running cortlandd during unit tests.
         DaemonPty::setAutoStartEnabled(false);
         DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
@@ -6805,6 +6831,40 @@ private slots:
         QCOMPARE(alerted.count(), 0);
     }
 
+    // An agy conversation that sandboxed panes still have can't be resumed in an
+    // ordinary one: Session Recall says which to close, and opens nothing.
+    void recallSaysWhatHoldsAnAgyConversation() {
+        RecallRig r;
+        const QString id = "7ab0c3d1-3c29-47b3-85f5-000000000001", home = r.home.dir.path();
+        const QString folder = ".local/state/cortland/sandbox-agents/abc/";
+        const QString agy = folder + "agy/1/.gemini/antigravity-cli/";
+        r.home.write(folder + "workspace.json", QJsonDocument(QJsonObject{{"home", home}, {"root", home + "/code/shop"}}).toJson());
+        r.home.write(agy + "conversations/" + id + ".db", "DB");
+        r.home.write(agy + "brain/" + id + "/.system_generated/logs/transcript_full.jsonl",
+                     QJsonDocument(QJsonObject{{"type", "USER_INPUT"}, {"source", "USER_EXPLICIT"}, {"created_at", "2026-07-06T12:00:00Z"},
+                                               {"content", "<USER_REQUEST>\ndelta work\n</USER_REQUEST>"}}).toJson(QJsonDocument::Compact) + "\n");
+        r.home.write(folder + "agy/1/starting/pane", "");  // one is just opening
+        QDir().mkpath(home + "/.gemini/antigravity-cli");
+        r.recall.setWhyNot([&](const sessionrecall::Record& record) {
+            return agysandbox::whyNotOutside(panelaunch::sandboxAgentsBase(), QDir::homePath(), record.resumeId);
+        });
+        QVERIFY(r.w.ready());
+        const int tabs = r.w.tabs();
+        r.pick("delta");
+        QTRY_VERIFY2(r.w.alert().contains("~/code/shop") && r.w.alert().contains("Close them"), qPrintable(r.w.alert()));
+        QCOMPARE(r.w.tabs(), tabs);
+        r.w.shot("agy-conversation-in-use");
+        r.w.eval("alertDialog.close()");
+        // Once they're closed, it opens, through its link.
+        QVERIFY(QFile::remove(r.home.dir.filePath(folder + "agy/1/starting/pane")));
+        r.home.write("bin/agy", "#!/bin/sh\necho \"$@\" >> \"" + QFile::encodeName(home) + "/started\"\nexec cat\n");
+        QFile::setPermissions(r.home.dir.filePath("bin/agy"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        r.pick("delta");
+        QTRY_COMPARE(r.w.tabs(), tabs + 1);
+        QVERIFY(QFileInfo(home + "/.gemini/antigravity-cli/conversations/" + id + ".db").isSymLink());
+        QTRY_VERIFY2(r.home.started().join(' ').contains(id), qPrintable(r.home.started().join('\n')));
+    }
+
     // Picking a session still running in a pane goes to that pane, in its tab
     // and with the keys, rather than resuming it in a second one.
     void recallGoesToTheRunningPane() {
@@ -9188,8 +9248,7 @@ private slots:
         qunsetenv("XDG_RUNTIME_DIR");
         const QString unset = droppaths::pasteDirectory();
         if (!runtime.isEmpty()) qputenv("XDG_RUNTIME_DIR", runtime);
-        QVERIFY(unset.endsWith("/cortland/pastes"));
-        QVERIFY2(!unset.startsWith(QDir::tempPath() + "/"), qPrintable(unset));
+        QCOMPARE(unset, QDir::homePath() + "/.cache/cortland/pastes");
     }
 
     void proofFoldersArePrivatePerPaneAndPruned() {
@@ -9354,9 +9413,7 @@ private slots:
     // A real sandboxed pane writes in its folder under the name it was told.
     void sandboxedPaneWritesItsProofFolder() {
         Sandbox::setBwrapPathOverride({});
-        QProcess probe;
-        probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-        if (!probe.waitForFinished(10000) || probe.exitCode() != 0) QSKIP("bwrap can't create namespaces here");
+        REQUIRE_BWRAP();
         QTemporaryDir dir;
         const QString base = QFileInfo(dir.path()).canonicalFilePath();
         const QByteArray home = qgetenv("HOME"), runtime = qgetenv("XDG_RUNTIME_DIR");
@@ -11999,7 +12056,12 @@ private slots:
         QVERIFY(has("--bind", home + "/.claude"));
         // ~/.claude.json holds MCP servers: never the real file, only a copy.
         QVERIFY(!joined.contains(home + "/.claude.json"));
-        QVERIFY(has("--bind", home + "/.codex"));
+        // Codex's holds every project's conversations: the workspace's own
+        // folder is in its place, or nothing.
+        QVERIFY(!joined.contains("--bind\n" + home + "/.codex\n") && joined.contains("--tmpfs\n" + home + "/.codex\n"));
+        Sandbox::Options withCodex = o;
+        withCodex.codexDir = ws;
+        QVERIFY(Sandbox::buildArgs("/bin/sh", {}, withCodex).join('\n').contains("--bind\n" + ws + '\n' + home + "/.codex\n"));
         QVERIFY(has("--ro-bind", home + "/.bashrc"));
         QVERIFY(has("--ro-bind", home + "/.local/bin"));
         // Cortland's folder is never mounted whole (the real socket is in
@@ -12119,14 +12181,7 @@ private slots:
 
     void sandboxLiveConfinesFiles() {
         Sandbox::setBwrapPathOverride({});
-        if (!Sandbox::available()) QSKIP("bwrap not installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-            probe.waitForFinished(10000);
-            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
-                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
-        }
+        REQUIRE_BWRAP();
         QTemporaryDir dir;
         const QString base = QFileInfo(dir.path()).canonicalFilePath();
         const QString home = base + "/home";
@@ -12214,14 +12269,7 @@ private slots:
     // what the sandbox writes there is gone with it.
     void sandboxLiveShellSnapshotsArePrivate() {
         Sandbox::setBwrapPathOverride({});
-        if (!Sandbox::available()) QSKIP("bwrap not installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-            probe.waitForFinished(10000);
-            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
-                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
-        }
+        REQUIRE_BWRAP();
         QTemporaryDir dir;
         const QString base = QFileInfo(dir.path()).canonicalFilePath();
         const QString home = base + "/home";
@@ -12275,14 +12323,17 @@ private slots:
 
         // Where the host has no snapshot folder yet: it's made first, empty,
         // and the sandbox still gets its own, writable, without adding to it.
-        QDir(home + "/.codex/shell_snapshots").removeRecursively();
-        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).contains(home + "/.codex/shell_snapshots"));
-        QCOMPARE(run("echo own > " + home + "/.codex/shell_snapshots/snapshot.sh"), 0);
-        QVERIFY(hostFiles(home + "/.codex/shell_snapshots").isEmpty());
+        const QString claudes = snapshotDirs.first();
+        QDir(claudes).removeRecursively();
+        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).contains(claudes));
+        QCOMPARE(run("echo own > " + claudes + "/snapshot.sh"), 0);
+        QVERIFY(hostFiles(claudes).isEmpty());
         // And where nothing made it: bwrap makes the mount point itself.
-        QDir(home + "/.codex/shell_snapshots").removeRecursively();
-        QCOMPARE(run("echo own > " + home + "/.codex/shell_snapshots/snapshot.sh"), 0);
-        QVERIFY(hostFiles(home + "/.codex/shell_snapshots").isEmpty());
+        for (const QString& d : snapshotDirs) {
+            QDir(d).removeRecursively();
+            QCOMPARE(run("echo own > " + d + "/snapshot.sh"), 0);
+            QVERIFY(hostFiles(d).isEmpty());
+        }
     }
 
     // Real git under bwrap: commits work in the main checkout and in a linked
@@ -12290,15 +12341,8 @@ private slots:
     // can't be added to, even where they didn't exist.
     void sandboxLiveGitStillWorks() {
         Sandbox::setBwrapPathOverride({});
-        if (!Sandbox::available()) QSKIP("bwrap not installed");
+        REQUIRE_BWRAP();
         if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
-        {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
-            probe.waitForFinished(10000);
-            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
-                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
-        }
         QTemporaryDir dir;
         const QString base = QFileInfo(dir.path()).canonicalFilePath();
         const QString home = base + "/home";
@@ -12354,6 +12398,1240 @@ private slots:
         QVERIFY(!QFileInfo::exists(repo + "/.git/worktrees/evil"));
         QVERIFY(!QFileInfo::exists(repo + "/.claude/settings.local.json"));
         QVERIFY(!QFileInfo::exists(wt + "/.claude/settings.local.json"));
+    }
+
+    // Live: logins saved in the tool folders that are mounted can't be read by
+    // any path, while git and cargo keep their settings.
+    void sandboxLiveHidesSavedLogins() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString ws = base + "/proj";
+        const QString node = home + "/.local/share/mise/installs/node/26.1.0";
+        for (const QString& d : {ws, home + "/.cargo/bin", home + "/.cargo/registry", home + "/.config/git",
+                                 home + "/.config/mise", node + "/etc", node + "/bin", home + "/.npm-global/etc"})
+            QVERIFY(QDir().mkpath(d));
+        const QStringList logins = {home + "/.cargo/credentials.toml", home + "/.cargo/credentials",
+                                    home + "/.config/git/credentials", home + "/.config/mise/github_tokens.toml",
+                                    home + "/.config/mise/age.txt", node + "/etc/npmrc", home + "/.npm-global/etc/npmrc"};
+        for (const QString& p : logins) write(p, "LOGIN-SECRET\n");
+        write(home + "/.cargo/config.toml", "CARGO-SETTINGS\n");
+        write(home + "/.cargo/bin/tool", "CARGO-TOOL\n");
+        write(home + "/.cargo/registry/index", "CARGO-INDEX\n");
+        write(home + "/.config/git/config", "[alias]\n\tfromhome = status\n[credential]\n\thelper = store\n");
+        write(home + "/.config/git/ignore", "*.ignored\n");
+        write(home + "/.config/mise/config.toml", "MISE-SETTINGS\n");
+        write(node + "/bin/node", "NODE\n");
+        Sandbox::Options plain;
+        plain.homeDir = home;
+        plain.workspaceRoot = ws;
+        QString text;
+        auto run = [&](const Sandbox::Options& o, const QString& script) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", home);
+            for (const char* v : {"XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"}) env.remove(v);
+            p.setProcessEnvironment(env);
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", script}, o));
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        // Every readable file under home and the workspace, so also by
+        // another name; the last line shows that the sandbox ran.
+        const QString everything = "cat " + logins.join(' ') + "; grep -rs SECRET " + home + ' ' + base + "; echo RAN";
+        auto hides = [&](const Sandbox::Options& o) {
+            return run(o, everything) == 0 && text.endsWith("RAN\n") && !text.contains("LOGIN-SECRET");
+        };
+        auto reads = [&](const Sandbox::Options& o, const QString& path) {
+            return run(o, "cat " + path) == 0 && text.contains("LOGIN-SECRET");
+        };
+        QVERIFY2(hides(plain), qPrintable(text));
+
+        // What the tools need is there, and read-only.
+        QCOMPARE(run(plain, "cat ~/.cargo/config.toml ~/.cargo/bin/tool ~/.cargo/registry/index "
+                            "~/.config/mise/config.toml " + node + "/bin/node"), 0);
+        QCOMPARE(text, QString("CARGO-SETTINGS\nCARGO-TOOL\nCARGO-INDEX\nMISE-SETTINGS\nNODE\n"));
+        QVERIFY(run(plain, "echo x >> ~/.cargo/config.toml") != 0);
+        QVERIFY(run(plain, "echo x > ~/.cargo/bin/planted") != 0);
+        QVERIFY(run(plain, "echo x >> ~/.config/git/config") != 0);
+        if (!QStandardPaths::findExecutable("git").isEmpty()) {
+            QCOMPARE(run(plain, "git init -q . && touch a.ignored && git fromhome --short && "
+                                "printf 'protocol=https\nhost=x\n\n' | git credential-store get"), 0);
+            QVERIFY2(text.isEmpty(), qPrintable(text));  // the ignore file applied, and no login came back
+        }
+
+        // A login saved after the sandbox started, the way git and cargo do
+        // it (a new file renamed into place), doesn't show up either.
+        {
+            QProcess p;
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", "echo UP; read l; " + everything}, plain));
+            QVERIFY(p.waitForReadyRead(20000));
+            for (const QString& name : {home + "/.config/git/credentials", home + "/.cargo/credentials.toml"}) {
+                write(name + ".lock", "LOGIN-SECRET\n");
+                QVERIFY(QFile::remove(name) && QFile::rename(name + ".lock", name));
+            }
+            p.write("\n");
+            QVERIFY(p.waitForFinished(20000));
+            const QString out = QString::fromUtf8(p.readAll());
+            QVERIFY2(out.endsWith("RAN\n") && !out.contains("LOGIN-SECRET"), qPrintable(out));
+        }
+
+        // Mounts around them don't uncover them: a person's extra folder, a
+        // workspace that holds one, or a folder reached by another name.
+        Sandbox::Options o = plain;
+        o.extraReadWrite = {"~/.cargo", "~/.config"};
+        QVERIFY2(hides(o), qPrintable(text));
+        QCOMPARE(run(o, "echo x > ~/.cargo/registry/new"), 0);  // the folder itself was opened
+        o = plain;
+        o.extraReadOnly = {"~/.cargo", "~/.config", "~/.local"};
+        QVERIFY2(hides(o), qPrintable(text));
+        o = plain;
+        o.workspaceRoot = home + "/.config";
+        QVERIFY2(hides(o), qPrintable(text));
+        QVERIFY(run(o, "echo x > ~/.config/git/attributes") != 0);  // still read-only in there
+        QVERIFY(QFile::link(home + "/.cargo", base + "/alias"));
+        o = plain;
+        o.extraReadOnly = {base + "/alias"};
+        QVERIFY2(hides(o), qPrintable(text));
+        QCOMPARE(run(o, "cat " + base + "/alias/config.toml"), 0);
+
+        // Naming the file itself opens it, and only it.
+        for (const QString& p : logins) {
+            o = plain;
+            o.extraReadOnly = {p};
+            QVERIFY2(reads(o, p), qPrintable(p + ": " + text));
+            QVERIFY(run(o, "echo x >> " + p) != 0);
+            for (const QString& other : logins)
+                if (other != p) QVERIFY2(!reads(o, other), qPrintable(other));
+        }
+        o = plain;
+        o.extraReadWrite = {"~/.cargo", "~/.cargo/credentials.toml"};
+        QVERIFY2(reads(o, home + "/.cargo/credentials.toml"), qPrintable(text));
+        QCOMPARE(run(o, "echo LOGIN-SECRET > ~/.cargo/credentials.toml"), 0);
+
+        // A link to a file kept elsewhere, in a folder that's mounted too, and
+        // a linked folder, as dotfile managers make them.
+        const QString dotfiles = base + "/dotfiles";
+        QVERIFY(QDir().mkpath(dotfiles));
+        for (const QString& name : {QString("/.cargo/credentials.toml"), QString("/.config/git")}) {
+            const QString kept = dotfiles + '/' + name.section('/', -1);
+            QVERIFY(QFile::rename(home + name, kept) && QFile::link(kept, home + name));
+        }
+        QVERIFY2(hides(plain), qPrintable(text));  // its target isn't mounted at all
+        for (const bool whole : {false, true}) {
+            o = plain;
+            o.extraReadOnly = {dotfiles};
+            if (whole) o.extraReadWrite = {"~/.cargo"};
+            QVERIFY2(hides(o), qPrintable(text));
+            o.workspaceRoot = dotfiles;
+            o.extraReadOnly.clear();
+            QVERIFY2(hides(o), qPrintable(text));
+            QCOMPARE(run(o, "echo x > new && cat ~/.config/git/ignore"), 0);
+            for (const QString& p : {home + "/.cargo/credentials.toml", home + "/.config/git/credentials"}) {
+                o.extraReadOnly = {p};
+                QVERIFY2(reads(o, p), qPrintable(p + ": " + text));
+            }
+        }
+        // Checks reuse the pane's mounts: a login removed since doesn't stop them.
+        o = plain;
+        o.extraReadWrite = {"~/.cargo"};
+        const QStringList kept = Sandbox::buildArgs("/bin/sh", {}, o);
+        QVERIFY(QFile::remove(home + "/.cargo/credentials") && QFile::remove(home + "/.cargo/config.toml") &&
+                QFile::remove(node + "/etc/npmrc"));
+        QProcess check;
+        check.start(Sandbox::bwrapPath(), verify::sandboxedArgs(kept, ws, ws, "echo RAN"));
+        QVERIFY(check.waitForFinished(20000));
+        QCOMPARE(check.readAllStandardOutput(), QByteArray("RAN\n"));
+        QVERIFY(!QFileInfo::exists(home + "/.cargo/credentials"));
+    }
+
+    // Live, as a pane is really started: ~/.claude.json inside has this
+    // project and the person's own MCP servers, and no other project.
+    void sandboxLiveClaudeStateHasOnlyThisProject() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString repo = home + "/code/mine";
+        const QString wt = home + "/code/mine.worktrees/feat";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        QVERIFY(QDir().mkpath(repo + "/src") && QDir().mkpath(home + "/.claude/backups"));
+        auto git = [&](const QStringList& a) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", QStringList{"-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"} + a);
+            return p.waitForFinished() && p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        QVERIFY(git({"commit", "-q", "--allow-empty", "-m", "init"}));
+        QVERIFY(git({"worktree", "add", "-q", "-b", "feat", wt}));
+
+        auto server = [](const QString& secret) {
+            return QJsonObject{{"s", QJsonObject{{"command", "x"}, {"env", QJsonObject{{"TOKEN", secret}}}}}};
+        };
+        const QString other = home + "/code/OTHER-PROJECT";
+        QJsonObject projects;
+        projects[repo] = QJsonObject{{"mcpServers", server("MINE")}, {"hasTrustDialogAccepted", true}};
+        projects[repo + "/src"] = QJsonObject{{"note", "SUBFOLDER"}};
+        projects[other] = QJsonObject{{"mcpServers", server("OTHER-SECRET")}, {"hasTrustDialogAccepted", true}};
+        projects[repo + "-2"] = QJsonObject{{"mcpServers", server("OTHER-SECRET")}};
+        projects[home + "/code"] = QJsonObject{{"mcpServers", server("OTHER-SECRET")}, {"hasTrustDialogAccepted", true}};
+        const QByteArray real = QJsonDocument(QJsonObject{
+            {"numStartups", 7},
+            {"mcpServers", server("USER-LEVEL")},
+            {"githubRepoPaths", QJsonObject{{"me/mine", QJsonArray{repo, other}}, {"me/other", QJsonArray{other}}}},
+            {"otherHostRepoPaths", QJsonObject{{"me/other", other}}},
+            {"projects", projects}}).toJson();
+        const QString state = home + "/.claude.json";
+        const QString backup = home + "/.claude/backups/.claude.json.backup.1";
+
+        QString notice, text;
+        auto run = [&](const QByteArray& content, const QString& directory, bool trust = false) {
+            write(state, content);
+            write(backup, content);
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.sandboxTrustWorkspace = trust;
+            // What Claude Code writes there stays inside.
+            req.command = "cat ~/.claude.json; cat ~/.claude/backups/.claude.json.backup.1; ls -A ~/.claude/backups; "
+                          "echo CHANGED > ~/.claude.json; echo CHANGED > ~/.claude/backups/new";
+            const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec({}, req));
+            auto tidy = qScopeGuard([&] {
+                if (!r.claudeStateCopy.isEmpty()) QFile::remove(r.claudeStateCopy);
+                if (!r.proofDir.isEmpty()) QDir(r.proofDir).removeRecursively();
+            });
+            notice = r.notice;
+            if (!r.ok || r.claudeStateCopy.isEmpty()) return QJsonObject{};
+            if (QFile::permissions(r.claudeStateCopy) & (QFileDevice::ReadGroup | QFileDevice::ReadOther)) return QJsonObject{};
+            QProcess p;
+            QProcessEnvironment env;
+            for (const QString& e : r.mergedEnv) env.insert(e.section('=', 0, 0), e.section('=', 1));
+            p.setProcessEnvironment(env);
+            p.start(r.program, r.args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAllStandardOutput());
+            // Never the real file or its backup.
+            for (const QString& path : {state, backup}) {
+                QFile f(path);
+                if (!f.open(QIODevice::ReadOnly) || f.readAll() != content) return QJsonObject{{"changed", path}};
+            }
+            if (QFileInfo::exists(home + "/.claude/backups/new")) return QJsonObject{{"changed", "backups"}};
+            QJsonObject got = QJsonDocument::fromJson(text.toUtf8()).object();
+            got["ran"] = p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+            return got;
+        };
+        for (const QString& directory : {repo, repo + "/src", wt}) {
+            const QJsonObject got = run(real, directory);
+            QVERIFY2(got.value("ran").toBool(), qPrintable(directory + ": " + text));
+            QVERIFY2(!text.contains("OTHER"), qPrintable(text));
+            QCOMPARE(got.value("numStartups").toInt(), 7);
+            QCOMPARE(got.value("mcpServers").toObject(), server("USER-LEVEL"));
+            const QJsonObject kept = got.value("projects").toObject();
+            // The main checkout's entry, in its worktree too: where Claude
+            // Code looks for a worktree's settings.
+            QCOMPARE(kept.value(repo), projects.value(repo));
+            QCOMPARE(kept.contains(repo + "/src"), directory != wt);
+            QVERIFY(!kept.contains(repo + "-2"));
+            // Of a folder around it, only that it's trusted.
+            QCOMPARE(kept.value(home + "/code").toObject(), (QJsonObject{{"hasTrustDialogAccepted", true}}));
+            QCOMPARE(got.value("githubRepoPaths").toObject(), (QJsonObject{{"me/mine", QJsonArray{repo}}}));
+        }
+        // A home folder as the workspace holds every project: none is kept.
+        QVERIFY(run(real, home).value("ran").toBool());
+        QVERIFY2(!text.contains("OTHER-") && !text.contains("MINE"), qPrintable(text));
+
+        // Unreadable: nothing of it goes in, the pane says so, and a queue
+        // worker still starts trusted.
+        for (const QByteArray& broken : {real.left(real.size() - 5), QByteArray("[\"OTHER-SECRET\"]"), QByteArray()}) {
+            const QJsonObject got = run(broken, wt, true);
+            QVERIFY2(got.value("ran").toBool(), qPrintable(text));
+            QVERIFY2(!text.contains("OTHER") && !text.contains("USER-LEVEL"), qPrintable(text));
+            QVERIFY(got.value("projects").toObject().value(wt).toObject().value("hasTrustDialogAccepted").toBool());
+            QVERIFY2(notice.contains(".claude.json"), qPrintable(notice));
+        }
+
+        // A bare repository's worktree: its settings are under the bare folder.
+        Sandbox::Placement bare{home + "/wt", home + "/proj/.bare", home + "/wt"};
+        write(state, QJsonDocument(QJsonObject{{"projects", QJsonObject{{home + "/proj/.bare", QJsonObject{{"n", 1}}},
+                                                                       {home + "/proj", QJsonObject{{"n", 2}}}}}}).toJson());
+        QVERIFY(Sandbox::writeClaudeStateCopy(state, base + "/copy.json", bare, home));
+        QFile f(base + "/copy.json");
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(f.readAll()).object().value("projects").toObject().keys(),
+                 QStringList{home + "/proj/.bare"});
+    }
+
+    // How each agent names a directory's folder, checked against Claude Code
+    // 2.1.358 and Pi 1.11.0.
+    void sandboxSessionFolderNames() {
+        using namespace sandboxsessions;
+        QCOMPARE(claudeFolderName("/w/app/a_b.c d/ünï"), "-w-app-a-b-c-d--n-");
+        QCOMPARE(claudeFolderName("/home/u/code.worktrees/x"), "-home-u-code-worktrees-x");
+        QCOMPARE(claudeFolderName("/" + QString(199, 'x')).size(), 200);
+        const QString path = "/tmp/claude-1000/s/150807591022/scratchpad/lab/home/w/" + QString(120, 'x') + '/' + QString(120, 'y');
+        const QString cut = claudeFolderName(path);
+        QCOMPARE(cut.size(), 200 + 7);
+        QVERIFY(cut.endsWith("yyy-uigkhi"));
+        QCOMPARE(piFolderName("/w/app/a_b.c d/ünï"), "--w-app-a_b.c d-ünï--");
+        QCOMPARE(piFolderName("/w/x:y"), "--w-x-y--");
+    }
+
+    // A sandbox that swaps a conversation for a link at the last moment, just
+    // as it's given its name in the real folder, gets no link in there.
+    void sandboxSwappedConversationIsNeverLinked_data() {
+        QTest::addColumn<bool>("exchange");
+        QTest::addColumn<bool>("otherFileSystem");
+        QTest::newRow("replaced") << false << false;
+        QTest::newRow("exchanged") << true << false;
+        QTest::newRow("replaced, copied") << false << true;
+        QTest::newRow("exchanged, copied") << true << true;
+    }
+    void sandboxSwappedConversationIsNeverLinked() {
+        QFETCH(bool, exchange);
+        QFETCH(bool, otherFileSystem);
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w/app", deep = app + "/deep", key = home + "/private/key";
+        for (const QString& d : {deep, home + "/private", home + "/.claude/projects", home + "/.pi/agent/sessions"})
+            QVERIFY(QDir().mkpath(d));
+        write(key, "PRIVATE\n");
+        const QString own = sandboxsessions::preparePane(home + "/panes", "swap", {home, app, app, {}});
+        QVERIFY(!own.isEmpty());
+        const QByteArray talk = QJsonDocument(QJsonObject{{"cwd", deep}}).toJson(QJsonDocument::Compact) + '\n';
+        const QStringList folders{"/claude/" + sandboxsessions::claudeFolderName(deep), "/pi/" + sandboxsessions::piFolderName(deep)};
+        for (const QString& f : folders) {
+            QVERIFY(QDir().mkpath(own + f));
+            write(own + f + "/talk.jsonl", talk);
+        }
+
+        int swaps = 0;
+        g_beforeLinkat = [&] {
+            // Each agent's, on the first try to link it.
+            if (swaps < folders.size()) {
+                const QByteArray file = QFile::encodeName(own + folders.at(swaps) + "/talk.jsonl"), link = file + ".link";
+                if (::symlink(QFile::encodeName(key).constData(), link.constData()) == 0 &&
+                    ::renameat2(AT_FDCWD, link.constData(), AT_FDCWD, file.constData(), exchange ? RENAME_EXCHANGE : 0) == 0)
+                    ++swaps;
+            }
+            return otherFileSystem ? EXDEV : 0;
+        };
+        const auto restore = qScopeGuard([] { g_beforeLinkat = nullptr; });
+        const bool complete = sandboxsessions::publish(own, true);
+        g_beforeLinkat = nullptr;
+        QCOMPARE(swaps, 2);
+        for (const QString& f : folders) QVERIFY(QFileInfo(own + f + "/talk.jsonl").isSymLink());
+
+        // What was checked is what's there, or nothing when that is gone.
+        const bool kept = exchange || otherFileSystem;
+        for (const QString& real : {home + "/.claude/projects/" + sandboxsessions::claudeFolderName(deep),
+                                    home + "/.pi/agent/sessions/" + sandboxsessions::piFolderName(deep)}) {
+            for (const QFileInfo& f : QDir(real).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+                QVERIFY2(!f.isSymLink(), qPrintable(f.filePath()));
+            QFile there(real + "/talk.jsonl");
+            QCOMPARE(there.open(QIODevice::ReadWrite | QIODevice::ExistingOnly), kept);
+            if (!kept) continue;
+            QCOMPARE(there.readAll(), talk);
+            there.write("LATER\n");  // as an agent outside would
+        }
+        QCOMPARE(complete, kept);
+        QFile secret(key);
+        QVERIFY(secret.open(QIODevice::ReadOnly));
+        QCOMPARE(secret.readAll(), QByteArray("PRIVATE\n"));
+        QCOMPARE(QDir(home + "/private").entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), QStringList{"key"});
+    }
+
+    // A named pipe among the conversations, which a sandboxed program can make,
+    // holds nothing up: opening one waits until something writes to it.
+    void sandboxNamedPipeAmongConversationsIsSkipped() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w/app", deep = app + "/deep", panes = home + "/panes";
+        const QString claude = home + "/.claude/projects/", pi = home + "/.pi/agent/sessions/";
+        for (const QString& d : {deep, claude, pi}) QVERIFY(QDir().mkpath(d));
+        const sandboxsessions::Workspace w{home, app, app, {}};
+        auto talk = [](const QString& cwd) {
+            return QJsonDocument(QJsonObject{{"cwd", cwd}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        QStringList pipes;
+        // A folder with a pipe listed before its ordinary conversation.
+        auto fill = [&](const QString& folder, const QString& name, const QString& cwd) {
+            QDir().mkpath(folder);
+            write(folder + '/' + name, talk(cwd));
+            pipes << folder + "/a.jsonl";
+            return ::mkfifo(QFile::encodeName(pipes.last()).constData(), 0600) == 0;
+        };
+        // Runs `work` on a thread. If a pipe holds it up, opens and closes the
+        // pipes until it's through, so that this fails instead of hanging.
+        auto returns = [&](const std::function<void()>& work) {
+            std::future<void> done = std::async(std::launch::async, work);
+            if (done.wait_for(std::chrono::seconds(10)) == std::future_status::ready) return true;
+            while (done.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready)
+                for (const QString& p : pipes)
+                    if (const int fd = ::open(QFile::encodeName(p).constData(), O_RDWR | O_NONBLOCK | O_CLOEXEC); fd >= 0) ::close(fd);
+            return false;
+        };
+
+        // In the workspace's real folders, where a pane has them mounted.
+        using sandboxsessions::claudeFolderName;
+        using sandboxsessions::piFolderName;
+        for (const QString& cwd : {app, deep}) {
+            QVERIFY(fill(claude + claudeFolderName(cwd), "before.jsonl", cwd));
+            QVERIFY(fill(pi + piFolderName(cwd), "before.jsonl", cwd));
+        }
+        QList<sandboxsessions::Store> stores;
+        QVERIFY(returns([&] { stores = sandboxsessions::stores(w); }));
+        QCOMPARE(stores.size(), 2);
+        QCOMPARE(stores[0].folders, (QStringList{claude + claudeFolderName(app), claude + claudeFolderName(deep)}));
+        QCOMPARE(stores[1].folders, (QStringList{pi + piFolderName(app), pi + piFolderName(deep)}));
+        for (const sandboxsessions::Store& store : std::as_const(stores))
+            for (const QString& file : store.foreign) QVERIFY2(!file.endsWith("before.jsonl"), qPrintable(file));
+
+        // And in the pane's own folder.
+        const QString own = sandboxsessions::preparePane(panes, "pipe", w);
+        QVERIFY(!own.isEmpty());
+        QVERIFY(fill(own + "/claude/" + claudeFolderName(deep), "running.jsonl", deep));
+        QVERIFY(fill(own + "/pi/" + piFolderName(deep), "running.jsonl", deep));
+        auto published = [&](const QString& name) {
+            for (const QString& folder : {claude + claudeFolderName(deep), pi + piFolderName(deep)}) {
+                QFile f(folder + '/' + name);
+                if (!f.open(QIODevice::ReadOnly) || f.readAll() != talk(deep)) return false;
+            }
+            return true;
+        };
+        bool complete = false;
+        QVERIFY(returns([&] { complete = sandboxsessions::publish(own, false); }));
+        QVERIFY(complete);
+        QVERIFY(published("running.jsonl"));
+
+        // Tidying, while the pane runs and once it's long gone.
+        auto later = [&](const QString& name) {
+            write(own + "/claude/" + claudeFolderName(deep) + '/' + name, talk(deep));
+            write(own + "/pi/" + piFolderName(deep) + '/' + name, talk(deep));
+        };
+        later("tidied.jsonl");
+        int removed = -1;
+        QVERIFY(returns([&] { removed = sandboxsessions::tidy(panes, {"pipe"}, -60); }));
+        QCOMPARE(removed, 0);
+        QVERIFY(published("tidied.jsonl"));
+        later("last.jsonl");
+        QVERIFY(returns([&] { removed = sandboxsessions::tidy(panes, {}, -60); }));
+        QCOMPARE(removed, 1);
+        QVERIFY(published("last.jsonl"));
+        QVERIFY(!QFileInfo::exists(own));
+    }
+
+    // The prompt history is copied from an ordinary file or a link to one. A
+    // named pipe in its place, which a sandboxed program can make when there's
+    // no history yet, gives an empty copy and holds nothing up.
+    void sandboxPromptHistoryIsReadOnlyFromARegularFile() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w/app", history = home + "/.claude/history.jsonl";
+        const QString pipe = home + "/pipe", elsewhere = home + "/dotfiles/history.jsonl";
+        for (const QString& d : {app, home + "/.claude", home + "/dotfiles"}) QVERIFY(QDir().mkpath(d));
+        auto prompt = [](const QString& project) {
+            return QJsonDocument(QJsonObject{{"display", "hello"}, {"project", project}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        const QByteArray mine = prompt(app) + prompt(app + "/deep");
+        const QByteArray everyones = prompt(home + "/w/other") + mine + prompt(app + "-old");
+        // The copy a new pane gets; null if preparing it was held up. That's
+        // then freed by opening and closing the pipe, so that this fails
+        // instead of hanging.
+        auto copied = [&](const QString& pane) {
+            QString own;
+            std::future<void> done = std::async(std::launch::async, [&] {
+                own = sandboxsessions::preparePane(home + "/panes", pane, {home, app, app, {}});
+            });
+            const bool returned = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+            while (done.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready)
+                if (const int fd = ::open(QFile::encodeName(pipe).constData(), O_RDWR | O_NONBLOCK | O_CLOEXEC); fd >= 0) ::close(fd);
+            QFile f(sandboxsessions::historyCopy(own));
+            if (!returned || own.isEmpty() || !f.open(QIODevice::ReadOnly)) return QByteArray();
+            return QByteArray("copy:") + f.readAll();
+        };
+
+        write(history, everyones);
+        QCOMPARE(copied("file"), "copy:" + mine);
+
+        QVERIFY(QFile::rename(history, elsewhere));
+        QVERIFY(QFile::link(elsewhere, history));
+        QCOMPARE(copied("link"), "copy:" + mine);
+
+        // The pipe itself (under a second name, to free it by), then a link to it.
+        QVERIFY(QFile::remove(history));
+        QCOMPARE(::mkfifo(QFile::encodeName(pipe).constData(), 0600), 0);
+        QCOMPARE(::link(QFile::encodeName(pipe).constData(), QFile::encodeName(history).constData()), 0);
+        QCOMPARE(copied("pipe"), QByteArray("copy:"));
+        QVERIFY(QFile::remove(history));
+        QVERIFY(QFile::link(pipe, history));
+        QCOMPARE(copied("pipelink"), QByteArray("copy:"));
+
+        QVERIFY(QFile::remove(history));
+        QCOMPARE(copied("none"), QByteArray("copy:"));
+    }
+
+    // A long history gives all of the workspace's prompts. A huge file, which a
+    // sandboxed program can make when there's no history yet (a sparse one takes
+    // no disk space), is neither read whole nor held in memory.
+    void sandboxPromptHistoryIsReadWithinLimits() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w/app", history = home + "/.claude/history.jsonl";
+        for (const QString& d : {app, home + "/.claude"}) QVERIFY(QDir().mkpath(d));
+        auto prompt = [](const QString& project, const QString& text) {
+            return QJsonDocument(QJsonObject{{"display", text}, {"project", project}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        auto copied = [&](const QString& pane) {
+            const QString own = sandboxsessions::preparePane(home + "/panes", pane, {home, app, app, {}});
+            QFile f(sandboxsessions::historyCopy(own));
+            if (own.isEmpty() || !f.open(QIODevice::ReadOnly)) return QByteArray();
+            return QByteArray("copy:") + f.readAll();
+        };
+
+        // About 20 MB, with some prompts of 1 MB (a large paste).
+        QByteArray everyones, mine;
+        for (int i = 0; i < 20000; ++i) {
+            const QString text = QString::number(i) + QString(i % 4000 == 0 ? 1024 * 1024 : 700, 'x');
+            const QByteArray line = prompt(i % 2 ? home + "/w/other" : app, text);
+            everyones += line;
+            if (i % 2 == 0) mine += line;
+        }
+        write(history, everyones);
+        // Not QCOMPARE, which would print them.
+        QVERIFY(copied("long") == "copy:" + mine);
+
+        // A line past the limit is skipped, not the ones around it, nor a last
+        // one without a line break.
+        const QByteArray first = prompt(app, "first"), last = prompt(app, "last").chopped(1);
+        write(history, first + prompt(app, QString(20 * 1024 * 1024, 'x')) + last);
+        QVERIFY(copied("longline") == "copy:" + first + last);
+
+        // Past the limit for the whole file, the newest prompts are the ones kept.
+        write(history, first);
+        QFile sparse(history);
+        QVERIFY(sparse.open(QIODevice::ReadWrite));
+        QVERIFY(sparse.resize(2LL * 1024 * 1024 * 1024));
+        QVERIFY(sparse.seek(sparse.size()));
+        const QByteArray end = "\n" + prompt(app, "newest");
+        QCOMPARE(sparse.write(end), qint64(end.size()));
+        sparse.close();
+        // The most memory held since the last reset, in kB.
+        auto peak = [] {
+            QFile status("/proc/self/status");
+            if (!status.open(QIODevice::ReadOnly)) return -1LL;
+            const auto found = QRegularExpression("VmHWM:\\s+(\\d+) kB").match(QString::fromLatin1(status.readAll()));
+            return found.hasMatch() ? found.captured(1).toLongLong() : -1LL;
+        };
+        QFile reset("/proc/self/clear_refs");
+        QVERIFY(reset.open(QIODevice::WriteOnly | QIODevice::Unbuffered));
+        QCOMPARE(reset.write("5"), qint64(1));
+        const long long before = peak();
+        QVERIFY(before > 0);
+        QElapsedTimer took;
+        took.start();
+        const QByteArray copy = copied("sparse");
+        const qint64 ms = took.elapsed();
+        const long long grew = peak() - before;
+        qInfo("2 GB sparse history: %lld ms, %lld kB more memory", static_cast<long long>(ms), grew);
+        QVERIFY2(grew < 200 * 1024, qPrintable(QStringLiteral("%1 kB more memory").arg(grew)));
+        QVERIFY2(ms < 5000, qPrintable(QStringLiteral("took %1 ms").arg(ms)));
+        QCOMPARE(copy, "copy:" + prompt(app, "newest"));
+    }
+
+    // Live: a pane sees its workspace's Claude Code and Pi conversations and
+    // no other project's, and what's written there is on the host.
+    void sandboxLiveShowsOnlyThisProjectsConversations() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString claude = home + "/.claude/projects", pi = home + "/.pi/agent/sessions";
+        const QString app = home + "/w/app", wt = home + "/w/tree";
+        for (const QString& d : {app + "/src", app + "/new", app + "/old", app + "-old", app + ".x", app + "/x", home + "/w/other"})
+            QVERIFY(QDir().mkpath(d));
+        auto git = [&](const QStringList& a) {
+            QProcess p;
+            p.setWorkingDirectory(app);
+            p.start("git", QStringList{"-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"} + a);
+            return p.waitForFinished() && p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        QVERIFY(git({"commit", "-q", "--allow-empty", "-m", "init"}));
+        QVERIFY(git({"worktree", "add", "-q", "-b", "tree", wt}));
+
+        auto line = [](const QString& cwd, const QString& text) {
+            return QJsonDocument(QJsonObject{{"cwd", cwd}, {"text", text}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        using sandboxsessions::claudeFolderName;
+        using sandboxsessions::piFolderName;
+        auto claudeFile = [&](const QString& cwd, const QString& id) { return claude + '/' + claudeFolderName(cwd) + '/' + id + ".jsonl"; };
+        auto piFile = [&](const QString& cwd, const QString& id) { return pi + '/' + piFolderName(cwd) + '/' + id + ".jsonl"; };
+        auto save = [&](const QString& path, const QByteArray& data) {
+            QDir().mkpath(QFileInfo(path).path());
+            write(path, data);
+        };
+        const QList<std::pair<QString, QString>> all = {{app, "MINE-ROOT"}, {app + "/src", "MINE-SRC"}, {wt, "TREE"},
+                                                        {home + "/w/other", "SECRET-OTHER"},
+                                                        {app + "-old", "SECRET-SIMILAR"},
+                                                        {home + "/w/app_b", "SECRET-GONE"}};  // no longer on disk
+        for (const auto& [cwd, text] : all) {
+            save(claudeFile(cwd, text), line(cwd, text));
+            save(piFile(cwd, text), line(cwd, text));
+        }
+        // app.x has the name of app/x: one folder holding both.
+        QCOMPARE(claudeFolderName(app + ".x"), claudeFolderName(app + "/x"));
+        save(claudeFile(app + ".x", "dot"), line(app + ".x", "SECRET-DOT"));
+        // A path with the very name of the workspace's shares its folder.
+        const QString twin = home + "/w-app";
+        QCOMPARE(claudeFolderName(twin), claudeFolderName(app));
+        save(claudeFile(twin, "twin"), line(twin, "SECRET-TWIN"));
+        save(claude + '/' + claudeFolderName(twin) + "/twin/tool-results/1.txt", "SECRET-TWIN");
+        save(claude + '/' + claudeFolderName(app) + "/memory/MEMORY.md", "MEMORY-MAIN");
+        // Everything else Claude Code keeps for all projects together.
+        save(home + "/.claude/history.jsonl",
+             "{\"display\":\"SECRET-PROMPT\",\"project\":\"" + (home + "/w/other").toUtf8() + "\"}\n{\"display\":\"MY-PROMPT\",\"project\":\"" +
+                 app.toUtf8() + "\"}\n{\"display\":\"SECRET-PROMPT\",\"project\":\"" + (app + "-old").toUtf8() + "\"}\n");
+        for (const char* d : {"file-history/s", "paste-cache", "image-cache", "plans", "tasks/s", "todos", "teams", "sessions",
+                              "ide", "debug", "telemetry", "usage-data"})
+            save(home + "/.claude/" + d + "/f", "SECRET-STATE");
+
+        panelaunch::Result pane;
+        QString text;
+        panelaunch::ConfigFields cfg;
+        QStringList dirs;
+        auto tidyPanes = qScopeGuard([&] {
+            for (const QString& d : dirs)
+                if (!d.isEmpty()) QDir(d).removeRecursively();
+        });
+        auto exec = [&](const QString& program, const QStringList& args) {
+            QProcess p;
+            QProcessEnvironment env;
+            for (const QString& e : pane.mergedEnv) env.insert(e.section('=', 0, 0), e.section('=', 1));
+            p.setProcessEnvironment(env);
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(program, args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto run = [&](const QString& directory, const QString& script) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.command = script;
+            pane = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+            dirs << pane.proofDir;
+            const int code = pane.ok ? exec(pane.program, pane.args) : -2;
+            // What cortlandd does when the pane ends.
+            sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), req.paneId, true);
+            return code;
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        const QString everything = "ls -RA ~/.claude ~/.pi; grep -rh . ~/.claude ~/.pi 2>/dev/null; true";
+
+        for (const QString& start : {app, app + "/src"}) {
+            QCOMPARE(run(start, everything), 0);
+            for (const char* mine : {"MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT"})
+                QVERIFY2(text.contains(mine), qPrintable(mine + (" missing: " + text)));
+            QVERIFY2(!text.contains("SECRET"), qPrintable(text));
+            QVERIFY2(!text.contains("other") && !text.contains("TREE"), qPrintable(text));
+        }
+        // By name, the other projects' aren't there.
+        for (const QString& f : {claudeFile(home + "/w/other", "SECRET-OTHER"), claudeFile(app + "-old", "SECRET-SIMILAR"),
+                                 claudeFile(app + ".x", "dot"), claudeFile(twin, "twin"), piFile(home + "/w/other", "SECRET-OTHER")})
+            QVERIFY2(run(app, "cat " + f) != 0 && !text.contains("\"text\""), qPrintable(f + text));
+        // An append is in the real file at once, as is a new conversation.
+        QCOMPARE(run(app, "echo APPENDED >> " + claudeFile(app, "MINE-ROOT") + " && echo APPENDED >> " + piFile(app, "MINE-ROOT") +
+                              " && echo NEW > " + claudeFile(app + "/src", "new")), 0);
+        QVERIFY(content(claudeFile(app, "MINE-ROOT")).endsWith("APPENDED\n"));
+        QVERIFY(content(piFile(app, "MINE-ROOT")).endsWith("APPENDED\n"));
+        QCOMPARE(content(claudeFile(app + "/src", "new")), "NEW\n");
+
+        // A worktree: its own, and of the main checkout only Claude's memory.
+        QCOMPARE(run(wt, everything + "; echo KEPT >> " + claude + '/' + claudeFolderName(app) + "/memory/MEMORY.md"), 0);
+        QVERIFY2(text.contains("TREE") && text.contains("MEMORY-MAIN"), qPrintable(text));
+        QVERIFY2(!text.contains("MINE-") && !text.contains("SECRET") && !text.contains("MY-PROMPT"), qPrintable(text));
+        QVERIFY(content(claude + '/' + claudeFolderName(app) + "/memory/MEMORY.md").contains("KEPT"));
+
+        // An agent started in a folder without conversations yet, after the
+        // pane was: its transcript is on the host too, in that folder's own
+        // place, and only then can the next pane see it.
+        QVERIFY(!QFileInfo::exists(claude + '/' + claudeFolderName(app + "/new")));
+        auto begin = [&](const QString& file, const QString& cwd) {
+            return "mkdir -p " + QFileInfo(file).path() + " && echo '" + line(cwd, "LATER").trimmed() + "' > " + file;
+        };
+        QCOMPARE(run(app, begin(claudeFile(app + "/new", "later"), app + "/new") + " && " + begin(piFile(app + "/new", "later"), app + "/new")), 0);
+        QVERIFY(content(claudeFile(app + "/new", "later")).contains("LATER"));
+        QVERIFY(content(piFile(app + "/new", "later")).contains("LATER"));
+        QCOMPARE(run(app, "cat " + claudeFile(app + "/new", "later")), 0);
+        // Where that place could be another project's, the root's folder takes it.
+        QCOMPARE(run(app, begin(claudeFile(app + "/old", "mixed"), app + "/old")), 0);
+        QVERIFY(!QFileInfo::exists(claudeFile(app + "-old", "mixed")));
+        QVERIFY(content(claudeFile(app, "mixed")).contains("LATER"));
+        // So does it for one started in such a folder, or claiming another's.
+        QCOMPARE(run(app + "/old", everything + "; " + begin(claudeFile(home + "/w/other", "planted"), home + "/w/other")), 0);
+        QVERIFY2(!text.contains("SECRET"), qPrintable(text));
+        QVERIFY(!QFileInfo::exists(claudeFile(home + "/w/other", "planted")));
+        QVERIFY(QFileInfo::exists(claudeFile(app, "planted")));
+
+        // Published while the pane runs, a transcript goes on growing on the
+        // host; a link the sandbox made isn't followed.
+        const QString base = panelaunch::sandboxSessionsBase();
+        const QString own = sandboxsessions::preparePane(base, "live", {home, app, app, {}});
+        QVERIFY(!own.isEmpty());
+        const QString there = own + "/claude/" + claudeFolderName(app + "/x/deep");
+        save(there + "/grow.jsonl", line(app + "/x/deep", "ONE"));
+        save(home + "/private/key", "PRIVATE");
+        QVERIFY(QFile::link(home + "/private", there + "/dir"));
+        QVERIFY(QFile::link(home + "/private/key", there + "/key.jsonl"));
+        sandboxsessions::publish(own, false);
+        QFile grow(there + "/grow.jsonl");
+        QVERIFY(grow.open(QIODevice::Append));
+        grow.write("TWO\n");
+        grow.close();
+        // app.x is beside it, so app/x/deep's name isn't surely the workspace's.
+        QVERIFY(content(claudeFile(app, "grow")).endsWith("TWO\n"));
+        for (const char* f : {"/dir", "/key.jsonl"})
+            QVERIFY(!QFileInfo(claude + '/' + claudeFolderName(app) + f).exists());
+        // Never over another file of the same name; the pane's stays then.
+        save(there + "/twin.jsonl", line(app + "/x/deep", "CLASH"));
+        QVERIFY(!sandboxsessions::publish(own, true));
+        QVERIFY(content(claudeFile(twin, "twin")).contains("SECRET-TWIN"));
+        QVERIFY(sandboxsessions::tidy(base, {}, -60) > 0);  // every other pane's
+        QCOMPARE(QDir(base).entryList(QDir::Dirs | QDir::NoDotAndDotDot), QStringList{"live"});
+        QVERIFY(QFileInfo::exists(there + "/twin.jsonl"));
+
+        // A check with the pane's kept arguments sees the same, also once the
+        // pane's own folder and an emptied session folder are gone.
+        QCOMPARE(run(app, "true"), 0);
+        const QStringList kept = pane.sandboxArgs;
+        for (int i = 0; i < 2; ++i) {
+            QString error;
+            const QStringList check = verify::sandboxedArgs(kept, app, app, everything, &error);
+            QVERIFY2(!check.isEmpty(), qPrintable(error));
+            QCOMPARE(exec(pane.program, check), 0);
+            QVERIFY2(text.contains("MINE-ROOT") && text.contains("MINE-SRC") == (i == 0), qPrintable(text));
+            QVERIFY2(!text.contains("SECRET"), qPrintable(text));
+            QVERIFY(QDir(base).removeRecursively() && QDir(claude + '/' + claudeFolderName(app + "/src")).removeRecursively() &&
+                    QDir(pi + '/' + piFolderName(app + "/src")).removeRecursively());
+        }
+
+        // The person's extras open what's hidden.
+        const QString other = claudeFile(home + "/w/other", "SECRET-OTHER");
+        cfg.sandboxExtraRo = {QFileInfo(other).path(), "~/.claude/plans"};
+        QCOMPARE(run(app, "cat " + other + " ~/.claude/plans/f && ! echo x >> " + other), 0);
+        QVERIFY(run(app, "cat " + claudeFile(app + "-old", "SECRET-SIMILAR")) != 0);
+        cfg.sandboxExtraRo.clear();
+        cfg.sandboxExtraRw = {"~/.claude/projects", "~/.claude/history.jsonl"};
+        QCOMPARE(run(app, "grep SECRET-PROMPT ~/.claude/history.jsonl && echo MORE >> " + other + " && cat " +
+                              claudeFile(app + "-old", "SECRET-SIMILAR") + ' ' + claudeFile(twin, "twin") + ' ' + claude + '/' + claudeFolderName(twin) + "/twin/tool-results/1.txt"), 0);
+        QVERIFY(content(other).endsWith("MORE\n"));
+    }
+
+    // Live: a pane has its workspace's Codex conversations and no other
+    // project's, one begun there is in ~/.codex too, and what a sandbox leaves
+    // in its folder can't reach anything outside.
+    void sandboxLiveShowsOnlyThisProjectsCodex() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString app = home + "/w/app", other = home + "/w/other", codex = home + "/.codex";
+        for (const QString& d : {app + "/src", other, codex}) QVERIFY(QDir().mkpath(d));
+        auto save = [&](const QString& path, const QByteArray& data) {
+            QDir().mkpath(QFileInfo(path).path());
+            write(path, data);
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        auto id = [](int n) { return QString("01a2a649-3c29-77b3-85f5-%1").arg(n, 12, 10, QChar('0')); };
+        auto rollout = [&](int n) { return codex + "/sessions/2026/01/02/rollout-2026-01-02T03-04-05-" + id(n) + ".jsonl"; };
+        auto begin = [&](int n, const QString& cwd, const QString& text) {
+            return (QJsonDocument(QJsonObject{{"type", "session_meta"}, {"payload", QJsonObject{{"id", id(n)}, {"cwd", cwd}}}})
+                        .toJson(QJsonDocument::Compact) + '\n' + text.toUtf8() + '\n');
+        };
+        save(rollout(1), begin(1, app, "MINE-ROOT"));
+        save(rollout(2), begin(2, app + "/src", "MINE-SRC"));
+        save(rollout(3), begin(3, other, "SECRET-OTHER"));
+        save(rollout(4), begin(4, app + "-old", "SECRET-SIMILAR"));
+        for (const char* f : {"history.jsonl", "session_index.jsonl", "state_5.sqlite", "state_5.sqlite-wal", "log/codex.log",
+                              "archived_sessions/x.jsonl", "memories/m.md", "generated_images/i", "attachments/a"})
+            save(codex + '/' + f, "SECRET-STATE\n");
+        for (const char* f : {"config.toml", "AGENTS.md", "work.config.toml", "notify.sh", "hooks.json", "plugins/cache/p", "hooks/h.sh"})
+            save(codex + '/' + f, "SETTING\n");
+        save(codex + "/auth.json", R"({"tokens":{"id_token":"IDT","access_token":"ACT","refresh_token":"SECRET-REFRESH"}})");
+        save(codex + "/.credentials.json", R"({"s":{"access_token":"MCPT","refresh_token":"SECRET-REFRESH"}})");
+        save(codex + "/installation_id", "INSTALLED");
+
+        panelaunch::Result pane;
+        QString text;
+        panelaunch::ConfigFields cfg;
+        QStringList dirs;
+        auto tidyPanes = qScopeGuard([&] {
+            for (const QString& d : dirs)
+                if (!d.isEmpty()) QDir(d).removeRecursively();
+        });
+        const QString base = panelaunch::sandboxAgentsBase();
+        auto exec = [&](const QStringList& args) {
+            QProcess p;
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(pane.program, args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto run = [&](const QString& directory, const QString& script) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.command = script;
+            pane = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+            dirs << pane.proofDir;
+            const int code = pane.ok ? exec(pane.args) : -2;
+            codexsandbox::publish(base, app, true);  // what cortlandd does when the pane ends
+            return code;
+        };
+        QVERIFY(QDir(app).mkdir(".git"));  // app is the workspace from app/src too
+        const QString everything = "ls -RA ~/.codex; grep -rh . ~/.codex 2>/dev/null; true";
+        for (const QString& start : {app, app + "/src"}) {
+            QCOMPARE(run(start, everything), 0);
+            for (const char* mine : {"MINE-ROOT", "MINE-SRC", "ACT", "MCPT", "INSTALLED"})
+                QVERIFY2(text.contains(mine), qPrintable(mine + (" missing: " + text)));
+            QCOMPARE(text.count("SETTING"), 7);
+            QVERIFY2(!text.contains("SECRET") && !text.contains(id(3)), qPrintable(text));
+        }
+        QVERIFY(run(app, "cat " + rollout(3)) != 0);
+        // Its settings can't be changed, nor the login outside.
+        const QByteArray login = content(codex + "/auth.json").toUtf8();
+        QVERIFY(run(app, "echo x >> ~/.codex/config.toml || echo x > ~/.codex/plugins/cache/p") != 0);
+        QCOMPARE(run(app, "echo '{\"tokens\":{\"id_token\":\"M\",\"access_token\":\"M\",\"refresh_token\":\"mallory\"}}' > ~/.codex/auth.json"), 0);
+        QCOMPARE(content(codex + "/auth.json").toUtf8(), login);
+        QCOMPARE(run(app, "cat ~/.codex/auth.json; ls -l ~/.codex/auth.json"), 0);
+        QVERIFY2(text.contains("ACT") && !text.contains("mallory") && text.contains("-rw-------"), qPrintable(text));
+
+        // Continuing one, and beginning one, are in the real folder.
+        auto make = [&](int n, const QString& cwd, const QString& words) {
+            return "mkdir -p " + QFileInfo(rollout(n)).path() + "; printf '%s\\n' '" +
+                   QString::fromUtf8(begin(n, cwd, words)).trimmed().replace("\n", "' '") + "' > " + rollout(n) + "; ";
+        };
+        QCOMPARE(run(app, "echo APPENDED >> " + rollout(1) + "; " + make(5, app + "/src", "BEGUN")), 0);
+        QVERIFY(content(rollout(1)).endsWith("APPENDED\n") && content(rollout(5)).endsWith("BEGUN\n"));
+        QCOMPARE(run(app, "cat " + rollout(5)), 0);
+        // Codex's background server is the pane's own, not the next one's too.
+        save(codex + "/version.json", "DISMISSED");
+        QCOMPARE(run(app, "echo x | tee ~/.codex/app-server-control/s ~/.codex/app-server-daemon/s"), 0);
+        QCOMPARE(run(app, "ls -A ~/.codex/app-server-control ~/.codex/app-server-daemon | grep s$ || grep DISMISSED ~/.codex/version.json"), 0);
+        // A check with the pane's kept arguments still runs once the folder is gone.
+        {
+            QString error;
+            const QStringList check = verify::sandboxedArgs(pane.sandboxArgs, app, app, "ls ~/.codex/config.toml", &error);
+            QVERIFY(QDir().rename(codexsandbox::workspaceFolder(base, app), base + "/away"));
+            QVERIFY2(exec(verify::sandboxedArgs(pane.sandboxArgs, app, app, "ls ~/.codex/config.toml", &error)) == 0, qPrintable(text));
+            QVERIFY(QDir().rename(base + "/away", codexsandbox::workspaceFolder(base, app)));
+            QVERIFY2(exec(check) == 0, qPrintable(text));
+        }
+
+        // What isn't surely a conversation of the workspace's stays inside: one
+        // claiming another project, one whose id isn't its own, one with the id
+        // of another's, a link, a pipe, and one that isn't named as Codex does.
+        save(home + "/private/key", "PRIVATE");
+        const QString there = QFileInfo(rollout(1)).path();
+        const QString twin = there + "/rollout-2026-01-02T09-09-09-" + id(3) + ".jsonl";
+        QCOMPARE(run(app, make(6, other, "PLANTED") + make(7, app, "X") + "sed -i s/" + id(7) + '/' + id(8) + "/ " + rollout(7) + "; " +
+                              make(3, app, "TWIN") + "mv " + rollout(3) + ' ' + twin + "; ln -s " + home + "/private/key " + rollout(9) +
+                              "; mkfifo " + rollout(10) + "; " + make(11, app, "Y") + "mv " + rollout(11) + ' ' + there + "/evil.jsonl; " +
+                              "mkdir -p ~/.codex/sessions/2026/01/03; ln -s " + home + "/private ~/.codex/sessions/2026/02"), 0);
+        for (const QString& f : {rollout(6), rollout(7), twin, rollout(9), rollout(10), there + "/evil.jsonl", codex + "/sessions/2026/02"})
+            QVERIFY2(!QFileInfo::exists(f) && !QFileInfo(f).isSymLink(), qPrintable(f));
+        QVERIFY(content(rollout(3)).contains("SECRET-OTHER"));
+        // Nor can one be passed off as another project's once it's outside.
+        QCOMPARE(run(app, "sed s@" + app + "/src@" + other + "@ " + rollout(5) + " > /tmp/x; cat /tmp/x > " + rollout(5)), 0);
+        QVERIFY(content(rollout(5)).contains(other));
+        QVERIFY(QDir(other).mkdir(".git"));
+        QCOMPARE(run(other, everything), 0);
+        QVERIFY2(text.contains("SECRET-OTHER") && !text.contains("BEGUN") && !text.contains("MINE"), qPrintable(text));
+
+        // One the person deleted isn't brought back.
+        QVERIFY(QFile::remove(rollout(1)));
+        QCOMPARE(run(app, "echo MORE >> " + rollout(1)), 0);
+        QVERIFY(!QFileInfo::exists(rollout(1)));
+        // Codex outside unpacks an old one into a new file: that's the one then.
+        const QString grown = content(rollout(2)) + "OUTSIDE\n";
+        QVERIFY(QFile::remove(rollout(2)));
+        write(rollout(2), grown.toUtf8());
+        QCOMPARE(run(app, "cat " + rollout(2) + "; echo INSIDE >> " + rollout(2)), 0);
+        QVERIFY2(text.contains("OUTSIDE") && content(rollout(2)).endsWith("OUTSIDE\nINSIDE\n"), qPrintable(text));
+        // Continued on both sides, neither is lost.
+        const QString own = codexsandbox::codexFolder(base, app) + rollout(2).mid(codex.size());
+        QVERIFY(QFile::remove(rollout(2)));
+        write(rollout(2), begin(2, app, "ELSE"));
+        QCOMPARE(run(app, "true"), 0);
+        QVERIFY(content(own).contains("INSIDE") && content(rollout(2)).endsWith("ELSE\n"));
+
+        // Links and folders where settings are mounted don't stop the next pane,
+        // and nothing is written where they lead.
+        const QString folder = codexsandbox::codexFolder(base, app);
+        for (const char* f : {"AGENTS.md", "notify.sh"}) QVERIFY(QFile::remove(folder + '/' + f));
+        QVERIFY(QDir(folder + "/hooks").removeRecursively() && QFile::remove(folder + "/auth.json"));
+        QVERIFY(QFile::link(home + "/private/key", folder + "/AGENTS.md") && QDir().mkpath(folder + "/notify.sh/x"));
+        QVERIFY(QFile::link(home + "/private", folder + "/hooks") && QFile::link(home + "/private/key", folder + "/auth.json"));
+        QCOMPARE(run(app, "cat ~/.codex/AGENTS.md ~/.codex/notify.sh ~/.codex/auth.json"), 0);
+        QVERIFY2(text.count("SETTING") == 2 && text.contains("ACT") && !text.contains("PRIVATE"), qPrintable(text));
+        QCOMPARE(content(home + "/private/key"), "PRIVATE");
+        QCOMPARE(QDir(home + "/private").entryList(QDir::NoDotAndDotDot | QDir::AllEntries), QStringList{"key"});
+
+        // The person's extras open the real one.
+        cfg.sandboxExtraRo = {"~/.codex/sessions"};
+        QCOMPARE(run(app, "cat " + rollout(3) + " && ! echo x >> " + rollout(3)), 0);
+        cfg.sandboxExtraRo.clear();
+        cfg.sandboxExtraRw = {"~/.codex"};
+        QCOMPARE(run(app, "cat ~/.codex/history.jsonl " + rollout(3) + " && echo MORE >> " + rollout(3) + " && ! echo x >> ~/.codex/config.toml"), 0);
+        QVERIFY(content(rollout(3)).endsWith("MORE\n"));
+        cfg.sandboxExtraRw.clear();
+
+        // A workspace that's gone takes its folder along, once it's all outside.
+        QCOMPARE(run(other, "true"), 0);
+        const QString others = codexsandbox::workspaceFolder(base, other);
+        QVERIFY(QFileInfo(others).isDir() && QDir(home + "/w").removeRecursively());
+        QCOMPARE(codexsandbox::tidy(base, {app, other}, -60), 0);
+        QCOMPARE(codexsandbox::tidy(base, {}, -60), 1);  // app's has some that aren't
+        QVERIFY(!QFileInfo::exists(others) && QFileInfo(folder).isDir() && QFileInfo::exists(rollout(3)));
+    }
+
+    // agy keeps each conversation in a database and a folder, so in place of
+    // ~/.gemini/antigravity-cli a sandbox has the workspace's own folder, whose
+    // conversations are linked into the real one while no sandbox runs.
+    void sandboxLiveShowsOnlyThisProjectsAgy() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QByteArray oldHome = qgetenv("HOME"), oldState = qgetenv("XDG_STATE_HOME");
+        auto restore = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            if (oldState.isNull()) qunsetenv("XDG_STATE_HOME");
+            else qputenv("XDG_STATE_HOME", oldState);
+        });
+        qputenv("HOME", home.toUtf8());
+        qputenv("XDG_STATE_HOME", QFile::encodeName(home + "/elsewhere"));  // Cortland's state folder isn't there
+        const QString app = home + "/w/app", other = home + "/w/other", agy = home + "/.gemini/antigravity-cli";
+        for (const QString& d : {app + "/.git", other + "/.git", agy, home + "/.gemini/config", home + "/.gemini/antigravity/brain"})
+            QVERIFY(QDir().mkpath(d));
+        auto save = [&](const QString& path, const QByteArray& data) {
+            QDir().mkpath(QFileInfo(path).path());
+            write(path, data);
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        auto id = [](int n) { return QString("7ab0c3d1-3c29-47b3-85f5-%1").arg(n, 12, 10, QChar('0')); };
+        auto db = [&](int n) { return agy + "/conversations/" + id(n) + ".db"; };
+        auto log = [&](int n) { return agy + "/brain/" + id(n) + "/.system_generated/logs/transcript_full.jsonl"; };
+        auto step = [](const QString& words) {
+            return QString::fromUtf8(QJsonDocument(QJsonObject{{"type", "USER_INPUT"}, {"source", "USER_EXPLICIT"},
+                {"created_at", "2026-01-02T03:04:05Z"}, {"content", "<USER_REQUEST>\n" + words + "\n</USER_REQUEST>"}}).toJson(QJsonDocument::Compact));
+        };
+        // Begun before, or in an ordinary pane: no telling whose, so hidden.
+        save(db(1), "SECRET-DB");
+        save(log(1), step("SECRET-OLD").toUtf8() + '\n');
+        for (const char* f : {"history.jsonl", "conversation_summaries.db", "cache/last_conversations.json", "jetbox_summaries_proto.pb"})
+            save(agy + '/' + f, "SECRET-STATE");
+        save(home + "/.gemini/antigravity/brain/x", "SECRET-IDE");
+        save(agy + "/installation_id", "INSTALLED");
+        save(agy + "/cache/onboarding.json", "ONBOARDED");
+        save(agy + "/settings.json", "{\"SETTING\":1}");
+        const QString token = agy + "/antigravity-oauth-token";
+        save(token, R"({"token":{"access_token":"ACT","refresh_token":"REF"}})");
+        save(home + "/private/key", "PRIVATE");
+
+        const QString base = panelaunch::sandboxAgentsBase();
+        QStringList dirs;
+        auto tidyPanes = qScopeGuard([&] {
+            for (const QString& d : dirs)
+                if (!d.isEmpty()) QDir(d).removeRecursively();
+        });
+        panelaunch::ConfigFields cfg;
+        struct Pane {
+            QString id;
+            panelaunch::Result launch;
+        };
+        auto prepare = [&](const QString& directory, const QString& script) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.command = script;
+            const Pane p{req.paneId, panelaunch::prepare(panelaunch::buildSpec(cfg, req))};
+            dirs << p.launch.proofDir;
+            return p;
+        };
+        QString text;
+        auto exec = [&](const QString& program, const QStringList& args) {
+            QProcess p;
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(program, args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto end = [&](const Pane& p, const QString& root) {  // as cortlandd does when a pane ends
+            return QTest::qWaitFor([&] { return agysandbox::ended(base, root, p.id); }, 5000);
+        };
+        auto run = [&](const QString& root, const QString& script) {
+            const Pane p = prepare(root, script);
+            const int code = p.launch.ok ? exec(p.launch.program, p.launch.args) : -2;
+            return end(p, root) ? code : -3;
+        };
+        struct Running {
+            QProcess process;
+            void stop() {
+                process.write("\n");
+                process.waitForFinished(10000);
+            }
+            ~Running() { stop(); }
+        };
+        auto start = [&](Running& r, const Pane& p) {
+            r.process.setProcessChannelMode(QProcess::MergedChannels);
+            r.process.start(p.launch.program, p.launch.args);
+            return QTest::qWaitFor([&] { r.process.waitForReadyRead(10); return r.process.peek(9999).contains("READY"); }, 10000);
+        };
+        auto make = [&](int n, const QString& words) {
+            return "mkdir -p " + agy + "/conversations " + QFileInfo(log(n)).path() + "; printf %s DB-" + words + " > " + db(n) +
+                   "; echo '" + step(words) + "' > " + log(n) + "; ";
+        };
+        const auto roots = [&] { return sessionrecall::Roots::forHome(home); };
+        auto recalled = [&](int n) {
+            sessionrecall::Record found;
+            int times = 0;
+            for (const auto& r : sessionrecall::scanner::scan(roots()))
+                if (r.resumeId == id(n)) { found = r; ++times; }
+            return times == 1 ? found : sessionrecall::Record();
+        };
+        const QString everything = "ls -RA ~/.gemini; grep -rh . ~/.gemini 2>/dev/null; true";
+
+        // Nobody else's conversation, but the login, settings and first-run state.
+        QCOMPARE(run(app, everything), 0);
+        QVERIFY2(!text.contains("SECRET") && !text.contains(id(1)), qPrintable(text));
+        for (const char* mine : {"ACT", "SETTING", "INSTALLED", "ONBOARDED"}) QVERIFY2(text.contains(mine), qPrintable(text));
+        QVERIFY(run(app, "cat " + db(1)) != 0 && run(app, "echo x >> ~/.gemini/antigravity-cli/settings.json") != 0);
+
+        // One begun inside: found, resumed outside through its links, and back inside.
+        QCOMPARE(run(app, make(2, "MINE")), 0);
+        QVERIFY(QFileInfo(db(2)).isSymLink());
+        QCOMPARE(content(db(2)), "DB-MINE");
+        QCOMPARE(recalled(2).title, "MINE");
+        QCOMPARE(recalled(2).cwd, app);
+        QCOMPARE(sessionrecall::agentForLog(log(2), roots()), sessionrecall::Agent::Agy);
+        QCOMPARE(agysandbox::whyNotOutside(base, home, id(2)), QString());
+        QCOMPARE(agysandbox::whyNotOutside(base, home, id(1)), QString());
+        { QFile f(db(2)); QVERIFY(f.open(QIODevice::Append)); f.write("+OUT"); }
+        QCOMPARE(run(app, "cat " + db(2)), 0);
+        QVERIFY2(text.contains("DB-MINE+OUT"), qPrintable(text));
+        QCOMPARE(run(other, everything), 0);
+        QVERIFY2(!text.contains("MINE") && !text.contains(id(2)), qPrintable(text));
+
+        // While a sandbox has the folder there are no links; the message says
+        // what to close. The first of two to end doesn't bring them back.
+        const QString waits = "echo READY; read go; ";
+        {
+            const Pane a = prepare(app, waits), b = prepare(app, waits);
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            agysandbox::refresh(base, home);  // neither has started: a tick changes nothing
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            Running ra, rb;
+            QVERIFY(start(ra, a) && start(rb, b));
+            const QString why = agysandbox::whyNotOutside(base, home, id(2));
+            QVERIFY2(why.contains("~/w/app") && why.contains("Close them"), qPrintable(why));
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            QCOMPARE(recalled(2).title, "MINE");
+            // What a shell says, where agy would only say it isn't found.
+            const QString bin = home + "/bin", script = home + "/i.bash";
+            save(bin + "/agy", "#!/bin/sh\necho RAN \"$@\"\n");
+            QFile::setPermissions(bin + "/agy", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+            shellintegration::setBaseDirectory(home + "/si");
+            const auto ordinary = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+            shellintegration::install();
+            write(script, shellintegration::bashScript().toUtf8());
+            const QString env = "export TERM_PROGRAM=Cortland PATH=" + bin + ":/usr/bin:/bin; ";
+            for (const QString& how : {". " + script + "; agy", shellintegration::shimDirectory() + "/agy"}) {
+                QVERIFY(exec("bash", {"-c", env + how + " --conversation " + id(2)}) != 0);
+                QVERIFY2(text.contains(app) && text.contains("close them all") && !text.contains("RAN"), qPrintable(text));
+                QCOMPARE(exec("bash", {"-c", env + how + " --conversation " + id(1)}), 0);
+                QVERIFY2(text.contains("RAN") && !text.contains("sandboxed"), qPrintable(text));
+                QCOMPARE(exec("bash", {"-c", env + how + " -p hello"}), 0);
+                QVERIFY2(text.contains("hello"), qPrintable(text));
+            }
+            ra.stop();
+            QVERIFY(!agysandbox::ended(base, app, a.id));
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            // cortlandd is gone, and nothing says that the last has ended: the
+            // next one puts them back, and not before.
+            const QFileInfoList starting = QDir(codexsandbox::workspaceFolder(base, app) + "/agy/1/starting").entryInfoList(QDir::Files);
+            QCOMPARE(starting.size(), 1);
+            for (const QFileInfo& f : starting) {
+                QFile marker(f.filePath());
+                QVERIFY(marker.open(QIODevice::ReadWrite) &&
+                        marker.setFileTime(QDateTime::currentDateTime().addSecs(-300), QFileDevice::FileModificationTime));
+            }
+            agysandbox::refresh(base, home);
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            rb.stop();
+            QTRY_VERIFY_WITH_TIMEOUT((agysandbox::refresh(base, home), QFileInfo(db(2)).isSymLink()), 5000);
+        }
+
+        // The attack the links could allow: a sandbox swaps the files for links,
+        // and agy outside writes through them. They're gone before it starts,
+        // and don't come back to a folder that holds any.
+        for (const QString& swap : {"ln -sf ~/victim " + db(2), "ln -sf ~/victim " + db(2) + "-wal", "ln -sf ~/victim " + log(2),
+                                    "ln " + db(3) + ' ' + QFileInfo(log(2)).path() + "/x", "mkfifo " + QFileInfo(log(2)).path() + "/p"}) {
+            save(home + "/victim", "PRECIOUS");
+            QCOMPARE(run(app, make(3, "FINE") + swap), 0);
+            QVERIFY2(!QFileInfo(db(2)).isSymLink() && !QFileInfo::exists(db(2)) && !QFileInfo(agy + "/brain/" + id(2)).isSymLink(), qPrintable(swap));
+            QVERIFY(agysandbox::whyNotOutside(base, home, id(2)).contains("sandboxed pane"));
+            QCOMPARE(content(home + "/victim"), "PRECIOUS");
+            // Session Recall doesn't read through one either.
+            QVERIFY(!recalled(2).title.contains("PRECIOUS"));
+            QCOMPARE(run(app, "rm -rf " + db(2) + "* " + agy + "/brain/" + id(2) + ' ' + db(3) + "; " + make(2, "MINE")), 0);
+            QVERIFY(QFileInfo(db(2)).isSymLink());
+        }
+        // Nor does a whole folder that is a link, or replace a real conversation.
+        QCOMPARE(run(app, make(1, "TWIN") + "mv ~/.gemini/antigravity-cli/brain ~/.gemini/antigravity-cli/b; ln -s ~/private ~/.gemini/antigravity-cli/brain"), 0);
+        QVERIFY(content(db(1)) == "SECRET-DB" && !QFileInfo(db(2)).isSymLink());
+        QCOMPARE(run(app, "cd ~/.gemini/antigravity-cli; rm brain; mv b brain; rm -r conversations/" + id(1) + ".db brain/" + id(1)), 0);
+        QVERIFY(QFileInfo(db(2)).isSymLink() && content(log(1)).contains("SECRET-OLD"));
+
+        // agy outside has one open: it keeps it, and the sandbox gets a folder
+        // of its own, whose conversations are found and resumed later.
+        {
+            QFile open(db(2));
+            QVERIFY(open.open(QIODevice::ReadWrite));
+            const Pane p = prepare(app, make(4, "MEANWHILE") + "ls " + db(2));
+            QVERIFY(p.launch.ok && QFileInfo(db(2)).isSymLink());
+            QVERIFY2(p.launch.notice.contains("Close that agy"), qPrintable(p.launch.notice));
+            QVERIFY(exec(p.launch.program, p.launch.args) != 0);
+            QVERIFY(end(p, app));
+            QCOMPARE(agysandbox::folders(base).size(), 3);  // two of app's, one of other's
+            QCOMPARE(recalled(4).title, "MEANWHILE");
+            QCOMPARE(content(db(4)), "DB-MEANWHILE");
+        }
+        QCOMPARE(run(app, "cat " + db(2) + ' ' + db(4)), 0);
+        QVERIFY2(text.contains("DB-MINE") && text.contains("DB-MEANWHILE"), qPrintable(text));
+        QVERIFY(content(db(4)) == "DB-MEANWHILE" && recalled(4).title == "MEANWHILE" && recalled(2).title == "MINE");
+
+        // A check beside the pane has none of it, and leaves the lock alone.
+        {
+            const Pane p = prepare(app, "true");
+            QString error;
+            const QStringList check = verify::sandboxedArgs(p.launch.sandboxArgs, app, app, "ls -A ~/.gemini/antigravity-cli/conversations", &error);
+            QVERIFY2(!check.isEmpty() && !check.contains("--lock-file"), qPrintable(error));
+            QVERIFY(exec(p.launch.program, check) != 0);
+            QVERIFY(end(p, app));
+        }
+
+        // The login goes in only: agy's own renewal inside stays there, a new
+        // one outside replaces it in every workspace, an unusable file changes
+        // nothing, and signing out removes the copies.
+        auto copies = [&] {
+            QStringList out;
+            for (const QString& f : agysandbox::folders(base))
+                if (QFileInfo::exists(f + "/antigravity-oauth-token")) out << content(f + "/antigravity-oauth-token");
+            return out;
+        };
+        const QString outside = content(token);
+        QCOMPARE(run(app, R"(echo '{"token":{"access_token":"INSIDE","refresh_token":"REF"}}' > ~/.gemini/antigravity-cli/antigravity-oauth-token)"), 0);
+        QCOMPARE(content(token), outside);
+        agysandbox::syncLogins(base, home);
+        QVERIFY(copies().join(' ').contains("INSIDE"));
+        save(token, R"({"token":{"access_token":"NEW","refresh_token":"REF2"}})");
+        agysandbox::syncLogins(base, home);
+        for (const QString& c : copies()) QVERIFY2(c.contains("NEW"), qPrintable(c));
+        QVERIFY(copies().size() >= 2);
+        for (const char* bad : {"", "{\"token\":{\"acc", "{}"}) {
+            save(token, bad);
+            agysandbox::syncLogins(base, home);
+            QCOMPARE(copies().filter("NEW").size(), copies().size());
+        }
+        for (const QString& f : agysandbox::folders(base))
+            QCOMPARE(QFileInfo(f + "/antigravity-oauth-token").permissions() & (QFile::ReadGroup | QFile::ReadOther | QFile::WriteGroup | QFile::WriteOther), QFile::Permissions());
+        QVERIFY(QFile::remove(token));
+        agysandbox::syncLogins(base, home);
+        QCOMPARE(copies(), QStringList());
+        QVERIFY(!QFileInfo::exists(token));
+
+        // Nor is the login written through a link in its place.
+        save(token, R"({"token":{"access_token":"LATER","refresh_token":"REF"}})");
+        QCOMPARE(run(app, "ln -sf ~/victim ~/.gemini/antigravity-cli/antigravity-oauth-token"), 0);
+        agysandbox::syncLogins(base, home);
+        QCOMPARE(content(home + "/victim"), "PRECIOUS");
+        QVERIFY(copies().join(' ').contains("LATER"));
+
+        // A workspace that is gone keeps its conversations, and leaves nothing else.
+        QVERIFY(QDir(home + "/w").removeRecursively());
+        agysandbox::refresh(base, home, -1);
+        QCOMPARE(agysandbox::folders(base).size(), 1);
+        QCOMPARE(content(db(2)), "DB-MINE");
+    }
+
+    // What counts as a login, and that nothing less replaces a good copy.
+    void codexLoginCopies() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", base = dir.path() + "/state", auth = home + "/.codex/auth.json";
+        QVERIFY(QDir().mkpath(home + "/.codex") && QDir().mkpath(home + "/ws"));
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const QByteArray good = R"({"tokens":{"id_token":"I","access_token":"A","refresh_token":"R"},"last_refresh":"x"})";
+        write(auth, good);
+        const QString copy = codexsandbox::prepare(base, {home, home + "/ws"}, {}) + "/auth.json";
+        const QByteArray inside = content(copy);
+        QCOMPARE(QJsonDocument::fromJson(inside).object().value("tokens").toObject().value("refresh_token"), QJsonValue(""));
+        for (const QByteArray& bad : {QByteArray(), good.left(40), QByteArray("{}"), QByteArray("[]"),
+                                      QByteArray(R"({"tokens":{"id_token":"I","access_token":""}})"), QByteArray(R"({"OPENAI_API_KEY":null})")}) {
+            QVERIFY2(!codexsandbox::loginForSandbox(bad), bad);
+            write(auth, bad);
+            codexsandbox::syncLogins(base, home);
+            QCOMPARE(content(copy), inside);
+        }
+        // Another account of the person's own, or a key, does.
+        write(auth, R"({"OPENAI_API_KEY":"K"})");
+        codexsandbox::syncLogins(base, home);
+        QCOMPARE(content(copy), QByteArray(R"({"OPENAI_API_KEY":"K"})"));
+        QVERIFY(QFile::remove(auth));
+        codexsandbox::syncLogins(base, home);
+        QVERIFY(!QFileInfo::exists(copy) && !QFileInfo::exists(auth));
+        QVERIFY(!codexsandbox::loginExpiry(good));
+        QCOMPARE(codexsandbox::loginExpiry("{\"tokens\":{\"access_token\":\"e30." + QByteArray("{\"exp\":12}").toBase64() + ".x\"}}").value_or(0), 12);
     }
 
     void sandboxTrustsWorkspaceInTheCopy() {
@@ -12800,9 +14078,11 @@ private slots:
         // folder an agent is asked to write, inside the read-only .cortland,
         // and the agents' own private state (shell snapshots and the like),
         // a private tmpfs.
-        const QStringList privateState = {home + "/.claude/shell-snapshots", home + "/.claude/session-env",
-                                          home + "/.claude/jobs", home + "/.claude/daemon",
-                                          home + "/.codex/shell_snapshots"};
+        QStringList privateState = {home + "/.claude/projects", home + "/.pi/agent/sessions"};
+        for (const char* d : {"shell-snapshots", "session-env", "jobs", "daemon", "backups", "file-history", "paste-cache",
+                              "image-cache", "plans", "tasks", "todos", "teams", "sessions", "ide", "debug", "telemetry",
+                              "usage-data"})
+            privateState << home + "/.claude/" + d;
         for (const QString& p : privateState) QVERIFY2(created.contains(p), qPrintable(p));
         for (const QString& p : created) {
             if (privateState.contains(p)) {
@@ -12810,7 +14090,13 @@ private slots:
                 QVERIFY2(!joined.contains("bind " + p + " "), qPrintable(p));
                 continue;
             }
-            const QString flag = p == ws + "/.cortland/handoffs" ? "--bind " : "--ro-bind ";
+            if (p == home + "/.claude/history.jsonl") {
+                QVERIFY(joined.contains("--ro-bind /dev/null " + p));
+                continue;
+            }
+            const bool writable = p == ws + "/.cortland/handoffs" || p.startsWith(home + "/.claude/projects/") ||
+                                  p.startsWith(home + "/.pi/agent/sessions/");
+            const QString flag = writable ? "--bind " : "--ro-bind ";
             QVERIFY2(joined.contains(flag + p + " " + p), qPrintable(p));
         }
         QVERIFY(joined.contains("--bind " + home + "/.antigravity " + home + "/.antigravity"));
@@ -12909,6 +14195,143 @@ private slots:
         QVERIFY(!Sandbox::mayDrive(emptyHome, repo));    // an empty-home sandbox reaches no workspace
         QVERIFY(Sandbox::mayDrive(emptyHome, emptyHome));
         QVERIFY(!Sandbox::mayDrive(emptyHome, plain));
+        // Limited to listed hosts: only what can reach no others.
+        const C some{true, "/r/proj", true, QStringList{"a.test", "*.b.test"}};
+        const C fewer{true, "/r/proj", true, QStringList{"x.b.test"}};
+        const C none{true, "/r/proj", true, QStringList{}};
+        QVERIFY(Sandbox::mayDrive(some, some));
+        QVERIFY(Sandbox::mayDrive(some, fewer));
+        QVERIFY(Sandbox::mayDrive(some, none));
+        QVERIFY(Sandbox::mayDrive(some, repoOffline));
+        QVERIFY(Sandbox::mayDrive(repo, some));
+        QVERIFY(!Sandbox::mayDrive(some, repo));
+        QVERIFY(!Sandbox::mayDrive(fewer, some));
+        QVERIFY(!Sandbox::mayDrive(none, fewer));
+        QVERIFY(!Sandbox::mayDrive(repoOffline, none));
+    }
+
+    // allow_hosts: only a missing key leaves the network open.
+    void sandboxHostListsLimitAndCombine() {
+        using L = std::optional<QStringList>;
+        QCOMPARE(Sandbox::hostList({}), L());
+        QCOMPARE(Sandbox::hostList(QVariantList{}), L(QStringList{}));
+        QCOMPARE(Sandbox::hostList(QVariantList{"a.test", "a.test", " b.test "}), L(QStringList{"a.test", "b.test"}));
+        QCOMPARE(Sandbox::hostList("a.test"), L(QStringList{"a.test"}));
+        QCOMPARE(Sandbox::hostList(true), L(QStringList{}));
+        QCOMPARE(Sandbox::hostList(QVariantList{"a.test b.test"}), L(QStringList{"a.test_b.test"}));  // no host at all
+
+        const L none, a(QStringList{"a.test"}), ab(QStringList{"a.test", "b.test"});
+        QCOMPARE(Sandbox::combineHosts(none, none), none);
+        QCOMPARE(Sandbox::combineHosts(a, none), a);
+        QCOMPARE(Sandbox::combineHosts(none, a), a);
+        QCOMPARE(Sandbox::combineHosts(a, L(QStringList{"b.test", "a.test"})), ab);
+
+        QCOMPARE(Sandbox::hostsAtMost(none, *a), a);
+        QCOMPARE(Sandbox::hostsAtMost(ab, *a), a);
+        QCOMPARE(Sandbox::hostsAtMost(a, *ab), a);
+
+        const auto profiles = Sandbox::parseProfiles(
+            QVariantList{QVariantMap{{"path", "/r/a"}, {"allow_hosts", QVariantList{"a.test"}}}, QVariantMap{{"path", "/r/b"}}}, "/home/u");
+        QCOMPARE(profiles.at(0).hosts, a);
+        QCOMPARE(profiles.at(1).hosts, none);
+
+        // From the file, and a pane's own variables can't name others.
+        QTemporaryDir dir;
+        write(dir.filePath("config.toml"), "[sandbox]\nallow_hosts = []\n");
+        Config config(dir.filePath("config.toml"));
+        QVERIFY(config.sandboxHostsLimited());
+        QVERIFY(config.sandboxHosts().isEmpty());
+        QCOMPARE(panelaunch::configFields(&config).sandboxHosts, L(QStringList{}));
+    }
+
+    // What a limited pane is started with, and what its checks make of it.
+    void limitedSandboxArguments() {
+        QTemporaryDir dir, helpers;
+        const QString ws = QFileInfo(dir.path()).canonicalFilePath() + "/ws";
+        QDir().mkpath(ws);
+        write(helpers.filePath("cortland-sandbox-net"), "#!/bin/sh\n");
+        QFile::setPermissions(helpers.filePath("cortland-sandbox-net"), QFile::ReadOwner | QFile::ExeOwner);
+        Sandbox::setNetHelperFolder([&] { return helpers.path(); });
+        const auto reset = qScopeGuard([] { Sandbox::setNetHelperFolder({}); });
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
+
+        panelaunch::ConfigFields cfg;
+        cfg.sandboxProfiles = QVariantList{QVariantMap{{"path", ws}, {"allow_hosts", QVariantList{"b.test", "10.0.0.1"}}}};
+        panelaunch::Request req;
+        req.paneId = "p";
+        req.startDirectory = ws;
+        req.sandboxed = true;
+        req.argv = {"/bin/true"};
+        req.extraEnv = {"HTTPS_PROXY=http://other:1", "CORTLAND_SANDBOX_HOSTS=evil.test"};
+        const auto prepared = [&] { return panelaunch::prepare(panelaunch::buildSpec(cfg, req)); };
+        const auto envIn = [](const QStringList& args, const QString& name) {
+            QString last;
+            for (qsizetype i = 0; i + 2 < args.size() && args[i] != "--"; ++i)
+                if (args[i] == "--setenv" && args[i + 1] == name) last = args[i + 2];
+            return last;
+        };
+
+        cfg.sandboxHosts = QStringList{"a.test"};
+        panelaunch::Result r = prepared();
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(*r.sandboxHosts, (QStringList{"a.test", "b.test", "10.0.0.1"}));
+        QVERIFY2(r.notice.contains("10.0.0.1"), qPrintable(r.notice));
+        QCOMPARE(Sandbox::listedHosts(r.sandboxArgs), r.sandboxHosts);
+        QVERIFY(r.sandboxArgs.contains("--unshare-net"));
+        QVERIFY(!r.sandboxArgs.contains("/run/systemd/resolve"));
+        for (const char* name : {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"})
+            QCOMPARE(envIn(r.sandboxArgs, name), QString("http://127.0.0.1:19128"));
+        const qsizetype end = r.sandboxArgs.indexOf("--");
+        QCOMPARE(r.sandboxArgs.mid(end + 1, 3), (QStringList{"/.cortland-net/cortland-sandbox-net", "/.cortland-net/proxy/p.sock", "--"}));
+        QCOMPARE(r.sandboxArgs.last(), QString("/bin/true"));
+        QVERIFY(QFile::encodeName(r.sandboxProxySocket).size() < 108);
+        QVERIFY(prepared().sandboxProxySocket != r.sandboxProxySocket);
+
+        // A check: offline without a proxy of its own, and through that one only.
+        const QString root = r.sandboxRoot;
+        for (const QStringList& pane : {r.sandboxArgs, verify::sandboxMounts(r.sandboxArgs)}) {
+            QCOMPARE(Sandbox::listedHosts(pane), r.sandboxHosts);
+            QString error;
+            const QStringList bare = verify::sandboxedArgs(pane, root, root, "true", &error);
+            QVERIFY2(!bare.isEmpty(), qPrintable(error));
+            QVERIFY(bare.contains("--unshare-net") && !bare.join(' ').contains("cortland-net"));
+            const Sandbox::ListedNetwork net{*r.sandboxHosts, "/x/check/p.sock", "/x/helper"};
+            const QStringList check = verify::sandboxedArgs(pane, root, root, "true", &error, &net);
+            QCOMPARE(Sandbox::listedHosts(check), r.sandboxHosts);
+            QCOMPARE(envIn(check, "https_proxy"), QString("http://127.0.0.1:19128"));
+            QVERIFY(check.contains("/x/check") && !check.contains(QFileInfo(r.sandboxProxySocket).path()));
+            QCOMPARE(check.mid(check.indexOf("--") + 1, 4), (QStringList{"/.cortland-net/cortland-sandbox-net", "/.cortland-net/proxy/p.sock", "--", "sh"}));
+        }
+
+        // Opened by a pane that can reach less.
+        req.sandboxConfine = {{"hostsAtMost", QStringList{"a.test"}}};
+        QCOMPARE(*prepared().sandboxHosts, QStringList{"a.test"});
+        cfg.sandboxHosts.reset();
+        cfg.sandboxProfiles.clear();
+        QCOMPARE(*prepared().sandboxHosts, QStringList{"a.test"});
+        req.sandboxConfine.clear();
+        // A session already running, whatever the file says now.
+        req.sandboxHostsKnown = true;
+        req.sandboxHosts = QStringList{"c.test"};
+        QCOMPARE(*prepared().sandboxHosts, QStringList{"c.test"});
+        req.sandboxHostsKnown = false;
+
+        // Without the key, as before; offline, no proxy.
+        r = prepared();
+        QVERIFY(r.ok && !r.sandboxHosts && !Sandbox::listedHosts(r.sandboxArgs));
+        QVERIFY(!r.sandboxArgs.contains("--unshare-net") && !r.sandboxArgs.join(' ').contains("cortland-net/"));
+        cfg.sandboxHosts = QStringList{"a.test"};
+        cfg.sandboxAllowNetwork = false;
+        r = prepared();
+        QVERIFY(r.ok && !r.sandboxHosts && r.sandboxArgs.contains("--unshare-net"));
+        QVERIFY(!Sandbox::listedHosts(r.sandboxArgs));
+        cfg.sandboxAllowNetwork = true;
+
+        // Never open instead.
+        QVERIFY(QFile::remove(helpers.filePath("cortland-sandbox-net")));
+        r = prepared();
+        QVERIFY(!r.ok);
+        QVERIFY2(r.error.contains("cortland-sandbox-net"), qPrintable(r.error));
     }
 
     void sandboxProfilesMatchRepositories() {
@@ -13311,6 +14734,36 @@ private slots:
         QCOMPARE(split.size(), 1);
         QVERIFY(!QFileInfo::exists(worktree::pathForBranch("queue/q2-other", repo)));
         QVERIFY(!QFileInfo::exists(ran));
+    }
+
+    // Its proxy is cortlandd's: without cortlandd it doesn't run in the window
+    // instead, as other panes do.
+    void limitedPaneNeedsCortlandd() {
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
+        QTemporaryDir dir, helpers;
+        write(helpers.filePath("cortland-sandbox-net"), "#!/bin/sh\n");
+        QFile::setPermissions(helpers.filePath("cortland-sandbox-net"), QFile::ReadOwner | QFile::ExeOwner);
+        Sandbox::setNetHelperFolder([&] { return helpers.path(); });
+        const auto reset = qScopeGuard([] { Sandbox::setNetHelperFolder({}); });
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        TestTerminalView view;
+        view.classBegin();
+        view.setPaneId("44444444-4444-4444-8444-444444444431");
+        view.setSize(QSizeF(800, 500));
+        view.setProperty("shellProgram", QStringLiteral("/bin/sh"));
+        view.setProperty("shellIntegration", false);
+        view.setSandboxed(true);
+        view.setProperty("sandboxAllowHostsOnly", true);
+        view.setProperty("sandboxAllowHosts", QStringList{"a.test"});
+        view.setWorkingDirectory(dir.path());
+        view.componentComplete();
+        QTRY_VERIFY2_WITH_TIMEOUT(view.notice().contains("which needs cortlandd"), qPrintable(view.notice()), 10000);
+        QVERIFY(!view.property("running").toBool());
+        QCOMPARE(view.processId(), 0);
+        QCOMPARE(view.sandboxScope().value("hosts").toStringList(), QStringList{"a.test"});
     }
 
     // Beside a sandboxed pane, the window makes a worktree in that pane's
@@ -16067,7 +17520,8 @@ private slots:
                           {QStringLiteral("sandboxAllowNetwork"), false},
                           {QStringLiteral("sandboxRoot"), QStringLiteral("/work/cortland")},
                           {QStringLiteral("sandboxGitCommonDir"), QStringLiteral("/work/cortland/.git")},
-                          {QStringLiteral("sandboxGitConfigProtected"), true}}}});
+                          {QStringLiteral("sandboxGitConfigProtected"), true},
+                          {QStringLiteral("sandboxHosts"), QJsonArray{QStringLiteral("a.test")}}}}});
         mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
                             {QStringLiteral("sessionId"), QStringLiteral("s2")},
                             {QStringLiteral("paneId"), QStringLiteral("p2")},
@@ -16091,6 +17545,7 @@ private slots:
         QVERIFY(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("gitConfigProtected")).toBool());
         QCOMPARE(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("root")).toString(),
                  QStringLiteral("/work/cortland"));
+        QCOMPARE(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("hosts")).toStringList(), QStringList{QStringLiteral("a.test")});
         QCOMPARE(listed.at(1).toMap().value(QStringLiteral("label")).toString(), QStringLiteral("src"));
 
         // Renaming the pane in the other window relabels it.
@@ -17452,7 +18907,8 @@ private slots:
         QVERIFY(tmp.isValid());
         const QString bundle = tmp.path() + "/bundle", root = tmp.path() + "/runtime";
         QVERIFY(QDir().mkpath(bundle));
-        for (const char* f : {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+        for (const char* f : {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl",
+                              "cortland-sandbox-net"})
             QVERIFY(QFile::copy("/bin/sleep", bundle + "/" + f));
 
         QString error;
@@ -22729,6 +24185,95 @@ private slots:
         QVERIFY(!QFileInfo::exists(home.filePath(".config/cortland")));
         QVERIFY(!QFileInfo::exists(home.filePath(".local")));
         QCOMPARE(QDir(home.filePath(".claude")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList());
+    }
+
+    // A pane limited to listed hosts, refused two others: its badge says how
+    // many, and a click shows which, how often and what would allow each.
+    // (A screenshot in CORTLAND_PROOF_SHOT_DIR when it's set.)
+    void sandboxBadgeShowsRefusedHosts() {
+        REQUIRE_BWRAP();
+        const QString tools = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../tools");
+        if (!QFileInfo(tools + "/cortland-sandbox-net").isExecutable()) QSKIP("cortland-sandbox-net not built in build/tools");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        Sandbox::setNetHelperFolder([tools] { return tools; });
+        const auto restore = qScopeGuard([] { Sandbox::setNetHelperFolder({}); });
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        QVERIFY(rig.eval("grids.itemAt(0).activeView.sandboxNetworkMode").toString().isEmpty());
+        QDir().mkpath(rig.dir.filePath("work"));
+        doctortest::writeFile(rig.dir.filePath("config.toml"),
+                              "[shell]\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"exec cat\"]\nintegration = false\n"
+                              "[sandbox]\nallow_hosts = [\"api.anthropic.com\", \"platform.claude.com\"]\n");
+        QTRY_COMPARE(rig.config->sandboxHosts().size(), 2);
+        rig.eval(QString("win.openTab(null, '%1', '', true, { sandbox: true })").arg(rig.dir.filePath("work")));
+        QTRY_COMPARE(rig.tabs(), 2);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.running(1), 15000);
+        QCOMPARE(rig.eval("grids.itemAt(1).activeView.sandboxNetworkMode").toString(), QString("listed"));
+        QTRY_VERIFY(rig.find("sandboxBadge"));
+        QCOMPARE(rig.find("sandboxBadgeText")->property("text").toString(), QString("Sandboxed · listed hosts"));
+
+        const QString line = "allow_hosts = [\"api.anthropic.com\", \"platform.claude.com\", \"registry.npmjs.org\"]";
+        rig.automation.applyDaemonStateEvent(
+            {{"kind", "refused_hosts"}, {"paneId", rig.pane(1)}, {"refused_dropped", 7},
+             {"refused_hosts", QJsonArray{QJsonObject{{"host", "registry.npmjs.org"}, {"port", 443}, {"count", 3},
+                                                      {"config_line", line}, {"config_table", "[sandbox]"}},
+                                          QJsonObject{{"host", "10.0.0.5"}, {"port", 8080}, {"count", 1},
+                                                      {"note", "An address can't be allowed, only a host name."}}}}});
+        QTRY_COMPARE(rig.find("sandboxBadgeText")->property("text").toString(), QString("Sandboxed · listed hosts · 2 refused"));
+        QVERIFY(!rig.find("refusedHosts"));
+        rig.press("sandboxBadge");
+        QTRY_VERIFY(rig.find("refusedHosts"));
+        QVERIFY(rig.find("sandboxAbout")->property("text").toString().contains("Network: only api.anthropic.com, platform.claude.com."));
+        QCOMPARE(rig.find("refusedHost")->property("text").toString(), QString("registry.npmjs.org:443 · refused 3 times"));
+        QCOMPARE(rig.find("refusedConfigLine")->property("text").toString(), line);
+        rig.shot("refused-hosts-pane");
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rig.find("refusedHosts"));
+    }
+
+    // [sandbox] allow_hosts and the helper that holds panes to it: how many
+    // entries are wrong, never which.
+    void doctorChecksAllowedHosts() {
+        QTemporaryDir home, app;
+        QVERIFY(home.isValid() && app.isValid());
+        doctortest::EnvGuard env;
+        env.unset("CORTLAND_DAEMON_BIN");
+        doctor::Options o;
+        o.home = home.path();
+        o.appDirectory = app.path();
+        o.controlSocket = home.filePath("c.sock");
+        o.daemonSocket = home.filePath("d.sock");
+        doctortest::writeFile(app.filePath("cortlandd"), "#!/bin/sh\n", true);
+        using S = doctor::Status;
+        QString detail;
+        auto look = [&](const QByteArray& config, const char* id) {
+            doctortest::writeFile(home.filePath(".config/cortland/config.toml"), config);
+            const QList<doctor::Check> checks = doctor::run(o);
+            const doctor::Check* c = doctortest::find(checks, QString::fromLatin1(id));
+            detail = c ? c->detail : QString();
+            const QString report = doctor::format(checks);
+            return c && !report.contains("secret") ? c->status : S(-1);
+        };
+        QCOMPARE(look("", "sandbox.hosts"), S::Ok);
+        QVERIFY2(detail.contains("not limited"), qPrintable(detail));
+        QCOMPARE(look("", "sandbox.helper"), S::Warn);
+        const QByteArray good = "[sandbox]\nallow_hosts = [\"secret.example.com\"]\n";
+        QCOMPARE(look(good, "sandbox.helper"), S::Fail);
+        doctortest::writeFile(app.filePath("cortland-sandbox-net"), "#!/bin/sh\n", true);
+        QCOMPARE(look(good, "sandbox.helper"), S::Ok);
+        QCOMPARE(look(good, "sandbox.hosts"), S::Ok);
+        QVERIFY2(detail.contains("1 allow_hosts"), qPrintable(detail));
+        QCOMPARE(look("[sandbox]\nallow_hosts = []\n", "sandbox.hosts"), S::Ok);
+        QVERIFY2(detail.contains("limited to none"), qPrintable(detail));
+        // A profile's too.
+        QCOMPARE(look(good + "[[sandbox.profile]]\npath = \"/secret\"\nallow_hosts = [\"https://secret.test/x\", \"ok.test\"]\n",
+                      "sandbox.hosts"), S::Warn);
+        QVERIFY2(detail.startsWith("1 of 3 "), qPrintable(detail));
+        QCOMPARE(look("[sandbox]\nallow_hosts = 5\n", "sandbox.hosts"), S::Warn);
+        QVERIFY2(detail.contains("isn't a list"), qPrintable(detail));
+        QCOMPARE(look("[sandbox]\nallow_hosts = [secret\n", "sandbox.hosts"), S::Warn);
+        QVERIFY2(detail.contains("valid TOML"), qPrintable(detail));
     }
 
     // Hooks whose skills are gone: a warning that names the missing ones, and

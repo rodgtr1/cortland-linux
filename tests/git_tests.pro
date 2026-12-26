@@ -5,13 +5,20 @@ QMAKE_CXXFLAGS += -Wno-missing-field-initializers
 TARGET = git_tests
 TEMPLATE = app
 
-INCLUDEPATH += ../src
+INCLUDEPATH += ../src ../tools
 # The fake gh and its JSON answers for the pull request tests.
 DEFINES += GH_FIXTURES=\\\"$$PWD/fixtures/gh\\\"
 # bin/checkout-lock, which the lock wait tests run as bin/build and bin/test do.
 DEFINES += CORTLAND_SOURCE_DIR=\\\"$$PWD/..\\\"
 
 HEADERS += \
+    ../src/allowedhosts.h \
+    ../src/sandboxnet.h \
+    ../src/sandboxproxy.h \
+    ../tools/daemon/egressproxy.h \
+    ../src/droppaths.h \
+    ../src/pathutil.h \
+    bwraptest.h \
     ../src/changes.h \
     ../src/changesmodel.h \
     ../src/gitdiff.h \
@@ -45,9 +52,14 @@ HEADERS += \
     ../src/proofcard.h \
     ../src/verify.h \
     ../src/sandbox.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/privatefiles.h \
     ../src/worktrees.h
 
 SOURCES += \
+    ../src/allowedhosts.cpp \
+    ../src/sandboxproxy.cpp \
+    ../tools/daemon/egressproxy.cpp \
+    ../src/droppaths.cpp \
     git_tests.cpp \
     ../src/changes.cpp \
     ../src/changesmodel.cpp \
@@ -82,4 +94,5 @@ SOURCES += \
     ../src/proofcard.cpp \
     ../src/verify.cpp \
     ../src/sandbox.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/privatefiles.cpp \
     ../src/worktrees.cpp

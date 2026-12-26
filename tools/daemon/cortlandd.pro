@@ -13,15 +13,19 @@ INCLUDEPATH += ../../src .. $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    ../../src/sandboxnet.h \
+    ../../src/sandboxproxy.h \
     ../../src/streamscanner.h \
     daemonbridge.h \
     daemonserver.h \
     daemonqueue_p.h \
+    egressproxy.h codexlogin.h \
     headlessvt.h \
     ../../src/remotemux.h \
     ../../src/agenthooks.h \
     ../../src/agentmail.h \
     ../../src/agytrust.h \
+    ../../src/allowedhosts.h \
     ../../src/agentstate.h \
     ../../src/approvals.h \
     ../../src/config.h \
@@ -39,6 +43,7 @@ HEADERS += \
     ../../src/riskalarm.h \
     ../../src/riskscan.h \
     ../../src/sandbox.h \
+    ../../src/sandboxsessions.h ../../src/codexsandbox.h ../../src/agysandbox.h ../../src/privatefiles.h \
     ../../src/searchcore.h \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
@@ -57,9 +62,11 @@ HEADERS += \
     ../../src/proofsite.h \
     ../../src/verify.h \
     ../../src/worktrees.h \
+    ../relay.h \
     ../telemetrycore.h
 
 SOURCES += \
+    ../../src/sandboxproxy.cpp \
     ../../src/streamscanner.cpp \
     main.cpp \
     daemonbridge.cpp \
@@ -84,10 +91,12 @@ SOURCES += \
     daemoncandidate.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
+    egressproxy.cpp codexlogin.cpp \
     headlessvt.cpp \
     ../../src/agenthooks.cpp \
     ../../src/agentmail.cpp \
     ../../src/agytrust.cpp \
+    ../../src/allowedhosts.cpp \
     ../../src/agentstate.cpp \
     ../../src/approvals.cpp \
     ../../src/config.cpp \
@@ -103,6 +112,7 @@ SOURCES += \
     ../../src/riskalarm.cpp \
     ../../src/riskscan.cpp \
     ../../src/sandbox.cpp \
+    ../../src/sandboxsessions.cpp ../../src/codexsandbox.cpp ../../src/agysandbox.cpp ../../src/privatefiles.cpp \
     ../../src/searchcore.cpp \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \

@@ -638,8 +638,22 @@ void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, t
                           label);
         return;
     }
+    const int code = event.value(QStringLiteral("exit_code")).toInt();
+    if ((type == QLatin1String("exit") && code > 0) ||
+        (type == QLatin1String("agent_state") && event.value(QStringLiteral("state")).toString() == QLatin1String("done"))) {
+        // Stopped by a host its sandbox refused: a reminder or another reviewer
+        // would only meet the same.
+        if (const QString host = queueRefusedHost(w.paneId); !host.isEmpty()) {
+            queueApplyVerdict(root, *item, queue::Verdict::NeedsYou,
+                              QStringLiteral("%1: %2. The reviewer stopped before its verdict because its sandbox refused that "
+                                             "host, which allow_hosts in config.toml doesn't list. Add it there and send the "
+                                             "item back for a fresh review, or review it yourself.")
+                                  .arg(QLatin1String(queue::kSandboxReason), host),
+                              QStringLiteral("Cortland"));
+            return;
+        }
+    }
     if (type == QLatin1String("exit")) {
-        const int code = event.value(QStringLiteral("exit_code")).toInt();
         queueReviewerGone(root, *item,
                           code < 0 ? QStringLiteral("The reviewer ended without a verdict.")
                                    : QStringLiteral("The reviewer exited (code %1) without a verdict.").arg(code),

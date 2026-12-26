@@ -15,6 +15,11 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 LIBS += $$PWD/../third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
+    ../src/allowedhosts.h \
+    ../src/sandboxnet.h \
+    ../src/sandboxproxy.h \
+    ../tools/daemon/egressproxy.h ../tools/daemon/codexlogin.h \
+    bwraptest.h \
     nestedfixstack.h \
     ../src/singleinstance.h \
     ../src/agenthooks.h \
@@ -37,6 +42,7 @@ HEADERS += \
     ../src/sizeclaim.h \
     ../tools/telemetrycore.h \
     ../src/sandbox.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/privatefiles.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
     ../src/serverbanner.h \
@@ -106,6 +112,9 @@ HEADERS += \
     ../tools/barstatus.h
 
 SOURCES += \
+    ../src/allowedhosts.cpp \
+    ../src/sandboxproxy.cpp \
+    ../tools/daemon/egressproxy.cpp ../tools/daemon/codexlogin.cpp \
     ../src/singleinstance.cpp \
     cortland_tests.cpp \
     ../src/agenthooks.cpp \
@@ -128,6 +137,7 @@ SOURCES += \
     ../src/multiwindow.cpp \
     ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/privatefiles.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
     ../src/serverbanner.cpp \

@@ -1,12 +1,14 @@
 #include "doctor.h"
 
 #include "agentinstaller.h"
+#include "config.h"
 #include "daemonprotocol.h"
 #include "daemonpty.h"
 #include "integrations.h"
 #include "pathutil.h"
 #include "portableruntime.h"
 #include "sandbox.h"
+#include "sandboxnet.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -338,7 +340,63 @@ void toolChecks(QList<Check>& out, int timeoutMs) {
                     QStringLiteral("`gh` on PATH (sign-in not checked)"));
 }
 
-void sandboxChecks(QList<Check>& out) {
+// [sandbox] allow_hosts, and what holds a pane to it. Counts only: the hosts
+// are the person's to share.
+void networkLimitChecks(QList<Check>& out, const QString& home, const QString& appDir) {
+    QVariantMap values;
+    QString error;
+    QFile file(pathutil::configPath(home));
+    const bool parsed = !file.exists() || (file.open(QIODevice::ReadOnly) && Config::parse(file.readAll(), values, error));
+    int lists = 0, entries = 0;
+    bool wrongType = false;
+    QStringList bad;
+    auto read = [&](const QVariant& value) {
+        const auto hosts = Sandbox::hostList(value);
+        if (!hosts) return;
+        ++lists;
+        wrongType = wrongType || (value.typeId() != QMetaType::QString && value.typeId() != QMetaType::QVariantList);
+        entries += int(hosts->size());
+        AllowedHosts::parse(*hosts, &bad);
+    };
+    const QVariantMap sandbox = values.value(QStringLiteral("sandbox")).toMap();
+    read(sandbox.value(QStringLiteral("allow_hosts")));
+    for (const QVariant& profile : sandbox.value(QStringLiteral("profile")).toList())
+        read(profile.toMap().value(QStringLiteral("allow_hosts")));
+
+    const QString id = QStringLiteral("sandbox.hosts"), label = QStringLiteral("Allowed hosts");
+    if (!parsed)
+        out << make(id, label, Status::Warn,
+                    QStringLiteral("config.toml isn't valid TOML, so allow_hosts can't be read: new panes may have no limit"),
+                    QStringLiteral("Fix ~/.config/cortland/config.toml: Cortland's window names the line."));
+    else if (!lists)
+        out << make(id, label, Status::Ok, QStringLiteral("not limited (no allow_hosts in config.toml)"));
+    else if (wrongType)
+        out << make(id, label, Status::Warn, QStringLiteral("an allow_hosts in config.toml isn't a list, so it allows nothing"),
+                    QStringLiteral("Write it as allow_hosts = [\"example.com\"]."));
+    else if (!bad.isEmpty())
+        out << make(id, label, Status::Warn,
+                    QStringLiteral("%1 of %2 allow_hosts entries can't be read and allow nothing").arg(bad.size()).arg(entries),
+                    QStringLiteral("Use host names such as example.com, example.com:8443 or *.example.com. A new "
+                                   "sandboxed pane names the bad ones."));
+    else
+        out << make(id, label, Status::Ok,
+                    entries ? QStringLiteral("limited, %1 allow_hosts entries, all readable").arg(entries)
+                            : QStringLiteral("limited to none (allow_hosts is empty)"));
+
+    const QString helperId = QStringLiteral("sandbox.helper"), helperLabel = QStringLiteral("Network helper");
+    const QString daemon = daemonBinary(appDir);
+    if (daemon.isEmpty())
+        out << make(helperId, helperLabel, Status::Unavailable, QStringLiteral("not looked for: it belongs beside cortlandd"));
+    else if (QFileInfo(QFileInfo(daemon).absolutePath() + u'/' + QLatin1String(kSandboxNetHelper)).isExecutable())
+        out << make(helperId, helperLabel, Status::Ok, QStringLiteral("cortland-sandbox-net installed"));
+    else
+        out << make(helperId, helperLabel, lists ? Status::Fail : Status::Warn,
+                    lists ? QStringLiteral("cortland-sandbox-net is missing beside cortlandd: panes limited by allow_hosts can't start")
+                          : QStringLiteral("cortland-sandbox-net is missing beside cortlandd: allow_hosts wouldn't work"),
+                    QStringLiteral("Reinstall Cortland: the helper ships with it."));
+}
+
+void sandboxChecks(QList<Check>& out, const QString& home, const QString& appDir) {
     if (!Sandbox::available()) {
         out << make(QStringLiteral("sandbox.bwrap"), QStringLiteral("Sandbox"), Status::Optional,
                     QStringLiteral("bubblewrap not installed: sandboxed panes are off"),
@@ -373,6 +431,7 @@ void sandboxChecks(QList<Check>& out) {
         out << make(QStringLiteral("sandbox.userns"), QStringLiteral("User namespaces"), Status::Ok,
                     QStringLiteral("available"));
     }
+    networkLimitChecks(out, home, appDir);
 }
 
 void desktopChecks(QList<Check>& out, const Options& o) {
@@ -449,7 +508,7 @@ QList<Check> run(const Options& options) {
     displayChecks(out);
     agentChecks(out, home);
     toolChecks(out, options.probeTimeoutMs);
-    sandboxChecks(out);
+    sandboxChecks(out, home, appDir);
     desktopChecks(out, options);
     return out;
 }

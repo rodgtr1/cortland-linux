@@ -289,6 +289,8 @@ QStringList DaemonServer::checkSandboxArgs(DaemonSession* s) {
     req.baseEnv = m_windowEnv;
     req.sandboxed = true;
     req.sandboxAllowNetwork = s->sandboxAllowNetwork();
+    req.sandboxHostsKnown = true;
+    req.sandboxHosts = s->sandboxHosts();
     req.sandboxConfine.insert(QStringLiteral("root"), s->sandboxRoot());
     if (const QString common = s->meta.value(QStringLiteral("sandboxGitCommonDir")).toString(); !common.isEmpty())
         req.sandboxConfine.insert(QStringLiteral("gitCommonDir"), common);

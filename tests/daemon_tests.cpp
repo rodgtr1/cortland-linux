@@ -70,6 +70,16 @@
 #include "remoteworkspacebackend.h"
 #include "riskcenter.h"
 #include "sandbox.h"
+#include "codexlogin.h"
+#include "agysandbox.h"
+#include "codexsandbox.h"
+#include "sandboxsessions.h"
+#include "bwraptest.h"
+#include "allowedhosts.h"
+#include "egressproxy.h"
+#include "egressrig.h"
+#include "sandboxnet.h"
+#include "sandboxproxy.h"
 #include "searchmodel.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
@@ -85,6 +95,17 @@
 #include "worktrees.h"
 
 namespace {
+
+// At least one from every range EgressProxy must refuse, and its ends.
+QStringList refusedAddresses() {
+    return {"0.0.0.0", "0.1.2.3", "10.0.0.0", "10.255.255.255", "100.64.0.0", "100.127.255.255", "127.0.0.1", "127.255.255.255",
+            "169.254.0.0", "169.254.169.254", "172.16.0.0", "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.1",
+            "192.168.0.0", "192.168.255.255", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "239.255.255.255",
+            "240.0.0.1", "255.255.255.255", "::", "::1", "fc00::1", "fdff:ffff::1", "fe80::1", "febf::1", "fec0::1", "ff02::1",
+            // IPv4 in IPv6: mapped (public ones too), compatible, NAT64, 6to4, Teredo.
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:93.184.215.14", "::127.0.0.1", "::93.184.215.14", "64:ff9b::7f00:1",
+            "64:ff9b::5db8:d70e", "64:ff9b:1::7f00:1", "2002:7f00:1::1", "2001:0:7f00:1::1", "2001:db8::1", "100::1"};
+}
 
 bool processAlive(pid_t pid) {
     if (pid <= 0) return false;
@@ -161,18 +182,6 @@ pid_t daemonPidAt(const QString& sock) {
     }
     ::close(fd);
     return pid;
-}
-
-// bwrap that can make the namespaces a sandboxed pane needs, or why not.
-QString bwrapUnusable() {
-    if (!Sandbox::available()) return QStringLiteral("bwrap not installed");
-    QProcess probe;
-    probe.start(Sandbox::bwrapPath(), {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
-                                       QStringLiteral("--unshare-pid"), QStringLiteral("--die-with-parent"),
-                                       QStringLiteral("--"), QStringLiteral("/bin/true")});
-    if (!probe.waitForFinished(3000) || probe.exitCode() != 0)
-        return QStringLiteral("bwrap can't create namespaces here (user namespaces blocked)");
-    return {};
 }
 
 // A fake agent's shell (bash or sh), as its hooks would report it: mail is
@@ -396,6 +405,8 @@ struct QueueWindow {
     // Where a pane opens (empty: cwd), as a window opens it in its worktree.
     std::function<QString(const QJsonObject&)> paneCwd;
     bool holdVerify = false;
+    // Changes what a pane started with `argv` says of itself.
+    std::function<void(const QStringList& argv, QJsonObject& meta)> paneMeta;
     // How verify_run is answered (the whole response) when set; else {ok: true}.
     std::function<QJsonObject(const QJsonObject&)> verifyAnswer;
     // How verify_baseline (a queue item's checks on its pinned base) is
@@ -469,6 +480,7 @@ struct QueueWindow {
             QJsonObject meta{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), cwd}};
             if (commandPanes && runCommands && !argv.isEmpty())
                 meta[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+            if (paneMeta) paneMeta(argv, meta);
             pty->setSpawnMetadata(meta);
             if (runCommands && !argv.isEmpty())
                 pty->start(argv.first(), argv.mid(1), cwd,
@@ -628,6 +640,95 @@ struct HeadlessChecksRig {
     }
     bool waitState(const char* want, int wantTries = -1) {
         return QTest::qWaitFor([&] { return state() == QLatin1String(want) && (wantTries < 0 || tries() == wantTries); }, 10000);
+    }
+};
+
+// Every proxy finds every host it allows, all of them the server at `port`.
+static void fakeInternet(quint16 port) {
+    SandboxProxy::setMakeForTest([port](const AllowedHosts& hosts) {
+        return std::make_unique<cortlandd::EgressProxy>(
+            hosts,
+            [](const QString&, QObject* context, cortlandd::EgressProxy::Resolved done) {
+                QTimer::singleShot(0, context, [done] { done({QHostAddress(QStringLiteral("93.184.215.14"))}); });
+            },
+            [port](const QHostAddress&, quint16) {
+                sockaddr_in to{};
+                to.sin_family = AF_INET;
+                to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                to.sin_port = htons(port);
+                const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+                (void)!::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof to);
+                return fd;
+            },
+            cortlandd::EgressProxy::Limits{});
+    });
+}
+
+// [sandbox] allow_hosts, whole: a real cortlandd, sandbox and helper, with
+// `echo` standing in for every host on the internet.
+struct ListedRig {
+    HeadlessChecksRig rig;
+    egresstest::EchoServer echo;
+    QByteArray oldRuntime = qgetenv("XDG_RUNTIME_DIR");
+    bool hadRuntime = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+
+    ListedRig() {
+        const QString run = rig.dir.filePath(QStringLiteral("run"));
+        QDir().mkpath(run);
+        QFile::setPermissions(run, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("XDG_RUNTIME_DIR", run.toUtf8());
+        Sandbox::setNetHelperFolder(
+            [] { return QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools")); });
+        fakeInternet(echo.serverPort());
+        // What a program can reach, one line each, into $1.
+        rig.write(QStringLiteral("repo/probe.sh"),
+                  "at=${HTTPS_PROXY#http://}\n"
+                  "ask() {\n"
+                  "  (exec 3<>/dev/tcp/${at%:*}/${at#*:} || exit 1\n"
+                  "   printf 'CONNECT %s HTTP/1.1\\r\\n\\r\\n' \"$1\" >&3; read -t 10 -r line <&3; read -t 10 -r _ <&3\n"
+                  "   case $line in *' 200 '*) echo ping >&3; read -t 10 -r back <&3;; esac\n"
+                  "   echo \"$1 ${line%$'\\r'} $back\") 2>/dev/null || echo \"$1 no proxy\"\n"
+                  "}\n"
+                  "direct() { (exec 3<>/dev/tcp/$1/$2) 2>/dev/null && echo \"direct $1 open\" || echo \"direct $1 closed\"; }\n"
+                  "{ ask good.test:443; ask evil.test:443; ask good.test:22\n"
+                  "  direct 127.0.0.1 " + QByteArray::number(echo.serverPort()) + "; direct 93.184.215.14 443\n"
+                  "  echo \"hosts [$CORTLAND_SANDBOX_HOSTS]\"\n"
+                  "  echo \"sockets $(find \"$RUN_DIR\" /tmp/cortland-net-* -name p.sock 2>/dev/null | wc -l)\"\n"
+                  "  [ -d \"$RUN_DIR\" ] && echo 'run folder there'\n"
+                  "} > \"$1.part\"; mv \"$1.part\" \"$1\"\n");
+        config("allow_hosts = [\"good.test\"]\nextra_ro = [\"" + run.toUtf8() + "\"]\n");
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                  "commands = [{ name = \"net\", run = \"RUN_DIR=" + run.toUtf8() + " bash probe.sh check.txt\" }]\n");
+    }
+    ~ListedRig() {
+        SandboxProxy::setMakeForTest({});
+        Sandbox::setNetHelperFolder({});
+        if (hadRuntime) qputenv("XDG_RUNTIME_DIR", oldRuntime); else qunsetenv("XDG_RUNTIME_DIR");
+    }
+    void config(const QByteArray& sandbox) {
+        rig.write(QStringLiteral("config.toml"), "[shell]\nprogram = \"/bin/bash\"\n[sandbox]\n" + sandbox);
+    }
+    // What probe.sh left in `name`, which it's deleted from.
+    QByteArray probed(const QString& name) {
+        const QString path = QStringLiteral("repo/") + name;
+        (void)QTest::qWaitFor([&] { return QFileInfo::exists(rig.dir.filePath(path)); }, 30000);
+        const QByteArray out = rig.read(path);
+        rig.remove(path);
+        return out;
+    }
+    // From the pane's shell, at its prompt.
+    QByteArray fromPane(DaemonPty& pane) {
+        pane.write("RUN_DIR=" + qgetenv("XDG_RUNTIME_DIR") + " bash probe.sh pane.txt\n");
+        return probed(QStringLiteral("pane.txt"));
+    }
+    QByteArray fromCheck() {
+        const QJsonObject r = rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                       {QStringLiteral("pane_id"), rig.pane}, {QStringLiteral("wait"), true}});
+        const QByteArray out = probed(QStringLiteral("check.txt"));
+        return out.isEmpty() ? QJsonDocument(r).toJson() : out;
+    }
+    QStringList proxyFolders() const {
+        return QDir(rig.dir.filePath(QStringLiteral("run/cortland-net"))).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     }
 };
 
@@ -848,6 +949,36 @@ struct ReviewRig {
         for (const QJsonObject& s : q.splits())
             if (QJsonDocument(s.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh")) out << s;
         return out;
+    }
+};
+
+// Workers and reviewers limited to good.test: the proxy is cortlandd's own,
+// and `net` in their scripts is a program of theirs using it.
+struct LimitedAgents {
+    egresstest::EchoServer echo;
+    explicit LimitedAgents(ReviewRig& r) {
+        fakeInternet(echo.serverPort());
+        const QString d = r.q.rig.dir.path();
+        r.q.window->paneMeta = [d, repo = r.q.root](const QStringList& argv, QJsonObject& meta) {
+            static const QRegularExpression re(QStringLiteral("(Do|Review) queue item (q[a-z0-9]+)"));
+            const auto m = re.match(argv.value(argv.size() - 1));
+            if (!m.hasMatch()) return;
+            meta[QStringLiteral("sandbox")] = true;
+            meta[QStringLiteral("sandboxRoot")] = meta.value(QStringLiteral("cwd"));
+            meta[QStringLiteral("sandboxGitCommonDir")] = repo + QStringLiteral("/.git");
+            meta[QStringLiteral("sandboxHosts")] = QJsonArray{QStringLiteral("good.test")};
+            meta[QStringLiteral("sandboxProxySocket")] = QStringLiteral("%1/%2-%3/p.sock").arg(d, m.captured(1), m.captured(2));
+        };
+    }
+    ~LimitedAgents() { SandboxProxy::setMakeForTest({}); }
+    // net <host> [times]
+    static QByteArray net(const char* who) {
+        return QByteArray(kHook) + "net() { python3 -c 'import socket,sys\n"
+               "for i in range(int(sys.argv[3])):\n"
+               " s=socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sys.argv[1])\n"
+               " s.sendall((\"CONNECT %s:443 HTTP/1.1\\r\\n\\r\\n\" % sys.argv[2]).encode())\n"
+               " if b\" 200 \" in s.recv(999): s.sendall(b\"ping\"); s.recv(9)\n"
+               "' \"$d/" + who + "-$id/p.sock\" \"$1\" \"${2:-1}\"; }\n";
     }
 };
 
@@ -1558,6 +1689,9 @@ private slots:
     // and retry, and agy spawns in a worktree all reach them, in any test.
     void initTestCase() {
         QVERIFY(m_agyHome.isValid());
+        // cortlandd watches ~/.codex and renews the login there: never the
+        // person's own.
+        qputenv("HOME", m_agyHome.path().toLocal8Bit());
         agytrust::setHomeForTesting(m_agyHome.path());
         QVERIFY(agytrust::settingsPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
         QVERIFY(agytrust::ledgerPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
@@ -1983,21 +2117,249 @@ private slots:
         }
         QVERIFY2(masked, qPrintable(args.join(' ')));
 
-        // If bwrap works in this environment, verify from inside the sandbox
-        // that the daemon socket path is NOT a Unix socket (masked by /dev/null).
-        if (Sandbox::available()) {
-            QProcess probe;
-            probe.start(Sandbox::bwrapPath(),
-                        {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
-                         QStringLiteral("--unshare-pid"), QStringLiteral("--"), QStringLiteral("/bin/true")});
-            if (probe.waitForFinished(3000) && probe.exitCode() == 0) {
-                QProcess p;
-                const QString check = QStringLiteral("test ! -S '%1' && test -c '%1'").arg(sock);
-                p.start(Sandbox::bwrapPath(), Sandbox::buildArgs(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), check}, opts));
-                QVERIFY(p.waitForFinished(5000));
-                QCOMPARE(p.exitCode(), 0);
-            }
+        // From inside a real sandbox: the daemon socket path is NOT a Unix
+        // socket (masked by /dev/null).
+        REQUIRE_BWRAP();
+        QProcess p;
+        const QString check = QStringLiteral("test ! -S '%1' && test -c '%1'").arg(sock);
+        p.start(Sandbox::bwrapPath(), Sandbox::buildArgs(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), check}, opts));
+        QVERIFY(p.waitForFinished(5000));
+        QCOMPARE(p.exitCode(), 0);
+    }
+
+    // What an agent writes in a sandboxed pane, in a folder without
+    // conversations when the pane started, is put where Claude Code and Session
+    // Recall look for it: once the agent says where its log is, and when the
+    // pane ends.
+    void sandboxedPaneKeepsLaterConversations() {
+        REQUIRE_BWRAP();
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-sbses-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + QStringLiteral("/home");
+        const QString ws = home + QStringLiteral("/ws");
+        QVERIFY(QDir().mkpath(ws + QStringLiteral("/sub")) && QDir().mkpath(home + QStringLiteral("/.claude")) &&
+                QDir().mkpath(home + QStringLiteral("/.codex")) && QDir().mkpath(home + QStringLiteral("/.gemini/antigravity-cli")));
+        const QByteArray oldHome = qgetenv("HOME");
+        const auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString sock = dir.filePath(QStringLiteral("d.sock")), ctrl = dir.filePath(QStringLiteral("c.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions, ctrl,
+                          dir.filePath(QStringLiteral("config.toml")));
+        DaemonPty::setSocketPathOverride(sock);
+        QVERIFY(server.listen());
+
+        const QString projects = home + QStringLiteral("/.claude/projects/");
+        const QString first = projects + sandboxsessions::claudeFolderName(ws + QStringLiteral("/sub")) + QStringLiteral("/one.jsonl");
+        const QString last = projects + sandboxsessions::claudeFolderName(ws + QStringLiteral("/made")) + QStringLiteral("/two.jsonl");
+        const QString write = QStringLiteral("mkdir -p \"$(dirname %1)\"; echo '{\"cwd\":\"%2\"}' > %1; ");
+        panelaunch::Request req;
+        req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        req.baseEnv = {QStringLiteral("PATH=/usr/bin:/bin"), QStringLiteral("SHELL=/bin/sh"), QStringLiteral("HOME=") + home};
+        req.startDirectory = ws;
+        req.sandboxed = true;
+        // Codex's, whose folder is the workspace's own inside.
+        const auto rollout = [&](int n) {
+            return home + QStringLiteral("/.codex/sessions/2026/01/02/rollout-2026-01-02T03-04-05-01a2a649-3c29-77b3-85f5-00000000000%1.jsonl").arg(n);
+        };
+        const auto writeCodex = [&](int n) {
+            return QStringLiteral("mkdir -p \"$(dirname %1)\"; echo '{\"type\":\"session_meta\",\"payload\":{\"id\":\"01a2a649-3c29-77b3-85f5-00000000000%2\",\"cwd\":\"%3\"}}' > %1; ")
+                .arg(rollout(n)).arg(n).arg(ws);
+        };
+        // agy's, whose folder is another one outside, linked when the pane ends.
+        const QString agyId = QStringLiteral("7ab0c3d1-3c29-47b3-85f5-000000000001"), agy = home + QStringLiteral("/.gemini/antigravity-cli");
+        const QString agyLog = agy + QStringLiteral("/brain/") + agyId + QStringLiteral("/.system_generated/logs/transcript_full.jsonl");
+        const QString agyDb = agy + QStringLiteral("/conversations/") + agyId + QStringLiteral(".db");
+        req.command = write.arg(agyLog, ws) + write.arg(agyDb, ws) + write.arg(first, ws + QStringLiteral("/sub")) + writeCodex(1) + QStringLiteral("echo READY; read go; ") +
+                      write.arg(last, ws + QStringLiteral("/made")) + writeCodex(2);
+        const panelaunch::Result launch = panelaunch::prepare(panelaunch::buildSpec({}, req));
+        QVERIFY2(launch.ok, qPrintable(launch.error));
+        const auto tidy = qScopeGuard([&] { QDir(launch.proofDir).removeRecursively(); });
+
+        DaemonPty pty;
+        QByteArray out;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out += d; });
+        pty.setSpawnMetadata({{QStringLiteral("paneId"), req.paneId}, {QStringLiteral("sandbox"), true},
+                              {QStringLiteral("sandboxRoot"), launch.sandboxRoot}});
+        QVERIFY2(pty.start(launch.program, launch.args, launch.workingDirectory, launch.env, 80, 24, 0, 0), qPrintable(pty.lastError()));
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("READY"), out.constData(), 10000);
+        QVERIFY(!QFileInfo::exists(first) && !QFileInfo::exists(rollout(1)));
+
+        QLocalSocket hook;
+        hook.connectToServer(ctrl);
+        QVERIFY(hook.waitForConnected(3000));
+        hook.write(QJsonDocument(QJsonObject{{QStringLiteral("action"), QStringLiteral("reset_telemetry")},
+                                             {QStringLiteral("pane_id"), req.paneId},
+                                             {QStringLiteral("agent"), QStringLiteral("claude")},
+                                             {QStringLiteral("log_path"), first}}).toJson(QJsonDocument::Compact) + '\n');
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(first) && QFileInfo::exists(rollout(1)), 5000);
+
+        // agy names its log as it is in the sandbox; it's kept as it is here.
+        QLocalSocket agyHook;
+        agyHook.connectToServer(ctrl);
+        QVERIFY(agyHook.waitForConnected(3000));
+        agyHook.write(QJsonDocument(QJsonObject{{QStringLiteral("action"), QStringLiteral("reset_telemetry")},
+                                                {QStringLiteral("pane_id"), req.paneId},
+                                                {QStringLiteral("agent"), QStringLiteral("agy")},
+                                                {QStringLiteral("log_path"), agyLog}}).toJson(QJsonDocument::Compact) + '\n');
+        const QString agyFolder = agysandbox::folders(panelaunch::sandboxAgentsBase()).value(0);
+        QVERIFY(!agyFolder.isEmpty());
+        const auto logPath = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(sock, ctrl, false, 2000)) return QStringLiteral("no window");
+            return window.snapshot().value(QStringLiteral("sessions")).toObject().value(pty.sessionId()).toObject()
+                .value(QStringLiteral("logPath")).toString();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(logPath(), agyFolder + agyLog.mid(agy.size()), 5000);
+        QVERIFY(!QFileInfo(agyDb).isSymLink());
+
+        pty.write("\n");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(last) && QFileInfo::exists(rollout(2)), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(agyDb).isSymLink() && QFileInfo::exists(agyLog), 10000);
+        pty.closeSession();
+    }
+
+    // A saved ChatGPT login; expires `in` seconds from now.
+    static QByteArray codexLogin(const QString& who, qint64 in, const QString& refresh) {
+        auto part = [](const QJsonObject& o) {
+            return QJsonDocument(o).toJson(QJsonDocument::Compact).toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+        };
+        const QByteArray jwt = part({{QStringLiteral("alg"), QStringLiteral("none")}}) + '.' +
+                               part({{QStringLiteral("sub"), who}, {QStringLiteral("exp"), QDateTime::currentSecsSinceEpoch() + in}}) + ".c2ln";
+        return QJsonDocument(QJsonObject{{QStringLiteral("auth_mode"), QStringLiteral("chatgpt")},
+                                         {QStringLiteral("tokens"), QJsonObject{{QStringLiteral("id_token"), QString::fromLatin1(jwt)},
+                                                                                {QStringLiteral("access_token"), QString::fromLatin1(jwt)},
+                                                                                {QStringLiteral("refresh_token"), refresh},
+                                                                                {QStringLiteral("account_id"), QStringLiteral("acct-") + who}}}}).toJson();
+    }
+
+    // The person's own Codex renews the login, away from any project, and every
+    // workspace's sandboxes get it without the refresh token.
+    void codexLoginIsRenewedOutsideForEverySandbox() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + QStringLiteral("/home"), base = home + QStringLiteral("/state");
+        const QString auth = home + QStringLiteral("/.codex/auth.json"), next = home + QStringLiteral("/next.json");
+        const QString seen = home + QStringLiteral("/seen"), bin = home + QStringLiteral("/bin");
+        QVERIFY(QDir().mkpath(home + QStringLiteral("/.codex")) && QDir().mkpath(bin));
+        auto write = [](const QString& path, const QByteArray& data) {
+            QSaveFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.commit();
+        };
+        auto read = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        // Answers as `codex app-server` does; saves the new login as Codex does.
+        QVERIFY(write(bin + QStringLiteral("/codex"),
+                      "#!/bin/sh\n{ echo \"run $(pwd) home=$CODEX_HOME key=$OPENAI_API_KEY pane=$CORTLAND_PANE_ID files=$(ls -A)\"; echo \"args $*\"; } >> \"$HOME/seen\"\n"
+                      "while read -r line; do case $line in\n"
+                      "*initialize\\\"*) echo '{\"id\":1,\"result\":{}}' ;;\n"
+                      "*account/read*) echo \"asked $line\" >> \"$HOME/seen\"; [ -e \"$HOME/hang\" ] && { sleep 60 & echo $! > \"$HOME/child\"; wait; }\n"
+                      "  [ -e \"$HOME/next.json\" ] && mv \"$HOME/next.json\" \"$CODEX_HOME/auth.json\"; echo '{\"id\":2,\"error\":{}}' ;;\n"
+                      "esac; done\necho ended >> \"$HOME/seen\"\n"));
+        QFile::setPermissions(bin + QStringLiteral("/codex"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QStringList copies;
+        for (const char* ws : {"/a", "/b", "/c"}) {
+            const QString root = home + QLatin1String(ws);
+            QVERIFY(QDir().mkpath(root));
+            copies << codexsandbox::prepare(base, {home, root}, {}) + QStringLiteral("/auth.json");
         }
+        auto everywhere = [&](const QByteArray& login) {
+            const QByteArray want = codexsandbox::loginForSandbox(login).value_or("?");
+            return std::all_of(copies.cbegin(), copies.cend(), [&](const QString& c) { return read(c) == want; });
+        };
+
+        bool needed = true;
+        QStringList logged;
+        const auto environment = [&] {
+            QProcessEnvironment e;
+            e.insert(QStringLiteral("PATH"), bin + QStringLiteral(":/usr/bin:/bin"));
+            e.insert(QStringLiteral("OPENAI_API_KEY"), QStringLiteral("other"));
+            e.insert(QStringLiteral("CORTLAND_PANE_ID"), QStringLiteral("p"));
+            return e;
+        };
+        CodexLogin keeper(base, home, [&] { return needed; }, environment);
+        CodexLogin second(base, home, [&] { return needed; }, environment);  // another cortlandd
+        connect(&keeper, &CodexLogin::log, this, [&](const QString& m) { logged << m; });
+        CodexLogin::Limits limits;
+        limits.pauseSeconds = 0;
+        keeper.setLimits(limits);
+        second.setLimits(limits);
+        QSignalSpy done(&keeper, &CodexLogin::renewed);
+
+        // With time left, or with no sandbox to need it, Codex isn't started.
+        const QByteArray fresh = codexLogin(QStringLiteral("alice"), 3600, QStringLiteral("SECRET-R0"));
+        QVERIFY(write(auth, fresh));
+        keeper.check();
+        QVERIFY(!keeper.renewing() && everywhere(fresh));
+        for (const QString& c : std::as_const(copies)) {
+            QVERIFY(!read(c).contains("SECRET"));
+            QCOMPARE(QFile::permissions(c) & 0x0077, QFileDevice::Permissions());
+        }
+        const QByteArray old = codexLogin(QStringLiteral("alice"), 60, QStringLiteral("SECRET-R1"));
+        QVERIFY(write(auth, old));
+        needed = false;
+        keeper.check();
+        QVERIFY(!keeper.renewing() && everywhere(old));
+
+        // Then once, however many ask, and all the workspaces get the result.
+        needed = true;
+        const QByteArray renewed = codexLogin(QStringLiteral("alice"), 864000, QStringLiteral("SECRET-R2"));
+        QVERIFY(write(next, renewed));
+        keeper.check();
+        second.check();
+        keeper.check();
+        QVERIFY(keeper.renewing() && !second.renewing());
+        QVERIFY(done.wait(10000));
+        QCOMPARE(done.takeFirst().at(0).toBool(), true);
+        QCOMPARE(read(auth), renewed);
+        QVERIFY(everywhere(renewed));
+        const QByteArray log = read(seen);
+        QCOMPARE(log.count("run "), 1);
+        QVERIFY2(log.contains("run " + (base + QStringLiteral("/codex-renewal home=") + home).toUtf8() + "/.codex key= pane= files=\n"), log);
+        QVERIFY2(log.count("asked ") == 1 && log.contains("\"refreshToken\":true") && log.contains("mcp_servers={}"), log);
+        QTRY_VERIFY(read(seen).contains("ended"));
+
+        // Signing out takes the copies away, and nothing brings a login back.
+        QVERIFY(QFile::remove(auth));
+        QTRY_VERIFY_WITH_TIMEOUT(std::none_of(copies.cbegin(), copies.cend(), [](const QString& c) { return QFileInfo::exists(c); }), 5000);
+        QVERIFY(write(copies[0], renewed));  // one left over, or made by a sandbox
+        keeper.check();
+        QVERIFY(!QFileInfo::exists(auth) && !QFileInfo::exists(copies[0]));
+
+        // One that can't be renewed is tried only so often, whoever asks.
+        QVERIFY(QFile::remove(seen));
+        QVERIFY(write(auth, codexLogin(QStringLiteral("alice"), -60, QStringLiteral("SECRET-R3"))));
+        for (int i = 0; i < 3; ++i) {
+            keeper.check();
+            QVERIFY(keeper.renewing());
+            QVERIFY(done.wait(10000));
+            QCOMPARE(done.takeFirst().at(0).toBool(), false);
+        }
+        for (CodexLogin* k : {&keeper, &second}) {
+            k->check();
+            QVERIFY(!k->renewing());
+        }
+        QCOMPARE(read(seen).count("run "), 3);
+        // A new sign-in is another login; but never two tries close together.
+        limits.pauseSeconds = 300;
+        limits.timeoutMs = 700;
+        keeper.setLimits(limits);
+        QVERIFY(write(auth, codexLogin(QStringLiteral("alice"), 60, QStringLiteral("SECRET-R4"))));
+        keeper.check();
+        QVERIFY(!keeper.renewing());
+        // One that hangs is stopped, with what it started.
+        limits.pauseSeconds = 0;
+        keeper.setLimits(limits);
+        QVERIFY(write(home + QStringLiteral("/hang"), "x"));
+        keeper.check();
+        QVERIFY(keeper.renewing());
+        QVERIFY(done.wait(10000));
+        const pid_t child = pid_t(read(home + QStringLiteral("/child")).trimmed().toInt());
+        QVERIFY(child > 1);
+        QTRY_VERIFY(::kill(child, 0) != 0 || read(QStringLiteral("/proc/%1/stat").arg(child)).contains(") Z "));
+        QVERIFY(!logged.isEmpty());
+        QVERIFY2(!logged.join('\n').contains(QStringLiteral("SECRET")) && !logged.join('\n').contains(QStringLiteral("eyJ")), qPrintable(logged.join('\n')));
     }
 
     void configKeepRunningOnQuit() {
@@ -2419,12 +2781,7 @@ private slots:
     }
 
     void sandboxedBusyVsIdleDetection() {
-        if (!Sandbox::available()) QSKIP("bwrap not installed");
-        QProcess probe;
-        probe.start(Sandbox::bwrapPath(),
-                    {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
-                     QStringLiteral("--unshare-pid"), QStringLiteral("--"), QStringLiteral("/bin/true")});
-        if (!probe.waitForFinished(3000) || probe.exitCode() != 0) QSKIP("bwrap user namespaces unavailable here");
+        REQUIRE_BWRAP();
 
         QTemporaryDir dir(QStringLiteral("/tmp/cd-sbbusy-XXXXXX"));
         QVERIFY(dir.isValid());
@@ -2681,7 +3038,7 @@ private slots:
     // sandbox parent, not the old daemon, so the old daemon's exit kills
     // nothing, and output written after the takeover reaches the new daemon.
     void sandboxedSessionSurvivesTakeover() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
         if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
 
@@ -2802,7 +3159,7 @@ private slots:
     // socket is what it reaches, and pane_run from it into an unsandboxed
     // pane is refused, as before the takeover.
     void sandboxedCallerStaysRestrictedAfterTakeover() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
         if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
         const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
@@ -2998,7 +3355,7 @@ private slots:
     // dropped, as the window drops it, so it never reaches the new pane or
     // the bwrap that starts it.
     void headlessSplitIgnoresEnvFromASandbox() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
         if (python.isEmpty()) QSKIP("python3 isn't installed");
         HeadlessChecksRig rig;
@@ -3071,12 +3428,9 @@ private slots:
             QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 60")}, rig.repo,
                                {}, 80, 24, 0, 0));
         }
-        const bool canSandbox = bwrapUnusable().isEmpty();
+        const QString noBwrap = bwraptest::unusable();
         for (const bool sandboxed : {false, true}) {
-            if (sandboxed && !canSandbox) {
-                qInfo("bwrap unusable here: only the unsandboxed split is checked");
-                continue;
-            }
+            if (sandboxed && !noBwrap.isEmpty()) continue;  // skips (or fails) below
             const QString name = sandboxed ? QStringLiteral("sandboxed.env") : QStringLiteral("plain.env");
             const QString out = rig.repo + QLatin1Char('/') + name;
             const QJsonObject made = rig.ipc(
@@ -3105,7 +3459,7 @@ private slots:
         // What the launcher gets for a sandboxed pane: the pane's own
         // variables only as --setenv (after the --unsetenvs), not in the
         // environment bwrap itself starts with.
-        if (!canSandbox) return;
+        if (!noBwrap.isEmpty()) NO_BWRAP(noBwrap);
         panelaunch::Request req;
         req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         req.startDirectory = rig.repo;
@@ -3237,7 +3591,7 @@ private slots:
     // processes that ignore SIGHUP or left the session with setsid. Nothing
     // in its pid namespace is left running.
     void sandboxedSessionDiesWithKilledDaemon() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
         if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
         if (QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()) QSKIP("setsid not installed");
@@ -11465,8 +11819,9 @@ private slots:
     // Queue items whose workers do what the test says (tell), each in its own
     // worktree, and whose window holds the checks it's asked to run.
     static bool toldWorkers(ReviewRig& r, const QByteArray& config, const QStringList& ids, const QString& timeout = {},
-                            bool takesMail = false) {
+                            bool takesMail = false, const std::function<void()>& beforeStart = {}) {
         if (!r.ready("review = \"off\"\nmax_running = 2\n" + config)) return false;
+        if (beforeStart) beforeStart();
         r.q.window->holdVerify = true;
         r.q.window->commandPanes = takesMail;
         worktreePanes(r);
@@ -11647,6 +12002,112 @@ private slots:
         tell(r, id, "hook busy\n");
         QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 10000);
         QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
+    }
+
+    // A worker its sandbox kept from its model, whatever its screen says: the
+    // item says which host, and stays so when the worker then gives up.
+    void queueRefusedHostBlocksAsDenied() {
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString api = QStringLiteral("qrfsa"), limit = QStringLiteral("qrfsb");
+        LimitedAgents* net = nullptr;
+        const auto cleanup = qScopeGuard([&] { delete net; });
+        QVERIFY(toldWorkers(r, "[sandbox]\nallow_hosts = [\"good.test\"]\n", {api, limit}, {}, false, [&] { net = new LimitedAgents(r); }));
+        const QByteArray fails = LimitedAgents::net("Do") + "hook busy\nnet version.test\nnet model.test 4\n";
+        tell(r, api, fails + "echo '  ⎿  API Error: Unable to connect to API'\nsleep 0.5\nhook done\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(api)->state == queue::State::Blocked, 15000);
+        const queue::Item blocked = *r.item(api);
+        QCOMPARE(blocked.reason, QStringLiteral("sandbox denied: model.test"));
+        QCOMPARE(queue::blockedKind(blocked), QStringLiteral("sandbox"));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(api, QStringLiteral("sandbox")), 5000);
+        const QJsonObject shown = r.show(api);
+        QCOMPARE(shown.value(QStringLiteral("denied_host")).toString(), QStringLiteral("model.test"));
+        QCOMPARE(shown.value(QStringLiteral("network_mode")).toString(), QStringLiteral("listed"));
+        QCOMPARE(shown.value(QStringLiteral("refused_hosts")).toArray(),
+                 (QJsonArray{refusedHost("model.test", 443, 4, "allow_hosts = [\"good.test\", \"model.test\"]"),
+                             refusedHost("version.test", 443, 1, "allow_hosts = [\"good.test\", \"version.test\"]")}));
+
+        // A sandboxed pane reads which host, not config.toml's list.
+        tell(r, limit, "CORTLAND_SOCKET_PATH='" + cortlandd::sandboxControlSocketPath(r.q.rig.ctrl).toUtf8() +
+                           "' \"$CTL\" queue show " + api.toUtf8() + " >\"$d/boxed.part\" 2>&1; mv \"$d/boxed.part\" \"$d/boxed\"\n");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("boxed"))), 10000);
+        const QByteArray boxed = r.q.rig.read(QStringLiteral("boxed"));
+        QVERIFY2(boxed.contains("denied_host") && !boxed.contains("config_line"), boxed);
+
+        // What looks like a usage limit doesn't stop the queue's other work.
+        tell(r, limit, fails + "echo \"You've hit your limit · resets 3pm\"\nsleep 0.5\nhook done\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(limit)->state == queue::State::Blocked, 15000);
+        QCOMPARE(r.item(limit)->reason, QStringLiteral("sandbox denied: model.test"));
+        QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
+        QVERIFY(!r.q.status().contains(QStringLiteral("paused_why")));
+
+        // Allowing a host isn't `queue allow`'s, and says whose it is.
+        const QJsonObject no = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_allow")}, {QStringLiteral("cwd"), r.q.root},
+                                            {QStringLiteral("id"), api}, {QStringLiteral("path"), QStringLiteral("model.test")}});
+        QVERIFY(!no.value(QStringLiteral("ok")).toBool());
+        QVERIFY(no.value(QStringLiteral("error")).toString().contains(QStringLiteral("allow_hosts")));
+
+        tell(r, api, "exit 1\n");
+        QTest::qWait(1500);
+        QCOMPARE(r.item(api)->state, queue::State::Blocked);
+        QCOMPARE(r.item(api)->reason, blocked.reason);
+        QCOMPARE(r.show(api).value(QStringLiteral("denied_host")).toString(), QStringLiteral("model.test"));
+        QVERIFY(!r.show(api).value(QStringLiteral("refused_hosts")).toArray().isEmpty());
+    }
+
+    // Refused a host, it went on: the turn's end is what it would be without.
+    void queueRefusedHostItGotPastDoesNotBlock() {
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString past = QStringLiteral("qrfpa"), later = QStringLiteral("qrfpb");
+        LimitedAgents* net = nullptr;
+        const auto cleanup = qScopeGuard([&] { delete net; });
+        QVERIFY(toldWorkers(r, "[sandbox]\nallow_hosts = [\"good.test\"]\n", {past, later}, {}, false, [&] { net = new LimitedAgents(r); }));
+        const QByteArray turn = LimitedAgents::net("Do") + "hook busy\nnet good.test\nnet evil.test\n";
+        // By the way, and nothing on its screen of it.
+        tell(r, past, turn + "echo 'All done.'\nsleep 0.5\nhook done\necho ended >\"$d/ended\"\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("ended")).contains("ended"), 15000);
+        QTest::qWait(1000);
+        QCOMPARE(r.item(past)->state, queue::State::Running);
+        QCOMPARE(r.show(past).value(QStringLiteral("refused_hosts")).toArray().size(), 1);
+        // Two tools after it, its model's own trouble is that.
+        tell(r, later, turn + "echo 'curl: (56) CONNECT tunnel failed, response 403: evil.test'\nsleep 0.3\nhook busy\nsleep 0.3\nhook busy\n"
+                              "echo '  ⎿  API Error: 500 Internal server error'\nsleep 0.5\nhook done\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(later)->state == queue::State::Blocked, 15000);
+        QCOMPARE(queue::blockedKind(*r.item(later)), QStringLiteral("api_error"));
+        // The next turn, one it does stop on.
+        tell(r, past, turn + "echo 'I could not download it: evil.test is not reachable.'\nsleep 0.5\nhook done\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(past)->state == queue::State::Blocked, 15000);
+        QCOMPARE(r.item(past)->reason, QStringLiteral("sandbox denied: evil.test"));
+    }
+
+    void queueReviewerStoppedByARefusedHost() {
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"accept\"\n[sandbox]\nallow_hosts = [\"good.test\"]\n"));
+        LimitedAgents net(r);
+        // The worker as ever, on the ordinary socket.
+        r.q.window->paneMeta = [inner = r.q.window->paneMeta](const QStringList& argv, QJsonObject& meta) {
+            if (argv.value(argv.size() - 1).contains(QStringLiteral("Review queue item"))) inner(argv, meta);
+        };
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "echo started >>\"$d/reviewers\"\n" + LimitedAgents::net("Review") +
+                      "hook busy\nnet model.test 3\necho 'API Error: Connection error.'\nsleep 0.5\nhook done\nsleep 60\n");
+        const QString id = QStringLiteral("qrfra");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(QJsonDocument(r.show(id)).toJson().contains("sandbox denied: model.test"), 40000);
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+        QTest::qWait(1500);
+        QCOMPARE(r.q.rig.read(QStringLiteral("reviewers")).count("started"), 1);
     }
 
     // A wait that gives up (check_wait) comes out too.
@@ -14663,7 +15124,7 @@ private slots:
     // verify.toml that came from a remote isn't run until it's allowed, and
     // an agent's pane can't ask.
     void queueMergeCheckKeepsTheTrustControls() {
-        if (!Sandbox::available()) QSKIP("bubblewrap isn't installed");
+        REQUIRE_BWRAP();
         MergeRig m;
         wire(m.rig);
         const QByteArray repo = QFileInfo(m.rig.repo).canonicalFilePath().toUtf8();
@@ -22071,7 +22532,7 @@ private slots:
     // was upgraded and builds the sandbox's arguments again. The run the
     // upgrade stopped starts again in the new one.
     void queueWorkerInATabStaysInTheSandbox() {
-        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap isn't installed");
+        REQUIRE_BWRAP();
         HeadlessChecksRig rig;
         wire(rig);
         rig.write(QStringLiteral("secret"), "host\n");
@@ -22083,9 +22544,9 @@ private slots:
         QVERIFY(rig.spawn({{QStringLiteral("sandbox"), true},
                            {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/cat")}}}));
         QTest::qWait(500);
-        if (rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
-                .value(QStringLiteral("panes")).toArray().size() < 2)
-            QSKIP("bubblewrap can't run here");
+        // Still there: its sandbox started.
+        QCOMPARE_GE(rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
+                        .value(QStringLiteral("panes")).toArray().size(), 2);
         makeTaskWorker(rig, QStringLiteral("qsand"));
         {
             DaemonPty tab;
@@ -24102,7 +24563,7 @@ exec sleep 120
     // takeover: what's outside its workspace can't be read or written. When
     // the sandbox can't be had, nothing runs.
     void proofOfASandboxedAgentRunsAgainInItsSandbox() {
-        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        REQUIRE_BWRAP();
         if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
         HeadlessChecksRig rig;
         wire(rig);
@@ -24668,7 +25129,7 @@ exec sleep 120
 
     // A sandboxed worker's checks see what it sees, not the host.
     void headlessChecksStayInTheSandbox() {
-        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap isn't installed");
+        REQUIRE_BWRAP();
         HeadlessChecksRig rig;
         wire(rig);
         rig.write(QStringLiteral("secret"), "host\n");
@@ -24679,9 +25140,9 @@ exec sleep 120
         QVERIFY(rig.spawn({{QStringLiteral("sandbox"), true},
                            {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/cat")}}}));
         QTest::qWait(500);
-        if (rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
-                .value(QStringLiteral("panes")).toArray().size() < 2)
-            QSKIP("bubblewrap can't run here");
+        // Still there: its sandbox started.
+        QCOMPARE_GE(rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
+                        .value(QStringLiteral("panes")).toArray().size(), 2);
         QVERIFY(rig.turn("x\n"));
         QVERIFY(rig.waitState("passed", 1));
         QVERIFY(QFileInfo::exists(rig.repo + QStringLiteral("/ran.txt")));
@@ -25620,37 +26081,32 @@ while True:
         }
         QVERIFY(maskedDaemonSock);
 
-        // If bwrap works on this machine, also verify end-to-end that a remote
-        // sandboxed pane spawned through RemoteTransport cannot see/connect to
-        // remoteSock and has CORTLAND_DAEMON_SOCKET unset.
-        const QString bwrap = Sandbox::bwrapPath();
-        if (!bwrap.isEmpty()) {
-            QProcess probe;
-            probe.start(bwrap, {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
-                                QStringLiteral("--"), QStringLiteral("/bin/true")});
-            if (probe.waitForFinished(2000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
-                DaemonPty sbxPty;
-                sbxPty.setServerPrepare(true);
-                sbxPty.setServerSpawnOptions({{QStringLiteral("sandbox"), true},
-                                              {QStringLiteral("sandboxAllowNetwork"), false}});
-                QByteArray out;
-                connect(&sbxPty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
-                const QString checkCmd = QStringLiteral(
-                    "echo ENV=$CORTLAND_DAEMON_SOCKET; "
-                    "if [ -S '%1' ]; then echo SOCK=VISIBLE; else echo SOCK=BLOCKED; fi")
-                                             .arg(remoteSock);
-                QVERIFY2(sbxPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), checkCmd}, workspace, {}, 80,
-                                      24, 0, 0),
-                         qPrintable(sbxPty.lastError()));
-                QTRY_VERIFY_WITH_TIMEOUT(out.contains("SOCK="), 5000);
-                QVERIFY2(out.contains("ENV=\r\n") || out.contains("ENV=\n"), qPrintable(QString::fromUtf8(out)));
-                QVERIFY2(out.contains("SOCK=BLOCKED"), qPrintable(QString::fromUtf8(out)));
-                sbxPty.closeSession();
-            }
+        // End-to-end: a remote sandboxed pane spawned through RemoteTransport
+        // cannot see/connect to remoteSock and has CORTLAND_DAEMON_SOCKET unset.
+        const QString noBwrap = bwraptest::unusable();
+        if (noBwrap.isEmpty()) {
+            DaemonPty sbxPty;
+            sbxPty.setServerPrepare(true);
+            sbxPty.setServerSpawnOptions({{QStringLiteral("sandbox"), true},
+                                          {QStringLiteral("sandboxAllowNetwork"), false}});
+            QByteArray out;
+            connect(&sbxPty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+            const QString checkCmd = QStringLiteral(
+                "echo ENV=$CORTLAND_DAEMON_SOCKET; "
+                "if [ -S '%1' ]; then echo SOCK=VISIBLE; else echo SOCK=BLOCKED; fi")
+                                         .arg(remoteSock);
+            QVERIFY2(sbxPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), checkCmd}, workspace, {}, 80,
+                                  24, 0, 0),
+                     qPrintable(sbxPty.lastError()));
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("SOCK="), 5000);
+            QVERIFY2(out.contains("ENV=\r\n") || out.contains("ENV=\n"), qPrintable(QString::fromUtf8(out)));
+            QVERIFY2(out.contains("SOCK=BLOCKED"), qPrintable(QString::fromUtf8(out)));
+            sbxPty.closeSession();
         }
 
         DaemonPty::setRemoteTransport(nullptr);
         transport.stop();
+        if (!noBwrap.isEmpty()) NO_BWRAP(noBwrap);
     }
 
     static QString findBuiltCortlandGuiBin() {
@@ -27469,8 +27925,8 @@ private slots:
         });
 
         // 1. Remote read_file / stat report writable accurately via access(W_OK).
-        // Root can write a file with no write bits (CI runs as root in a
-        // container), so there the read-only file is rightly writable.
+        // Root can write a file with no write bits, so for root the read-only
+        // file is rightly writable.
         const bool asRoot = ::geteuid() == 0;
         const workspace::StatResult roStat = backend.stat(fakeHome, roFile);
         QVERIFY2(roStat.ok, qPrintable(roStat.error));
@@ -28616,7 +29072,7 @@ private slots:
         QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
         const QString toolsDir = QFileInfo(daemonBin).absolutePath();
         const QStringList helperNames = {QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
-                                         QStringLiteral("cortland-telemetry")};
+                                         QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-sandbox-net")};
         for (const QString& h : helperNames) {
             QVERIFY2(QFileInfo::exists(toolsDir + QLatin1Char('/') + h),
                      qPrintable(QStringLiteral("missing built helper: %1").arg(h)));
@@ -28655,7 +29111,7 @@ private slots:
         tar.start(QStringLiteral("tar"),
                   {QStringLiteral("-czf"), tarPath, QStringLiteral("-C"), stageDir, QStringLiteral("cortlandd"),
                    QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
-                   QStringLiteral("cortland-telemetry")});
+                   QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-sandbox-net")});
         QVERIFY(tar.waitForFinished(10000) && tar.exitCode() == 0);
 
         QFile tf(tarPath);
@@ -31388,6 +31844,7 @@ private slots:
             {QStringLiteral("src/Shared.c"), "shared\n"},
             {QStringLiteral("tools/cortland-agent-status.pro"), helperPro},
             {QStringLiteral("tools/cortland-ctl.pro"), helperPro},
+            {QStringLiteral("tools/cortland-sandbox-net.pro"), helperPro},
             {QStringLiteral("tools/cortland-telemetry.pro"), helperPro},
             {QStringLiteral("tools/daemon/Zeta.cpp"), "zeta\n"},
             {QStringLiteral("tools/daemon/a_b.cpp"), "a_b\n"},
@@ -31454,6 +31911,786 @@ private slots:
         }
 
         if (!linguistic) QSKIP("only byte-order locales installed: the rest passed, the sort order wasn't put to the test");
+    }
+
+    // --- Allowed hosts, the proxy and its helper (allowedhosts, egressproxy) --------------
+
+    void allowedHostsTakesNamesAndLeadingWildcards() {
+        QStringList errors;
+        const AllowedHosts hosts = AllowedHosts::parse(
+            {"Example.com", "api.example.org:8443", "*.cdn.example.net", "*.example.dev:80", "xn--bcher-kva.example"}, &errors);
+        QCOMPARE(errors, QStringList());
+        QVERIFY(hosts.allows("example.com", 443));
+        QVERIFY(hosts.allows("EXAMPLE.COM", 443));
+        QVERIFY(hosts.allows("xn--bcher-kva.example", 443));
+        QVERIFY(!hosts.allows("example.com", 80));
+        QVERIFY(!hosts.allows("www.example.com", 443));
+        QVERIFY(!hosts.allows("example.com.evil.test", 443));
+        QVERIFY(!hosts.allows("example.com.", 443));
+        QVERIFY(hosts.allows("api.example.org", 8443));
+        QVERIFY(!hosts.allows("api.example.org", 443));
+        QVERIFY(hosts.allows("a.cdn.example.net", 443));
+        QVERIFY(hosts.allows("a.b.cdn.example.net", 443));
+        QVERIFY(!hosts.allows("cdn.example.net", 443));
+        QVERIFY(!hosts.allows(".cdn.example.net", 443));
+        QVERIFY(!hosts.allows("evilcdn.example.net", 443));
+        QVERIFY(hosts.allows("a.example.dev", 80));
+        QVERIFY(!hosts.allows("a.example.dev", 443));
+        QVERIFY(!AllowedHosts().allows("example.com", 443));
+        QVERIFY(!AllowedHosts().allows("", 443));
+    }
+
+    void allowedHostsBadEntryAllowsNothing() {
+        const QStringList bad{
+            "", " ", "*", "*.", "**.example.com", "*example.com", "a*.example.com", "a.*.example.com", "example.*", "*.*.com",
+            ".example.com", "example.com.", "example..com", "-a.example.com", "a-.example.com", " example.com", "example.com ",
+            "example.com,example.org", "exam ple.com", "ex_ample.com", "https://example.com", "https://example.com:443",
+            "example.com/path", "user@example.com", "example.com:", "example.com:0", "example.com:65536", "example.com:0443",
+            "example.com:+443", "example.com:*", "example.com:443:80", "example.com:https", "*:443", "93.184.215.14",
+            "93.184.215.14:443", "*.184.215.14", "127.1", "2130706433", "0x7f000001", "a.0x7f", "[::1]", "[::1]:443", "::1",
+            QStringLiteral("b\u00fccher.example"), QStringLiteral("example.com:\u0664\u0664\u0663"),
+            QStringLiteral("example\u3002com"), QString(64, 'a') + ".com", QString("a.").repeated(130) + "com",
+            QStringLiteral("example.com\nexample.org"), QString(QChar(0))};
+        for (const QString& entry : bad) {
+            QStringList errors;
+            const AllowedHosts hosts = AllowedHosts::parse({entry}, &errors);
+            QVERIFY2(hosts.isEmpty(), qPrintable(entry));
+            QCOMPARE(errors.size(), 1);
+        }
+        // Nor does one change what the entries around it allow.
+        const AllowedHosts mixed = AllowedHosts::parse(QStringList{"example.org"} + bad + QStringList{"*.example.net"});
+        QVERIFY(mixed.allows("example.org", 443));
+        QVERIFY(mixed.allows("a.example.net", 443));
+        QVERIFY(!mixed.allows("example.com", 443));
+        const AllowedHosts good = AllowedHosts::parse({"example.org", "*.example.net"});
+        QVERIFY(mixed.allowsNoMoreThan(good) && good.allowsNoMoreThan(mixed));
+    }
+
+    void allowedHostsComparesLists() {
+        auto within = [](const QStringList& a, const QStringList& b) {
+            return AllowedHosts::parse(a).allowsNoMoreThan(AllowedHosts::parse(b));
+        };
+        QVERIFY(within({}, {}));
+        QVERIFY(within({}, {"example.com"}));
+        QVERIFY(!within({"example.com"}, {}));
+        QVERIFY(within({"example.com"}, {"example.org", "EXAMPLE.com:443"}));
+        QVERIFY(!within({"example.com", "example.org"}, {"example.com"}));
+        // Ports.
+        QVERIFY(!within({"example.com:8443"}, {"example.com"}));
+        QVERIFY(!within({"example.com"}, {"example.com:8443"}));
+        QVERIFY(within({"a.example.com:8443"}, {"*.example.com", "*.example.com:8443"}));
+        QVERIFY(!within({"*.example.com:8443"}, {"*.example.com"}));
+        // Wildcards.
+        QVERIFY(within({"a.example.com", "a.b.example.com"}, {"*.example.com"}));
+        QVERIFY(!within({"example.com"}, {"*.example.com"}));
+        QVERIFY(!within({"badexample.com"}, {"*.example.com"}));
+        QVERIFY(within({"*.example.com"}, {"*.example.com"}));
+        QVERIFY(within({"*.a.example.com"}, {"*.example.com"}));
+        QVERIFY(!within({"*.example.com"}, {"*.a.example.com"}));
+        QVERIFY(!within({"*.example.com"}, {"example.com", "a.example.com", "*.a.example.com", "*.b.example.com"}));
+        QVERIFY(!within({"*.badexample.com"}, {"*.example.com"}));
+        // A dropped entry allows nothing, on either side.
+        QVERIFY(within({"*"}, {}));
+        QVERIFY(!within({"example.com"}, {"*"}));
+    }
+
+    void egressOnlyPublicAddresses() {
+        for (const char* a : {"1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "126.255.255.255",
+                              "128.0.0.0", "169.253.255.255", "169.255.0.0", "172.15.255.255", "172.32.0.0",
+                              "192.167.255.255", "192.169.0.0", "223.255.255.255", "2606:4700:4700::1111", "2a00:1450::1"})
+            QVERIFY2(cortlandd::isPublicAddress(QHostAddress(QString::fromLatin1(a))), a);
+        for (const QString& a : refusedAddresses()) {
+            QVERIFY2(!QHostAddress(a).isNull(), qPrintable(a));
+            QVERIFY2(!cortlandd::isPublicAddress(QHostAddress(a)), qPrintable(a));
+        }
+        QVERIFY(!cortlandd::isPublicAddress(QHostAddress()));
+    }
+
+    void egressReachesAListedHost() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com", "*.example.org:8443"}));
+        rig.serve("example.com");
+        rig.serve("a.example.org", "2606:4700:4700::1111");
+
+        egresstest::Client c(rig.path, egresstest::connectRequest("Example.com:443"));
+        QTRY_COMPARE(c.got, QByteArray("HTTP/1.1 200 Connection established\r\n\r\n"));
+        // Any bytes at all, unchanged, and more than fits in the buffers.
+        QByteArray data;
+        for (int i = 0; i < 1'000'000; ++i) data.append(char(i * 7 + i / 251));
+        c.got.clear();
+        c.send(data);
+        QTRY_COMPARE_WITH_TIMEOUT(c.got.size(), data.size(), 20000);
+        QVERIFY(c.got == data);
+        QCOMPARE(rig.connected, QStringList{"93.184.215.14 443"});
+
+        // What's sent along with the request arrives too, and so does an answer
+        // to a client that has finished sending. HTTP/1.0 is fine.
+        egresstest::Client early(rig.path, "CONNECT a.example.org:8443 HTTP/1.0\r\n\r\nhello");
+        early.finishSending();
+        QTRY_COMPARE(early.got, QByteArray("HTTP/1.1 200 Connection established\r\n\r\nhello"));
+        QTRY_VERIFY(early.ended());
+        QCOMPARE(rig.connected.last(), QStringLiteral("2606:4700:4700::1111 8443"));
+
+        QCOMPARE(rig.proxy->connectionCount(), 1);
+        c.socket.disconnectFromServer();
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+    }
+
+    // Refused before the lookup: a lookup alone tells the name's server something.
+    void egressRefusesWhatIsNotListed() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com", "*.example.org", "93.184.215.14", "*"}));
+        rig.serve("example.com");
+        rig.serve("evil.test");
+        for (const char* target : {"evil.test:443", "www.example.com:443", "example.com:80", "example.org:443",
+                                   "secret-data.evil.test:443", "localhost:443",
+                                   // Addresses, however they're written.
+                                   "93.184.215.14:443", "127.0.0.1:443", "127.1:443", "2130706433:443", "0x7f000001:443",
+                                   "0x7f.1:443", "[::1]:443", "[2606:4700:4700::1111]:443", "::1:443"}) {
+            egresstest::Client c(rig.path, egresstest::connectRequest(target));
+            QTRY_VERIFY2(c.ended(), target);
+            QVERIFY2(c.status() == 403, target + QByteArray(": ") + c.got);
+        }
+        QCOMPARE(rig.lookedUp, QStringList());
+        QCOMPARE(rig.connected, QStringList());
+    }
+
+    // Its owner hears of each refusal, and of real data only: not of an answer
+    // the proxy wrote, nor of a host that's down.
+    void egressTellsWhatItRefusedAndReceived() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com", "down.example.com", "local.example.com"}));
+        rig.serve("example.com");
+        rig.names["down.example.com"] << QHostAddress("93.184.215.99");
+        rig.serve("local.example.com", "10.0.0.5");
+        QStringList refused;
+        int received = 0;
+        rig.proxy->onRefused = [&](const QString& host, quint16 port) { refused << QStringLiteral("%1 %2").arg(host).arg(port); };
+        rig.proxy->onReceived = [&] { ++received; };
+        for (const char* target : {"evil.test:8443", "local.example.com:443", "[::1]:443", "down.example.com:443"}) {
+            egresstest::Client c(rig.path, egresstest::connectRequest(target));
+            QTRY_VERIFY2(c.ended(), target);
+        }
+        QCOMPARE(refused, (QStringList{"evil.test 8443", "local.example.com 443", "[::1] 443"}));
+        egresstest::Client c(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_COMPARE(c.status(), 200);
+        QTest::qWait(100);
+        QCOMPARE(received, 0);
+        c.send("ping");
+        QTRY_VERIFY(c.got.endsWith("ping"));
+        QVERIFY(received > 0);
+        QCOMPARE(refused.size(), 3);
+    }
+
+    void refusedHostsKeepNamesAndCountsOnly() {
+        RefusedHosts r;
+        QVERIFY(r.add("Evil.Test", 443) && r.add("evil.test", 8443) && r.add("evil.test", 443));
+        QCOMPARE(r.hosts().size(), 2);
+        QCOMPARE(r.hosts()[0].entry(), QString("evil.test"));
+        QCOMPARE(r.hosts()[0].count, 2);
+        QCOMPARE(r.hosts()[1].entry(), QString("evil.test:8443"));
+        QVERIFY(r.add("[::1]", 443) && r.add("10.0.0.1", 80));
+        QCOMPARE(r.hosts()[0].entry(), QString("10.0.0.1:80"));
+        // Whatever a program puts there instead of a host isn't kept.
+        for (const char* text : {"", "https://evil.test/?key=secret", "evil.test/secret", "user:secret@evil.test", "a b",
+                                 "fe80::1%secret", "\x1b[31mred"})
+            QVERIFY2(!r.add(QString::fromLatin1(text), 443), text);
+        QCOMPARE(r.hosts().size(), 4);
+
+        const RefusedHosts back = RefusedHosts::fromJson(r.toJson());
+        QCOMPARE(back.toJson(), r.toJson());
+        QCOMPARE(RefusedHosts::ofEntry("evil.test:8443").hosts().value(0).port, quint16(8443));
+        QCOMPARE(RefusedHosts::ofEntry("evil.test").hosts().value(0).port, quint16(443));
+        QVERIFY(RefusedHosts::ofEntry("evil.test:x").isEmpty() && RefusedHosts::ofEntry("/usr/x").isEmpty());
+
+        // Capped: the one refused longest ago makes way, its count kept.
+        RefusedHosts many;
+        many.add("first.test", 443);
+        many.add("first.test", 443);
+        for (int i = 0; i < RefusedHosts::kMax; ++i) many.add(QStringLiteral("h%1.test").arg(i), 443);
+        QCOMPARE(many.hosts().size(), RefusedHosts::kMax);
+        QCOMPARE(many.dropped(), 2);
+        QCOMPARE(many.hosts().last().name, QString("h0.test"));
+        QCOMPARE(RefusedHosts::fromJson(many.toJson()).toJson(), many.toJson());
+    }
+
+    void refusedHostsSayWhatWouldAllowThem() {
+        using Hosts = std::optional<QStringList>;
+        const RefusedHosts::Host host{"evil.test", 8443, 1};
+        const QStringList had{"good.test"};
+        Sandbox::Profile with, without;
+        with.path = without.path = "/r/site";
+        with.hosts = QStringList{"api.test"};
+        Sandbox::AllowHost a = Sandbox::allowHost(host, had, Hosts(had), nullptr);
+        QCOMPARE(a.line, QString("allow_hosts = [\"good.test\", \"evil.test:8443\"]"));
+        QCOMPARE(a.table, QString("[sandbox]"));
+        QVERIFY(a.note.isEmpty());
+        QCOMPARE(Sandbox::allowHost(host, had, Hosts(had), &without).line, a.line);
+        // A profile's own list, where fewer panes get it.
+        a = Sandbox::allowHost(host, had, Hosts(had), &with);
+        QCOMPARE(a.line, QString("allow_hosts = [\"api.test\", \"evil.test:8443\"]"));
+        QCOMPARE(a.table, QString("[[sandbox.profile]] with path = \"/r/site\""));
+        QCOMPARE(Sandbox::allowHost(host, {}, Hosts(QStringList()), nullptr).line, QString("allow_hosts = [\"evil.test:8443\"]"));
+        // No line where it wouldn't help.
+        for (const Sandbox::AllowHost& none :
+             {Sandbox::allowHost({"10.0.0.1", 443, 1}, had, Hosts(had), nullptr), Sandbox::allowHost({"good.test", 443, 1}, had, Hosts(had), nullptr),
+              Sandbox::allowHost(host, had, Hosts(QStringList{"*.test:8443"}), nullptr), Sandbox::allowHost(host, had, std::nullopt, nullptr)})
+            QVERIFY(none.line.isEmpty() && !none.note.isEmpty());
+        QCOMPARE(Sandbox::networkMode(true, false), QString("open"));
+        QCOMPARE(Sandbox::networkMode(true, true), QString("listed"));
+        QCOMPARE(Sandbox::networkMode(false, true), QString("offline"));
+    }
+
+    void egressRefusesNamesOfNonPublicAddresses() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"*.example.com"}));
+        const QStringList addresses = refusedAddresses();
+        for (int i = 0; i < addresses.size(); ++i) {
+            const QString host = QStringLiteral("h%1.example.com").arg(i);
+            rig.serve(host, addresses[i]);
+            egresstest::Client c(rig.path, egresstest::connectRequest(host.toLatin1() + ":443"));
+            QTRY_VERIFY2(c.ended(), qPrintable(addresses[i]));
+            QVERIFY2(c.status() == 403, qPrintable(addresses[i] + ": " + c.got));
+            QCOMPARE(rig.lookedUp.size(), i + 1);
+        }
+        QCOMPARE(rig.connected, QStringList());
+    }
+
+    // The private ones are never tried, wherever they come and even when no
+    // public one answers. One lookup, whose addresses are the ones used: a name
+    // that would resolve to something else next time gains nothing.
+    void egressUsesOnlyThePublicAddressesOfAName() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"mixed.example.com", "down.example.com"}));
+        rig.serve("mixed.example.com", "10.0.0.5");
+        rig.serve("mixed.example.com", "::ffff:127.0.0.1");
+        rig.serve("mixed.example.com");
+        rig.serve("mixed.example.com", "127.0.0.1");
+        egresstest::Client c(rig.path, egresstest::connectRequest("mixed.example.com:443"));
+        QTRY_COMPARE(c.status(), 200);
+        QCOMPARE(rig.connected, QStringList{"93.184.215.14 443"});
+        QCOMPARE(rig.lookedUp, QStringList{"mixed.example.com"});
+
+        rig.connected.clear();
+        rig.serve("down.example.com", "192.168.1.1");
+        rig.names["down.example.com"] << QHostAddress("93.184.215.99");  // refuses connections
+        rig.serve("down.example.com", "::1");
+        egresstest::Client down(rig.path, egresstest::connectRequest("down.example.com:443"));
+        QTRY_VERIFY(down.ended());
+        QCOMPARE(down.status(), 502);
+        QCOMPARE(rig.connected, QStringList{"93.184.215.99 443"});
+    }
+
+    void egressTellsAHostThatIsDownFromARefusal() {
+        egresstest::Rig rig;
+        rig.limits.connectMs = 200;
+        QVERIFY(rig.start({"*.example.com"}));
+        rig.names["down.example.com"] = {QHostAddress("93.184.215.99")};
+        egresstest::Client down(rig.path, egresstest::connectRequest("down.example.com:443"));
+        QTRY_VERIFY(down.ended());
+        QCOMPARE(down.status(), 502);
+        QVERIFY2(down.got.contains("Connection refused"), down.got);
+
+        egresstest::Client unknown(rig.path, egresstest::connectRequest("unknown.example.com:443"));
+        QTRY_VERIFY(unknown.ended());
+        QCOMPARE(unknown.status(), 502);
+        QVERIFY2(unknown.got.contains("couldn't be found"), unknown.got);
+
+        // The next address is tried when the first one is down.
+        rig.names["second.example.com"] = {QHostAddress("93.184.215.99")};
+        rig.serve("second.example.com");
+        egresstest::Client second(rig.path, egresstest::connectRequest("second.example.com:443"));
+        QTRY_COMPARE(second.status(), 200);
+
+        // One that never answers: a full queue, which drops new connections.
+        const int full = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof at;
+        QCOMPARE(::bind(full, reinterpret_cast<sockaddr*>(&at), sizeof at), 0);
+        QCOMPARE(::listen(full, 0), 0);
+        QCOMPARE(::getsockname(full, reinterpret_cast<sockaddr*>(&at), &size), 0);
+        QList<int> filling;
+        const auto closeAll = qScopeGuard([&] {
+            for (int fd : std::as_const(filling)) ::close(fd);
+            ::close(full);
+        });
+        for (int i = 0; i < 4; ++i) {
+            filling << ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            (void)!::connect(filling.last(), reinterpret_cast<sockaddr*>(&at), sizeof at);
+        }
+        rig.names["silent.example.com"] = {QHostAddress("93.184.215.98")};
+        rig.servers["93.184.215.98"] = ntohs(at.sin_port);
+        egresstest::Client silent(rig.path, egresstest::connectRequest("silent.example.com:443"));
+        QTRY_VERIFY(silent.ended());
+        QCOMPARE(silent.status(), 504);
+    }
+
+    void egressTakesOnlyWellFormedRequests() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com"}));
+        rig.serve("example.com");
+        const QList<QPair<QByteArray, int>> requests{
+            {"\r\n\r\n", 400},
+            {"CONNECT\r\n\r\n", 400},
+            {"CONNECT example.com:443\r\n\r\n", 400},
+            {"CONNECT  example.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443  HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1 \r\n\r\n", 400},
+            {" CONNECT example.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"\r\nCONNECT example.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT\texample.com:443\tHTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/2.0\r\n\r\n", 400},
+            {"CONNECT example.com:443 http/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\nHost: example.com\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\rHost: example.com\r\n\r\n", 400},
+            {QByteArray("CONNECT example.com\0.evil.test:443 HTTP/1.1\r\n\r\n", 49), 400},
+            {"CONNECT example.com HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT :443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com: HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:0 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:0443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:65979 HTTP/1.1\r\n\r\n", 400},  // 443 + 65536
+            {"CONNECT example.com:https HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com.:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT user@example.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com/:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT https://example.com:443 HTTP/1.1\r\n\r\n", 403},  // "https://example.com" has a colon, as IPv6 has
+            {"CONNECT ex%61mple.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT ex\xc3\xa4mple.com:443 HTTP/1.1\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nno colon\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nHost : example.com\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n folded\r\n\r\n", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello", 400},
+            {"CONNECT example.com:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 400},
+            {"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 405},
+            {"connect example.com:443 HTTP/1.1\r\n\r\n", 405},
+            // Past the limit, ended or not.
+            {"CONNECT example.com:443 HTTP/1.1\r\nX: " + QByteArray(9000, 'x') + "\r\n\r\n", 431},
+            {QByteArray(20000, 'x'), 431},
+        };
+        for (const auto& [request, status] : requests) {
+            egresstest::Client c(rig.path, request);
+            QTRY_VERIFY2(c.ended(), request.left(80));
+            QVERIFY2(c.status() == status, request.left(80) + "\n-> " + c.got);
+        }
+        // One that stops halfway.
+        egresstest::Client half(rig.path, "CONNECT example.com:443 HT");
+        half.finishSending();
+        QTRY_VERIFY(half.ended());
+        QCOMPARE(half.status(), 400);
+        QCOMPARE(rig.lookedUp, QStringList());
+        QCOMPARE(rig.connected, QStringList());
+
+        // In pieces is fine.
+        egresstest::Client slow(rig.path);
+        for (const char ch : egresstest::connectRequest("example.com:443")) {
+            slow.send(QByteArray(1, ch));
+            QCoreApplication::processEvents();
+        }
+        QTRY_COMPARE(slow.status(), 200);
+    }
+
+    void egressLimitsTimeAndNumber() {
+        egresstest::Rig rig;
+        rig.limits.requestMs = 300;
+        rig.limits.openMs = 300;
+        rig.limits.halfClosedMs = 300;
+        rig.limits.maxConnections = 2;
+        rig.lookupMs = 600;
+        QVERIFY(rig.start({"example.com"}));
+        rig.serve("example.com");
+
+        // A trickle doesn't put the end off.
+        egresstest::Client trickle(rig.path);
+        QTimer drip;
+        connect(&drip, &QTimer::timeout, &trickle.socket, [&] { if (!trickle.status()) trickle.send("x"); });
+        drip.start(50);
+        QTRY_VERIFY(trickle.ended());
+        QCOMPARE(trickle.status(), 408);
+
+        // A slow lookup, whose late answer changes nothing.
+        egresstest::Client lookup(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_VERIFY(lookup.ended());
+        QCOMPARE(lookup.status(), 504);
+        QTest::qWait(500);
+        QCOMPARE(rig.connected, QStringList());
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+
+        // An open connection may stay quiet; a third is told there are too many.
+        rig.lookupMs = 0;
+        egresstest::Client a(rig.path, egresstest::connectRequest("example.com:443"));
+        egresstest::Client b(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_VERIFY(a.status() == 200 && b.status() == 200);
+        QTest::qWait(500);
+        QVERIFY(!a.ended() && !b.ended());
+        egresstest::Client third(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_VERIFY(third.ended());
+        QCOMPARE(third.status(), 503);
+        a.socket.disconnectFromServer();
+        QTRY_COMPARE(rig.proxy->connectionCount(), 1);
+        egresstest::Client fourth(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_COMPARE(fourth.status(), 200);
+
+        // A server that never ends its side doesn't keep a finished client's
+        // connection for ever.
+        QTcpServer mute;
+        QVERIFY(mute.listen(QHostAddress::LocalHost));
+        mute.pauseAccepting();  // the kernel connects them all the same
+        rig.servers["93.184.215.14"] = mute.serverPort();
+        b.socket.disconnectFromServer();
+        fourth.socket.disconnectFromServer();
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+        egresstest::Client leaver(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_COMPARE(leaver.status(), 200);
+        leaver.finishSending();
+        QTRY_VERIFY(leaver.ended());
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+    }
+
+    void egressSocketIsThisUsersAndCleanedUp() {
+        const AllowedHosts none;
+        QTemporaryDir dir(QStringLiteral("/tmp/egress-XXXXXX"));
+        const QString path = dir.filePath("made/p.sock");
+        QString error;
+        auto first = std::make_unique<cortlandd::EgressProxy>(none);
+        QVERIFY2(first->listen(path, &error), qPrintable(error));
+        struct stat info{};
+        QCOMPARE(::stat(QFile::encodeName(path).constData(), &info), 0);
+        QCOMPARE(int(info.st_mode & 07777), 0600);
+        QCOMPARE(::stat(QFile::encodeName(dir.filePath("made")).constData(), &info), 0);
+        QCOMPARE(int(info.st_mode & 07777), 0700);
+
+        // Another one takes the path over; the first one's end leaves it there.
+        cortlandd::EgressProxy second(none);
+        QVERIFY2(second.listen(path, &error), qPrintable(error));
+        first.reset();
+        egresstest::Client c(path, egresstest::connectRequest("example.com:443"));
+        QTRY_VERIFY(c.ended());
+        QCOMPARE(c.status(), 403);  // an empty list allows nothing
+        egresstest::Client open(path);
+        QTRY_VERIFY(second.connectionCount() > 0);
+        second.close();
+        QVERIFY(!QFileInfo::exists(path));
+        QCOMPARE(second.connectionCount(), 0);
+        QTRY_VERIFY(open.ended());
+
+        // Never in place of someone's file.
+        QFile file(dir.filePath("file"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(!second.listen(file.fileName(), &error));
+        QVERIFY(file.exists());
+        QVERIFY(!second.listen(dir.filePath(QString(120, 'x')), &error));
+        QVERIFY(!error.isEmpty());
+    }
+
+    // The whole way out of a real sandbox: a program inside, the helper, the
+    // proxy outside and a server on this machine.
+    void sandboxNetHelperIsTheOnlyWayOut() {
+        const QString helper = NestRig::helper(kSandboxNetHelper);
+        QVERIFY2(QFileInfo(helper).isExecutable(), "cortland-sandbox-net not built in build/tools (bin/build)");
+        QProcess usage;
+        usage.start(helper, {"/tmp/x.sock"});
+        QVERIFY(usage.waitForFinished(5000));
+        QCOMPARE(usage.exitCode(), 2);
+        REQUIRE_BWRAP();
+
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com"}));
+        rig.serve("example.com");
+        QTemporaryDir home, workspace;
+        Sandbox::Options opts;
+        opts.homeDir = home.path();
+        opts.workspaceRoot = workspace.path();
+        opts.allowNetwork = false;
+        // The socket's folder, which a cortlandd taking over can bind in again.
+        opts.extraReadOnly = {helper, QFileInfo(rig.path).path()};
+        auto run = [&](const QStringList& command, const QByteArray& typed = {}) {
+            auto p = std::make_unique<QProcess>();
+            p->start(Sandbox::bwrapPath(), Sandbox::buildArgs(command.first(), command.mid(1), opts));
+            p->write(typed);
+            p->closeWriteChannel();
+            [&] { QTRY_VERIFY_WITH_TIMEOUT(p->state() == QProcess::NotRunning, 20000); }();
+            return p;
+        };
+        const QByteArray script =
+            "port=" + QByteArray::number(kSandboxProxyPort) + "\n"
+            "ask() { exec 3<>/dev/tcp/127.0.0.1/$port || return; printf \"CONNECT $1 HTTP/1.1\\r\\n\\r\\n\" >&3; }\n"
+            // Ready at once, with no wait for the helper.
+            "ask example.com:443; read -r line <&3; echo \"listed: $line\"; read -r line <&3\n"
+            "echo ping >&3; read -r line <&3; echo \"echoed: $line\"; exec 3>&-\n"
+            "ask evil.test:443; echo \"unlisted: $(head -n1 <&3)\"; exec 3>&-\n"
+            "(exec 4<>/dev/tcp/127.0.0.1/" + QByteArray::number(rig.echo.serverPort()) +
+            ") 2>/dev/null && echo 'direct: open' || echo 'direct: closed'\n"
+            "read -r line; echo \"typed: $line\"; echo \"args: $0 $1\"\n"
+            // No child it doesn't know of, and none of the helper's files.
+            "read -r kids </proc/$$/task/$$/children; echo \"children: [$kids]\"\n"
+            "for f in /proc/$$/fd/*; do case $(readlink $f) in *socket:*|*pidfd*) echo \"left open: $f\";; esac; done\n"
+            "exit 7\n";
+        const auto p = run({helper, rig.path, "--", "/bin/bash", "-c", script, "zero", "o n e"}, "hi\n");
+        const QByteArray out = p->readAllStandardOutput().replace("\r", ""), err = p->readAllStandardError();
+        QVERIFY2(out.contains("listed: HTTP/1.1 200 Connection established\n"), out + err);
+        QVERIFY2(out.contains("echoed: ping\n"), out + err);
+        QVERIFY2(out.contains("unlisted: HTTP/1.1 403 Forbidden\n"), out + err);
+        QVERIFY2(out.contains("direct: closed\n"), out + err);
+        QVERIFY2(out.contains("typed: hi\n") && out.contains("args: zero o n e\n"), out + err);
+        QVERIFY2(out.contains("children: []\n") && !out.contains("left open"), out + err);
+        QCOMPARE(p->exitCode(), 7);
+        QTRY_COMPARE(rig.proxy->connectionCount(), 0);
+
+        // The background process ends with the program, not only with the
+        // sandbox, and a program that isn't there is reported as a shell would.
+        const QByteArray after =
+            "\"$0\" \"$1\" -- /bin/true; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1\n"
+            "(exec 3<>/dev/tcp/127.0.0.1/" + QByteArray::number(kSandboxProxyPort) +
+            ") 2>/dev/null || { echo ended; break; }; done\n"
+            "\"$0\" \"$1\" -- /no/such; echo \"missing: $?\"\n";
+        const auto q = run({"/bin/bash", "-c", after, helper, rig.path});
+        const QByteArray ended = q->readAllStandardOutput();
+        QVERIFY2(ended.contains("ended\n") && ended.contains("missing: 127\n"), ended + q->readAllStandardError());
+
+        // With no cortlandd behind the socket, an answer all the same.
+        rig.proxy->close();
+        const auto gone = run({helper, rig.path, "--", "/bin/bash", "-c", script, "zero"});
+        const QByteArray without = gone->readAllStandardOutput();
+        QVERIFY2(without.contains("listed: HTTP/1.1 502"), without + gone->readAllStandardError());
+    }
+
+    static QJsonObject refusedHost(const char* host, int port, int count, const char* line) {
+        return {{QStringLiteral("host"), QString::fromLatin1(host)}, {QStringLiteral("port"), port}, {QStringLiteral("count"), count},
+                {QStringLiteral("config_line"), QString::fromLatin1(line)}, {QStringLiteral("config_table"), QStringLiteral("[sandbox]")}};
+    }
+
+    void limitedPaneReachesOnlyItsHosts() {
+        QVERIFY2(QFileInfo(NestRig::helper(kSandboxNetHelper)).isExecutable(), "cortland-sandbox-net not built in build/tools (bin/build)");
+        REQUIRE_BWRAP();
+        ListedRig l;
+        wire(l.rig);
+        QVERIFY(l.echo.serverPort());
+        QVERIFY(l.rig.listen());
+        l.rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        const QByteArray limited =
+            "good.test:443 HTTP/1.1 200 Connection established ping\n"
+            "evil.test:443 HTTP/1.1 403 Forbidden \n"
+            "good.test:22 HTTP/1.1 403 Forbidden \n"
+            "direct 127.0.0.1 closed\n"
+            "direct 93.184.215.14 closed\n"
+            "hosts [good.test]\n"
+            "sockets 0\n"
+            "run folder there\n";
+        // sandbox_network true doesn't lift the list.
+        QVERIFY(l.rig.spawn({{QStringLiteral("sandbox"), true}, {QStringLiteral("sandbox_network"), true},
+                             {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/bash"), QStringLiteral("--norc"),
+                                                                    QStringLiteral("--noprofile"), QStringLiteral("-i")}}}));
+        makeTaskWorker(l.rig, QStringLiteral("qlims"));  // its checks are cortlandd's
+        const QStringList folders = l.proxyFolders();
+        QCOMPARE(folders.size(), 1);
+        std::unique_ptr<TestDaemon> old;
+        {
+            DaemonPty pane;
+            QByteArray shown;
+            connect(&pane, &PtyBackend::output, this, [&](const QByteArray& d) { shown += d; });
+            QVERIFY(pane.attach(l.rig.session, 80, 24, 0, 0));
+            QCOMPARE(l.fromPane(pane), limited);
+
+            // The shell has its terminal, and what runs in it is seen.
+            const pid_t root = pane.pid();
+            QTRY_VERIFY_WITH_TIMEOUT(!ptyutil::isProcessBusy(root, -1, false), 5000);
+            pane.write("sleep 60\n");
+            QTRY_VERIFY_WITH_TIMEOUT(ptyutil::isProcessBusy(root, -1, false), 5000);
+            pane.write("\x1a");
+            QTRY_VERIFY2_WITH_TIMEOUT(shown.contains("Stopped"), shown.constData(), 5000);
+            pane.write("kill %1; wait\n");
+            QTRY_VERIFY_WITH_TIMEOUT(!ptyutil::isProcessBusy(root, -1, false), 5000);
+
+            const QJsonObject info = l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")},
+                                                {QStringLiteral("pane_id"), l.rig.pane}})
+                                         .value(QStringLiteral("result")).toObject();
+            QCOMPARE(info.value(QStringLiteral("network")).toBool(), true);
+            QCOMPARE(info.value(QStringLiteral("allow_hosts")).toArray(), QJsonArray{QStringLiteral("good.test")});
+            QCOMPARE(info.value(QStringLiteral("network_mode")).toString(), QStringLiteral("listed"));
+            // What it was refused, the latest first, and how to allow each.
+            QCOMPARE(info.value(QStringLiteral("refused_hosts")).toArray(),
+                     (QJsonArray{refusedHost("good.test", 22, 1, "allow_hosts = [\"good.test\", \"good.test:22\"]"),
+                                 refusedHost("evil.test", 443, 1, "allow_hosts = [\"good.test\", \"evil.test\"]")}));
+        }
+        QCOMPARE(l.fromCheck(), limited);
+        QCOMPARE(l.proxyFolders(), folders);  // the check's own is gone
+        // One that fails says what its proxy refused; that isn't the pane's.
+        const QByteArray checks = l.rig.read(QStringLiteral("repo/.cortland/verify.toml"));
+        l.rig.write(QStringLiteral("repo/.cortland/verify.toml"), QByteArray(checks).replace("check.txt\"", "check.txt; exit 1\""));
+        const QJsonObject failing = l.rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                               {QStringLiteral("pane_id"), l.rig.pane}, {QStringLiteral("wait"), true}});
+        QVERIFY2(QJsonDocument(failing).toJson().contains("its sandbox refused good.test:22, evil.test (allow_hosts"),
+                 QJsonDocument(failing).toJson());
+        l.probed(QStringLiteral("check.txt"));
+        l.rig.write(QStringLiteral("repo/.cortland/verify.toml"), checks);
+
+        // The file now allows more, and another cortlandd takes over: a pane
+        // already running keeps what it had, and so do its checks.
+        l.config("allow_hosts = [\"good.test\", \"evil.test\"]\nextra_ro = [\"" + qgetenv("XDG_RUNTIME_DIR") + "\"]\n");
+        auto next = std::make_unique<TestDaemon>(l.rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                 cortlandd::kMaxRetainedExitedSessions, l.rig.ctrl,
+                                                 l.rig.dir.filePath(QStringLiteral("config.toml")));
+        next->setBuildIdForTest(QStringLiteral("new-build"));
+        bool ok = false;
+        QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+        old = std::exchange(l.rig.daemon, std::move(next));  // its thread is the sandbox's parent
+        QVERIFY(ok);
+        QCOMPARE(l.proxyFolders(), folders);
+        {
+            DaemonPty pane;
+            QVERIFY(pane.attach(l.rig.session, 80, 24, 0, 0));
+            QCOMPARE(l.fromPane(pane), limited);
+            QCOMPARE(l.fromCheck(), limited);
+            // Counted on from the last cortlandd's; the checks' own aren't the
+            // pane's. config.toml has one of them by now.
+            const QJsonArray counted = l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")},
+                                                  {QStringLiteral("pane_id"), l.rig.pane}})
+                                           .value(QStringLiteral("result")).toObject().value(QStringLiteral("refused_hosts")).toArray();
+            QCOMPARE(counted.size(), 2);
+            QCOMPARE(counted[0].toObject(), refusedHost("good.test", 22, 2, "allow_hosts = [\"good.test\", \"evil.test\", \"good.test:22\"]"));
+            QCOMPARE(counted[1].toObject().value(QStringLiteral("count")).toInt(), 2);
+            QVERIFY(counted[1].toObject().value(QStringLiteral("note")).toString().contains(QStringLiteral("allows it now")));
+            QVERIFY(!counted[1].toObject().contains(QStringLiteral("config_line")));
+
+            // With the helper gone there's nothing, not everything.
+            pane.write("for p in /proc/[0-9]*; do case $(cat $p/comm) in cortland-sandbo*) kill -9 ${p#/proc/};; esac; done\n");
+            const QByteArray offline = l.fromPane(pane);
+            QVERIFY2(offline.startsWith("good.test:443 no proxy\nevil.test:443 no proxy\n"), offline.constData());
+            QVERIFY2(offline.contains("direct 127.0.0.1 closed\ndirect 93.184.215.14 closed\n"), offline.constData());
+            // A check has a helper of its own.
+            QCOMPARE(l.fromCheck(), limited);
+            // Nor does it run without one.
+            Sandbox::setNetHelperFolder([&] { return l.rig.repo; });
+            const QByteArray refused = QJsonDocument(l.rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                                                {QStringLiteral("pane_id"), l.rig.pane},
+                                                                {QStringLiteral("wait"), true}})).toJson();
+            QVERIFY2(refused.contains("cortland-sandbox-net isn't installed"), refused.constData());
+            QVERIFY(!QFileInfo::exists(l.rig.repo + QStringLiteral("/check.txt")));
+            pane.write("exit\n");
+            QTRY_VERIFY_WITH_TIMEOUT(l.proxyFolders().isEmpty(), 10000);
+        }
+        DaemonPty::killAllSessions(l.rig.sock);
+    }
+
+    // Never with an open network instead: without the proxy or the helper the
+    // pane doesn't start, and says why. allow_network = false still wins.
+    void limitedPaneNeedsItsProxy() {
+        REQUIRE_BWRAP();
+        ListedRig l;
+        wire(l.rig);
+        QVERIFY(l.rig.listen());
+        const auto split = [&] {
+            return l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_split")}, {QStringLiteral("pane_id"), l.rig.leadPane},
+                              {QStringLiteral("direction"), QStringLiteral("right")}, {QStringLiteral("headless"), true},
+                              {QStringLiteral("cwd"), l.rig.repo}, {QStringLiteral("sandbox"), true},
+                              {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("-c"),
+                                                                     QStringLiteral("touch started; exec sleep 60")}}});
+        };
+        DaemonPty lead;
+        lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), l.rig.leadPane}, {QStringLiteral("cwd"), l.rig.repo}});
+        QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, l.rig.repo, {}, 80, 24, 0, 0));
+
+        // Something else where the sockets' folder goes.
+        QDir(l.rig.dir.filePath(QStringLiteral("run/cortland-net"))).removeRecursively();
+        l.rig.write(QStringLiteral("run/cortland-net"), "");
+        QJsonObject r = split();
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(r.value(QStringLiteral("error")).toString().contains(QStringLiteral("the proxy for its allow_hosts couldn't start")),
+                 qPrintable(r.value(QStringLiteral("error")).toString()));
+        l.rig.remove(QStringLiteral("run/cortland-net"));
+
+        // The same from a window, which prepares the pane itself.
+        DaemonPty shown;
+        shown.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), QStringLiteral("limited")}, {QStringLiteral("sandbox"), true},
+                                           {QStringLiteral("sandboxHosts"), QJsonArray{QStringLiteral("good.test")}},
+                                           {QStringLiteral("sandboxProxySocket"), l.rig.dir.filePath(QStringLiteral("config.toml/x/p.sock"))}});
+        QVERIFY(!shown.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("touch started")}, l.rig.repo, {}, 80, 24, 0, 0));
+        QVERIFY2(shown.lastError().contains(QStringLiteral("allow_hosts")), qPrintable(shown.lastError()));
+
+        Sandbox::setNetHelperFolder([&] { return l.rig.repo; });
+        r = split();
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(r.value(QStringLiteral("error")).toString().contains(QStringLiteral("cortland-sandbox-net")),
+                 qPrintable(r.value(QStringLiteral("error")).toString()));
+        QTest::qWait(300);
+        QVERIFY(!QFileInfo::exists(l.rig.repo + QStringLiteral("/started")));
+
+        // Offline needs neither.
+        l.config("allow_network = false\nallow_hosts = [\"good.test\"]\n");
+        // Once cortlandd has seen the change.
+        QTRY_VERIFY_WITH_TIMEOUT((r = split()).value(QStringLiteral("ok")).toBool(), 10000);
+        l.rig.pane = r.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject()
+                         .value(QStringLiteral("pane_id")).toString();
+        const QJsonObject info = l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")},
+                                            {QStringLiteral("pane_id"), l.rig.pane}}).value(QStringLiteral("result")).toObject();
+        QCOMPARE(info.value(QStringLiteral("network")).toBool(true), false);
+        QVERIFY(!info.contains(QStringLiteral("allow_hosts")));
+        QVERIFY(l.proxyFolders().isEmpty());
+        DaemonPty::killAllSessions(l.rig.sock);
+    }
+
+    // A program limited to some hosts can't reach more through another pane: not
+    // by driving one that can, nor by opening one.
+    void limitedPaneCantUseAWiderOne() {
+        REQUIRE_BWRAP();
+        const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        if (python.isEmpty()) QSKIP("python3 isn't installed");
+        ListedRig l;
+        wire(l.rig);
+        l.config("allow_hosts = [\"good.test\", \"evil.test\"]\n");
+        QVERIFY(l.rig.listen());
+        QVERIFY(l.rig.spawn({{QStringLiteral("sandbox"), true}}));
+        const QString wider = l.rig.pane;
+        l.rig.write(QStringLiteral("send.py"),
+                    "import socket, sys\n"
+                    "for i, line in enumerate(open(sys.argv[2], 'rb')):\n"
+                    "    s = socket.socket(socket.AF_UNIX)\n"
+                    "    s.connect(sys.argv[1])\n"
+                    "    s.sendall(line)\n"
+                    "    reply = b''\n"
+                    "    while not reply.endswith(b'\\n'):\n"
+                    "        chunk = s.recv(65536)\n"
+                    "        if not chunk: break\n"
+                    "        reply += chunk\n"
+                    "    open(sys.argv[3], 'ab').write(reply)\n"
+                    "open(sys.argv[3] + '.done', 'wb')\n");
+        const QString caller = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto line = [](const QJsonObject& r) { return QJsonDocument(r).toJson(QJsonDocument::Compact) + '\n'; };
+        l.rig.write(QStringLiteral("asks.json"),
+                    line({{QStringLiteral("action"), QStringLiteral("pane_run")}, {QStringLiteral("pane_id"), wider},
+                          {QStringLiteral("text"), QStringLiteral("echo hi")}}) +
+                        line({{QStringLiteral("action"), QStringLiteral("pane_split")}, {QStringLiteral("pane_id"), caller},
+                              {QStringLiteral("direction"), QStringLiteral("right")}, {QStringLiteral("headless"), true},
+                              {QStringLiteral("sandbox_network"), true}, {QStringLiteral("cwd"), l.rig.repo},
+                              {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sleep"), QStringLiteral("60")}}}));
+        DaemonPty pane;
+        const QString d = l.rig.dir.path();
+        pane.setSpawnMetadata(QJsonObject{
+            {QStringLiteral("paneId"), caller}, {QStringLiteral("cwd"), l.rig.repo}, {QStringLiteral("sandbox"), true},
+            {QStringLiteral("sandboxRoot"), QFileInfo(l.rig.repo).canonicalFilePath()},
+            {QStringLiteral("sandboxHosts"), QJsonArray{QStringLiteral("good.test")}},
+            {QStringLiteral("sandboxProxySocket"), Sandbox::proxySocketPath(caller)}});
+        QVERIFY2(pane.start(QStringLiteral("/bin/sh"),
+                            {QStringLiteral("-c"), QStringLiteral("'%1' %2/send.py %3 %2/asks.json %2/replies; exec sleep 60")
+                                                       .arg(python, d, l.rig.ctrl)},
+                            l.rig.repo, {}, 80, 24, 0, 0),
+                 qPrintable(pane.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(d + QStringLiteral("/replies.done")), 20000);
+        const QList<QByteArray> replies = l.rig.read(QStringLiteral("replies")).split('\n');
+        QVERIFY2(replies.at(0).contains("Not allowed from a sandboxed pane"), replies.at(0).constData());
+        const QString made = QJsonDocument::fromJson(replies.at(1)).object().value(QStringLiteral("result")).toObject()
+                                 .value(QStringLiteral("pane")).toObject().value(QStringLiteral("pane_id")).toString();
+        QVERIFY2(!made.isEmpty(), replies.at(1).constData());
+        const auto hostsOf = [&](const QString& id) {
+            return l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")}, {QStringLiteral("pane_id"), id}})
+                .value(QStringLiteral("result")).toObject().value(QStringLiteral("allow_hosts")).toArray();
+        };
+        QCOMPARE(hostsOf(made), QJsonArray{QStringLiteral("good.test")});
+        QCOMPARE(hostsOf(wider).size(), 2);
+        DaemonPty::killAllSessions(l.rig.sock);
     }
 };
 

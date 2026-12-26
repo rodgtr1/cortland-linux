@@ -508,6 +508,60 @@ itself. Older windows ignore the new `StateEvent`s.
 | `WindowUpdate` | `risk_ignores_changed` | The window changed the list itself: read it again |
 | `WindowUpdate` | `risk_recheck` | `sessionId`: look again, where `cortlandd` scanned it |
 
+## Allowed Hosts for Sandboxed Panes
+
+With `[sandbox] allow_hosts`, a sandboxed pane reaches only the hosts listed
+there (README, "Only the hosts you list").
+
+```
+program ── 127.0.0.1:19128 ── cortland-sandbox-net ── Unix socket ── EgressProxy ── host
+└───────────── the sandbox (--unshare-net) ─────────────┘            └─ cortlandd ─┘
+```
+
+- The sandbox has no network but its own loopback, so a program that ignores
+  the proxy variables reaches nothing.
+- `cortland-sandbox-net <socket> -- <program> [args…]`
+  (`tools/cortland-sandbox-net.cpp`) listens inside, starts a background process
+  that passes each connection to the socket, and becomes the program. It decides
+  nothing. It is installed beside `cortlandd` everywhere: `/usr/bin`,
+  `runtime/<build id>/` and a remote host's `remote/<version>/`.
+- `EgressProxy` (`tools/daemon/egressproxy.h`) takes only `CONNECT host:port`.
+  It checks the list before it looks the name up, refuses every address that
+  isn't public, and connects to the address it checked. What passes through
+  isn't decrypted, so it can't tell whether the server behind an allowed name is
+  the one the program then asks for (domain fronting).
+- Answers: `403` is a refusal; `502` and `504` mean the host was allowed but
+  couldn't be found or reached.
+- `AllowedHosts` (`src/allowedhosts.h`) is the list: `example.com`,
+  `example.com:8443`, `*.example.com` (every name below it, not itself). The port
+  is 443 unless given. A bad entry is dropped, so it allows nothing.
+- Mount the socket's folder, not the socket: a `cortlandd` that takes over binds
+  a new one at the same path. Connections open during a takeover end.
+- `cortlandd` runs one proxy (`SandboxProxy`, `src/sandboxproxy.h`) for each
+  such pane, wherever it was prepared, on `p.sock` in a new folder under
+  `$XDG_RUNTIME_DIR/cortland-net` (else `/tmp/cortland-net-<uid>`). That folder
+  is mounted at `/.cortland-net/proxy`; the one above it is hidden in every
+  sandbox, as another pane's proxy may allow more. The folder goes when the
+  session ends, not on a takeover.
+- The session's metadata has the list and the path (`sandboxHosts`,
+  `sandboxProxySocket`), so the next `cortlandd` opens the same proxy. It never
+  reads the list from `config.toml` again for a running pane. If it can't open
+  it, the pane is offline.
+- A pane whose proxy or helper is missing isn't started. A window doesn't fall
+  back to running it without `cortlandd`. An older `cortlandd` starts no proxy,
+  so the folder isn't there and `bwrap` fails.
+- A check run in the pane's sandbox, here or in a window, opens a proxy of its
+  own for as long as it runs, with the pane's list. It takes the list from the
+  sandbox's arguments (`CORTLAND_SANDBOX_HOSTS`, `Sandbox::listedHosts`). When
+  the check fails, its output ends with the hosts that proxy refused.
+- `cortlandd` keeps what a pane's proxy refused (`RefusedHosts`): host, port and
+  count, the latest 50. What was sent in place of a host is dropped unless it is
+  a host name or an address. It outlives a takeover (`refusedHosts` in the
+  session's `agentState`) and goes with the session. Windows get it in the
+  snapshot, on attach, and as a `StateEvent` of kind `refused_hosts`
+  (`sessionId`, `paneId`, and the fields of `pane_sandbox_info`), at most every
+  300 ms.
+
 ## Window Sync on Attach & Detach
 
 1. **Startup:** The GUI probes `cortlandd` (auto-starting it with
@@ -1636,23 +1690,24 @@ shell rc files on the remote host).
 
 ### 1. Remote Package (`bin/package-cortlandd` & `Dockerfile.cortlandd-builder`)
 
-- `bin/package-cortlandd` builds all four pure-Qt-Core helpers alongside
-  `cortlandd` using the same cached static ICU-free Qt 6 builder image
+- `bin/package-cortlandd` builds the helpers alongside `cortlandd` using the
+  same cached static ICU-free Qt 6 builder image
   (`packaging/Dockerfile.cortlandd-builder`):
   - `cortland-agent-status`
   - `cortland-ctl`
   - `cortland-telemetry`
-- All four stripped binaries are packaged together in
+  - `cortland-sandbox-net` (no Qt at all)
+- All the stripped binaries are packaged together in
   `cortlandd-<version>-linux-<arch>.tar.gz` and unpack into
   `~/.local/share/cortland/remote/<version>/` (symlinked at `current/`).
 - `bin/package-cortlandd` records the combined `unpackedBytes` and maximum
-  `GLIBC_*` symbol version across all four binaries in `manifest.json` (which
+  `GLIBC_*` symbol version across all the binaries in `manifest.json` (which
   already feeds the Step 3c consent dialog's size text).
-- `RemoteInstaller::installOrUpdate` sets mode `0755` on any of the four helper
+- `RemoteInstaller::installOrUpdate` sets mode `0755` on any of the helper
   binaries present in the extracted directory (keeping only `cortlandd`
   mandatory for backward compatibility with minimal tarballs). Atomic directory
   swap and one-step uninstall (`rm -rf ~/.local/share/cortland/remote`) cover
-  all four binaries automatically.
+  all the binaries automatically.
 
 ### 2. Shared Hook Table & Per-Launch Hook Injection (No Host Config Edits)
 

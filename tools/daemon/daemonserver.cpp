@@ -11,6 +11,9 @@
 #include "proofdir.h"
 #include "ptyprocess.h"
 #include "riskalarm.h"
+#include "agysandbox.h"
+#include "codexsandbox.h"
+#include "sandboxsessions.h"
 #include "turncoordinator.h"
 #include "verify.h"
 
@@ -419,6 +422,44 @@ bool DaemonSession::sandboxAllowNetwork() const {
     return meta.value(QStringLiteral("sandboxAllowNetwork")).toBool(true);
 }
 
+std::optional<QStringList> DaemonSession::sandboxHosts() const {
+    if (!isSandboxed() || !sandboxAllowNetwork() || !meta.contains(QStringLiteral("sandboxHosts"))) return std::nullopt;
+    return meta.value(QStringLiteral("sandboxHosts")).toVariant().toStringList();
+}
+
+bool DaemonSession::openProxy(QString* error) {
+    const auto hosts = sandboxHosts();
+    if (!hosts) return true;
+    QString why;
+    const QString path = meta.value(QStringLiteral("sandboxProxySocket")).toString();
+    if (path.isEmpty()) why = QStringLiteral("it has no socket path");
+    else proxy = SandboxProxy::open(path, *hosts, &why);
+    if (proxy) {
+        proxy->watch(
+            [this](const QString& host, quint16 port) {
+                if (!refusedHosts.add(host, port)) return;
+                networkTurn.refused(refusedHosts.hosts().first().entry());
+                if (onHostRefused) onHostRefused();
+            },
+            [this] { networkTurn.received(); });
+        return true;
+    }
+    if (error) *error = QStringLiteral("the proxy for its allow_hosts couldn't start: %1").arg(why);
+    return false;
+}
+
+void DaemonSession::agentToken(const QString& token) {
+    if (!agent) return;
+    AgentStateDetector::State s;
+    if (AgentStateDetector::stateForToken(token, s) && s == AgentStateDetector::Working) networkTurn.agentBusy();
+    agent->handleToken(token);
+}
+
+void DaemonSession::closeProxy() {
+    if (proxy) proxy->removeFolderToo();
+    proxy.reset();
+}
+
 QString DaemonSession::sandboxRoot() const { return meta.value(QStringLiteral("sandboxRoot")).toString(); }
 
 QString DaemonSession::proofDir() const { return meta.value(QStringLiteral("proofDir")).toString(); }
@@ -447,6 +488,7 @@ QJsonObject DaemonSession::agentStateJson() const {
     if (!logPath.isEmpty()) obj[QStringLiteral("logPath")] = logPath;
     if (!proofAgent.isEmpty()) obj[QStringLiteral("proofAgent")] = proofAgent;
     if (!telemetry.isEmpty()) obj[QStringLiteral("telemetry")] = QJsonObject::fromVariantMap(telemetry);
+    if (!refusedHosts.isEmpty()) obj[QStringLiteral("refusedHosts")] = refusedHosts.toJson();
     return obj;
 }
 
@@ -471,6 +513,10 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
     proofAgent = obj.value(QStringLiteral("proofAgent")).toString();
     if (obj.value(QStringLiteral("telemetry")).isObject())
         telemetry = obj.value(QStringLiteral("telemetry")).toObject().toVariantMap();
+    refusedHosts = RefusedHosts::fromJson(obj.value(QStringLiteral("refusedHosts")).toObject());
+    // What this turn has seen so far isn't known: only a network error on its
+    // screen can say a refusal stopped it.
+    networkTurn.restart(true);
 }
 
 // --- DaemonServer ------------------------------------------------------------
@@ -510,6 +556,40 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
         tidyProofDirs();
     });
     m_proofDirTimer.start();
+    // Of the panes that ended while no cortlandd ran, and the login's copies.
+    m_codexLogin = new CodexLogin(panelaunch::sandboxAgentsBase(), QDir::homePath(),
+        [this] {
+            return std::any_of(m_sessions.cbegin(), m_sessions.cend(), [](const DaemonSession* s) {
+                return s->isSandboxed() && !s->exited && codexsandbox::used(panelaunch::sandboxAgentsBase(), s->sandboxRoot());
+            });
+        },
+        [this] {
+            if (m_windowEnv.isEmpty()) return QProcessEnvironment::systemEnvironment();
+            QProcessEnvironment env;
+            for (const QString& e : std::as_const(m_windowEnv))
+                env.insert(e.section(QLatin1Char('='), 0, 0), e.section(QLatin1Char('='), 1));
+            return env;
+        }, this);
+    connect(m_codexLogin, &CodexLogin::log, this, [](const QString& m) { logMessage(QStringLiteral("cortlandd"), m); });
+    // agy's: at once, for what a crash left; then the login when its folder
+    // changes, and both every minute.
+    const auto refreshAgy = [this] {
+        const QString base = panelaunch::sandboxAgentsBase(), home = QDir::homePath();
+        agysandbox::syncLogins(base, home);
+        agysandbox::refresh(base, home);
+        const QString folder = QFileInfo(home + QStringLiteral("/.gemini/antigravity-cli")).canonicalFilePath();
+        if (!folder.isEmpty() && !m_agyWatcher.directories().contains(folder)) m_agyWatcher.addPath(folder);
+    };
+    connect(&m_agyTimer, &QTimer::timeout, this, refreshAgy);
+    m_agyTimer.start(60 * 1000);
+    m_agySettle.setSingleShot(true);
+    m_agySettle.setInterval(200);
+    connect(&m_agySettle, &QTimer::timeout, this,
+            [] { agysandbox::syncLogins(panelaunch::sandboxAgentsBase(), QDir::homePath()); });
+    connect(&m_agyWatcher, &QFileSystemWatcher::directoryChanged, this, [this] {
+        if (!m_agySettle.isActive()) m_agySettle.start();
+    });
+    QTimer::singleShot(0, this, refreshAgy);
     m_fsPool.setMaxThreadCount(4);
     initStateSubsystem();
 }
@@ -880,6 +960,11 @@ bool DaemonServer::takeoverAndListen() {
             }
             st.masterFd = -1;
             st.pidfd = -1;
+            // On the same socket, in the folder its sandbox has mounted. Without
+            // it the pane has no network: never more.
+            if (QString why; !session->exited && !session->openProxy(&why))
+                logMessage(QStringLiteral("cortlandd"),
+                           QStringLiteral("pane %1 is offline: %2").arg(session->paneId(), why));
         } else {
             if (st.masterFd >= 0) {
                 ::close(st.masterFd);
@@ -1181,11 +1266,17 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
         if (!req.argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(req.argv);
         const bool isSandboxed = req.sandboxed.value_or(false);
         meta[QStringLiteral("sandbox")] = isSandboxed;
+        meta.remove(QStringLiteral("sandboxHosts"));
+        meta.remove(QStringLiteral("sandboxProxySocket"));
         if (isSandboxed) {
             meta[QStringLiteral("sandboxRoot")] = launch.sandboxRoot;
             meta[QStringLiteral("sandboxGitCommonDir")] = launch.sandboxGitCommonDir;
             meta[QStringLiteral("sandboxAllowNetwork")] = launch.sandboxAllowNetwork;
             meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
+            if (launch.sandboxHosts) {
+                meta[QStringLiteral("sandboxHosts")] = QJsonArray::fromStringList(*launch.sandboxHosts);
+                meta[QStringLiteral("sandboxProxySocket")] = launch.sandboxProxySocket;
+            }
         }
     }
 
@@ -1209,7 +1300,13 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
         onSessionExited(sessionId, exitCode);
     });
 
+    if (QString why; !session->openProxy(&why)) {
+        delete session;
+        client->sendJson(FrameType::Spawned, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
+        return;
+    }
     if (!session->pty->start(program, args, cwd, env, cols, rows, pixelWidth, pixelHeight)) {
+        session->closeProxy();
         delete session;
         client->sendJson(FrameType::Spawned, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("failed to start PTY")}});
         return;
@@ -1403,6 +1500,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     }
 
     QJsonObject agentState = session->agentStateJson();
+    addRefusedHosts(session, agentState);
     if (const QJsonObject turn = turnUnderWay(session); !turn.isEmpty()) agentState[QStringLiteral("turn")] = turn;
     client->sendJson(FrameType::Attached, {
         {QStringLiteral("ok"), true},
@@ -1752,7 +1850,7 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     s->totalOutputBytes += quint64(data.size());
     s->lastOutputMs = QDateTime::currentMSecsSinceEpoch();
     for (const StreamScanner::Event& ev : s->scanner.feed(data)) {
-        if (ev.kind == StreamScanner::Event::AgentToken && s->agent) s->agent->handleToken(ev.value);
+        if (ev.kind == StreamScanner::Event::AgentToken) s->agentToken(ev.value);
     }
     // No pane reads this session's output, so nothing else would see a worker
     // waiting at the folder-trust prompt before its hooks start.
@@ -1771,6 +1869,8 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s) return;
     if (s->agent) s->agent->processExited(s->isWorker());
+    if (s->isSandboxed()) publishConversations(s, true);
+    s->closeProxy();
     dropChecks(s, true);
     onWorkerSessionExited(s, exitCode);
     resolveOutputWaitersOnClose(sessionId);
@@ -1824,6 +1924,24 @@ void DaemonServer::tidyProofDirs() {
     for (const DaemonSession* s : std::as_const(m_sessions)) proofdir::keep(s->proofDir());
     proofdir::pruneOld();
     tidyProofFiles();
+    QStringList live;
+    for (const DaemonSession* s : std::as_const(m_sessions)) live << s->paneId();
+    sandboxsessions::tidy(panelaunch::sandboxSessionsBase(), live);
+    QStringList roots;
+    for (const DaemonSession* s : std::as_const(m_sessions))
+        if (s->isSandboxed() && !s->exited) roots << s->sandboxRoot();
+    codexsandbox::tidy(panelaunch::sandboxAgentsBase(), roots);
+}
+
+void DaemonServer::publishConversations(const DaemonSession* s, bool closing) {
+    sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), closing);
+    codexsandbox::publish(panelaunch::sandboxAgentsBase(), s->sandboxRoot(), closing);
+    if (closing) showAgyConversations(s->sandboxRoot(), s->paneId());
+}
+
+void DaemonServer::showAgyConversations(const QString& root, const QString& paneId, int tries) {
+    if (agysandbox::ended(panelaunch::sandboxAgentsBase(), root, paneId) || tries <= 1) return;
+    QTimer::singleShot(500, this, [this, root, paneId, tries] { showAgyConversations(root, paneId, tries - 1); });
 }
 
 void DaemonServer::tidyProofFiles() {
@@ -1902,6 +2020,8 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     }
     s->attachments.clear();
     if (terminateProcess && s->pty) s->pty->terminate();
+    s->closeProxy();
+    if (terminateProcess && s->isSandboxed()) publishConversations(s, true);
     // Its pty's exit signal goes with it: a worker that hadn't exited sends
     // no exit event, so a queue item it worked on is told here (before its
     // task's pane mapping is forgotten).

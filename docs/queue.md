@@ -1521,6 +1521,19 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     <what>"; Allow for this item (`queue allow <id> <path>`: the path is
     mounted read-write on a fresh run) or re-run it unsandboxed (`queue retry
     <id> --unsandboxed`). Workers are told to ask "sandbox denied: …" too.
+    With `[sandbox] allow_hosts`, a worker stopped by a host its sandbox
+    refused is blocked with "sandbox denied: <host>" as well, before any of the
+    other checks: its agent shows the refusal as a network or API error. The
+    runner goes by what the pane's proxy refused during the turn
+    (`queue::NetworkTurn`). A refusal the agent carried on after, with two more
+    hook reports of work, doesn't count. Of the rest, the host asked for most
+    does if no listed host sent anything all turn, or if the screen names it or
+    shows a network error. The item stays blocked when the worker then exits
+    with an error. The drawer lists the refused hosts with the `allow_hosts`
+    line for each: add it to `config.toml`, then Run again (`queue retry`), as a
+    running worker keeps its list. There is no per-item setting for hosts, and
+    `queue allow` takes paths only. When none of this settles on a host, the
+    turn is judged as any other, and the drawer still lists what was refused.
     An API error (no network, a 5xx) blocks the item at once with "API error
     in pane N: <the error>" (blocked kind `api_error`, "Blocked · API
     error"), with a note in the task log; the runner stays on. Answer it to
@@ -2125,7 +2138,7 @@ cortland-ctl queue send-back <id> "<feedback>"                  (not from agent 
 cortland-ctl queue decide <id>             # stop the agent reviewing it: it's yours (not from agent panes)
 cortland-ctl queue resume <id>             # review|blocked → running: its gone worker, in its conversation (not from agent panes)
 cortland-ctl queue retry <id> [--unsandboxed]  # review|blocked|stale → ready
-cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again
+cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again (a host: allow_hosts in config.toml, then retry)
 cortland-ctl queue drop <id|stack> [--remove-worktree]
 cortland-ctl queue start | stop | status
 cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
@@ -2410,7 +2423,9 @@ priority, and may wait until daytime use has proved the queue.
   sandbox denial must never fail silently: the item goes to `blocked` with
   "sandbox denied: <what>", and you either allow it for that item or re-run
   it unsandboxed. An item can set `sandbox: false`. Revisit the default
-  after some real use.
+  after some real use. Workers and reviewers follow `[sandbox] allow_hosts`
+  like any other sandboxed pane. A reviewer stopped by a refused host gets no
+  reminder and no replacement: the item is yours, with the host in the note.
 - **Base branch drift:** review shows "behind main by N". Nothing is ever
   rebased automatically.
 - **Stacks:** a fresh worker per phase, with the handoff note.

@@ -381,7 +381,9 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 4
                         Repeater {
-                            model: rowItem.row.sandboxed ? [qsTr("Sandboxed")] : []
+                            model: !rowItem.row.sandboxed ? []
+                                   : [rowItem.row.network === "offline" ? qsTr("Sandboxed · offline")
+                                      : rowItem.row.network === "listed" ? qsTr("Sandboxed · hosts") : qsTr("Sandboxed · open")]
                             delegate: Rectangle {
                                 required property string modelData
                                 width: pillLabel.implicitWidth + 10

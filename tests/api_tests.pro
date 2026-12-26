@@ -9,17 +9,22 @@ TEMPLATE = app
 INCLUDEPATH += ../tools/api ../src
 
 HEADERS += \
+    ../src/allowedhosts.h \
+    bwraptest.h \
     ../tools/api/http.h \
     ../tools/api/checks.h \
     ../tools/api/apiserver.h \
     ../src/config.h \
     ../src/pathutil.h \
-    ../src/sandbox.h
+    ../src/sandbox.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/privatefiles.h
 
 SOURCES += \
+    ../src/allowedhosts.cpp \
     api_tests.cpp \
     ../tools/api/http.cpp \
     ../tools/api/checks.cpp \
     ../tools/api/apiserver.cpp \
     ../src/config.cpp \
-    ../src/sandbox.cpp
+    ../src/sandbox.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/privatefiles.cpp

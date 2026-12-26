@@ -7,7 +7,6 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QProcess>
-#include <QProcessEnvironment>
 #include <QCoreApplication>
 #include <QStandardPaths>
 #include <QMetaMethod>
@@ -47,7 +46,6 @@
 #include <QUrl>
 #include <bit>
 #include <cmath>
-#include <sys/stat.h>
 #include <unistd.h>
 
 
@@ -393,106 +391,28 @@ void TerminalView::setSandboxAllowNetwork(bool on) {
 
 QVariantMap TerminalView::sandboxScope() const {
     if (!m_sandboxed || !m_started) return {};
-    return {{QStringLiteral("root"), m_sandboxRoot},
+    QVariantMap out{{QStringLiteral("root"), m_sandboxRoot},
             {QStringLiteral("gitCommonDir"), m_sandboxGitCommonDir},
             // For this session attached again; a pane started with this scope
             // works out its own.
             {QStringLiteral("gitConfigProtected"), m_sandboxGitConfigProtected}};
+    // Likewise.
+    if (m_sandboxHosts) out[QStringLiteral("hosts")] = *m_sandboxHosts;
+    return out;
+}
+
+void TerminalView::setSandboxConfine(const QVariantMap& confine) {
+    if (m_started) return;
+    m_sandboxConfine = confine;
+    // A running session's, until this has attached to it.
+    m_sandboxHosts.reset();
+    if (confine.contains(QStringLiteral("hosts"))) m_sandboxHosts = confine.value(QStringLiteral("hosts")).toStringList();
+    emit sandboxedChanged();
 }
 
 QString TerminalView::gitDirectory() const {
     if (!m_sandboxed) return workingDirectory();
     return m_sandboxGitConfigProtected ? m_sandboxRoot : QString();
-}
-
-bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList& env, QString& dir) {
-    if (!m_sandboxed) return true;
-    if (!Sandbox::available()) {
-        // Never run unsandboxed: a worker asked to be sandboxed (an agent in
-        // its bypass mode, say) would otherwise run on the host.
-        setNotice(tr("This pane didn't start: sandboxing needs bubblewrap. Install the bubblewrap package "
-                     "(it provides bwrap), then open a new sandboxed pane."));
-        return false;
-    }
-    const QString home = QDir::homePath();
-    // The workspace comes from the confinement when there is one, never from
-    // a start directory a sandboxed program could have chosen (Sandbox::place).
-    const Sandbox::Placement placement = Sandbox::place(dir, m_sandboxConfine);
-    Sandbox::Options opts;
-    opts.workspaceRoot = placement.workspaceRoot;
-    opts.gitCommonDir = placement.gitCommonDir;
-    opts.workingDirectory = placement.workingDirectory;
-    dir = placement.workingDirectory;
-    opts.socketPath = Automation::socketPath();
-    opts.sandboxSocketPath = Automation::sandboxSocketPath();
-    opts.daemonSocketPath = DaemonPty::socketPath();
-
-    // A [[sandbox.profile]] for this repository adds paths and variables,
-    // and can only take the network away.
-    const QString mainRepo = opts.gitCommonDir.isEmpty() ? opts.workspaceRoot : QFileInfo(opts.gitCommonDir).absolutePath();
-    const QList<Sandbox::Profile> profiles = Sandbox::parseProfiles(m_sandboxProfiles);
-    const Sandbox::Profile* profile = Sandbox::matchProfile(profiles, opts.workspaceRoot, mainRepo);
-    if (profile && !profile->allowNetwork && m_sandboxAllowNetwork) {
-        m_sandboxAllowNetwork = false;
-        emit sandboxedChanged();
-    }
-    opts.allowNetwork = m_sandboxAllowNetwork;
-    opts.extraReadWrite = m_sandboxExtraRw + (profile ? profile->extraReadWrite : QStringList{});
-    opts.proofDir = proofdir::ensure(m_paneId);
-    // Pasted and dropped images are saved here and typed in as paths.
-    droppaths::ensurePrivateDirectory(droppaths::pasteDirectory());
-    opts.extraReadOnly = m_sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
-                         QStringList{droppaths::pasteDirectory()};
-
-    // Claude Code's state file, as a private copy (sandbox.h).
-    const QString state = home + QStringLiteral("/.claude.json");
-    if (QFileInfo(state).isFile()) {
-        const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-        const QString folder = (runtime.isEmpty() ? QDir::tempPath() : runtime) + QStringLiteral("/cortland-sandbox");
-        QDir().mkpath(folder);
-        QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
-        const QString owner = !m_paneId.isEmpty() ? m_paneId
-                              : QString::number(QCoreApplication::applicationPid()) + '-' + QString::number(quintptr(this), 16);
-        const QString copy = folder + '/' + owner + QStringLiteral(".claude.json");
-        QFile::remove(copy);
-        if (QFile::copy(state, copy)) {
-            QFile::setPermissions(copy, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-            opts.claudeStateCopy = copy;
-            m_claudeStateCopy = copy;
-        }
-    }
-
-    // Only an allowlist of the environment goes in; Cortland's own variables
-    // and [sandbox] env (and the profile's) are kept.
-    QStringList names = QProcessEnvironment::systemEnvironment().keys();
-    QStringList keep = m_sandboxEnv + (profile ? profile->env : QStringList{});
-    for (const QString& e : env) keep << e.section('=', 0, 0);
-    opts.unsetEnv = Sandbox::envToUnset(names, keep);
-
-    Sandbox::ensureProtectedPlaceholders(opts);
-    args = Sandbox::buildArgs(program, args, opts);
-    program = Sandbox::bwrapPath();
-    m_sandboxArgs = args;
-    // Setuid bwrap would lose its privileges under no_new_privs.
-    struct stat st {};
-    m_scopedToSelf = ::stat(QFile::encodeName(program).constData(), &st) == 0 && !(st.st_mode & S_ISUID);
-    m_sandboxRoot = Sandbox::mountsWorkspace(opts.workspaceRoot) ? opts.workspaceRoot : QString();
-    m_sandboxGitCommonDir = m_sandboxRoot.isEmpty() ? QString() : opts.gitCommonDir;
-    const QString config = home + QStringLiteral("/.config/cortland");
-    env << QStringLiteral("CORTLAND_SANDBOX=1") << QStringLiteral("CORTLAND_SANDBOX_ROOT=") + m_sandboxRoot
-        << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode-sandbox");
-    emit sandboxedChanged();
-    QStringList notices;
-    if (m_sandboxRoot.isEmpty())
-        notices << tr("Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
-                      "pane in a project folder to work on its files.");
-    // With the network shared, only Landlock keeps abstract unix sockets
-    // made outside (X11's, some D-Bus setups) out of reach.
-    if (opts.allowNetwork && !(m_scopedToSelf && Pty::canScopeToSelf()))
-        notices << tr("This kernel can't keep the sandbox from abstract sockets outside it, such as X11's (that needs "
-                      "Linux 6.12 or later, and bwrap without setuid). An offline sandboxed pane is fully isolated.");
-    if (!notices.isEmpty()) setNotice(notices.join(QLatin1Char(' ')));
-    return true;
 }
 
 QString TerminalView::foregroundProcess() const { return m_running && m_pty ? m_pty->foregroundProcessName() : QString(); }
@@ -672,6 +592,7 @@ panelaunch::ConfigFields TerminalView::launchConfig() const {
     launchCfg.shellIntegration = m_shellIntegration;
     launchCfg.sandboxEnabled = m_sandboxed;
     launchCfg.sandboxAllowNetwork = m_sandboxAllowNetwork;
+    if (m_sandboxAllowHostsOnly) launchCfg.sandboxHosts = m_sandboxAllowHosts;
     launchCfg.sandboxProfiles = m_sandboxProfiles;
     launchCfg.sandboxExtraRw = m_sandboxExtraRw;
     launchCfg.sandboxExtraRo = m_sandboxExtraRo;
@@ -695,6 +616,8 @@ void TerminalView::rebuildSandboxArgs() {
     req.sandboxed = true;
     req.sandboxAllowNetwork = m_sandboxAllowNetwork;
     req.sandboxConfine = m_sandboxConfine;
+    req.sandboxHostsKnown = true;
+    req.sandboxHosts = m_sandboxHosts;
     panelaunch::Spec spec = panelaunch::buildSpec(launchConfig(), req);
     spec.sandboxClaudeState = false;  // the running agent has it
     const panelaunch::Result built = panelaunch::prepare(spec);
@@ -714,7 +637,21 @@ void TerminalView::restoreAgentState(const QJsonObject& state) {
     m_agent->restoreState(s, at, state.value(QStringLiteral("hookAuthoritative")).toBool(false));
 }
 
+QString TerminalView::sandboxNetworkMode() const {
+    return m_sandboxed ? Sandbox::networkMode(m_sandboxAllowNetwork, m_sandboxHosts.has_value()) : QString();
+}
+
+void TerminalView::setRefusedHosts(const QJsonObject& from) {
+    const QVariantList hosts = from.value(QStringLiteral("refused_hosts")).toArray().toVariantList();
+    const int dropped = int(from.value(QStringLiteral("refused_dropped")).toInteger());
+    if (hosts == m_refusedHosts && dropped == m_refusedDropped) return;
+    m_refusedHosts = hosts;
+    m_refusedDropped = dropped;
+    emit refusedHostsChanged();
+}
+
 void TerminalView::applyDaemonAgentState(const QJsonObject& state) {
+    if (state.contains(QStringLiteral("refused_hosts"))) setRefusedHosts(state);
     // One being spawned has no session id yet, and no turn to wait for.
     if (!m_daemonSessionId.isEmpty() && (m_connecting || !m_started)) m_waitingStates << state;
     else restoreAgentState(state);
@@ -730,6 +667,7 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     const QJsonObject agentObj = daemon->attachedAgentState();
     m_attachedTurn = agentObj.value(QStringLiteral("turn")).toObject();
     restoreAgentState(agentObj);
+    if (agentObj.contains(QStringLiteral("refused_hosts"))) setRefusedHosts(agentObj);
     m_attachedTurn = {};
     // What changed since that reply, such as the turn's end.
     for (const QJsonObject& st : std::exchange(m_waitingStates, {}))
@@ -795,6 +733,22 @@ void TerminalView::onDaemonStartFailed(DaemonPty* daemon, QString err) {
     const QByteArray queuedInput = daemon->takePendingInput();
     const PendingLaunch pending = m_pendingLaunch.value_or(PendingLaunch{});
     m_pendingLaunch.reset();
+
+    // The proxy for its hosts is cortlandd's: a pane started here would have no
+    // network, and one started without the limit is never the answer.
+    if (sandboxHostsLimited() && !isVersionMismatch) {
+        err = tr("This pane didn't start: allow_hosts in config.toml limits its network, which needs cortlandd (%1)").arg(err);
+        qWarning("cortlandd: %s", qPrintable(err));
+        cortlandd::logMessage(QStringLiteral("terminalview"), err);
+        attachBackend(nullptr);
+        setNotice(err);
+        m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(err).toUtf8());
+        emit runningChanged();
+        emit gridChanged();
+        requestFrame();
+        if (!m_argv.isEmpty()) emit finished(127);  // as when prepare() fails
+        return;
+    }
 
     if (isVersionMismatch || DaemonPty::isRemoteMode()) {
         qWarning("cortlandd: %s", qPrintable(err));
@@ -943,6 +897,8 @@ void TerminalView::start() {
     m_proofDir = launch.proofDir;
     if (m_sandboxed) {
         m_sandboxAllowNetwork = launch.sandboxAllowNetwork;
+        m_sandboxHosts = launch.sandboxHosts;
+        setRefusedHosts({});  // a new sandbox
         m_sandboxArgs = launch.sandboxArgs;
         m_scopedToSelf = launch.scopedToSelf;
         m_sandboxRoot = launch.sandboxRoot;
@@ -972,6 +928,10 @@ void TerminalView::start() {
         meta[QStringLiteral("sandboxRoot")] = m_sandboxRoot;
         meta[QStringLiteral("sandboxGitCommonDir")] = m_sandboxGitCommonDir;
         meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
+        if (launch.sandboxHosts) {
+            meta[QStringLiteral("sandboxHosts")] = QJsonArray::fromStringList(*launch.sandboxHosts);
+            meta[QStringLiteral("sandboxProxySocket")] = launch.sandboxProxySocket;
+        }
     }
     if (m_inWorktree && !m_branch.isEmpty()) meta[QStringLiteral("worktreeBranch")] = m_branch;
     daemon->setSpawnMetadata(meta);
@@ -2144,7 +2104,7 @@ void TerminalView::setServerUrl(const QString& url) {
 void TerminalView::offerServer(const QString& output) {
     // Old output says nothing about now, and in a remote window or a sandbox
     // without network, localhost isn't this computer's.
-    if (replaying() || DaemonPty::isRemoteMode() || (m_sandboxed && !m_sandboxAllowNetwork)) return;
+    if (replaying() || DaemonPty::isRemoteMode() || (m_sandboxed && (!m_sandboxAllowNetwork || m_sandboxHosts))) return;
     if (const QString url = m_serverBanner.feed(output); !url.isEmpty()) setServerUrl(url);
 }
 

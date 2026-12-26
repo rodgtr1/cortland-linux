@@ -4878,6 +4878,57 @@ private slots:
         QCOMPARE(sandboxDenialLine(QStringLiteral("Wrote 3 files.")), QString());
     }
 
+    void deniedHost_onlyFromAHostsReason() {
+        Item it;
+        it.state = State::Blocked;
+        auto of = [&](const char* reason) { it.reason = QString::fromLatin1(reason); return deniedHost(it); };
+        QCOMPARE(of("sandbox denied: example.com"), QStringLiteral("example.com"));
+        QCOMPARE(of("sandbox denied: example.com:8443"), QStringLiteral("example.com:8443"));
+        QCOMPARE(of("sandbox denied: [::1]:80"), QStringLiteral("[::1]:80"));
+        for (const char* other : {"sandbox denied: /usr/x", "sandbox denied: docker", "sandbox denied: /usr/x, to install a.b",
+                                  "sandbox denied: touch: cannot touch '/usr/x': Read-only file system", "example.com", ""})
+            QCOMPARE(of(other), QString());
+        it.reason = QStringLiteral("sandbox denied: example.com");
+        it.state = State::Running;
+        QCOMPARE(deniedHost(it), QString());
+    }
+
+    void networkErrorLine_fromTheScreen() {
+        for (const char* text : {"API Error: Unable to connect to API (ConnectionRefused)", "curl: (56) CONNECT tunnel failed, response 403",
+                                 "npm error code ECONNREFUSED", "stream disconnected before completion: error sending request",
+                                 "fatal: unable to access 'https://x.test/': Could not resolve host: x.test", "TypeError: fetch failed"})
+            QVERIFY2(!networkErrorLine(QString::fromLatin1(text)).isEmpty(), text);
+        for (const char* text : {"API Error: 529 Overloaded", "All done.", "3 tests failed", "You've hit your limit"})
+            QVERIFY2(networkErrorLine(QString::fromLatin1(text)).isEmpty(), text);
+    }
+
+    void networkTurn_tellsWhatStoppedIt() {
+        const QString plain = QStringLiteral("All done."), error = QStringLiteral("TypeError: fetch failed");
+        NetworkTurn t;
+        QCOMPARE(t.stoppedBy(error), QString());
+        // Never reached anything: the one it asked for most, whatever it shows.
+        for (int i = 0; i < 3; ++i) t.refused(QStringLiteral("model.test"));
+        t.refused(QStringLiteral("metrics.test"));
+        QCOMPARE(t.stoppedBy(plain), QStringLiteral("model.test"));
+        // Its model answers: only what its screen points at.
+        t.restart();
+        t.received();
+        t.refused(QStringLiteral("a.test"));
+        t.refused(QStringLiteral("b.test:8443"));
+        QCOMPARE(t.stoppedBy(plain), QString());
+        QCOMPARE(t.stoppedBy(error), QStringLiteral("b.test:8443"));
+        QCOMPARE(t.stoppedBy(QStringLiteral("No answer from a.te\nst, so I stopped.")), QStringLiteral("a.test"));
+        // The end of the refused call, then on with others.
+        t.agentBusy();
+        QCOMPARE(t.stoppedBy(error), QStringLiteral("b.test:8443"));
+        t.agentBusy();
+        QCOMPARE(t.stoppedBy(error), QString());
+        t.refused(QStringLiteral("a.test"));
+        QCOMPARE(t.stoppedBy(error), QStringLiteral("a.test"));
+        t.restart(true);
+        QCOMPARE(t.stoppedBy(error), QString());
+    }
+
     void apiErrorLine_fromTheScreen() {
         QCOMPARE(apiErrorLine(QStringLiteral("● Reading the code\n  ⎿  API Error: Can't reach the API server\n\n> ")),
                  QStringLiteral("API Error: Can't reach the API server"));

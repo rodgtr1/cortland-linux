@@ -120,6 +120,17 @@ class TerminalView : public QQuickItem {
     // sandboxRoot is the workspace mounted read-write once it has started.
     Q_PROPERTY(bool sandboxed READ sandboxed WRITE setSandboxed NOTIFY sandboxedChanged)
     Q_PROPERTY(bool sandboxAllowNetwork READ sandboxAllowNetwork WRITE setSandboxAllowNetwork NOTIFY sandboxedChanged)
+    Q_PROPERTY(bool sandboxHostsLimited READ sandboxHostsLimited NOTIFY sandboxedChanged)
+    Q_PROPERTY(QStringList sandboxHosts READ sandboxHostList NOTIFY sandboxedChanged)
+    // "open", "listed" (only sandboxHosts) or "offline"; empty when not sandboxed.
+    Q_PROPERTY(QString sandboxNetworkMode READ sandboxNetworkMode NOTIFY sandboxedChanged)
+    // The hosts its sandbox refused, as cortlandd describes them
+    // (Sandbox::describeRefused), and refusals of ones no longer listed.
+    Q_PROPERTY(QVariantList refusedHosts READ refusedHosts NOTIFY refusedHostsChanged)
+    Q_PROPERTY(int refusedDropped READ refusedDropped NOTIFY refusedHostsChanged)
+    // [sandbox] allow_hosts, for the start: whether it's there, and its hosts.
+    Q_PROPERTY(bool sandboxAllowHostsOnly MEMBER m_sandboxAllowHostsOnly)
+    Q_PROPERTY(QStringList sandboxAllowHosts MEMBER m_sandboxAllowHosts)
     Q_PROPERTY(QString sandboxRoot READ sandboxRoot NOTIFY sandboxedChanged)
     // What a started sandboxed pane can reach, {root, gitCommonDir} (root ""
     // when no workspace is mounted); empty otherwise. Passed as another
@@ -239,7 +250,17 @@ public:
     QString proofDir() const { return m_proofDir; }
     QVariantMap sandboxScope() const;
     QVariantMap sandboxConfine() const { return m_sandboxConfine; }
-    void setSandboxConfine(const QVariantMap& confine) { if (!m_started) m_sandboxConfine = confine; }
+    void setSandboxConfine(const QVariantMap& confine);
+    // The only hosts it can reach (allow_hosts); nullopt when it's offline, not
+    // limited, or not sandboxed.
+    std::optional<QStringList> sandboxHosts() const { return m_sandboxed ? m_sandboxHosts : std::nullopt; }
+    bool sandboxHostsLimited() const { return sandboxHosts().has_value(); }
+    QString sandboxNetworkMode() const;
+    QVariantList refusedHosts() const { return m_refusedHosts; }
+    int refusedDropped() const { return m_refusedDropped; }
+    // From an object with refused_hosts and refused_dropped; without them, none.
+    void setRefusedHosts(const QJsonObject& from);
+    QStringList sandboxHostList() const { return sandboxHosts().value_or(QStringList()); }
     // bwrap's arguments once a sandboxed pane has started (pane_sandbox_info).
     // Its repository's git config was mounted read-only when it started, so
     // git may run on the workspace out here. As of the start, also after
@@ -355,6 +376,7 @@ signals:
     void noticeChanged();
     void serverUrlChanged();
     void sandboxedChanged();
+    void refusedHostsChanged();
     // A shell command finished (OSC 133 D). `recorded` is false when no C
     // mark preceded it, so `command` is the previous record's or empty.
     void commandCompleted(const QString& command, int exitCode, double duration, bool recorded);
@@ -401,9 +423,6 @@ private:
     void userInput(const QByteArray& bytes);
     void finishRecord(int exitCode);
     QStringList paneEnvironment() const;
-    // Wraps the program in bwrap for a sandboxed pane, and settles `dir`.
-    // False when the pane must not start (no bwrap).
-    bool applySandbox(QString& program, QStringList& args, QStringList& env, QString& dir);
     // The pane's shell: the root process, or the first one inside bwrap.
     pid_t shellPid() const;
     void updateMetrics();
@@ -549,6 +568,11 @@ private:
     QString m_sandboxGitCommonDir;
     bool m_sandboxGitConfigProtected = false;
     QVariantMap m_sandboxConfine;
+    std::optional<QStringList> m_sandboxHosts;
+    QVariantList m_refusedHosts;
+    int m_refusedDropped = 0;
+    bool m_sandboxAllowHostsOnly = false;
+    QStringList m_sandboxAllowHosts;
     QStringList m_sandboxExtraRw;
     QStringList m_sandboxExtraRo;
     QStringList m_sandboxEnv;
