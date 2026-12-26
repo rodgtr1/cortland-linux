@@ -43,6 +43,7 @@
 #include <optional>
 #include <cstring>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "agenthooks.h"
@@ -125,6 +126,18 @@
 #include <QAccessible>
 #include <QDesktopServices>
 #include <QImage>
+
+// Every linkat() in this program goes through here, so a test can act between
+// a file being checked and linked. What it returns is the errno to fail with; 0
+// lets the call go on.
+static std::function<int()> g_beforeLinkat;
+extern "C" int linkat(int from, const char* name, int to, const char* newName, int flags) noexcept {
+    if (const int error = g_beforeLinkat ? g_beforeLinkat() : 0) {
+        errno = error;
+        return -1;
+    }
+    return int(::syscall(SYS_linkat, from, name, to, newName, flags));
+}
 
 // Catches the URLs Qt.openUrlExternally opens (QDesktopServices' handler for
 // a scheme), so a test sees them and nothing opens.
@@ -12671,6 +12684,70 @@ private slots:
         QVERIFY(cut.endsWith("yyy-uigkhi"));
         QCOMPARE(piFolderName("/w/app/a_b.c d/ünï"), "--w-app-a_b.c d-ünï--");
         QCOMPARE(piFolderName("/w/x:y"), "--w-x-y--");
+    }
+
+    // A sandbox that swaps a conversation for a link at the last moment, just
+    // as it's given its name in the real folder, gets no link in there.
+    void sandboxSwappedConversationIsNeverLinked_data() {
+        QTest::addColumn<bool>("exchange");
+        QTest::addColumn<bool>("otherFileSystem");
+        QTest::newRow("replaced") << false << false;
+        QTest::newRow("exchanged") << true << false;
+        QTest::newRow("replaced, copied") << false << true;
+        QTest::newRow("exchanged, copied") << true << true;
+    }
+    void sandboxSwappedConversationIsNeverLinked() {
+        QFETCH(bool, exchange);
+        QFETCH(bool, otherFileSystem);
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w/app", deep = app + "/deep", key = home + "/private/key";
+        for (const QString& d : {deep, home + "/private", home + "/.claude/projects", home + "/.pi/agent/sessions"})
+            QVERIFY(QDir().mkpath(d));
+        write(key, "PRIVATE\n");
+        const QString own = sandboxsessions::preparePane(home + "/panes", "swap", {home, app, app, {}});
+        QVERIFY(!own.isEmpty());
+        const QByteArray talk = QJsonDocument(QJsonObject{{"cwd", deep}}).toJson(QJsonDocument::Compact) + '\n';
+        const QStringList folders{"/claude/" + sandboxsessions::claudeFolderName(deep), "/pi/" + sandboxsessions::piFolderName(deep)};
+        for (const QString& f : folders) {
+            QVERIFY(QDir().mkpath(own + f));
+            write(own + f + "/talk.jsonl", talk);
+        }
+
+        int swaps = 0;
+        g_beforeLinkat = [&] {
+            // Each agent's, on the first try to link it.
+            if (swaps < folders.size()) {
+                const QByteArray file = QFile::encodeName(own + folders.at(swaps) + "/talk.jsonl"), link = file + ".link";
+                if (::symlink(QFile::encodeName(key).constData(), link.constData()) == 0 &&
+                    ::renameat2(AT_FDCWD, link.constData(), AT_FDCWD, file.constData(), exchange ? RENAME_EXCHANGE : 0) == 0)
+                    ++swaps;
+            }
+            return otherFileSystem ? EXDEV : 0;
+        };
+        const auto restore = qScopeGuard([] { g_beforeLinkat = nullptr; });
+        const bool complete = sandboxsessions::publish(own, true);
+        g_beforeLinkat = nullptr;
+        QCOMPARE(swaps, 2);
+        for (const QString& f : folders) QVERIFY(QFileInfo(own + f + "/talk.jsonl").isSymLink());
+
+        // What was checked is what's there, or nothing when that is gone.
+        const bool kept = exchange || otherFileSystem;
+        for (const QString& real : {home + "/.claude/projects/" + sandboxsessions::claudeFolderName(deep),
+                                    home + "/.pi/agent/sessions/" + sandboxsessions::piFolderName(deep)}) {
+            for (const QFileInfo& f : QDir(real).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+                QVERIFY2(!f.isSymLink(), qPrintable(f.filePath()));
+            QFile there(real + "/talk.jsonl");
+            QCOMPARE(there.open(QIODevice::ReadWrite | QIODevice::ExistingOnly), kept);
+            if (!kept) continue;
+            QCOMPARE(there.readAll(), talk);
+            there.write("LATER\n");  // as an agent outside would
+        }
+        QCOMPARE(complete, kept);
+        QFile secret(key);
+        QVERIFY(secret.open(QIODevice::ReadOnly));
+        QCOMPARE(secret.readAll(), QByteArray("PRIVATE\n"));
+        QCOMPARE(QDir(home + "/private").entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), QStringList{"key"});
     }
 
     // Live: a pane sees its workspace's Claude Code and Pi conversations and

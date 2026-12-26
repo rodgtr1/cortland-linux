@@ -1,6 +1,7 @@
 #include "sandboxsessions.h"
 
 #include "pathutil.h"
+#include "privatefiles.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -17,6 +18,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+using privatefiles::Fd;
 
 namespace sandboxsessions {
 namespace {
@@ -133,27 +136,11 @@ QList<Place> places(const Workspace& w) {
     return out;
 }
 
-class Fd {
-public:
-    explicit Fd(int fd) : m_fd(fd) {}
-    ~Fd() {
-        if (m_fd >= 0) ::close(m_fd);
-    }
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    int get() const { return m_fd; }
-    bool ok() const { return m_fd >= 0; }
-
-private:
-    int m_fd;
-};
-
-constexpr int kFolderFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-
 // For a home on another file system than the agents' folders: a hard link can't
 // cross, so the file is copied once the pane is done with it.
-bool copyFile(int from, int to, const char* name) {
-    const Fd in(::openat(from, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+bool copyFile(const Fd& held, int to, const char* name) {
+    // The held file itself, whatever its name leads to now.
+    const Fd in(::open(("/proc/self/fd/" + QByteArray::number(held.get())).constData(), O_RDONLY | O_CLOEXEC));
     if (!in.ok()) return false;
     const Fd out(::openat(to, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (!out.ok()) return false;
@@ -177,7 +164,8 @@ bool copyFile(int from, int to, const char* name) {
 // Hard links everything in folder `from` into folder `to`. By descriptor and
 // never through a link: a program in the sandbox can change either while this
 // runs, and a link of its making mustn't bring in, or write to, a file it
-// can't reach itself.
+// can't reach itself. Nor may the link get a name in `to`, where an agent
+// outside would follow it: so a file is held, checked, and linked as held.
 bool linkInto(int from, int to, bool closing, int depth = 0) {
     if (depth > 16) return false;
     const int listing = ::dup(from);
@@ -194,14 +182,19 @@ bool linkInto(int from, int to, bool closing, int depth = 0) {
         struct stat here{};
         if (::fstatat(from, name.constData(), &here, AT_SYMLINK_NOFOLLOW) != 0) continue;
         if (S_ISDIR(here.st_mode)) {
-            const Fd source(::openat(from, name.constData(), kFolderFlags));
+            const Fd source = privatefiles::openFolderAt(from, name);
             if (::mkdirat(to, name.constData(), 0700) != 0 && errno != EEXIST) complete = false;
-            const Fd target(::openat(to, name.constData(), kFolderFlags));
+            const Fd target = privatefiles::openFolderAt(to, name);
             if (!source.ok() || !target.ok() || !linkInto(source.get(), target.get(), closing, depth + 1)) complete = false;
         } else if (S_ISREG(here.st_mode)) {
-            if (::linkat(from, name.constData(), to, name.constData(), 0) == 0) continue;
+            const Fd held = privatefiles::holdRegular(from, name, &here);
+            if (!held.ok()) {
+                complete = false;  // swapped or gone since
+                continue;
+            }
+            if (privatefiles::linkHeld(held, to, name)) continue;
             if (errno == EXDEV) {
-                if (!closing || !copyFile(from, to, name.constData())) complete = false;
+                if (!closing || !copyFile(held, to, name.constData())) complete = false;
                 continue;
             }
             struct stat there{};
@@ -351,8 +344,8 @@ bool publish(const QString& paneFolder, bool closing) {
                 complete = false;
                 continue;
             }
-            const Fd source(::open(QFile::encodeName(from).constData(), kFolderFlags));
-            const Fd destination(::open(QFile::encodeName(target).constData(), kFolderFlags));
+            const Fd source = privatefiles::openFolder(from);
+            const Fd destination = privatefiles::openFolder(target);
             if (!source.ok() || !destination.ok() || !linkInto(source.get(), destination.get(), closing)) complete = false;
         }
     }
