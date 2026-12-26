@@ -12832,6 +12832,56 @@ private slots:
         QVERIFY(!QFileInfo::exists(own));
     }
 
+    // The prompt history is copied from an ordinary file or a link to one. A
+    // named pipe in its place, which a sandboxed program can make when there's
+    // no history yet, gives an empty copy and holds nothing up.
+    void sandboxPromptHistoryIsReadOnlyFromARegularFile() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w/app", history = home + "/.claude/history.jsonl";
+        const QString pipe = home + "/pipe", elsewhere = home + "/dotfiles/history.jsonl";
+        for (const QString& d : {app, home + "/.claude", home + "/dotfiles"}) QVERIFY(QDir().mkpath(d));
+        auto prompt = [](const QString& project) {
+            return QJsonDocument(QJsonObject{{"display", "hello"}, {"project", project}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        const QByteArray mine = prompt(app) + prompt(app + "/deep");
+        const QByteArray everyones = prompt(home + "/w/other") + mine + prompt(app + "-old");
+        // The copy a new pane gets; null if preparing it was held up. That's
+        // then freed by opening and closing the pipe, so that this fails
+        // instead of hanging.
+        auto copied = [&](const QString& pane) {
+            QString own;
+            std::future<void> done = std::async(std::launch::async, [&] {
+                own = sandboxsessions::preparePane(home + "/panes", pane, {home, app, app, {}});
+            });
+            const bool returned = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+            while (done.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready)
+                if (const int fd = ::open(QFile::encodeName(pipe).constData(), O_RDWR | O_NONBLOCK | O_CLOEXEC); fd >= 0) ::close(fd);
+            QFile f(sandboxsessions::historyCopy(own));
+            if (!returned || own.isEmpty() || !f.open(QIODevice::ReadOnly)) return QByteArray();
+            return QByteArray("copy:") + f.readAll();
+        };
+
+        write(history, everyones);
+        QCOMPARE(copied("file"), "copy:" + mine);
+
+        QVERIFY(QFile::rename(history, elsewhere));
+        QVERIFY(QFile::link(elsewhere, history));
+        QCOMPARE(copied("link"), "copy:" + mine);
+
+        // The pipe itself (under a second name, to free it by), then a link to it.
+        QVERIFY(QFile::remove(history));
+        QCOMPARE(::mkfifo(QFile::encodeName(pipe).constData(), 0600), 0);
+        QCOMPARE(::link(QFile::encodeName(pipe).constData(), QFile::encodeName(history).constData()), 0);
+        QCOMPARE(copied("pipe"), QByteArray("copy:"));
+        QVERIFY(QFile::remove(history));
+        QVERIFY(QFile::link(pipe, history));
+        QCOMPARE(copied("pipelink"), QByteArray("copy:"));
+
+        QVERIFY(QFile::remove(history));
+        QCOMPARE(copied("none"), QByteArray("copy:"));
+    }
+
     // Live: a pane sees its workspace's Claude Code and Pi conversations and
     // no other project's, and what's written there is on the host.
     void sandboxLiveShowsOnlyThisProjectsConversations() {

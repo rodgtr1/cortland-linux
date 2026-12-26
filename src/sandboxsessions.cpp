@@ -83,6 +83,27 @@ QString startedIn(const QString& transcript) {
     return {};
 }
 
+// The workspace's own among the prompts typed to Claude Code. The person may keep
+// the file as a link to one elsewhere, so links are followed; but a sandboxed
+// program can make the file when there's none yet, and opening a named pipe
+// waits for a writer. So what it leads to is held first (O_PATH waits for
+// nothing), and read only when that's a regular file.
+QByteArray promptsIn(const Workspace& w) {
+    if (w.root.isEmpty()) return {};
+    const Fd held(::open(QFile::encodeName(w.home + QStringLiteral("/.claude/history.jsonl")).constData(), O_PATH | O_CLOEXEC));
+    struct stat st{};
+    if (!held.ok() || ::fstat(held.get(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
+    QFile history(QStringLiteral("/proc/self/fd/%1").arg(held.get()));
+    if (!history.open(QIODevice::ReadOnly)) return {};
+    QByteArray own;
+    while (!history.atEnd()) {
+        const QByteArray line = history.readLine();
+        const QString project = QJsonDocument::fromJson(line).object().value(QStringLiteral("project")).toString();
+        if (pathutil::isWithin(QDir::cleanPath(project), w.root)) own += line;
+    }
+    return own;
+}
+
 QStringList transcripts(const QString& folder) {
     QStringList out;
     const auto files = QDir(folder).entryInfoList({QStringLiteral("*.jsonl")}, QDir::Files | QDir::Hidden | QDir::System);
@@ -306,16 +327,7 @@ QString preparePane(const QString& base, const QString& paneId, const Workspace&
                             {QStringLiteral("mainCheckout"), w.mainCheckout}};
     if (!save(dir + kWorkspaceFile, QJsonDocument(about).toJson())) return {};
 
-    QByteArray own;
-    QFile history(w.home + QStringLiteral("/.claude/history.jsonl"));
-    if (!w.root.isEmpty() && history.open(QIODevice::ReadOnly)) {
-        while (!history.atEnd()) {
-            const QByteArray line = history.readLine();
-            const QString project = QJsonDocument::fromJson(line).object().value(QStringLiteral("project")).toString();
-            if (pathutil::isWithin(QDir::cleanPath(project), w.root)) own += line;
-        }
-    }
-    if (!save(historyCopy(dir), own)) return {};
+    if (!save(historyCopy(dir), promptsIn(w))) return {};
     return dir;
 }
 
