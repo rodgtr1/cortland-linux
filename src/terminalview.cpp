@@ -637,7 +637,21 @@ void TerminalView::restoreAgentState(const QJsonObject& state) {
     m_agent->restoreState(s, at, state.value(QStringLiteral("hookAuthoritative")).toBool(false));
 }
 
+QString TerminalView::sandboxNetworkMode() const {
+    return m_sandboxed ? Sandbox::networkMode(m_sandboxAllowNetwork, m_sandboxHosts.has_value()) : QString();
+}
+
+void TerminalView::setRefusedHosts(const QJsonObject& from) {
+    const QVariantList hosts = from.value(QStringLiteral("refused_hosts")).toArray().toVariantList();
+    const int dropped = int(from.value(QStringLiteral("refused_dropped")).toInteger());
+    if (hosts == m_refusedHosts && dropped == m_refusedDropped) return;
+    m_refusedHosts = hosts;
+    m_refusedDropped = dropped;
+    emit refusedHostsChanged();
+}
+
 void TerminalView::applyDaemonAgentState(const QJsonObject& state) {
+    if (state.contains(QStringLiteral("refused_hosts"))) setRefusedHosts(state);
     // One being spawned has no session id yet, and no turn to wait for.
     if (!m_daemonSessionId.isEmpty() && (m_connecting || !m_started)) m_waitingStates << state;
     else restoreAgentState(state);
@@ -653,6 +667,7 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     const QJsonObject agentObj = daemon->attachedAgentState();
     m_attachedTurn = agentObj.value(QStringLiteral("turn")).toObject();
     restoreAgentState(agentObj);
+    if (agentObj.contains(QStringLiteral("refused_hosts"))) setRefusedHosts(agentObj);
     m_attachedTurn = {};
     // What changed since that reply, such as the turn's end.
     for (const QJsonObject& st : std::exchange(m_waitingStates, {}))
@@ -883,6 +898,7 @@ void TerminalView::start() {
     if (m_sandboxed) {
         m_sandboxAllowNetwork = launch.sandboxAllowNetwork;
         m_sandboxHosts = launch.sandboxHosts;
+        setRefusedHosts({});  // a new sandbox
         m_sandboxArgs = launch.sandboxArgs;
         m_scopedToSelf = launch.scopedToSelf;
         m_sandboxRoot = launch.sandboxRoot;

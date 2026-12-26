@@ -120,7 +120,11 @@ Request parseRequest(const QByteArray& head) {
     out.host = target.left(qMax(colon, qsizetype(0))).toLower();
     out.port = colon < 0 ? 0 : AllowedHosts::parsePort(target.mid(colon + 1));
     if (!out.port) return refuse(400, "CONNECT needs host:port");
-    if (AllowedHosts::looksLikeAddress(out.host)) return refuse(403, "Addresses aren't allowed, only listed host names");
+    if (AllowedHosts::looksLikeAddress(out.host)) {
+        out.status = 403;
+        out.why = QStringLiteral("Addresses aren't allowed, only listed host names");
+        return out;
+    }
     if (!AllowedHosts::isHostName(out.host)) return refuse(400, "Malformed host name");
     return out;
 }
@@ -178,6 +182,7 @@ public:
     void answer(int status, const QString& why) {
         dropServer();
         m_connectTimer.stop();
+        if (status == 403 && m_proxy->onRefused) m_proxy->onRefused(m_request.host, m_request.port);
         const QByteArray body = "Cortland: " + why.toUtf8() + ".\n";
         const QByteArray reply = "HTTP/1.1 " + QByteArray::number(status) + ' ' + statusName(status) +
                                  (status == 405 ? "\r\nAllow: CONNECT" : "") +
@@ -312,7 +317,9 @@ private:
 
     void relay() {
         const bool sent = m_out.pump(m_client, m_server);
+        const size_t before = m_in.bytesRead();
         const bool received = m_in.pump(m_server, m_client);
+        if (m_in.bytesRead() > before && m_proxy->onReceived) m_proxy->onReceived();
         if (m_out.done() && m_in.done()) return finish();
         // Quiet is fine while both sides are open; once one has finished, the
         // other may never say it has too.

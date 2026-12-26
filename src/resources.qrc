@@ -19,6 +19,7 @@
         <file alias="QueueChecks.qml">QueueChecks.qml</file>
         <file alias="QueueReviewBox.qml">QueueReviewBox.qml</file>
         <file alias="QueueButton.qml">QueueButton.qml</file>
+        <file alias="RefusedHosts.qml">RefusedHosts.qml</file>
         <file alias="QueueVerdict.qml">QueueVerdict.qml</file>
         <file alias="QueueNext.qml">QueueNext.qml</file>
         <file alias="QueueMarkdown.qml">QueueMarkdown.qml</file>

@@ -46,7 +46,8 @@ public slots:
 class FakeDesktop : public QObject {
     Q_OBJECT
 public:
-    Q_INVOKABLE void copyText(const QString&) {}
+    QString copied;
+    Q_INVOKABLE void copyText(const QString& text) { copied = text; }
 };
 
 // cortlandd as the panel sees it: the queue it would list, each action
@@ -1659,6 +1660,38 @@ private slots:
         p.open();
         QVERIFY(p.shown("queueStackPr:sone1") && !p.enabled("queueStackPr:sone1"));
         QVERIFY(p.text("queueNextNote:sone1").contains("needs the GitHub CLI"));
+    }
+
+    // Blocked on a host its sandbox refused: which, how often and the line for
+    // config.toml, to copy; no path to allow, and a fresh run to pick it up.
+    void refusedHostSaysHowToAllowIt() {
+        Panel p;
+        const QString line = "allow_hosts = [\"api.anthropic.com\", \"registry.npmjs.org\"]";
+        p.daemon.state["qlos1"] = "blocked";
+        p.daemon.extra["qlos1"] = {
+            {"reason", "sandbox denied: registry.npmjs.org"}, {"blocked_kind", "sandbox"}, {"network_mode", "listed"},
+            {"denied_host", "registry.npmjs.org"},
+            {"refused_hosts", QJsonArray{QJsonObject{{"host", "registry.npmjs.org"}, {"port", 443}, {"count", 4},
+                                                     {"config_line", line}, {"config_table", "[sandbox]"}},
+                                         QJsonObject{{"host", "10.0.0.5"}, {"port", 8080}, {"count", 1},
+                                                     {"note", "An address can't be allowed, only a host name."}}}}};
+        p.open(1300);
+        QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qlos1"));
+        QTRY_VERIFY(p.shown("refusedHost"));
+        QCOMPARE(p.text("refusedHost"), QString("registry.npmjs.org:443 · refused 4 times"));
+        QCOMPARE(p.text("refusedConfigLine"), line);
+        QVERIFY(!p.shown("queueAllowBox"));
+        p.shot("refused-host-drawer");
+        p.tap("refusedCopy");
+        QTRY_COMPARE(p.desktop.copied, line);
+        p.tap("queueRunAgain");
+        QTRY_COMPARE(p.daemon.count("queue_retry", "qlos1"), 1);
+        // Any other denial still asks for a path.
+        p.daemon.extra["qlos1"] = {{"reason", "sandbox denied: /usr/x"}, {"blocked_kind", "sandbox"}};
+        p.daemon.ok(0);
+        p.daemon.changed();
+        QTRY_VERIFY(p.shown("queueAllowBox"));
+        QVERIFY(!p.shown("queueRunAgain") && !p.shown("refusedHost"));
     }
 
     // Scrolled down, an action's error still shows; and neither it nor a PR

@@ -61,6 +61,11 @@ public:
     void close();
     int connectionCount() const { return m_connections; }
 
+    // Each time it answers 403: whom the program asked for, and nothing else of it.
+    std::function<void(const QString& host, quint16 port)> onRefused;
+    // Each time a listed host has sent something.
+    std::function<void()> onReceived;
+
 private:
     class Connection;
 

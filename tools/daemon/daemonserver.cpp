@@ -432,9 +432,25 @@ bool DaemonSession::openProxy(QString* error) {
     const QString path = meta.value(QStringLiteral("sandboxProxySocket")).toString();
     if (path.isEmpty()) why = QStringLiteral("it has no socket path");
     else proxy = SandboxProxy::open(path, *hosts, &why);
-    if (proxy) return true;
+    if (proxy) {
+        proxy->watch(
+            [this](const QString& host, quint16 port) {
+                if (!refusedHosts.add(host, port)) return;
+                networkTurn.refused(refusedHosts.hosts().first().entry());
+                if (onHostRefused) onHostRefused();
+            },
+            [this] { networkTurn.received(); });
+        return true;
+    }
     if (error) *error = QStringLiteral("the proxy for its allow_hosts couldn't start: %1").arg(why);
     return false;
+}
+
+void DaemonSession::agentToken(const QString& token) {
+    if (!agent) return;
+    AgentStateDetector::State s;
+    if (AgentStateDetector::stateForToken(token, s) && s == AgentStateDetector::Working) networkTurn.agentBusy();
+    agent->handleToken(token);
 }
 
 void DaemonSession::closeProxy() {
@@ -470,6 +486,7 @@ QJsonObject DaemonSession::agentStateJson() const {
     if (!logPath.isEmpty()) obj[QStringLiteral("logPath")] = logPath;
     if (!proofAgent.isEmpty()) obj[QStringLiteral("proofAgent")] = proofAgent;
     if (!telemetry.isEmpty()) obj[QStringLiteral("telemetry")] = QJsonObject::fromVariantMap(telemetry);
+    if (!refusedHosts.isEmpty()) obj[QStringLiteral("refusedHosts")] = refusedHosts.toJson();
     return obj;
 }
 
@@ -494,6 +511,10 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
     proofAgent = obj.value(QStringLiteral("proofAgent")).toString();
     if (obj.value(QStringLiteral("telemetry")).isObject())
         telemetry = obj.value(QStringLiteral("telemetry")).toObject().toVariantMap();
+    refusedHosts = RefusedHosts::fromJson(obj.value(QStringLiteral("refusedHosts")).toObject());
+    // What this turn has seen so far isn't known: only a network error on its
+    // screen can say a refusal stopped it.
+    networkTurn.restart(true);
 }
 
 // --- DaemonServer ------------------------------------------------------------
@@ -1443,6 +1464,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     }
 
     QJsonObject agentState = session->agentStateJson();
+    addRefusedHosts(session, agentState);
     if (const QJsonObject turn = turnUnderWay(session); !turn.isEmpty()) agentState[QStringLiteral("turn")] = turn;
     client->sendJson(FrameType::Attached, {
         {QStringLiteral("ok"), true},
@@ -1792,7 +1814,7 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     s->totalOutputBytes += quint64(data.size());
     s->lastOutputMs = QDateTime::currentMSecsSinceEpoch();
     for (const StreamScanner::Event& ev : s->scanner.feed(data)) {
-        if (ev.kind == StreamScanner::Event::AgentToken && s->agent) s->agent->handleToken(ev.value);
+        if (ev.kind == StreamScanner::Event::AgentToken) s->agentToken(ev.value);
     }
     // No pane reads this session's output, so nothing else would see a worker
     // waiting at the folder-trust prompt before its hooks start.

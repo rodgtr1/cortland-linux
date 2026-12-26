@@ -103,6 +103,9 @@ Rectangle {
 
     // Ask an agent (docs/queue.md, "Ask an agent"): its draft of your answer
     // to a question that's yours (queue_show's draft), asked for or in.
+    // Stopped by a host its sandbox refused: no path to allow here, the
+    // person's config.toml has the list.
+    readonly property string deniedHost: blockedKind === "sandbox" ? (d.denied_host || "") : ""
     readonly property bool asksYou: !readOnly && blockedKind === "question" && !it.lead_asked
     readonly property var draft: (asksYou && d.id === it.id && d.draft) || null
     readonly property bool draftAsking: !!draft && draft.state === "asking"
@@ -722,12 +725,22 @@ Rectangle {
                 }
                 Field {
                     objectName: "queueDrawerSandbox"
-                    visible: drawer.it.sandbox === false || (drawer.it.sandbox_allow || []).length > 0
+                    readonly property string network: drawer.d.network_mode === "offline" ? qsTr("offline")
+                                                      : drawer.d.network_mode === "listed" ? qsTr("network: only listed hosts")
+                                                      : drawer.d.network_mode === "open" ? qsTr("network: open") : ""
+                    readonly property string writes: (drawer.it.sandbox_allow || []).length > 0
+                                                     ? qsTr("on, and it may write: %1").arg(drawer.it.sandbox_allow.join(", ")) : ""
+                    visible: drawer.it.sandbox === false || writes.length > 0 || network.length > 0
                     label: qsTr("Sandbox")
-                    value: drawer.it.sandbox === false
-                           ? qsTr("off: it runs unsandboxed")
-                           : qsTr("on, and it may write: %1").arg((drawer.it.sandbox_allow || []).join(", "))
+                    value: drawer.it.sandbox === false ? qsTr("off: it runs unsandboxed")
+                           : !network ? writes : writes ? writes + "; " + network : qsTr("on, %1").arg(network)
                     mono: false
+                }
+                Field {
+                    objectName: "queueDrawerRefused"
+                    visible: drawer.state_ !== "blocked" && (drawer.d.refused_hosts || []).length > 0
+                    label: qsTr("Refused")
+                    value: (drawer.d.refused_hosts || []).map(h => h.port === 443 ? h.host : h.host + ":" + h.port).join(", ")
                 }
                 Field { label: qsTr("Branch"); value: drawer.it.branch || qsTr("made at start") }
                 Field { label: qsTr("Base"); value: drawer.baseText() }
@@ -1025,6 +1038,7 @@ Rectangle {
                         objectName: "queueBlockedHeading"
                         text: drawer.blockedKind === "prompt" ? qsTr("The worker waits at a prompt in its pane")
                               : drawer.blockedKind === "limit" ? qsTr("The worker hit a usage limit")
+                              : drawer.deniedHost ? qsTr("The sandbox refused a host the worker needs")
                               : drawer.blockedKind === "sandbox" ? qsTr("The sandbox denied something")
                               : drawer.blockedKind === "api_error" ? qsTr("The worker hit an API error")
                               : drawer.blockedKind === "idle" ? qsTr("The worker went idle without reporting")
@@ -1188,9 +1202,51 @@ Rectangle {
                             drawer.v.goToPane(drawer.it.pane)
                         }
                     }
+                    // What its sandbox refused, whatever it's blocked on: it
+                    // may be why. Allowing one is a line in config.toml.
+                    RefusedHosts {
+                        objectName: "queueRefusedHosts"
+                        visible: hosts.length > 0
+                        width: parent.width
+                        hosts: drawer.d.refused_hosts || []
+                        dropped: drawer.d.refused_dropped || 0
+                        textColor: drawer.v.cText
+                        subColor: drawer.v.cSub
+                        pixelSize: drawer.v.px(12)
+                    }
+                    Column {
+                        visible: drawer.deniedHost.length > 0
+                        width: parent.width
+                        spacing: drawer.v.px(8)
+                        Text {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: qsTr("Once config.toml allows it, run the item again: a running worker keeps the list it started with. Or tell the worker below how to do without it.")
+                            color: drawer.v.cSub
+                            font.pixelSize: drawer.v.px(12)
+                        }
+                        Flow {
+                            width: parent.width
+                            spacing: drawer.v.px(8)
+                            QueueButton {
+                                objectName: "queueRunAgain"
+                                qv: drawer.v
+                                text: qsTr("Run again")
+                                primary: true
+                                fill: drawer.v.cBlocked
+                                onClicked: drawer.v.act("queue_retry", drawer.it.id)
+                            }
+                            QueueButton {
+                                qv: drawer.v
+                                text: qsTr("Re-run unsandboxed")
+                                onClicked: drawer.v.act("queue_retry", drawer.it.id, { unsandboxed: true })
+                            }
+                        }
+                    }
                     // A sandbox denial: allow a path for this item, or run it unsandboxed.
                     Column {
-                        visible: drawer.blockedKind === "sandbox"
+                        objectName: "queueAllowBox"
+                        visible: drawer.blockedKind === "sandbox" && !drawer.deniedHost
                         width: parent.width
                         spacing: drawer.v.px(8)
                         Text {

@@ -234,7 +234,15 @@ Hosts each agent needs, with all four using the proxy:
 Sign in from an ordinary pane: most sign-ins end with the browser calling back to
 `localhost`, which isn't the pane's, and sandboxed panes use the same login.
 Agents change their hosts now and then. If one stops working after an update,
-look for a `403` or "Forbidden" in its message and check its documentation.
+look at what its pane was refused.
+
+**What was refused.** The label at the top of a sandboxed pane says how far its
+network goes: open, listed hosts, or offline. Once a host is refused it says how
+many were. Click it to see each host, its port, how often it was refused, and the
+`allow_hosts` line that would allow it, to copy into `config.toml`. Nothing else
+of a request is kept, and only the 50 hosts refused last. `cortland-ctl pane
+sandbox-info` prints the same. An agent can read it, but only you can add a host,
+and it counts for panes started after that.
 
 ## Persistent sessions
 

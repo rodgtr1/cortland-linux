@@ -1179,7 +1179,7 @@ QVariantList Automation::agentInbox() const {
     };
 
     struct Facts {
-        QString paneId, sessionId, tabId, state, name, cwd, repoRoot, branch;
+        QString paneId, sessionId, tabId, state, name, cwd, repoRoot, branch, network;
         bool headless = false, sandboxed = false, failed = false, exited = false;
         int exitCode = 0;
         QDateTime changedAt, startedAt, failedAt;
@@ -1271,6 +1271,7 @@ QVariantList Automation::agentInbox() const {
                         {"status", status},
                         {"sinceSeconds", sinceSeconds},
                         {"sandboxed", f.sandboxed},
+                        {"network", f.network},  // Sandbox::networkMode
                         {"approvalWaiting", held.contains(f.paneId)},
                         {"repo", QFileInfo(f.repoRoot.isEmpty() ? f.cwd : f.repoRoot).fileName()},
                         {"branch", f.branch},
@@ -1339,6 +1340,7 @@ QVariantList Automation::agentInbox() const {
         f.repoRoot = v->repoRoot();
         f.branch = v->branch();
         f.sandboxed = v->sandboxed();
+        f.network = v->sandboxNetworkMode();
         f.failed = m_failedAt.contains(id);
         f.failedAt = m_failedAt.value(id);
         f.changedAt = v->agent() ? v->agent()->changedAt() : QDateTime();
@@ -1359,6 +1361,7 @@ QVariantList Automation::agentInbox() const {
         f.repoRoot = h.meta.value("repoRoot").toString();
         f.branch = h.meta.value("worktreeBranch").toString();
         f.sandboxed = h.meta.value("sandbox").toBool();
+        if (f.sandboxed) f.network = Sandbox::networkMode(h.meta.value("sandboxAllowNetwork").toBool(true), h.meta.contains("sandboxHosts"));
         f.exited = h.exited;
         f.exitCode = h.exitCode;
         f.changedAt = h.changedAt;
@@ -3284,6 +3287,11 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         QJsonObject info{{"pane_id", v->paneId()}, {"sandboxed", v->sandboxed()}};
         if (v->sandboxed()) {
             info["network"] = v->sandboxAllowNetwork();
+            info["network_mode"] = v->sandboxNetworkMode();
+            if (const QVariantList refused = v->refusedHosts(); !refused.isEmpty()) {
+                info["refused_hosts"] = QJsonArray::fromVariantList(refused);
+                if (v->refusedDropped()) info["refused_dropped"] = v->refusedDropped();
+            }
             if (v->sandboxHosts()) info["allow_hosts"] = QJsonArray::fromStringList(*v->sandboxHosts());
             if (!v->sandboxRoot().isEmpty()) info["root"] = v->sandboxRoot();
             info["mounts"] = QJsonArray::fromVariantList(Sandbox::describeMounts(v->sandboxArgs()));
@@ -3540,6 +3548,10 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         if (TerminalView* v = pane(paneId)) v->applyDaemonAgentState(st);
         emit agentStatesChanged();
         emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("refused_hosts")) {
+        if (TerminalView* v = pane(event.value(QStringLiteral("paneId")).toString())) v->setRefusedHosts(event);
         return;
     }
     if (kind == QLatin1String("headless_checks")) {

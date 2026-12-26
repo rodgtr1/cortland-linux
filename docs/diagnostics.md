@@ -15,9 +15,9 @@ release, and whenever a check is added.
 | Renderer | The window's own scene graph; from a terminal, only what the environment forces | The GPU or driver, or whether OpenGL is software (llvmpipe) |
 | Hooks | Each agent's CLI, settings folder, hooks and skills; the status and telemetry helpers | Whether an agent is signed in, whether a hook runs, whether a helper is out of date |
 | Git | `git --version`; `gh` is on `PATH` | Whether `gh` is signed in |
-| Sandbox | `bwrap` is on `PATH`; kernel settings for user namespaces | Whether a sandboxed pane starts: `bwrap` is never run |
+| Sandbox | `bwrap` is on `PATH`; kernel settings for user namespaces; `cortland-sandbox-net` is beside `cortlandd`; every `allow_hosts` in `config.toml` parses (how many entries don't, never which) | Whether a sandboxed pane starts: `bwrap` is never run. Whether a listed host is the right one, or reachable |
 | Desktop | Launcher entry, default terminal, Omarchy bar widget, Hyprland | Whether the bar widget is enabled; Waybar has no row |
-| Settings | `config.toml` exists and is readable | Whether it parses: an invalid file reads as present |
+| Settings | `config.toml` exists and is readable | Whether it parses: an invalid file reads as present here (Allowed hosts, under Sandbox, says so) |
 
 ## Automated
 
@@ -34,6 +34,8 @@ bin/build && bin/test app     # or cortland-ctl verify --wait in a Cortland pane
       silent tools and daemons get the right status, in bounded time.
 - [ ] `doctorNamesMissingSkills`: hooks without their skills warn, and the
       command the row names puts the skills back.
+- [ ] `doctorChecksAllowedHosts`: a missing helper, a bad entry, a value that
+      isn't a list and an invalid file are told apart, with no host named.
 - [ ] `doctorSaysWhatItCantTell`: a failed probe reads `unknown`, not a guess.
 - [ ] `doctorRedactsSecrets`: seeded keys, paths and raw errors stay out.
 - [ ] `diagnosticsReportIsWhatIsCopied`,

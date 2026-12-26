@@ -955,6 +955,50 @@ std::optional<QStringList> hostsAtMost(const std::optional<QStringList>& hosts, 
     return most;
 }
 
+AllowHost allowHost(const RefusedHosts::Host& host, const QStringList& paneHosts,
+                    const std::optional<QStringList>& global, const Profile* profile) {
+    AllowHost out;
+    const auto allows = [&](const QStringList& hosts) { return AllowedHosts::parse(hosts).allows(host.name, host.port); };
+    if (!AllowedHosts::isHostName(host.name)) {
+        out.note = QStringLiteral("An address can't be allowed, only a host name.");
+        return out;
+    }
+    if (allows(paneHosts)) {
+        out.note = QStringLiteral("It's on the list, but has no public address, so it can't be reached.");
+        return out;
+    }
+    const std::optional<QStringList> now = combineHosts(global, profile ? profile->hosts : std::nullopt);
+    if (!now || allows(*now)) {
+        out.note = QStringLiteral("config.toml allows it now: panes started from here on can reach it.");
+        return out;
+    }
+    // Where fewer panes get it, when both have a list.
+    const bool inProfile = profile && profile->hosts;
+    out.table = inProfile ? QStringLiteral("[[sandbox.profile]] with path = \"%1\"").arg(profile->path) : QStringLiteral("[sandbox]");
+    QStringList quoted;
+    for (QString entry : (inProfile ? *profile->hosts : *global) + QStringList{host.entry()})
+        quoted << u'"' + entry.replace(u'\\', QLatin1String("\\\\")).replace(u'"', QLatin1String("\\\"")) + u'"';
+    out.line = QStringLiteral("allow_hosts = [%1]").arg(quoted.join(QStringLiteral(", ")));
+    return out;
+}
+
+QJsonArray describeRefused(const RefusedHosts& refused, const QStringList& paneHosts,
+                           const std::optional<QStringList>& global, const Profile* profile) {
+    QJsonArray out;
+    for (const RefusedHosts::Host& h : refused.hosts()) {
+        const AllowHost how = allowHost(h, paneHosts, global, profile);
+        QJsonObject o{{QStringLiteral("host"), h.name}, {QStringLiteral("port"), h.port}, {QStringLiteral("count"), h.count}};
+        if (how.note.isEmpty()) {
+            o[QStringLiteral("config_line")] = how.line;
+            o[QStringLiteral("config_table")] = how.table;
+        } else {
+            o[QStringLiteral("note")] = how.note;
+        }
+        out << o;
+    }
+    return out;
+}
+
 QList<Profile> parseProfiles(const QVariantList& list, const QString& homeDir) {
     const QString home = QDir::cleanPath(homeDir.isEmpty() ? QDir::homePath() : homeDir);
     auto strings = [](const QVariant& v) {

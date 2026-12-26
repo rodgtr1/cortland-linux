@@ -122,6 +122,12 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(bool sandboxAllowNetwork READ sandboxAllowNetwork WRITE setSandboxAllowNetwork NOTIFY sandboxedChanged)
     Q_PROPERTY(bool sandboxHostsLimited READ sandboxHostsLimited NOTIFY sandboxedChanged)
     Q_PROPERTY(QStringList sandboxHosts READ sandboxHostList NOTIFY sandboxedChanged)
+    // "open", "listed" (only sandboxHosts) or "offline"; empty when not sandboxed.
+    Q_PROPERTY(QString sandboxNetworkMode READ sandboxNetworkMode NOTIFY sandboxedChanged)
+    // The hosts its sandbox refused, as cortlandd describes them
+    // (Sandbox::describeRefused), and refusals of ones no longer listed.
+    Q_PROPERTY(QVariantList refusedHosts READ refusedHosts NOTIFY refusedHostsChanged)
+    Q_PROPERTY(int refusedDropped READ refusedDropped NOTIFY refusedHostsChanged)
     // [sandbox] allow_hosts, for the start: whether it's there, and its hosts.
     Q_PROPERTY(bool sandboxAllowHostsOnly MEMBER m_sandboxAllowHostsOnly)
     Q_PROPERTY(QStringList sandboxAllowHosts MEMBER m_sandboxAllowHosts)
@@ -249,6 +255,11 @@ public:
     // limited, or not sandboxed.
     std::optional<QStringList> sandboxHosts() const { return m_sandboxed ? m_sandboxHosts : std::nullopt; }
     bool sandboxHostsLimited() const { return sandboxHosts().has_value(); }
+    QString sandboxNetworkMode() const;
+    QVariantList refusedHosts() const { return m_refusedHosts; }
+    int refusedDropped() const { return m_refusedDropped; }
+    // From an object with refused_hosts and refused_dropped; without them, none.
+    void setRefusedHosts(const QJsonObject& from);
     QStringList sandboxHostList() const { return sandboxHosts().value_or(QStringList()); }
     // bwrap's arguments once a sandboxed pane has started (pane_sandbox_info).
     // Its repository's git config was mounted read-only when it started, so
@@ -365,6 +376,7 @@ signals:
     void noticeChanged();
     void serverUrlChanged();
     void sandboxedChanged();
+    void refusedHostsChanged();
     // A shell command finished (OSC 133 D). `recorded` is false when no C
     // mark preceded it, so `command` is the previous record's or empty.
     void commandCompleted(const QString& command, int exitCode, double duration, bool recorded);
@@ -557,6 +569,8 @@ private:
     bool m_sandboxGitConfigProtected = false;
     QVariantMap m_sandboxConfine;
     std::optional<QStringList> m_sandboxHosts;
+    QVariantList m_refusedHosts;
+    int m_refusedDropped = 0;
     bool m_sandboxAllowHostsOnly = false;
     QStringList m_sandboxAllowHosts;
     QStringList m_sandboxExtraRw;

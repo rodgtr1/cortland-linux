@@ -28,6 +28,11 @@ std::unique_ptr<SandboxProxy> SandboxProxy::open(const QString& socketPath, cons
     return out;
 }
 
+void SandboxProxy::watch(std::function<void(const QString&, quint16)> refused, std::function<void()> received) {
+    m_proxy->onRefused = std::move(refused);
+    m_proxy->onReceived = std::move(received);
+}
+
 SandboxProxy::~SandboxProxy() {
     m_proxy.reset();
     if (m_removeFolder) QDir().rmdir(QFileInfo(m_path).path());

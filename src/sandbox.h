@@ -210,6 +210,30 @@ std::optional<QStringList> combineHosts(const std::optional<QStringList>& global
                                         const std::optional<QStringList>& profile);
 // `hosts`, unless that is more than `most` allows: then `most`.
 std::optional<QStringList> hostsAtMost(const std::optional<QStringList>& hosts, const QStringList& most);
+
+// What config.toml would need for a limited pane to reach a host it was
+// refused. An agent can't do this: only the person's config.toml counts.
+struct AllowHost {
+    // The whole allow_hosts line with the host added, and the table it goes
+    // in: it takes the place of the one there. Empty when none would help.
+    QString line;
+    QString table;
+    // Then why: it's an address, it's allowed there by now, ...
+    QString note;
+};
+// `paneHosts` is what the pane started with; `global` and `profile` (null when
+// none matches) are config.toml's now.
+AllowHost allowHost(const RefusedHosts::Host& host, const QStringList& paneHosts,
+                    const std::optional<QStringList>& global, const Profile* profile);
+// The same for each of a pane's, for pane_sandbox_info and the window:
+// [{host, port, count, config_line, config_table | note}].
+QJsonArray describeRefused(const RefusedHosts& refused, const QStringList& paneHosts,
+                           const std::optional<QStringList>& global, const Profile* profile);
+// "offline", "listed" (only these hosts) or "open".
+inline QString networkMode(bool allowNetwork, bool hostsLimited) {
+    return !allowNetwork ? QStringLiteral("offline") : hostsLimited ? QStringLiteral("listed") : QStringLiteral("open");
+}
+
 QList<Profile> parseProfiles(const QVariantList& list, const QString& homeDir = {});
 // The profile with the longest path holding `workspaceRoot` or
 // `mainRepository`; nullptr when none does.

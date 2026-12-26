@@ -402,6 +402,8 @@ struct QueueWindow {
     // Where a pane opens (empty: cwd), as a window opens it in its worktree.
     std::function<QString(const QJsonObject&)> paneCwd;
     bool holdVerify = false;
+    // Changes what a pane started with `argv` says of itself.
+    std::function<void(const QStringList& argv, QJsonObject& meta)> paneMeta;
     // How verify_run is answered (the whole response) when set; else {ok: true}.
     std::function<QJsonObject(const QJsonObject&)> verifyAnswer;
     // How verify_baseline (a queue item's checks on its pinned base) is
@@ -475,6 +477,7 @@ struct QueueWindow {
             QJsonObject meta{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), cwd}};
             if (commandPanes && runCommands && !argv.isEmpty())
                 meta[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+            if (paneMeta) paneMeta(argv, meta);
             pty->setSpawnMetadata(meta);
             if (runCommands && !argv.isEmpty())
                 pty->start(argv.first(), argv.mid(1), cwd,
@@ -637,6 +640,27 @@ struct HeadlessChecksRig {
     }
 };
 
+// Every proxy finds every host it allows, all of them the server at `port`.
+static void fakeInternet(quint16 port) {
+    SandboxProxy::setMakeForTest([port](const AllowedHosts& hosts) {
+        return std::make_unique<cortlandd::EgressProxy>(
+            hosts,
+            [](const QString&, QObject* context, cortlandd::EgressProxy::Resolved done) {
+                QTimer::singleShot(0, context, [done] { done({QHostAddress(QStringLiteral("93.184.215.14"))}); });
+            },
+            [port](const QHostAddress&, quint16) {
+                sockaddr_in to{};
+                to.sin_family = AF_INET;
+                to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                to.sin_port = htons(port);
+                const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+                (void)!::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof to);
+                return fd;
+            },
+            cortlandd::EgressProxy::Limits{});
+    });
+}
+
 // [sandbox] allow_hosts, whole: a real cortlandd, sandbox and helper, with
 // `echo` standing in for every host on the internet.
 struct ListedRig {
@@ -652,23 +676,7 @@ struct ListedRig {
         qputenv("XDG_RUNTIME_DIR", run.toUtf8());
         Sandbox::setNetHelperFolder(
             [] { return QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools")); });
-        SandboxProxy::setMakeForTest([port = echo.serverPort()](const AllowedHosts& hosts) {
-            return std::make_unique<cortlandd::EgressProxy>(
-                hosts,
-                [](const QString&, QObject* context, cortlandd::EgressProxy::Resolved done) {
-                    QTimer::singleShot(0, context, [done] { done({QHostAddress(QStringLiteral("93.184.215.14"))}); });
-                },
-                [port](const QHostAddress&, quint16) {
-                    sockaddr_in to{};
-                    to.sin_family = AF_INET;
-                    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                    to.sin_port = htons(port);
-                    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-                    (void)!::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof to);
-                    return fd;
-                },
-                cortlandd::EgressProxy::Limits{});
-        });
+        fakeInternet(echo.serverPort());
         // What a program can reach, one line each, into $1.
         rig.write(QStringLiteral("repo/probe.sh"),
                   "at=${HTTPS_PROXY#http://}\n"
@@ -938,6 +946,36 @@ struct ReviewRig {
         for (const QJsonObject& s : q.splits())
             if (QJsonDocument(s.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh")) out << s;
         return out;
+    }
+};
+
+// Workers and reviewers limited to good.test: the proxy is cortlandd's own,
+// and `net` in their scripts is a program of theirs using it.
+struct LimitedAgents {
+    egresstest::EchoServer echo;
+    explicit LimitedAgents(ReviewRig& r) {
+        fakeInternet(echo.serverPort());
+        const QString d = r.q.rig.dir.path();
+        r.q.window->paneMeta = [d, repo = r.q.root](const QStringList& argv, QJsonObject& meta) {
+            static const QRegularExpression re(QStringLiteral("(Do|Review) queue item (q[a-z0-9]+)"));
+            const auto m = re.match(argv.value(argv.size() - 1));
+            if (!m.hasMatch()) return;
+            meta[QStringLiteral("sandbox")] = true;
+            meta[QStringLiteral("sandboxRoot")] = meta.value(QStringLiteral("cwd"));
+            meta[QStringLiteral("sandboxGitCommonDir")] = repo + QStringLiteral("/.git");
+            meta[QStringLiteral("sandboxHosts")] = QJsonArray{QStringLiteral("good.test")};
+            meta[QStringLiteral("sandboxProxySocket")] = QStringLiteral("%1/%2-%3/p.sock").arg(d, m.captured(1), m.captured(2));
+        };
+    }
+    ~LimitedAgents() { SandboxProxy::setMakeForTest({}); }
+    // net <host> [times]
+    static QByteArray net(const char* who) {
+        return QByteArray(kHook) + "net() { python3 -c 'import socket,sys\n"
+               "for i in range(int(sys.argv[3])):\n"
+               " s=socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sys.argv[1])\n"
+               " s.sendall((\"CONNECT %s:443 HTTP/1.1\\r\\n\\r\\n\" % sys.argv[2]).encode())\n"
+               " if b\" 200 \" in s.recv(999): s.sendall(b\"ping\"); s.recv(9)\n"
+               "' \"$d/" + who + "-$id/p.sock\" \"$1\" \"${2:-1}\"; }\n";
     }
 };
 
@@ -11595,8 +11633,9 @@ private slots:
     // Queue items whose workers do what the test says (tell), each in its own
     // worktree, and whose window holds the checks it's asked to run.
     static bool toldWorkers(ReviewRig& r, const QByteArray& config, const QStringList& ids, const QString& timeout = {},
-                            bool takesMail = false) {
+                            bool takesMail = false, const std::function<void()>& beforeStart = {}) {
         if (!r.ready("review = \"off\"\nmax_running = 2\n" + config)) return false;
+        if (beforeStart) beforeStart();
         r.q.window->holdVerify = true;
         r.q.window->commandPanes = takesMail;
         worktreePanes(r);
@@ -11777,6 +11816,112 @@ private slots:
         tell(r, id, "hook busy\n");
         QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 10000);
         QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
+    }
+
+    // A worker its sandbox kept from its model, whatever its screen says: the
+    // item says which host, and stays so when the worker then gives up.
+    void queueRefusedHostBlocksAsDenied() {
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString api = QStringLiteral("qrfsa"), limit = QStringLiteral("qrfsb");
+        LimitedAgents* net = nullptr;
+        const auto cleanup = qScopeGuard([&] { delete net; });
+        QVERIFY(toldWorkers(r, "[sandbox]\nallow_hosts = [\"good.test\"]\n", {api, limit}, {}, false, [&] { net = new LimitedAgents(r); }));
+        const QByteArray fails = LimitedAgents::net("Do") + "hook busy\nnet version.test\nnet model.test 4\n";
+        tell(r, api, fails + "echo '  ⎿  API Error: Unable to connect to API'\nsleep 0.5\nhook done\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(api)->state == queue::State::Blocked, 15000);
+        const queue::Item blocked = *r.item(api);
+        QCOMPARE(blocked.reason, QStringLiteral("sandbox denied: model.test"));
+        QCOMPARE(queue::blockedKind(blocked), QStringLiteral("sandbox"));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(api, QStringLiteral("sandbox")), 5000);
+        const QJsonObject shown = r.show(api);
+        QCOMPARE(shown.value(QStringLiteral("denied_host")).toString(), QStringLiteral("model.test"));
+        QCOMPARE(shown.value(QStringLiteral("network_mode")).toString(), QStringLiteral("listed"));
+        QCOMPARE(shown.value(QStringLiteral("refused_hosts")).toArray(),
+                 (QJsonArray{refusedHost("model.test", 443, 4, "allow_hosts = [\"good.test\", \"model.test\"]"),
+                             refusedHost("version.test", 443, 1, "allow_hosts = [\"good.test\", \"version.test\"]")}));
+
+        // A sandboxed pane reads which host, not config.toml's list.
+        tell(r, limit, "CORTLAND_SOCKET_PATH='" + cortlandd::sandboxControlSocketPath(r.q.rig.ctrl).toUtf8() +
+                           "' \"$CTL\" queue show " + api.toUtf8() + " >\"$d/boxed.part\" 2>&1; mv \"$d/boxed.part\" \"$d/boxed\"\n");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("boxed"))), 10000);
+        const QByteArray boxed = r.q.rig.read(QStringLiteral("boxed"));
+        QVERIFY2(boxed.contains("denied_host") && !boxed.contains("config_line"), boxed);
+
+        // What looks like a usage limit doesn't stop the queue's other work.
+        tell(r, limit, fails + "echo \"You've hit your limit · resets 3pm\"\nsleep 0.5\nhook done\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(limit)->state == queue::State::Blocked, 15000);
+        QCOMPARE(r.item(limit)->reason, QStringLiteral("sandbox denied: model.test"));
+        QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
+        QVERIFY(!r.q.status().contains(QStringLiteral("paused_why")));
+
+        // Allowing a host isn't `queue allow`'s, and says whose it is.
+        const QJsonObject no = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_allow")}, {QStringLiteral("cwd"), r.q.root},
+                                            {QStringLiteral("id"), api}, {QStringLiteral("path"), QStringLiteral("model.test")}});
+        QVERIFY(!no.value(QStringLiteral("ok")).toBool());
+        QVERIFY(no.value(QStringLiteral("error")).toString().contains(QStringLiteral("allow_hosts")));
+
+        tell(r, api, "exit 1\n");
+        QTest::qWait(1500);
+        QCOMPARE(r.item(api)->state, queue::State::Blocked);
+        QCOMPARE(r.item(api)->reason, blocked.reason);
+        QCOMPARE(r.show(api).value(QStringLiteral("denied_host")).toString(), QStringLiteral("model.test"));
+        QVERIFY(!r.show(api).value(QStringLiteral("refused_hosts")).toArray().isEmpty());
+    }
+
+    // Refused a host, it went on: the turn's end is what it would be without.
+    void queueRefusedHostItGotPastDoesNotBlock() {
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString past = QStringLiteral("qrfpa"), later = QStringLiteral("qrfpb");
+        LimitedAgents* net = nullptr;
+        const auto cleanup = qScopeGuard([&] { delete net; });
+        QVERIFY(toldWorkers(r, "[sandbox]\nallow_hosts = [\"good.test\"]\n", {past, later}, {}, false, [&] { net = new LimitedAgents(r); }));
+        const QByteArray turn = LimitedAgents::net("Do") + "hook busy\nnet good.test\nnet evil.test\n";
+        // By the way, and nothing on its screen of it.
+        tell(r, past, turn + "echo 'All done.'\nsleep 0.5\nhook done\necho ended >\"$d/ended\"\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("ended")).contains("ended"), 15000);
+        QTest::qWait(1000);
+        QCOMPARE(r.item(past)->state, queue::State::Running);
+        QCOMPARE(r.show(past).value(QStringLiteral("refused_hosts")).toArray().size(), 1);
+        // Two tools after it, its model's own trouble is that.
+        tell(r, later, turn + "echo 'curl: (56) CONNECT tunnel failed, response 403: evil.test'\nsleep 0.3\nhook busy\nsleep 0.3\nhook busy\n"
+                              "echo '  ⎿  API Error: 500 Internal server error'\nsleep 0.5\nhook done\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(later)->state == queue::State::Blocked, 15000);
+        QCOMPARE(queue::blockedKind(*r.item(later)), QStringLiteral("api_error"));
+        // The next turn, one it does stop on.
+        tell(r, past, turn + "echo 'I could not download it: evil.test is not reachable.'\nsleep 0.5\nhook done\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(past)->state == queue::State::Blocked, 15000);
+        QCOMPARE(r.item(past)->reason, QStringLiteral("sandbox denied: evil.test"));
+    }
+
+    void queueReviewerStoppedByARefusedHost() {
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"accept\"\n[sandbox]\nallow_hosts = [\"good.test\"]\n"));
+        LimitedAgents net(r);
+        // The worker as ever, on the ordinary socket.
+        r.q.window->paneMeta = [inner = r.q.window->paneMeta](const QStringList& argv, QJsonObject& meta) {
+            if (argv.value(argv.size() - 1).contains(QStringLiteral("Review queue item"))) inner(argv, meta);
+        };
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "echo started >>\"$d/reviewers\"\n" + LimitedAgents::net("Review") +
+                      "hook busy\nnet model.test 3\necho 'API Error: Connection error.'\nsleep 0.5\nhook done\nsleep 60\n");
+        const QString id = QStringLiteral("qrfra");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(QJsonDocument(r.show(id)).toJson().contains("sandbox denied: model.test"), 40000);
+        QCOMPARE(r.item(id)->state, queue::State::Review);
+        QTest::qWait(1500);
+        QCOMPARE(r.q.rig.read(QStringLiteral("reviewers")).count("started"), 1);
     }
 
     // A wait that gives up (check_wait) comes out too.
@@ -31622,6 +31767,92 @@ private slots:
         QCOMPARE(rig.connected, QStringList());
     }
 
+    // Its owner hears of each refusal, and of real data only: not of an answer
+    // the proxy wrote, nor of a host that's down.
+    void egressTellsWhatItRefusedAndReceived() {
+        egresstest::Rig rig;
+        QVERIFY(rig.start({"example.com", "down.example.com", "local.example.com"}));
+        rig.serve("example.com");
+        rig.names["down.example.com"] << QHostAddress("93.184.215.99");
+        rig.serve("local.example.com", "10.0.0.5");
+        QStringList refused;
+        int received = 0;
+        rig.proxy->onRefused = [&](const QString& host, quint16 port) { refused << QStringLiteral("%1 %2").arg(host).arg(port); };
+        rig.proxy->onReceived = [&] { ++received; };
+        for (const char* target : {"evil.test:8443", "local.example.com:443", "[::1]:443", "down.example.com:443"}) {
+            egresstest::Client c(rig.path, egresstest::connectRequest(target));
+            QTRY_VERIFY2(c.ended(), target);
+        }
+        QCOMPARE(refused, (QStringList{"evil.test 8443", "local.example.com 443", "[::1] 443"}));
+        egresstest::Client c(rig.path, egresstest::connectRequest("example.com:443"));
+        QTRY_COMPARE(c.status(), 200);
+        QTest::qWait(100);
+        QCOMPARE(received, 0);
+        c.send("ping");
+        QTRY_VERIFY(c.got.endsWith("ping"));
+        QVERIFY(received > 0);
+        QCOMPARE(refused.size(), 3);
+    }
+
+    void refusedHostsKeepNamesAndCountsOnly() {
+        RefusedHosts r;
+        QVERIFY(r.add("Evil.Test", 443) && r.add("evil.test", 8443) && r.add("evil.test", 443));
+        QCOMPARE(r.hosts().size(), 2);
+        QCOMPARE(r.hosts()[0].entry(), QString("evil.test"));
+        QCOMPARE(r.hosts()[0].count, 2);
+        QCOMPARE(r.hosts()[1].entry(), QString("evil.test:8443"));
+        QVERIFY(r.add("[::1]", 443) && r.add("10.0.0.1", 80));
+        QCOMPARE(r.hosts()[0].entry(), QString("10.0.0.1:80"));
+        // Whatever a program puts there instead of a host isn't kept.
+        for (const char* text : {"", "https://evil.test/?key=secret", "evil.test/secret", "user:secret@evil.test", "a b",
+                                 "fe80::1%secret", "\x1b[31mred"})
+            QVERIFY2(!r.add(QString::fromLatin1(text), 443), text);
+        QCOMPARE(r.hosts().size(), 4);
+
+        const RefusedHosts back = RefusedHosts::fromJson(r.toJson());
+        QCOMPARE(back.toJson(), r.toJson());
+        QCOMPARE(RefusedHosts::ofEntry("evil.test:8443").hosts().value(0).port, quint16(8443));
+        QCOMPARE(RefusedHosts::ofEntry("evil.test").hosts().value(0).port, quint16(443));
+        QVERIFY(RefusedHosts::ofEntry("evil.test:x").isEmpty() && RefusedHosts::ofEntry("/usr/x").isEmpty());
+
+        // Capped: the one refused longest ago makes way, its count kept.
+        RefusedHosts many;
+        many.add("first.test", 443);
+        many.add("first.test", 443);
+        for (int i = 0; i < RefusedHosts::kMax; ++i) many.add(QStringLiteral("h%1.test").arg(i), 443);
+        QCOMPARE(many.hosts().size(), RefusedHosts::kMax);
+        QCOMPARE(many.dropped(), 2);
+        QCOMPARE(many.hosts().last().name, QString("h0.test"));
+        QCOMPARE(RefusedHosts::fromJson(many.toJson()).toJson(), many.toJson());
+    }
+
+    void refusedHostsSayWhatWouldAllowThem() {
+        using Hosts = std::optional<QStringList>;
+        const RefusedHosts::Host host{"evil.test", 8443, 1};
+        const QStringList had{"good.test"};
+        Sandbox::Profile with, without;
+        with.path = without.path = "/r/site";
+        with.hosts = QStringList{"api.test"};
+        Sandbox::AllowHost a = Sandbox::allowHost(host, had, Hosts(had), nullptr);
+        QCOMPARE(a.line, QString("allow_hosts = [\"good.test\", \"evil.test:8443\"]"));
+        QCOMPARE(a.table, QString("[sandbox]"));
+        QVERIFY(a.note.isEmpty());
+        QCOMPARE(Sandbox::allowHost(host, had, Hosts(had), &without).line, a.line);
+        // A profile's own list, where fewer panes get it.
+        a = Sandbox::allowHost(host, had, Hosts(had), &with);
+        QCOMPARE(a.line, QString("allow_hosts = [\"api.test\", \"evil.test:8443\"]"));
+        QCOMPARE(a.table, QString("[[sandbox.profile]] with path = \"/r/site\""));
+        QCOMPARE(Sandbox::allowHost(host, {}, Hosts(QStringList()), nullptr).line, QString("allow_hosts = [\"evil.test:8443\"]"));
+        // No line where it wouldn't help.
+        for (const Sandbox::AllowHost& none :
+             {Sandbox::allowHost({"10.0.0.1", 443, 1}, had, Hosts(had), nullptr), Sandbox::allowHost({"good.test", 443, 1}, had, Hosts(had), nullptr),
+              Sandbox::allowHost(host, had, Hosts(QStringList{"*.test:8443"}), nullptr), Sandbox::allowHost(host, had, std::nullopt, nullptr)})
+            QVERIFY(none.line.isEmpty() && !none.note.isEmpty());
+        QCOMPARE(Sandbox::networkMode(true, false), QString("open"));
+        QCOMPARE(Sandbox::networkMode(true, true), QString("listed"));
+        QCOMPARE(Sandbox::networkMode(false, true), QString("offline"));
+    }
+
     void egressRefusesNamesOfNonPublicAddresses() {
         egresstest::Rig rig;
         QVERIFY(rig.start({"*.example.com"}));
@@ -31938,6 +32169,11 @@ private slots:
         QVERIFY2(without.contains("listed: HTTP/1.1 502"), without + gone->readAllStandardError());
     }
 
+    static QJsonObject refusedHost(const char* host, int port, int count, const char* line) {
+        return {{QStringLiteral("host"), QString::fromLatin1(host)}, {QStringLiteral("port"), port}, {QStringLiteral("count"), count},
+                {QStringLiteral("config_line"), QString::fromLatin1(line)}, {QStringLiteral("config_table"), QStringLiteral("[sandbox]")}};
+    }
+
     void limitedPaneReachesOnlyItsHosts() {
         QVERIFY2(QFileInfo(NestRig::helper(kSandboxNetHelper)).isExecutable(), "cortland-sandbox-net not built in build/tools (bin/build)");
         REQUIRE_BWRAP();
@@ -31985,9 +32221,23 @@ private slots:
                                          .value(QStringLiteral("result")).toObject();
             QCOMPARE(info.value(QStringLiteral("network")).toBool(), true);
             QCOMPARE(info.value(QStringLiteral("allow_hosts")).toArray(), QJsonArray{QStringLiteral("good.test")});
+            QCOMPARE(info.value(QStringLiteral("network_mode")).toString(), QStringLiteral("listed"));
+            // What it was refused, the latest first, and how to allow each.
+            QCOMPARE(info.value(QStringLiteral("refused_hosts")).toArray(),
+                     (QJsonArray{refusedHost("good.test", 22, 1, "allow_hosts = [\"good.test\", \"good.test:22\"]"),
+                                 refusedHost("evil.test", 443, 1, "allow_hosts = [\"good.test\", \"evil.test\"]")}));
         }
         QCOMPARE(l.fromCheck(), limited);
         QCOMPARE(l.proxyFolders(), folders);  // the check's own is gone
+        // One that fails says what its proxy refused; that isn't the pane's.
+        const QByteArray checks = l.rig.read(QStringLiteral("repo/.cortland/verify.toml"));
+        l.rig.write(QStringLiteral("repo/.cortland/verify.toml"), QByteArray(checks).replace("check.txt\"", "check.txt; exit 1\""));
+        const QJsonObject failing = l.rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                               {QStringLiteral("pane_id"), l.rig.pane}, {QStringLiteral("wait"), true}});
+        QVERIFY2(QJsonDocument(failing).toJson().contains("its sandbox refused good.test:22, evil.test (allow_hosts"),
+                 QJsonDocument(failing).toJson());
+        l.probed(QStringLiteral("check.txt"));
+        l.rig.write(QStringLiteral("repo/.cortland/verify.toml"), checks);
 
         // The file now allows more, and another cortlandd takes over: a pane
         // already running keeps what it had, and so do its checks.
@@ -32006,6 +32256,16 @@ private slots:
             QVERIFY(pane.attach(l.rig.session, 80, 24, 0, 0));
             QCOMPARE(l.fromPane(pane), limited);
             QCOMPARE(l.fromCheck(), limited);
+            // Counted on from the last cortlandd's; the checks' own aren't the
+            // pane's. config.toml has one of them by now.
+            const QJsonArray counted = l.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")},
+                                                  {QStringLiteral("pane_id"), l.rig.pane}})
+                                           .value(QStringLiteral("result")).toObject().value(QStringLiteral("refused_hosts")).toArray();
+            QCOMPARE(counted.size(), 2);
+            QCOMPARE(counted[0].toObject(), refusedHost("good.test", 22, 2, "allow_hosts = [\"good.test\", \"evil.test\", \"good.test:22\"]"));
+            QCOMPARE(counted[1].toObject().value(QStringLiteral("count")).toInt(), 2);
+            QVERIFY(counted[1].toObject().value(QStringLiteral("note")).toString().contains(QStringLiteral("allows it now")));
+            QVERIFY(!counted[1].toObject().contains(QStringLiteral("config_line")));
 
             // With the helper gone there's nothing, not everything.
             pane.write("for p in /proc/[0-9]*; do case $(cat $p/comm) in cortland-sandbo*) kill -9 ${p#/proc/};; esac; done\n");

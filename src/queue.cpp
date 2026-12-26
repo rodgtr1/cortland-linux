@@ -5090,6 +5090,76 @@ QString sandboxDenialLine(const QString& screen) {
     return lastMatchingLine(screen, re);
 }
 
+QString deniedHost(const Item& it) {
+    if (it.state != State::Blocked) return {};
+    static const QRegularExpression re(QStringLiteral("^%1: ((?=[^:]*\\.|[^.]*:.*:)[a-z0-9.:\\[\\]-]+)$").arg(QLatin1String(kSandboxReason)));
+    return re.match(it.reason).captured(1);
+}
+
+QString networkErrorLine(const QString& screen) {
+    // Claude Code's, Codex's, Pi's, curl's, npm's, git's and Python's wording.
+    static const QRegularExpression re(
+        QStringLiteral("(API Error:(?!\\s*\\d{3}\\b)|(unable|failed|couldn.?t|could not|can.?t|cannot) (to )?(connect|reach|resolve)|"
+                       "connect(ion)? (tunnel )?(error|failed|refused|reset|closed|timed out)|network (error|is unreachable)|"
+                       "fetch failed|error sending request|stream disconnected|tunnel(l?ing)? (failed|socket|connection)|"
+                       "proxy (error|response|responded|connect)|ECONN(REFUSED|RESET|ABORTED)|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|"
+                       "\\b403\\b|forbidden|list of allowed hosts)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return lastMatchingLine(screen, re);
+}
+
+void NetworkTurn::refused(const QString& host) {
+    Refusal r{host, 0, 0};
+    for (qsizetype i = 0; i < m_refusals.size(); ++i)
+        if (m_refusals[i].host == host) {
+            r = m_refusals.takeAt(i);
+            break;
+        }
+    ++r.count;
+    r.busyAfter = 0;
+    m_refusals << r;
+    if (m_refusals.size() > 50) m_refusals.removeFirst();
+}
+
+void NetworkTurn::agentBusy() {
+    for (Refusal& r : m_refusals) ++r.busyAfter;
+}
+
+void NetworkTurn::restart(bool received) {
+    m_refusals.clear();
+    m_received = received;
+}
+
+QString NetworkTurn::stoppedBy(const QString& screen) const {
+    // One report may be the end of the very tool call that was refused; a
+    // second is the agent going on.
+    QList<Refusal> last;
+    for (const Refusal& r : m_refusals)
+        if (r.busyAfter < 2) last << r;
+    if (last.isEmpty()) return {};
+    // An agent that can't reach its model asks again and again; what it only
+    // asked for by the way (a version check, metrics) it asked once or twice.
+    auto most = [](const QList<Refusal>& of) {
+        const Refusal* best = nullptr;
+        for (const Refusal& r : of)
+            if (!best || r.count >= best->count) best = &r;
+        return best ? best->host : QString();
+    };
+    if (!m_received) return most(last);
+    // Rows run together too: a narrow pane wraps a name.
+    QString joined;
+    for (const QString& row : screen.split(QLatin1Char('\n'))) joined += row.trimmed();
+    auto named = [&](const Refusal& r) {
+        const QString name = r.host.count(QLatin1Char(':')) == 1 ? r.host.section(QLatin1Char(':'), 0, 0) : r.host;
+        return screen.contains(name, Qt::CaseInsensitive) || joined.contains(name, Qt::CaseInsensitive);
+    };
+    if (std::any_of(m_refusals.cbegin(), m_refusals.cend(), named)) {
+        last.erase(std::remove_if(last.begin(), last.end(), [&](const Refusal& r) { return !named(r); }), last.end());
+        return most(last);
+    }
+    return networkErrorLine(screen).isEmpty() ? QString() : most(last);
+}
+
 QString apiErrorLine(const QString& screen) {
     static const QRegularExpression re(QStringLiteral("^\\W*(API Error:.*)$"), QRegularExpression::CaseInsensitiveOption);
     const QStringList lines = screen.split(QLatin1Char('\n'));

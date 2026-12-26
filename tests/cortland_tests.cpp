@@ -23172,6 +23172,95 @@ private slots:
         QCOMPARE(QDir(home.filePath(".claude")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList());
     }
 
+    // A pane limited to listed hosts, refused two others: its badge says how
+    // many, and a click shows which, how often and what would allow each.
+    // (A screenshot in CORTLAND_PROOF_SHOT_DIR when it's set.)
+    void sandboxBadgeShowsRefusedHosts() {
+        REQUIRE_BWRAP();
+        const QString tools = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../tools");
+        if (!QFileInfo(tools + "/cortland-sandbox-net").isExecutable()) QSKIP("cortland-sandbox-net not built in build/tools");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        Sandbox::setNetHelperFolder([tools] { return tools; });
+        const auto restore = qScopeGuard([] { Sandbox::setNetHelperFolder({}); });
+        EndSessionsRig rig;
+        QVERIFY(rig.ready());
+        QVERIFY(rig.eval("grids.itemAt(0).activeView.sandboxNetworkMode").toString().isEmpty());
+        QDir().mkpath(rig.dir.filePath("work"));
+        doctortest::writeFile(rig.dir.filePath("config.toml"),
+                              "[shell]\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"exec cat\"]\nintegration = false\n"
+                              "[sandbox]\nallow_hosts = [\"api.anthropic.com\", \"platform.claude.com\"]\n");
+        QTRY_COMPARE(rig.config->sandboxHosts().size(), 2);
+        rig.eval(QString("win.openTab(null, '%1', '', true, { sandbox: true })").arg(rig.dir.filePath("work")));
+        QTRY_COMPARE(rig.tabs(), 2);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.running(1), 15000);
+        QCOMPARE(rig.eval("grids.itemAt(1).activeView.sandboxNetworkMode").toString(), QString("listed"));
+        QTRY_VERIFY(rig.find("sandboxBadge"));
+        QCOMPARE(rig.find("sandboxBadgeText")->property("text").toString(), QString("Sandboxed · listed hosts"));
+
+        const QString line = "allow_hosts = [\"api.anthropic.com\", \"platform.claude.com\", \"registry.npmjs.org\"]";
+        rig.automation.applyDaemonStateEvent(
+            {{"kind", "refused_hosts"}, {"paneId", rig.pane(1)}, {"refused_dropped", 7},
+             {"refused_hosts", QJsonArray{QJsonObject{{"host", "registry.npmjs.org"}, {"port", 443}, {"count", 3},
+                                                      {"config_line", line}, {"config_table", "[sandbox]"}},
+                                          QJsonObject{{"host", "10.0.0.5"}, {"port", 8080}, {"count", 1},
+                                                      {"note", "An address can't be allowed, only a host name."}}}}});
+        QTRY_COMPARE(rig.find("sandboxBadgeText")->property("text").toString(), QString("Sandboxed · listed hosts · 2 refused"));
+        QVERIFY(!rig.find("refusedHosts"));
+        rig.press("sandboxBadge");
+        QTRY_VERIFY(rig.find("refusedHosts"));
+        QVERIFY(rig.find("sandboxAbout")->property("text").toString().contains("Network: only api.anthropic.com, platform.claude.com."));
+        QCOMPARE(rig.find("refusedHost")->property("text").toString(), QString("registry.npmjs.org:443 · refused 3 times"));
+        QCOMPARE(rig.find("refusedConfigLine")->property("text").toString(), line);
+        rig.shot("refused-hosts-pane");
+        QTest::keyClick(rig.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rig.find("refusedHosts"));
+    }
+
+    // [sandbox] allow_hosts and the helper that holds panes to it: how many
+    // entries are wrong, never which.
+    void doctorChecksAllowedHosts() {
+        QTemporaryDir home, app;
+        QVERIFY(home.isValid() && app.isValid());
+        doctortest::EnvGuard env;
+        env.unset("CORTLAND_DAEMON_BIN");
+        doctor::Options o;
+        o.home = home.path();
+        o.appDirectory = app.path();
+        o.controlSocket = home.filePath("c.sock");
+        o.daemonSocket = home.filePath("d.sock");
+        doctortest::writeFile(app.filePath("cortlandd"), "#!/bin/sh\n", true);
+        using S = doctor::Status;
+        QString detail;
+        auto look = [&](const QByteArray& config, const char* id) {
+            doctortest::writeFile(home.filePath(".config/cortland/config.toml"), config);
+            const QList<doctor::Check> checks = doctor::run(o);
+            const doctor::Check* c = doctortest::find(checks, QString::fromLatin1(id));
+            detail = c ? c->detail : QString();
+            const QString report = doctor::format(checks);
+            return c && !report.contains("secret") ? c->status : S(-1);
+        };
+        QCOMPARE(look("", "sandbox.hosts"), S::Ok);
+        QVERIFY2(detail.contains("not limited"), qPrintable(detail));
+        QCOMPARE(look("", "sandbox.helper"), S::Warn);
+        const QByteArray good = "[sandbox]\nallow_hosts = [\"secret.example.com\"]\n";
+        QCOMPARE(look(good, "sandbox.helper"), S::Fail);
+        doctortest::writeFile(app.filePath("cortland-sandbox-net"), "#!/bin/sh\n", true);
+        QCOMPARE(look(good, "sandbox.helper"), S::Ok);
+        QCOMPARE(look(good, "sandbox.hosts"), S::Ok);
+        QVERIFY2(detail.contains("1 allow_hosts"), qPrintable(detail));
+        QCOMPARE(look("[sandbox]\nallow_hosts = []\n", "sandbox.hosts"), S::Ok);
+        QVERIFY2(detail.contains("limited to none"), qPrintable(detail));
+        // A profile's too.
+        QCOMPARE(look(good + "[[sandbox.profile]]\npath = \"/secret\"\nallow_hosts = [\"https://secret.test/x\", \"ok.test\"]\n",
+                      "sandbox.hosts"), S::Warn);
+        QVERIFY2(detail.startsWith("1 of 3 "), qPrintable(detail));
+        QCOMPARE(look("[sandbox]\nallow_hosts = 5\n", "sandbox.hosts"), S::Warn);
+        QVERIFY2(detail.contains("isn't a list"), qPrintable(detail));
+        QCOMPARE(look("[sandbox]\nallow_hosts = [secret\n", "sandbox.hosts"), S::Warn);
+        QVERIFY2(detail.contains("valid TOML"), qPrintable(detail));
+    }
+
     // Hooks whose skills are gone: a warning that names the missing ones, and
     // the command it gives, run as the built binary, puts them back.
     void doctorNamesMissingSkills() {

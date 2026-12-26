@@ -1,5 +1,7 @@
 #include "allowedhosts.h"
 
+#include <QHostAddress>
+
 #include <algorithm>
 
 namespace {
@@ -90,4 +92,60 @@ bool AllowedHosts::allowsNoMoreThan(const AllowedHosts& other) const {
             return theirs.wildcard && (mine.name == theirs.name || theirs.covers(mine.name));
         });
     });
+}
+
+QString RefusedHosts::Host::entry() const {
+    if (port == AllowedHosts::kDefaultPort) return name;
+    return (name.contains(u':') ? QStringLiteral("[%1]:%2") : QStringLiteral("%1:%2")).arg(name).arg(port);
+}
+
+bool RefusedHosts::add(const QString& name, quint16 port) {
+    QString host = name.toLower();
+    if (!AllowedHosts::isHostName(host)) {
+        // An address only as Qt writes it: what a program sent in its place may
+        // be anything with a colon in it, a URL say.
+        if (host.startsWith(u'[') && host.endsWith(u']')) host = host.mid(1, host.size() - 2);
+        const QHostAddress address(host);
+        if (address.isNull() || !address.scopeId().isEmpty()) return false;
+        host = address.toString();
+    }
+    const auto at = std::find_if(m_hosts.begin(), m_hosts.end(),
+                                 [&](const Host& h) { return h.name == host && h.port == port; });
+    if (at != m_hosts.end()) {
+        ++at->count;
+        std::rotate(m_hosts.begin(), at, at + 1);
+        return true;
+    }
+    if (m_hosts.size() >= kMax) m_dropped += m_hosts.takeLast().count;
+    m_hosts.prepend({host, port, 1});
+    return true;
+}
+
+QJsonObject RefusedHosts::toJson() const {
+    QJsonArray list;
+    for (const Host& h : m_hosts)
+        list << QJsonObject{{QStringLiteral("host"), h.name}, {QStringLiteral("port"), h.port}, {QStringLiteral("count"), h.count}};
+    return {{QStringLiteral("hosts"), list}, {QStringLiteral("dropped"), m_dropped}};
+}
+
+RefusedHosts RefusedHosts::fromJson(const QJsonObject& o) {
+    RefusedHosts out;
+    const QJsonArray list = o.value(QStringLiteral("hosts")).toArray();
+    for (auto it = list.end(); it != list.begin();) {  // the latest is added last
+        const QJsonObject h = (--it)->toObject();
+        const int port = h.value(QStringLiteral("port")).toInt();
+        if (port < 1 || port > 65535 || !out.add(h.value(QStringLiteral("host")).toString(), quint16(port))) continue;
+        out.m_hosts.first().count = std::max<qint64>(1, h.value(QStringLiteral("count")).toInteger(1));
+    }
+    out.m_dropped += std::max<qint64>(0, o.value(QStringLiteral("dropped")).toInteger());
+    return out;
+}
+
+RefusedHosts RefusedHosts::ofEntry(const QString& entry) {
+    RefusedHosts out;
+    const qsizetype colon = entry.lastIndexOf(u':');
+    const bool hasPort = colon > 0 && (entry.count(u':') == 1 || entry.at(colon - 1) == u']');
+    const quint16 port = hasPort ? AllowedHosts::parsePort(entry.mid(colon + 1)) : AllowedHosts::kDefaultPort;
+    if (port) out.add(hasPort ? entry.left(colon) : entry, port);
+    return out;
 }

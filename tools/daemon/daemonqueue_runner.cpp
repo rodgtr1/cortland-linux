@@ -1030,6 +1030,12 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
     if (!t || !w || t->done) return true;
     // Its conversation, if its pane wasn't there yet as it started.
     queueRecordConversation(childId);
+    // A turn that's over, however it ended: what its sandbox's proxy saw in it
+    // says nothing about the next one.
+    const auto turnOver = qScopeGuard([this, childId, over = event.value(QStringLiteral("type")).toString() != QLatin1String("agent_state") ||
+                                                             event.value(QStringLiteral("state")).toString() == QLatin1String("done")] {
+        if (DaemonSession* s = over ? findSessionByPaneId(childId) : nullptr) s->networkTurn.restart();
+    });
     // The item's reviewer, not its worker.
     if (w->role == QLatin1String("reviewer")) {
         queueReviewerEvent(root, *t, *w, event);
@@ -1067,8 +1073,15 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
         return true;
     }
     if (type == QLatin1String("exit")) {
-        if (item->state == queue::State::Blocked) queue::apply(*item, queue::Event::Answer);
         const int code = event.value(QStringLiteral("exit_code")).toInt();
+        // An agent that gives up on a host its sandbox refused may exit rather
+        // than end its turn: the refusal is what to say, not the exit.
+        if (code > 0 && (!queue::deniedHost(*item).isEmpty() ||
+                         (item->state == queue::State::Running && queueStoppedByHost(root, *item, childId)))) {
+            queueTick(root);
+            return true;
+        }
+        if (item->state == queue::State::Blocked) queue::apply(*item, queue::Event::Answer);
         if (queueApply(root, *item, queue::Event::Exit, nullptr,
                          code < 0 ? QStringLiteral("the worker ended") : QStringLiteral("the worker exited (code %1)").arg(code)))
             queue::saveItem(qdir, *item);
@@ -1119,9 +1132,33 @@ void DaemonServer::queueMessaged(const QString& paneId) {
     }
 }
 
+QString DaemonServer::queueRefusedHost(const QString& paneId) const {
+    const DaemonSession* s = findSessionByPaneId(paneId);
+    if (!s || !s->sandboxHosts()) return {};
+    return s->networkTurn.stoppedBy(headlessvt::readVisible(s->replay.snapshot(), s->lastCols, s->lastRows, 20));
+}
+
+bool DaemonServer::queueStoppedByHost(const QString& root, queue::Item& item, const QString& paneId) {
+    const QString host = queueRefusedHost(paneId);
+    if (host.isEmpty() ||
+        !queueApply(root, item, queue::Event::Ask, nullptr, QLatin1String(queue::kSandboxReason) + QStringLiteral(": ") + host))
+        return false;
+    queue::saveItem(queue::queueDir(root), item);
+    if (m_tasks.contains(item.task))
+        logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
+                  QStringLiteral("%1 stopped after its sandbox refused %2, which allow_hosts in config.toml doesn't list. "
+                                 "Add it there and run the item again, or tell the worker how to do without it.")
+                      .arg(item.workerId, host));
+    queueNeedsYou(root, item, paneId);
+    return true;
+}
+
 void DaemonServer::queueTurnEnded(const QString& root, queue::Item& item, const QString& paneId) {
     const DaemonSession* s = findSessionByPaneId(paneId);
     if (!s) return;
+    // First: the agent shows a refusal as a network or API error, and can't
+    // have hit a limit of a model it didn't reach.
+    if (queueStoppedByHost(root, item, paneId)) return;
     const QString screen = headlessvt::readVisible(s->replay.snapshot(), s->lastCols, s->lastRows, 20);
     const QString qdir = queue::queueDir(root);
     if (const QString line = queue::rateLimitLine(screen); !line.isEmpty()) {

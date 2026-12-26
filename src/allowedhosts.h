@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -43,4 +45,37 @@ private:
         bool covers(const QString& host) const;
     };
     QList<Entry> m_entries;
+};
+
+// The hosts a sandbox's proxy refused: each one's name, port and how often.
+// Never more of a request than that. Capped, as a program inside picks the names.
+class RefusedHosts {
+public:
+    static constexpr int kMax = 50;
+    struct Host {
+        QString name;  // a host name in lower case, or an address
+        quint16 port = 0;
+        qint64 count = 0;
+        // As allow_hosts would have it: "example.com", "example.com:8443".
+        QString entry() const;
+    };
+
+    // False, and nothing kept, when `name` is neither a host name nor an address.
+    // Past kMax the one refused longest ago makes way.
+    bool add(const QString& name, quint16 port);
+    // The latest refused first.
+    const QList<Host>& hosts() const { return m_hosts; }
+    bool isEmpty() const { return m_hosts.isEmpty(); }
+    // Refusals of the hosts that made way.
+    qint64 dropped() const { return m_dropped; }
+
+    // {hosts: [{host, port, count}], dropped}, to hand to the next cortlandd.
+    QJsonObject toJson() const;
+    static RefusedHosts fromJson(const QJsonObject& o);
+    // One host as Host::entry writes it; empty when `entry` isn't one.
+    static RefusedHosts ofEntry(const QString& entry);
+
+private:
+    QList<Host> m_hosts;
+    qint64 m_dropped = 0;
 };

@@ -27,6 +27,7 @@ public:
                 m_begin = 0;
                 m_end = n > 0 ? size_t(n) : 0;
                 m_ended = n <= 0;  // the end, or a broken connection
+                m_read += m_end;
             }
             while (m_begin < m_end) {
                 const ssize_t n = ::send(to, m_buffer.get() + m_begin, m_end - m_begin, MSG_NOSIGNAL);
@@ -58,10 +59,13 @@ public:
     bool wantsRead() const { return !m_ended && m_begin == m_end; }
     bool wantsWrite() const { return m_begin < m_end; }
     bool done() const { return m_done; }
+    // Bytes read so far, what was preloaded aside.
+    size_t bytesRead() const { return m_read; }
 
 private:
     std::unique_ptr<char[]> m_buffer;
     size_t m_begin = 0, m_end = 0;
+    size_t m_read = 0;
     bool m_ended = false;  // nothing more to read
     bool m_done = false;   // and all of it passed on
 };

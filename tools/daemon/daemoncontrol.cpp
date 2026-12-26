@@ -272,6 +272,9 @@ void DaemonServer::applyConfig() {
     m_approvalDesk->setContextLines(
         m_config ? m_config->value(QStringLiteral("diff"), QStringLiteral("context_lines"), 3).toInt() : 3);
     if (!m_config) return;
+    // The line that would allow each may be another now.
+    for (const DaemonSession* s : std::as_const(m_sessions))
+        if (!s->refusedHosts.isEmpty()) refusedHostsChanged(s->id);
     if (m_risk) m_risk->setEnabled(m_config->alarmEnabled());
 
     m_rates = telemetry::defaultRates();
@@ -358,6 +361,40 @@ void DaemonServer::connectSessionAgent(DaemonSession* session) {
     const QString sid = session->id;
     connect(session->agent, &AgentStateDetector::stateChanged, this, [this, sid](AgentStateDetector::State) {
         onSessionAgentStateChanged(sid);
+    });
+    session->onHostRefused = [this, sid] { refusedHostsChanged(sid); };
+}
+
+QJsonArray DaemonServer::describeRefused(const RefusedHosts& refused, const QStringList& paneHosts,
+                                         const QString& workspace, const QString& gitCommonDir) const {
+    const QList<Sandbox::Profile> profiles = Sandbox::parseProfiles(m_config ? m_config->sandboxProfiles() : QVariantList{});
+    // As panelaunch::prepare matches it.
+    const Sandbox::Profile* profile = Sandbox::matchProfile(
+        profiles, workspace, gitCommonDir.isEmpty() ? workspace : QFileInfo(gitCommonDir).absolutePath());
+    const auto global = m_config && m_config->sandboxHostsLimited() ? std::optional(m_config->sandboxHosts()) : std::nullopt;
+    return Sandbox::describeRefused(refused, paneHosts, global, profile);
+}
+
+void DaemonServer::addRefusedHosts(const DaemonSession* s, QJsonObject& to) const {
+    if (s->refusedHosts.isEmpty()) return;
+    to[QStringLiteral("refused_hosts")] =
+        describeRefused(s->refusedHosts, s->sandboxHosts().value_or(QStringList()), s->sandboxRoot(),
+                        s->meta.value(QStringLiteral("sandboxGitCommonDir")).toString());
+    if (s->refusedHosts.dropped()) to[QStringLiteral("refused_dropped")] = s->refusedHosts.dropped();
+}
+
+void DaemonServer::refusedHostsChanged(const QString& sessionId) {
+    if (m_refusedToPush.contains(sessionId)) return;
+    m_refusedToPush.insert(sessionId);
+    QTimer::singleShot(300, this, [this, sessionId] {
+        m_refusedToPush.remove(sessionId);
+        const DaemonSession* s = m_sessions.value(sessionId, nullptr);
+        if (!s || !hasAttachedWindow()) return;
+        QJsonObject ev{{QStringLiteral("kind"), QStringLiteral("refused_hosts")},
+                       {QStringLiteral("sessionId"), sessionId},
+                       {QStringLiteral("paneId"), s->paneId()}};
+        addRefusedHosts(s, ev);
+        pushStateEvent(ev);
     });
 }
 
@@ -1121,6 +1158,7 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
     QJsonObject sessionsObj;
     for (const DaemonSession* s : orderedSessions()) {
         QJsonObject entry = s->agentStateJson();
+        addRefusedHosts(s, entry);
         entry[QStringLiteral("sessionId")] = s->id;
         entry[QStringLiteral("paneId")] = s->paneId();
         // Additive: a session started with no pane (task spawn --headless)
@@ -1508,7 +1546,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (restricted && !mayDrive(conn, sess, callerSession)) return refuse();
         const int protoVer = r.value(QStringLiteral("protocol_version")).toInt(0);
         if (protoVer < 2) sess->staleHelper = true;
-        if (sess->agent) sess->agent->handleToken(statusTok);
+        sess->agentToken(statusTok);
         conn->reply(ipcOk());
         return;
     }
@@ -1712,9 +1750,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (restricted && !maySee(conn, s, callerSession)) return refuse();
         QJsonObject info{{QStringLiteral("pane_id"), s->paneId()}, {QStringLiteral("sandboxed"), s->isSandboxed()}};
         if (s->isSandboxed()) {
+            const auto hosts = s->sandboxHosts();
             info[QStringLiteral("network")] = s->sandboxAllowNetwork();
-            if (const auto hosts = s->sandboxHosts())
-                info[QStringLiteral("allow_hosts")] = QJsonArray::fromStringList(*hosts);
+            info[QStringLiteral("network_mode")] = Sandbox::networkMode(s->sandboxAllowNetwork(), hosts.has_value());
+            if (hosts) info[QStringLiteral("allow_hosts")] = QJsonArray::fromStringList(*hosts);
+            addRefusedHosts(s, info);
             if (!s->sandboxRoot().isEmpty()) info[QStringLiteral("root")] = s->sandboxRoot();
             info[QStringLiteral("mounts")] = QJsonArray{};
         }

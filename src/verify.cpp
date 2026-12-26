@@ -1160,6 +1160,7 @@ public:
                 return;
             }
             m_proxy->removeFolderToo();
+            m_proxy->watch([this](const QString& host, quint16 port) { m_refused.add(host, port); });
         }
         auto* p = new QProcess;
         m_process = p;
@@ -1346,6 +1347,12 @@ private:
             m_waitedMs += m_waitClock.elapsed();
             m_waits = 0;
         }
+        // A command seldom says why the network failed.
+        if (s != State::Passed && !m_refused.isEmpty()) {
+            QStringList names;
+            for (const RefusedHosts::Host& h : m_refused.hosts()) names << h.entry();
+            take(VerifyModel::tr("\nCortland: its sandbox refused %1 (allow_hosts in config.toml).\n").arg(names.join(QStringLiteral(", "))).toUtf8());
+        }
         // Whatever it left behind in its group goes with it.
         stop();
         if (done) done(s, exitCode);
@@ -1353,6 +1360,7 @@ private:
 
     QPointer<QProcess> m_process;
     std::unique_ptr<SandboxProxy> m_proxy;
+    RefusedHosts m_refused;  // by it
     pid_t m_pgid = 0;    // its process group, while there may be anything in it
     QTimer m_timer;      // the run's budget, stopped while it waits
     QTimer m_waitTimer;  // the waits' budget, running while it waits

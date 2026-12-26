@@ -872,21 +872,85 @@ Item {
                 opacity: grid.activePane === entryId ? 0.95 : 0.6
                 Text {
                     id: sandboxText
+                    objectName: "sandboxBadgeText"
                     anchors.centerIn: parent
-                    text: !view.sandboxAllowNetwork ? qsTr("Sandboxed · offline")
-                        : view.sandboxHostsLimited ? qsTr("Sandboxed · listed hosts") : qsTr("Sandboxed")
+                    text: (view.sandboxNetworkMode === "offline" ? qsTr("Sandboxed · offline")
+                           : view.sandboxNetworkMode === "listed" ? qsTr("Sandboxed · listed hosts")
+                                                                  : qsTr("Sandboxed · open network"))
+                          + (view.refusedHosts.length > 0 ? qsTr(" · %1 refused").arg(view.refusedHosts.length) : "")
                     color: appTheme.accent
                     font.pixelSize: Math.round(10 * config.sidebarTextScale)
                     font.weight: Font.Medium
                 }
+                readonly property string about:
+                    qsTr("Runs in a bwrap sandbox: read-write in %1, no access to the rest of your home.")
+                        .arg(view.sandboxRoot.length > 0 ? view.sandboxRoot : qsTr("its workspace"))
+                    + "\n" + (view.sandboxNetworkMode === "offline" ? qsTr("Network: offline.")
+                              : view.sandboxNetworkMode !== "listed" ? qsTr("Network: open. It can reach any host, and this machine's localhost.")
+                              : view.sandboxHosts.length === 0 ? qsTr("Network: no host, as allow_hosts is empty.")
+                                                               : qsTr("Network: only %1.").arg(view.sandboxHosts.join(", ")))
                 HoverHandler { id: sandboxHover }
-                ToolTip.visible: sandboxHover.hovered
+                MouseArea {
+                    objectName: "sandboxBadge"
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: sandboxInfo.opened ? sandboxInfo.close() : sandboxInfo.open()
+                }
+                ToolTip.visible: sandboxHover.hovered && !sandboxInfo.visible
                 ToolTip.delay: 400
-                ToolTip.text: qsTr("Runs in a bwrap sandbox: read-write in %1, no access to the rest of your home.")
-                                  .arg(view.sandboxRoot.length > 0 ? view.sandboxRoot : qsTr("its workspace"))
-                              + (!view.sandboxHostsLimited || !view.sandboxAllowNetwork ? ""
-                                 : view.sandboxHosts.length === 0 ? "\n" + qsTr("It can reach no host: allow_hosts is empty.")
-                                 : "\n" + qsTr("It can reach only: %1").arg(view.sandboxHosts.join(", ")))
+                ToolTip.text: about + (view.refusedHosts.length > 0 ? "\n" + qsTr("Click to see the hosts it was refused.") : "")
+
+                // The same to stay open, with what the sandbox refused.
+                Popup {
+                    id: sandboxInfo
+                    objectName: "sandboxInfo"
+                    parent: sandboxBadge
+                    x: sandboxBadge.width - width
+                    y: sandboxBadge.height + 4
+                    width: Math.min(460, view.width - 20)
+                    height: Math.min(implicitHeight, view.height - 40)
+                    padding: 12
+                    focus: true  // for Escape; the terminal has it back after
+                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                    background: Rectangle {
+                        color: appTheme.mantle
+                        radius: Math.min(6, appTheme.radius)
+                        border.color: appTheme.surface0
+                    }
+                    contentItem: Flickable {
+                        implicitHeight: sandboxInfoText.implicitHeight
+                        contentHeight: sandboxInfoText.implicitHeight
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        Column {
+                            id: sandboxInfoText
+                            width: parent.width
+                            spacing: 10
+                            Text {
+                                objectName: "sandboxAbout"
+                                width: parent.width
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
+                                text: sandboxBadge.about
+                                color: appTheme.foreground
+                                font.pixelSize: 12
+                            }
+                            Text {
+                                visible: view.refusedHosts.length > 0
+                                text: qsTr("Hosts it was refused")
+                                color: appTheme.accent
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                            RefusedHosts {
+                                visible: hosts.length > 0
+                                width: parent.width
+                                hosts: view.refusedHosts
+                                dropped: view.refusedDropped
+                            }
+                        }
+                    }
+                }
             }
 
             FindBar {

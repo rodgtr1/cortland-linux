@@ -25,6 +25,10 @@ public:
     // stays, for the cortlandd that takes over: a running sandbox has it mounted.
     void removeFolderToo() { m_removeFolder = true; }
 
+    // Each host it refuses, and each time a listed one has sent something
+    // (EgressProxy::onRefused, onReceived).
+    void watch(std::function<void(const QString& host, quint16 port)> refused, std::function<void()> received = {});
+
     // For tests, which have no internet to reach. Null restores the real one.
     using Make = std::function<std::unique_ptr<cortlandd::EgressProxy>(const AllowedHosts&)>;
     static void setMakeForTest(Make make);

@@ -552,7 +552,15 @@ program ── 127.0.0.1:19128 ── cortland-sandbox-net ── Unix socket �
   so the folder isn't there and `bwrap` fails.
 - A check run in the pane's sandbox, here or in a window, opens a proxy of its
   own for as long as it runs, with the pane's list. It takes the list from the
-  sandbox's arguments (`CORTLAND_SANDBOX_HOSTS`, `Sandbox::listedHosts`).
+  sandbox's arguments (`CORTLAND_SANDBOX_HOSTS`, `Sandbox::listedHosts`). When
+  the check fails, its output ends with the hosts that proxy refused.
+- `cortlandd` keeps what a pane's proxy refused (`RefusedHosts`): host, port and
+  count, the latest 50. What was sent in place of a host is dropped unless it is
+  a host name or an address. It outlives a takeover (`refusedHosts` in the
+  session's `agentState`) and goes with the session. Windows get it in the
+  snapshot, on attach, and as a `StateEvent` of kind `refused_hosts`
+  (`sessionId`, `paneId`, and the fields of `pane_sandbox_info`), at most every
+  300 ms.
 
 ## Window Sync on Attach & Detach
 
