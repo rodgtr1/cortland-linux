@@ -71,8 +71,12 @@ struct Options {
     QString homeDir;
 };
 
-// The main repository's .git directory when `workspaceRoot` is a linked
-// worktree (its .git is a file reading "gitdir: ..."); empty otherwise.
+// The shared git directory when `workspaceRoot` is a linked worktree or a
+// submodule (its .git is a file reading "gitdir: ..."); empty otherwise. Only
+// when the repository points back at this workspace, since anyone can write a
+// .git file: a worktree must be registered in the repository's worktrees
+// folder, and a submodule's core.worktree must name it. A repository made
+// with --separate-git-dir has nothing pointing back, so it gives empty too.
 QString resolveGitCommonDir(const QString& workspaceRoot);
 // The repository or worktree root containing `directory`, or `directory`
 // itself when it isn't in one.
@@ -80,9 +84,12 @@ QString workspaceRootFor(const QString& directory);
 // Where a sandboxed pane starts and what it mounts. `confine` (a pane's
 // sandboxConfine) is {root, gitCommonDir}: when it has `root`, the workspace
 // is exactly that (none when it is empty or gone) and the start directory
-// stays inside it; `gitCommonDir`, when present, is used as given rather
-// than read from the workspace's .git, which a sandbox can write. Without
-// `root`, the workspace is the repository holding `startDirectory`.
+// stays inside it. `gitCommonDir`, when present, can only lose access: it is
+// kept while resolveGitCommonDir(root) still gives the same directory, and is
+// empty otherwise. One saved as empty stays empty, whatever the workspace's
+// .git says now, since a sandbox can write that. Without the key, it is
+// resolved from `root`. Without `root`, the workspace is the repository
+// holding `startDirectory`.
 struct Placement {
     QString workspaceRoot;
     QString gitCommonDir;
