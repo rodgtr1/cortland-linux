@@ -196,34 +196,6 @@ void linkIn(const QString& folder, const Workspace& w, Ledger& ledger, bool* oth
     });
 }
 
-// Moves what a sandbox put where a mount goes, and that can't take it, out of
-// the way: a link, or a file for a folder. bwrap wouldn't start.
-void clearMountPoints(const QString& folder, const QList<MountPoint>& mounts) {
-    const Fd staging = privatefiles::openFolder(folder);
-    auto aside = [&](int at, const QByteArray& name) {
-        const Fd kept = privatefiles::openFolderAt(staging.get(), "aside", true);
-        for (int i = 0; kept.ok() && i < 1000; ++i)
-            if (::renameat2(at, name.constData(), kept.get(), QByteArray::number(i).constData(), RENAME_NOREPLACE) == 0 ||
-                errno != EEXIST)
-                return;
-    };
-    for (const MountPoint& mount : mounts) {
-        Fd at = privatefiles::openFolder(folder + kCodex);
-        const QStringList parts = mount.path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-        for (qsizetype i = 0; i < parts.size() && at.ok(); ++i) {
-            const QByteArray name = QFile::encodeName(parts[i]);
-            const bool folderHere = i + 1 < parts.size() || mount.folder;
-            struct stat st {};
-            if (::fstatat(at.get(), name.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) break;
-            if (folderHere ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) {
-                aside(at.get(), name);
-                break;
-            }
-            if (i + 1 < parts.size()) at = privatefiles::openFolderAt(at.get(), name);
-        }
-    }
-}
-
 // Without anything called refresh_token, however deep. `blank` keeps the field,
 // empty: Codex takes an auth.json that lacks it for no login at all.
 QJsonValue withoutRefreshTokens(const QJsonValue& value, bool blank) {
@@ -371,6 +343,39 @@ QString workspaceFolder(const QString& base, const QString& root) {
 
 QString codexFolder(const QString& base, const QString& root) { return workspaceFolder(base, root) + kCodex; }
 
+void clearMountPoints(const QString& folder, const QString& inside, const QList<MountPoint>& mounts) {
+    const Fd staging = privatefiles::openFolder(folder);
+    auto aside = [&](int at, const QByteArray& name) {
+        const Fd kept = privatefiles::openFolderAt(staging.get(), "aside", true);
+        for (int i = 0; kept.ok() && i < 1000; ++i)
+            if (::renameat2(at, name.constData(), kept.get(), QByteArray::number(i).constData(), RENAME_NOREPLACE) == 0 ||
+                errno != EEXIST)
+                return;
+    };
+    for (const MountPoint& mount : mounts) {
+        Fd at = privatefiles::openFolder(inside);
+        const QStringList parts = mount.path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+        for (qsizetype i = 0; i < parts.size() && at.ok(); ++i) {
+            const QByteArray name = QFile::encodeName(parts[i]);
+            const bool folderHere = i + 1 < parts.size() || mount.folder;
+            struct stat st {};
+            if (::fstatat(at.get(), name.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) break;
+            if (folderHere ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) {
+                aside(at.get(), name);
+                break;
+            }
+            if (i + 1 < parts.size()) at = privatefiles::openFolderAt(at.get(), name);
+        }
+    }
+}
+
+void removeIfUnused(const QString& folder) {
+    static const QStringList ours{QStringLiteral("workspace.json"), QStringLiteral("aside")};
+    for (const QString& name : QDir(folder).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+        if (!ours.contains(name)) return;
+    QDir(folder).removeRecursively();
+}
+
 QString prepare(const QString& base, const Workspace& w, const QList<MountPoint>& mounts, QString* problem) {
     if (!QFileInfo(w.home + QStringLiteral("/.codex")).isDir()) return {};
     const QString folder = workspaceFolder(base, w.root);
@@ -385,7 +390,7 @@ QString prepare(const QString& base, const Workspace& w, const QList<MountPoint>
                                       "can't be written.").arg(folder);
         return {};
     }
-    clearMountPoints(folder, mounts);
+    clearMountPoints(folder, folder + kCodex, mounts);
     Ledger ledger(base);
     bool otherFileSystem = false;
     linkIn(folder, w, ledger, &otherFileSystem);
@@ -421,7 +426,9 @@ int tidy(const QString& base, const QStringList& liveRoots, qint64 maxAgeSeconds
         // The workspace file is written anew at each start.
         const bool old = QFileInfo(folder + kAbout).lastModified().toUTC() < cutoff;
         if (live || !old || !complete || w->root.isEmpty() || QFileInfo::exists(w->root)) continue;
-        if (QDir(folder).removeRecursively()) ++removed;
+        if (!QDir(folder + kCodex).removeRecursively()) continue;
+        removeIfUnused(folder);
+        ++removed;
     }
     return removed;
 }

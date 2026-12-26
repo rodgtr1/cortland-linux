@@ -101,6 +101,10 @@ struct Roots {
     QString codexSessions;   // <home>/.codex/sessions
     QString agyRoot;         // <home>/.gemini/antigravity-cli
     QString piSessions;      // <home>/.pi/agent/sessions
+    // <home>/.local/state/cortland/sandbox-agents: the agy folders of sandboxed
+    // panes, one or more for each workspace (agysandbox.h). agyRoot has links to
+    // their conversations while no sandbox runs; those are read here instead.
+    QString agySandboxes;
     static Roots forHome(const QString& home);
 };
 

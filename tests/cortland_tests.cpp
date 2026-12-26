@@ -67,6 +67,7 @@
 #include "serverbanner.h"
 #include "remotetransport.h"
 #include "sandbox.h"
+#include "agysandbox.h"
 #include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "bwraptest.h"
@@ -1406,8 +1407,15 @@ struct KeptRig {
 class CortlandTests : public QObject {
     Q_OBJECT
 
+    QTemporaryDir m_home;
+
 private slots:
     void initTestCase() {
+        // Nor the person's own files: a sandboxed pane's agents get copies of
+        // the logins in $HOME, and folders in its state folder.
+        QVERIFY(m_home.isValid());
+        qputenv("HOME", m_home.path().toLocal8Bit());
+        for (const char* v : {"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"}) qunsetenv(v);
         // Never touch the user's running cortlandd during unit tests.
         DaemonPty::setAutoStartEnabled(false);
         DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
@@ -6808,6 +6816,40 @@ private slots:
         QCOMPARE(alerted.count(), 0);
     }
 
+    // An agy conversation that sandboxed panes still have can't be resumed in an
+    // ordinary one: Session Recall says which to close, and opens nothing.
+    void recallSaysWhatHoldsAnAgyConversation() {
+        RecallRig r;
+        const QString id = "7ab0c3d1-3c29-47b3-85f5-000000000001", home = r.home.dir.path();
+        const QString folder = ".local/state/cortland/sandbox-agents/abc/";
+        const QString agy = folder + "agy/1/.gemini/antigravity-cli/";
+        r.home.write(folder + "workspace.json", QJsonDocument(QJsonObject{{"home", home}, {"root", home + "/code/shop"}}).toJson());
+        r.home.write(agy + "conversations/" + id + ".db", "DB");
+        r.home.write(agy + "brain/" + id + "/.system_generated/logs/transcript_full.jsonl",
+                     QJsonDocument(QJsonObject{{"type", "USER_INPUT"}, {"source", "USER_EXPLICIT"}, {"created_at", "2026-07-06T12:00:00Z"},
+                                               {"content", "<USER_REQUEST>\ndelta work\n</USER_REQUEST>"}}).toJson(QJsonDocument::Compact) + "\n");
+        r.home.write(folder + "agy/1/starting/pane", "");  // one is just opening
+        QDir().mkpath(home + "/.gemini/antigravity-cli");
+        r.recall.setWhyNot([&](const sessionrecall::Record& record) {
+            return agysandbox::whyNotOutside(panelaunch::sandboxAgentsBase(), QDir::homePath(), record.resumeId);
+        });
+        QVERIFY(r.w.ready());
+        const int tabs = r.w.tabs();
+        r.pick("delta");
+        QTRY_VERIFY2(r.w.alert().contains("~/code/shop") && r.w.alert().contains("Close them"), qPrintable(r.w.alert()));
+        QCOMPARE(r.w.tabs(), tabs);
+        r.w.shot("agy-conversation-in-use");
+        r.w.eval("alertDialog.close()");
+        // Once they're closed, it opens, through its link.
+        QVERIFY(QFile::remove(r.home.dir.filePath(folder + "agy/1/starting/pane")));
+        r.home.write("bin/agy", "#!/bin/sh\necho \"$@\" >> \"" + QFile::encodeName(home) + "/started\"\nexec cat\n");
+        QFile::setPermissions(r.home.dir.filePath("bin/agy"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        r.pick("delta");
+        QTRY_COMPARE(r.w.tabs(), tabs + 1);
+        QVERIFY(QFileInfo(home + "/.gemini/antigravity-cli/conversations/" + id + ".db").isSymLink());
+        QTRY_VERIFY2(r.home.started().join(' ').contains(id), qPrintable(r.home.started().join('\n')));
+    }
+
     // Picking a session still running in a pane goes to that pane, in its tab
     // and with the keys, rather than resuming it in a second one.
     void recallGoesToTheRunningPane() {
@@ -9191,8 +9233,7 @@ private slots:
         qunsetenv("XDG_RUNTIME_DIR");
         const QString unset = droppaths::pasteDirectory();
         if (!runtime.isEmpty()) qputenv("XDG_RUNTIME_DIR", runtime);
-        QVERIFY(unset.endsWith("/cortland/pastes"));
-        QVERIFY2(!unset.startsWith(QDir::tempPath() + "/"), qPrintable(unset));
+        QCOMPARE(unset, QDir::homePath() + "/.cache/cortland/pastes");
     }
 
     void proofFoldersArePrivatePerPaneAndPruned() {
@@ -13006,6 +13047,282 @@ private slots:
         QCOMPARE(codexsandbox::tidy(base, {app, other}, -60), 0);
         QCOMPARE(codexsandbox::tidy(base, {}, -60), 1);  // app's has some that aren't
         QVERIFY(!QFileInfo::exists(others) && QFileInfo(folder).isDir() && QFileInfo::exists(rollout(3)));
+    }
+
+    // agy keeps each conversation in a database and a folder, so in place of
+    // ~/.gemini/antigravity-cli a sandbox has the workspace's own folder, whose
+    // conversations are linked into the real one while no sandbox runs.
+    void sandboxLiveShowsOnlyThisProjectsAgy() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QByteArray oldHome = qgetenv("HOME"), oldState = qgetenv("XDG_STATE_HOME");
+        auto restore = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            if (oldState.isNull()) qunsetenv("XDG_STATE_HOME");
+            else qputenv("XDG_STATE_HOME", oldState);
+        });
+        qputenv("HOME", home.toUtf8());
+        qputenv("XDG_STATE_HOME", QFile::encodeName(home + "/elsewhere"));  // Cortland's state folder isn't there
+        const QString app = home + "/w/app", other = home + "/w/other", agy = home + "/.gemini/antigravity-cli";
+        for (const QString& d : {app + "/.git", other + "/.git", agy, home + "/.gemini/config", home + "/.gemini/antigravity/brain"})
+            QVERIFY(QDir().mkpath(d));
+        auto save = [&](const QString& path, const QByteArray& data) {
+            QDir().mkpath(QFileInfo(path).path());
+            write(path, data);
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        auto id = [](int n) { return QString("7ab0c3d1-3c29-47b3-85f5-%1").arg(n, 12, 10, QChar('0')); };
+        auto db = [&](int n) { return agy + "/conversations/" + id(n) + ".db"; };
+        auto log = [&](int n) { return agy + "/brain/" + id(n) + "/.system_generated/logs/transcript_full.jsonl"; };
+        auto step = [](const QString& words) {
+            return QString::fromUtf8(QJsonDocument(QJsonObject{{"type", "USER_INPUT"}, {"source", "USER_EXPLICIT"},
+                {"created_at", "2026-01-02T03:04:05Z"}, {"content", "<USER_REQUEST>\n" + words + "\n</USER_REQUEST>"}}).toJson(QJsonDocument::Compact));
+        };
+        // Begun before, or in an ordinary pane: no telling whose, so hidden.
+        save(db(1), "SECRET-DB");
+        save(log(1), step("SECRET-OLD").toUtf8() + '\n');
+        for (const char* f : {"history.jsonl", "conversation_summaries.db", "cache/last_conversations.json", "jetbox_summaries_proto.pb"})
+            save(agy + '/' + f, "SECRET-STATE");
+        save(home + "/.gemini/antigravity/brain/x", "SECRET-IDE");
+        save(agy + "/installation_id", "INSTALLED");
+        save(agy + "/cache/onboarding.json", "ONBOARDED");
+        save(agy + "/settings.json", "{\"SETTING\":1}");
+        const QString token = agy + "/antigravity-oauth-token";
+        save(token, R"({"token":{"access_token":"ACT","refresh_token":"REF"}})");
+        save(home + "/private/key", "PRIVATE");
+
+        const QString base = panelaunch::sandboxAgentsBase();
+        QStringList dirs;
+        auto tidyPanes = qScopeGuard([&] {
+            for (const QString& d : dirs)
+                if (!d.isEmpty()) QDir(d).removeRecursively();
+        });
+        panelaunch::ConfigFields cfg;
+        struct Pane {
+            QString id;
+            panelaunch::Result launch;
+        };
+        auto prepare = [&](const QString& directory, const QString& script) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.command = script;
+            const Pane p{req.paneId, panelaunch::prepare(panelaunch::buildSpec(cfg, req))};
+            dirs << p.launch.proofDir;
+            return p;
+        };
+        QString text;
+        auto exec = [&](const QString& program, const QStringList& args) {
+            QProcess p;
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(program, args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto end = [&](const Pane& p, const QString& root) {  // as cortlandd does when a pane ends
+            return QTest::qWaitFor([&] { return agysandbox::ended(base, root, p.id); }, 5000);
+        };
+        auto run = [&](const QString& root, const QString& script) {
+            const Pane p = prepare(root, script);
+            const int code = p.launch.ok ? exec(p.launch.program, p.launch.args) : -2;
+            return end(p, root) ? code : -3;
+        };
+        struct Running {
+            QProcess process;
+            void stop() {
+                process.write("\n");
+                process.waitForFinished(10000);
+            }
+            ~Running() { stop(); }
+        };
+        auto start = [&](Running& r, const Pane& p) {
+            r.process.setProcessChannelMode(QProcess::MergedChannels);
+            r.process.start(p.launch.program, p.launch.args);
+            return QTest::qWaitFor([&] { r.process.waitForReadyRead(10); return r.process.peek(9999).contains("READY"); }, 10000);
+        };
+        auto make = [&](int n, const QString& words) {
+            return "mkdir -p " + agy + "/conversations " + QFileInfo(log(n)).path() + "; printf %s DB-" + words + " > " + db(n) +
+                   "; echo '" + step(words) + "' > " + log(n) + "; ";
+        };
+        const auto roots = [&] { return sessionrecall::Roots::forHome(home); };
+        auto recalled = [&](int n) {
+            sessionrecall::Record found;
+            int times = 0;
+            for (const auto& r : sessionrecall::scanner::scan(roots()))
+                if (r.resumeId == id(n)) { found = r; ++times; }
+            return times == 1 ? found : sessionrecall::Record();
+        };
+        const QString everything = "ls -RA ~/.gemini; grep -rh . ~/.gemini 2>/dev/null; true";
+
+        // Nobody else's conversation, but the login, settings and first-run state.
+        QCOMPARE(run(app, everything), 0);
+        QVERIFY2(!text.contains("SECRET") && !text.contains(id(1)), qPrintable(text));
+        for (const char* mine : {"ACT", "SETTING", "INSTALLED", "ONBOARDED"}) QVERIFY2(text.contains(mine), qPrintable(text));
+        QVERIFY(run(app, "cat " + db(1)) != 0 && run(app, "echo x >> ~/.gemini/antigravity-cli/settings.json") != 0);
+
+        // One begun inside: found, resumed outside through its links, and back inside.
+        QCOMPARE(run(app, make(2, "MINE")), 0);
+        QVERIFY(QFileInfo(db(2)).isSymLink());
+        QCOMPARE(content(db(2)), "DB-MINE");
+        QCOMPARE(recalled(2).title, "MINE");
+        QCOMPARE(recalled(2).cwd, app);
+        QCOMPARE(sessionrecall::agentForLog(log(2), roots()), sessionrecall::Agent::Agy);
+        QCOMPARE(agysandbox::whyNotOutside(base, home, id(2)), QString());
+        QCOMPARE(agysandbox::whyNotOutside(base, home, id(1)), QString());
+        { QFile f(db(2)); QVERIFY(f.open(QIODevice::Append)); f.write("+OUT"); }
+        QCOMPARE(run(app, "cat " + db(2)), 0);
+        QVERIFY2(text.contains("DB-MINE+OUT"), qPrintable(text));
+        QCOMPARE(run(other, everything), 0);
+        QVERIFY2(!text.contains("MINE") && !text.contains(id(2)), qPrintable(text));
+
+        // While a sandbox has the folder there are no links; the message says
+        // what to close. The first of two to end doesn't bring them back.
+        const QString waits = "echo READY; read go; ";
+        {
+            const Pane a = prepare(app, waits), b = prepare(app, waits);
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            agysandbox::refresh(base, home);  // neither has started: a tick changes nothing
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            Running ra, rb;
+            QVERIFY(start(ra, a) && start(rb, b));
+            const QString why = agysandbox::whyNotOutside(base, home, id(2));
+            QVERIFY2(why.contains("~/w/app") && why.contains("Close them"), qPrintable(why));
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            QCOMPARE(recalled(2).title, "MINE");
+            // What a shell says, where agy would only say it isn't found.
+            const QString bin = home + "/bin", script = home + "/i.bash";
+            save(bin + "/agy", "#!/bin/sh\necho RAN \"$@\"\n");
+            QFile::setPermissions(bin + "/agy", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+            shellintegration::setBaseDirectory(home + "/si");
+            const auto ordinary = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+            shellintegration::install();
+            write(script, shellintegration::bashScript().toUtf8());
+            const QString env = "export TERM_PROGRAM=Cortland PATH=" + bin + ":/usr/bin:/bin; ";
+            for (const QString& how : {". " + script + "; agy", shellintegration::shimDirectory() + "/agy"}) {
+                QVERIFY(exec("bash", {"-c", env + how + " --conversation " + id(2)}) != 0);
+                QVERIFY2(text.contains(app) && text.contains("close them all") && !text.contains("RAN"), qPrintable(text));
+                QCOMPARE(exec("bash", {"-c", env + how + " --conversation " + id(1)}), 0);
+                QVERIFY2(text.contains("RAN") && !text.contains("sandboxed"), qPrintable(text));
+                QCOMPARE(exec("bash", {"-c", env + how + " -p hello"}), 0);
+                QVERIFY2(text.contains("hello"), qPrintable(text));
+            }
+            ra.stop();
+            QVERIFY(!agysandbox::ended(base, app, a.id));
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            // cortlandd is gone, and nothing says that the last has ended: the
+            // next one puts them back, and not before.
+            const QFileInfoList starting = QDir(codexsandbox::workspaceFolder(base, app) + "/agy/1/starting").entryInfoList(QDir::Files);
+            QCOMPARE(starting.size(), 1);
+            for (const QFileInfo& f : starting) {
+                QFile marker(f.filePath());
+                QVERIFY(marker.open(QIODevice::ReadWrite) &&
+                        marker.setFileTime(QDateTime::currentDateTime().addSecs(-300), QFileDevice::FileModificationTime));
+            }
+            agysandbox::refresh(base, home);
+            QVERIFY(!QFileInfo(db(2)).isSymLink());
+            rb.stop();
+            QTRY_VERIFY_WITH_TIMEOUT((agysandbox::refresh(base, home), QFileInfo(db(2)).isSymLink()), 5000);
+        }
+
+        // The attack the links could allow: a sandbox swaps the files for links,
+        // and agy outside writes through them. They're gone before it starts,
+        // and don't come back to a folder that holds any.
+        for (const QString& swap : {"ln -sf ~/victim " + db(2), "ln -sf ~/victim " + db(2) + "-wal", "ln -sf ~/victim " + log(2),
+                                    "ln " + db(3) + ' ' + QFileInfo(log(2)).path() + "/x", "mkfifo " + QFileInfo(log(2)).path() + "/p"}) {
+            save(home + "/victim", "PRECIOUS");
+            QCOMPARE(run(app, make(3, "FINE") + swap), 0);
+            QVERIFY2(!QFileInfo(db(2)).isSymLink() && !QFileInfo::exists(db(2)) && !QFileInfo(agy + "/brain/" + id(2)).isSymLink(), qPrintable(swap));
+            QVERIFY(agysandbox::whyNotOutside(base, home, id(2)).contains("sandboxed pane"));
+            QCOMPARE(content(home + "/victim"), "PRECIOUS");
+            // Session Recall doesn't read through one either.
+            QVERIFY(!recalled(2).title.contains("PRECIOUS"));
+            QCOMPARE(run(app, "rm -rf " + db(2) + "* " + agy + "/brain/" + id(2) + ' ' + db(3) + "; " + make(2, "MINE")), 0);
+            QVERIFY(QFileInfo(db(2)).isSymLink());
+        }
+        // Nor does a whole folder that is a link, or replace a real conversation.
+        QCOMPARE(run(app, make(1, "TWIN") + "mv ~/.gemini/antigravity-cli/brain ~/.gemini/antigravity-cli/b; ln -s ~/private ~/.gemini/antigravity-cli/brain"), 0);
+        QVERIFY(content(db(1)) == "SECRET-DB" && !QFileInfo(db(2)).isSymLink());
+        QCOMPARE(run(app, "cd ~/.gemini/antigravity-cli; rm brain; mv b brain; rm -r conversations/" + id(1) + ".db brain/" + id(1)), 0);
+        QVERIFY(QFileInfo(db(2)).isSymLink() && content(log(1)).contains("SECRET-OLD"));
+
+        // agy outside has one open: it keeps it, and the sandbox gets a folder
+        // of its own, whose conversations are found and resumed later.
+        {
+            QFile open(db(2));
+            QVERIFY(open.open(QIODevice::ReadWrite));
+            const Pane p = prepare(app, make(4, "MEANWHILE") + "ls " + db(2));
+            QVERIFY(p.launch.ok && QFileInfo(db(2)).isSymLink());
+            QVERIFY2(p.launch.notice.contains("Close that agy"), qPrintable(p.launch.notice));
+            QVERIFY(exec(p.launch.program, p.launch.args) != 0);
+            QVERIFY(end(p, app));
+            QCOMPARE(agysandbox::folders(base).size(), 3);  // two of app's, one of other's
+            QCOMPARE(recalled(4).title, "MEANWHILE");
+            QCOMPARE(content(db(4)), "DB-MEANWHILE");
+        }
+        QCOMPARE(run(app, "cat " + db(2) + ' ' + db(4)), 0);
+        QVERIFY2(text.contains("DB-MINE") && text.contains("DB-MEANWHILE"), qPrintable(text));
+        QVERIFY(content(db(4)) == "DB-MEANWHILE" && recalled(4).title == "MEANWHILE" && recalled(2).title == "MINE");
+
+        // A check beside the pane has none of it, and leaves the lock alone.
+        {
+            const Pane p = prepare(app, "true");
+            QString error;
+            const QStringList check = verify::sandboxedArgs(p.launch.sandboxArgs, app, app, "ls -A ~/.gemini/antigravity-cli/conversations", &error);
+            QVERIFY2(!check.isEmpty() && !check.contains("--lock-file"), qPrintable(error));
+            QVERIFY(exec(p.launch.program, check) != 0);
+            QVERIFY(end(p, app));
+        }
+
+        // The login goes in only: agy's own renewal inside stays there, a new
+        // one outside replaces it in every workspace, an unusable file changes
+        // nothing, and signing out removes the copies.
+        auto copies = [&] {
+            QStringList out;
+            for (const QString& f : agysandbox::folders(base))
+                if (QFileInfo::exists(f + "/antigravity-oauth-token")) out << content(f + "/antigravity-oauth-token");
+            return out;
+        };
+        const QString outside = content(token);
+        QCOMPARE(run(app, R"(echo '{"token":{"access_token":"INSIDE","refresh_token":"REF"}}' > ~/.gemini/antigravity-cli/antigravity-oauth-token)"), 0);
+        QCOMPARE(content(token), outside);
+        agysandbox::syncLogins(base, home);
+        QVERIFY(copies().join(' ').contains("INSIDE"));
+        save(token, R"({"token":{"access_token":"NEW","refresh_token":"REF2"}})");
+        agysandbox::syncLogins(base, home);
+        for (const QString& c : copies()) QVERIFY2(c.contains("NEW"), qPrintable(c));
+        QVERIFY(copies().size() >= 2);
+        for (const char* bad : {"", "{\"token\":{\"acc", "{}"}) {
+            save(token, bad);
+            agysandbox::syncLogins(base, home);
+            QCOMPARE(copies().filter("NEW").size(), copies().size());
+        }
+        for (const QString& f : agysandbox::folders(base))
+            QCOMPARE(QFileInfo(f + "/antigravity-oauth-token").permissions() & (QFile::ReadGroup | QFile::ReadOther | QFile::WriteGroup | QFile::WriteOther), QFile::Permissions());
+        QVERIFY(QFile::remove(token));
+        agysandbox::syncLogins(base, home);
+        QCOMPARE(copies(), QStringList());
+        QVERIFY(!QFileInfo::exists(token));
+
+        // Nor is the login written through a link in its place.
+        save(token, R"({"token":{"access_token":"LATER","refresh_token":"REF"}})");
+        QCOMPARE(run(app, "ln -sf ~/victim ~/.gemini/antigravity-cli/antigravity-oauth-token"), 0);
+        agysandbox::syncLogins(base, home);
+        QCOMPARE(content(home + "/victim"), "PRECIOUS");
+        QVERIFY(copies().join(' ').contains("LATER"));
+
+        // A workspace that is gone keeps its conversations, and leaves nothing else.
+        QVERIFY(QDir(home + "/w").removeRecursively());
+        agysandbox::refresh(base, home, -1);
+        QCOMPARE(agysandbox::folders(base).size(), 1);
+        QCOMPARE(content(db(2)), "DB-MINE");
     }
 
     // What counts as a login, and that nothing less replaces a good copy.

@@ -42,6 +42,13 @@ struct MountPoint {
 QString workspaceFolder(const QString& base, const QString& root);
 QString codexFolder(const QString& base, const QString& root);
 
+// Moves what a sandbox put where a mount in `inside` goes, and that can't take
+// it, out of the way, into `folder`: a link, or a file for a folder. bwrap
+// wouldn't start.
+void clearMountPoints(const QString& folder, const QString& inside, const QList<MountPoint>& mounts);
+// Deletes a workspace's folder (workspaceFolder) once no agent has anything in it.
+void removeIfUnused(const QString& folder);
+
 // Gets the workspace's folder ready for a pane, with its conversations and the
 // login, and returns codexFolder. Empty when Codex isn't used here (no
 // ~/.codex), or with `problem` saying why it can't be made.

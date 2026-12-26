@@ -43,7 +43,7 @@ HEADERS += \
     ../../src/riskalarm.h \
     ../../src/riskscan.h \
     ../../src/sandbox.h \
-    ../../src/sandboxsessions.h ../../src/codexsandbox.h ../../src/privatefiles.h \
+    ../../src/sandboxsessions.h ../../src/codexsandbox.h ../../src/agysandbox.h ../../src/privatefiles.h \
     ../../src/searchcore.h \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
@@ -112,7 +112,7 @@ SOURCES += \
     ../../src/riskalarm.cpp \
     ../../src/riskscan.cpp \
     ../../src/sandbox.cpp \
-    ../../src/sandboxsessions.cpp ../../src/codexsandbox.cpp ../../src/privatefiles.cpp \
+    ../../src/sandboxsessions.cpp ../../src/codexsandbox.cpp ../../src/agysandbox.cpp ../../src/privatefiles.cpp \
     ../../src/searchcore.cpp \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \

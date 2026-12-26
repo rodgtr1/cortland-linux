@@ -314,8 +314,8 @@ worktree_auto_approve = false
 # agents need: not ~/.ssh, ~/.aws, ~/.gnupg, or your other files, unless you
 # add them below. It can still read:
 #   - agents' own folders (~/.claude, ~/.codex, ...), with their logins. Of
-#     Claude Code's, Pi's and Codex's conversations, only this project's; of
-#     other agents', all;
+#     Claude Code's, Pi's, Codex's and agy's conversations, only this
+#     project's; of other agents', all;
 #   - shell startup files and tools' settings (~/.config/git/config,
 #     ~/.cargo/config.toml, ...), with any secrets in them, and a token embedded
 #     in a git remote's URL. Logins those tools save in a file of their own

@@ -11,6 +11,7 @@
 #include "proofdir.h"
 #include "ptyprocess.h"
 #include "riskalarm.h"
+#include "agysandbox.h"
 #include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "turncoordinator.h"
@@ -570,6 +571,25 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
             return env;
         }, this);
     connect(m_codexLogin, &CodexLogin::log, this, [](const QString& m) { logMessage(QStringLiteral("cortlandd"), m); });
+    // agy's: at once, for what a crash left; then the login when its folder
+    // changes, and both every minute.
+    const auto refreshAgy = [this] {
+        const QString base = panelaunch::sandboxAgentsBase(), home = QDir::homePath();
+        agysandbox::syncLogins(base, home);
+        agysandbox::refresh(base, home);
+        const QString folder = QFileInfo(home + QStringLiteral("/.gemini/antigravity-cli")).canonicalFilePath();
+        if (!folder.isEmpty() && !m_agyWatcher.directories().contains(folder)) m_agyWatcher.addPath(folder);
+    };
+    connect(&m_agyTimer, &QTimer::timeout, this, refreshAgy);
+    m_agyTimer.start(60 * 1000);
+    m_agySettle.setSingleShot(true);
+    m_agySettle.setInterval(200);
+    connect(&m_agySettle, &QTimer::timeout, this,
+            [] { agysandbox::syncLogins(panelaunch::sandboxAgentsBase(), QDir::homePath()); });
+    connect(&m_agyWatcher, &QFileSystemWatcher::directoryChanged, this, [this] {
+        if (!m_agySettle.isActive()) m_agySettle.start();
+    });
+    QTimer::singleShot(0, this, refreshAgy);
     m_fsPool.setMaxThreadCount(4);
     initStateSubsystem();
 }
@@ -1916,6 +1936,12 @@ void DaemonServer::tidyProofDirs() {
 void DaemonServer::publishConversations(const DaemonSession* s, bool closing) {
     sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), s->paneId(), closing);
     codexsandbox::publish(panelaunch::sandboxAgentsBase(), s->sandboxRoot(), closing);
+    if (closing) showAgyConversations(s->sandboxRoot(), s->paneId());
+}
+
+void DaemonServer::showAgyConversations(const QString& root, const QString& paneId, int tries) {
+    if (agysandbox::ended(panelaunch::sandboxAgentsBase(), root, paneId) || tries <= 1) return;
+    QTimer::singleShot(500, this, [this, root, paneId, tries] { showAgyConversations(root, paneId, tries - 1); });
 }
 
 void DaemonServer::tidyProofFiles() {

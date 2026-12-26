@@ -396,6 +396,9 @@ private:
     void tidyProofDirs();
     // Puts what a sandboxed pane's agents wrote where they are looked for outside.
     void publishConversations(const DaemonSession* s, bool closing);
+    // Has the agy conversations of a workspace's sandboxes shown outside again
+    // once the last has ended, which takes a moment after its pane's.
+    void showAgyConversations(const QString& root, const QString& paneId, int tries = 5);
     // The same for proofs' own files (prooffiles.h): those of the ones that
     // can still be opened stay.
     void tidyProofFiles();
@@ -1488,6 +1491,10 @@ private:
     QTimer m_exitedPruneTimer;
     QTimer m_proofDirTimer{this};
     CodexLogin* m_codexLogin = nullptr;
+    // agy's login copies, and links a crash or a pane that never started left out.
+    QTimer m_agyTimer{this};
+    QFileSystemWatcher m_agyWatcher{this};
+    QTimer m_agySettle{this};
     // Task files changed by log entries, written together a moment later
     // (250 ms) instead of once per entry; see markTaskDirty.
     QTimer m_taskSaveTimer;

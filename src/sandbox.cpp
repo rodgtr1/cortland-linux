@@ -85,6 +85,10 @@ const char* const kHomeReadWrite[] = {
 // so its folder isn't mounted: the workspace's own takes its place
 // (codexsandbox.h), with only the settings of kAgentConfig and codexSettings.
 const char* const kCodex = ".codex";
+// So does agy, in its folder (agysandbox.h).
+const char* const kAgy = ".gemini/antigravity-cli";
+// Where bwrap finds the lock it holds while a sandbox has agy's folder.
+const char* const kAgyLockInside = "/.cortland-agy/lock";
 
 // Inside the agent folders above: settings, hooks, instructions, skills,
 // plugins and installs, which an agent outside the sandbox would load or
@@ -191,6 +195,10 @@ const char* const kAgentPrivateState[] = {
 // state of the background server that its windows share. With one of those for
 // a whole workspace, a pane's Codex would run in another pane's sandbox.
 const char* const kCodexPrivateState[] = {".codex/shell_snapshots", ".codex/app-server-control", ".codex/app-server-daemon"};
+// agy's own server and terminals, likewise. And the conversations of
+// Antigravity's other apps, which agy doesn't use.
+const char* const kAgyPrivateState[] = {".gemini/antigravity-cli/daemon", ".gemini/antigravity-cli/persistent_terminals"};
+const char* const kAntigravityApps[] = {".gemini/antigravity", ".gemini/antigravity-ide"};
 // Every prompt typed to Claude Code, whatever the project: a sandbox gets a
 // copy with its workspace's (sandboxsessions::preparePane), and what it adds
 // is discarded.
@@ -531,7 +539,7 @@ namespace {
 // How many operands follow a bwrap flag that buildArgs writes.
 int operandsOf(const QString& flag) {
     static const QSet<QString> two = {"--bind", "--ro-bind", "--ro-bind-try", "--symlink", "--setenv"};
-    static const QSet<QString> one = {"--tmpfs", "--dev", "--proc", "--chdir", "--unsetenv"};
+    static const QSet<QString> one = {"--tmpfs", "--dev", "--proc", "--chdir", "--unsetenv", "--lock-file"};
     return two.contains(flag) ? 2 : one.contains(flag) ? 1 : 0;
 }
 
@@ -670,6 +678,34 @@ QList<codexsandbox::MountPoint> codexMounts(const QString& homeDir) {
     return out;
 }
 
+QList<codexsandbox::MountPoint> agyMounts(const QString& homeDir) {
+    const QString home = QDir::cleanPath(homeDir.isEmpty() ? QDir::homePath() : homeDir);
+    const QString prefix = QLatin1String(kAgy) + QLatin1Char('/');
+    QList<codexsandbox::MountPoint> out;
+    for (const AgentConfig& c : kAgentConfig)
+        if (const QString rel = QLatin1String(c.path); rel.startsWith(prefix))
+            if (const QFileInfo f(home + '/' + rel); f.exists()) out.append({rel.mid(prefix.size()), f.isDir()});
+    for (const QFileInfo& f : QDir(home + '/' + QLatin1String(kAgy)).entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot))
+        if (isScript(f)) out.append({f.fileName(), false});
+    for (const char* rel : kAgyPrivateState) out.append({QString::fromLatin1(rel).mid(prefix.size()), true});
+    return out;
+}
+
+QStringList withoutAgy(const QStringList& a) {
+    QStringList out;
+    for (qsizetype i = 0; i < a.size();) {
+        const qsizetype size = 1 + operandsOf(a[i]);
+        if (a[i] == QLatin1String("--bind") && a.value(i + 1).contains(QLatin1String("/sandbox-agents/")) &&
+            a.value(i + 1).endsWith(QLatin1String(kAgy)))
+            out << QStringLiteral("--tmpfs") << a.value(i + 2);
+        else if (!(a[i] == QLatin1String("--lock-file") ||
+                   (a[i] == QLatin1String("--ro-bind") && a.value(i + 2) == QLatin1String(kAgyLockInside))))
+            out += a.mid(i, size);
+        i += size;
+    }
+    return out;
+}
+
 QStringList buildArgs(const QString& program, const QStringList& args, const Options& opts) {
     const QString home = QDir::cleanPath(opts.homeDir.isEmpty() ? QDir::homePath() : opts.homeDir);
     QStringList out;
@@ -709,6 +745,15 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         for (const QString& path : codexSettings(home)) m.protect(path);
         for (const char* rel : kCodexPrivateState) m.privateTmpfs(home + '/' + QLatin1String(rel));
     }
+    if (const QString agy = home + '/' + QLatin1String(kAgy); QFileInfo(agy).isDir()) {
+        // bwrap can't mount over a link: cover what it leads to.
+        const QString path = QFileInfo(agy).isSymLink() ? QFileInfo(agy).canonicalFilePath() : agy;
+        if (!opts.agyDir.isEmpty()) m.cover(opts.agyDir, path, true);
+        else m.binds.insert(path, {QString(), true, true});
+        for (const char* rel : kAgyPrivateState) m.privateTmpfs(home + '/' + QLatin1String(rel));
+    }
+    for (const char* rel : kAntigravityApps)
+        if (QFileInfo::exists(home + '/' + QLatin1String(rel))) m.privateTmpfs(home + '/' + QLatin1String(rel));
     for (const AgentConfig& c : kAgentConfig) m.protect(home + '/' + QLatin1String(c.path));
     for (const char* rel : kAgentDirs) {
         const QDir dir(home + '/' + QLatin1String(rel));
@@ -873,6 +918,8 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         const qsizetype eq = e.indexOf('=');
         if (eq > 0) out << "--setenv" << e.left(eq) << e.mid(eq + 1);
     }
+    if (!opts.agyDir.isEmpty() && !opts.agyLock.isEmpty())
+        out << "--ro-bind" << opts.agyLock << kAgyLockInside << "--lock-file" << kAgyLockInside;
     if (opts.listed) out += listedNetworkArgs(*opts.listed);
     if (!opts.allowNetwork || opts.listed) out << "--unshare-net";
     out << "--unshare-pid" << "--unshare-ipc" << "--die-with-parent";

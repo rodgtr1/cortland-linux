@@ -52,7 +52,7 @@ HEADERS += \
     ../src/riskcenter.h \
     ../src/riskscan.h \
     ../src/sandbox.h \
-    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/privatefiles.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/privatefiles.h \
     ../src/sessionstore.h \
     ../src/agenthooks.h \
     ../src/shellintegration.h \
@@ -120,7 +120,7 @@ SOURCES += \
     ../src/riskcenter.cpp \
     ../src/riskscan.cpp \
     ../src/sandbox.cpp \
-    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/privatefiles.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/privatefiles.cpp \
     ../src/sessionstore.cpp \
     ../src/agenthooks.cpp \
     ../src/shellintegration.cpp \

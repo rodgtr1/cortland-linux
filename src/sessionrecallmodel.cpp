@@ -162,6 +162,10 @@ void SessionRecallModel::resume(int row, const QString& fallbackCwd) {
     }
     const ResumeCommand c = SessionIndex::resumeCommand(r);
     if (c.argv.isEmpty()) return;  // an id that can't be resumed safely
+    if (const QString why = m_whyNot ? m_whyNot(r) : QString(); !why.isEmpty()) {
+        emit resumeRefused(why);
+        return;
+    }
     const QString cwd = c.workingDirectory.isEmpty() ? fallbackCwd : c.workingDirectory;
     if (r.agent != Agent::Claude) {
         emit resumeRequested(cwd, c.argv, QString());

@@ -1,6 +1,7 @@
 #include "daemonserver.h"
 #include "daemonqueue_p.h"
 #include "proof.h"
+#include "agysandbox.h"
 #include "keptproof.h"
 
 #include "riskalarm.h"
@@ -1795,7 +1796,10 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         } else {
             if (s) s->telemetry.clear();
         }
-        const QString logPath = r.value(QStringLiteral("log_path")).toString();
+        QString logPath = r.value(QStringLiteral("log_path")).toString();
+        // As it is in the sandbox; agy's folder there is another one here.
+        if (s && s->isSandboxed() && logPath.size() <= 4096)
+            logPath = agysandbox::outsidePath(panelaunch::sandboxAgentsBase(), {QDir::homePath(), s->sandboxRoot()}, logPath);
         if (s) {
             if (!logPath.isEmpty() && logPath.size() <= 4096) s->logPath = logPath;
             else if (action == QLatin1String("reset_telemetry")) s->logPath.clear();

@@ -42,7 +42,7 @@ HEADERS += \
     ../src/sizeclaim.h \
     ../tools/telemetrycore.h \
     ../src/sandbox.h \
-    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/privatefiles.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/privatefiles.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
     ../src/serverbanner.h \
@@ -137,7 +137,7 @@ SOURCES += \
     ../src/multiwindow.cpp \
     ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
-    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/privatefiles.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/privatefiles.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
     ../src/serverbanner.cpp \

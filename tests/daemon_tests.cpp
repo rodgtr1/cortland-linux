@@ -71,6 +71,7 @@
 #include "riskcenter.h"
 #include "sandbox.h"
 #include "codexlogin.h"
+#include "agysandbox.h"
 #include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "bwraptest.h"
@@ -2134,7 +2135,7 @@ private slots:
         const QString home = QFileInfo(dir.path()).canonicalFilePath() + QStringLiteral("/home");
         const QString ws = home + QStringLiteral("/ws");
         QVERIFY(QDir().mkpath(ws + QStringLiteral("/sub")) && QDir().mkpath(home + QStringLiteral("/.claude")) &&
-                QDir().mkpath(home + QStringLiteral("/.codex")));
+                QDir().mkpath(home + QStringLiteral("/.codex")) && QDir().mkpath(home + QStringLiteral("/.gemini/antigravity-cli")));
         const QByteArray oldHome = qgetenv("HOME");
         const auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
         qputenv("HOME", home.toUtf8());
@@ -2161,7 +2162,11 @@ private slots:
             return QStringLiteral("mkdir -p \"$(dirname %1)\"; echo '{\"type\":\"session_meta\",\"payload\":{\"id\":\"01a2a649-3c29-77b3-85f5-00000000000%2\",\"cwd\":\"%3\"}}' > %1; ")
                 .arg(rollout(n)).arg(n).arg(ws);
         };
-        req.command = write.arg(first, ws + QStringLiteral("/sub")) + writeCodex(1) + QStringLiteral("echo READY; read go; ") +
+        // agy's, whose folder is another one outside, linked when the pane ends.
+        const QString agyId = QStringLiteral("7ab0c3d1-3c29-47b3-85f5-000000000001"), agy = home + QStringLiteral("/.gemini/antigravity-cli");
+        const QString agyLog = agy + QStringLiteral("/brain/") + agyId + QStringLiteral("/.system_generated/logs/transcript_full.jsonl");
+        const QString agyDb = agy + QStringLiteral("/conversations/") + agyId + QStringLiteral(".db");
+        req.command = write.arg(agyLog, ws) + write.arg(agyDb, ws) + write.arg(first, ws + QStringLiteral("/sub")) + writeCodex(1) + QStringLiteral("echo READY; read go; ") +
                       write.arg(last, ws + QStringLiteral("/made")) + writeCodex(2);
         const panelaunch::Result launch = panelaunch::prepare(panelaunch::buildSpec({}, req));
         QVERIFY2(launch.ok, qPrintable(launch.error));
@@ -2185,8 +2190,29 @@ private slots:
                                              {QStringLiteral("log_path"), first}}).toJson(QJsonDocument::Compact) + '\n');
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(first) && QFileInfo::exists(rollout(1)), 5000);
 
+        // agy names its log as it is in the sandbox; it's kept as it is here.
+        QLocalSocket agyHook;
+        agyHook.connectToServer(ctrl);
+        QVERIFY(agyHook.waitForConnected(3000));
+        agyHook.write(QJsonDocument(QJsonObject{{QStringLiteral("action"), QStringLiteral("reset_telemetry")},
+                                                {QStringLiteral("pane_id"), req.paneId},
+                                                {QStringLiteral("agent"), QStringLiteral("agy")},
+                                                {QStringLiteral("log_path"), agyLog}}).toJson(QJsonDocument::Compact) + '\n');
+        const QString agyFolder = agysandbox::folders(panelaunch::sandboxAgentsBase()).value(0);
+        QVERIFY(!agyFolder.isEmpty());
+        const auto logPath = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(sock, ctrl, false, 2000)) return QStringLiteral("no window");
+            return window.snapshot().value(QStringLiteral("sessions")).toObject().value(pty.sessionId()).toObject()
+                .value(QStringLiteral("logPath")).toString();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(logPath(), agyFolder + agyLog.mid(agy.size()), 5000);
+        QVERIFY(!QFileInfo(agyDb).isSymLink());
+
         pty.write("\n");
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(last) && QFileInfo::exists(rollout(2)), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(agyDb).isSymLink() && QFileInfo::exists(agyLog), 10000);
         pty.closeSession();
     }
 

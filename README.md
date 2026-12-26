@@ -92,13 +92,14 @@ and building from source.
   panes aren't sandboxed unless you set `[sandbox] enabled = true`; queue
   workers are by default. What a sandboxed pane can still reach:
   - **Agents' own folders** (`~/.claude`, `~/.codex`, and the like), with
-    their logins (Codex's without the part that can renew it). Claude Code, Pi
-    and Codex see only this project's conversations there (see below). Gemini
-    and Antigravity don't keep theirs by project, so those of your other
-    projects can be read. So can a few files that name your other projects
-    without their content (Codex's `config.toml`, Pi's `trust.json`, Claude
-    Code's list of plugins), and the memory your own Claude Code subagents keep
-    for all projects (`~/.claude/agent-memory`).
+    their logins (Codex's without the part that can renew it). Claude Code, Pi,
+    Codex and Antigravity's `agy` see only this project's conversations there
+    (see below). What can still be read: the old Gemini CLI's own files,
+    conversations included (all of `~/.gemini` but Antigravity's folders); a few
+    files that name your other projects without their content (Codex's
+    `config.toml`, Pi's `trust.json`, Claude Code's list of plugins, agy's
+    `settings.json` and `~/.gemini/config`); and the memory your own Claude Code
+    subagents keep for all projects (`~/.claude/agent-memory`).
   - **The network**, on by default, so an agent misled by something it reads
     could send out anything it can read. It also reaches services on this
     machine's localhost and your local network, such as databases, dev
@@ -175,6 +176,32 @@ and building from source.
     A sign-in inside a sandbox isn't kept, and signing out outside removes the
     copies. Logins to MCP servers that Codex saved in a file are copied the same
     way, but Cortland doesn't renew those.
+
+  Antigravity's `agy` keeps each conversation in a database and a folder, which
+  can't be in two places at once. So in place of `~/.gemini/antigravity-cli`,
+  the sandboxed panes of a workspace share a folder of their own, also under
+  `~/.local/state/cortland/sandbox-agents`:
+  - **Conversations begun in a sandboxed pane** stay in that folder. Session
+    Recall finds them at any time, and another sandboxed pane of the workspace
+    can resume them. In an ordinary pane they can be resumed once all of the
+    workspace's sandboxed panes are closed: only then does
+    `~/.gemini/antigravity-cli` have links to them, so that a sandbox can't
+    change where a link leads while your own agy uses it. Until then Session
+    Recall and `agy --conversation <id>` say which panes to close. One in which a
+    sandbox left a link, or anything else that isn't a plain file, is never
+    linked.
+  - **Older conversations, and those begun in ordinary panes,** resume only in
+    ordinary panes. Sandboxed ones don't see them, not even this project's.
+  - **If agy in an ordinary pane has one of the workspace's conversations open**
+    when a sandboxed pane starts, that pane gets an empty folder, and a notice
+    says so. What is begun there is kept, and joins the others once that agy is
+    closed and another sandboxed pane starts.
+  - **Your settings** are read-only inside, and your login is copied in, never
+    out: signing in or out inside a sandbox changes nothing outside, and signing
+    out outside removes the copies within a minute. Conversations of the
+    Antigravity editor are hidden.
+  - **Deleting one outside** (`agy conversations clean`) removes only the link,
+    which comes back. Delete it in a sandboxed pane of the workspace.
 
   Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
   `~/.claude/projects`, `~/.claude/plans`, `~/.claude/history.jsonl` or

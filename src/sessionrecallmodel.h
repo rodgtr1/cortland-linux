@@ -53,6 +53,9 @@ public:
     // Names the pane or headless worker a session runs in now, by its log
     // (Automation::paneRunningSession); empty when it isn't in exactly one.
     void setRunningPane(std::function<QString(const QString& logPath)> find) { m_runningPane = std::move(find); }
+    // Says why a session can't be resumed in an ordinary pane now, for one that
+    // is kept in a sandbox's folder; empty when it can.
+    void setWhyNot(std::function<QString(const sessionrecall::Record&)> why) { m_whyNot = std::move(why); }
     // Goes to row `row`'s session where it runs now; else opens it in a new
     // tab, in the session's directory or, when the log never recorded one, in
     // `fallbackCwd`.
@@ -73,6 +76,8 @@ signals:
     void previewChanged();
     void tailChanged();
     void resumeRequested(const QString& cwd, const QStringList& argv, const QString& title);
+    // The session picked can't be resumed, for the reason given.
+    void resumeRefused(const QString& reason);
     // The session picked is running in this pane or headless worker.
     void showRequested(const QString& paneId);
 
@@ -85,6 +90,7 @@ private:
     void loadTail();
 
     std::function<QString(const QString&)> m_runningPane;
+    std::function<QString(const sessionrecall::Record&)> m_whyNot;
     sessionrecall::SessionIndex m_index;
     sessionrecall::SessionTitleQueue* m_titles;
     QList<sessionrecall::Record> m_records;

@@ -118,6 +118,10 @@ struct Options {
     // The workspace's own stand-in for ~/.codex (codexsandbox::prepare). Empty:
     // a private tmpfs is, without a login, and what Codex saves is discarded.
     QString codexDir;
+    // The same for ~/.gemini/antigravity-cli (agysandbox::prepare), and the file
+    // bwrap locks while the sandbox runs.
+    QString agyDir;
+    QString agyLock;
     // The home directory to rebuild; QDir::homePath() when empty. (Tests
     // point it at a scratch home.)
     QString homeDir;
@@ -131,8 +135,13 @@ QString resolveGitCommonDir(const QString& workspaceRoot);
 QString workspaceRootFor(const QString& directory);
 // What `opts` mounts, for deciding whose conversations a pane sees.
 sandboxsessions::Workspace sessionWorkspace(const Options& opts);
-// What buildArgs mounts inside ~/.codex, for codexsandbox::prepare.
+// What buildArgs mounts inside ~/.codex, for codexsandbox::prepare, and inside
+// ~/.gemini/antigravity-cli, for agysandbox::prepare.
 QList<codexsandbox::MountPoint> codexMounts(const QString& homeDir = {});
+QList<codexsandbox::MountPoint> agyMounts(const QString& homeDir = {});
+// `bwrapArgs` for a check rather than a pane: without the workspace's agy
+// conversations, whose links outside depend on what has them mounted.
+QStringList withoutAgy(const QStringList& bwrapArgs);
 // Where a sandboxed pane starts and what it mounts. `confine` (a pane's
 // sandboxConfine) is {root, gitCommonDir}: when it has `root`, the workspace
 // is exactly that (none when it is empty or gone) and the start directory

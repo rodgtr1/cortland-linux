@@ -2,6 +2,7 @@
 // and the launch ledger that fills in what the logs leave out.
 
 #include "sessionrecall.h"
+#include "pathutil.h"
 #include "sessionrecall_p.h"
 
 #include <QDir>
@@ -253,9 +254,47 @@ QVariantMap Record::toVariantMap() const {
     return m;
 }
 
+namespace {
+
+// <sandboxes>/<workspace>/agy/<n>/.gemini/antigravity-cli
+const QString kSandboxAgyRoot = QStringLiteral("/.gemini/antigravity-cli");
+
+QStringList sandboxAgyRoots(const QString& sandboxes) {
+    QStringList out;
+    if (sandboxes.isEmpty()) return out;
+    const auto folders = QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks;
+    for (const QString& workspace : QDir(sandboxes).entryList(folders, QDir::Name)) {
+        const QString agy = sandboxes + QLatin1Char('/') + workspace + QStringLiteral("/agy");
+        for (const QString& n : QDir(agy).entryList(folders, QDir::Name))
+            if (const QString root = agy + QLatin1Char('/') + n + kSandboxAgyRoot; QFileInfo(root).isDir()) out << root;
+    }
+    return out;
+}
+
+// The workspace whose sandboxes have agy's folder `root`, from the note
+// Cortland keeps where they can't write.
+QString sandboxWorkspace(const QString& root) {
+    QFile f(root.section(QLatin1Char('/'), 0, -5) + QStringLiteral("/workspace.json"));
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(f.read(64 * 1024)).object().value(QLatin1String("root")).toString();
+}
+
+bool isSandboxAgyRoot(const QString& root) { return root.section(QLatin1Char('/'), -4, -4) == QLatin1String("agy"); }
+
+// What a sandbox wrote is read only where it is: not through a link in it, nor
+// from anything but a plain file, which could keep a reader waiting.
+bool isPlainFile(const QString& path) {
+    const QFileInfo f(path);
+    return f.isFile() && f.canonicalFilePath() == QFileInfo(path.section(kSandboxAgyRoot, 0, 0)).canonicalFilePath() +
+                                                       path.mid(path.indexOf(kSandboxAgyRoot));
+}
+
+} // namespace
+
 Roots Roots::forHome(const QString& home) {
     return {home + QStringLiteral("/.claude/projects"), home + QStringLiteral("/.codex/sessions"),
-            home + QStringLiteral("/.gemini/antigravity-cli"), home + QStringLiteral("/.pi/agent/sessions")};
+            home + QStringLiteral("/.gemini/antigravity-cli"), home + QStringLiteral("/.pi/agent/sessions"),
+            pathutil::stateDir(home) + QStringLiteral("/sandbox-agents")};
 }
 
 std::optional<Agent> agentForLog(const QString& path, const Roots& roots) {
@@ -273,6 +312,8 @@ std::optional<Agent> agentForLog(const QString& path, const Roots& roots) {
         const QString r = QFileInfo(root).canonicalFilePath();
         if (!r.isEmpty() && resolved.startsWith(r + QLatin1Char('/'))) return agent;
     }
+    for (const QString& root : sandboxAgyRoots(roots.agySandboxes))
+        if (resolved.startsWith(QFileInfo(root).canonicalFilePath() + QLatin1Char('/'))) return Agent::Agy;
     return std::nullopt;
 }
 
@@ -540,13 +581,19 @@ struct AgySummary {
 std::optional<AgySummary> agySummary(const QString& root, const QString& conversationId) {
     const QString dbPath = root + QStringLiteral("/conversation_summaries.db");
     if (!QFileInfo(dbPath).isReadable()) return std::nullopt;
+    // A sandbox's is read as it stands, without the files SQLite keeps beside
+    // it: those are the sandbox's too, and SQLite would open or make them.
+    const bool sandboxed = isSandboxAgyRoot(root);
+    if (sandboxed && !isPlainFile(dbPath)) return std::nullopt;
     static std::atomic<int> serial{0};
     const QString name = QStringLiteral("cortland-agy-%1").arg(serial++);
     std::optional<AgySummary> out;
     {
         QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-        db.setDatabaseName(dbPath);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=1000"));
+        db.setDatabaseName(sandboxed ? QString::fromLatin1(QUrl::fromLocalFile(dbPath).toEncoded()) + QStringLiteral("?immutable=1")
+                                     : dbPath);
+        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=1000") +
+                             (sandboxed ? QStringLiteral(";QSQLITE_OPEN_URI") : QString()));
         if (db.open()) {
             QSqlQuery q(db);
             q.prepare(QStringLiteral("SELECT workspace_uris, title, parent_conversation_id FROM conversation_summaries "
@@ -775,7 +822,8 @@ std::optional<Record> parseAgyTranscript(const QString& path) {
     if (!opened) return std::nullopt;
     if (!timestamp.isValid()) timestamp = fileModificationDate(path);
 
-    const AgySummary summary = agySummary(root, conversationId).value_or(AgySummary());
+    AgySummary summary = agySummary(root, conversationId).value_or(AgySummary());
+    if (summary.cwd.isEmpty() && isSandboxAgyRoot(root)) summary.cwd = sandboxWorkspace(root);
     // A subagent's conversation joins its parent's session, so dedupeSessions
     // keeps the parent's row.
     const bool isRoot = summary.parent.isEmpty();
@@ -856,13 +904,20 @@ QList<DiscoveredLog> discoverLogs(const Roots& roots) {
     for (const QString& p : codex) logs.append({p, Agent::Codex});
     // The transcript sits under a hidden directory, so it is named outright
     // rather than listed.
+    const QString transcript = QStringLiteral("/.system_generated/logs/transcript_full.jsonl");
     if (!roots.agyRoot.isEmpty()) {
         const QString brain = roots.agyRoot + QStringLiteral("/brain");
+        const QString sandboxes = QFileInfo(roots.agySandboxes).canonicalFilePath();
         for (const QString& id : visibleEntries(brain, QDir::Dirs)) {
-            const QString p = brain + QLatin1Char('/') + id + QStringLiteral("/.system_generated/logs/transcript_full.jsonl");
-            if (QFileInfo(p).isFile()) logs.append({p, Agent::Agy});
+            const QFileInfo folder(brain + QLatin1Char('/') + id);
+            if (folder.isSymLink() && !sandboxes.isEmpty() && folder.canonicalFilePath().startsWith(sandboxes + QLatin1Char('/')))
+                continue;
+            if (const QString p = folder.filePath() + transcript; QFileInfo(p).isFile()) logs.append({p, Agent::Agy});
         }
     }
+    for (const QString& root : sandboxAgyRoots(roots.agySandboxes))
+        for (const QString& id : visibleEntries(root + QStringLiteral("/brain"), QDir::Dirs | QDir::NoSymLinks))
+            if (const QString p = root + QStringLiteral("/brain/") + id + transcript; isPlainFile(p)) logs.append({p, Agent::Agy});
     addFolders(roots.piSessions, Agent::Pi);
     return logs;
 }

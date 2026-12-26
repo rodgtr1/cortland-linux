@@ -2849,6 +2849,9 @@ ApplicationWindow {
         target: recall
         function onResumeRequested(cwd, argv, title) { win.openWorkerTab(cwd, argv, title) }
         function onShowRequested(paneId) { win.showAgent(paneId) }
+        function onResumeRefused(reason) {
+            alertDialog.title = qsTr("Can’t resume this session here yet"); alertDialog.text = reason; alertDialog.open()
+        }
     }
 
     Connections {

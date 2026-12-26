@@ -1,5 +1,6 @@
 #include "panelaunch.h"
 
+#include "agysandbox.h"
 #include "config.h"
 #include "droppaths.h"
 #include "pathutil.h"
@@ -272,6 +273,13 @@ Result prepare(const Spec& spec) {
         Sandbox::ensureProtectedPlaceholders(opts);
         QString codexProblem;
         opts.codexDir = codexsandbox::prepare(sandboxAgentsBase(), {workspace.home, workspace.root}, Sandbox::codexMounts(), &codexProblem);
+        // Not for a check beside a running agent (sandboxClaudeState), which
+        // doesn't get agy's folder (Sandbox::withoutAgy).
+        const agysandbox::Prepared agy = spec.sandboxClaudeState
+            ? agysandbox::prepare(sandboxAgentsBase(), {workspace.home, workspace.root}, owner, Sandbox::agyMounts())
+            : agysandbox::Prepared{};
+        opts.agyDir = agy.folder;
+        opts.agyLock = agy.lock;
         args = Sandbox::buildArgs(program, args, opts);
         program = Sandbox::bwrapPath();
         out.sandboxArgs = args;
@@ -303,6 +311,7 @@ Result prepare(const Spec& spec) {
                            .arg(sandboxSessionsBase());
         }
         if (!codexProblem.isEmpty()) notices << codexProblem;
+        if (!agy.notice.isEmpty()) notices << agy.notice;
         if (const auto expires = codexsandbox::loginExpiry(codexsandbox::savedLogin(home));
             !opts.codexDir.isEmpty() && expires && *expires <= QDateTime::currentSecsSinceEpoch()) {
             notices << QStringLiteral(

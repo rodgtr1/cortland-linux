@@ -1012,7 +1012,7 @@ QStringList withoutPaneEnv(const QStringList& args) {
 QStringList sandboxMounts(const QStringList& paneArgs) {
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end <= 0) return {};
-    QStringList out = withoutPaneEnv(Sandbox::withoutListedNetwork(paneArgs.mid(0, end)));
+    QStringList out = withoutPaneEnv(Sandbox::withoutAgy(Sandbox::withoutListedNetwork(paneArgs.mid(0, end))));
     // The one variable kept: without it the sandbox would only be offline.
     if (const auto hosts = Sandbox::listedHosts(paneArgs))
         out << QStringLiteral("--setenv") << QLatin1String(kSandboxHostsVariable) << hosts->join(QLatin1Char(' '));
@@ -1034,7 +1034,7 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
     QStringList out = withoutVanishedProtects(
-        withoutVanishedSessions(withoutVanishedProofDir(withoutPaneEnv(Sandbox::withoutListedNetwork(paneArgs.mid(0, end))))));
+        withoutVanishedSessions(withoutVanishedProofDir(withoutPaneEnv(Sandbox::withoutAgy(Sandbox::withoutListedNetwork(paneArgs.mid(0, end)))))));
     bool chdir = false;
     for (qsizetype i = 0; i + 1 < out.size(); ++i) {
         if (out[i] == QLatin1String("--chdir")) {
