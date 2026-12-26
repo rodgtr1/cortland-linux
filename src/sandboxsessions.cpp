@@ -28,6 +28,11 @@ constexpr int kClaudeNameLimit = 200;
 // A workspace with more folders than this shows only the newest: each is a
 // mount, and bwrap takes a limited number of arguments.
 constexpr int kMaxFolders = 300;
+// How much of Claude Code's prompt history is read, and the longest line taken
+// from it. Far more than years of prompts come to (a few MB), so only a file
+// that isn't really a history loses anything.
+constexpr qint64 kMaxHistory = 64 * 1024 * 1024;
+constexpr qint64 kMaxPromptLine = 8 * 1024 * 1024;
 
 const QString kClaude = QStringLiteral("claude");
 const QString kPi = QStringLiteral("pi");
@@ -87,7 +92,10 @@ QString startedIn(const QString& transcript) {
 // the file as a link to one elsewhere, so links are followed; but a sandboxed
 // program can make the file when there's none yet, and opening a named pipe
 // waits for a writer. So what it leads to is held first (O_PATH waits for
-// nothing), and read only when that's a regular file.
+// nothing), and read only when that's a regular file. That can be of any size,
+// with or without line breaks (a sparse one takes no disk space), so only its
+// last kMaxHistory are read, where the newest prompts are, and a line longer
+// than kMaxPromptLine is skipped.
 QByteArray promptsIn(const Workspace& w) {
     if (w.root.isEmpty()) return {};
     const Fd held(::open(QFile::encodeName(w.home + QStringLiteral("/.claude/history.jsonl")).constData(), O_PATH | O_CLOEXEC));
@@ -95,11 +103,22 @@ QByteArray promptsIn(const Workspace& w) {
     if (!held.ok() || ::fstat(held.get(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
     QFile history(QStringLiteral("/proc/self/fd/%1").arg(held.get()));
     if (!history.open(QIODevice::ReadOnly)) return {};
-    QByteArray own;
-    while (!history.atEnd()) {
-        const QByteArray line = history.readLine();
+    // From the byte before, so that a line starting right there is still whole.
+    const qint64 start = qMax<qint64>(0, st.st_size - kMaxHistory - 1);
+    if (!history.seek(start)) return {};
+    QByteArray own, buffer(kMaxPromptLine + 1, Qt::Uninitialized);
+    bool midLine = start > 0;  // what's read next continues a line that isn't taken
+    while (history.pos() - start <= kMaxHistory) {
+        const qint64 size = history.readLine(buffer.data(), buffer.size());
+        if (size <= 0) break;
+        const bool ends = buffer.at(size - 1) == '\n' || history.atEnd();
+        const bool whole = ends && !midLine;
+        midLine = !ends;
+        if (!whole) continue;
+        const QByteArray line = QByteArray::fromRawData(buffer.constData(), size);
+        if (!line.contains("\"project\"")) continue;
         const QString project = QJsonDocument::fromJson(line).object().value(QStringLiteral("project")).toString();
-        if (pathutil::isWithin(QDir::cleanPath(project), w.root)) own += line;
+        if (pathutil::isWithin(QDir::cleanPath(project), w.root)) own.append(buffer.constData(), size);
     }
     return own;
 }

@@ -12882,6 +12882,74 @@ private slots:
         QCOMPARE(copied("none"), QByteArray("copy:"));
     }
 
+    // A long history gives all of the workspace's prompts. A huge file, which a
+    // sandboxed program can make when there's no history yet (a sparse one takes
+    // no disk space), is neither read whole nor held in memory.
+    void sandboxPromptHistoryIsReadWithinLimits() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w/app", history = home + "/.claude/history.jsonl";
+        for (const QString& d : {app, home + "/.claude"}) QVERIFY(QDir().mkpath(d));
+        auto prompt = [](const QString& project, const QString& text) {
+            return QJsonDocument(QJsonObject{{"display", text}, {"project", project}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        auto copied = [&](const QString& pane) {
+            const QString own = sandboxsessions::preparePane(home + "/panes", pane, {home, app, app, {}});
+            QFile f(sandboxsessions::historyCopy(own));
+            if (own.isEmpty() || !f.open(QIODevice::ReadOnly)) return QByteArray();
+            return QByteArray("copy:") + f.readAll();
+        };
+
+        // About 20 MB, with some prompts of 1 MB (a large paste).
+        QByteArray everyones, mine;
+        for (int i = 0; i < 20000; ++i) {
+            const QString text = QString::number(i) + QString(i % 4000 == 0 ? 1024 * 1024 : 700, 'x');
+            const QByteArray line = prompt(i % 2 ? home + "/w/other" : app, text);
+            everyones += line;
+            if (i % 2 == 0) mine += line;
+        }
+        write(history, everyones);
+        // Not QCOMPARE, which would print them.
+        QVERIFY(copied("long") == "copy:" + mine);
+
+        // A line past the limit is skipped, not the ones around it, nor a last
+        // one without a line break.
+        const QByteArray first = prompt(app, "first"), last = prompt(app, "last").chopped(1);
+        write(history, first + prompt(app, QString(20 * 1024 * 1024, 'x')) + last);
+        QVERIFY(copied("longline") == "copy:" + first + last);
+
+        // Past the limit for the whole file, the newest prompts are the ones kept.
+        write(history, first);
+        QFile sparse(history);
+        QVERIFY(sparse.open(QIODevice::ReadWrite));
+        QVERIFY(sparse.resize(2LL * 1024 * 1024 * 1024));
+        QVERIFY(sparse.seek(sparse.size()));
+        const QByteArray end = "\n" + prompt(app, "newest");
+        QCOMPARE(sparse.write(end), qint64(end.size()));
+        sparse.close();
+        // The most memory held since the last reset, in kB.
+        auto peak = [] {
+            QFile status("/proc/self/status");
+            if (!status.open(QIODevice::ReadOnly)) return -1LL;
+            const auto found = QRegularExpression("VmHWM:\\s+(\\d+) kB").match(QString::fromLatin1(status.readAll()));
+            return found.hasMatch() ? found.captured(1).toLongLong() : -1LL;
+        };
+        QFile reset("/proc/self/clear_refs");
+        QVERIFY(reset.open(QIODevice::WriteOnly | QIODevice::Unbuffered));
+        QCOMPARE(reset.write("5"), qint64(1));
+        const long long before = peak();
+        QVERIFY(before > 0);
+        QElapsedTimer took;
+        took.start();
+        const QByteArray copy = copied("sparse");
+        const qint64 ms = took.elapsed();
+        const long long grew = peak() - before;
+        qInfo("2 GB sparse history: %lld ms, %lld kB more memory", static_cast<long long>(ms), grew);
+        QVERIFY2(grew < 200 * 1024, qPrintable(QStringLiteral("%1 kB more memory").arg(grew)));
+        QVERIFY2(ms < 5000, qPrintable(QStringLiteral("took %1 ms").arg(ms)));
+        QCOMPARE(copy, "copy:" + prompt(app, "newest"));
+    }
+
     // Live: a pane sees its workspace's Claude Code and Pi conversations and
     // no other project's, and what's written there is on the host.
     void sandboxLiveShowsOnlyThisProjectsConversations() {
