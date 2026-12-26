@@ -65,10 +65,14 @@ bool realFolder(const QString& path) {
 }
 
 // Where a conversation began: the first `cwd` in its transcript, which each
-// agent writes within the first lines. Empty when it has none.
+// agent writes within the first lines. Empty when it has none, and for what
+// isn't a regular file: a link could lead anywhere, and opening a named pipe
+// waits for a writer. A sandboxed program can make either, or swap one in at any
+// moment, so the file is held first, and what's held is read.
 QString startedIn(const QString& transcript) {
-    if (QFileInfo(transcript).isSymLink()) return {};
-    QFile f(transcript);
+    const Fd held = privatefiles::holdRegular(AT_FDCWD, QFile::encodeName(transcript));
+    if (!held.ok()) return {};
+    QFile f(QStringLiteral("/proc/self/fd/%1").arg(held.get()));
     if (!f.open(QIODevice::ReadOnly)) return {};
     for (int line = 0; line < 200 && !f.atEnd() && f.pos() < 16 * 1024 * 1024; ++line) {
         const QByteArray raw = f.readLine(8 * 1024 * 1024);

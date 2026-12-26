@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <QDir>
 #include <QDirIterator>
 #include <QPainter>
@@ -12748,6 +12750,86 @@ private slots:
         QVERIFY(secret.open(QIODevice::ReadOnly));
         QCOMPARE(secret.readAll(), QByteArray("PRIVATE\n"));
         QCOMPARE(QDir(home + "/private").entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), QStringList{"key"});
+    }
+
+    // A named pipe among the conversations, which a sandboxed program can make,
+    // holds nothing up: opening one waits until something writes to it.
+    void sandboxNamedPipeAmongConversationsIsSkipped() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w/app", deep = app + "/deep", panes = home + "/panes";
+        const QString claude = home + "/.claude/projects/", pi = home + "/.pi/agent/sessions/";
+        for (const QString& d : {deep, claude, pi}) QVERIFY(QDir().mkpath(d));
+        const sandboxsessions::Workspace w{home, app, app, {}};
+        auto talk = [](const QString& cwd) {
+            return QJsonDocument(QJsonObject{{"cwd", cwd}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        QStringList pipes;
+        // A folder with a pipe listed before its ordinary conversation.
+        auto fill = [&](const QString& folder, const QString& name, const QString& cwd) {
+            QDir().mkpath(folder);
+            write(folder + '/' + name, talk(cwd));
+            pipes << folder + "/a.jsonl";
+            return ::mkfifo(QFile::encodeName(pipes.last()).constData(), 0600) == 0;
+        };
+        // Runs `work` on a thread. If a pipe holds it up, opens and closes the
+        // pipes until it's through, so that this fails instead of hanging.
+        auto returns = [&](const std::function<void()>& work) {
+            std::future<void> done = std::async(std::launch::async, work);
+            if (done.wait_for(std::chrono::seconds(10)) == std::future_status::ready) return true;
+            while (done.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready)
+                for (const QString& p : pipes)
+                    if (const int fd = ::open(QFile::encodeName(p).constData(), O_RDWR | O_NONBLOCK | O_CLOEXEC); fd >= 0) ::close(fd);
+            return false;
+        };
+
+        // In the workspace's real folders, where a pane has them mounted.
+        using sandboxsessions::claudeFolderName;
+        using sandboxsessions::piFolderName;
+        for (const QString& cwd : {app, deep}) {
+            QVERIFY(fill(claude + claudeFolderName(cwd), "before.jsonl", cwd));
+            QVERIFY(fill(pi + piFolderName(cwd), "before.jsonl", cwd));
+        }
+        QList<sandboxsessions::Store> stores;
+        QVERIFY(returns([&] { stores = sandboxsessions::stores(w); }));
+        QCOMPARE(stores.size(), 2);
+        QCOMPARE(stores[0].folders, (QStringList{claude + claudeFolderName(app), claude + claudeFolderName(deep)}));
+        QCOMPARE(stores[1].folders, (QStringList{pi + piFolderName(app), pi + piFolderName(deep)}));
+        for (const sandboxsessions::Store& store : std::as_const(stores))
+            for (const QString& file : store.foreign) QVERIFY2(!file.endsWith("before.jsonl"), qPrintable(file));
+
+        // And in the pane's own folder.
+        const QString own = sandboxsessions::preparePane(panes, "pipe", w);
+        QVERIFY(!own.isEmpty());
+        QVERIFY(fill(own + "/claude/" + claudeFolderName(deep), "running.jsonl", deep));
+        QVERIFY(fill(own + "/pi/" + piFolderName(deep), "running.jsonl", deep));
+        auto published = [&](const QString& name) {
+            for (const QString& folder : {claude + claudeFolderName(deep), pi + piFolderName(deep)}) {
+                QFile f(folder + '/' + name);
+                if (!f.open(QIODevice::ReadOnly) || f.readAll() != talk(deep)) return false;
+            }
+            return true;
+        };
+        bool complete = false;
+        QVERIFY(returns([&] { complete = sandboxsessions::publish(own, false); }));
+        QVERIFY(complete);
+        QVERIFY(published("running.jsonl"));
+
+        // Tidying, while the pane runs and once it's long gone.
+        auto later = [&](const QString& name) {
+            write(own + "/claude/" + claudeFolderName(deep) + '/' + name, talk(deep));
+            write(own + "/pi/" + piFolderName(deep) + '/' + name, talk(deep));
+        };
+        later("tidied.jsonl");
+        int removed = -1;
+        QVERIFY(returns([&] { removed = sandboxsessions::tidy(panes, {"pipe"}, -60); }));
+        QCOMPARE(removed, 0);
+        QVERIFY(published("tidied.jsonl"));
+        later("last.jsonl");
+        QVERIFY(returns([&] { removed = sandboxsessions::tidy(panes, {}, -60); }));
+        QCOMPARE(removed, 1);
+        QVERIFY(published("last.jsonl"));
+        QVERIFY(!QFileInfo::exists(own));
     }
 
     // Live: a pane sees its workspace's Claude Code and Pi conversations and
