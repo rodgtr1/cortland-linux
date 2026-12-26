@@ -769,7 +769,7 @@ QString DaemonServer::queueWorkerPane(const queue::Item& item) const {
 }
 
 void DaemonServer::queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane,
-                                      const QString& question) {
+                                      const QString& question, bool yours) {
     const QString qdir = queue::queueDir(root);
     const QString leadPane = queue::leadOf(item);
     const DaemonSession* s = leadPane.isEmpty() ? nullptr : findSessionByPaneId(leadPane);
@@ -777,7 +777,9 @@ void DaemonServer::queueRouteQuestion(const QString& root, queue::Item& item, co
     lp.live = s && !s->exited && leadPane != workerPane;
     lp.agent = lp.live && s->runsAgent();
     if (!lp.live) lp.sameConversation = queueSameConversation(item, workerPane);
-    const queue::LeadRoute route = queue::routeQuestion(item, lp);
+    queue::LeadRoute route = queue::routeQuestion(item, lp);
+    if (yours && route.toLead)
+        route = {false, QStringLiteral("Not asked the lead: the worker's last question was already yours"), {}};
     if (!route.toLead) {
         if (!route.why.isEmpty()) {
             item.leadNote = route.why;
@@ -796,7 +798,9 @@ void DaemonServer::queueRouteQuestion(const QString& root, queue::Item& item, co
     if (!route.movedTo.isEmpty()) queueMoveLead(root, item, route.movedTo, question);
     const QString askPane = queue::leadOf(item);
     // The lead's turn: no card, no notification; the item says so.
-    item.leadAsked = now();
+    // To the ms: it tells this question's message from the last one's, which
+    // may still wait for the lead (mailStillWanted).
+    item.leadAsked = now(true);
     item.leadDelivered.clear();
     queue::saveItem(qdir, item);
     QList<QPair<QString, QString>> attrs{{QStringLiteral("queue"), item.id}, {QStringLiteral("kind"), QStringLiteral("question")}};
