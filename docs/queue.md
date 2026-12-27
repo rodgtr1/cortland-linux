@@ -1887,6 +1887,10 @@ questions; the reviewer checks the work.
     question's own key: a reply that comes once the worker has asked another
     question is refused, not taken as that one's. Without `--for` (an older
     skill) the reply is for the question waiting now, as before.
+- **On the card:** with a proposed reply, the item's Needs you card shows
+  "The lead proposes an answer" and the start of the reply, and its button is
+  **Review the lead's answer…**, which opens the drawer with the reply in the
+  box. Otherwise the button is **Answer…**.
 - **Deciding in the drawer:** the question, **The lead's advice** (the whole of
   it, what it recommends for each decision), and then your answer box, in that
   order. What the lead put after a line that says only `Background:` is behind
@@ -2014,8 +2018,10 @@ How it works:
   asked it says "Asked <agent> to draft an answer", and "<Agent>'s pane
   closed with no draft" if none came, under an earlier reply if there is one.
   **Answer…** opens the drawer with that draft in the box, unless you've
-  written something there. Only `queue_show` has drafts, so the shown panel
-  asks for them after each `queue_list`, for the questions that are yours.
+  written something there. A draft takes the place of the lead's proposed
+  reply on the card. Only `queue_show` has drafts and the lead's advice, so the
+  shown panel asks for them after each `queue_list`, for the questions that
+  are yours.
 - **Logged:** the draft goes in the task file. Sent with the draft in the box
   (edited or not), your answer goes in the answers as `{by: "you", kind:
   "answer", drafted_by: "<agent>", text, question}` ("lead", or the worker

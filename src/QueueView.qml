@@ -1187,11 +1187,13 @@ Rectangle {
         const earlier = draft.earlier || []
         return earlier.length > 0 ? earlier[earlier.length - 1] : null
     }
-    // A blocked card's Answer: the drawer's box, from the draft the card shows.
-    function answerCard(id, draft) {
+    // A blocked card's Answer: the drawer's box, from what the card shows, the
+    // draft or else the lead's proposed reply (`advice`, null without one).
+    function answerCard(id, draft, advice) {
         const reply = draftReply(draft)
         select(id)
         if (reply && reply.text) drawer.answerFrom(id, String(draft.question_at || ""), "draft:" + (reply.at || ""))
+        else if (advice) drawer.answerFrom(id, String(advice.question_at || ""), "reply:" + (advice.at || ""))
         else drawer.focusAnswer()
     }
     // "Set up checks →": the repository's verify.toml (a starter when it has
@@ -1997,6 +1999,14 @@ Rectangle {
                             // Stopped at its time limit, and Resume can carry it on.
                             readonly property bool timedOut: n.role === "review" && !unsent && !!n.timed_out && view.canResume(n)
                             readonly property var draft: (n.role === "blocked" && !unsent && qm.drafts && qm.drafts[n.id]) || null
+                            // The lead's advice, when it proposes a reply and no
+                            // draft has text: what the card shows is what Answer
+                            // puts in the box.
+                            readonly property var leadReply: {
+                                const a = (n.role === "blocked" && !unsent && qm.advice && qm.advice[n.id]) || null
+                                const drafted = view.draftReply(draft)
+                                return a && a.reply && !(drafted && drafted.text) ? a : null
+                            }
                             readonly property bool recheckable: n.role === "review" && !unsent && view.needsRecheck(n)
                             // A review card opens the review box; ready/held cards
                             // open the drawer on their latest phase (or loose item);
@@ -2082,6 +2092,17 @@ Rectangle {
                                     elide: Text.ElideRight
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)
+                                }
+                                // The answer the lead proposes to its question.
+                                QueueVerdict {
+                                    objectName: "queueNeedsLeadReply:" + card.n.id
+                                    width: parent.width
+                                    qv: view
+                                    compact: true
+                                    headline: card.leadReply ? qsTr("The lead proposes an answer") : ""
+                                    tone: view.cBlocked
+                                    glyph: "→"
+                                    signoff: card.leadReply ? card.leadReply.reply : ""
                                 }
                                 // An agent's draft of your answer to its question.
                                 Loader {
@@ -2596,8 +2617,10 @@ Rectangle {
                                         qv: view
                                         visible: card.n.role === "blocked" && !card.unsent
                                         objectName: "queueNeedsAnswer:" + card.n.id
-                                        text: qsTr("Answer…"); primary: true; fill: view.cBlocked; size: 32
-                                        onClicked: view.answerCard(card.n.id, card.draft)
+                                        maxWidth: parent.width
+                                        text: card.leadReply ? qsTr("Review the lead's answer…") : qsTr("Answer…")
+                                        primary: true; fill: view.cBlocked; size: 32
+                                        onClicked: view.answerCard(card.n.id, card.draft, card.leadReply)
                                     }
                                     QueueButton {
                                         qv: view

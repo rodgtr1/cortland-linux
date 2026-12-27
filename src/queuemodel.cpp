@@ -169,7 +169,7 @@ void QueueModel::refresh() {
         m_again = false;
         m_shown = ++m_generation;
         m_items = {};
-        askDrafts();
+        askOffers();
         m_stacks = {};
         m_root.clear();
         m_status.clear();
@@ -293,7 +293,7 @@ void QueueModel::setHeld(bool on) {
     QTimer::singleShot(0, this, [this] {
         if (m_held) return;
         if (m_heldRefresh) finishRefresh(std::exchange(m_heldRefresh, nullptr));
-        setDrafts(m_nextDrafts);
+        setOffers(m_nextOffers);
     });
 }
 
@@ -357,7 +357,7 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status) {
         m_errors.clear();
         m_proposals.clear();
         m_root.clear();
-        askDrafts();
+        askOffers();
         reshape();
         emit changed();
         return;
@@ -379,7 +379,7 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status) {
     m_status = status.value(QStringLiteral("ok")).toBool()
                    ? status.value(QStringLiteral("result")).toObject().toVariantMap()
                    : QVariantMap();
-    askDrafts();
+    askOffers();
     reshape();
     emit changed();
 }
@@ -397,11 +397,14 @@ QString QueueModel::questionOf(const QString& id) const {
     return {};
 }
 
-void QueueModel::askDrafts() {
+void QueueModel::askOffers() {
     // What was for a question no longer waited on goes with it.
-    for (const QString& id : m_nextDrafts.keys())
-        if (questionOf(id) != m_draftQuestions.value(id)) m_nextDrafts.remove(id);
-    setDrafts(m_nextDrafts);
+    for (const QString& id : m_offerQuestions.keys()) {
+        if (questionOf(id) == m_offerQuestions.value(id)) continue;
+        m_nextOffers.remove(id);
+        m_offerQuestions.remove(id);
+    }
+    setOffers(m_nextOffers);
     if (!m_active) {
         // Hidden as the list came: they're asked for once it's shown again.
         m_dirty = true;
@@ -410,32 +413,36 @@ void QueueModel::askDrafts() {
     for (const QJsonValue& v : std::as_const(m_items)) {
         const QString id = v[QStringLiteral("id")].toString(), question = questionOf(id);
         if (question.isEmpty()) continue;
-        const int ask = ++m_draftAsks;
+        const int ask = ++m_offerAsks;
         send({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("cwd"), m_root}, {QStringLiteral("id"), id}},
              this, [this, id, question, ask](const QJsonObject& r) {
                  const QJsonObject item = r[QStringLiteral("result")][QStringLiteral("item")].toObject();
                  // Not over a newer answer, nor for a question that changed
                  // since, in the list or by the time this was answered.
-                 if (item.isEmpty() || ask < m_draftsShown.value(id) || question != questionOf(id)) return;
-                 m_draftsShown[id] = ask;
-                 QJsonObject draft = item[QStringLiteral("draft")].toObject();
-                 if (draft.isEmpty() || item[QStringLiteral("reason")].toString() != question.section(QLatin1Char('\n'), 2)) {
-                     m_nextDrafts.remove(id);
-                 } else {
-                     draft[QStringLiteral("question_at")] = item[QStringLiteral("question_at")];
-                     m_nextDrafts[id] = draft.toVariantMap();
-                     m_draftQuestions[id] = question;
+                 if (item.isEmpty() || ask < m_offersShown.value(id) || question != questionOf(id)) return;
+                 m_offersShown[id] = ask;
+                 m_nextOffers.remove(id);
+                 if (item[QStringLiteral("reason")].toString() == question.section(QLatin1Char('\n'), 2)) {
+                     auto keep = [&](QVariantMap& in, const QString& key) {
+                         QJsonObject o = item[key].toObject();
+                         if (o.isEmpty()) return;
+                         o[QStringLiteral("question_at")] = item[QStringLiteral("question_at")];
+                         in[id] = o.toVariantMap();
+                     };
+                     keep(m_nextOffers.drafts, QStringLiteral("draft"));
+                     keep(m_nextOffers.advice, QStringLiteral("lead_advice"));
+                     m_offerQuestions[id] = question;
                  }
                  // As a refresh, a card doesn't change under a press.
-                 if (!m_held) setDrafts(m_nextDrafts);
+                 if (!m_held) setOffers(m_nextOffers);
              });
     }
 }
 
-void QueueModel::setDrafts(const QVariantMap& drafts) {
-    if (drafts == m_drafts) return;
-    m_drafts = drafts;
-    emit draftsChanged();
+void QueueModel::setOffers(const Offers& offers) {
+    const Offers was = std::exchange(m_offers, offers);
+    if (was.drafts != offers.drafts) emit draftsChanged();
+    if (was.advice != offers.advice) emit adviceChanged();
 }
 
 void QueueModel::reshape() {

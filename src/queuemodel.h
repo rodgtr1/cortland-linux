@@ -75,6 +75,10 @@ class QueueModel : public QObject {
     // yours in the list shown. queue_list doesn't have them, so they come a
     // moment after it.
     Q_PROPERTY(QVariantMap drafts READ drafts NOTIFY draftsChanged)
+    // The lead's advice on those questions (docs/queue.md, "The lead"), by
+    // item: queue_show's `lead_advice` with its `question_at`, kept as drafts
+    // are.
+    Q_PROPERTY(QVariantMap advice READ advice NOTIFY adviceChanged)
     // Plans agents proposed, for the preview (queue_list's proposals, each
     // with its phases, suggestions, defaults, modes and pickers' choices).
     Q_PROPERTY(QVariantList proposals READ proposals NOTIFY changed)
@@ -115,7 +119,8 @@ public:
     QVariantMap view() const { return m_view; }
     QVariantMap status() const { return m_status; }
     QStringList errors() const { return m_errors; }
-    QVariantMap drafts() const { return m_drafts; }
+    QVariantMap drafts() const { return m_offers.drafts; }
+    QVariantMap advice() const { return m_offers.advice; }
     QVariantList proposals() const { return m_proposals; }
     QString revision() const { return m_revision; }
     QString error() const { return m_error; }
@@ -179,6 +184,7 @@ signals:
     void attentionChanged();
     void changed();
     void draftsChanged();
+    void adviceChanged();
     void loadingChanged();
     void heldChanged();
     // This queue's merge check printed a new last line, as QueueEvents says;
@@ -201,9 +207,17 @@ private:
     QString refreshKey() const { return askDirectory() + QLatin1Char('\n') + m_paneId; }
     void callBack(const QList<QJSValue>& callbacks, bool ok);
     void reshape();
+    // What queue_show has for your questions, each by item.
+    struct Offers {
+        QVariantMap drafts, advice;
+        void remove(const QString& id) {
+            drafts.remove(id);
+            advice.remove(id);
+        }
+    };
     // queue_show for each question of yours in the list just shown.
-    void askDrafts();
-    void setDrafts(const QVariantMap& drafts);
+    void askOffers();
+    void setOffers(const Offers& offers);
     // Which question of yours an item in the list waits on; empty for none.
     QString questionOf(const QString& id) const;
     // Not shown but counting: queue_list alone, for `attention`.
@@ -233,11 +247,11 @@ private:
     QVariantMap m_view;
     QVariantMap m_status;
     QStringList m_errors;
-    QVariantMap m_drafts;
-    QVariantMap m_nextDrafts;         // m_drafts, plus what came while held
-    QHash<QString, QString> m_draftQuestions;  // the question each in m_nextDrafts is for
-    QHash<QString, int> m_draftsShown;         // the newest answer taken, by item
-    int m_draftAsks = 0;
+    Offers m_offers;
+    Offers m_nextOffers;                       // m_offers, plus what came while held
+    QHash<QString, QString> m_offerQuestions;  // the question each in m_nextOffers is for
+    QHash<QString, int> m_offersShown;         // the newest answer taken, by item
+    int m_offerAsks = 0;
     QVariantList m_proposals;
     QString m_revision;
     QString m_error;
