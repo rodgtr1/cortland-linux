@@ -517,7 +517,25 @@ git::Result<QList<Change>> SnapshotService::changesSinceSnapshot(const QString& 
     return R::success(changes);
 }
 
-git::VoidResult SnapshotService::checkRestoreIsUnblocked(const QList<Change>& changes, const QString& root) const {
+git::VoidResult SnapshotService::dropUnchangedFiltered(QList<Change>& changes, const QString& commit, const QString& root) const {
+    QStringList modified;
+    for (const Change& c : changes)
+        if (c.status == git::FileStatus::Modified) modified << c.path;
+    const auto filtered = gitguard::filteredFiles(root, modified, commit);
+    if (!filtered || filtered->isEmpty()) return git::succeeded();
+    const auto now = writeWorkingTree(root);
+    if (!now.ok()) return git::VoidResult::failure(now.error);
+    const auto listed = gitOut(root, {"diff-tree", "-r", "-z", "--name-only", "--no-renames", commit, *now}, {}, false);
+    if (!listed.ok()) return git::VoidResult::failure(listed.error);
+    const QStringList differ = splitNul(*listed);
+    changes.removeIf([&](const Change& c) {
+        return c.status == git::FileStatus::Modified && filtered->contains(c.path) && !differ.contains(c.path);
+    });
+    return git::succeeded();
+}
+
+git::VoidResult SnapshotService::checkRestoreIsUnblocked(const QList<Change>& changes, const QString& commit,
+                                                         const QString& root) const {
     QStringList restored, created;
     for (const Change& c : changes) {
         if (c.status != git::FileStatus::Added) restored << c.path;
@@ -531,14 +549,15 @@ git::VoidResult SnapshotService::checkRestoreIsUnblocked(const QList<Change>& ch
         e.isDirectory = blocker->isDirectory;
         return git::VoidResult::failure(e);
     }
-    // Nor can a file be put back as it was with its filter off.
-    const auto filtered = gitguard::filteredFiles(root, restored);
-    if (!filtered) return git::VoidResult::failure(git::Error::io(gitguard::forCommand(root, {"checkout-index"}).refusal));
-    if (!filtered->isEmpty())
+    // Nor can a file be put back as it was with its filter off, whether the
+    // snapshot's .gitattributes name it or the ones there now.
+    const auto filtered = gitguard::filteredFiles(root, restored, commit);
+    if (!filtered) {
+        const QString why = gitguard::forCommand(root, {"checkout-index"}).refusal;
         return git::VoidResult::failure(git::Error::io(
-            QStringLiteral("A sandboxed agent works in this checkout, so git's filters are off here, and these files use one: %1. "
-                           "Nothing was changed.")
-                .arg(gitguard::fileList(*filtered))));
+            why.isEmpty() ? QStringLiteral("Couldn't tell which git filters the files use. Nothing was changed.") : why));
+    }
+    if (!filtered->isEmpty()) return git::VoidResult::failure(git::Error::io(gitguard::filesRefusal(*filtered)));
     return git::succeeded();
 }
 
@@ -618,9 +637,10 @@ git::Result<QSet<QString>> SnapshotService::restoreWorkingTree(const QList<Chang
 git::Result<QList<Change>> SnapshotService::rewind(const QString& commit, const QString& root) {
     using R = git::Result<QList<Change>>;
     QMutexLocker lock(&m_writeLock);
-    const auto changes = changesSinceSnapshot(commit, root);
+    auto changes = changesSinceSnapshot(commit, root);
     if (!changes.ok()) return changes;
-    if (auto unblocked = checkRestoreIsUnblocked(*changes, root); !unblocked.ok()) return R::failure(unblocked.error);
+    if (auto dropped = dropUnchangedFiltered(*changes, commit, root); !dropped.ok()) return R::failure(dropped.error);
+    if (auto unblocked = checkRestoreIsUnblocked(*changes, commit, root); !unblocked.ok()) return R::failure(unblocked.error);
 
     // Save the tree as it is now, replacing any earlier undo, before touching it.
     const auto tree = writeWorkingTree(root);
@@ -651,9 +671,10 @@ git::VoidResult SnapshotService::undoRewind(const QString& root) {
         return git::VoidResult::failure(e);
     }
     const QString commit = **undo;
-    const auto changes = changesSinceSnapshot(commit, root);
+    auto changes = changesSinceSnapshot(commit, root);
     if (!changes.ok()) return git::VoidResult::failure(changes.error);
-    if (auto unblocked = checkRestoreIsUnblocked(*changes, root); !unblocked.ok()) return unblocked;
+    if (auto dropped = dropUnchangedFiltered(*changes, commit, root); !dropped.ok()) return dropped;
+    if (auto unblocked = checkRestoreIsUnblocked(*changes, commit, root); !unblocked.ok()) return unblocked;
     if (auto restored = restoreWorkingTree(*changes, commit, root); !restored.ok())
         return git::VoidResult::failure(restored.error);
     if (auto deleted = gitOut(root, {"update-ref", "-d", kRewindUndoRef, commit}); !deleted.ok())

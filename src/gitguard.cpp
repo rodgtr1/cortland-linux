@@ -42,8 +42,23 @@ Git ask(const QString& directory, const QStringList& args, int timeoutMs, const 
         return {false, {}, QStringLiteral("git timed out"), -1};
     }
     const bool normal = p.exitStatus() == QProcess::NormalExit;
-    return {normal && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
-            QString::fromUtf8(p.readAllStandardError()), normal ? p.exitCode() : -1};
+    const QByteArray out = p.readAllStandardOutput();
+    return {normal && p.exitCode() == 0, QString::fromUtf8(out), QString::fromUtf8(p.readAllStandardError()),
+            normal ? p.exitCode() : -1, out};
+}
+
+QByteArray treeFiles(const QByteArray& raw, bool old) {
+    QByteArray out;
+    const QList<QByteArray> parts = raw.split('\0');
+    for (qsizetype i = 0; i < parts.size(); ++i) {
+        const QByteArray& p = parts[i];
+        if (p.startsWith(':')) {  // ":100644 100644 <sha> <sha> M", then the file
+            if (++i < parts.size() && p.mid(old ? 1 : 8, 3) == "100") out += parts[i] + '\0';
+        } else if (const qsizetype tab = p.indexOf('\t'); p.startsWith("100") && tab > 0) {
+            out += p.mid(tab + 1) + '\0';
+        }
+    }
+    return out;
 }
 
 // MARK: - The rule
@@ -519,6 +534,11 @@ struct Look {
     Guard guard;
     QString top;
     QStringList where;  // git's own options to find the repository there
+    Unsafe unsafe;
+    bool sandboxed = false;
+    bool filtersOff() const { return guard.refusal.isEmpty() && !unsafe.filters.isEmpty(); }
+    // Has git fail rather than store or write a file that uses one.
+    void require() { guard.args = where + unsafe.args(true); }
 };
 
 Look look(const QString& dir, bool required = false) {
@@ -526,6 +546,7 @@ Look look(const QString& dir, bool required = false) {
     l.top = checkoutAt(dir);
     const Match m = match(dir, l.top);
     if (!m.sandboxed) return l;
+    l.sandboxed = true;
     if (l.top.isEmpty()) {
         // No repository, and git mustn't find one an agent makes this moment.
         l.guard.args = QStringList{QStringLiteral("--git-dir=/dev/null")};
@@ -555,11 +576,10 @@ Look look(const QString& dir, bool required = false) {
     if (const QString why = configRefusal(v, agent); !why.isEmpty()) return refuse(why);
     const bool every = v.has(QStringLiteral("includeif"), QStringLiteral("onbranch:"));
     if (const QString why = addOtherBranches(v, agent); !why.isEmpty()) return refuse(why);
-    Unsafe unsafe;
-    unsafe.add(v, agent, every);
-    if (const QString why = unsafe.refusal(); !why.isEmpty()) return refuse(why);
-    l.guard.args = l.where + unsafe.args(required);
-    l.guard.filters = unsafe.filters;
+    l.unsafe.add(v, agent, every);
+    if (const QString why = l.unsafe.refusal(); !why.isEmpty()) return refuse(why);
+    l.guard.args = l.where + l.unsafe.args(required);
+    l.guard.filters = l.unsafe.filters;
     return l;
 }
 
@@ -588,12 +608,283 @@ bool readsNoFiles(const QString& sub, const QStringList& args) {
     return none.contains(sub);
 }
 
-// These stage, commit or write the person's files: with a filter off, the
-// wrong form would be stored or written.
+// Commands that stage, commit or write the person's files.
 bool writesFiles(const QString& sub) {
-    static const QSet<QString> writes{"add",   "am",    "apply",  "checkout", "cherry-pick", "clean", "clone",   "commit", "merge",
-                                      "pull",  "rebase", "reset", "restore",  "revert",      "rm",    "stash",   "switch"};
+    static const QSet<QString> writes{"add",  "am",    "apply",   "checkout", "cherry-pick", "clean", "commit", "merge",
+                                      "pull", "reset", "restore", "revert",   "rm",          "stash", "switch"};
     return writes.contains(sub);
+}
+
+// MARK: What a command would store or write
+
+constexpr int kLookMs = 5 * 60 * 1000;
+
+// Files a command would convert, one NUL after each, and whose .gitattributes
+// say how: a commit or tree, or one of these two.
+const QString kWorkTree, kIndex = QStringLiteral(":index");
+struct Converted {
+    QByteArray files;
+    QStringList sources{kWorkTree};
+    QString error;  // why it can't be told
+};
+
+// Asks git in `dir`, with the filters off.
+Git askOff(const Look& l, const QString& dir, const QStringList& args, const QByteArray& input = {}) {
+    return ask(dir, l.guard.args + args, kLookMs, input);
+}
+
+// The files of `files` that use a filter that's off, by any of `sources`.
+std::optional<QStringList> filteredAmong(const Look& l, const QByteArray& files, const QStringList& sources = {kWorkTree}) {
+    if (!l.guard.refusal.isEmpty()) return std::nullopt;
+    if (l.guard.filters.isEmpty() || files.isEmpty()) return QStringList();
+    QStringList out;
+    QSet<QString> seen;
+    for (const QString& source : sources) {
+        QStringList args{"check-attr", "-z", "--stdin"};
+        if (source == kIndex) args << "--cached";
+        else if (!source.isEmpty()) args << "--source=" + source;
+        const Git g = ask(l.top, l.where + (args << "filter"), kLookMs, files);
+        const QStringList parts = g.out.split(QChar(0));  // file, "filter", its value
+        if (!g.ok || parts.size() % 3 != 1) return std::nullopt;
+        for (qsizetype i = 0; i + 2 < parts.size(); i += 3) {
+            if (!l.guard.filters.contains(parts[i + 2]) || seen.contains(parts[i])) continue;
+            seen.insert(parts[i]);
+            out << parts[i];
+        }
+    }
+    return out;
+}
+
+QString cantTell(const Git& g, const QString& what) {
+    const QString why = g.err.trimmed();
+    return QStringLiteral("couldn't tell which git filters its files use, so nothing was changed: ") +
+           (why.isEmpty() ? QStringLiteral("git %1 failed").arg(what) : why);
+}
+
+// Settings that keep a status out of nested repositories, whose own config
+// names what git runs there. .gitmodules can say otherwise, but not over these.
+// Returns why there are none, or empty.
+QString addStatusSettings(const Look& l, QStringList& settings) {
+    settings << QStringLiteral("diff.ignoreSubmodules=dirty");
+    const QString modules = l.top + QStringLiteral("/.gitmodules");
+    if (l.top.isEmpty() || !QFileInfo::exists(modules)) return {};
+    const ConfigView v = readConfig(l.top, {QStringLiteral("--file"), modules, QStringLiteral("--no-includes")});
+    if (!v.error.isEmpty()) return v.error;
+    for (const ConfigEntry& e : v.entries) {
+        if (e.section != QLatin1String("submodule") || e.name != QLatin1String("ignore")) continue;
+        if (e.sub.contains(QLatin1Char('='))) return QStringLiteral("its .gitmodules names a submodule with a \"=\"");
+        settings << QStringLiteral("submodule.%1.ignore=dirty").arg(e.sub);
+    }
+    return {};
+}
+
+// The paths `git add <rest>` names; none: the whole checkout, wherever it's run.
+QStringList addedPaths(const QStringList& rest) {
+    const qsizetype dashes = rest.indexOf(QLatin1String("--"));
+    if (dashes >= 0) return rest.mid(dashes + 1);
+    QStringList paths;
+    for (const QString& a : rest)
+        if (!a.startsWith(QLatin1Char('-'))) paths << a;
+    return paths;
+}
+
+// Has `git add <rest>` leave out nested repositories that are staged as a
+// commit, as it runs a git status in each, and `after` stage the commit each is
+// at. A new one is only read.
+void keepOutOfNested(const Look& l, const QString& dir, const QStringList& rest, Guard& g) {
+    const QStringList paths = addedPaths(rest);
+    const QString at = paths.isEmpty() ? l.top : dir;
+    const Git staged = askOff(l, at, QStringList{"ls-files", "-s", "-z", "--full-name", "--"} + paths);
+    if (!staged.ok) {
+        g = Guard{{}, cantTell(staged, QStringLiteral("ls-files")), {}};
+        return;
+    }
+    QStringList leftOut, commits, gone;
+    bool others = false;
+    for (const QString& entry : staged.out.split(QChar(0), Qt::SkipEmptyParts)) {  // "<mode> <id> <stage>\t<path>"
+        if (!entry.startsWith(QLatin1String("160000 "))) {
+            others = true;
+            continue;
+        }
+        const QString path = entry.section(QLatin1Char('\t'), 1), nested = l.top + QLatin1Char('/') + path;
+        if (path.contains(QChar(QChar::ReplacementCharacter))) {
+            g = Guard{{}, QStringLiteral("a nested repository's name isn't UTF-8, so Cortland can't stage it. Run it in a terminal."), {}};
+            return;
+        }
+        leftOut << QStringLiteral(":(exclude,top,literal)") + path;
+        const QFileInfo there(nested);
+        if (!there.isDir() || there.isSymLink()) {
+            gone << path;
+            continue;
+        }
+        // An empty first line: it's a repository of its own, not a plain
+        // folder of this one. Without a commit it stays as it was.
+        const Git head = ask(nested, {"rev-parse", "--show-cdup", "HEAD"});
+        if (head.ok && head.out.startsWith(QLatin1Char('\n')) && head.out.trimmed() != entry.section(QLatin1Char(' '), 1, 1))
+            commits << QStringLiteral("--cacheinfo") << QStringLiteral("160000,") + head.out.trimmed() + QLatin1Char(',') + path;
+    }
+    if (leftOut.isEmpty()) return;
+    if (!commits.isEmpty() || !gone.isEmpty()) g.after = QStringList{QStringLiteral("update-index")} + commits;
+    if (!gone.isEmpty()) g.after += QStringList{QStringLiteral("--force-remove"), QStringLiteral("--")} + gone;
+    if (!paths.isEmpty() && !others &&
+        askOff(l, at, QStringList{"ls-files", "-o", "-z", "--exclude-standard", "--"} + paths).out.isEmpty()) {
+        // Nothing else to stage: git would say that no path matches.
+        g.instead = g.after.isEmpty() ? QStringList{QStringLiteral("update-index"), QStringLiteral("-q")} : g.after;
+        g.after.clear();
+        return;
+    }
+    const qsizetype dashes = rest.indexOf(QLatin1String("--"));
+    g.instead = QStringList{QStringLiteral("add")} + (dashes < 0 ? rest : rest.mid(0, dashes));
+    for (const QString& p : paths) g.instead.removeAll(p);
+    g.instead << QStringLiteral("--") << (paths.isEmpty() ? QStringList{QStringLiteral(":/")} : paths) << leftOut;
+}
+
+// What `git add <rest>` would read through a filter: files that changed or are
+// new. One that has gone, or a link, isn't.
+Converted stagedBy(const Look& l, const QString& dir, const QStringList& rest) {
+    Converted c;
+    const QStringList paths = addedPaths(rest);
+    const Git g = askOff(l, paths.isEmpty() ? l.top : dir,
+                         QStringList{"ls-files", "-z", "--full-name", "-m", "-o", "--exclude-standard", "--"} + paths);
+    if (!g.ok) c.error = cantTell(g, QStringLiteral("ls-files"));
+    const QByteArray top = QFile::encodeName(l.top) + '/';
+    for (const QByteArray& file : g.raw.split('\0')) {
+        struct stat st{};
+        if (!file.isEmpty() && ::lstat((top + file).constData(), &st) == 0 && S_ISREG(st.st_mode)) c.files += file + '\0';
+    }
+    return c;
+}
+
+// What `git checkout [<commit>] -- <paths>` would write: files that aren't as
+// they are in the index, or in the commit.
+Converted restoredBy(const Look& l, const QString& dir, const QStringList& rest) {
+    Converted c;
+    const qsizetype dashes = rest.indexOf(QLatin1String("--"));
+    QString from;
+    for (const QString& a : rest.mid(0, dashes))
+        if (!a.startsWith(QLatin1Char('-'))) from = a;
+    const QStringList paths = rest.mid(dashes);
+    const Git g = from.isEmpty() ? askOff(l, dir, QStringList{"diff-files", "--raw", "-z", "--no-renames", "--ignore-submodules=dirty"} + paths)
+                                 : askOff(l, dir, QStringList{"diff-index", "--raw", "-z", "--no-renames", "--ignore-submodules=dirty", from} + paths);
+    if (!g.ok) c.error = cantTell(g, QStringLiteral("diff"));
+    c.files = treeFiles(g.raw, true);
+    c.sources << kIndex;
+    return c;
+}
+
+QString commitOf(const Look& l, const QString& name) {
+    return askOff(l, l.top, {"rev-parse", "--verify", "--quiet", name + "^{commit}"}).out.trimmed();
+}
+
+// What an automatic stash, when `setting` asks for one, would store and put back.
+void addAutostash(const Look& l, const QString& setting, Converted& c) {
+    if (askOff(l, l.top, {"config", "--type=bool", "--get", setting}).out.trimmed() != QLatin1String("true")) return;
+    const Git g = askOff(l, l.top, {"diff-index", "--raw", "-z", "--no-renames", "--ignore-submodules=dirty", "HEAD", "--"});
+    if (!g.ok) c.error = cantTell(g, QStringLiteral("diff-index"));
+    c.files += treeFiles(g.raw) + treeFiles(g.raw, true);
+}
+
+// What merging the commit `theirs` would write: what differs between HEAD and
+// the merge's outcome, conflicts and all, by the attributes that has.
+void addMerged(const Look& l, const QString& theirs, Converted& c) {
+    const QString head = commitOf(l, QStringLiteral("HEAD"));
+    if (!c.sources.contains(kIndex)) c.sources << kIndex;
+    if (head.isEmpty()) {  // no commit yet: all of theirs
+        const Git g = askOff(l, l.top, {"ls-tree", "-r", "-z", "--full-tree", theirs});
+        if (!g.ok) c.error = cantTell(g, QStringLiteral("ls-tree"));
+        c.files += treeFiles(g.raw);
+        c.sources << theirs;
+        return;
+    }
+    // It touches no ref, index or file, and exits 1 for a conflict.
+    const Git merged = askOff(l, l.top, {"merge-tree", "--write-tree", "-z", "--no-messages", head, theirs});
+    const QString tree = merged.out.section(QChar(0), 0, 0);
+    if ((merged.code != 0 && merged.code != 1) || tree.isEmpty()) {
+        c.error = cantTell(merged, QStringLiteral("merge-tree"));
+        return;
+    }
+    const Git g = askOff(l, l.top, {"diff-tree", "-r", "--raw", "-z", "--no-renames", head, tree});
+    if (!g.ok) c.error = cantTell(g, QStringLiteral("diff-tree"));
+    c.files += treeFiles(g.raw);
+    c.sources << tree;
+}
+
+// What rebasing HEAD's commits since `upstream` onto `onto` would write: it
+// goes to `onto`, then writes each commit in turn, so one undone later counts.
+void addRebased(const Look& l, const QString& onto, const QString& upstream, Converted& c) {
+    const QString range = upstream + QStringLiteral("..HEAD");
+    const Git there = askOff(l, l.top, {"diff-tree", "-r", "--raw", "-z", "--no-renames", "HEAD", onto});
+    const Git commits = askOff(l, l.top, {"rev-list", range, "--"});
+    const Git changes = commits.raw.isEmpty()
+                            ? commits
+                            : askOff(l, l.top, {"diff-tree", "--stdin", "--root", "-m", "-r", "--raw", "-z", "--no-renames", "--no-commit-id"},
+                                     commits.raw);
+    const Git attributes = askOff(l, l.top, {"rev-list", "--full-history", range, "--", ":(top,glob)**/.gitattributes"});
+    for (const Git* g : {&there, &commits, &changes, &attributes})
+        if (!g->ok) c.error = cantTell(*g, QStringLiteral("diff-tree"));
+    c.files += treeFiles(there.raw) + treeFiles(changes.raw);
+    c.sources << kIndex << onto << QStringLiteral("HEAD") << attributes.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+}
+
+// `l.guard`, refused when a file of `c` uses a filter that's off.
+Guard unlessFiltered(const Look& l, const Converted& c) {
+    if (!c.error.isEmpty()) return {{}, c.error, {}};
+    const auto files = filteredAmong(l, c.files, c.sources);
+    if (!files) return {{}, cantTell({}, QStringLiteral("check-attr")), {}};
+    if (!files->isEmpty()) return {{}, filesRefusal(*files), {}};
+    return l.guard;
+}
+
+// The guard for a command that stages, commits or writes the person's files.
+Guard forWrite(const QString& dir, const QString& sub, const QStringList& rest) {
+    Look l = look(dir);
+    if (!l.sandboxed || !l.guard.refusal.isEmpty() || l.top.isEmpty()) return l.guard;
+    if (sub == QLatin1String("add")) {
+        Guard g = l.filtersOff() ? unlessFiltered(l, stagedBy(l, dir, rest)) : l.guard;
+        if (g.refusal.isEmpty()) keepOutOfNested(l, dir, rest, g);
+        return g;
+    }
+    if (sub == QLatin1String("commit")) {
+        // With nothing staged, it prints a status.
+        QStringList settings;
+        if (const QString why = addStatusSettings(l, settings); !why.isEmpty()) return {{}, why, {}};
+        for (const QString& s : std::as_const(settings)) l.guard.args << QStringLiteral("-c") << s;
+    }
+    if (!l.filtersOff()) return l.guard;
+    auto has = [&rest](std::initializer_list<const char*> any) {
+        return std::any_of(any.begin(), any.end(), [&](const char* a) { return rest.contains(QLatin1String(a)); });
+    };
+    if (sub == QLatin1String("merge") && !has({"--abort", "--quit", "--continue"})) {
+        Converted c;
+        for (qsizetype i = 0; i < rest.size(); ++i) {
+            if (rest[i] == QLatin1String("-m") || rest[i] == QLatin1String("-s") || rest[i] == QLatin1String("-X")) ++i;
+            else if (!rest[i].startsWith(QLatin1Char('-')))
+                if (const QString theirs = commitOf(l, rest[i]); !theirs.isEmpty()) addMerged(l, theirs, c);
+        }
+        addAutostash(l, QStringLiteral("merge.autoStash"), c);
+        return unlessFiltered(l, c);
+    }
+    if (sub == QLatin1String("pull")) {
+        if (!rest.isEmpty() && rest != QStringList{QStringLiteral("--no-rebase")})
+            return {{}, QStringLiteral("Cortland can't tell what this pull would write. Run it in a terminal."), {}};
+        // As pull does, before it fetches.
+        const QString upstream = askOff(l, l.top, {"rev-parse", "--symbolic-full-name", "@{upstream}"}).out.trimmed();
+        if (!upstream.isEmpty()) l.guard.forkPoint = askOff(l, l.top, {"merge-base", "--fork-point", upstream, "HEAD"}).out.trimmed();
+        l.guard.fetchFirst = true;
+        return l.guard;
+    }
+    // These convert no file: they delete, or change the index or a commit from
+    // what git has stored. Aborting a merge puts back what was there.
+    const bool plainCommit = sub == QLatin1String("commit") && !has({"-a", "-am", "--all", "-i", "--include", "-o", "--only", "--"});
+    if (sub == QLatin1String("merge") || sub == QLatin1String("clean") || sub == QLatin1String("rm") || plainCommit ||
+        (sub == QLatin1String("reset") && !has({"--hard", "--merge", "--keep"})))
+        return l.guard;
+    if (sub == QLatin1String("checkout") && rest.contains(QLatin1String("--"))) return unlessFiltered(l, restoredBy(l, dir, rest));
+    // Another command, or form of one: git fails rather than store or write a
+    // file that uses a filter. Not for those above: git also reads files they
+    // have nothing to do with (one as new as the index), and would fail on them.
+    l.require();
+    return l.guard;
 }
 
 }  // namespace
@@ -616,9 +907,88 @@ Guard forCommand(const QString& dir, const QStringList& args, bool privateIndex)
         for (const QString& own : l.where) g.args.removeOne(own);
         return g;
     }
-    if (writesFiles(sub) && !(privateIndex && sub == QLatin1String("add"))) return {};
+    // Each carries its own settings (worktree::safeCheckoutArgs), or makes a
+    // checkout elsewhere.
+    if (sub == QLatin1String("rebase") || sub == QLatin1String("clone")) return {};
+    if (writesFiles(sub) && !(privateIndex && sub == QLatin1String("add"))) return forWrite(dir, sub, rest);
     // Puts a snapshot's files back: never one in the wrong form.
     return look(dir, sub == QLatin1String("checkout-index")).guard;
+}
+
+Guard afterFetch(const QString& dir, const QStringList& args, const Guard& before) {
+    Look l = look(dir);
+    if (!l.filtersOff()) return l.guard;
+    auto setting = [&l](const QString& key) { return askOff(l, l.top, {"config", "--get", key}); };
+    // What a boolean setting says: "true", "false", or its own word.
+    auto word = [](const QString& value) {
+        const QString v = value.toLower();
+        if (QStringList{"true", "yes", "on", "1"}.contains(v)) return QStringLiteral("true");
+        if (QStringList{"false", "no", "off", "0", ""}.contains(v)) return QStringLiteral("false");
+        return v;
+    };
+    // The commits to combine with, as pull reads them.
+    const QString path = askOff(l, l.top, {"rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"}).out.trimmed();
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {{}, QStringLiteral("couldn't read what was fetched, so nothing was changed"), {}};
+    QStringList heads;
+    for (const QByteArray& line : f.readAll().split('\n'))
+        if (!line.isEmpty() && !line.contains("\tnot-for-merge\t")) heads << QString::fromLatin1(line.left(line.indexOf('\t')));
+
+    // How, by its rules (builtin/pull.c).
+    const bool noRebase = args.contains(QLatin1String("--no-rebase"));
+    QString ff, rebase = QStringLiteral("false");
+    if (const Git g = setting(QStringLiteral("pull.ff")); g.ok) {
+        const QString v = word(g.out.trimmed());
+        ff = v == QLatin1String("only") ? QStringLiteral("--ff-only") : v == QLatin1String("true") ? QStringLiteral("--ff") : QStringLiteral("--no-ff");
+        if (noRebase && ff == QLatin1String("--ff-only")) ff = QStringLiteral("--ff");
+    }
+    bool said = noRebase;
+    if (!noRebase) {
+        const QString branch = askOff(l, l.top, {"symbolic-ref", "--quiet", "HEAD"}).out.trimmed().mid(11);
+        Git g = branch.isEmpty() ? Git{} : setting("branch." + branch + ".rebase");
+        if (!g.ok) g = setting(QStringLiteral("pull.rebase"));
+        said = g.ok;
+        if (g.ok) rebase = word(g.out.trimmed());
+    }
+    const QString head = commitOf(l, QStringLiteral("HEAD"));
+    auto holds = [&l](const QString& newer, const QString& older) {
+        return askOff(l, l.top, {"merge-base", "--is-ancestor", older, newer}).ok;
+    };
+    const bool forward = head.isEmpty() || (heads.size() == 1 && holds(heads.first(), head));
+    const bool current = !head.isEmpty() && std::all_of(heads.cbegin(), heads.cend(), [&](const QString& h) { return holds(head, h); });
+    if (ff == QLatin1String("--ff-only")) rebase = QStringLiteral("false");
+    const bool rebases = rebase != QLatin1String("false");
+    static const QHash<QString, QString> kinds{{"true", ""}, {"merges", "--rebase-merges"}, {"m", "--rebase-merges"},
+                                               {"interactive", "--interactive"}, {"i", "--interactive"}};
+    if (heads.isEmpty() || (ff.isEmpty() && !said && !forward && !current) || (rebases && (heads.size() > 1 || !kinds.contains(rebase)))) {
+        // Pull stops here itself, and says why.
+        return l.guard;
+    }
+
+    Converted c;
+    Guard g;
+    if (rebases && !forward) {
+        const QString onto = heads.first();
+        // Only the person's own commits, when the upstream was rewritten.
+        const QString upstream = before.forkPoint.isEmpty() || holds(onto, before.forkPoint) ? onto : before.forkPoint;
+        addRebased(l, onto, upstream, c);
+        addAutostash(l, QStringLiteral("rebase.autoStash"), c);
+        g = unlessFiltered(l, c);
+        g.instead = QStringList{QStringLiteral("rebase")};
+        if (const QString kind = kinds.value(rebase); !kind.isEmpty()) g.instead << kind;
+        g.instead << QStringLiteral("--onto") << onto << upstream;
+    } else {
+        for (const QString& theirs : std::as_const(heads)) addMerged(l, theirs, c);
+        if (!head.isEmpty()) addAutostash(l, QStringLiteral("merge.autoStash"), c);
+        g = unlessFiltered(l, c);
+        g.instead = QStringList{QStringLiteral("merge")};
+        if (rebases) ff = QStringLiteral("--ff-only");
+        if (!ff.isEmpty()) g.instead << ff;
+        g.instead << QStringLiteral("FETCH_HEAD");
+    }
+    // The risk check knows by it that these commits came from a pull.
+    g.reflogAction = args.mid(subcommandAt(args)).join(QLatin1Char(' '));
+    return g;
 }
 
 QString guardEnvironment(const QString& dir, QProcessEnvironment& env) {
@@ -627,18 +997,7 @@ QString guardEnvironment(const QString& dir, QProcessEnvironment& env) {
     if (!isSandboxed(dir)) return {};
     QStringList settings;
     for (qsizetype i = l.where.size(); i + 1 < l.guard.args.size(); i += 2) settings << l.guard.args[i + 1];
-    // Nor may its status go into a nested repository, whose own config names
-    // what git runs there. .gitmodules can say otherwise, but not over these.
-    settings << QStringLiteral("diff.ignoreSubmodules=dirty");
-    if (const QString modules = l.top + QStringLiteral("/.gitmodules"); !l.top.isEmpty() && QFileInfo::exists(modules)) {
-        const ConfigView v = readConfig(l.top, {QStringLiteral("--file"), modules, QStringLiteral("--no-includes")});
-        if (!v.error.isEmpty()) return v.error;
-        for (const ConfigEntry& e : v.entries) {
-            if (e.section != QLatin1String("submodule") || e.name != QLatin1String("ignore")) continue;
-            if (e.sub.contains(QLatin1Char('='))) return QStringLiteral("its .gitmodules names a submodule with a \"=\"");
-            settings << QStringLiteral("submodule.%1.ignore=dirty").arg(e.sub);
-        }
-    }
+    if (const QString why = addStatusSettings(l, settings); !why.isEmpty()) return why;
     int n = env.value(QStringLiteral("GIT_CONFIG_COUNT")).toInt();
     for (const QString& setting : std::as_const(settings)) {
         const qsizetype eq = setting.indexOf(QLatin1Char('='));
@@ -651,18 +1010,6 @@ QString guardEnvironment(const QString& dir, QProcessEnvironment& env) {
 
 namespace {
 
-std::optional<QStringList> filteredAmong(const Look& l, const QByteArray& files) {
-    if (!l.guard.refusal.isEmpty()) return std::nullopt;
-    if (l.guard.filters.isEmpty() || files.isEmpty()) return QStringList();
-    const Git g = ask(l.top, l.where + QStringList{"check-attr", "-z", "--stdin", "filter"}, 60000, files);
-    const QStringList parts = g.out.split(QChar(0));  // file, "filter", its value
-    if (!g.ok || parts.size() % 3 != 1) return std::nullopt;
-    QStringList out;
-    for (qsizetype i = 0; i + 2 < parts.size(); i += 3)
-        if (l.guard.filters.contains(parts[i + 2]) && !out.contains(parts[i])) out << parts[i];
-    return out;
-}
-
 QByteArray nulList(const QStringList& paths) {
     QByteArray out;
     for (const QString& p : paths) out += p.toUtf8() + '\0';
@@ -671,8 +1018,9 @@ QByteArray nulList(const QStringList& paths) {
 
 }  // namespace
 
-std::optional<QStringList> filteredFiles(const QString& dir, const QStringList& paths) {
-    return paths.isEmpty() ? QStringList() : filteredAmong(look(dir), nulList(paths));
+std::optional<QStringList> filteredFiles(const QString& dir, const QStringList& paths, const QString& commit) {
+    if (paths.isEmpty()) return QStringList();
+    return filteredAmong(look(dir), nulList(paths), commit.isEmpty() ? QStringList{kWorkTree} : QStringList{kWorkTree, commit});
 }
 
 std::optional<QStringList> filteredFiles(const QString& dir) {
@@ -718,6 +1066,13 @@ QStringList maybeUnchanged(const QString& dir, const QStringList& modified) {
 QString fileList(const QStringList& files) {
     const QString shown = files.mid(0, 5).join(QStringLiteral(", "));
     return files.size() > 5 ? QStringLiteral("%1 and %2 more").arg(shown).arg(files.size() - 5) : shown;
+}
+
+QString filesRefusal(const QStringList& files) {
+    const QString more = files.size() > 5 ? QStringLiteral(", and %1 more").arg(files.size() - 5) : QString();
+    return QStringLiteral("A sandboxed agent works in this checkout, so git's filters are off here, and these files use one: %1%2. "
+                          "Run it in a terminal.")
+        .arg(files.mid(0, 5).join(QStringLiteral(", ")), more);
 }
 
 }  // namespace gitguard

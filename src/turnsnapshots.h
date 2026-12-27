@@ -200,7 +200,10 @@ private:
     git::Result<QStringList> recordNestedCommits(const QString& root, const QMap<QString, QString>& index) const;
     git::Result<QSet<QString>> restoreWorkingTree(const QList<Change>& changes, const QString& commit,
                                                   const QString& root) const;
-    git::VoidResult checkRestoreIsUnblocked(const QList<Change>& changes, const QString& root) const;
+    git::VoidResult checkRestoreIsUnblocked(const QList<Change>& changes, const QString& commit, const QString& root) const;
+    // Takes out of `changes` the files that only look modified, because their
+    // filter is off (gitguard.h): a snapshot taken now has them as `commit` does.
+    git::VoidResult dropUnchangedFiltered(QList<Change>& changes, const QString& commit, const QString& root) const;
     git::VoidResult pruneLocked(const QString& root);
     bool consumeRewindUpdateTurn(const QString& paneId, const QString& root);
     static QString markKey(const QString& paneId, const QString& root);

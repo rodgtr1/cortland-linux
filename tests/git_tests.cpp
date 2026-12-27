@@ -1853,7 +1853,7 @@ private slots:
         t.repo.write("a.txt", "two, longer\n");
         const auto r = snapshots.rewind(before->commit, t.repo.path);
         QVERIFY(!r.ok());
-        QVERIFY2(r.error.message().contains("these files use one: a.gen. Nothing was changed."), qPrintable(r.error.message()));
+        QVERIFY2(r.error.message().contains("these files use one: a.gen. Run it in a terminal."), qPrintable(r.error.message()));
         QCOMPARE(t.repo.read("a.txt"), QByteArray("two, longer\n"));
         QVERIFY(!t.ran());
         // Without such a file it works.
@@ -1863,6 +1863,470 @@ private slots:
         t.repo.write("a.txt", "three, longer\n");
         QVERIFY(snapshots.rewind(plain->commit, t.repo.path).ok());
         QCOMPARE(t.repo.read("a.txt"), QByteArray("two, longer\n"));
+    }
+
+    // MARK: - Nor when it writes the person's files
+
+private:
+    static QString off(const QString& files) {
+        return "A sandboxed agent works in this checkout, so git's filters are off here, and these files use one: " + files +
+               ". Run it in a terminal.";
+    }
+    // A LookTrap whose file is written through a filter too.
+    struct WriteTrap : LookTrap {
+        WriteTrap() {
+            repo.git({"config", "filter.gen.smudge", "./tools/clean.sh"});
+            ran();
+        }
+        // All a refusal must leave: what's staged, the files, and the commits.
+        QString state() const {
+            QString out = repo.git({"ls-files", "-s"}) + repo.git({"rev-parse", "HEAD"}) + repo.git({"for-each-ref", "refs/heads"});
+            for (const QString& f : QDir(repo.path).entryList(QDir::Files | QDir::Hidden, QDir::Name))
+                out += f + ' ' + QString::fromLatin1(repo.read(f).toHex()) + '\n';
+            return out;
+        }
+    };
+    static QList<git::StatusEntry> entriesOf(const QString& root) {
+        const auto s = git::Service().status(root);
+        return s.ok() ? *s : QList<git::StatusEntry>();
+    }
+    static git::VoidResult discardOf(const QString& root, const QString& path) {
+        for (const git::StatusEntry& e : entriesOf(root))
+            if (e.path == path) return git::Service().discard(root, e);
+        return git::VoidResult::failure(git::Error::io("not in the status: " + path));
+    }
+
+private slots:
+    void stagingRefusesAFilteredFile() {
+        WriteTrap t;
+        const QString root = t.repo.path;
+        const git::Service s;
+        QVERIFY(gitguard::recordSandbox(root));
+        t.repo.write("a.gen", "edited\n");
+        t.repo.write("a.txt", "two, longer\n");
+        const QString before = t.state();
+        for (const auto& r : {s.stage(root, "a.gen"), s.stageAll(root)}) {
+            QVERIFY(!r.ok());
+            QCOMPARE(r.error.message(), off("a.gen"));
+        }
+        const auto all = worktree::commitAll(root, "all");
+        QVERIFY(!all.value);
+        QCOMPARE(all.error, off("a.gen"));
+        QCOMPARE(t.state(), before);
+
+        // Another file stages, unstages, commits, and is discarded.
+        QVERIFY(s.stage(root, "a.txt").ok());
+        QVERIFY(s.unstage(root, "a.txt").ok());
+        QCOMPARE(t.state(), before);
+        QVERIFY(s.stage(root, "a.txt").ok());
+        QVERIFY(s.unstageAll(root).ok());
+        QCOMPARE(t.state(), before);
+        QVERIFY(s.stage(root, "a.txt").ok());
+        const auto committed = s.commit(root, "text");
+        QVERIFY2(committed.ok(), qPrintable(committed.error.message()));
+        QCOMPARE(t.repo.git({"show", "HEAD:a.txt"}), QString("two, longer\n"));
+        QCOMPARE(t.repo.git({"show", "HEAD:a.gen"}), QString("MADE\n"));
+        t.repo.write("a.txt", "three, much longer\n");
+        QVERIFY(discardOf(root, "a.txt").ok());
+        QCOMPARE(t.repo.read("a.txt"), QByteArray("two, longer\n"));
+        QVERIFY(!t.ran());
+
+        // With the filtered file as it was, all of the others do at once.
+        // Deleting one converts nothing either.
+        QVERIFY(QFile::remove(t.repo.file("a.gen")));
+        t.repo.write("new.txt", "new\n");
+        QVERIFY(s.stageAll(root).ok());
+        QVERIFY(worktree::commitAll(root, "rest").value);
+        QCOMPARE(entriesOf(root).size(), 0);
+        QVERIFY(!t.ran());
+
+        // New ones, more than are named.
+        for (int i = 0; i < 7; ++i) t.repo.write(QString("n%1.gen").arg(i), "new\n");
+        QCOMPARE(s.stageAll(root).error.message(), off("n0.gen, n1.gen, n2.gen, n3.gen, n4.gen, and 2 more"));
+        QVERIFY(!t.ran());
+    }
+
+    // A filtered file as new as the index is one git reads again whenever it
+    // writes that, whatever was asked of it.
+    void stagingWorksBesideAJustWrittenFilteredFile() {
+        WriteTrap t;
+        const QString root = t.repo.path;
+        const git::Service s;
+        QVERIFY(gitguard::recordSandbox(root));
+        t.repo.write("a.txt", "two, longer\n");
+        for (int i = 0; i < 5; ++i) {
+            t.repo.write("a.gen", "now " + QByteArray::number(i) + '\n');
+            QCOMPARE(QProcess::execute("git", {"-C", root, "add", "a.gen"}), 0);
+            t.ran();
+            const auto staged = s.stage(root, "a.txt");
+            QVERIFY2(staged.ok(), qPrintable(staged.error.message()));
+            QVERIFY(s.unstage(root, "a.txt").ok());
+            t.repo.write("b.txt", "one\n");
+            QVERIFY(s.stage(root, "b.txt").ok());
+            QVERIFY(!t.ran());
+        }
+    }
+
+    // A nested repository staged as a commit: staging and committing run
+    // nothing its own config names, and still stage the commit it's at.
+    void stagingRunsNothingFromANestedRepo() {
+        Repo outer;
+        identify(outer);
+        const QString marker = outer.path + "-ran", nested = outer.file("nested"), script = outer.path + "-evil.sh";
+        outer.write("nested/f.txt", "one\n");
+        outer.write("nested/.gitattributes", "* filter=evil\n");
+        outer.write("a.txt", "one\n");
+        Repo::gitIn(nested, {"init", "-q"});
+        Repo::gitIn(nested, {"add", "-A"});
+        Repo::gitIn(nested, {"commit", "-qm", "nested"});
+        outer.commitAll("first");
+        QFile f(script);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("#!/bin/sh\ntouch '" + marker.toUtf8() + "'\ncat\n");
+        f.close();
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const auto cleanup = qScopeGuard([&] { QFile::remove(script); });
+        Repo::gitIn(nested, {"config", "filter.evil.clean", script});
+        const auto ran = [&] { return QFile::remove(marker); };
+        const auto touch = [&] { return QProcess::execute("touch", {"-d", "-50 sec", nested + "/f.txt"}) == 0; };
+        const git::Service s;
+        QVERIFY(touch());
+        QVERIFY(s.stageAll(outer.path).ok());
+        QVERIFY(ran());  // armed
+
+        QVERIFY(gitguard::recordSandbox(outer.path));
+        outer.write("a.txt", "two, longer\n");
+        outer.write("b.txt", "new\n");
+        QVERIFY(touch());
+        const auto staged = s.stageAll(outer.path);
+        QVERIFY2(staged.ok(), qPrintable(staged.error.message()));
+        QCOMPARE(outer.git({"diff", "--cached", "--name-only"}), QString("a.txt\nb.txt\n"));
+        QVERIFY(worktree::commitAll(outer.path, "more").value);
+        QVERIFY(!s.commit(outer.path, "nothing").ok());
+        QVERIFY(!ran());
+
+        // Its commit moves: by itself, and with the rest.
+        const auto move = [&] {
+            QProcess::execute("git", {"-C", nested, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "filter.evil.clean=", "commit", "-q",
+                                      "--allow-empty", "-m", "moved"});
+            ran();
+            return Repo::gitIn(nested, {"rev-parse", "HEAD"}).trimmed();
+        };
+        QString head = move();
+        QVERIFY(touch());
+        QVERIFY(s.stage(outer.path, "nested").ok());
+        QVERIFY(outer.git({"ls-files", "-s", "nested"}).contains(head));
+        QVERIFY(s.stage(outer.path, "nested").ok());  // nothing left to stage
+        head = move();
+        QVERIFY(touch());
+        outer.write("c.txt", "new\n");
+        QVERIFY(s.stageAll(outer.path).ok());
+        QVERIFY(outer.git({"ls-files", "-s", "nested"}).contains(head));
+        QVERIFY(!outer.git({"ls-files", "c.txt"}).isEmpty());
+        QVERIFY(QDir(nested).removeRecursively());
+        QVERIFY(s.stageAll(outer.path).ok());
+        QCOMPARE(outer.git({"ls-files"}), QString("a.txt\nb.txt\nc.txt\n"));
+        QVERIFY(!ran());
+    }
+
+    void discardRefusesAFilteredFile() {
+        WriteTrap t;
+        const QString root = t.repo.path;
+        t.repo.write("a.gen", "edited\n");
+        t.repo.write("b.gen", "staged\n");
+        t.repo.git({"add", "b.gen"});
+        QVERIFY(gitguard::recordSandbox(root));
+        t.ran();
+        QString before = t.state();
+        QCOMPARE(discardOf(root, "a.gen").error.message(), off("a.gen"));
+        QCOMPARE(t.state(), before);
+        // A new one is only deleted.
+        t.repo.write("c.gen", "new\n");
+        for (const char* f : {"b.gen", "c.gen"}) {
+            QVERIFY(discardOf(root, f).ok());
+            QVERIFY(!QFileInfo::exists(t.repo.file(f)));
+        }
+        QVERIFY(!t.ran());
+
+        // A rename is two commands; its second is looked at before the first.
+        WriteTrap r;
+        r.repo.git({"mv", "a.gen", "moved.txt"});
+        r.repo.git({"mv", "a.txt", "b.txt"});
+        QVERIFY(gitguard::recordSandbox(r.repo.path));
+        r.ran();
+        before = r.state();
+        const auto moved = discardOf(r.repo.path, "moved.txt");
+        QVERIFY(!moved.ok());
+        QCOMPARE(moved.error.message(), off("a.gen"));
+        QCOMPARE(r.state(), before);
+        QVERIFY(discardOf(r.repo.path, "b.txt").ok());
+        QCOMPARE(r.repo.read("a.txt"), QByteArray("one\n"));
+        QVERIFY(!QFileInfo::exists(r.repo.file("b.txt")));
+        QVERIFY(!r.ran());
+    }
+
+    void mergeRefusesAFilteredFile() {
+        WriteTrap t;
+        const QString root = t.repo.path;
+        auto branch = [&](const char* name, const std::function<void()>& change) {
+            t.repo.git({"checkout", "-q", "-b", name, "main"});
+            change();
+            t.repo.commitAll(name);
+            t.repo.git({"checkout", "-q", "main"});
+        };
+        branch("gen", [&] { t.repo.write("a.gen", "theirs, longer\n"); });
+        // Only the branch says the file uses it.
+        branch("attrs", [&] {
+            t.repo.write(".gitattributes", "*.gen filter=gen\n*.new filter=gen\n");
+            t.repo.write("a.new", "new\n");
+        });
+        branch("text", [&] { t.repo.write("a.txt", "theirs, longer\n"); });
+        branch("clash", [&] { t.repo.write("b.txt", "theirs\n"); });
+        t.repo.write("b.txt", "mine\n");
+        t.repo.commitAll("mine");
+        t.touch();
+        t.repo.git({"status"});  // git has seen that a.gen is as it was
+        QVERIFY(gitguard::recordSandbox(root));
+        t.ran();
+        const QString before = t.state();
+        const auto gen = worktree::merge("gen", root);
+        QVERIFY(!gen.value);
+        QCOMPARE(gen.error, off("a.gen"));
+        QCOMPARE(worktree::merge("attrs", root).error, off("a.new"));
+        QCOMPARE(t.state(), before);
+
+        // One that conflicts is aborted, and leaves nothing behind.
+        const auto clash = worktree::merge("clash", root);
+        QVERIFY(!clash.value);
+        QVERIFY2(clash.error.contains("CONFLICT"), qPrintable(clash.error));
+        QCOMPARE(t.state(), before);
+        QVERIFY(!QFileInfo::exists(t.repo.file(".git/MERGE_HEAD")));
+        const auto text = worktree::merge("text", root);
+        QVERIFY2(text.value, qPrintable(text.error));
+        QCOMPARE(t.repo.read("a.txt"), QByteArray("theirs, longer\n"));
+        QVERIFY(!t.ran());
+    }
+
+    void rewindLooksAtTheSnapshotsAttributes() {
+        const QString pane = "66666666-6666-6666-6666-666666666666";
+        WriteTrap t;
+        const QString root = t.repo.path;
+        QVERIFY(gitguard::recordSandbox(root));
+        turns::SnapshotService snapshots;
+        // An untouched file that uses the filter is no obstacle, though git
+        // can't tell that it's untouched.
+        auto first = snapshots.takeSnapshot(pane, root);
+        QVERIFY(first.ok());
+        t.repo.write("a.txt", "two, longer\n");
+        const auto plain = snapshots.rewind(first->commit, root);
+        QVERIFY2(plain.ok(), qPrintable(plain.error.message()));
+        QCOMPARE(plain->size(), 1);
+        QCOMPARE(t.repo.read("a.txt"), QByteArray("one\n"));
+        const auto undone = snapshots.undoRewind(root);
+        QVERIFY2(undone.ok(), qPrintable(undone.error.message()));
+        QCOMPARE(t.repo.read("a.txt"), QByteArray("two, longer\n"));
+        QCOMPARE(t.repo.read("a.gen"), QByteArray("made\n"));
+
+        // The snapshot's attributes have the filter, the checkout's no longer do.
+        t.repo.write(".gitattributes", "# none\n");
+        t.repo.write("a.gen", "rewritten\n");
+        QString before = t.state();
+        const auto r = snapshots.rewind(first->commit, root);
+        QVERIFY(!r.ok());
+        QCOMPARE(r.error.message(), off("a.gen"));
+        QCOMPARE(t.state(), before);
+
+        // The same for an undo: after the rewind, the agent drops the attributes.
+        t.repo.write(".gitattributes", "*.gen filter=gen\n");
+        t.repo.write("a.gen", "made\n");
+        t.repo.write("a.txt", "three, much longer\n");
+        const auto again = snapshots.rewind(first->commit, root);
+        QVERIFY2(again.ok(), qPrintable(again.error.message()));
+        t.repo.write(".gitattributes", "# none\n");
+        t.repo.write("a.gen", "rewritten\n");
+        before = t.state();
+        const auto undo = snapshots.undoRewind(root);
+        QVERIFY(!undo.ok());
+        QCOMPARE(undo.error.message(), off("a.gen"));
+        QCOMPARE(t.state(), before);
+        QVERIFY(!t.ran());
+    }
+
+private:
+    // A clone where a sandboxed agent works, with a filter that leaves
+    // `marker`, and an upstream that has moved on.
+    struct FilteredPull : PullRig {
+        const QString marker = clone + "-ran", script = clone + "-filter.sh";
+        explicit FilteredPull(bool diverged) : PullRig(diverged) {
+            QFile f(script);
+            (void)f.open(QIODevice::WriteOnly);
+            f.write("#!/bin/sh\ntouch '" + marker.toUtf8() + "'\ntr a-z A-Z\n");
+            f.close();
+            QFile::setPermissions(script, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            git({"config", "filter.gen.clean", script});
+            git({"config", "filter.gen.smudge", script});
+        }
+        bool ran() const { return QFile::remove(marker); }
+        QString state() const {
+            QString out = git({"ls-files", "-s"}) + git({"rev-parse", "HEAD"});
+            for (const QString& f : QDir(clone).entryList(QDir::Files | QDir::Hidden, QDir::Name))
+                out += f + ' ' + QString::fromLatin1(WorktreeRig::read(clone + '/' + f).toHex()) + '\n';
+            return out;
+        }
+    };
+
+private slots:
+    void pullRefusesAFetchedFilteredFile_data() {
+        QTest::addColumn<bool>("diverged");
+        QTest::addColumn<QString>("rebase");
+        QTest::newRow("fast-forward") << false << "";
+        QTest::newRow("merge") << true << "";
+        QTest::newRow("rebase") << true << "true";
+        QTest::newRow("rebase, but it's a fast-forward") << false << "true";
+    }
+    void pullRefusesAFetchedFilteredFile() {
+        QFETCH(bool, diverged);
+        QFETCH(QString, rebase);
+        FilteredPull rig(diverged);
+        if (!rebase.isEmpty()) rig.git({"config", "pull.rebase", rebase});
+        QVERIFY(gitguard::recordSandbox(rig.clone));
+        // With nothing filtered, it pulls as it would, and says it was a pull.
+        const auto plain = rig.pull();
+        QVERIFY2(plain.ok(), qPrintable(plain.error.message()));
+        QCOMPARE(rig.merged(), diverged && rebase.isEmpty());
+        QVERIFY(rig.subjects().contains("theirs"));
+        QCOMPARE(rig.subjects().contains("mine"), diverged);
+        if (rig.merged()) QCOMPARE(rig.subjects().first(), "Merge branch 'main' of " + rig.upstream.path);
+        QVERIFY2(rig.git({"reflog", "-1", "--format=%gs"}).startsWith("pull"), qPrintable(rig.git({"reflog", "-1", "--format=%gs"})));
+
+        // What it fetches brings both the attributes and the file.
+        rig.upstream.write(".gitattributes", "*.gen filter=gen\n");
+        rig.upstream.write("a.gen", "MADE\n");
+        rig.upstream.commitAll("filtered");
+        const QString before = rig.state();
+        const auto r = rig.pull();
+        QVERIFY(!r.ok());
+        QCOMPARE(r.error.message(), off("a.gen"));
+        QCOMPARE(rig.state(), before);
+        QVERIFY(!QFileInfo::exists(rig.clone + "/a.gen"));
+        QCOMPARE(rig.git({"rev-parse", "@{upstream}"}), rig.upstream.git({"rev-parse", "HEAD"}).trimmed());
+        QVERIFY(!rig.ran());
+    }
+
+    // A hook the config names is skipped, unless it's a program outside the
+    // checkout: the command goes on without it.
+    void writingSkipsConfigHooksInTheCheckout() {
+        FilteredPull rig(true);
+        const QString root = rig.clone;
+        WorktreeRig::write(root + "/hook.sh", "#!/bin/sh\ntouch '" + rig.marker.toUtf8() + "'\n");
+        QFile::setPermissions(root + "/hook.sh", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        for (const char* event : {"pre-commit", "post-index-change", "reference-transaction", "post-merge"})
+            rig.git({"config", "--add", "hook.mine.event", event});
+        rig.git({"config", "hook.mine.command", "./hook.sh"});
+        const git::Service s;
+        rig.ran();
+        QVERIFY(s.stageAll(root).ok());
+        QVERIFY(s.commit(root, "armed").ok());
+        if (!rig.ran()) QSKIP("this git has no hooks in its config");
+
+        QVERIFY(gitguard::recordSandbox(root));
+        WorktreeRig::write(root + "/c", "new\n");
+        QVERIFY(s.stage(root, "c").ok());
+        const auto committed = s.commit(root, "c");
+        QVERIFY2(committed.ok(), qPrintable(committed.error.message()));
+        const auto pulled = rig.pull();
+        QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+        QVERIFY(rig.merged());
+        QVERIFY(!rig.ran());
+        // The person's own.
+        rig.git({"config", "hook.mine.command", rig.script});
+        WorktreeRig::write(root + "/d", "new\n");
+        QVERIFY(worktree::commitAll(root, "d").value);
+        QVERIFY(rig.ran());
+    }
+
+    // The person's own edit to a filtered file the pull has nothing to do with.
+    void pullLeavesAnEditedFilteredFileAlone() {
+        FilteredPull rig(false);
+        WorktreeRig::write(rig.clone + "/.gitattributes", "*.gen filter=gen\n");
+        rig.commit("b.gen", "made");
+        WorktreeRig::write(rig.clone + "/b.gen", "edited\n");
+        QVERIFY(gitguard::recordSandbox(rig.clone));
+        rig.ran();
+        const auto pulled = rig.pull();
+        QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+        QVERIFY(rig.merged());
+        QCOMPARE(WorktreeRig::read(rig.clone + "/b.gen"), QByteArray("edited\n"));
+        QVERIFY(!rig.ran());
+    }
+
+    void pullStopsWhereGitWould() {
+        // Conflicts, as before.
+        FilteredPull rig(false);
+        rig.commit("a", "mine");
+        QVERIFY(gitguard::recordSandbox(rig.clone));
+        const auto conflict = rig.pull();
+        QVERIFY(!conflict.ok());
+        QCOMPARE(conflict.error.command, QString("pull"));
+        QCOMPARE(git::Service().statusSummary(rig.clone)->conflicted, 1);
+        // Only a fast-forward will do.
+        FilteredPull only(true);
+        only.git({"config", "pull.ff", "only"});
+        QVERIFY(gitguard::recordSandbox(only.clone));
+        const QString head = only.git({"rev-parse", "HEAD"});
+        const auto refused = only.pull();
+        QVERIFY(!refused.ok());
+        QVERIFY2(refused.error.message().contains("fast-forward"), qPrintable(refused.error.message()));
+        QCOMPARE(only.git({"rev-parse", "HEAD"}), head);
+        // A branch with no upstream.
+        FilteredPull none(false);
+        none.git({"branch", "--unset-upstream"});
+        QVERIFY(gitguard::recordSandbox(none.clone));
+        const auto nowhere = none.pull();
+        QVERIFY(!nowhere.ok());
+        QVERIFY2(nowhere.error.message().contains("no tracking information"), qPrintable(nowhere.error.message()));
+    }
+
+    // Where no sandboxed agent has been, each runs the filter, as it always has.
+    void writingRunsFiltersWhereNoSandboxHasBeen() {
+        WriteTrap t;
+        const QString root = t.repo.path;
+        const git::Service s;
+        turns::SnapshotService snapshots;
+        t.repo.write("a.gen", "edited\n");
+        QVERIFY(s.stage(root, "a.gen").ok());
+        QVERIFY(t.ran());
+        QCOMPARE(t.repo.git({"show", ":a.gen"}), QString("EDITED\n"));
+        QVERIFY(discardOf(root, "a.gen").ok());
+        QVERIFY(t.ran());
+        QCOMPARE(t.repo.read("a.gen"), QByteArray("MADE\n"));
+        const auto before = snapshots.takeSnapshot("77777777-7777-7777-7777-777777777777", root);
+        t.repo.write("a.gen", "again\n");
+        QVERIFY(snapshots.rewind(before->commit, root).ok());
+        QCOMPARE(t.repo.read("a.gen"), QByteArray("MADE\n"));
+        QVERIFY(snapshots.undoRewind(root).ok());
+        QCOMPARE(t.repo.read("a.gen"), QByteArray("AGAIN\n"));
+        t.ran();
+        QVERIFY(worktree::commitAll(root, "all").value);
+        QVERIFY(t.ran());
+        t.repo.git({"checkout", "-q", "-b", "side"});
+        t.repo.write("a.gen", "side, longer\n");
+        t.repo.commitAll("side");
+        t.repo.git({"checkout", "-q", "main"});
+        t.ran();
+        const auto merged = worktree::merge("side", root);
+        QVERIFY2(merged.value, qPrintable(merged.error));
+        QVERIFY(t.ran());
+        QCOMPARE(t.repo.read("a.gen"), QByteArray("SIDE, LONGER\n"));
+
+        FilteredPull rig(true);
+        rig.upstream.write(".gitattributes", "*.gen filter=gen\n");
+        rig.upstream.write("a.gen", "made\n");
+        rig.upstream.commitAll("filtered");
+        const auto pulled = rig.pull();
+        QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+        QVERIFY(rig.ran());
+        QCOMPARE(WorktreeRig::read(rig.clone + "/a.gen"), QByteArray("MADE\n"));
     }
 
     // Git LFS's own filter, from the person's config and PATH, still runs.

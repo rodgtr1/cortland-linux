@@ -38,20 +38,36 @@ struct Guard {
     QStringList args;     // to go before the subcommand
     QString refusal;      // why the command mustn't run at all; empty: it may
     QStringList filters;  // the filters `args` turn off
+    // A pull where filters are off. What it would write isn't known until it
+    // has fetched, so it's run as its two halves: `git <args> fetch`, then
+    // what afterFetch says.
+    bool fetchFirst = false;
+    QString forkPoint{};     // for afterFetch: where the branch left its upstream
+    QStringList instead{};   // when set, run this and not the command asked about,
+    QStringList after{};     // then, once it succeeded, this
+    QString reflogAction{};  // and GIT_REFLOG_ACTION for it
 };
 // What to add to `git <args>` run in `dir`. Nothing for a checkout no sandbox
-// has been in, for a command that never reads files through a filter, and for
-// one that stages, commits or writes the person's files: with a filter off,
-// git would store or write the wrong form of a file. `privateIndex`: it works
-// on an index of Cortland's own (GIT_INDEX_FILE), so `add` only looks.
+// has been in, and for a command that never reads files through a filter.
+// With a filter off, git would store or write the wrong form of a file, so one
+// that would do that to a file (stage, discard, merge) is refused, before it
+// changes anything. An `add`, `checkout`, `commit` or the like comes with
+// `instead` and `after` when git would otherwise go into a nested repository,
+// whose own config names what it runs there. `privateIndex`: it works on an index of Cortland's own
+// (GIT_INDEX_FILE), so `add` only looks.
 Guard forCommand(const QString& dir, const QStringList& args, bool privateIndex = false);
+// The second half of `git <args>`, a pull whose forCommand said fetchFirst,
+// now that it has fetched. Refused when what it fetched would have it write a
+// file that uses a filter that's off.
+Guard afterFetch(const QString& dir, const QStringList& args, const Guard& before);
 // The same for a program that runs git itself (gh), through its environment.
 // Returns why it mustn't run, or empty.
 QString guardEnvironment(const QString& dir, QProcessEnvironment& env);
 
 // The files among `paths` (relative to the top of the checkout at `dir`) that
-// use a filter that's off there; nullopt when that can't be told.
-std::optional<QStringList> filteredFiles(const QString& dir, const QStringList& paths);
+// use a filter that's off there; nullopt when that can't be told. With a
+// `commit`, by its .gitattributes as well as those there now.
+std::optional<QStringList> filteredFiles(const QString& dir, const QStringList& paths, const QString& commit = {});
 // All of the checkout's tracked ones.
 std::optional<QStringList> filteredFiles(const QString& dir);
 // The files among `modified` (which git, with filters off, calls modified in
@@ -61,6 +77,9 @@ std::optional<QStringList> filteredFiles(const QString& dir);
 QStringList maybeUnchanged(const QString& dir, const QStringList& modified);
 // "a, b, c, d, e and 3 more".
 QString fileList(const QStringList& files);
+// Why a command that would store or write `files`, which use a filter that's
+// off, is refused.
+QString filesRefusal(const QStringList& files);
 
 // MARK: - The rule (shared with worktree::safeCheckoutArgs)
 
@@ -69,9 +88,15 @@ struct Git {
     QString out;
     QString err;
     int code = -1;
+    QByteArray raw{};  // `out` as git printed it: a file's name may not be UTF-8
 };
 // Git as it is, on this host. Only for questions that run nothing.
 Git ask(const QString& directory, const QStringList& args, int timeoutMs = 10000, const QByteArray& input = {});
+
+// The files `ls-tree -r -z`, or a raw `diff-tree`, `diff-index` or `diff-files`
+// with -z, lists, one NUL after each; not links or submodules, which no filter
+// is run for. Of a diff, those there on its new side, or its `old` one.
+QByteArray treeFiles(const QByteArray& raw, bool old = false);
 
 // `path` with its links resolved, those of the nearest existing folder when
 // it isn't there yet.

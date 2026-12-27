@@ -127,14 +127,11 @@ QString Error::message() const {
     return detail;
 }
 
-ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, const RunOptions& options) {
+namespace {
+
+// Runs `git <args>` with what `guard` adds.
+ProcessResult runGuarded(const QString& repositoryRoot, const QStringList& args, const RunOptions& options, const gitguard::Guard& guard) {
     ProcessResult r;
-    const gitguard::Guard guard = gitguard::forCommand(repositoryRoot.isEmpty() ? QDir::currentPath() : repositoryRoot, args,
-                                                       options.env.contains(QStringLiteral("GIT_INDEX_FILE")));
-    if (!guard.refusal.isEmpty()) {
-        r.startError = guard.refusal;
-        return r;
-    }
     QProcess p;
     // git -C reports a missing root itself; QProcess would only say it failed to start.
     if (!repositoryRoot.isEmpty() && QFileInfo(repositoryRoot).isDir()) p.setWorkingDirectory(repositoryRoot);
@@ -177,6 +174,37 @@ ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, con
     return r;
 }
 
+} // namespace
+
+ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, const RunOptions& options) {
+    auto refused = [](const QString& why) {
+        ProcessResult r;
+        r.refused = true;
+        r.startError = why;
+        return r;
+    };
+    const QString dir = repositoryRoot.isEmpty() ? QDir::currentPath() : repositoryRoot;
+    const bool privateIndex = options.env.contains(QStringLiteral("GIT_INDEX_FILE"));
+    gitguard::Guard guard = gitguard::forCommand(dir, args, privateIndex);
+    if (!guard.refusal.isEmpty()) return refused(guard.refusal);
+    for (const QStringList& next : options.next)
+        if (const QString why = gitguard::forCommand(dir, next, privateIndex).refusal; !why.isEmpty()) return refused(why);
+    if (!guard.fetchFirst) {
+        ProcessResult r = runGuarded(repositoryRoot, guard.instead.isEmpty() ? args : guard.instead, options, guard);
+        return r.succeeded() && !guard.after.isEmpty() ? runGuarded(repositoryRoot, guard.after, options, guard) : r;
+    }
+    const ProcessResult fetched = runGuarded(repositoryRoot, {"fetch"}, options, guard);
+    if (!fetched.succeeded()) return fetched;
+    guard = gitguard::afterFetch(dir, args, guard);
+    if (!guard.refusal.isEmpty()) return refused(guard.refusal);
+    RunOptions second = options;
+    if (!guard.reflogAction.isEmpty()) second.env.insert(QStringLiteral("GIT_REFLOG_ACTION"), guard.reflogAction);
+    ProcessResult r = runGuarded(repositoryRoot, guard.instead.isEmpty() ? args : guard.instead, second, guard);
+    r.stdoutBytes.prepend(fetched.stdoutBytes);
+    r.stderrBytes.prepend(fetched.stderrBytes);
+    return r;
+}
+
 QStringList unfilteredIn(const QString& root, const QStringList& args, const gitguard::Guard& guard, const QByteArray& out) {
     if (guard.filters.isEmpty() || !args.contains(QLatin1String("status")) || !args.contains(QLatin1String("--porcelain")) ||
         args.contains(QLatin1String("-z")))
@@ -192,6 +220,9 @@ Error failureOf(const QStringList& args, const ProcessResult& result) {
     e.command = subcommandOf(args);
     if (result.gitMissing) {
         e.kind = Error::GitNotInstalled;
+        e.detail = result.startError;
+    } else if (result.refused) {
+        e.kind = Error::Io;
         e.detail = result.startError;
     } else if (!result.started) {
         e.kind = Error::FailedToStart;
@@ -849,7 +880,9 @@ VoidResult Service::discard(const QString& root, const StatusEntry& entry) const
         // Restores from the index, dropping only the unstaged changes.
         command = {"checkout", "--", entry.path};
     }
-    const ProcessResult first = exec(root, command);
+    RunOptions o;
+    if (!followUp.isEmpty()) o.next << followUp;
+    const ProcessResult first = m_runner(root, command, o);
     if (!first.succeeded()) return VoidResult::failure(failureOf(command, first));
     if (followUp.isEmpty()) return succeeded();
     const ProcessResult second = exec(root, followUp);

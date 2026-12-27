@@ -28008,6 +28008,65 @@ private slots:
         QVERIFY2(refusedLook.startError.contains("which an agent can write"), qPrintable(refusedLook.startError));
         QCOMPARE(QProcess::execute("git", {"-C", repo, "config", "--unset", "include.path"}), 0);
 
+        // Nor when the window has it write files: the host refuses, before it
+        // changes anything, and the window says why in its own words.
+        const git::Service remote([&](const QString& root, const QStringList& args, const git::RunOptions& o) {
+            return backend.runGit(root, args, o);
+        });
+        const QString off = QStringLiteral("A sandboxed agent works in this checkout, so git's filters are off here, and these files use "
+                                           "one: a.gen. Run it in a terminal.");
+        auto run = [&](const QStringList& args) {
+            return QProcess::execute("git", QStringList{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"} + args);
+        };
+        for (const QStringList& args : {QStringList{"config", "filter.look.smudge", "./clean.sh"}, QStringList{"config", "user.name", "t"},
+                                        QStringList{"config", "user.email", "t@t"}})
+            QCOMPARE(run(args), 0);
+        QFile::remove(ran);
+        writeText(repo + QStringLiteral("/a.gen"), "edited\n");
+        writeText(repo + QStringLiteral("/hello.txt"), "edited, longer\n");
+        QCOMPARE(remote.stage(repo, QStringLiteral("a.gen")).error.message(), off);
+        QCOMPARE(remote.stageAll(repo).error.message(), off);
+        QVERIFY(remote.stage(repo, QStringLiteral("hello.txt")).ok());
+        const auto committed = remote.commit(repo, QStringLiteral("text"));
+        QVERIFY2(committed.ok(), qPrintable(committed.error.message()));
+        // A rename's discard is two commands: the first isn't run either.
+        writeText(repo + QStringLiteral("/a.gen"), "made\n");
+        QCOMPARE(run({"mv", "a.gen", "moved.txt"}), 0);
+        QFile::remove(ran);
+        git::StatusEntry renamed;
+        renamed.staged = 'R';
+        renamed.path = QStringLiteral("moved.txt");
+        renamed.originalPath = QStringLiteral("a.gen");
+        QCOMPARE(remote.discard(repo, renamed).error.message(), off);
+        QVERIFY(QFile::exists(repo + QStringLiteral("/moved.txt")));
+        QCOMPARE(run({"mv", "moved.txt", "a.gen"}), 0);
+        QCOMPARE(run({"checkout", "-q", "HEAD", "--", "."}), 0);
+        // A pull is refused by what it fetched, and another works.
+        const QString upstream = dir.filePath(QStringLiteral("up")), branch = QStringLiteral("HEAD:refs/heads/line");
+        QCOMPARE(QProcess::execute("git", {"clone", "-q", "--bare", repo, upstream}), 0);
+        QCOMPARE(run({"checkout", "-q", "-b", "line"}), 0);
+        QCOMPARE(run({"remote", "add", "origin", upstream}), 0);
+        QCOMPARE(run({"push", "-q", "-u", "origin", "line"}), 0);
+        auto publish = [&](const QString& file, const QByteArray& text) {
+            const QString other = dir.filePath(QStringLiteral("other"));
+            QDir(other).removeRecursively();
+            auto in = [&](const QStringList& args) {
+                return QProcess::execute("git", QStringList{"-C", other, "-c", "user.name=t", "-c", "user.email=t@t"} + args) == 0;
+            };
+            if (QProcess::execute("git", {"clone", "-q", "-b", "line", upstream, other}) != 0) return false;
+            writeText(other + '/' + file, text);
+            return in({"add", "-A"}) && in({"commit", "-qm", "theirs"}) && in({"push", "-q", "origin", branch});
+        };
+        QVERIFY(publish(QStringLiteral("theirs.txt"), "theirs\n"));
+        QFile::remove(ran);
+        const auto pulled = remote.pull(repo);
+        QVERIFY2(pulled.ok(), qPrintable(pulled.error.message()));
+        QVERIFY(QFile::exists(repo + QStringLiteral("/theirs.txt")));
+        QVERIFY(publish(QStringLiteral("a.gen"), "THEIRS\n"));
+        QCOMPARE(remote.pull(repo).error.message(), off);
+        QCOMPARE(QProcess::execute("git", {"-C", repo, "merge-base", "--is-ancestor", "origin/line", "HEAD"}), 1);  // it did fetch
+        QVERIFY(!QFile::exists(ran));
+
         // 7. Remote FsWatch pushes FsEvent on file creation.
         QStringList watchedEvents;
         const quint64 wid = backend.addWatch(workspace::WatchKind::Dir, repo, {repo},

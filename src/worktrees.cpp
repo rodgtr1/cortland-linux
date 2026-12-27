@@ -1,5 +1,6 @@
 #include "worktrees.h"
 #include "gitguard.h"
+#include "gitservice.h"
 #ifndef CORTLANDD_DAEMON
 #include "workspacebackend.h"
 #endif
@@ -338,22 +339,6 @@ private:
     QStringList m_args;
 };
 
-// The files `ls-tree -r -z` or `diff-tree --raw -z` lists, one NUL after each;
-// not links or submodules, which no filter is run for.
-QByteArray treeFiles(const QByteArray& raw) {
-    QByteArray out;
-    const QList<QByteArray> parts = raw.split('\0');
-    for (qsizetype i = 0; i < parts.size(); ++i) {
-        const QByteArray& p = parts[i];
-        if (p.startsWith(':')) {  // ":100644 100644 <sha> <sha> M", then the file
-            if (++i < parts.size() && p.mid(8, 3) == "100") out += parts[i] + '\0';
-        } else if (const qsizetype tab = p.indexOf('\t'); p.startsWith("100") && tab > 0) {
-            out += p.mid(tab + 1) + '\0';
-        }
-    }
-    return out;
-}
-
 // Why `c` mustn't run with the filters `off` turned off: a file it could
 // write, or clean, uses one. Empty when none does.
 QString filterInUse(const Checkout& c, const ConfigView& v, const QStringList& off) {
@@ -549,8 +534,13 @@ Result<QString> prune(const QString& directory) {
 Result<QString> commitAll(const QString& path, const QString& message) {
     const QString trimmed = message.trimmed();
     if (trimmed.isEmpty()) return Result<QString>::fail(QStringLiteral("Commit message cannot be empty."));
-    const Git add = git(path, {"add", "-A"});
-    if (!add.ok) return Result<QString>::fail(trimmedOr(add.err, "git add failed"));
+    // As the Changes panel stages all: where a sandboxed agent has worked,
+    // that can take more than one command (gitguard.h).
+    git::RunOptions opts;
+    opts.timeoutMs = 30 * 60 * 1000;
+    opts.optionalLocks = false;
+    const git::ProcessResult add = git::Service().run(path, {"add", "-A"}, opts);
+    if (!add.succeeded()) return Result<QString>::fail(trimmedOr(add.err() + add.startError, "git add failed"));
     const Git c = git(path, {"commit", "-m", trimmed});
     if (!c.ok) return Result<QString>::fail(trimmedOr(c.out + "\n" + c.err, "git commit failed"));
     return Result<QString>::ok(c.out.trimmed());

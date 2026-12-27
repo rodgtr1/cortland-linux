@@ -78,6 +78,9 @@ struct RunOptions {
     // False sets GIT_OPTIONAL_LOCKS=0, so a read never refreshes or locks the
     // index an agent is about to `git add` into (and never re-fires a watcher).
     bool optionalLocks = true;
+    // Git commands the caller will run after this one: it isn't run when one
+    // of them would be refused (gitguard.h), so that they don't stop halfway.
+    QList<QStringList> next;
 };
 
 struct ProcessResult {
@@ -88,6 +91,7 @@ struct ProcessResult {
     QByteArray stdoutBytes;
     QByteArray stderrBytes;
     QString startError;
+    bool refused = false;  // by Cortland (gitguard.h); startError says why
     // A status, in a checkout a sandboxed agent works in: the files it lists
     // as modified that use a filter that's off there, so may not be
     // (gitguard.h).
