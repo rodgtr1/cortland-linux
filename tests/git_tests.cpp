@@ -1705,6 +1705,89 @@ private slots:
         QVERIFY(!t.ran());
     }
 
+    // Git reads a file as new as the index again when it writes that.
+    void snapshotRunsNoFilterForAJustWrittenFile() {
+        LookTrap t;
+        const QString root = t.repo.path, index = root + "-index";
+        const auto cleanup = qScopeGuard([&] { QFile::remove(index); });
+        // Whether write-tree alone runs it, for a file staged this moment.
+        auto springs = [&] {
+            QFile::remove(index);
+            QFile::copy(t.repo.file(".git/index"), index);
+            t.repo.write("a.gen", "just now\n");
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("GIT_INDEX_FILE", index);
+            p.setProcessEnvironment(env);
+            p.start("git", {"-C", root, "-c", "filter.gen.clean=", "add", "-A"});
+            p.waitForFinished();
+            t.ran();
+            p.start("git", {"-C", root, "write-tree"});
+            p.waitForFinished();
+            return t.ran();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(springs(), 5000);
+        QVERIFY(gitguard::recordSandbox(root));
+        turns::SnapshotService snapshots;
+        for (int i = 0; i < 5; ++i) {
+            t.repo.write("a.gen", "turn " + QByteArray::number(i) + '\n');
+            QVERIFY(snapshots.takeSnapshot("88888888-8888-8888-8888-888888888888", root).ok());
+            QVERIFY(!t.ran());
+        }
+    }
+
+    // Nor a hook git's config names, which git runs when it writes the index
+    // or a ref, whatever the command.
+    void indexAndRefWritesRunNoConfigHook_data() {
+        QTest::addColumn<QString>("event");
+        QTest::newRow("index") << "post-index-change";
+        QTest::newRow("ref") << "reference-transaction";
+    }
+    void indexAndRefWritesRunNoConfigHook() {
+        QFETCH(QString, event);
+        PullRig rig(false);
+        const QString root = rig.clone, marker = root + "-ran";
+        WorktreeRig::write(root + "/hook.sh", "#!/bin/sh\ntouch '" + marker.toUtf8() + "'\n");
+        QFile::setPermissions(root + "/hook.sh", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        rig.git({"config", "hook.mine.command", "./hook.sh"});
+        rig.git({"config", "hook.mine.event", event});
+        const auto ran = [&] { return QFile::remove(marker); };
+        const bool index = event == "post-index-change";
+        const git::Service s;
+        turns::SnapshotService snapshots;
+        const QString pane = "99999999-9999-9999-9999-999999999999";
+        // Armed: each of them runs it on its own.
+        ran();
+        QProcess::execute("git", {"-C", root, "branch", "plain"});
+        if (!index && !ran()) QSKIP("this git has no hooks in its config");
+        QVERIFY(snapshots.takeSnapshot(pane, root).ok());
+        if (index && !ran()) QSKIP("this git has no hooks in its config");
+        ran();
+        if (!index) {
+            QVERIFY(s.fetch(root).ok());
+            QVERIFY(ran());
+            rig.upstream.write("a", "3");
+            rig.upstream.commitAll("more");
+        }
+
+        QVERIFY(gitguard::recordSandbox(root));
+        const auto before = snapshots.takeSnapshot(pane, root);
+        QVERIFY2(before.ok(), qPrintable(before.error.message()));
+        WorktreeRig::write(root + "/a", "changed, longer\n");
+        const auto rewound = snapshots.rewind(before->commit, root);
+        QVERIFY2(rewound.ok(), qPrintable(rewound.error.message()));
+        QVERIFY(snapshots.undoRewind(root).ok());
+        QVERIFY(!ran());
+        const auto fetched = s.fetch(root);
+        QVERIFY2(fetched.ok(), qPrintable(fetched.error.message()));
+        QVERIFY(git::runGit(root, {"branch", "side"}).succeeded());
+        QVERIFY(git::runGit(root, {"symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"}).succeeded());
+        QVERIFY(!ran());
+        // Reading one needs no guard.
+        QVERIFY(gitguard::forCommand(root, {"symbolic-ref", "--quiet", "HEAD"}).args.isEmpty());
+        QVERIFY(!gitguard::forCommand(root, {"fetch"}).args.isEmpty());
+    }
+
     // A nested repository committed as a gitlink: a snapshot, and what changed
     // since, run nothing its own config names, and still see its commit move.
     void snapshotRunsNothingFromANestedRepo() {

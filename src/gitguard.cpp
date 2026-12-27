@@ -571,14 +571,19 @@ qsizetype subcommandAt(const QStringList& args) {
     return std::min(i, args.size());
 }
 
-// These never look at a file of the work tree through a filter. Any other
-// subcommand is taken to, so that a new one is guarded.
+// These never look at a file of the work tree through a filter, nor write the
+// index or a ref, for which git runs hooks its config names. Writing the index
+// also reads again any file as new as it is. Any other subcommand is taken to
+// do either, so that a new one is guarded.
 bool readsNoFiles(const QString& sub, const QStringList& args) {
     static const QSet<QString> none{
-        "branch",       "cat-file",  "check-attr", "check-ref-format", "cherry",   "commit-tree", "config",       "diff-tree",
-        "fetch",        "for-each-ref", "init",    "log",              "ls-files", "ls-remote",   "ls-tree",      "merge-base",
-        "push",         "read-tree", "reflog",     "remote",           "rev-list", "rev-parse",   "show-ref",     "symbolic-ref",
-        "version",      "write-tree"};
+        "cat-file", "check-attr", "check-ref-format", "cherry", "commit-tree", "config",    "diff-tree", "for-each-ref", "init",    "log",
+        "ls-files", "ls-remote",  "ls-tree",          "merge-base", "push",    "reflog",    "remote",    "rev-list",     "rev-parse", "show-ref",
+        "version"};
+    // To read one, not to set or delete it.
+    if (sub == QLatin1String("symbolic-ref"))
+        return !args.contains(QLatin1String("-d")) && !args.contains(QLatin1String("--delete")) &&
+               std::count_if(args.cbegin(), args.cend(), [](const QString& a) { return !a.startsWith(QLatin1Char('-')); }) < 2;
     if (sub == QLatin1String("ls-files")) return !args.contains(QLatin1String("-m")) && !args.contains(QLatin1String("--modified"));
     return none.contains(sub);
 }
