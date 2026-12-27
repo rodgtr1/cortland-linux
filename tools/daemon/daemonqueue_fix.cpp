@@ -343,12 +343,20 @@ void DaemonServer::queueStartFix(IpcConnection* conn, const QString& root, const
                     p.error = QStringLiteral("Nothing was started: ") + left;
                 } else if (head != p.start) {
                     // On top of what's on the PR, so Update PR can push the fix.
-                    const Git ff = git(p.worktree, worktree::safeHookArgs(root, p.worktree) +
-                                                       QStringList{QStringLiteral("merge"), QStringLiteral("--quiet"),
-                                                                   QStringLiteral("--ff-only"), p.start});
-                    if (!ff.ok)
-                        p.error = QStringLiteral("Nothing was started: couldn't fast-forward %1 to origin's: %2")
-                                      .arg(branch, lastLine(ff.err, QStringLiteral("git merge failed")));
+                    worktree::Checkout checkout;
+                    checkout.root = root;
+                    checkout.worktree = p.worktree;
+                    checkout.commit = p.start;
+                    checkout.existing = true;
+                    const auto safe = worktree::safeCheckoutArgs(checkout);
+                    QString why = safe.error;
+                    if (safe.value) {
+                        const Git ff = git(p.worktree, *safe.value + QStringList{QStringLiteral("merge"), QStringLiteral("--quiet"),
+                                                                                 QStringLiteral("--ff-only"), p.start});
+                        if (!ff.ok) why = lastLine(ff.err, QStringLiteral("git merge failed"));
+                    }
+                    if (!why.isEmpty())
+                        p.error = QStringLiteral("Nothing was started: couldn't fast-forward %1 to origin's: %2").arg(branch, why);
                 }
                 return p;
             },

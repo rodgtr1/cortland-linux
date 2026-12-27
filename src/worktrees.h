@@ -66,10 +66,11 @@ Result<QList<Info>> list(const QString& directory);
 //   branch or worktree may hold content a sandboxed agent wrote (the queue's
 //   worktrees). Hooks from inside the checkout or worktrees are skipped
 //   (.git/hooks and an absolute core.hooksPath outside the checkout still run),
-//   and .worktreeinclude never writes through a link the branch has.
+//   and .worktreeinclude never writes through a link the branch has. Git
+//   filters are limited too: see safeCheckoutArgs.
 // - SandboxWritable: a sandboxed agent can write the files at `directory`, and
-//   git and the copying here run outside its sandbox. No hook runs at all, and
-//   no link .worktreeinclude names is followed (it may lead to ~/.ssh).
+//   git and the copying here run outside its sandbox. No hook runs at all,
+//   filters are limited as for UntrustedBranch, and no link .worktreeinclude names is followed (it may lead to ~/.ssh).
 enum class Source { Trusted, UntrustedBranch, SandboxWritable };
 Result<QString> ensure(const QString& branch, const QString& directory, Source source = Source::Trusted);
 // Extra git arguments (`-c core.hooksPath=/dev/null`, or empty) for running
@@ -78,6 +79,30 @@ Result<QString> ensure(const QString& branch, const QString& directory, Source s
 // checkout and its worktrees working, and disables any hooksPath that resolves
 // into content an agent can write.
 QStringList safeHookArgs(const QString& repoRoot, const QString& worktreePath = {});
+// A git command that's about to write a branch an agent can write into a
+// worktree: `worktree add` (`replays` empty, `existing` false), or a
+// fast-forward or rebase of a worktree that's there.
+struct Checkout {
+    QString root;      // the checkout `worktree add` runs in
+    QString worktree;  // where the files go
+    QString branch;    // the new worktree's, made yet or not; empty: detached
+    QString commit;    // what's written: a commit or ref
+    bool existing = false;  // the command runs in `worktree`, which is there
+    QString since;     // a rebase: the commits since this one are replayed onto `commit`
+    bool noHooks = false;  // no hook at all, not even the person's own
+};
+// The git arguments (`-c …`) that keep it from running a program an agent
+// supplied, or why it mustn't run at all (nothing was changed). They hold
+// safeHookArgs, and:
+// - turn off every filter but Git LFS's, git-crypt's and `cat`. If a file the
+//   command could write or clean uses another, that's an error: such a file is
+//   never written unfiltered. (Git refuses too if one turns up afterwards.)
+// - turn off hooks defined in git config, but for a program outside the
+//   checkout and its worktrees when hooks are allowed.
+// The config is read as the worktree will see it (`includeIf` for its branch).
+// An error too when git would read config from a file an agent can write, or
+// can't answer. For `rebase --abort`, pass what the rebase got.
+Result<QStringList> safeCheckoutArgs(const Checkout& checkout);
 Result<QString> remove(const QString& branch, const QString& directory, bool force);
 Result<QString> prune(const QString& directory);
 // Merges `branch` into the primary checkout, which must be clean; a failed

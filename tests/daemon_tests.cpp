@@ -20651,6 +20651,340 @@ private slots:
                  ".worktreeinclude wrote through a symlink directory on a queue branch");
     }
 
+    // ---- No filter or config hook an agent supplies (docs/queue.md) ----
+
+private:
+    // A branch with a filtered file and the program its filter names, and a
+    // marker that program leaves when it runs.
+    struct FilterTrap {
+        HeadlessChecksRig& rig;
+        const QString marker = rig.dir.filePath(QStringLiteral("filter-ran"));
+        explicit FilterTrap(HeadlessChecksRig& r) : rig(r) {}
+        static void script(const QString& path, const QByteArray& body) {
+            QDir().mkpath(QFileInfo(path).path());
+            QFile f(path);
+            if (f.open(QIODevice::WriteOnly)) f.write("#!/bin/sh\n" + body);
+            f.close();
+            QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        // Commits the trap in `dir`, a checkout of the branch to spring it.
+        void commitIn(const QString& dir) {
+            script(dir + "/tools/smudge.sh", "touch '" + marker.toUtf8() + "'\ncat\n");
+            for (const auto& [name, text] : {std::pair{"/.gitattributes", "*.gen filter=gen\n"}, std::pair{"/z.gen", "made\n"}}) {
+                QFile f(dir + name);
+                if (f.open(QIODevice::WriteOnly)) f.write(text);
+            }
+            rig.git({"-C", dir, "add", ".gitattributes", "z.gen", "tools"});
+            rig.git({"-C", dir, "commit", "-qm", "plant a filter"});
+        }
+        void arm() { rig.git({"config", "filter.gen.smudge", "./tools/smudge.sh"}); }
+        bool ran() {
+            const bool was = QFileInfo::exists(marker);
+            QFile::remove(marker);
+            return was;
+        }
+        // Plain git as it was run before, in a worktree that's gone after:
+        // whether the trap springs.
+        bool springs(const QStringList& add, const QStringList& then = {}) {
+            const QString dir = rig.dir.filePath(QStringLiteral("control"));
+            const QStringList plain{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"};
+            ran();
+            rig.git(plain + QStringList{"worktree", "add", "-q"} + QStringList(add).replaceInStrings("DIR", dir));
+            if (!then.isEmpty()) {
+                ran();
+                rig.git(QStringList{"-C", dir} + plain + then);
+            }
+            rig.git({"worktree", "remove", "--force", dir});
+            return ran();
+        }
+        // Every branch and worktree, and git's own folders for those.
+        QByteArray state() {
+            return rig.git({"for-each-ref"}) + rig.git({"worktree", "list", "--porcelain"}) +
+                   QDir(rig.repo + "/.git/worktrees").entryList(QDir::AllEntries | QDir::NoDotAndDotDot).join(' ').toUtf8() +
+                   QDir(rig.repo + ".worktrees").entryList(QDir::AllEntries | QDir::NoDotAndDotDot).join(' ').toUtf8();
+        }
+    };
+    static constexpr auto kUntrusted = {worktree::Source::UntrustedBranch, worktree::Source::SandboxWritable};
+    static QString gitFilterRefusal() {
+        return QStringLiteral("z.gen use the git filter \"gen\", which Cortland doesn't run on a branch an agent can write. "
+                              "Run it in a terminal.");
+    }
+
+private slots:
+    void worktreeRunsNoPlantedFilter_data() {
+        QTest::addColumn<QStringList>("config");    // key, value
+        QTest::addColumn<QString>("file");          // a config file, under the rig's folder
+        QTest::addColumn<bool>("agents");           // which an agent can write
+        QTest::addColumn<bool>("made");             // the branch is there already
+        const QString onBranch = QStringLiteral("includeIf.onbranch:queue/new.path");
+        QTest::newRow("repository") << QStringList{"filter.gen.smudge", "./tools/smudge.sh"} << QString() << false << true;
+        QTest::newRow("repository, new branch") << QStringList{"filter.gen.smudge", "./tools/smudge.sh"} << QString() << false << false;
+        QTest::newRow("included from the checkout") << QStringList{"include.path", "../.gitconfig"} << "repo/.gitconfig" << true << true;
+        QTest::newRow("only for the branch") << QStringList{onBranch, "../../branch.config"} << "branch.config" << false << true;
+        QTest::newRow("only for the branch, new branch") << QStringList{onBranch, "../../branch.config"} << "branch.config" << false << false;
+        QTest::newRow("only for the branch, from the checkout")
+            << QStringList{onBranch, "../.gitconfig"} << "repo/.gitconfig" << true << false;
+    }
+
+    void worktreeRunsNoPlantedFilter() {
+        QFETCH(QStringList, config);
+        QFETCH(QString, file);
+        QFETCH(bool, agents);
+        QFETCH(bool, made);
+        HeadlessChecksRig rig;
+        FilterTrap trap(rig);
+        trap.commitIn(rig.repo);
+        const QString branch = QStringLiteral("queue/new");
+        rig.git(QStringList{"config"} + config);
+        if (!file.isEmpty()) rig.write(file, "[filter \"gen\"]\n\tsmudge = ./tools/smudge.sh\n");
+        QVERIFY2(trap.springs({"-b", branch, "DIR"}), "plain git didn't run the filter");
+        if (!made) rig.git({"branch", "-D", branch});
+        const QByteArray before = trap.state();
+        for (const worktree::Source source : kUntrusted) {
+            const auto r = worktree::ensure(branch, rig.repo, source);
+            QVERIFY(!r.value);
+            const QString want = agents ? QFileInfo(rig.dir.path()).canonicalFilePath() + "/repo/.gitconfig, which an agent can write"
+                                        : gitFilterRefusal();
+            QVERIFY2(r.error.startsWith("git worktree failed: ") && r.error.contains(want), qPrintable(r.error));
+            QVERIFY(!trap.ran());
+            QCOMPARE(trap.state(), before);
+        }
+        // The person's own split is as it was, and it's reused unchecked.
+        const auto own = worktree::ensure(branch, rig.repo);
+        QVERIFY2(own.value, qPrintable(own.error));
+        QVERIFY(trap.ran());
+        QCOMPARE(worktree::ensure(branch, rig.repo, worktree::Source::UntrustedBranch).value, own.value);
+        QVERIFY(!trap.ran());
+    }
+
+    // Config from where an agent can write is refused even when it says
+    // nothing yet, and only when git would read it.
+    void worktreeReadsNoConfigAnAgentCanWrite() {
+        HeadlessChecksRig rig;
+        FilterTrap trap(rig);
+        const QString base = QFileInfo(rig.dir.path()).canonicalFilePath();
+        auto refused = [&](const QString& file) {
+            const QByteArray before = trap.state();
+            const auto r = worktree::ensure("queue/new", rig.repo, worktree::Source::UntrustedBranch);
+            const bool ok = !r.value && r.error.contains("git would read config from " + file + ", which an agent can write");
+            if (!ok) qWarning("%s", qPrintable(r.value.value_or(r.error)));
+            return ok && trap.state() == before;
+        };
+        // Not there yet; a link to one there; a link from there.
+        rig.git({"config", "include.path", "../later.config"});
+        QVERIFY(refused(base + "/repo/later.config"));
+        QVERIFY(QFile::link(base + "/repo/later.config", base + "/linked.config"));
+        rig.git({"config", "include.path", base + "/linked.config"});
+        QVERIFY(refused(base + "/linked.config"));
+        rig.write("mine.config", "");
+        QVERIFY(QFile::link(base + "/mine.config", base + "/repo/out.config"));
+        rig.git({"config", "include.path", "../out.config"});
+        QVERIFY(refused(base + "/repo/out.config"));
+        // In the worktree to be, only once it's there.
+        rig.git({"config", "--unset", "include.path"});
+        const QString inside = base + "/repo.worktrees/queue-new/their.config";
+        rig.git({"config", "includeIf.gitdir:**/worktrees/queue-new.path", inside});
+        QVERIFY(refused(inside));
+        // For another branch, or outside: nothing in the way.
+        rig.git({"config", "--unset", "includeIf.gitdir:**/worktrees/queue-new.path"});
+        rig.git({"config", "includeIf.onbranch:other.path", "../later.config"});
+        rig.git({"config", "include.path", base + "/mine.config"});
+        const auto r = worktree::ensure("queue/new", rig.repo, worktree::Source::UntrustedBranch);
+        QVERIFY2(r.value, qPrintable(r.error));
+    }
+
+    // A hook defined in git config runs only when it's one program outside
+    // the checkout, and never for a checkout a sandbox can write.
+    void worktreeRunsNoPlantedConfigHook() {
+        HeadlessChecksRig rig;
+        FilterTrap trap(rig);
+        const QString outside = rig.dir.filePath("mine/hook.sh"), log = rig.dir.filePath("hook-log");
+        FilterTrap::script(rig.repo + "/tools/hook.sh", "touch '" + trap.marker.toUtf8() + "'\n");
+        FilterTrap::script(outside, "echo \"$@\" >> '" + log.toUtf8() + "'\n");
+        rig.git({"config", "hook.theirs.event", "post-checkout"});
+        int n = 0;
+        for (const QString& command : {QString("./tools/hook.sh"), rig.repo + "/tools/hook.sh", "sh " + rig.repo + "/tools/hook.sh"}) {
+            rig.git({"config", "hook.theirs.command", command});
+            if (command.startsWith('/') || command.startsWith("sh "))
+                QVERIFY2(trap.springs({"--detach", "DIR"}), "plain git didn't run the hook (git 2.54 or newer has them)");
+            for (const worktree::Source source : kUntrusted) {
+                const auto r = worktree::ensure("queue/h" + QString::number(++n), rig.repo, source);
+                QVERIFY2(r.value, qPrintable(r.error));
+                QVERIFY(!trap.ran());
+            }
+        }
+        rig.git({"config", "hook.theirs.command", outside});
+        QVERIFY(worktree::ensure("queue/boxed", rig.repo, worktree::Source::SandboxWritable).value);
+        QVERIFY(!QFileInfo::exists(log));
+        QVERIFY(worktree::ensure("queue/kept", rig.repo, worktree::Source::UntrustedBranch).value);
+        QCOMPARE(rig.read("hook-log").count('\n'), 1);
+    }
+
+    // Git LFS still runs, and the person's own hook does once, as git runs
+    // it, with the config looked at as the new worktree has it.
+    void worktreeKeepsLfsAndThePersonsHook() {
+        HeadlessChecksRig rig;
+        FilterTrap trap(rig);
+        const QByteArray oldPath = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        const QString lfs = rig.dir.filePath("bin/git-lfs"), lfsLog = rig.dir.filePath("lfs-log"), hookLog = rig.dir.filePath("hook-log");
+        FilterTrap::script(lfs, "echo \"$@\" >> '" + lfsLog.toUtf8() + "'\ncat\n");
+        qputenv("PATH", rig.dir.filePath("bin").toUtf8() + ":" + oldPath);
+        FilterTrap::script(rig.repo + "/.git/hooks/post-checkout", "echo \"$@\" >> '" + hookLog.toUtf8() + "'\n");
+        trap.arm();  // no file uses it
+        rig.write("repo/.gitattributes", "*.bin filter=lfs\n");
+        rig.write("repo/a.bin", "big\n");
+        rig.git({"add", ".gitattributes", "a.bin"});
+        rig.git({"commit", "-qm", "a big file"});
+        rig.write("lfs.config", "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\trequired = true\n");
+        rig.git({"config", "includeIf.onbranch:queue/**.path", rig.dir.filePath("lfs.config")});
+        const auto r = worktree::ensure("queue/lfs", rig.repo, worktree::Source::UntrustedBranch);
+        QVERIFY2(r.value, qPrintable(r.error));
+        QCOMPARE(rig.read("lfs-log"), QByteArray("smudge -- a.bin\n"));
+        const QByteArray head = rig.git({"rev-parse", "HEAD"}).trimmed();
+        QCOMPARE(rig.read("hook-log"), QByteArray(40, '0') + ' ' + head + " 1\n");
+        const QStringList gitDirs = QDir(rig.repo + "/.git/worktrees").entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        QCOMPARE(gitDirs, QStringList{"queue-lfs"});
+
+        // The same words, but a program the checkout supplies.
+        FilterTrap::script(rig.repo + "/bin/git-lfs", "touch '" + trap.marker.toUtf8() + "'\ncat\n");
+        rig.write("lfs.config", "[filter \"lfs\"]\n\tsmudge = \\\"" + rig.repo.toUtf8() + "/bin/git-lfs\\\" smudge -- %f\n");
+        QVERIFY(worktree::ensure("queue/two", rig.repo, worktree::Source::UntrustedBranch).error.contains("a.bin use the git filter \"lfs\""));
+        rig.write("lfs.config", "[filter \"lfs\"]\n\tsmudge = git-lfs smudge -- %f\n");
+        qputenv("PATH", rig.repo.toUtf8() + "/bin:" + qgetenv("PATH"));
+        QVERIFY(worktree::ensure("queue/two", rig.repo, worktree::Source::UntrustedBranch).error.contains("a.bin use the git filter \"lfs\""));
+        QVERIFY(!trap.ran());
+    }
+
+    // The base's worktree, for a comparison with what failed.
+    void queueBaseWorktreeRunsNoPlantedFilter() {
+        ReviewRig r;
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"accept\"\n"));
+        r.verdict("accept", "Fine.");
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.q.window->verifyAnswer = [&](const QJsonObject&) {
+            return checksAnswer({failingApp({QStringLiteral("AppTests::fresh")})}, itemEvidence());
+        };
+        const QString id = QStringLiteral("qfilt");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && !r.item(id)->baseCommit.isEmpty(), 30000);
+        // Its base is a commit with the trap in it.
+        FilterTrap trap(r.q.rig);
+        const QString dir = r.q.rig.dir.filePath(QStringLiteral("elsewhere"));
+        r.q.rig.git({"worktree", "add", "-q", "--detach", dir});
+        trap.commitIn(dir);
+        queue::Item it = *r.item(id);
+        it.baseCommit = QString::fromUtf8(r.q.rig.git({"-C", dir, "rev-parse", "HEAD"})).trimmed();
+        QVERIFY(queue::saveItem(r.q.qdir, it));
+        r.q.rig.git({"worktree", "remove", "--force", dir});
+        trap.arm();
+        QVERIFY2(trap.springs({"--detach", "DIR", it.baseCommit}), "plain git didn't run the filter");
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review, 30000);
+        const QString reason = r.item(id)->reason;
+        QVERIFY2(reason.contains("the base couldn't be set up: " + gitFilterRefusal()), qPrintable(reason));
+        QVERIFY(r.q.window->requests(QStringLiteral("verify_baseline")).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(QDir(queue::baselineRunsDir(r.q.qdir)).isEmpty(), 10000);
+        QVERIFY(!trap.ran());
+    }
+
+    void queueMergeCheckRunsNoPlantedFilter() {
+        MergeRig m;
+        wire(m.rig);
+        QVERIFY(m.setUp(false, "true"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        FilterTrap trap(m.rig);
+        const QString dir = m.rig.dir.filePath(QStringLiteral("elsewhere"));
+        m.rig.git({"worktree", "add", "-q", "--detach", dir, m.a});
+        trap.commitIn(dir);
+        const QString tip = QString::fromUtf8(m.rig.git({"-C", dir, "rev-parse", "HEAD"})).trimmed();
+        m.rig.git({"worktree", "remove", "--force", dir});
+        m.saveItem(QStringLiteral("qsixt"), queue::State::Done, QStringLiteral("queue/qsixt-unsent"), tip, {}, false);
+        trap.arm();
+        QVERIFY2(trap.springs({"--detach", "DIR", tip}), "plain git didn't run the filter");
+        const QByteArray before = m.refsAndTrees();
+        const QJsonObject answer = m.check({{QStringLiteral("wait"), true}});
+        const QByteArray said = QJsonDocument(answer).toJson(QJsonDocument::Compact);
+        QVERIFY2(said.contains("the combination couldn't be set up: z.gen use the git filter"), said.constData());
+        QVERIFY(str(answer.value(QStringLiteral("result")).toObject(), "outcome") != QLatin1String("passed"));
+        QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
+        QVERIFY(!trap.ran());
+    }
+
+    // A fix that starts from what GitHub's Update branch made: brought here
+    // by a fast-forward.
+    void queueFixFastForwardRunsNoPlantedFilter() {
+        FixRig r;
+        QVERIFY(r.setUp());
+        QVERIFY(r.openPr());
+        // Its worktree is there from before the trap.
+        const auto wt = worktree::ensure(r.branch, r.m.root, worktree::Source::UntrustedBranch);
+        QVERIFY2(wt.value, qPrintable(wt.error));
+        FilterTrap trap(r.m.rig);
+        const QString dir = r.m.rig.dir.filePath(QStringLiteral("clone"));
+        r.m.rig.git({"clone", "-q", "-b", "main", r.m.origin, dir});
+        trap.commitIn(dir);
+        r.gitIn(dir, {"push", "-q", "origin", "main"});
+        const QString tip = r.updateOnGitHub();
+        r.sayPr("CLEAN", {FakeGitHub::check("build", "FAILURE")});
+        trap.arm();
+        const QJsonObject res = r.startFix();
+        const QString error = res["error"].toString();
+        QVERIFY2(error.contains("Nothing was started: couldn't fast-forward " + r.branch + " to origin's: " + gitFilterRefusal()),
+                 qPrintable(error));
+        QVERIFY(!trap.ran());
+        QCOMPARE(r.head(*wt.value), r.m.a);
+        QVERIFY(r.gitIn(*wt.value, {"status", "--porcelain"}).isEmpty());
+        QVERIFY2(trap.springs({"--detach", "DIR", r.m.a}, {"merge", "-q", "--ff-only", tip}), "plain git didn't run the filter");
+        // Turned off, it starts.
+        r.m.rig.git({"config", "--unset", "filter.gen.smudge"});
+        QCOMPARE(r.startFix()["result"]["commit"].toString(), tip);
+    }
+
+    void queueUpdateOntoRunsNoPlantedFilter() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 1\nreview = \"off\"\n"));
+        auto sha = [&](const QString& ref) { return QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), ref})).trimmed(); };
+        const QString id = QStringLiteral("qtrap");
+        q.add(id);
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(id).isEmpty(), 15000);
+        queue::Item it = *queue::loadItem(q.qdir, id);
+        if (!QFileInfo(it.worktree).isDir()) q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), it.worktree, it.branch});
+        // The filtered file is made by one commit and gone by the next: a
+        // rebase writes it all the same.
+        FilterTrap trap(q.rig);
+        trap.commitIn(it.worktree);
+        q.rig.git({"-C", it.worktree, "rm", "-q", "z.gen", ".gitattributes"});
+        q.rig.git({"-C", it.worktree, "commit", "-qm", "clean up"});
+        const QString head = sha(it.branch), from = it.baseCommit;
+        it.state = queue::State::Review;
+        it.checks = QStringLiteral("pass");
+        QVERIFY(queue::saveItem(q.qdir, it));
+        q.rig.git({"commit", "-q", "--allow-empty", "-m", "main moves"});
+        const QString onto = sha(QStringLiteral("main"));
+        trap.arm();
+        QVERIFY2(trap.springs({"--detach", "DIR", head}, {"rebase", "--onto", onto, from}), "plain git didn't run the filter");
+        auto update = [&] {
+            return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_update_base")}, {QStringLiteral("id"), id},
+                              {QStringLiteral("cwd"), q.root}, {QStringLiteral("expect_head"), head}, {QStringLiteral("expect_onto"), onto}});
+        };
+        const QString error = update().value(QStringLiteral("error")).toString();
+        QVERIFY2(error.contains(gitFilterRefusal()) && error.contains("nothing changed"), qPrintable(error));
+        QVERIFY(!trap.ran());
+        QCOMPARE(sha(it.branch), head);
+        QCOMPARE(queue::loadItem(q.qdir, id)->baseCommit, from);
+        QVERIFY(q.rig.git({"-C", it.worktree, "status", "--porcelain"}).isEmpty());
+        // `cat` stays on, so it goes ahead.
+        q.rig.git({"config", "filter.gen.smudge", "cat"});
+        const QJsonObject done = update();
+        QVERIFY2(done.value(QStringLiteral("ok")).toBool(), qPrintable(done.value(QStringLiteral("error")).toString()));
+        QVERIFY(sha(it.branch) != head);
+    }
+
     // A sandboxed pane's agy spawn in a worktree: cortlandd runs no git for
     // it (the sandbox's checks refuse: the workspace wasn't a repository when
     // it started, so the sandbox could have written its git config and hooks)
