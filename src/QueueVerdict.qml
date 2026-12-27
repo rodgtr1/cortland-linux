@@ -4,7 +4,9 @@ import QtQuick
 // QueueDrawer.qml, the Needs you cards): a strip in the verdict's colour with
 // its mark and a headline, "Agent approved it" in green, "Agent says send it
 // back" in red. It says what the reviewer signed off on, whoever decides next.
-// Under it: who reviewed and, unless compact, its sign-off or feedback.
+// Under it: who reviewed, and its sign-off or feedback, cut short.
+// A blocked card's strip for the lead's proposed answer is this one too, with
+// its own headline, tone and glyph instead of a verdict.
 Rectangle {
     id: banner
     property var qv
@@ -13,8 +15,9 @@ Rectangle {
     property string detail    // under the headline: "opus · checks passed"
     property string signoff   // the sign-off or feedback
     property bool compact: false
-    readonly property color tone: qv.verdictTone(verdict)
-    readonly property string headline: qv.verdictHeadline(verdict)
+    property color tone: qv.verdictTone(verdict)
+    property string headline: qv.verdictHeadline(verdict)
+    property string glyph: qv.verdictGlyph(verdict)
 
     visible: headline.length > 0
     implicitHeight: col.implicitHeight + 2 * col.y
@@ -39,7 +42,7 @@ Rectangle {
                 color: banner.tone
                 Text {
                     anchors.centerIn: parent
-                    text: banner.qv.verdictGlyph(banner.verdict)
+                    text: banner.glyph
                     color: banner.qv.cOnFill
                     font.pixelSize: banner.qv.px(banner.compact ? 11 : 13)
                     font.weight: Font.Bold
@@ -73,6 +76,7 @@ Rectangle {
             visible: text.length > 0
             width: parent.width
             text: banner.signoff
+            textFormat: Text.PlainText
             color: banner.qv.cText
             wrapMode: Text.Wrap
             maximumLineCount: banner.compact ? 3 : 8

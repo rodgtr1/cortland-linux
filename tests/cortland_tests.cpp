@@ -167,6 +167,7 @@ class FakeQueueModel : public QObject {
     Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
     Q_PROPERTY(QStringList errors READ errors NOTIFY changed)
     Q_PROPERTY(QVariantMap drafts READ drafts NOTIFY draftsChanged)
+    Q_PROPERTY(QVariantMap advice READ advice NOTIFY adviceChanged)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY changed)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
@@ -178,6 +179,8 @@ public:
     QVariantList proposals() const { return s_proposals; }
     static inline QVariantMap s_drafts;  // agents' drafts of your answers, by item
     QVariantMap drafts() const { return s_drafts; }
+    static inline QVariantMap s_advice;  // the lead's advice on your questions, by item
+    QVariantMap advice() const { return s_advice; }
     static inline QVariantMap s_view;
     static inline QStringList s_actions;  // each request's action, in order
     static inline QStringList s_order;    // the last reorder's ids
@@ -260,6 +263,7 @@ public:
 signals:
     void changed();
     void draftsChanged();
+    void adviceChanged();
     void heldChanged();
 
 private:
@@ -1156,6 +1160,7 @@ static auto adviceReset() {
         FakeQueueModel::s_loose.clear();
         FakeQueueModel::s_needs.clear();
         FakeQueueModel::s_drafts.clear();
+        FakeQueueModel::s_advice.clear();
         FakeQueueModel::s_requestOk = false;
         FakeQueueModel::s_defer = false;
         FakeQueueModel::s_pending.clear();
@@ -19023,7 +19028,7 @@ private slots:
         QCOMPARE(model.attention(), 0);
     }
 
-    // Drafts of your answers are only in queue_show: asked for after each
+    // Drafts of your answers and the lead's advice are only in queue_show: asked for after each
     // queue_list, only for the questions that are yours, never while the panel
     // only counts; one for a question that changed since is dropped.
     void queueModelAsksForDraftsOfYourQuestions() {
@@ -19042,6 +19047,7 @@ private slots:
         QJsonObject shown = blocked("q1", "A?");
         shown["question_at"] = "at1";
         shown["draft"] = QJsonObject{{"by", "lead"}, {"state", "in"}, {"text", "Yes."}, {"at", "t1"}};
+        shown["lead_advice"] = QJsonObject{{"text", "Yours."}, {"reply", "Say yes."}, {"at", "t1"}};
         QStringList asked;
         bool hold = false;
         QList<std::pair<QPointer<IpcConnection>, QJsonObject>> held;
@@ -19063,6 +19069,7 @@ private slots:
         QueueModel::setSocketPath(server.path());
         auto restore = qScopeGuard([&] { QueueModel::setSocketPath(savedSocket); });
         auto text = [](const QueueModel& m) { return m.drafts().value("q1").toMap().value("text").toString(); };
+        auto reply = [](const QueueModel& m) { return m.advice().value("q1").toMap().value("reply").toString(); };
 
         QueueModel model;
         model.setDirectory(root);
@@ -19071,17 +19078,22 @@ private slots:
         QTest::qWait(100);
         QCOMPARE(asked, QStringList{"queue_list"});
         QVERIFY(model.drafts().isEmpty());
+        QVERIFY(model.advice().isEmpty());
 
         model.setActive(true);
         QTRY_COMPARE(text(model), QString("Yes."));
         QCOMPARE(model.drafts().size(), 1);
         QCOMPARE(model.drafts().value("q1").toMap().value("question_at").toString(), QString("at1"));
+        QCOMPARE(reply(model), QString("Say yes."));
+        QCOMPARE(model.advice().size(), 1);
+        QCOMPARE(model.advice().value("q1").toMap().value("question_at").toString(), QString("at1"));
         QCOMPARE(asked.filter("queue_show"), QStringList{"queue_show q1"});
         QVERIFY(asked.last().startsWith("queue_show"));
 
         // Pressed: what comes waits for the release, as a refresh does.
         hold = true;
         shown["draft"] = QJsonObject{{"by", "lead"}, {"state", "in"}, {"text", "No."}, {"at", "t2"}};
+        shown["lead_advice"] = QJsonObject{{"text", "Yours."}, {"reply", "Say no."}, {"at", "t2"}};
         model.refresh();
         QTRY_COMPARE(held.size(), 1);
         model.setHeld(true);
@@ -19089,28 +19101,43 @@ private slots:
         held.clear();
         QTest::qWait(150);
         QCOMPARE(text(model), QString("Yes."));
+        QCOMPARE(reply(model), QString("Say yes."));
         model.setHeld(false);
         QTRY_COMPARE(text(model), QString("No."));
+        QCOMPARE(reply(model), QString("Say no."));
 
         // Another question while its answer is on the way: that one is dropped,
-        // and so is the draft shown.
+        // and so are the draft and the advice shown.
         model.refresh();
         QTRY_COMPARE(held.size(), 1);
         items[0] = blocked("q1", "Something else?");
         model.refresh();
         QTRY_COMPARE(held.size(), 2);
         QVERIFY(model.drafts().isEmpty());
+        QVERIFY(model.advice().isEmpty());
         for (const auto& [c, answer] : std::as_const(held)) if (c) c->reply(answer);  // both still about "A?"
+        held.clear();
         QTest::qWait(150);
         QVERIFY(model.drafts().isEmpty());
-        // The lead has it now, or it runs again: nothing asked.
+        QVERIFY(model.advice().isEmpty());
+        // Advice on that one, and no draft: kept alone.
         hold = false;
-        items[0] = withLead;
+        shown = blocked("q1", "Something else?");
+        shown["question_at"] = "at2";
+        shown["lead_advice"] = QJsonObject{{"text", "Yours."}, {"reply", "Neither."}, {"at", "t3"}};
+        model.refresh();
+        QTRY_COMPARE(reply(model), QString("Neither."));
+        QVERIFY(model.drafts().isEmpty());
+        // The lead has it now: the advice goes, and nothing is asked.
+        QJsonObject back = blocked("q1", "Something else?");
+        back["lead_asked"] = "x";
+        items[0] = back;
         asked.clear();
         model.refresh();
         QTRY_VERIFY(asked.size() >= 2 && !model.loading());
         QTest::qWait(100);
         QVERIFY(asked.filter("queue_show").isEmpty());
+        QVERIFY(model.advice().isEmpty());
     }
 
     // The window's wiring, as Main.qml has it: the rail's Queue badge shows
@@ -21895,6 +21922,103 @@ private slots:
         QCOMPARE(FakeQueueModel::s_messages.last().mid(2), (QStringList{"q6", "opus"}));
         a.click("queueUndoDraft");
         QCOMPARE(a.box(), QString("CSV, and leave them out. Both, please."));
+    }
+
+    // A blocked card says that the lead proposed an answer, and its button
+    // opens the drawer with it in the box. Not without a reply, on an Unsent
+    // card, or beside an agent's draft, which Answer starts from.
+    void queueCardShowsTheLeadsProposedAnswer() {
+        auto reset = adviceReset();
+        QVariantMap item = adviceItem();
+        item["kind"] = "Blocked";
+        item["where"] = "q6 \u00b7 Loose item";
+        item["meta"] = "Two product questions";
+        const QString at = "2026-12-15T10:00:00.123Z";
+        const QString reply = "1. CSV by default; keep XLSX in the menu, for the people who open the report in a "
+                              "spreadsheet and need long ids whole.\n2. Leave archived projects out, with an <b>Include "
+                              "archived</b> checkbox, off by default, so that the totals match the dashboard.\n3. Say in "
+                              "the export's first line which projects were left out.";
+        const QVariantMap advice{{"text", longAdvice()}, {"reply", reply}, {"at", "2026-12-15T10:02:00Z"}, {"question_at", at}};
+        QVariantMap noReply = advice;
+        noReply.remove("reply");
+        const QVariantMap draft{{"by", "opus"}, {"state", "in"}, {"text", "XLSX keeps long ids whole."}, {"at", "t2"}, {"question_at", at}};
+        const QVariantMap asking{{"by", "opus"}, {"state", "asking"}, {"question_at", at}};
+        const char* callout = "queueNeedsLeadReply:q6";
+        const char* button = "queueNeedsAnswer:q6";
+        const QString answer = QString::fromUtf8("Answer\u2026"), review = QString::fromUtf8("Review the lead's answer\u2026");
+        for (const int width : {1000, 320}) {
+            FakeQueueModel::s_loose = {item};
+            FakeQueueModel::s_needs = {item};
+            FakeQueueModel::s_drafts.clear();
+            FakeQueueModel::s_advice.clear();
+            AdviceDrawer a(width);
+            a.h.window.resize(width, 1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&a.h.window));
+            QObject* model = a.h.view->property("model").value<QObject*>();
+            auto show = [&](const QVariantMap& lead, const QVariantMap& drafted = {}) {
+                FakeQueueModel::s_advice = lead.isEmpty() ? QVariantMap() : QVariantMap{{"q6", lead}};
+                FakeQueueModel::s_drafts = drafted.isEmpty() ? QVariantMap() : QVariantMap{{"q6", drafted}};
+                QMetaObject::invokeMethod(model, "adviceChanged");
+                QMetaObject::invokeMethod(model, "draftsChanged");
+            };
+            const QString w = QString::number(width);
+            QTRY_VERIFY(a.shown(button));
+            QVERIFY(!a.shown(callout));
+            QCOMPARE(a.text(button), answer);
+            a.shot("lead-none-" + w);
+
+            show(advice);
+            QTRY_VERIFY(a.shown(callout));
+            QCOMPARE(a.text("queueNeedsLeadReply:q6Headline"), QString("The lead proposes an answer"));
+            QCOMPARE(a.text("queueNeedsLeadReply:q6Signoff"), reply);
+            QCOMPARE(a.text(button), review);
+            QVERIFY(QQuickTest::qWaitForPolish(&a.h.window));
+            QQuickItem* text = a.h.find("queueNeedsLeadReply:q6Signoff");
+            QCOMPARE(text->property("lineCount").toInt(), 3);
+            QVERIFY(text->property("truncated").toBool());
+            // The whole label fits the card.
+            QQuickItem *pill = a.h.find(button), *card = a.h.find("queueNeedsCard:q6");
+            QVERIFY(pill->width() < pill->property("maxWidth").toReal());
+            QVERIFY(pill->mapToItem(card, QPointF(pill->width(), 0)).x() <= card->width());
+            a.shot("lead-reply-" + w);
+
+            // Advice alone changes nothing.
+            show(noReply);
+            QTRY_VERIFY(!a.shown(callout));
+            QCOMPARE(a.text(button), answer);
+
+            // Another agent asked: the lead's stays until a draft has text.
+            show(advice, asking);
+            QTRY_VERIFY(a.shown("queueNeedsDraftState:q6"));
+            QVERIFY(a.shown(callout));
+            QCOMPARE(a.text(button), review);
+            show(advice, draft);
+            QTRY_VERIFY(a.shown("queueNeedsDraft:q6"));
+            QVERIFY(!a.shown(callout));
+            QCOMPARE(a.text(button), answer);
+            a.shot("lead-and-draft-" + w);
+
+            // The reply shown goes in the box, sent as the lead's.
+            show(advice);
+            QTRY_VERIFY(a.shown(callout));
+            FakeQueueModel::s_messages.clear();
+            a.click(button);
+            a.detail(adviceDetail(at, {{"lead_advice", advice}}));
+            QTRY_VERIFY(a.h.view->property("drawerOpen").toBool());
+            QTRY_COMPARE(a.box(), reply);
+            a.shot("lead-answering-" + w);
+            a.click("queueSendAnswer");
+            QCOMPARE(FakeQueueModel::s_messages, (QList<QStringList>{{"p-q6", reply, "q6", "lead"}}));
+
+            QVariantMap unsent = item;
+            unsent["kind"] = "Unsent";
+            FakeQueueModel::s_loose = {unsent};
+            FakeQueueModel::s_needs = {unsent};
+            AdviceDrawer u(width);
+            QVERIFY(QTest::qWaitForWindowExposed(&u.h.window));
+            QTRY_VERIFY(u.shown("queueNeedsCard:q6"));
+            QVERIFY(!u.shown(callout) && !u.shown(button));
+        }
     }
 
     // A blocked card shows the newest reply to Ask an agent, and Answer
