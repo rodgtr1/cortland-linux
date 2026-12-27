@@ -1543,7 +1543,12 @@ void DaemonServer::queueReportCommitted(const QString& root, const QString& id, 
             // Couldn't look (its worktree gone, or not a git checkout): the
             // checks run as before, and the review and you see why.
             it->uncommitted = st.ok ? files : QStringList();
-            it->commitNote = st.ok ? QString() : QStringLiteral("couldn't check for uncommitted changes: %1").arg(st.error);
+            it->commitNote = !st.ok ? QStringLiteral("couldn't check for uncommitted changes: %1").arg(st.error)
+                             : st.unsure.isEmpty()
+                                 ? QString()
+                                 : QStringLiteral("can't tell whether these have uncommitted changes, as git's filters are off where a "
+                                                  "sandboxed agent works: %1")
+                                       .arg(gitguard::fileList(st.unsure));
             if (!queueApply(root, *it, queue::Event::Report)) return;
             it->reported = now();
             ++q.reports[id];  // a review's snapshot from before this is stale

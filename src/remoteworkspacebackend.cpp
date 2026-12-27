@@ -756,8 +756,9 @@ git::ProcessResult RemoteWorkspaceBackend::runGit(const QString& root, const QSt
     res.startError = obj.value(QStringLiteral("startError")).toString();
     res.stdoutBytes = QByteArray::fromBase64(obj.value(QStringLiteral("stdoutBase64")).toString().toLatin1());
     res.stderrBytes = QByteArray::fromBase64(obj.value(QStringLiteral("stderrBase64")).toString().toLatin1());
+    for (const QJsonValue& f : obj.value(QStringLiteral("unfiltered")).toArray()) res.unfiltered << f.toString();
     const bool missing = obj.value(QStringLiteral("gitMissing")).toBool(false) ||
-                         (!res.started &&
+                         (!res.started && !obj.value(QStringLiteral("refused")).toBool() &&
                           (res.startError.contains(QLatin1String("No such file or directory"), Qt::CaseInsensitive) ||
                            res.startError.contains(QLatin1String("not found"), Qt::CaseInsensitive)));
     if (missing) {

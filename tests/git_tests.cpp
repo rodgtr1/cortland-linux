@@ -38,6 +38,7 @@
 #include "changesselection.h"
 #include "filetreemodel.h"
 #include "gitdiff.h"
+#include "gitguard.h"
 #include "gitpanelmodel.h"
 #include "gitservice.h"
 #include "github.h"
@@ -874,6 +875,8 @@ private slots:
         (void)QFile(empty).open(QIODevice::WriteOnly);
         qputenv("GIT_CONFIG_GLOBAL", empty.toUtf8());
         qputenv("GIT_CONFIG_NOSYSTEM", "1");
+        // Nor is the person's record of sandboxed checkouts read or written.
+        gitguard::setRecordFile(sandboxRecord());
     }
 
     // MARK: - Status parsing
@@ -1570,6 +1573,451 @@ private slots:
     static void identify(const Repo& r) {
         r.git({"config", "user.name", "Test"});
         r.git({"config", "user.email", "t@example.com"});
+    }
+
+    // MARK: - No filter an agent supplies, when Cortland only looks (gitguard.h)
+
+private:
+    QString sandboxRecord() const { return m_home.path() + "/sandboxed-checkouts.json"; }
+    // As after a restart: only what the file says is known.
+    void forgetInMemory() { gitguard::setRecordFile(sandboxRecord()); }
+
+    // A repository with a file whose filter runs a program in it, and the
+    // marker that leaves. The filter stores the file in capitals. The file is
+    // committed and hasn't changed, but git has to read it again to know.
+    struct LookTrap {
+        Repo repo;
+        const QString marker = repo.path + "-ran";
+        LookTrap() {
+            identify(repo);
+            repo.write("tools/clean.sh", "#!/bin/sh\ntouch '" + marker.toUtf8() + "'\ntr a-z A-Z\n");
+            QFile::setPermissions(repo.file("tools/clean.sh"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            repo.write(".gitattributes", "*.gen filter=gen\n");
+            repo.write("a.gen", "made\n");
+            repo.write("a.txt", "one\n");
+            repo.git({"config", "filter.gen.clean", "./tools/clean.sh"});
+            age("a.gen", -100);
+            repo.commitAll("first");
+            touch();
+            ran();
+        }
+        ~LookTrap() { QFile::remove(marker); }
+        void age(const QString& name, int secs) const {
+            QFile f(repo.file(name));
+            (void)f.open(QIODevice::ReadWrite);
+            f.setFileTime(QDateTime::currentDateTime().addSecs(secs), QFileDevice::FileModificationTime);
+        }
+        void touch() const { age("a.gen", -50); }
+        bool ran() const { return QFile::remove(marker); }
+        // Whether plain git runs it, so a test that sees nothing means something.
+        bool springs() const {
+            ran();
+            QProcess p;
+            p.start("git", {"--no-optional-locks", "-C", repo.path, "status", "--porcelain"});
+            p.waitForFinished();
+            return ran();
+        }
+    };
+
+private slots:
+    // A checkout no sandboxed agent has been in is as it was: its filters
+    // run, so a file that didn't change doesn't show.
+    void lookingRunsFiltersWhereNoSandboxHasBeen() {
+        LookTrap t;
+        QCOMPARE(git::Service().status(t.repo.path)->size(), 0);
+        QVERIFY(t.ran());
+        QVERIFY(!gitguard::isSandboxed(t.repo.path));
+        QVERIFY(gitguard::forCommand(t.repo.path, {"status"}).args.isEmpty());
+        // Nor do a neighbour whose name begins the same, a folder above, or
+        // the main checkout of a worktree one is in.
+        QTemporaryDir other;
+        const QString wt = QFileInfo(other.path()).canonicalFilePath() + "/wt";
+        t.repo.git({"worktree", "add", "-q", "-b", "side", wt});
+        QVERIFY(gitguard::recordSandbox(wt));
+        QVERIFY(gitguard::recordSandbox(t.repo.path + "-more"));
+        QVERIFY(gitguard::isSandboxed(wt));
+        QVERIFY(!gitguard::isSandboxed(t.repo.path));
+        QVERIFY(!gitguard::isSandboxed(other.path()));
+    }
+
+    void lookingRunsNoAgentFilter_data() {
+        QTest::addColumn<bool>("restarted");
+        QTest::newRow("the pane is open, or has closed") << false;
+        QTest::newRow("after a restart") << true;
+    }
+    void lookingRunsNoAgentFilter() {
+        QFETCH(bool, restarted);
+        LookTrap t;
+        const QString root = t.repo.path;
+        turns::SnapshotService snapshots;
+        const auto before = snapshots.takeSnapshot("11111111-1111-1111-1111-111111111111", root);
+        QVERIFY(before.ok());
+        t.ran();
+        QVERIFY(gitguard::recordSandbox(root));
+        if (restarted) forgetInMemory();
+        QVERIFY(t.springs());
+
+        // The panel's status, and what it says of the file.
+        const git::Service service;
+        const auto state = service.repositoryState(root);
+        QVERIFY2(state.ok(), qPrintable(state.error.message()));
+        QCOMPARE(state->files.size(), 1);
+        QCOMPARE(state->files[0].path, QString("a.gen"));
+        QCOMPARE(state->unfiltered, QStringList{"a.gen"});
+        QVERIFY(service.unstagedDiff(root, {}).ok());
+        QVERIFY(service.unstagedDiff(root, {"a.gen"}).ok());
+        QVERIFY(git::runGit(root, {"diff", "--quiet", "HEAD"}).started);
+        QVERIFY(!t.ran());
+
+        // A turn's snapshot, what changed since, and the files it's kept for.
+        t.repo.write("a.txt", "two, longer\n");
+        const auto changes = snapshots.changesSinceSnapshot(before->commit, root);
+        QVERIFY2(changes.ok(), qPrintable(changes.error.message()));
+        QVERIFY(std::any_of(changes->begin(), changes->end(), [](const turns::Change& c) { return c.path == "a.txt"; }));
+        const auto after = snapshots.takeSnapshot("11111111-1111-1111-1111-111111111111", root);
+        QVERIFY2(after.ok(), qPrintable(after.error.message()));
+        QVERIFY(!t.ran());
+
+        // Before a merge or a removal.
+        QVERIFY(worktree::isDirty(root));
+        QCOMPARE(worktree::statusSummary(root)->changed, 2);
+        QCOMPARE(worktree::uncommittedFiles(root).size(), 2);
+        QTemporaryDir other;
+        const QString wt = QFileInfo(other.path()).canonicalFilePath() + "/wt";
+        t.repo.git({"worktree", "add", "-q", "-b", "side", wt});
+        QVERIFY(gitguard::recordSandbox(wt));
+        if (restarted) forgetInMemory();
+        {
+            QFile f(wt + "/a.gen");
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("made\n");  // checked out as it's stored
+        }
+        {
+            QFile f(wt + "/a.gen");
+            QVERIFY(f.open(QIODevice::ReadWrite));
+            f.setFileTime(QDateTime::currentDateTime().addSecs(-50), QFileDevice::FileModificationTime);
+        }
+        QProcess::execute("git", {"--no-optional-locks", "-C", wt, "status", "--porcelain"});
+        QVERIFY(t.ran());
+        QVERIFY(!worktree::remove("side", root, false).value);
+        QVERIFY(QFileInfo::exists(wt));
+        QVERIFY(!worktree::merge("side", root).value);
+        QVERIFY(!t.ran());
+    }
+
+    // A nested repository committed as a gitlink: a snapshot, and what changed
+    // since, run nothing its own config names, and still see its commit move.
+    void snapshotRunsNothingFromANestedRepo() {
+        Repo outer;
+        identify(outer);
+        const QString marker = outer.path + "-ran", nested = outer.file("nested");
+        outer.write("nested/f.txt", "one\n");
+        outer.write("nested/.gitattributes", "* filter=evil\n");
+        outer.write("a.txt", "one\n");
+        Repo::gitIn(nested, {"init", "-q"});
+        Repo::gitIn(nested, {"add", "-A"});
+        Repo::gitIn(nested, {"commit", "-qm", "nested"});
+        outer.commitAll("first");
+        QFile script(outer.file(".git/evil.sh"));
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write("#!/bin/sh\ntouch '" + marker.toUtf8() + "'\ncat\n");
+        script.close();
+        script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        Repo::gitIn(nested, {"config", "filter.evil.clean", script.fileName()});
+        QCOMPARE(QProcess::execute("touch", {"-d", "-50 sec", nested + "/f.txt"}), 0);
+        const auto ran = [&] { return QFile::remove(marker); };
+        turns::SnapshotService snapshots;
+        const QString pane = "55555555-5555-5555-5555-555555555555";
+        QVERIFY(snapshots.takeSnapshot(pane, outer.path).ok());
+        QVERIFY(ran());  // armed: `add -A` runs a git status in it
+
+        QVERIFY(gitguard::recordSandbox(outer.path));
+        const auto before = snapshots.takeSnapshot(pane, outer.path);
+        QVERIFY2(before.ok(), qPrintable(before.error.message()));
+        QVERIFY(outer.git({"ls-tree", before->commit}).contains("160000 commit"));
+        outer.write("a.txt", "one and two\n");
+        outer.write("b.txt", "new\n");
+        auto since = [&] {
+            QStringList out;
+            const auto changes = snapshots.changesSinceSnapshot(before->commit, outer.path);
+            if (changes.ok()) for (const turns::Change& c : *changes) out << c.path;
+            return out;
+        };
+        QCOMPARE(since(), (QStringList{"a.txt", "b.txt"}));
+        QVERIFY(!ran());
+        Repo::gitIn(nested, {"commit", "-q", "--allow-empty", "-m", "moved"});
+        ran();
+        QCOMPARE(since(), (QStringList{"a.txt", "b.txt", "nested"}));
+        const auto after = snapshots.takeSnapshot(pane, outer.path);
+        QVERIFY(after.ok());
+        QVERIFY(outer.git({"ls-tree", after->commit}).contains(Repo::gitIn(nested, {"rev-parse", "HEAD"}).trimmed()));
+        QCOMPARE(outer.git({"ls-tree", "--name-only", after->commit}), QString("a.txt\nb.txt\nnested\n"));
+        QVERIFY(!ran());
+        QVERIFY(QDir(nested).removeRecursively());
+        const auto gone = snapshots.takeSnapshot(pane, outer.path);
+        QVERIFY2(gone.ok(), qPrintable(gone.error.message()));
+        QCOMPARE(outer.git({"ls-tree", "--name-only", gone->commit}), QString("a.txt\nb.txt\n"));
+    }
+
+    // A rewind never writes a file in the wrong form: refused, with nothing changed.
+    void rewindNeverWritesAFileUnfiltered() {
+        LookTrap t;
+        QVERIFY(gitguard::recordSandbox(t.repo.path));
+        turns::SnapshotService snapshots;
+        const auto before = snapshots.takeSnapshot("22222222-2222-2222-2222-222222222222", t.repo.path);
+        QVERIFY(before.ok());
+        t.repo.write("a.gen", "rewritten\n");
+        t.repo.write("a.txt", "two, longer\n");
+        const auto r = snapshots.rewind(before->commit, t.repo.path);
+        QVERIFY(!r.ok());
+        QVERIFY2(r.error.message().contains("these files use one: a.gen. Nothing was changed."), qPrintable(r.error.message()));
+        QCOMPARE(t.repo.read("a.txt"), QByteArray("two, longer\n"));
+        QVERIFY(!t.ran());
+        // Without such a file it works.
+        t.repo.write("a.gen", "made\n");
+        QProcess::execute("git", {"-C", t.repo.path, "config", "--unset", "filter.gen.clean"});
+        const auto plain = snapshots.takeSnapshot("22222222-2222-2222-2222-222222222222", t.repo.path);
+        t.repo.write("a.txt", "three, longer\n");
+        QVERIFY(snapshots.rewind(plain->commit, t.repo.path).ok());
+        QCOMPARE(t.repo.read("a.txt"), QByteArray("two, longer\n"));
+    }
+
+    // Git LFS's own filter, from the person's config and PATH, still runs.
+    void lookingRunsLfsInASandboxedCheckout() {
+        const QByteArray oldPath = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        QTemporaryDir bin;
+        const QString log = bin.filePath("log"), lfs = bin.filePath("git-lfs");
+        {
+            QFile f(lfs);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\necho \"$@\" >> '" + log.toUtf8() + "'\ntr a-z A-Z\n");
+        }
+        QFile::setPermissions(lfs, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        qputenv("PATH", bin.path().toUtf8() + ":" + oldPath);
+        LookTrap t;
+        t.repo.git({"config", "filter.gen.clean", "git-lfs clean -- %f"});
+        QVERIFY(gitguard::recordSandbox(t.repo.path));
+        QFile::remove(log);
+        const auto files = git::Service().status(t.repo.path);
+        QVERIFY(files.ok());
+        QCOMPARE(files->size(), 0);
+        QVERIFY(QFileInfo::exists(log));
+    }
+
+    // Config an agent can write: git isn't started, and the panel says why.
+    void lookingRefusesConfigAnAgentCanWrite() {
+        LookTrap t;
+        const QString root = t.repo.path;
+        t.repo.git({"config", "include.path", "../agent.config"});  // not there yet
+        QVERIFY(gitguard::recordSandbox(root));
+        const QString why = "git would read config from " + root + "/agent.config, which an agent can write, so Cortland doesn't run it. "
+                            "Run it in a terminal.";
+        const git::ProcessResult r = git::runGit(root, {"status", "--porcelain"});
+        QVERIFY(!r.started);
+        QCOMPARE(r.startError, why);
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        m.setDirectory(root);
+        QTRY_VERIFY_WITH_TIMEOUT(m.error().contains(why), 5000);
+        QVERIFY(!worktree::merge("main", root).value);
+        turns::SnapshotService snapshots;
+        const auto s = snapshots.takeSnapshot("33333333-3333-3333-3333-333333333333", root);
+        QVERIFY(!s.ok());
+        QVERIFY2(s.error.message().contains(why), qPrintable(s.error.message()));
+        QVERIFY(!t.ran());
+
+        // Filters a branch's config adds count whichever branch is out.
+        LookTrap b;
+        QTemporaryDir outside;
+        {
+            QFile f(outside.filePath("more"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[filter \"gen\"]\n\tclean = ./tools/clean.sh\n");
+        }
+        QProcess::execute("git", {"-C", b.repo.path, "config", "--unset", "filter.gen.clean"});
+        QProcess::execute("git", {"-C", b.repo.path, "config", "includeIf.onbranch:elsewhere.path", outside.filePath("more")});
+        QVERIFY(gitguard::recordSandbox(b.repo.path));
+        QCOMPARE(gitguard::forCommand(b.repo.path, {"status"}).filters, QStringList{"gen"});
+    }
+
+    // A repository inside a workspace, or made around one, has files an agent
+    // wrote; a record that can't be read says every checkout does.
+    void sandboxRecordCoversWhatAnAgentCanWrite() {
+        const auto restore = qScopeGuard([&] { forgetInMemory(); });
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath(), file = base + "/state/record.json";
+        gitguard::setRecordFile(file);
+        const QString work = base + "/work", nested = work + "/nested", around = base + "/plain", sub = around + "/sub";
+        for (const QString& d : {nested, sub}) QVERIFY(QDir().mkpath(d));
+        Repo::gitIn(nested, {"init", "-q"});
+        QVERIFY(!gitguard::isSandboxed(nested));
+        QVERIFY(gitguard::recordSandbox(work));
+        QVERIFY(gitguard::recordSandbox(sub));
+        gitguard::setRecordFile(file);
+        QVERIFY(gitguard::isSandboxed(nested));
+        QVERIFY(!gitguard::isSandboxed(around));
+        Repo::gitIn(around, {"init", "-q"});
+        QVERIFY(gitguard::isSandboxed(around));
+        QVERIFY(!gitguard::isSandboxed(base + "/state"));
+        // Through a link too.
+        QVERIFY(QFile::link(work, base + "/link"));
+        QVERIFY(gitguard::isSandboxed(base + "/link/nested"));
+
+        QFile f(file);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("not json");
+        f.close();
+        QVERIFY(gitguard::isSandboxed(base + "/state"));
+        // It isn't written over, but this run remembers.
+        QVERIFY(!gitguard::recordSandbox(work));
+        QVERIFY(QFile::remove(file));
+        QVERIFY(gitguard::isSandboxed(nested));
+        QVERIFY(!gitguard::isSandboxed(base + "/state"));
+    }
+
+    // While a sandbox runs around a repository, its agent can put another in
+    // its place, so git isn't started there; once it has ended, filters are off.
+    void lookingRefusesANestedRepoWhileItsSandboxRuns() {
+        const QString bwrap = QStandardPaths::findExecutable("bwrap");
+        if (bwrap.isEmpty() || QProcess::execute(bwrap, {"--ro-bind", "/", "/", "true"}) != 0) QSKIP("bubblewrap doesn't work here");
+        LookTrap t;
+        QTemporaryDir dir;
+        const QString ws = QFileInfo(dir.path()).canonicalFilePath(), nested = ws + "/nested";
+        Repo::gitIn(ws, {"clone", "-q", t.repo.path, nested});
+        QVERIFY(gitguard::recordSandbox(ws));
+        QVERIFY(git::runGit(nested, {"status"}).succeeded());
+        QProcess box;
+        box.start(bwrap, {"--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--bind", ws, ws, "--die-with-parent", "sleep", "60"});
+        QVERIFY(box.waitForStarted());
+        QTRY_VERIFY_WITH_TIMEOUT(!git::runGit(nested, {"status"}).started, 5000);
+        QVERIFY(git::runGit(nested, {"status"}).startError.contains("which an agent can write"));
+        box.kill();
+        QVERIFY(box.waitForFinished());
+        QTRY_VERIFY_WITH_TIMEOUT(git::runGit(nested, {"status"}).succeeded(), 5000);
+    }
+
+    // The panel says so once, naming up to five files.
+    void panelSaysFiltersAreOff() {
+        LookTrap t;
+        for (int i = 0; i < 6; ++i) t.repo.write(QString("b%1.gen").arg(i), "made\n");
+        t.repo.commitAll("more");
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        for (int i = 0; i < 6; ++i) t.age(QString("b%1.gen").arg(i), -50);
+        QVERIFY(gitguard::recordSandbox(t.repo.path));
+        t.ran();
+        m.setDirectory(t.repo.path);
+        QTRY_VERIFY_WITH_TIMEOUT(m.files().size() >= 6, 5000);
+        QVERIFY2(m.filterNote().contains("git's filters are off here, and a file that uses one ("), qPrintable(m.filterNote()));
+        QCOMPARE(m.filterNote().count(".gen"), 5);
+        QVERIFY(!t.ran());
+    }
+
+    // A fetched verify.toml that a filter covers mustn't look edited here,
+    // which would trust it.
+    void provenanceIsUnsureOfAFilteredVerifyToml() {
+        const QString rel = ".cortland/verify.toml";
+        LookTrap t;
+        t.repo.write(".gitattributes", "*.gen filter=gen\n*.toml filter=gen\n");
+        t.repo.write(rel, "commands = [\"true\"]\n");
+        t.age(rel, -100);
+        t.repo.commitAll("checks");
+        t.repo.git({"update-ref", "refs/remotes/origin/main", "HEAD"});
+        t.age(rel, -50);
+        QCOMPARE(verify::provenance(t.repo.path).why, QString("remote commit"));
+        QVERIFY(gitguard::recordSandbox(t.repo.path));
+        t.age(rel, -40);
+        t.ran();
+        const verify::Provenance p = verify::provenance(t.repo.path);
+        QVERIFY(p.fetched);
+        QCOMPARE(p.why, QString("unknown"));
+        QVERIFY(!t.ran());
+        // Another file's filter doesn't matter: an edit here is an edit here.
+        t.repo.write(".gitattributes", "*.gen filter=gen\n");
+        t.repo.write(rel, "commands = [\"false\"]\n");
+        QCOMPARE(verify::provenance(t.repo.path).why, QString("modified"));
+    }
+
+    // Which files with their filter off can't be told apart from unchanged ones.
+    void maybeUnchangedKeepsRealChanges() {
+        LookTrap t;
+        for (const char* f : {"b.gen", "c.gen", "d.gen"}) {
+            t.repo.write(f, "made\n");
+            t.age(f, -100);
+        }
+        t.repo.commitAll("more");
+        const QStringList all{"a.gen", "b.gen", "c.gen", "a.txt"};
+        QCOMPARE(gitguard::maybeUnchanged(t.repo.path, all), QStringList());  // no sandbox: git can tell
+        QVERIFY(gitguard::recordSandbox(t.repo.path));
+        t.repo.write("b.gen", "made longer\n");
+        QVERIFY(QFile::setPermissions(t.repo.file("c.gen"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        t.repo.write("a.txt", "two, longer\n");
+        QCOMPARE(gitguard::maybeUnchanged(t.repo.path, all), QStringList{"a.gen"});
+    }
+
+    // Settings the guard adds are no change to the hooks, for a turn during
+    // which the checkout becomes a sandboxed one; one in a config file is.
+    void riskSeesNoChangeWhenACheckoutBecomesSandboxed() {
+        LookTrap t;
+        const QString root = t.repo.path;
+        t.repo.git({"config", "hook.mine.command", "./tools/clean.sh"});
+        t.repo.git({"config", "hook.mine.event", "post-index-change"});
+        turns::SnapshotService snapshots;
+        const auto snapshot = snapshots.takeSnapshot("44444444-4444-4444-4444-444444444444", root);
+        QVERIFY(snapshot.ok());
+        risk::Baseline before = risk::captureBaseline(root);
+        before.commit = snapshot->commit;
+        QVERIFY(before.hooks.ok);
+        QVERIFY(gitguard::recordSandbox(root));
+        t.repo.write("a.txt", "two, longer\n");
+        t.touch();
+        auto findings = [&] {
+            const auto changes = snapshots.changesSinceSnapshot(snapshot->commit, root);
+            return changes.ok() ? risk::scanTurn(root, *snapshot, before, *changes).findings : QList<risk::Finding>{{}};
+        };
+        QCOMPARE(findings().size(), 0);
+        t.repo.git({"config", "hook.mine.command", "./tools/other.sh"});
+        QCOMPARE(findings().size(), 1);
+        QCOMPARE(findings()[0].rule, QString("git-hook-config"));
+        t.repo.git({"config", "hook.mine.command", "./tools/clean.sh"});
+        QCOMPARE(findings().size(), 0);
+        t.repo.git({"config", "core.hooksPath", "tools"});
+        QVERIFY(!findings().isEmpty());
+    }
+
+    // The base's own checkout, looked at before and after its checks.
+    void baselineLooksWithoutAFilter() {
+        VerifyRig rig;
+        LookTrap t;
+        QTemporaryDir wtParent;
+        const QString dir = QFileInfo(wtParent.path()).canonicalFilePath() + "/base";
+        rig.repo.write(".gitattributes", "*.gen filter=gen\n");
+        rig.repo.write("a.gen", "MADE\n");
+        rig.repo.commitAll("filtered");
+        rig.repo.git({"config", "filter.gen.clean", t.repo.file("tools/clean.sh")});
+        rig.repo.git({"worktree", "add", "-q", "--detach", dir, "HEAD"});
+        rig.setCommands({"true"});
+        auto cleanNow = [&] {
+            QFile f(dir + "/a.gen");
+            (void)f.open(QIODevice::ReadWrite);
+            f.setFileTime(QDateTime::currentDateTime().addSecs(-50), QFileDevice::FileModificationTime);
+            f.close();
+            t.ran();
+            QVariantMap out;
+            bool answered = false;
+            rig.model->runBaseline("p1", dir, 1, [&](const QVariantMap& m) {
+                out = m;
+                answered = true;
+            });
+            (void)QTest::qWaitFor([&] { return answered; }, 15000);
+            return out.value("evidence").toMap().value("clean").toBool();
+        };
+        QVERIFY(cleanNow());
+        QVERIFY(t.ran());
+        QVERIFY(gitguard::recordSandbox(dir));
+        QVERIFY(cleanNow());  // the same bytes with and without it
+        QVERIFY(!t.ran());
     }
 
     void panelModelKeepsTheLastStateOfProgressLines() {

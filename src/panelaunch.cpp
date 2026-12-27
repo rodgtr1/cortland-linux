@@ -3,6 +3,7 @@
 #include "agysandbox.h"
 #include "config.h"
 #include "droppaths.h"
+#include "gitguard.h"
 #include "pathutil.h"
 #include "proofdir.h"
 #include "ptyprocess.h"
@@ -287,6 +288,8 @@ Result prepare(const Spec& spec) {
         struct stat st {};
         out.scopedToSelf = ::stat(QFile::encodeName(program).constData(), &st) == 0 && !(st.st_mode & S_ISUID);
         out.sandboxRoot = Sandbox::mountsWorkspace(opts.workspaceRoot) ? opts.workspaceRoot : QString();
+        // Before anything runs in it.
+        const bool recorded = gitguard::recordSandbox(out.sandboxRoot);
         out.sandboxGitCommonDir = out.sandboxRoot.isEmpty() ? QString() : opts.gitCommonDir;
         out.sandboxGitConfigProtected =
             isGitConfigProtected(out.sandboxRoot, out.sandboxGitCommonDir, out.sandboxArgs);
@@ -296,6 +299,10 @@ Result prepare(const Spec& spec) {
             << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + stateBase + QStringLiteral("/approval-mode-sandbox");
 
         QStringList notices;
+        if (!recorded)
+            notices << QStringLiteral("Cortland couldn't save that a sandboxed agent works in this folder (%1), so once Cortland "
+                                      "restarts, git filters the agent sets up here can run outside the sandbox.")
+                           .arg(gitguard::recordFile());
         if (!hostProblems.isEmpty())
             notices << QStringLiteral("In allow_hosts in config.toml, these allow nothing: %1.")
                            .arg(hostProblems.join(QStringLiteral("; ")));

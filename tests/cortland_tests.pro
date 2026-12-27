@@ -198,7 +198,7 @@ SOURCES += \
     ../src/editor/treesitter.cpp \
     ../src/reviewcomments.cpp \
     ../src/gitdiff.cpp \
-    ../src/gitservice.cpp \
+    ../src/gitservice.cpp ../src/gitguard.cpp \
     ../src/changes.cpp \
     ../src/changesmodel.cpp \
     ../src/mergeconflicts.cpp \

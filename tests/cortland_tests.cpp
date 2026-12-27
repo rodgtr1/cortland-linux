@@ -107,6 +107,7 @@
 #include "terminalcore.h"
 #include "theme.h"
 #include "translator.h"
+#include "gitguard.h"
 #include "gitpanelmodel.h"
 #include "worktrees.h"
 #include "integrations.h"
@@ -8448,6 +8449,105 @@ private slots:
         if (const QString shots = qEnvironmentVariable("CORTLAND_CHANGES_SHOT_DIR"); !shots.isEmpty()) {
             QDir().mkpath(shots);
             QVERIFY(window.grabWindow().save(shots + "/changes-panel-nested-repo-refused.png"));
+        }
+    }
+
+    // Where a sandboxed agent works, the Changes panel says once that git's
+    // filters are off, naming the files that may not have changed.
+    void changesPanelSaysFiltersAreOff() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (t == QtDebugMsg || t == QtInfoMsg || !msg.contains(QLatin1String(".qml:"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString repo = base + "/proj";
+        auto git = [&](const QString& in, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(in);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        QVERIFY(QDir().mkpath(repo + "/images"));
+        auto write = [&](const QString& name, const QByteArray& text) {
+            QFile f(repo + '/' + name);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+            f.close();
+            QVERIFY(f.open(QIODevice::ReadWrite));
+            f.setFileTime(QDateTime::currentDateTime().addSecs(-100), QFileDevice::FileModificationTime);
+        };
+        QVERIFY(git(repo, {"init", "-q", "-b", "main"}));
+        QVERIFY(git(repo, {"config", "filter.art.clean", "tr a-z A-Z"}));
+        write(".gitattributes", "*.art filter=art\n");
+        write("images/logo.art", "drawing\n");
+        write("images/icon.art", "drawing\n");
+        write("notes.txt", "one\n");
+        QVERIFY(git(repo, {"add", "-A"}));
+        QVERIFY(git(repo, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"}));
+        write("images/logo.art", "drawing\n");
+        write("images/icon.art", "drawing\n");
+        write("notes.txt", "one and two\n");
+        QCOMPARE(QProcess::execute("touch", {"-d", "-50 sec", repo + "/images/logo.art", repo + "/images/icon.art"}), 0);
+        QVERIFY(gitguard::recordSandbox(repo));
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQmlPropertyMap config, remote, stub;
+        config.insert("fontFamily", QString());
+        config.insert("sidebarTextScale", 1.0);
+        config.insert("padding", 8);
+        remote.insert("isRemote", false);
+        remote.insert("fsSupported", true);
+        WorktreeModel worktrees;
+        GitPanelModel gitModel;
+        QQuickView window;
+        for (const char* name : {"automation", "approvals", "fileTree", "searchModel", "changesSelection", "prModel",
+                                 "verifyModel", "paletteHelper", "queueEvents"})
+            window.rootContext()->setContextProperty(name, &stub);
+        window.rootContext()->setContextProperty("gitModel", &gitModel);
+        window.rootContext()->setContextProperty("worktreeModel", &worktrees);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("remoteHelper", &remote);
+        const QUrl url("qrc:/ChangesPanelFiltersHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\n"
+                   "Item { id: win; width: 420; height: 360\n"
+                   "  function paneStatesInside(path) { return [] }\n"
+                   "  function showPanel(id) {}\n"
+                   "  ChangesPanel { id: panel; objectName: \"panel\"; anchors.fill: parent; shown: true }\n"
+                   "}",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.setColor(theme.property("base").value<QColor>());
+        window.resize(420, 360);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        gitModel.setPanelVisible(true);
+        gitModel.setDirectory(repo);
+        worktrees.refresh(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(!gitModel.filterNote().isEmpty(), 10000);
+        QCOMPARE(gitModel.filterNote(), QString("A sandboxed agent works in this checkout, so git's filters are off here, and a file that uses "
+                                                "one (images/icon.art, images/logo.art) can show as changed when it isn't."));
+        QCOMPARE(gitModel.files().size(), 3);
+        std::function<int(QQuickItem*)> count = [&](QQuickItem* item) {
+            int n = item->isVisible() && item->property("text").toString() == gitModel.filterNote();
+            for (QQuickItem* child : item->childItems()) n += count(child);
+            return n;
+        };
+        auto notes = [&] { return count(window.contentItem()); };
+        QTRY_COMPARE_WITH_TIMEOUT(notes(), 1, 5000);
+        if (const QString shots = qEnvironmentVariable("CORTLAND_CHANGES_SHOT_DIR"); !shots.isEmpty()) {
+            QDir().mkpath(shots);
+            QTest::qWait(300);
+            QVERIFY(window.grabWindow().save(shots + "/changes-panel-filters-off.png"));
         }
     }
 

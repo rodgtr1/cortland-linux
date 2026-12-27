@@ -124,6 +124,9 @@ struct WorktreeStatus {
     bool ok = false;
     QString error;
     QList<std::pair<QString, QString>> entries;  // "XY" status → path
+    // Not in `entries`: files that use a git filter that's off where a
+    // sandboxed agent works, so that whether they changed can't be told.
+    QStringList unsure;
     QStringList paths() const {
         QStringList out;
         for (const auto& e : entries) out << e.second;

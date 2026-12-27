@@ -42,7 +42,7 @@ HEADERS += \
     ../src/searchcore.h \
     ../src/searchmodel.h \
     ../src/gitbranch.h \
-    ../src/gitservice.h \
+    ../src/gitservice.h ../src/gitguard.h \
     ../src/gitwatch.h \
     ../src/gitpanelmodel.h \
     ../src/gitdiff.h \
@@ -110,7 +110,7 @@ SOURCES += \
     ../src/searchcore.cpp \
     ../src/searchmodel.cpp \
     ../src/gitbranch.cpp \
-    ../src/gitservice.cpp \
+    ../src/gitservice.cpp ../src/gitguard.cpp \
     ../src/gitwatch.cpp \
     ../src/gitpanelmodel.cpp \
     ../src/gitdiff.cpp \

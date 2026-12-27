@@ -1,5 +1,6 @@
 #include "verify.h"
 #include "config.h"
+#include "gitguard.h"
 #include "gitservice.h"
 #include "outputfile.h"
 #include "sandboxnet.h"
@@ -269,6 +270,9 @@ Provenance provenance(const QString& root) {
                                          QStringLiteral("--"), rel});
     if (!diff.started || diff.timedOut) return unsure();
     if (diff.exitCode == 1) {
+        // Through a filter that's off there, one that was fetched looks edited.
+        const auto filtered = gitguard::filteredFiles(root, {rel});
+        if (!filtered || !filtered->isEmpty()) return unsure();
         p.why = QStringLiteral("modified");
         return p;
     }
@@ -2310,15 +2314,17 @@ namespace {
 // index locks are off, and nested repositories are not recursed into: no hook
 // or clean filter in a checkout runs from here.
 bool cleanCheckout(const QString& dir) {
+    const QStringList status{QStringLiteral("status"), QStringLiteral("--porcelain"), QStringLiteral("--untracked-files=normal"),
+                             QStringLiteral("--ignore-submodules=dirty")};
+    const gitguard::Guard guard = gitguard::forCommand(dir, status);
+    if (!guard.refusal.isEmpty()) return false;
     QProcess p;
     p.setWorkingDirectory(dir);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
     p.setProcessEnvironment(env);
-    p.start(QStringLiteral("git"), {QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"), QStringLiteral("status"),
-                                    QStringLiteral("--porcelain"), QStringLiteral("--untracked-files=normal"),
-                                    QStringLiteral("--ignore-submodules=dirty")});
+    p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false")} + guard.args + status);
     if (!p.waitForFinished(60000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return false;
     return p.readAllStandardOutput().trimmed().isEmpty();
 }
@@ -2398,6 +2404,7 @@ void VerifyModel::runBaseline(const QString& paneId, const QString& dirIn, int t
         for (qsizetype i = 0; i < binds.size(); ++i) args.insert(end + i, binds[i]);
         launch.sandboxArgs = args;
         launch.sandboxRoot = dir;
+        gitguard::recordSandbox(dir);
     }
     beginBaseline(paneId, r, commands, dir, launch, through, std::move(done));
 }

@@ -100,12 +100,17 @@ static QString durationText(int ms) {
     return QStringLiteral("%1 ms").arg(ms);
 }
 
-static void startGit(QProcess& p, const QString& dir, const QStringList& args) {
+// False, with why in `refusal`: where a sandboxed agent has worked, git
+// couldn't be kept from running what it supplied (gitguard.h).
+static bool startGit(QProcess& p, const QString& dir, const QStringList& args, QString* refusal) {
     offTheEventLoop("git", args);
     {
         const QMutexLocker lock(&gitRunsMutex);
         ++gitRuns[args.value(0)];
     }
+    const gitguard::Guard guard = gitguard::forCommand(dir, args);
+    *refusal = guard.refusal;
+    if (!refusal->isEmpty()) return false;
     p.setWorkingDirectory(dir);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
@@ -115,7 +120,8 @@ static void startGit(QProcess& p, const QString& dir, const QStringList& args) {
     p.setProcessEnvironment(env);
     // core.fsmonitor names a program git runs: never one a worktree's config
     // (written from inside a sandboxed pane, say) chose.
-    p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false")} + args);
+    p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false")} + guard.args + args);
+    return true;
 }
 
 static QString timedOut(const QStringList& args, int timeoutMs) {
@@ -124,7 +130,7 @@ static QString timedOut(const QStringList& args, int timeoutMs) {
 
 Git git(const QString& dir, const QStringList& args, int timeoutMs) {
     QProcess p;
-    startGit(p, dir, args);
+    if (QString why; !startGit(p, dir, args, &why)) return {false, {}, why};
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
@@ -137,10 +143,10 @@ Git git(const QString& dir, const QStringList& args, int timeoutMs) {
 
 GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs) {
     QProcess p;
-    startGit(p, dir, args);
+    GitHead g;
+    if (!startGit(p, dir, args, &g.err)) return g;
     QElapsedTimer t;
     t.start();
-    GitHead g;
     bool ended = !p.waitForStarted(timeoutMs);
     while (!ended && g.out.size() <= maxBytes && t.elapsed() < timeoutMs) {
         const int left = qBound(1, int(timeoutMs - t.elapsed()), 200);
@@ -237,6 +243,9 @@ Git gh(const QString& dir, const QStringList& args, int timeoutMs, qsizetype kee
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     for (const char* k : {"GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "NO_COLOR"}) env.insert(QLatin1String(k), QStringLiteral("1"));
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+    // `gh pr create` runs a git status of its own.
+    if (args.mid(0, 2) == QStringList{QStringLiteral("pr"), QStringLiteral("create")})
+        if (const QString why = gitguard::guardEnvironment(dir, env); !why.isEmpty()) return {false, {}, why};
     p.setProcessEnvironment(env);
     p.start(program, args);
     QByteArray kept;
@@ -487,6 +496,13 @@ WorktreeStatus worktreeStatus(const QString& worktree, bool renamesAsBoth) {
         if (xy.contains(QLatin1Char('R')) || xy.contains(QLatin1Char('C'))) ++i;  // its old path follows
         s.entries.append({xy, e.mid(3)});
     }
+    // With an agent's filters off, a file that uses one can look modified
+    // when it isn't.
+    QStringList modified;
+    for (const auto& [xy, path] : std::as_const(s.entries))
+        if (xy == QLatin1String(" M")) modified << path;
+    s.unsure = gitguard::maybeUnchanged(worktree, modified);
+    s.entries.removeIf([&](const auto& e) { return e.first == QLatin1String(" M") && s.unsure.contains(e.second); });
     return s;
 }
 
@@ -572,7 +588,7 @@ TreeSnap snapTree(const QString& root, const QString& worktree, const QString& b
                                 .out.trimmed();
         if (sym != QLatin1String("refs/heads/") + branch || wtHead != s.head)
             s.files.insert(QStringLiteral("(HEAD)"), (sym.isEmpty() ? QStringLiteral("detached") : sym) + QLatin1Char(' ') + wtHead);
-        for (const auto& [xy, path] : worktreeStatus(worktree).entries) {
+        auto snap = [&](const QString& xy, const QString& path) {
             QFile f(QDir(worktree).filePath(path));
             QString hash = QStringLiteral("gone");
             if (f.open(QIODevice::ReadOnly)) {
@@ -581,7 +597,17 @@ TreeSnap snapTree(const QString& root, const QString& worktree, const QString& b
                 hash = QString::fromLatin1(h.result().toHex());
             }
             s.files.insert(path, xy + QLatin1Char(' ') + hash);
-        }
+        };
+        // Whether git lists a file that uses a filter that's off there turns
+        // on more than what's in it (a git status the reviewer runs), so each
+        // is always looked at.
+        const QStringList filtered = gitguard::filteredFiles(worktree).value_or(QStringList());
+        for (const auto& [xy, path] : worktreeStatus(worktree).entries)
+            if (xy != QLatin1String(" M") || !filtered.contains(path)) snap(xy, path);
+        for (const QString& path : filtered)
+            if (!s.files.contains(path))
+                snap(QFileInfo(QDir(worktree).filePath(path)).isExecutable() ? QStringLiteral("filtered, executable") : QStringLiteral("filtered"),
+                     path);
     }
     s.tree = s.files.isEmpty()
                  ? QStringLiteral("clean")

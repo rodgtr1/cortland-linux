@@ -670,7 +670,21 @@ QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& all
         cleanArgs[1] != QLatin1String("core.fsmonitor=false")) {
         fullArgs << QStringLiteral("-c") << QStringLiteral("core.fsmonitor=false");
     }
-    fullArgs << QStringLiteral("-C") << resolvedDir << cleanArgs;
+    // A sandboxed agent may have worked there: its filters don't run
+    // (gitguard.h). Decided here, on the host, from its own record.
+    const gitguard::Guard guard = gitguard::forCommand(resolvedDir, cleanArgs);
+    if (!guard.refusal.isEmpty()) {
+        return {
+            {QStringLiteral("id"), qint64(id)},
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("started"), false},
+            {QStringLiteral("refused"), true},
+            {QStringLiteral("timedOut"), false},
+            {QStringLiteral("exitCode"), -1},
+            {QStringLiteral("startError"), guard.refusal},
+        };
+    }
+    fullArgs << QStringLiteral("-C") << resolvedDir << guard.args << cleanArgs;
 
     const QString gitBin = QStandardPaths::findExecutable(QStringLiteral("git"));
     if (gitBin.isEmpty()) {
@@ -736,6 +750,8 @@ QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& all
     }
 
     const int exitCode = (!timedOut && proc.exitStatus() == QProcess::NormalExit) ? proc.exitCode() : -1;
+    QStringList unfiltered;
+    if (exitCode == 0) unfiltered = git::unfilteredIn(resolvedDir, cleanArgs, guard, stdoutBytes);
     return {
         {QStringLiteral("id"), qint64(id)},
         {QStringLiteral("ok"), true},
@@ -744,6 +760,7 @@ QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& all
         {QStringLiteral("exitCode"), exitCode},
         {QStringLiteral("stdoutBase64"), QString::fromLatin1(stdoutBytes.toBase64())},
         {QStringLiteral("stderrBase64"), QString::fromLatin1(stderrBytes.toBase64())},
+        {QStringLiteral("unfiltered"), QJsonArray::fromStringList(unfiltered)},
     };
 }
 

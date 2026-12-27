@@ -193,6 +193,11 @@ private:
     git::Result<QString> gitOut(const QString& root, const QStringList& args, const QMap<QString, QString>& env = {},
                              bool trimmed = true) const;
     git::Result<QString> currentHead(const QString& root) const;
+    // Records in `index` the commit each nested repository it holds is at, as
+    // `add -A` would, but without the git status `add` runs in each, where a
+    // sandboxed agent's own config names what runs. Returns the pathspecs that
+    // keep `add` out of them.
+    git::Result<QStringList> recordNestedCommits(const QString& root, const QMap<QString, QString>& index) const;
     git::Result<QSet<QString>> restoreWorkingTree(const QList<Change>& changes, const QString& commit,
                                                   const QString& root) const;
     git::VoidResult checkRestoreIsUnblocked(const QList<Change>& changes, const QString& root) const;

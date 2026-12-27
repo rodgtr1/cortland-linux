@@ -348,6 +348,31 @@ git::Result<QString> SnapshotService::currentHead(const QString& root) const {
     return git::Result<QString>::success(r.succeeded() ? r.out().trimmed() : QString());
 }
 
+git::Result<QStringList> SnapshotService::recordNestedCommits(const QString& root, const QMap<QString, QString>& index) const {
+    using R = git::Result<QStringList>;
+    const auto entries = gitOut(root, {"ls-files", "-s", "-z"}, index, false);
+    if (!entries.ok()) return R::failure(entries.error);
+    QStringList except;
+    for (const QString& entry : splitNul(*entries)) {
+        // "<mode> <id> <stage>\t<path>"
+        if (!entry.startsWith(QLatin1String("160000 "))) continue;
+        const QString path = entry.section('\t', 1), absolute = root + '/' + path;
+        const QFileInfo there(absolute);
+        if (there.isDir() && !there.isSymLink()) {
+            except << ":(exclude,top,literal)" + path;
+            // An empty first line: it's a repository of its own, not a plain
+            // folder of this one. Without a commit it stays as it was.
+            const git::ProcessResult head = runGit(absolute, {"rev-parse", "--show-cdup", "HEAD"});
+            if (!head.succeeded() || !head.out().startsWith('\n')) continue;
+            const auto set = gitOut(root, {"update-index", "--cacheinfo", "160000," + head.out().trimmed() + ',' + path}, index);
+            if (!set.ok()) return R::failure(set.error);
+        } else if (const auto gone = gitOut(root, {"update-index", "--force-remove", "--", path}, index); !gone.ok()) {
+            return R::failure(gone.error);
+        }
+    }
+    return R::success(except);
+}
+
 git::Result<QString> SnapshotService::writeWorkingTree(const QString& root) const {
     using R = git::Result<QString>;
     // The real index, resolved through git so a linked worktree's own index is found.
@@ -376,7 +401,13 @@ git::Result<QString> SnapshotService::writeWorkingTree(const QString& root) cons
             if (!done.ok()) return done;
         }
     }
-    const auto added = gitOut(root, {"add", "-A"}, temp.env());
+    QStringList addArgs{"add", "-A"};
+    if (gitguard::isSandboxed(root)) {
+        const auto nested = recordNestedCommits(root, temp.env());
+        if (!nested.ok()) return R::failure(nested.error);
+        if (!nested->isEmpty()) addArgs << "--" << "." << *nested;
+    }
+    const auto added = gitOut(root, addArgs, temp.env());
     if (!added.ok()) return added;
     return gitOut(root, {"write-tree"}, temp.env());
 }
@@ -460,10 +491,13 @@ git::Result<QList<Change>> SnapshotService::changesSinceSnapshot(const QString& 
     const git::ProcessResult refresh = runGit(root, {"update-index", "-q", "--refresh"}, temp.env());
     if (!refresh.started || refresh.timedOut) return R::failure(git::failureOf({"update-index"}, refresh));
 
-    const auto nameStatus = gitOut(root, QStringList{"diff"} + kNameStatusFlags + QStringList{"--no-renames", "--name-status"},
+    // Never into a nested repository where a sandboxed agent works: its own
+    // config names what git runs there. A changed commit still shows.
+    const QStringList outside = gitguard::isSandboxed(root) ? QStringList{"--ignore-submodules=dirty"} : QStringList();
+    const auto nameStatus = gitOut(root, QStringList{"diff"} + kNameStatusFlags + outside + QStringList{"--no-renames", "--name-status"},
                                 temp.env(), false);
     if (!nameStatus.ok()) return R::failure(nameStatus.error);
-    const auto patches = gitOut(root, QStringList{"diff"} + kPatchFlags + QStringList{"--no-renames"}, temp.env(), false);
+    const auto patches = gitOut(root, QStringList{"diff"} + kPatchFlags + outside + QStringList{"--no-renames"}, temp.env(), false);
     if (!patches.ok()) return R::failure(patches.error);
     const QHash<QString, QString> byPath = git::splitDiffByFile(*patches);
 
@@ -497,6 +531,14 @@ git::VoidResult SnapshotService::checkRestoreIsUnblocked(const QList<Change>& ch
         e.isDirectory = blocker->isDirectory;
         return git::VoidResult::failure(e);
     }
+    // Nor can a file be put back as it was with its filter off.
+    const auto filtered = gitguard::filteredFiles(root, restored);
+    if (!filtered) return git::VoidResult::failure(git::Error::io(gitguard::forCommand(root, {"checkout-index"}).refusal));
+    if (!filtered->isEmpty())
+        return git::VoidResult::failure(git::Error::io(
+            QStringLiteral("A sandboxed agent works in this checkout, so git's filters are off here, and these files use one: %1. "
+                           "Nothing was changed.")
+                .arg(gitguard::fileList(*filtered))));
     return git::succeeded();
 }
 

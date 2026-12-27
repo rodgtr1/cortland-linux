@@ -344,6 +344,13 @@ void GitPanelModel::requestRefresh() {
         });
 }
 
+QString GitPanelModel::filterNote() const {
+    if (m_state.unfiltered.isEmpty()) return {};
+    return tr("A sandboxed agent works in this checkout, so git's filters are off here, and a file that uses one (%1) can show as "
+              "changed when it isn't.")
+        .arg(m_state.unfiltered.mid(0, 5).join(QStringLiteral(", ")));
+}
+
 void GitPanelModel::applyState(const git::Result<git::RepositoryState>& result) {
     if (result.ok()) {
         m_state = *result;

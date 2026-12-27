@@ -51,6 +51,9 @@ class GitPanelModel : public QObject {
     Q_PROPERTY(QString operation READ operation NOTIFY operationChanged)
     // A failed refresh, as a sentence; the last good file list stays shown.
     Q_PROPERTY(QString error READ error NOTIFY changed)
+    // Why some files may show as changed when they aren't: the filters they
+    // use are off where a sandboxed agent works. Empty when there are none.
+    Q_PROPERTY(QString filterNote READ filterNote NOTIFY changed)
     Q_PROPERTY(QString gitMissingMessage READ gitMissingMessage NOTIFY changed)
     // Why the repository the focused pane is in isn't shown (one nested in a
     // sandboxed pane's workspace), as a sentence; empty otherwise.
@@ -73,6 +76,7 @@ public:
     bool loading() const { return m_loading; }
     QString operation() const { return m_operations.value(m_root); }
     QString error() const { return m_error; }
+    QString filterNote() const;
     QString gitMissingMessage() const;
     QString refusal() const { return m_refusal; }
 

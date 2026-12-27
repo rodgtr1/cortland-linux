@@ -32,7 +32,7 @@ HEADERS += \
     ../../src/daemonprotocol.h \
     ../../src/droppaths.h \
     ../../src/gitbranch.h \
-    ../../src/gitservice.h \
+    ../../src/gitservice.h ../../src/gitguard.h \
     ../../src/gitwatch.h \
     ../../src/ipcserver.h \
     ../../src/panelaunch.h \
@@ -102,7 +102,7 @@ SOURCES += \
     ../../src/config.cpp \
     ../../src/droppaths.cpp \
     ../../src/gitbranch.cpp \
-    ../../src/gitservice.cpp \
+    ../../src/gitservice.cpp ../../src/gitguard.cpp \
     ../../src/gitwatch.cpp \
     ../../src/glibccompat.cpp \
     ../../src/ipcserver.cpp \

@@ -219,6 +219,20 @@ and building from source.
   that is part of the workspace, and for npm's (in a Node install's
   `etc/npmrc`): one replaced or first saved while a sandbox runs can be read in
   it until it restarts.
+
+  Git can run programs named in a checkout's files: a filter in
+  `.gitattributes`, or a hook defined in git config. An agent could write
+  those, and Cortland's own git runs outside the sandbox. So where a sandboxed
+  agent works or has worked, when Cortland only looks (the Changes panel,
+  snapshots of turns, the queue), it runs no filter but Git LFS's, git-crypt's
+  and `cat`, and no such hook unless it's a program outside the checkout. A
+  file that uses another filter can then show as changed when it isn't, which
+  the Changes panel says, and a turn that changed one can't be rewound. If git
+  would read config from a file an agent can write, Cortland doesn't run it,
+  and says why. Cortland keeps the list of those checkouts in
+  `~/.local/state/cortland/sandboxed-checkouts.json`, which sandboxes can't
+  write. Sandboxes from before Cortland kept it aren't in it, unless they were
+  still running when Cortland was updated.
 - **The rest of an editor's sidebar.** Files (with git status), Search
   (ripgrep), quick open (`Ctrl+Shift+O`), and a command palette
   (`Ctrl+Shift+P`) that also runs your tagged skills.

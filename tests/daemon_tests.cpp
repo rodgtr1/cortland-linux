@@ -58,10 +58,12 @@
 #include "multiwindow.h"
 #include "filetreemodel.h"
 #include "gitbranch.h"
+#include "gitguard.h"
 #include "gitpanelmodel.h"
 #include "gitwatch.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
+#include "pathutil.h"
 #include "ptyprocess.h"
 #include "remotemux.h"
 #include "shellintegration.h"
@@ -3131,6 +3133,8 @@ private slots:
         QCOMPARE(DaemonPty::probeDaemon(sock).buildId, QStringLiteral("sb-new"));
         newDaemon = daemonPidAt(sock);
         QVERIFY(newDaemon > 0);
+        // Its workspace is known as one, even if the old daemon didn't record it.
+        QVERIFY(gitguard::isSandboxed(ws));
 
         // --die-with-parent would act right away; give it time to, then check
         // that every process in the sandbox still runs.
@@ -20856,6 +20860,194 @@ private slots:
         QVERIFY(!trap.ran());
     }
 
+    // ---- Nor when Cortland only looks (gitguard.h) ----
+
+private:
+    // Lines for a worker: a file that uses a filter is committed (stored in
+    // capitals) and left unchanged, but as git has to read it again.
+    static QByteArray filteredWorker(const QByteArray& then) {
+        return ReviewRig::inWorktree() +
+               "mkdir -p tools\nprintf '#!/bin/sh\\ntouch %s/look-ran\\ntr a-z A-Z\\n' \"$d\" > tools/clean.sh\nchmod +x tools/clean.sh\n"
+               "echo '*.gen filter=look' > .gitattributes\necho made > a.gen\ntouch -d '-100 sec' a.gen\n"
+               "git add -A && git -c user.name=t -c user.email=t@t commit -qm filtered\n"
+               "touch -d '-50 sec' a.gen\nrm -f \"$d/look-ran\"\n" + then;
+    }
+    static bool lookRan(ReviewRig& r) { return QFile::remove(r.q.rig.dir.filePath(QStringLiteral("look-ran"))); }
+    static bool plainStatusRunsIt(ReviewRig& r, const QString& worktree) {
+        lookRan(r);
+        r.q.rig.git({"--no-optional-locks", "-C", worktree, "status", "--porcelain"});
+        return lookRan(r);
+    }
+
+private slots:
+    // The look for uncommitted changes runs no filter in a worktree a
+    // sandboxed agent works in. A file that only may have changed isn't sent
+    // back, and the item says so; one that has is.
+    void queueLookRunsNoPlantedFilter_data() {
+        QTest::addColumn<bool>("sandboxed");
+        QTest::addColumn<bool>("changed");
+        QTest::newRow("sandboxed") << true << false;
+        QTest::newRow("sandboxed, really changed") << true << true;
+        QTest::newRow("no sandbox") << false << false;
+    }
+    void queueLookRunsNoPlantedFilter() {
+        QFETCH(bool, sandboxed);
+        QFETCH(bool, changed);
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("repo/.git/info/exclude"), ".cortland/\n");
+        r.q.rig.git({"config", "filter.look.clean", "./tools/clean.sh"});
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      filteredWorker(QByteArray(changed ? "echo longer >> a.gen\n" : "") +
+                                     "touch \"$d/ready\"\nwhile [ ! -e \"$d/go\" ]; do sleep 0.1; done\n"
+                                     "\"$CTL\" report 'done' >/dev/null 2>&1\nsleep 60\n"));
+        const QString id = QStringLiteral("qlook");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("ready"))), 30000);
+        const QString worktree = r.item(id)->worktree;
+        if (sandboxed) QVERIFY(gitguard::recordSandbox(worktree));
+        // Git needs no filter to see that one with another size changed.
+        QCOMPARE(plainStatusRunsIt(r, worktree), !changed);
+        r.q.rig.write(QStringLiteral("go"), "");
+        if (changed) {
+            QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->commitRounds, 1, 30000);
+            QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("You left uncommitted changes: a.gen.")), 5000);
+        } else {
+            QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Review, 30000);
+            QCOMPARE(r.item(id)->commitRounds, 0);
+            QVERIFY(r.item(id)->uncommitted.isEmpty());
+            QCOMPARE(r.item(id)->commitNote,
+                     sandboxed ? QStringLiteral("can't tell whether these have uncommitted changes, as git's filters are off where a "
+                                                "sandboxed agent works: a.gen")
+                               : QString());
+        }
+        QCOMPARE(lookRan(r), !sandboxed);
+    }
+
+    // What a review must leave as it was: a file with its filter off is the
+    // same whether git lists it or not, and an edit to it still shows.
+    void queueReviewStateIgnoresARefreshedIndex() {
+        HeadlessChecksRig rig;
+        FilterTrap::script(rig.repo + "/tools/clean.sh", "tr a-z A-Z\n");
+        rig.write("repo/.gitattributes", "*.gen filter=look\n");
+        rig.write("repo/a.gen", "made\n");
+        rig.git({"config", "filter.look.clean", "./tools/clean.sh"});
+        rig.git({"add", "-A"});
+        rig.git({"commit", "-qm", "filtered"});
+        QVERIFY(gitguard::recordSandbox(rig.repo));
+        QCOMPARE(QProcess::execute("touch", {"-d", "-50 sec", rig.repo + "/a.gen"}), 0);
+        auto snap = [&] { return std::async(std::launch::async, [&] { return cortlandd::daemonqueue::snapTree(rig.repo, rig.repo, "main"); }).get(); };
+        const auto before = snap();
+        rig.git({"status"});  // refreshes the index
+        QCOMPARE(snap().tree, before.tree);
+        rig.write("repo/a.gen", "Made\n");
+        QVERIFY(snap().tree != before.tree);
+    }
+
+    // A pane's sandbox is recorded as it's made, and known after its pane has
+    // closed and in another process.
+    void sandboxedPaneIsRecorded() {
+        REQUIRE_BWRAP();
+        HeadlessChecksRig rig;
+        QVERIFY(!gitguard::isSandboxed(rig.repo));
+        panelaunch::Request req;
+        req.startDirectory = rig.repo;
+        req.sandboxed = false;
+        QVERIFY(panelaunch::prepare(panelaunch::buildSpec(panelaunch::configFields(nullptr), req)).ok);
+        QVERIFY(!gitguard::isSandboxed(rig.repo));
+        req.sandboxed = true;
+        const auto launch = panelaunch::prepare(panelaunch::buildSpec(panelaunch::configFields(nullptr), req));
+        QVERIFY2(launch.ok, qPrintable(launch.error));
+        gitguard::setRecordFile({});  // nothing in memory: the file alone
+        QVERIFY(gitguard::isSandboxed(rig.repo));
+        // Its own sandbox can't write the record.
+        QCOMPARE(QFileInfo(gitguard::recordFile()).permissions() & (QFile::WriteOther | QFile::ReadOther | QFile::WriteGroup), QFile::Permissions());
+        QVERIFY(!pathutil::isWithin(gitguard::recordFile(), launch.sandboxRoot));
+    }
+
+    // gh runs a git status of its own before it opens a PR.
+    void prCreateRunsNoPlantedFilter() {
+        const QByteArray oldPath = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        HeadlessChecksRig rig;
+        const QString marker = rig.dir.filePath("gh-ran");
+        FilterTrap::script(rig.repo + "/tools/clean.sh", "touch '" + marker.toUtf8() + "'\ntr a-z A-Z\n");
+        FilterTrap::script(rig.dir.filePath("bin/gh"), "git --no-optional-locks status --porcelain\n");
+        qputenv("PATH", rig.dir.filePath("bin").toUtf8() + ":" + oldPath);
+        rig.write("repo/.gitattributes", "*.gen filter=look\n");
+        rig.write("repo/a.gen", "made\n");
+        rig.git({"config", "filter.look.clean", "./tools/clean.sh"});
+        rig.git({"add", "-A"});
+        rig.git({"commit", "-qm", "filtered"});
+        QCOMPARE(QProcess::execute("touch", {"-d", "-50 sec", rig.repo + "/a.gen"}), 0);
+        auto create = [&] {
+            QFile::remove(marker);
+            return std::async(std::launch::async, [&] { return cortlandd::daemonqueue::gh(rig.repo, {"pr", "create"}); }).get().ok;
+        };
+        QVERIFY(create());
+        QVERIFY(QFileInfo::exists(marker));
+        QVERIFY(gitguard::recordSandbox(rig.repo));
+        QVERIFY(create());
+        QVERIFY(!QFileInfo::exists(marker));
+
+        // Nor one of a nested repository, whatever .gitmodules says.
+        const QString nested = rig.repo + "/nested";
+        QVERIFY(QDir().mkpath(nested));
+        rig.write("repo/nested/.gitattributes", "* filter=look\n");
+        rig.write("repo/nested/f.txt", "one\n");
+        rig.git({"-C", nested, "init", "-q"});
+        rig.git({"-C", nested, "add", "-A"});
+        rig.git({"-C", nested, "commit", "-qm", "nested"});
+        rig.write("repo/.gitmodules", "[submodule \"n\"]\n\tpath = nested\n\turl = ./nested\n\tignore = none\n");
+        rig.git({"-c", "filter.look.clean=cat", "add", "-A"});
+        rig.git({"-c", "filter.look.clean=cat", "commit", "-qm", "with a nested repository"});
+        rig.git({"-C", nested, "config", "filter.look.clean", rig.repo + "/tools/clean.sh"});
+        QCOMPARE(QProcess::execute("touch", {"-d", "-50 sec", nested + "/f.txt"}), 0);
+        rig.git({"--no-optional-locks", "status"});
+        QVERIFY(QFileInfo::exists(marker));
+        QVERIFY(create());
+        QVERIFY(!QFileInfo::exists(marker));
+    }
+
+    // While a real pane's sandbox runs, git still looks in its checkout and in
+    // the others of its repository, whose config it can't write.
+    void lookingWorksWhileThePanesSandboxRuns_data() {
+        QTest::addColumn<bool>("linked");
+        QTest::newRow("main checkout") << false;
+        QTest::newRow("linked worktree") << true;
+    }
+    void lookingWorksWhileThePanesSandboxRuns() {
+        REQUIRE_BWRAP();
+        QFETCH(bool, linked);
+        HeadlessChecksRig rig;
+        const QString wt = rig.dir.filePath("wt");
+        rig.git({"worktree", "add", "-q", "-b", "side", wt});
+        panelaunch::Request req;
+        req.startDirectory = linked ? wt : rig.repo;
+        req.sandboxed = true;
+        const auto launch = panelaunch::prepare(panelaunch::buildSpec(panelaunch::configFields(nullptr), req));
+        QVERIFY2(launch.ok, qPrintable(launch.error));
+        QCOMPARE(launch.sandboxRoot, req.startDirectory);
+        QStringList args = launch.sandboxArgs;
+        args = args.mid(0, args.indexOf("--") + 1) + QStringList{"sh", "-c", "echo up; sleep 60"};
+        QProcess box;
+        const auto stop = qScopeGuard([&] {
+            box.kill();
+            box.waitForFinished();
+        });
+        box.start(Sandbox::bwrapPath(), args);
+        QVERIFY(box.waitForStarted());
+        QTRY_VERIFY2_WITH_TIMEOUT(box.canReadLine(), "the sandbox didn't start", 10000);
+        for (const QString& dir : {rig.repo, wt}) {
+            QVERIFY(gitguard::recordSandbox(dir));
+            const git::ProcessResult r = git::runGit(dir, {"status", "--porcelain"});
+            QVERIFY2(r.succeeded(), qPrintable(r.err() + r.startError));
+        }
+    }
+
     // The base's worktree, for a comparison with what failed.
     void queueBaseWorktreeRunsNoPlantedFilter() {
         ReviewRig r;
@@ -27781,6 +27973,40 @@ private slots:
             backend.runGit(repo, {QStringLiteral("-c"), QStringLiteral("core.editor=id"), QStringLiteral("status")});
         QVERIFY(!gitBadFlag.started);
         QVERIFY(gitBadFlag.startError.contains(QStringLiteral("Disallowed git option")));
+
+        // A sandboxed agent works there: the host, by its own record, runs no
+        // filter it supplies, and says which files that's about.
+        const QString ran = dir.filePath(QStringLiteral("remote-ran"));
+        writeText(repo + QStringLiteral("/clean.sh"), "#!/bin/sh\ntouch '" + ran.toUtf8() + "'\ntr a-z A-Z\n");
+        QFile::setPermissions(repo + QStringLiteral("/clean.sh"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        writeText(repo + QStringLiteral("/.gitattributes"), "*.gen filter=look\n");
+        writeText(repo + QStringLiteral("/a.gen"), "made\n");
+        for (const QStringList& args : {QStringList{"config", "filter.look.clean", "./clean.sh"}, QStringList{"add", "-A"},
+                                        QStringList{"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "filtered"}})
+            QCOMPARE(QProcess::execute("git", QStringList{"-C", repo} + args), 0);
+        const QStringList look{"status", "--porcelain"};
+        auto remoteLook = [&] {
+            (void)QProcess::execute("touch", {"-d", "-50 sec", repo + "/a.gen"});
+            QFile::remove(ran);
+            git::RunOptions o;
+            o.optionalLocks = false;
+            return backend.runGit(repo, look, o);
+        };
+        QCOMPARE(remoteLook().unfiltered, QStringList());
+        QVERIFY(QFile::exists(ran));
+        QVERIFY(gitguard::recordSandbox(repo));
+        const git::ProcessResult guarded = remoteLook();
+        QVERIFY2(guarded.succeeded(), qPrintable(guarded.err() + guarded.startError));
+        QCOMPARE(guarded.unfiltered, QStringList{"a.gen"});
+        QVERIFY(guarded.out().contains(" M a.gen"));
+        QVERIFY(!QFile::exists(ran));
+        QVERIFY(!backend.runGit(repo, {"-c", "filter.look.clean=id", "status"}).started);
+        QCOMPARE(QProcess::execute("git", {"-C", repo, "config", "include.path", "../not-there"}), 0);
+        const git::ProcessResult refusedLook = remoteLook();
+        QVERIFY(!refusedLook.started);
+        QVERIFY(!refusedLook.gitMissing);
+        QVERIFY2(refusedLook.startError.contains("which an agent can write"), qPrintable(refusedLook.startError));
+        QCOMPARE(QProcess::execute("git", {"-C", repo, "config", "--unset", "include.path"}), 0);
 
         // 7. Remote FsWatch pushes FsEvent on file creation.
         QStringList watchedEvents;

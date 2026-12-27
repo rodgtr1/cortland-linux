@@ -1566,6 +1566,13 @@ All additions are **additive on protocol v2** (`kProtocolVersion` stays `2`):
   read-only query Pull makes (`git::pullConfigArgs`). The internal `-c core.fsmonitor=false` form is
   permitted; arbitrary `-c`, `--exec-path`, `--git-dir`, `--work-tree`,
   `--upload-pack`, and unknown subcommands are rejected with an error.
+  Where a sandboxed agent works or has worked (`src/gitguard.h`, by this
+  host's own record, `sandboxed-checkouts.json` in its state folder),
+  `cortlandd` itself adds the `-c` settings that turn off filters and config
+  hooks an agent could supply, for a command that only looks. The reply's
+  `unfiltered` then lists the files a `status --porcelain` shows as modified
+  that use one. When git would read config an agent can write, it isn't run:
+  `started: false`, `refused: true`, and why in `startError`.
 - **Notifications (`FsWatch` / `FsEvent`):** Replaces local
   `QFileSystemWatcher` and `gitwatch::RepositoryWatcher` in remote windows.
   `cortlandd` watches requested directories/files (and repositories via

@@ -6,6 +6,7 @@
 #include "agentstate.h"
 #include "approvals.h"
 #include "config.h"
+#include "gitguard.h"
 #include "panelaunch.h"
 #include "panenames.h"
 #include "proofdir.h"
@@ -977,6 +978,8 @@ bool DaemonServer::takeoverAndListen() {
         }
         m_sessions.insert(session->id, session);
         connectSessionAgent(session);
+        // The cortlandd before may have been one that didn't record it.
+        if (session->isSandboxed()) gitguard::recordSandbox(session->sandboxRoot());
     }
 
     applyHandoffState(stagedHandoffState);

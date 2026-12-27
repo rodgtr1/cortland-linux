@@ -1,4 +1,5 @@
 #include "worktrees.h"
+#include "gitguard.h"
 #ifndef CORTLANDD_DAEMON
 #include "workspacebackend.h"
 #endif
@@ -20,12 +21,14 @@
 #include <QTemporaryDir>
 #include <QtConcurrent/QtConcurrentRun>
 
-#include <filesystem>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace worktree {
+
+using namespace gitguard;
+
 namespace {
 
 struct Git {
@@ -51,6 +54,8 @@ Git git(const QString& directory, const QStringList& args, int timeoutMs = 30 * 
         return {r.exitCode == 0, r.out(), r.err(), r.exitCode, r.stdoutBytes};
     }
 #endif
+    const Guard guard = forCommand(directory, args);
+    if (!guard.refusal.isEmpty()) return {false, {}, guard.refusal, -1, {}};
     QProcess p;
     p.setWorkingDirectory(directory);
     // Plain, untranslated output, never a prompt that would hang us, and no
@@ -65,7 +70,7 @@ Git git(const QString& directory, const QStringList& args, int timeoutMs = 30 * 
     // config (written from inside a sandboxed pane, say) chose. For the same
     // reason each status here passes --ignore-submodules=dirty: a nested
     // repository's clean filter or fsmonitor never runs from it.
-    p.start("git", QStringList{"-c", "color.ui=never", "-c", "core.fsmonitor=false"} + args);
+    p.start("git", QStringList{"-c", "color.ui=never", "-c", "core.fsmonitor=false"} + guard.args + args);
     if (!input.isEmpty()) p.write(input);
     p.closeWriteChannel();
     if (!p.waitForFinished(timeoutMs)) {
@@ -252,39 +257,6 @@ Result<QList<Info>> list(const QString& directory) {
 
 namespace {
 
-// `path` with its links resolved, those of the nearest existing folder when
-// it isn't there yet.
-QString resolved(const QString& path) {
-    const QString clean = QDir::cleanPath(path);
-    const QString canon = QFileInfo(clean).canonicalFilePath();
-    if (!canon.isEmpty()) return canon;
-    QString cur = clean;
-    QStringList tail;
-    while (true) {
-        const QString parent = QFileInfo(cur).path();
-        if (parent == cur) return clean;
-        tail.prepend(QFileInfo(cur).fileName());
-        cur = parent;
-        const QString c = QFileInfo(cur).canonicalFilePath();
-        if (!c.isEmpty()) return QDir::cleanPath(c + QLatin1Char('/') + tail.join(QLatin1Char('/')));
-    }
-}
-
-bool within(const QString& p, const QString& dir) {
-    if (dir.isEmpty()) return false;
-    return p == dir || p.startsWith(dir.endsWith(QLatin1Char('/')) ? dir : dir + QLatin1Char('/'));
-}
-
-QString worktreesFolder(const QString& root) {
-    return resolved(QFileInfo(pathForBranch(QStringLiteral("x"), root)).absolutePath());
-}
-
-QString commonDirOf(const QString& root) {
-    const Git g = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--path-format=absolute"), QStringLiteral("--git-common-dir")},
-                      10000);
-    return g.ok ? g.out.trimmed() : QString();
-}
-
 // Whether git, run in `dir` with `gitArgs`, takes hooks only from the
 // repository's own hooks folder or an absolute one outside the checkout and
 // its worktrees. `every`: whichever of the values set would count.
@@ -311,103 +283,6 @@ bool hooksPathIsSafe(const QString& dir, const QStringList& gitArgs, const QStri
 }
 
 const QStringList kNoHooksPath{QStringLiteral("-c"), QStringLiteral("core.hooksPath=/dev/null")};
-
-// Where an agent can write, as far as git's config and programs go.
-struct AgentPlaces {
-    QStringList dirs;  // links resolved
-    QString common;    // the git directory, among them: its config is protected
-    AgentPlaces(const QString& root, const QString& worktree) {
-        common = resolved(commonDirOf(root));
-        dirs << common << resolved(worktree);
-        for (const QString& checkout : {resolved(root), mainCheckout(root)})
-            if (!checkout.isEmpty()) dirs << checkout << worktreesFolder(checkout);
-    }
-    bool inside(const QString& p) const {
-        return std::any_of(dirs.cbegin(), dirs.cend(), [&](const QString& d) { return within(p, d); });
-    }
-    // The config files sandboxes mount read-only (addGitDir in sandbox.cpp).
-    bool isProtectedConfig(const QString& p) const {
-        if (p == common + QStringLiteral("/config") || p == common + QStringLiteral("/config.worktree")) return true;
-        const QString each = common + QStringLiteral("/worktrees/");
-        return p.startsWith(each) && p.mid(each.size()).section(QLatin1Char('/'), 1) == QLatin1String("config.worktree");
-    }
-    // Whether an agent could choose what's at `path`, there now or not: it's
-    // in one of these folders, or reached through something in them.
-    bool holds(const QString& path) const {
-        QStringList todo = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-        QString at;  // links resolved; empty for /
-        int links = 0;
-        while (!todo.isEmpty()) {
-            const QString part = todo.takeFirst();
-            if (part == QLatin1String(".")) continue;
-            if (part == QLatin1String("..")) {
-                // Out of a folder that could become a link to anywhere.
-                if (inside(at) && !dirs.contains(at) && !within(at, common)) return true;
-                at = at.section(QLatin1Char('/'), 0, -2);
-                continue;
-            }
-            const QString next = at + QLatin1Char('/') + part;
-            if (!QFileInfo(next).isSymLink()) {
-                at = next;
-                continue;
-            }
-            if (inside(next) || ++links > 40) return true;
-            std::error_code error;
-            const QString to = QFile::decodeName(
-                std::filesystem::read_symlink(QFile::encodeName(next).toStdString(), error).string().c_str());
-            if (error || to.isEmpty()) return true;
-            if (to.startsWith(QLatin1Char('/'))) at.clear();
-            todo = to.split(QLatin1Char('/'), Qt::SkipEmptyParts) + todo;
-        }
-        return inside(at) && !isProtectedConfig(at);
-    }
-};
-
-struct ConfigEntry {
-    QString file;     // absolute; empty when it's from no file (the environment)
-    QString section;  // lower case, as is `name`
-    QString sub;
-    QString name;
-    QString value;
-};
-
-// Git's config as a command run in `dir` with `gitArgs` reads it.
-struct ConfigView {
-    QString dir;
-    QStringList gitArgs;
-    QList<ConfigEntry> entries;
-    QString error;
-    bool has(const QString& section, const QString& subPrefix = {}) const {
-        return std::any_of(entries.cbegin(), entries.cend(),
-                           [&](const ConfigEntry& e) { return e.section == section && e.sub.startsWith(subPrefix); });
-    }
-};
-
-ConfigView readConfig(const QString& dir, const QStringList& gitArgs = {}) {
-    ConfigView v{dir, gitArgs, {}, {}};
-    const Git g = git(dir, gitArgs + QStringList{"config", "--list", "--show-origin", "-z"}, 30000);
-    QStringList parts = g.out.split(QChar(0));
-    parts.removeLast();
-    if (!g.ok || parts.size() % 2) {
-        v.error = QStringLiteral("couldn't read git's config: ") + trimmedOr(g.err, QStringLiteral("git config failed"));
-        return v;
-    }
-    for (qsizetype i = 0; i < parts.size(); i += 2) {
-        ConfigEntry e;
-        if (parts[i].startsWith(QLatin1String("file:"))) {
-            e.file = parts[i].mid(5);
-            if (!e.file.startsWith(QLatin1Char('/'))) e.file = dir + QLatin1Char('/') + e.file;
-        }
-        const QString key = parts[i + 1].section(QLatin1Char('\n'), 0, 0);
-        e.value = parts[i + 1].mid(key.size() + 1);
-        const qsizetype first = key.indexOf(QLatin1Char('.')), last = key.lastIndexOf(QLatin1Char('.'));
-        e.section = key.left(first).toLower();
-        e.name = key.mid(last + 1).toLower();
-        if (last > first) e.sub = key.mid(first + 1, last - first - 1);
-        v.entries << e;
-    }
-    return v;
-}
 
 // The git directory `worktree add` would make, with only what git needs to
 // read config there as it will once the worktree is added. It has no `gitdir`
@@ -462,87 +337,6 @@ private:
     QString m_dir, m_madeFolder;
     QStringList m_args;
 };
-
-// The file an include names, or empty when git can't say.
-QString includedFile(const ConfigView& v, const ConfigEntry& e) {
-    if (e.value.startsWith(QLatin1Char('~')) || e.value.startsWith(QLatin1String("%(prefix)/"))) {
-        const Git g = git(v.dir, {"-c", "cortland.path=" + e.value, "config", "-z", "--path", "--get", "cortland.path"}, 10000);
-        return g.ok ? g.out.section(QChar(0), 0, 0) : QString();
-    }
-    if (e.value.startsWith(QLatin1Char('/'))) return e.value;
-    return e.file.isEmpty() || e.value.isEmpty() ? QString() : QFileInfo(e.file).path() + QLatin1Char('/') + e.value;
-}
-
-// Whether includeIf's `condition` is met there, asked of git; true when it
-// can't be (one relative to its own file, or that `-c` can't carry).
-bool conditionMet(const ConfigView& v, const QString& condition) {
-    if (condition.contains(QLatin1Char('=')) || condition.section(QLatin1Char(':'), 1).startsWith(QLatin1String("./"))) return true;
-    QTemporaryDir dir;
-    QFile f(dir.filePath(QStringLiteral("met")));
-    if (!dir.isValid() || !f.open(QIODevice::WriteOnly) || f.write("[cortland]\n\tmet = yes\n") < 0) return true;
-    f.close();
-    const Git g = git(v.dir, v.gitArgs + QStringList{"-c", "includeIf." + condition + ".path=" + f.fileName(), "config", "--get",
-                                                     "cortland.met"},
-                      10000);
-    return g.code != 1;
-}
-
-// A config file git reads there, or would if it existed, that an agent can
-// write; empty when there's none.
-QString agentConfigFile(const ConfigView& v, const AgentPlaces& agent) {
-    // The person's and the system's, which may have nothing in them yet.
-    const QString home = QDir::homePath(), xdg = qEnvironmentVariable("XDG_CONFIG_HOME");
-    QStringList files{qEnvironmentVariable("GIT_CONFIG_GLOBAL"), qEnvironmentVariable("GIT_CONFIG_SYSTEM"),
-                      QStringLiteral("/etc/gitconfig")};
-    if (files.first().isEmpty())
-        files << home + QStringLiteral("/.gitconfig")
-              << (xdg.isEmpty() ? home + QStringLiteral("/.config") : xdg) + QStringLiteral("/git/config");
-    for (const ConfigEntry& e : v.entries)
-        if (!files.contains(e.file)) files << e.file;
-    for (const QString& f : std::as_const(files))
-        if (!f.isEmpty() && agent.holds(f.startsWith(QLatin1Char('/')) ? f : v.dir + QLatin1Char('/') + f)) return QDir::cleanPath(f);
-    for (const ConfigEntry& e : v.entries) {
-        const bool conditional = e.section == QLatin1String("includeif");
-        if ((!conditional && e.section != QLatin1String("include")) || e.name != QLatin1String("path")) continue;
-        const QString file = includedFile(v, e);
-        if (!file.isEmpty() && !agent.holds(file)) continue;
-        if (!conditional || conditionMet(v, e.sub)) return file.isEmpty() ? e.value : QDir::cleanPath(file);
-    }
-    return {};
-}
-
-// Whether the shell git runs commands with finds `name` where no agent could
-// have put it: nothing on PATH up to there is relative or an agent's.
-bool foundOutside(const QString& name, const AgentPlaces& agent) {
-    for (const QString& dir : qEnvironmentVariable("PATH").split(QLatin1Char(':'))) {
-        const QString program = dir + QLatin1Char('/') + name;
-        if (!dir.startsWith(QLatin1Char('/')) || agent.holds(program)) return false;
-        if (const QFileInfo f(program); f.isFile() && f.isExecutable()) return true;
-    }
-    return true;  // nowhere: git fails to run it
-}
-
-// Whether a filter's command is one Git LFS or git-crypt installs, or `cat`.
-// No other command is judged: `python -m tool` loads code from the checkout
-// without looking like it.
-bool isKnownFilterCommand(const QString& name, const QString& command, const AgentPlaces& agent) {
-    if (command == QLatin1String("cat")) return name != QLatin1String("process") && foundOutside(command, agent);
-    static const QRegularExpression split(QStringLiteral(R"re(^(?:"([^"$`\\!]+)"|'([^'!]+)'|([\w@%+:,./-]+)) (.+)$)re"));
-    const QRegularExpressionMatch m = split.match(command);
-    if (!m.hasMatch()) return false;
-    const QString program = m.captured(1) + m.captured(2) + m.captured(3), rest = m.captured(4);
-    const QString tool = program.section(QLatin1Char('/'), -1);
-    static const QHash<QString, QStringList> lfs{
-        {"clean", {"clean -- %f"}},
-        {"smudge", {"smudge -- %f", "smudge --skip -- %f"}},
-        {"process", {"filter-process", "filter-process --skip"}}};
-    static const QHash<QString, QStringList> crypt{{"clean", {"clean"}}, {"smudge", {"smudge"}}};
-    const bool known = (tool == QLatin1String("git-lfs") && lfs.value(name).contains(rest)) ||
-                       (tool == QLatin1String("git-crypt") && crypt.value(name).contains(rest));
-    if (!known) return false;
-    if (program == tool) return foundOutside(tool, agent);
-    return program.startsWith(QLatin1Char('/')) && !agent.holds(program);
-}
 
 // The files `ls-tree -r -z` or `diff-tree --raw -z` lists, one NUL after each;
 // not links or submodules, which no filter is run for.
@@ -660,55 +454,21 @@ Result<QStringList> checkoutArgs(const Checkout& c, bool* pruned) {
     }
     const AgentPlaces agent(c.root, c.worktree);
     if (agent.common.isEmpty()) return R::fail(QStringLiteral("couldn't find the repository's git directory"));
-    QStringList off, hooks;
+    Unsafe unsafe;
     bool safeHooksPath = !c.noHooks;
     for (const ConfigView& v : std::as_const(views)) {
-        if (const QString file = agentConfigFile(v, agent); !file.isEmpty())
-            return R::fail(QStringLiteral("git would read config from %1, which an agent can write, so Cortland doesn't run it. "
-                                          "Run it in a terminal.")
-                               .arg(file));
+        if (const QString why = configRefusal(v, agent); !why.isEmpty()) return R::fail(why);
         // A rebase leaves its branch and comes back to it, so what's set only
         // for the branch doesn't hide what it overrides.
         const bool every = c.existing && v.has(QStringLiteral("includeif"), QStringLiteral("onbranch:"));
         safeHooksPath = safeHooksPath && hooksPathIsSafe(v.dir, v.gitArgs, c.root, c.worktree, every);
-        QHash<QString, bool> safe;  // each command, by its key: the last one set counts
-        QHash<QString, QString> nameOf;
-        for (const ConfigEntry& e : v.entries) {
-            const bool filter = e.section == QLatin1String("filter") &&
-                                (e.name == QLatin1String("clean") || e.name == QLatin1String("smudge") || e.name == QLatin1String("process"));
-            const bool hook = e.section == QLatin1String("hook") && e.name == QLatin1String("command");
-            if (!filter && !hook) continue;
-            bool ok = false;
-            if (filter) {
-                ok = e.value.isEmpty() || (!e.file.isEmpty() && isKnownFilterCommand(e.name, e.value, agent));
-            } else {
-                static const QRegularExpression onePath(QStringLiteral("^/[\\w@%+:,./-]+$"));
-                ok = !c.noHooks && !e.file.isEmpty() && onePath.match(e.value).hasMatch() && !agent.holds(e.value);
-            }
-            const QString key = e.section + QLatin1Char('.') + e.sub + QLatin1Char('.') + e.name;
-            safe[key] = ok && (!every || safe.value(key, true));
-            nameOf[key] = e.sub;
-        }
-        for (auto it = safe.cbegin(); it != safe.cend(); ++it) {
-            QStringList& list = it.key().startsWith(QLatin1String("hook.")) ? hooks : off;
-            if (!it.value() && !list.contains(nameOf[it.key()])) list << nameOf[it.key()];
-        }
+        unsafe.add(v, agent, every, c.noHooks);
     }
     QStringList args = safeHooksPath ? QStringList() : kNoHooksPath;
-    off.sort();
-    hooks.sort();
-    for (const QString& name : off + hooks)
-        if (name.contains(QLatin1Char('=')))
-            return R::fail(QStringLiteral("git's config has a filter or hook named \"%1\", which Cortland can't turn off. "
-                                          "Run it in a terminal.")
-                               .arg(name));
-    for (const QString& name : std::as_const(hooks)) args << "-c" << "hook." + name + ".enabled=false";
-    for (const QString& name : std::as_const(off)) {
-        for (const char* key : {"clean", "smudge", "process"}) args << "-c" << "filter." + name + "." + key + "=";
-        // With nothing to run, git fails rather than write a file unfiltered.
-        args << "-c" << "filter." + name + ".required=true";
-    }
-    if (off.isEmpty()) return R::ok(args);
+    if (const QString why = unsafe.refusal(); !why.isEmpty()) return R::fail(why);
+    // With nothing to run, git fails rather than write a file unfiltered.
+    args += unsafe.args(true);
+    if (unsafe.filters.isEmpty()) return R::ok(args);
     // As it is where the command runs: HEAD is something else in the new worktree.
     const Git commit = git(views.first().dir, {"rev-parse", "--verify", "--quiet", c.commit + "^{commit}"}, 10000);
     // A repository with no commit yet has no files to write.
@@ -716,7 +476,7 @@ Result<QStringList> checkoutArgs(const Checkout& c, bool* pruned) {
     if (!commit.ok) return R::fail(QStringLiteral("couldn't find the commit %1").arg(c.commit));
     Checkout pinned = c;
     pinned.commit = commit.out.trimmed();
-    if (const QString why = filterInUse(pinned, views.last(), off); !why.isEmpty()) return R::fail(why);
+    if (const QString why = filterInUse(pinned, views.last(), unsafe.filters); !why.isEmpty()) return R::fail(why);
     return R::ok(args);
 }
 

@@ -129,6 +129,12 @@ QString Error::message() const {
 
 ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, const RunOptions& options) {
     ProcessResult r;
+    const gitguard::Guard guard = gitguard::forCommand(repositoryRoot.isEmpty() ? QDir::currentPath() : repositoryRoot, args,
+                                                       options.env.contains(QStringLiteral("GIT_INDEX_FILE")));
+    if (!guard.refusal.isEmpty()) {
+        r.startError = guard.refusal;
+        return r;
+    }
     QProcess p;
     // git -C reports a missing root itself; QProcess would only say it failed to start.
     if (!repositoryRoot.isEmpty() && QFileInfo(repositoryRoot).isDir()) p.setWorkingDirectory(repositoryRoot);
@@ -145,7 +151,7 @@ ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, con
     // core.fsmonitor names a program git runs: never one a repository's
     // config (written from inside a sandboxed pane, say) chose.
     QStringList full{"-c", "core.fsmonitor=false", "-C", repositoryRoot};
-    full += args;
+    full += guard.args + args;
     p.start("git", full);
     if (!p.waitForStarted(30000)) {
         r.startError = p.errorString();
@@ -167,7 +173,18 @@ ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, con
     r.stdoutBytes = p.readAllStandardOutput();
     r.stderrBytes = p.readAllStandardError();
     r.exitCode = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+    if (r.succeeded()) r.unfiltered = unfilteredIn(repositoryRoot, args, guard, r.stdoutBytes);
     return r;
+}
+
+QStringList unfilteredIn(const QString& root, const QStringList& args, const gitguard::Guard& guard, const QByteArray& out) {
+    if (guard.filters.isEmpty() || !args.contains(QLatin1String("status")) || !args.contains(QLatin1String("--porcelain")) ||
+        args.contains(QLatin1String("-z")))
+        return {};
+    QStringList modified;
+    for (const StatusEntry& e : parseStatusOutput(QString::fromUtf8(out)))
+        if (e.unstaged == 'M') modified << e.path;
+    return gitguard::filteredFiles(root, modified).value_or(QStringList());
 }
 
 Error failureOf(const QStringList& args, const ProcessResult& result) {
@@ -509,7 +526,7 @@ bool Service::hasHead(const QString& root) const {
     return exec(root, {"rev-parse", "--verify", "--quiet", "HEAD^{commit}"}, kDefaultTimeoutMs, false).succeeded();
 }
 
-Result<QList<StatusEntry>> Service::status(const QString& root) const {
+Result<QList<StatusEntry>> Service::status(const QString& root, QStringList* unfiltered) const {
     // --untracked-files=all lists each untracked file instead of collapsing a
     // new directory into one "?? dir/" entry (nested repositories still come
     // back as one entry; git will not recurse into them). A nested
@@ -521,6 +538,7 @@ Result<QList<StatusEntry>> Service::status(const QString& root) const {
     // A non-zero exit (not a repository, a deleted root) must not read as a
     // clean tree.
     if (!r.succeeded()) return Result<QList<StatusEntry>>::failure(failureOf(args, r));
+    if (unfiltered) *unfiltered = r.unfiltered;
     return Result<QList<StatusEntry>>::success(parseStatusOutput(r.out()));
 }
 
@@ -614,7 +632,7 @@ Result<QList<BranchDiffEntry>> Service::changedFilesAgainstDefaultBranch(const Q
 Result<RepositoryState> Service::repositoryState(const QString& root) const {
     RepositoryState state;
     state.repositoryRoot = root;
-    const auto files = status(root);
+    const auto files = status(root, &state.unfiltered);
     if (!files.ok()) return Result<RepositoryState>::failure(files.error);
     state.files = sortedByPath(*files);
 

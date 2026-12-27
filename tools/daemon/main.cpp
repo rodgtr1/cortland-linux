@@ -3,6 +3,7 @@
 #include "daemonbridge.h"
 #include "daemonserver.h"
 #include "ptyprocess.h"
+#include "gitguard.h"
 #include "shellintegration.h"
 
 #include <QCommandLineParser>
@@ -145,6 +146,7 @@ int main(int argc, char* argv[]) {
                                       ? currentDir
                                       : QCoreApplication::applicationDirPath();
         shellintegration::setRemoteManagedMode(true, helperDir);
+        gitguard::setRecordFile(shellintegration::baseDirectory() + QStringLiteral("/sandboxed-checkouts.json"));
     }
     shellintegration::install();
 
