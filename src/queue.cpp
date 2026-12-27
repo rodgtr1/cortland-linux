@@ -4487,6 +4487,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     }
     // A stack whose phases are all accepted: one card for its PR (the review
     // that matters, what lands on main), until you dismiss it or it's merged.
+    // Accepted loose items that can't have a PR until their base can, and what
+    // each waits for: nothing for you to do, so a station and no card.
+    QHash<QString, QString> waitsForBase;
     QJsonArray sortedNeeds;
     for (const QJsonValue& v : stacks) {
         const QJsonObject st = v.toObject();
@@ -4528,6 +4531,10 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         // nothing is left to do, as cortlandd is about to record.
         if (str(integ, "status") == QLatin1String("merged")) continue;
         QJsonObject next = integ.isEmpty() ? QJsonObject() : nextStep(integ, gh);
+        if (loose && str(next, "status") == QLatin1String("waiting") && integ.value(QStringLiteral("pr")).toObject().isEmpty()) {
+            waitsForBase.insert(sid, str(integ.value(QStringLiteral("base")).toObject(), "waits"));
+            continue;
+        }
         // The first line has the PR's number, so the card's words under it don't repeat it.
         const QString prLabel = prLabelOf(st);
         if (const QString said = str(next, "headline"); !prLabel.isEmpty() && said.startsWith(prLabel + QLatin1Char(' ')))
@@ -4672,8 +4679,10 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                 const QStringList its = looseFixesOf.value(at);
                 for (auto f = its.crbegin(); f != its.crend(); ++f) todo << std::pair(*f, depth + 1);
             }
-            // Accepted, it stays as context while any fix under it is open.
-            if (!anyOpen) continue;
+            // Accepted, it stays as context while any fix under it is open,
+            // and while it waits for its base.
+            const auto waits = waitsForBase.constFind(id);
+            if (!anyOpen && waits == waitsForBase.cend()) continue;
             placedLoose.unite(inTree);
             QJsonArray fixes;
             QStringList ids;
@@ -4685,6 +4694,13 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                 fixes << f;
             }
             QJsonObject s = station(id);
+            if (waits != waitsForBase.cend()) {
+                const QString role = QStringLiteral("waiting");
+                s[QStringLiteral("role")] = role;
+                s[QStringLiteral("dot")] = dotOf(role);
+                s[QStringLiteral("status")] = QStringLiteral("Accepted · ") +
+                    (waits->isEmpty() ? QStringLiteral("waits for its base") : waits->left(1).toLower() + waits->mid(1));
+            }
             s[QStringLiteral("fixes")] = fixes;  // stations, not the item's own list of ids
             loose << s;
             units << QJsonObject{{QStringLiteral("item"), id}, {QStringLiteral("items"), QJsonArray::fromStringList(ids)}};
