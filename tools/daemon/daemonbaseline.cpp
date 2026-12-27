@@ -122,8 +122,14 @@ bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, 
             if (!QDir().mkpath(QFileInfo(dir).path())) return QStringLiteral("couldn't make %1").arg(QFileInfo(dir).path());
             const Git c = git(root, {QStringLiteral("cat-file"), QStringLiteral("-e"), baseCommit + QStringLiteral("^{commit}")});
             if (!c.ok) return QStringLiteral("the pinned base commit %1 isn't in the repository").arg(baseCommit.left(12));
+            worktree::Checkout checkout;
+            checkout.root = root;
+            checkout.worktree = dir;
+            checkout.commit = baseCommit;
+            const auto safe = worktree::safeCheckoutArgs(checkout);
+            if (!safe.value) return safe.error;
             const Git g = git(root,
-                              worktree::safeHookArgs(root, dir) +
+                              *safe.value +
                                   QStringList{QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("--detach"),
                                               QStringLiteral("--quiet"), dir, baseCommit},
                               300000);

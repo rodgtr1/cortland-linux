@@ -402,8 +402,14 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
             if (!commit.ok) return {QStringLiteral("git commit-tree failed: %1").arg(commit.err.trimmed().left(500)), {}};
             const QString made = commit.out.trimmed();
             if (!QDir().mkpath(QFileInfo(dir).path())) return {QStringLiteral("couldn't make %1").arg(QFileInfo(dir).path()), {}};
+            worktree::Checkout checkout;
+            checkout.root = root;
+            checkout.worktree = dir;
+            checkout.commit = made;
+            const auto safe = worktree::safeCheckoutArgs(checkout);
+            if (!safe.value) return {safe.error, {}};
             const Git add = git(root,
-                                worktree::safeHookArgs(root, dir) +
+                                *safe.value +
                                     QStringList{QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("--detach"),
                                                 QStringLiteral("--quiet"), dir, made},
                                 300000);

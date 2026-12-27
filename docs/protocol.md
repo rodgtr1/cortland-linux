@@ -575,6 +575,14 @@ Behavior:
      `core.hooksPath` don't run (`.git/hooks` and an absolute `core.hooksPath`
      outside the checkout still do), and step 5 never writes through a
      symbolic link in the checked-out branch.
+     In both cases step 4 also runs no git filter but Git LFS's, git-crypt's
+     and `cat`, and no hook defined in git config (for a queue worktree, one
+     whose command is a single absolute path outside the checkout and its
+     worktrees still runs). It fails, with no worktree or branch made, when a
+     file on the branch uses another filter, when git would read config from
+     a file an agent can write, or when git can't tell. A worktree that's
+     there already is reused without these checks (step 3), and a worktree
+     beside an unsandboxed pane is made as git normally does.
   6. Split with `cwd` set to the worktree path.
 - `command` launch (§8.2): the new pane runs
   `$SHELL -i -c '<workerLaunchScript>' -<shellname> <argv...>`, where
@@ -597,6 +605,8 @@ Errors:
 | `"Window closed before split completed"` | The window closed during the worktree step. |
 | `"Not a git repository — worktree commands need a directory inside one"` | Worktree step (the dash is U+2014). |
 | `"git worktree failed: <git stderr, trimmed, or 'git worktree add failed'>"` | Worktree step. The service's own branch check (§3.21) also reports through this message, as `invalid branch name: <b>`. |
+| `"git worktree failed: <files> use the git filter \"<name>\", which Cortland doesn't run on a branch an agent can write. Run it in a terminal."` | Linux: worktree step, from or beside a sandboxed pane or for a queue worktree. At most five files are named. |
+| `"git worktree failed: git would read config from <file>, which an agent can write, so Cortland doesn't run it. Run it in a terminal."` | Linux: the same. |
 | `"Worktree operation failed: <description>"` | Any other worktree error. |
 
 CLI: `cortland-ctl pane split <pane-id> [--direction right|down] [--cwd dir] [--worktree branch] [--no-focus] [--exec argv...]`.

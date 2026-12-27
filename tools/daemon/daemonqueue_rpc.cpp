@@ -1884,10 +1884,19 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                            .arg(iid, from.left(12)));
                     // Its commits since the pinned base, replayed onto the base
                     // branch's commit you were shown. No autostash (it's clean),
-                    // no other branch moves with it, and no hook runs from
-                    // inside the worker's checkout.
-                    const QStringList hookArgs = worktree::safeHookArgs(root, wt);
-                    const Git rb = git(wt, hookArgs + QStringList{QStringLiteral("-c"), QStringLiteral("rebase.autoStash=false"),
+                    // no other branch moves with it, and no hook or filter
+                    // runs that an agent could have supplied.
+                    worktree::Checkout checkout;
+                    checkout.root = root;
+                    checkout.worktree = wt;
+                    checkout.commit = expectOnto;
+                    checkout.since = from;
+                    checkout.existing = true;
+                    const auto safe = worktree::safeCheckoutArgs(checkout);
+                    if (!safe.value)
+                        return refused(QStringLiteral("%1 can't be updated onto %2 here, and nothing changed: %3").arg(iid, onBranch, safe.error));
+                    const QStringList& safeArgs = *safe.value;
+                    const Git rb = git(wt, safeArgs + QStringList{QStringLiteral("-c"), QStringLiteral("rebase.autoStash=false"),
                                                                   QStringLiteral("rebase"), QStringLiteral("--no-update-refs"),
                                                                   QStringLiteral("--onto"), expectOnto, from},
                                        120000);
@@ -1897,9 +1906,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         return d;
                     }
                     // A conflict (or any failure): put it back as it was.
-                    d.files = git(wt, {QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("--diff-filter=U")})
+                    d.files = git(wt, safeArgs + QStringList{QStringLiteral("diff"), QStringLiteral("--name-only"),
+                                                             QStringLiteral("--diff-filter=U")})
                                   .out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-                    git(wt, hookArgs + QStringList{QStringLiteral("rebase"), QStringLiteral("--abort")});
+                    git(wt, safeArgs + QStringList{QStringLiteral("rebase"), QStringLiteral("--abort")});
                     const QString back = git(wt, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}).out.trimmed();
                     const QString reason = rb.err.trimmed().isEmpty() ? rb.out.trimmed() : rb.err.trimmed();
                     d.outcome = QStringLiteral("conflict");

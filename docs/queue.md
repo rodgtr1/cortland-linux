@@ -1426,7 +1426,27 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     the checkout and its worktrees still run, while a relative or
     in-checkout `core.hooksPath` (such as `.githooks`, which a sandboxed
     worker can commit into) is disabled, and `.worktreeinclude` never writes
-    through a symbolic link committed on the branch.
+    through a symbolic link committed on the branch. The same goes for the
+    worktrees of a comparison with the base and of a merge check, and for
+    the fast-forward before a fix. For all of these:
+    - A hook defined in git config (`hook.<name>.command`) runs only when
+      its command is one absolute path outside the checkout and its
+      worktrees, with no arguments; any other is turned off.
+    - Git filters (`filter=<name>` in `.gitattributes`) run only when they're
+      Git LFS's, git-crypt's or `cat`, and the program isn't one from the
+      checkout or its worktrees. Any other is turned off, and if a file the
+      command could write uses it (for a rebase or fast-forward, any file in
+      the worktree or in a commit it replays), Cortland refuses before
+      anything changes: `<files> use the git filter "<name>", which Cortland
+      doesn't run on a branch an agent can write. Run it in a terminal.` A
+      filter no file uses is no obstacle.
+    - Cortland also refuses when git would read config from a file an agent
+      can write: one in the main checkout, its worktrees folder or the
+      worktree itself, there yet or not, such as an `include.path` of
+      `../.gitconfig`. The repository's own `.git/config` is fine, as
+      sandboxes can't write it. `includeIf` counts as it will be in the new
+      worktree, on its branch.
+    - If git can't answer one of these questions, that's a refusal too.
     Only then is `base_commit` moved to the new commit (logged in the task
     file and in `reports/<id>.base-updates.jsonl`, `queue show`'s
     `base_updates`, conflicts too), and every check runs again;
