@@ -73,6 +73,7 @@ public:
     // (looseReady, integration), and origin's head of its PR #83.
     QList<queue::Item> loose;
     QString remoteHead;
+    QString looseWaits;               // what its PR's base waits for; empty: it goes onto main
     bool gh = true;
     int listMs = 0;                   // how long queue_list takes
     bool remoteAnswers = true;        // queue_list with refresh is answered
@@ -111,7 +112,9 @@ private:
     }
     QJsonObject looseView() const {
         queue::IntegrationFacts f;
-        f.defaultBranch = f.onto.onto = "main";
+        f.defaultBranch = "main";
+        if (looseWaits.isEmpty()) f.onto.onto = "main";
+        else f.onto.waits = looseWaits;
         f.now = QDateTime::currentMSecsSinceEpoch();
         f.targetLocal = QString(40, '0');
         // Each commit holds those before it: 000…, aaa…, bbb…
@@ -1782,6 +1785,80 @@ private slots:
         QTRY_VERIFY(p.find(accept) && p.find(accept)->property("primary").toBool());
         QVERIFY(!p.shown(recheck));
         p.shot(QString("recheck-card-checked-%1").arg(width));
+    }
+
+    // The rail's badge counts a stack ready for its PR, not an accepted item
+    // that waits for its base, nor a PR that's open.
+    void badgeCountsReadyCards() {
+        auto attention = [](const QString& id, bool loose, const QJsonObject& integration) {
+            QJsonObject item{{"id", "qone1"}, {"title", "One"}, {"state", "done"}};
+            if (!loose) item["stack"] = id;
+            const QJsonObject unit{{"id", id}, {"title", "Parser"}, {"items", QJsonArray{"qone1"}}, {"loose", loose},
+                                   {"ready", QJsonObject{{"branch", "queue/qone1"}, {"base", "main"}}}, {"integration", integration}};
+            return QueueModel::attentionOf(queue::panelView({item}, {unit}, 0)["counts"].toObject(), 0);
+        };
+        const QJsonObject open{{"status", "not_published"}, {"next_action", "open_pr"}, {"base", QJsonObject{{"onto", "main"}}}};
+        const QJsonObject waits{{"status", "waiting"}, {"next_action", "wait"}, {"base", QJsonObject{{"waits", "Waits for it"}}}};
+        QCOMPARE(attention("sone1", false, open), 1);
+        QCOMPARE(attention("qone1", true, open), 1);
+        QCOMPARE(attention("qone1", true, waits), 0);
+        QCOMPARE(attention("sone1", false, published()), 0);
+    }
+
+    // An accepted loose item whose base has no PR yet: a row under Loose
+    // items that says so, with its drawer, and no card until the base merges.
+    void waitingForItsBaseIsUnderLooseItems_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1000;
+        QTest::newRow("sidebar") << 360;
+    }
+    void waitingForItsBaseIsUnderLooseItems() {
+        QFETCH(int, width);
+        const bool wide = width > 620;
+        Panel p;
+        p.daemon.units.clear();
+        queue::Item it;
+        it.id = "qwait";
+        it.title = "Use the parser";
+        it.state = queue::State::Done;
+        it.branch = "queue/qwait";
+        it.base = "queue/qdra1";
+        it.acceptedCommit = QString(40, 'a');
+        p.daemon.loose = {it};
+        p.daemon.looseWaits = "Waits for A track to have a PR: this builds on it";
+        p.open(width);
+        const QString status = wide ? "queueStationStatus:qwait" : "queueLooseStatus:qwait";
+        const QString said = "qwait · Accepted · waits for A track to have a PR: this builds on it";
+        QCOMPARE(p.text(status), said);
+        QVERIFY(!p.find("queueStackPr:qwait"));
+        QVERIFY(!p.find("queueStackBase:qwait"));
+        QVERIFY(p.view->property("past").toList().isEmpty());
+        if (wide) QCOMPARE(p.text("queueLooseCount"), QString("2 open · 1 waiting for a PR"));
+        p.shot(QString("waiting-%1").arg(width));
+        p.tap(status);
+        QTRY_COMPARE(p.view->property("selected").toString(), QString("qwait"));
+        QTest::qWait(350);
+        p.settle();
+        QVERIFY(p.shown("queueDrawer"));
+        QVERIFY(!p.shown("queueDrawerNext"));
+        p.shot(QString("waiting-drawer-%1").arg(width));
+        QMetaObject::invokeMethod(p.view, "closeDrawer");
+
+        // Only it is left there: the count has no "0 open".
+        p.daemon.state["qlos1"] = p.daemon.state["qrev1"] = "done";
+        p.daemon.changed();
+        QTRY_VERIFY(!p.find("queueReady:qlos1"));
+        p.settle();
+        if (wide) QCOMPARE(p.text("queueLooseCount"), QString("1 waiting for a PR"));
+        p.shot(QString("waiting-alone-%1").arg(width));
+
+        // The base merged: its card, and no row.
+        p.daemon.looseWaits.clear();
+        p.daemon.changed();
+        QTRY_COMPARE(p.text("queueStackPr:qwait"), kOpenPr);
+        QVERIFY(!p.find(status));
+        p.settle();
+        p.shot(QString("base-merged-%1").arg(width));
     }
 
     // The landed-work audit is cortland-ctl queue audit's: the panel neither

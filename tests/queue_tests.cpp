@@ -5557,6 +5557,79 @@ private slots:
     // The panel: one Stack ready card first in Needs you, from stacks[].ready,
     // until it's dismissed or merged; loose items never get one. A fix not
     // done (here a running one) keeps its track; its count says it's open.
+    // An accepted loose item whose base has no PR yet can't have one either:
+    // a station under Loose items, and no card until its base can be aimed at.
+    void acceptedLooseItemWaitingForItsBaseIsAStationNotACard() {
+        auto rows = [](const QJsonValue& list) {
+            QStringList ids;
+            for (const QJsonValue& v : list.toArray()) ids << v.toObject()["id"].toString();
+            return ids;
+        };
+        auto view = [](const QString& base, const QJsonObject& integration, const QJsonObject& more = {}) {
+            const QJsonArray items{QJsonObject{{"id", "q1"}, {"title", "One"}, {"state", "done"}, {"stack", "s1"}},
+                                   QJsonObject{{"id", "q2"}, {"title", "Two"}, {"state", "running"}, {"stack", "s1"}},
+                                   QJsonObject{{"id", "q3"}, {"title", "Use the parser"}, {"state", "done"}}};
+            QJsonObject ready{{"branch", "queue/q3"}, {"commit", "abc"}, {"base", base}, {"phases", QJsonArray{QJsonObject{{"id", "q3"}}}}};
+            for (auto i = more.begin(); i != more.end(); ++i) ready[i.key()] = i.value();
+            QJsonObject loose{{"id", "q3"}, {"title", "Use the parser"}, {"items", QJsonArray{"q3"}}, {"loose", true}, {"ready", ready}};
+            if (!integration.isEmpty()) loose["integration"] = integration;
+            return panelView(items, QJsonArray{QJsonObject{{"id", "s1"}, {"title", "Parser"}, {"items", QJsonArray{"q1", "q2"}}}, loose}, 0);
+        };
+        auto ready = [](const QJsonObject& v) { return v["counts"].toObject()["stack_ready"].toInt(); };
+        const QJsonObject waiting{{"status", "waiting"}, {"next_action", "wait"},
+                                  {"base", QJsonObject{{"branch", "queue/q1"}, {"waits", "Waits for Parser to have a PR: this builds on it"}}}};
+
+        QJsonObject v = view("queue/q1", waiting);
+        QCOMPARE(rows(v["needs"]), QStringList());
+        QCOMPARE(ready(v), 0);
+        QCOMPARE(rows(v["loose"]), QStringList{"q3"});
+        const QJsonObject station = v["loose"].toArray()[0].toObject();
+        QCOMPARE(station["status"].toString(), QStringLiteral("Accepted · waits for Parser to have a PR: this builds on it"));
+        QCOMPARE(station["role"].toString(), QStringLiteral("waiting"));
+        QCOMPARE(station["dot"].toString(), QStringLiteral("ring"));
+        QCOMPARE(rows(v["past"]), QStringList());  // it isn't over yet
+
+        // Nothing says what for.
+        QJsonObject unsaid = waiting;
+        unsaid["base"] = QJsonObject{{"branch", "queue/q1"}};
+        QCOMPARE(view("queue/q1", unsaid)["loose"].toArray()[0].toObject()["status"].toString(),
+                 QStringLiteral("Accepted · waits for its base"));
+
+        // The base merged, and an item that was always on main: the card, as before.
+        for (const char* base : {"queue/q1", "main"}) {
+            v = view(base, {{"status", "not_published"}, {"next_action", "open_pr"},
+                            {"base", QJsonObject{{"branch", base}, {"onto", "main"}}}});
+            QCOMPARE(rows(v["needs"]), QStringList{"q3"});
+            QCOMPARE(v["needs"].toArray()[0].toObject()["kind"].toString(), QStringLiteral("Ready for PR"));
+            QCOMPARE(ready(v), 1);
+            QCOMPARE(rows(v["loose"]), QStringList());
+            QCOMPARE(rows(v["past"]), QStringList{"q3"});
+        }
+
+        // Its own PR merged into another branch waits too, and keeps its card.
+        // So does one with no view to go by (an older cortlandd).
+        const QJsonObject elsewhere{{"status", "waiting"}, {"next_action", "wait"}, {"target", QJsonObject{{"branch", "main"}}},
+                                    {"pr", QJsonObject{{"number", 7}, {"state", "MERGED"}, {"base", "queue/q1"}}}};
+        for (const QJsonObject& integration : {elsewhere, QJsonObject()}) {
+            v = view("queue/q1", integration);
+            QCOMPARE(rows(v["needs"]), QStringList{"q3"});
+            QCOMPARE(ready(v), 1);
+            QCOMPARE(rows(v["loose"]), QStringList());
+        }
+
+        // Dismissed stays dismissed: neither a card nor a station.
+        v = view("queue/q1", waiting, {{"dismissed", true}});
+        QCOMPARE(rows(v["needs"]), QStringList());
+        QCOMPARE(rows(v["loose"]), QStringList());
+
+        // A whole stack that waits keeps its card.
+        const QJsonArray stack{QJsonObject{{"id", "s2"}, {"title", "Next"}, {"items", QJsonArray{"q4"}}, {"integration", waiting},
+                                           {"ready", QJsonObject{{"branch", "queue/q4"}, {"base", "queue/q1"}}}}};
+        v = panelView({QJsonObject{{"id", "q4"}, {"title", "Four"}, {"state", "done"}, {"stack", "s2"}}}, stack, 0);
+        QCOMPARE(rows(v["needs"]), QStringList{"s2"});
+        QCOMPARE(ready(v), 1);
+    }
+
     void panelShowsStackReadyCard() {
         Stack st;
         st.id = QStringLiteral("sstak");

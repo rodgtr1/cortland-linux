@@ -140,7 +140,7 @@ void QueueModel::setCounting(bool on) {
 
 int QueueModel::attentionOf(const QJsonObject& counts, qsizetype proposals) {
     int n = int(proposals);
-    for (const char* k : {"review", "blocked", "stale"}) n += counts.value(QLatin1String(k)).toInt();
+    for (const char* k : {"review", "blocked", "stale", "stack_ready"}) n += counts.value(QLatin1String(k)).toInt();
     return n;
 }
 

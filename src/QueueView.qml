@@ -822,13 +822,23 @@ Rectangle {
         return st.find(yours) || fixes.find(yours) || st.find(x => x.role !== "done")
                || fixes.find(x => x.role !== "done") || st[0]
     }
+    // Accepted, and its PR waits for its base's: cortlandd's "Accepted · waits for …".
+    function waitsForBase(item) { return item.state === "done" && item.role === "waiting" }
     // Open loose items, their fixes counted too; one accepted and shown only
-    // for the open fix under it isn't.
+    // for the open fix under it isn't, nor one that waits for its base.
     readonly property int looseOpen: {
         let n = 0
         for (const l of loose)
             for (const i of [l].concat(l.fixes || [])) if (i.state !== "done") ++n
         return n
+    }
+    // "3 open", "2 open · 1 waiting for a PR", or "1 waiting for a PR" alone.
+    readonly property string looseCount: {
+        const waiting = loose.filter(waitsForBase).length
+        const parts = []
+        if (looseOpen > 0 || waiting === 0) parts.push(qsTr("%1 open").arg(looseOpen))
+        if (waiting > 0) parts.push(qsTr("%1 waiting for a PR").arg(waiting))
+        return parts.join(" · ")
     }
     // An item's fixes as rows, each with the lines drawn beside it: its depth
     // (a fix of a fix hangs under that one; past three deep they
@@ -2827,7 +2837,7 @@ Rectangle {
                                 }
                                 Text {
                                     objectName: "queueLooseCount"
-                                    text: qsTr("%1 open").arg(view.looseOpen)
+                                    text: view.looseCount
                                     color: view.cSub
                                     font.pixelSize: view.px(12)
                                 }
@@ -3206,7 +3216,10 @@ Rectangle {
                                         y: looseRow.lowY + (looseRow.split || !looseReady.visible ? 0 : (looseReady.height - height) / 2)
                                         width: Math.min(implicitWidth, looseRow.split ? looseRow.lowWidth : looseRow.lowStatus)
                                         elide: Text.ElideRight
-                                        text: line.isStack ? "" : view.idLine(line.r.t, String(line.r.t.status || "").split(" · ")[0])
+                                        // The status's first part; all of it where that's
+                                        // only "Accepted", so it says what it waits for.
+                                        text: line.isStack ? "" : view.idLine(line.r.t, view.waitsForBase(line.r.t)
+                                            ? line.r.t.status : String(line.r.t.status || "").split(" · ")[0])
                                         textFormat: Text.PlainText
                                         color: line.isStack ? view.cSub : view.tone(line.r.t.role)
                                         font.pixelSize: view.px(11)
