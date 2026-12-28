@@ -583,6 +583,12 @@ private:
     QHash<QString, QVariantMap> m_releasedChecks;  // whose pane hasn't attached yet
     void passOnReleasedChecks(const QString& paneId);
     QStringList m_headlessOrder;
+    // The pane of each other session cortlandd has, by session id: from its
+    // snapshot, and those other windows open since. Some are open here too.
+    QHash<QString, QString> m_sessionPanes;
+    // Whether a task's worker is running somewhere to go to: a pane here, no
+    // pane (headless), or a pane of another window.
+    bool workerOpen(const taskboard::Worker& w) const;
     void applyHeadlessAgentState(Headless& h, const QJsonObject& agentState);
     // When each pane here joined, for its row's running time.
     QHash<QString, QDateTime> m_registeredAt;

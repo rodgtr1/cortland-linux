@@ -1932,7 +1932,8 @@ questions; the reviewer checks the work.
   those (drafts don't count), or "1 waiting on lead" while a question or a
   verdict waits on it. Click the status for those in progress, each with its
   state: one goes to its worker's pane, or to the item in the queue view when
-  that pane isn't open. A pane only another window has opens here too. A pane that leads a task too has one header, the
+  that pane isn't open. A pane only another window has opens here too. A task lead's status lists
+  its workers the same way. A pane that leads a task too has one header, the
   task's, with both counted and listed.
   - A worker's own header adds "led by <lead>"; click it to go to the lead,
     in whichever window it is.

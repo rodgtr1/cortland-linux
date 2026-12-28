@@ -19148,10 +19148,6 @@ private slots:
     // other window has, by opening its session here.
     void leadHeaderGoesToPanesOfAnotherWindow() {
         if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
-        struct TestTerminalView : TerminalView {
-            using TerminalView::classBegin;
-            using TerminalView::componentComplete;
-        };
         PrivateDaemon daemon;
         QVERIFY(daemon.start());
         MainWindowRig w;
@@ -19172,21 +19168,33 @@ private slots:
 
         // The other window's panes: one this window was told of, one it wasn't
         // (from before it attached).
-        TestTerminalView others[4];
-        const QStringList ids{"other-lead", "other-lead-2", "other-worker", "other-worker-2"};
+        // Sessions held by plain clients: a TerminalView would register as a
+        // pane of this window.
+        DaemonPty others[6];
+        const QStringList ids{"other-lead", "other-lead-2", "other-worker", "other-worker-2", "task-worker", "task-worker-2"};
         QStringList sessions;
-        for (int i = 0; i < 4; ++i) {
-            others[i].classBegin();
-            others[i].setPaneId(ids[i]);
-            others[i].setSize(QSizeF(800, 500));
-            others[i].setProperty("argv", QStringList{"/bin/sh", "-c", "printf STARTED; exec cat"});
-            others[i].componentComplete();
-            QTRY_VERIFY_WITH_TIMEOUT(others[i].outputContains("STARTED"), 15000);
-            sessions << others[i].daemonSessionId();
-            if (i % 2 == 0)
-                multi.applyStateEvent({{"kind", "session_opened"}, {"sessionId", sessions[i]}, {"paneId", ids[i]},
-                                       {"meta", QJsonObject{{"paneId", ids[i]}, {"cwd", "/tmp"}}}});
+        QJsonObject attached;  // cortlandd's sessions, in the attach snapshot
+        for (int i = 0; i < 6; ++i) {
+            QByteArray out;
+            auto seen = connect(&others[i], &PtyBackend::output, this, [&](const QByteArray& d) { out += d; });
+            others[i].setSpawnMetadata({{"paneId", ids[i]}, {"cwd", "/tmp"}});
+            QVERIFY2(others[i].start("/bin/sh", {"-c", "printf STARTED; exec cat"}, "/tmp", {"PATH=/usr/bin:/bin"}, 80, 24, 0, 0),
+                     qPrintable(others[i].lastError()));
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("STARTED"), 15000);
+            disconnect(seen);
+            sessions << others[i].sessionId();
+            QVERIFY(!w.automation.pane(ids[i]));
+            if (i % 2) attached[sessions[i]] = QJsonObject{{"paneId", ids[i]}, {"state", "working"}};
         }
+        w.automation.applyDaemonSnapshot({{"sessions", attached}});
+        // As main.cpp passes them on.
+        auto event = [&](const char* kind, int i) {
+            const QJsonObject e{{"kind", kind}, {"sessionId", sessions[i]}, {"paneId", ids[i]},
+                                {"meta", QJsonObject{{"paneId", ids[i]}, {"cwd", "/tmp"}}}};
+            multi.applyStateEvent(e);
+            w.automation.applyDaemonStateEvent(e);
+        };
+        for (int i : {0, 2}) event("session_opened", i);
         auto leads = [&](const QJsonArray& items) {
             w.automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", items}});
             QVERIFY(QQuickTest::qWaitForPolish(w.window));
@@ -19195,7 +19203,7 @@ private slots:
             QTRY_COMPARE(w.eval("win.currentGrid.activePane").toString(), ids[i]);
             QTRY_COMPARE_WITH_TIMEOUT(w.eval("win.currentGrid.activeView.daemonSessionId").toString(), sessions[i], 15000);
             QTRY_VERIFY_WITH_TIMEOUT(w.eval("win.currentGrid.activeView").value<TerminalView*>()->outputContains("STARTED"), 15000);
-            QVERIFY(others[i].running());
+            QVERIFY(daemon.running().contains(others[i].pid()));
         };
         // The worker here, its lead there.
         taskboard::Task task;
@@ -19231,6 +19239,118 @@ private slots:
         w.eval("win.goToLed({ pane: 'other-lead' })");
         QTRY_COMPARE(w.eval("win.currentGrid.activePane").toString(), ids[0]);
         QCOMPARE(w.tabs(), 5);
+
+        // A task's lead shared by both windows, its workers in the other one's
+        // panes: one from before this window attached, one spawned since.
+        auto text = [&](const char* name) {
+            QQuickItem* i = w.find(name);
+            return i ? i->property("text").toString() : QString();
+        };
+        auto rows = [&] {
+            QStringList out;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* i) {
+                if (!i->isVisible()) return;
+                if (i->objectName() == "paneLeadsItem") out << i->property("text").toString();
+                for (QQuickItem* c : i->childItems()) walk(c);
+            };
+            walk(w.window->contentItem());
+            return out;
+        };
+        auto openMenu = [&] {
+            QTRY_VERIFY(rows().isEmpty());
+            QVERIFY(QQuickTest::qWaitForPolish(w.window));
+            QVERIFY(w.find("paneLeadsArea"));
+            w.click(w.find("paneLeadsArea"));
+            QTRY_VERIFY(!rows().isEmpty());
+            QTest::qWait(300);
+        };
+        auto setTask = [&](const taskboard::Task& t) {
+            w.automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray{taskboard::toJson(t)}}, {"parentOf", QJsonObject{}}});
+        };
+        w.eval("win.selectTab(win.gridIndexFor('" + here + "'))");
+        leads({});
+        taskboard::Task led;
+        led.id = "tshar";
+        led.title = "Tidy up";
+        led.leadPane = here;
+        led.workers << taskboard::Worker{"tshar.1", ids[5], "docs", "part", {}, "claude", "reported"}
+                    << taskboard::Worker{"tshar.2", ids[4], "impl", "part", {}, "claude", "working"};
+        setTask(led);
+        QTRY_COMPARE(text("paneStatusText"), QString("1 waiting on lead"));
+        openMenu();
+        QCOMPARE(rows(), QStringList{"tshar.1 docs · reported"});
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        event("session_opened", 4);
+        led.workers[0].status = "working";
+        setTask(led);
+        QTRY_COMPARE(text("paneStatusText"), QString("2 workers"));
+        // One whose agent has exited isn't live; back to work, it is.
+        led.workers[0].status = "exited 0";
+        setTask(led);
+        QTRY_COMPARE(text("paneStatusText"), QString("1 worker"));
+        led.workers[0].status = "working";
+        setTask(led);
+        // Leading queue work too: both kinds, counted and listed.
+        leads({ledItem("q1", "running", here, {{"pane", ids[2]}})});
+        QTRY_COMPARE(text("paneStatusText"), QString("3 workers"));
+        const QStringList both{"tshar.1 docs · working", "tshar.2 impl · working", "Item q1 · working"};
+        for (int i : {5, 4}) {
+            w.eval("win.selectTab(win.gridIndexFor('" + here + "'))");
+            openMenu();
+            QCOMPARE(rows(), both);
+            QQuickItem* row = nullptr;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* item) {
+                if (item->objectName() == "paneLeadsItem" && item->isVisible() &&
+                    item->property("text").toString() == both[i == 5 ? 0 : 1]) row = item;
+                for (QQuickItem* c : item->childItems()) walk(c);
+            };
+            walk(w.window->contentItem());
+            QVERIFY(row);
+            w.click(row);
+            arrived(i);
+        }
+        QCOMPARE(w.tabs(), 7);
+    }
+
+    // A task lead's count and menu follow workers in another window's panes as
+    // those open and close, with a queue's beside them.
+    void leadHeaderFollowsAnotherWindowsWorkers() {
+        Automation automation;
+        TerminalView lead;
+        lead.setPaneId("lead-pane");
+        lead.setTabId("lead-tab");
+        taskboard::Task task;
+        task.id = "tshar";
+        task.title = "Tidy up";
+        task.leadPane = "lead-pane";
+        task.workers << taskboard::Worker{"tshar.1", "w1", "docs", "part", {}, "claude", "reported"};
+        automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        auto tag = [&] { return automation.paneTags().value("lead-pane").toMap(); };
+        auto panes = [&] {
+            QStringList out;
+            for (const QVariant& v : tag()["leads"].toList()) out << v.toMap()["pane"].toString();
+            return out;
+        };
+        QCOMPARE(panes(), QStringList());
+        QSignalSpy changed(&automation, &Automation::agentRowsChanged);
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "s1"}, {"paneId", "w1"}, {"meta", QJsonObject{{"paneId", "w1"}}}});
+        QVERIFY(changed.count() > 0);
+        QCOMPARE(panes(), QStringList{"w1"});
+        QCOMPARE(tag()["status"].toString(), QString("1 waiting on lead"));
+        automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", QJsonArray{ledItem("q1", "running", "lead-pane", {{"pane", "w9"}})}}});
+        QCOMPARE(panes(), (QStringList{"w1", "w9"}));
+        // Another session's closing is nothing to it; its own takes it out.
+        automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "s0"}, {"paneId", "w0"}});
+        QCOMPARE(panes(), (QStringList{"w1", "w9"}));
+        changed.clear();
+        automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "s1"}, {"paneId", "w1"}});
+        QVERIFY(changed.count() > 0);
+        QCOMPARE(panes(), QStringList{"w9"});
+        // A reattach has only what cortlandd still has.
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s2", QJsonObject{{"paneId", "w1"}, {"state", "idle"}}}}}});
+        QCOMPARE(panes(), QStringList{"w1"});
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject()}});
+        QCOMPARE(panes(), QStringList());
     }
 
     // The headers in the real window: a lead's status opens what it leads,

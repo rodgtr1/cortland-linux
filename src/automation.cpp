@@ -2080,6 +2080,14 @@ void Automation::addQueueLead(QVariantMap& tag, const QString& paneId) const {
     tag["leads"] = tag.value("leads").toList() + leads;
 }
 
+bool Automation::workerOpen(const taskboard::Worker& w) const {
+    if (pane(w.paneId)) return true;
+    if (const auto h = m_headless.constFind(w.paneId); h != m_headless.cend()) return !h->exited;
+    // Another window's pane says nothing here when its agent exits: the task does.
+    if (w.paneId.isEmpty() || w.status.startsWith("exited") || w.status == "ended") return false;
+    return std::any_of(m_sessionPanes.cbegin(), m_sessionPanes.cend(), [&](const QString& id) { return id == w.paneId; });
+}
+
 QVariantMap Automation::paneTags() const {
     QHash<QString, int> perTab;
     for (TerminalView* v : panes()) ++perTab[v->tabId()];
@@ -2096,17 +2104,15 @@ QVariantMap Automation::paneTags() const {
                 int waiting = 0, open = 0, busy = 0;
                 QVariantList leads;
                 for (const taskboard::Worker& w : t.workers) {
-                    const auto headless = m_headless.constFind(w.paneId);
-                    const bool here = pane(w.paneId) || (headless != m_headless.cend() && !headless->exited);
-                    if (here)
+                    const bool isOpen = workerOpen(w);
+                    if (isOpen)
                         leads << QVariantMap{{"title", taskboard::label(w)},
                                              {"state", workerBadge(w).value("status")},
                                              {"pane", w.paneId}};
                     if (w.status == "waiting on lead" || w.status == "reported") ++waiting;
                     // Busy = still working; a worker waiting on the lead isn't.
                     if (w.status == "starting" || w.status == "working") ++busy;
-                    // Its workers with a pane, and those with none (headless).
-                    if (here) ++open;
+                    if (isOpen) ++open;
                 }
                 tag = {{"title", t.id},
                        {"role", t.title.isEmpty() ? tr("lead") : tr("lead · %1").arg(t.title)},
@@ -3533,11 +3539,13 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
     }
     m_headless.clear();
     m_headlessOrder.clear();
+    m_sessionPanes.clear();
     m_tabChecks.clear();
     for (auto it = sessions.constBegin(); it != sessions.constEnd(); ++it) {
         const QJsonObject st = it.value().toObject();
         const QString paneId = st.value(QStringLiteral("paneId")).toString();
         if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) {
+            if (!paneId.isEmpty()) m_sessionPanes.insert(it.key(), paneId);
             // A queue worker in a tab (whose pane may not be back yet).
             if (const QJsonObject c = st.value(QStringLiteral("checks")).toObject(); !paneId.isEmpty() && !c.isEmpty())
                 m_tabChecks.insert(paneId, c.toVariantMap());
@@ -3604,7 +3612,13 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     if (kind == QLatin1String("session_opened")) {
         const QJsonObject meta = event.value(QStringLiteral("meta")).toObject();
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
-        if (!meta.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) return;
+        if (paneId.isEmpty()) return;
+        if (!meta.value(QStringLiteral("headless")).toBool()) {
+            m_sessionPanes.insert(event.value(QStringLiteral("sessionId")).toString(), paneId);
+            emit agentRowsChanged();
+            return;
+        }
+        if (paneHere(paneId)) return;
         Headless h;
         h.sessionId = event.value(QStringLiteral("sessionId")).toString();
         h.paneId = paneId;
@@ -3620,6 +3634,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     if (kind == QLatin1String("session_exited") || kind == QLatin1String("session_closed")) {
         if (kind == QLatin1String("session_closed")) m_tabChecks.remove(event.value(QStringLiteral("paneId")).toString());
         const QString sid = event.value(QStringLiteral("sessionId")).toString();
+        if (kind == QLatin1String("session_closed") && m_sessionPanes.remove(sid) > 0) emit agentRowsChanged();
         for (auto it = m_headless.begin(); it != m_headless.end(); ++it) {
             if (it->sessionId != sid) continue;
             if (kind == QLatin1String("session_closed")) {
