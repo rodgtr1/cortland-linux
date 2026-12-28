@@ -2094,9 +2094,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 return fail(QStringLiteral("Text may have come into pane %1's input box since you looked at it. Look again, "
                                            "then say it's empty.").arg(shortIdOf(pane)));
         }
-        it.unsent.clear();
-        it.unsentPane.clear();
-        it.unsentNote.clear();
+        queue::clearUnsent(it);
         QString error;
         // Saved before any mail goes: what becomes of that mail is saved
         // after it, never under it.
@@ -2104,8 +2102,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         if (s) {
             auto box = m_outbox.find(pane);
             // A message being typed right now is in the box: not cleared.
-            const bool typing = box != m_outbox.end() && !box->isEmpty() && box->first().stage != OutMail::Queued;
-            if (!typing) s->inputBox.clear();
+            const bool typing = box != m_outbox.end() && !box->isEmpty() && box->first().typed();
+            if (!typing) {
+                s->inputBox.clear();
+                mailBoxEmptied(pane);  // other items' notes about that box
+            }
             if (box != m_outbox.end() && !typing) {
                 // Still waiting on you after this (a prompt, say): said anew.
                 OutMail& next = box->first();

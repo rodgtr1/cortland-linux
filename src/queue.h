@@ -207,7 +207,9 @@ struct Item {
     // Added by Cortland: its message (unsent: question, answer, feedback,
     // proposal) to an agent's pane (unsent_pane) that it couldn't confirm
     // was sent, or that waits on the person, and why (unsent_note). The
-    // person clears it once they've looked at the pane (queue_unsent_clear).
+    // person clears it once they've looked at the pane (queue_unsent_clear);
+    // it goes by itself once that pane's input box is empty again, the
+    // question is settled, or the item moves on (apply).
     QString unsent;      // unsent
     QString unsentPane;  // unsent_pane
     QString unsentNote;  // unsent_note
@@ -1347,6 +1349,10 @@ QString leadOf(const Item& item);
 // typed: it waits on the person) or "unconfirmed" (typed into the pane, and
 // the agent wasn't seen to take it).
 QString unsentStage(const QString& note);
+// Added to an unconfirmed message's note while a later one waits behind it.
+inline constexpr QLatin1StringView kUnsentHeldBehind{
+    " A later message to that pane waits behind it and hasn't been typed yet."};
+void clearUnsent(Item& item);
 // Where a blocked item's worker question goes. Only a question (blockedKind
 // "question") goes to a lead; prompts, sandbox denials, usage limits and API
 // errors are always yours. `live`: the lead's pane is open; `agent`: an agent runs in it.

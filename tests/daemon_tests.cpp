@@ -1374,6 +1374,25 @@ struct MailRig {
             server->deliverMailForTest(pane, agentmail::wrap(QStringLiteral("lead"), text), root, id, QStringLiteral("answer"));
         }, Qt::BlockingQueuedConnection);
     }
+    // An item blocked on a question the lead in `lead` has just been asked,
+    // as queueRouteQuestion leaves it, and that question on its way there.
+    void ask(const QString& lead, const QString& id, const QString& text) {
+        r.q.status();  // its queue is loaded, as one with a worker asking is
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("item ") + id;
+        it.state = queue::State::Blocked;
+        it.reason = text;
+        it.lead = lead;
+        it.leadAsked = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        queue::saveItem(r.q.qdir, it);
+        auto* server = r.q.rig.daemon->server;
+        const QString root = r.q.root, stamp = it.leadAsked;
+        QMetaObject::invokeMethod(server, [=] {
+            server->deliverMailForTest(lead, agentmail::wrap(QStringLiteral("worker"), text), root, id,
+                                       QStringLiteral("question"), stamp);
+        }, Qt::BlockingQueuedConnection);
+    }
     // "Its input box is empty" from the Queue; `look`: only what Cortland
     // knows of the box now, for a later confirm's `seen`.
     QJsonObject clear(const QString& id, const QJsonObject& extra = {}) {
@@ -18039,6 +18058,189 @@ private slots:
                 QVERIFY(m.r.item(id)->unsentPane.isEmpty());
             }
         }
+    }
+
+    // Two items' questions, both asked while the lead works: neither is typed
+    // before its turn ends, however long, nor given to the person. Then they
+    // go one after the other, each taken before the next is typed.
+    void agentMailQuestionsWaitForABusyLead() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), one = QStringLiteral("qwtaa"), two = QStringLiteral("qwtab");
+        const QString lead = m.agent(a);
+        QVERIFY(!lead.isEmpty());
+        m.mode(a, "busy");
+        m.type(lead, "go\r");
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 5000);
+        m.ask(lead, one, QStringLiteral("first question"));
+        m.ask(lead, two, QStringLiteral("second question"));
+        QTest::qWait(4000);  // well past the wait on a person
+        QVERIFY2(!m.raw(a).contains("question"), m.raw(a).constData());
+        for (const QString& id : {one, two}) {
+            QVERIFY(!m.r.item(id)->leadAsked.isEmpty());
+            QVERIFY2(m.r.item(id)->leadNote.isEmpty(), qPrintable(m.r.item(id)->leadNote));
+        }
+        m.mode(a, "");
+        QVERIFY(m.status(lead, QStringLiteral("done")));
+        QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(two)->leadDelivered.isEmpty(), 10000);
+        QVERIFY(!m.r.item(one)->leadDelivered.isEmpty());
+        const QStringList got = m.submitted(a);
+        QCOMPARE(got.size(), 3);
+        QVERIFY(got[1].endsWith(QStringLiteral("first question</cortland>")));
+        QVERIFY(got[2].endsWith(QStringLiteral("second question</cortland>")) && !got[2].contains(QStringLiteral("first")));
+        for (const QString& id : {one, two}) {
+            QVERIFY(m.r.item(id)->unsent.isEmpty());
+            QVERIFY(m.r.item(id)->leadNote.isEmpty());
+            QVERIFY(!m.r.needsYou(id));
+        }
+    }
+
+    // The lead begins a turn between the paste and Enter: Enter waits for the
+    // end of that turn. The question is typed once, and stays the lead's.
+    void agentMailTurnBeginsBeforeEnter() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qwtac");
+        const QString lead = m.agent(a);
+        QVERIFY(!lead.isEmpty());
+        m.mode(a, "slow-echo 1");
+        m.ask(lead, id, QStringLiteral("which one?"));
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("which one?</cortland>"), 5000);
+        QVERIFY(m.status(lead, QStringLiteral("busy")));
+        QTest::qWait(4000);
+        QVERIFY2(!m.raw(a).contains('\r'), m.raw(a).constData());
+        QVERIFY(m.r.item(id)->unsent.isEmpty());
+        QVERIFY(!m.r.item(id)->leadAsked.isEmpty());
+        m.mode(a, "");
+        QVERIFY(m.status(lead, QStringLiteral("done")));
+        QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), 8000);
+        QCOMPARE(m.submitted(a).size(), 1);
+        QCOMPARE(m.raw(a).count("which one?"), 1);
+        QVERIFY(m.r.item(id)->unsent.isEmpty());
+        QVERIFY(!m.r.needsYou(id));
+    }
+
+    // Cortland's own mail left in the lead's box: a question settled before
+    // Enter (no Unsent card), or one whose Enter the lead ignored (a card).
+    // The next question sends it, then follows it, and the card goes. An
+    // Enter ignored again leaves the box unknown: the question is yours.
+    void agentMailLeftoverGoesFirst_data() {
+        QTest::addColumn<QString>("how");
+        for (const char* how : {"settled", "ignored", "ignored again"}) QTest::newRow(how) << QString::fromLatin1(how);
+    }
+    void agentMailLeftoverGoesFirst() {
+        QFETCH(QString, how);
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), one = QStringLiteral("qwtad"), two = QStringLiteral("qwtae");
+        const QString lead = m.agent(a);
+        QVERIFY(!lead.isEmpty());
+        const bool settled = how == QLatin1String("settled"), again = how == QLatin1String("ignored again");
+        m.mode(a, settled ? "slow-echo 1" : "ignore-enter");
+        m.ask(lead, one, QStringLiteral("earlier"));
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("earlier</cortland>"), 5000);
+        if (settled) {
+            queue::Item it = *m.r.item(one);
+            QVERIFY(queue::apply(it, queue::Event::Answer));
+            QVERIFY(queue::saveItem(m.r.q.qdir, it));
+            QTest::qWait(1500);
+            QVERIFY(!m.raw(a).contains('\r'));
+            QVERIFY(m.r.item(one)->unsent.isEmpty());
+        } else {
+            QTRY_COMPARE_WITH_TIMEOUT(m.r.item(one)->unsent, QStringLiteral("question"), 8000);
+        }
+        QVERIFY(m.box(a).contains(QStringLiteral("earlier")));
+        if (!again) m.mode(a, "");
+        m.ask(lead, two, QStringLiteral("later"));
+        if (again) {
+            QTRY_VERIFY2_WITH_TIMEOUT(m.r.item(two)->leadNote.startsWith(QStringLiteral("Not sent to the lead")),
+                                      qPrintable(m.r.item(two)->leadNote), 10000);
+            QVERIFY(!m.raw(a).contains("later"));
+            QCOMPARE(m.raw(a).count('\r'), 2);
+            QCOMPARE(m.r.item(one)->unsent, QStringLiteral("question"));
+            return;
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(two)->leadDelivered.isEmpty(), 10000);
+        const QStringList got = m.submitted(a);
+        QCOMPARE(got.size(), 2);
+        QVERIFY(got[0].contains(QStringLiteral("earlier")) && !got[0].contains(QStringLiteral("later")));
+        QVERIFY(got[1].endsWith(QStringLiteral("later</cortland>")) && !got[1].contains(QStringLiteral("earlier")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(one)->unsent.isEmpty(), 5000);
+        QVERIFY(m.r.item(two)->leadNote.isEmpty());
+        QVERIFY(m.r.item(two)->unsent.isEmpty());
+        QVERIFY(!m.r.needsYou(two));
+    }
+
+    // The person's text in the lead's box, by itself or after Cortland's own
+    // leftover: nothing is typed or sent there, a turn's length doesn't count
+    // as waiting on them, and then the question is theirs. Once they clear
+    // the box, the leftover's card goes.
+    void agentMailTheirTextStillHoldsQuestions_data() {
+        QTest::addColumn<bool>("leftover");
+        QTest::newRow("theirs") << false;
+        QTest::newRow("after a leftover") << true;
+    }
+    void agentMailTheirTextStillHoldsQuestions() {
+        QFETCH(bool, leftover);
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), one = QStringLiteral("qwtaf"), two = QStringLiteral("qwtag");
+        const QString lead = m.agent(a);
+        QVERIFY(!lead.isEmpty());
+        if (leftover) {
+            m.mode(a, "ignore-enter");
+            m.ask(lead, one, QStringLiteral("earlier"));
+            QTRY_COMPARE_WITH_TIMEOUT(m.r.item(one)->unsent, QStringLiteral("question"), 8000);
+            m.mode(a, "");
+        }
+        const qsizetype enters = m.raw(a).count('\r');
+        m.type(lead, "my words");
+        QTRY_VERIFY_WITH_TIMEOUT(m.box(a).endsWith(QStringLiteral("my words")), 5000);
+        QVERIFY(m.status(lead, QStringLiteral("busy")));
+        m.ask(lead, two, QStringLiteral("later"));
+        QTest::qWait(3500);
+        QVERIFY(!m.r.item(two)->leadAsked.isEmpty());  // the lead is busy, not absent
+        QVERIFY(m.status(lead, QStringLiteral("done")));
+        QTRY_VERIFY2_WITH_TIMEOUT(m.r.item(two)->leadNote.startsWith(QStringLiteral("Not sent to the lead")),
+                                  qPrintable(m.r.item(two)->leadNote), 10000);
+        QVERIFY(m.r.item(two)->leadNote.endsWith(QStringLiteral("its input box may hold text nobody sent")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(two), 5000);
+        QVERIFY(!m.raw(a).contains("later"));
+        QCOMPARE(m.raw(a).count('\r'), enters);
+        QVERIFY(m.box(a).endsWith(QStringLiteral("my words")));
+        if (!leftover) return;
+        QCOMPARE(m.r.item(one)->unsent, QStringLiteral("question"));
+        m.type(lead, "\x03");
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(one)->unsent.isEmpty(), 5000);
+        QVERIFY(m.r.item(one)->unsentPane.isEmpty() && m.r.item(one)->unsentNote.isEmpty());
+    }
+
+    // A real worker's question the lead's Enter was ignored on: its Unsent
+    // note goes when the person answers it, with the text still in the box.
+    void agentMailUnsentGoesWithTheAnswer() {
+        MailRig m;
+        if (!QFileInfo(m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("lead");
+        const QString lead = m.agent(a, QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; "
+                                                       "\"$CTL\" queue add --file $d/plan.md >$d/add.out 2>&1;"),
+                                     m.r.leadPane);
+        QVERIFY(!lead.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItems(m.r.q.qdir).size(), 1, 10000);
+        const QString id = queue::loadItems(m.r.q.qdir).first().id;
+        m.mode(a, "ignore-enter");
+        QVERIFY(m.r.run(id));
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("question"), 30000);
+        QCOMPARE(m.r.item(id)->state, queue::State::Blocked);
+        QVERIFY(m.send(m.r.show(id).value(QStringLiteral("pane")).toString(), QStringLiteral("Yes, merge it.")));
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->state, queue::State::Running, 5000);
+        QVERIFY(m.r.item(id)->unsent.isEmpty());
+        QVERIFY(m.box(a).contains(QStringLiteral("kind=\"question\"")));
     }
 
     // proposal_added to a planning agent that ignores Enter: the first item

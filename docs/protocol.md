@@ -2980,7 +2980,9 @@ blocked: why the question is yours and not the lead's: "The lead escalated: …"
 "Not sent to the lead (pane …): …", …), unsent?, unsent_pane?, unsent_note?
 (Cortland's message to an agent's pane for this item that it couldn't confirm
 was sent, or that waits on you: `question`, `answer`, `feedback` or
-`proposal`, the pane, and why; until `queue_unsent_clear`), unsent_stage? (with `unsent`: `held`, never typed
+`proposal`, the pane, and why; until `queue_unsent_clear`, or by itself once it's
+moot: the pane's input box is empty again, the question is settled, or the
+item moves on), unsent_stage? (with `unsent`: `held`, never typed
 and waiting on you, or `unconfirmed`, typed but not seen taken),
 worker_conversation?, worker_workspace?,
 reviewer_conversation?, reviewer_workspace? (the run's worker's and reviewer's

@@ -483,6 +483,7 @@ QJsonObject DaemonSession::agentStateJson() const {
     obj[QStringLiteral("staleHelper")] = staleHelper;
     // Survives a takeover: mail must not land on text nobody sent.
     if (inputBox.draft()) obj[QStringLiteral("inputDraft")] = true;
+    if (inputBox.onlyMail()) obj[QStringLiteral("inputOnlyMail")] = true;
     if (!name().isEmpty()) obj[QStringLiteral("name")] = name();
     if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
     if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
@@ -505,7 +506,13 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
         }
     }
     staleHelper = obj.value(QStringLiteral("staleHelper")).toBool(false);
-    if (obj.value(QStringLiteral("inputDraft")).toBool()) inputBox.setUnknown();
+    if (obj.value(QStringLiteral("inputDraft")).toBool()) {
+        // It may be mail nobody confirmed; nothing else, only if it says so.
+        inputBox.setUnknown();
+        const bool only = obj.value(QStringLiteral("inputOnlyMail")).toBool();
+        inputBox.mailTyped(only);
+        if (only) inputBox.entered();  // it may have been: a turn from here on may take it
+    }
     if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
     if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
     if (obj.contains(QStringLiteral("tabTitle")))
@@ -1555,7 +1562,7 @@ void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) 
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         // What the window's terminal sends by itself (focus and mouse
         // reports, replies to the program's queries) isn't someone typing.
-        if (s->feedInputBox(payload)) s->lastUserInputMs = nowMs;
+        if (feedInputBox(s, payload)) s->lastUserInputMs = nowMs;
         if (s->agent) s->agent->handleInput(payload);
         s->pty->write(payload);
         if (PtyAttachment* att = s->findAttachment(client)) {
@@ -1740,7 +1747,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         // next cortlandd holds the pane's mail from the start, before any key
         // the person presses can clear it.
         if (const auto mail = m_outbox.constFind(s->paneId());
-            mail != m_outbox.cend() && !mail->isEmpty() && mail->first().stage != OutMail::Queued)
+            mail != m_outbox.cend() && !mail->isEmpty() && mail->first().typed())
             agentState[QStringLiteral("inputDraft")] = true;
         sObj[QStringLiteral("agentState")] = agentState;
 

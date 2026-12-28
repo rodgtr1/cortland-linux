@@ -82,12 +82,23 @@ public:
     // later means none did.
     quint64 changes() const { return m_changes; }
 
+    // It may hold mail Cortland typed.
+    bool mail() const { return m_mail && draft(); }
+    // All it may hold is mail Cortland typed: no key has reached it since,
+    // and no turn began that may have been the agent taking it late.
+    bool onlyMail() const { return mail() && !m_touched && !m_maybeTaken; }
+
     void clear();       // known empty
     void setUnknown();  // holds text whose length isn't known (Cortland's paste, a draft kept over a restart)
+    // Cortland typed its mail into it; `only`: with nothing else there.
+    void mailTyped(bool only = true);
+    // A turn began that Cortland wasn't waiting for: once Enter has been
+    // pressed on its mail, that may be the agent taking it, or not.
+    void turnBegan() { m_maybeTaken = m_maybeTaken || m_entered; }
     // Cortland pressed Enter on its own paste: until the agent takes it,
     // it's below whatever is typed next.
     void entered();
-    void taken() { m_below = false; }
+    void taken();
 
 private:
     enum Text { Empty, Counted, Unknown };
@@ -103,6 +114,10 @@ private:
     bool m_backslash = false;  // ends in a backslash: Enter adds a line
     bool m_below = false;      // text under m_text: not its to clear
     bool m_typed = false;
+    bool m_mail = false;        // Cortland's mail went in
+    bool m_touched = false;     // and a key was pressed there since
+    bool m_entered = false;     // Cortland pressed Enter on it
+    bool m_maybeTaken = false;  // and a turn began later
     bool m_atMenu = false;
     bool m_paste = false;      // inside a bracketed paste
     QByteArray m_pending;      // an escape sequence still coming in

@@ -1076,6 +1076,8 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
             item->leadAsked.clear();
             item->leadDelivered.clear();
             item->leadNote.clear();
+            // Nor is there anything to look after in the last one's message.
+            if (item->unsent == QLatin1String("question")) queue::clearUnsent(*item);
             queue::saveItem(qdir, *item);
             queueEndDraft(qdir, *item);  // a draft was for the last one
             queueRouteQuestion(root, *item, childId, question, yours);

@@ -197,6 +197,13 @@ struct DaemonSession {
     // there: the person typed without Enter, or Cortland's mail went
     // unconfirmed. Mail waits rather than land on it (daemontasks.cpp).
     agentmail::InputBox inputBox;
+    // The last mail Cortland typed there, while it may still be in the box
+    // (InputBox::onlyMail): a later question may send it, then follow it.
+    struct Leftover {
+        bool question = false;  // a lead's question: stale at worst, so any mail may send it
+        bool tried = false;     // Enter was pressed for it again, and nothing came of it
+        quint64 outputAt = 0;   // the pane's output bytes before it was typed
+    } leftover;
     // Keys on their way to the pane, before the agent's state hears of them.
     // Returns whether any was pressed (InputBox::feed).
     bool feedInputBox(const QByteArray& bytes);
@@ -299,8 +306,8 @@ public:
     }
     // Mail for a queue item, as its lead's answer or Send back types it.
     void deliverMailForTest(const QString& paneId, const QString& envelope, const QString& root, const QString& item,
-                            const QString& kind) {
-        deliverMail(paneId, envelope, {root, item, kind, {}});
+                            const QString& kind, const QString& stamp = {}) {
+        deliverMail(paneId, envelope, {root, item, kind, stamp});
     }
     int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
     // As if a pane were opening the queue tab `tab` (queueTabKey) of root's
@@ -522,6 +529,13 @@ private:
     void mailOutcome(const QString& paneId, const MailTag& tag, MailOutcome outcome, const QString& why);
     bool mailStillWanted(const QString& paneId, const MailTag& tag) const;
     void scheduleFlush(const QString& paneId, int ms);
+    // Keys for a pane's input box (DaemonSession::feedInputBox). When they
+    // leave it empty of mail Cortland couldn't confirm, the Queue's notes
+    // about that mail go too.
+    bool feedInputBox(DaemonSession* s, const QByteArray& bytes);
+    // `paneId`'s box is empty again: clears the notes that mail may sit
+    // unsent there (`questionsOnly`: a lead's questions', not other mail's).
+    void mailBoxEmptied(const QString& paneId, bool questionsOnly = false);
     // A queue worker's pane: its item, for mail to it (empty: not one).
     MailTag workerMailTag(const QString& paneId, const QString& kind);
     bool tellLead(const QString& childId, const QString& lead, const QString& from, const QString& text,
@@ -1458,7 +1472,13 @@ private:
     struct OutMail {
         QString envelope;
         MailTag tag;
-        enum Stage { Queued, Pasted, Entered } stage = Queued;
+        // Clearing: not typed yet; Enter was pressed on Cortland's own
+        // earlier mail in the box, and this waits for the agent to take that.
+        enum Stage { Queued, Clearing, Pasted, Entered } stage = Queued;
+        // Queued, though its text is in the box: the agent began a turn
+        // before Enter, which is pressed once that turn is over.
+        bool inBox = false;
+        bool typed() const { return inBox || stage == Pasted || stage == Entered; }
         QString sessionId;      // the session it was typed into
         qint64 stageMs = 0;     // when it reached its stage
         quint64 outputAt = 0;   // the pane's output bytes then

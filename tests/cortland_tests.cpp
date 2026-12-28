@@ -2318,6 +2318,48 @@ private slots:
         QVERIFY(mail.changes() != seen);
     }
 
+    // Whether all the box may hold is mail Cortland typed: until a key is
+    // pressed in it, or a turn that may have taken the mail after its Enter.
+    void agentMailInputBoxKnowsItsOwnMail() {
+        using Box = agentmail::InputBox;
+        const auto typed = [] {
+            Box b;
+            b.mailTyped();
+            return b;
+        };
+        QVERIFY(!Box().onlyMail());
+        Box b = typed();
+        QVERIFY(b.mail() && b.onlyMail());
+        b.feed("\x1b[I\x1b[<0;1;1M");  // reports, not keys
+        b.turnBegan();                  // no Enter yet: not the mail's turn
+        b.feed("1", Box::AtMenu);       // a menu's answers
+        b.feed("\x1b[B", Box::AtMenu);
+        b.feed("\r", Box::AtMenu);
+        QVERIFY(b.onlyMail());
+        for (const char* keys : {"x", "\x1b[D", "\x7f", "\x1b", "\x1b[200~x\x1b[201~"}) {
+            b = typed();
+            b.feed(keys);
+            QVERIFY2(b.mail() && !b.onlyMail(), keys);
+        }
+        b = typed();
+        b.feed("\x03", Box::Busy);  // the turn's; the box stays, but who knows
+        QVERIFY(b.mail() && !b.onlyMail());
+        b = typed();
+        b.feed("\x03");
+        QVERIFY(!b.draft() && !b.mail());
+        b = typed();
+        b.entered();
+        QVERIFY(b.onlyMail());
+        b.turnBegan();
+        QVERIFY(b.mail() && !b.onlyMail());
+        b = typed();
+        b.entered();
+        b.taken();
+        QVERIFY(!b.draft());
+        b.feed("x");
+        QVERIFY(b.draft() && !b.mail());
+    }
+
     // When mail may be typed into a pane, and whether it waits on the
     // person or on the agent.
     void agentMailWaitsForAnEmptyPrompt() {
@@ -2335,6 +2377,13 @@ private slots:
         g.state = "working";
         QVERIFY(agentmail::mailHold(g).why.contains("busy"));
         QVERIFY(!agentmail::mailHold(g).human);
+        // Text or typing there counts as waiting on the person only after it.
+        g.draft = true;
+        g.msSinceInput = 300;
+        QVERIFY(agentmail::mailHold(g).why.contains("busy"));
+        QVERIFY(!agentmail::mailHold(g).human);
+        g.draft = false;
+        g.msSinceInput = 5000;
         // Ready from a hook with nothing on screen: an idle notice, at its prompt.
         g.state = "ready";
         QVERIFY(agentmail::mailHold(g).why.isEmpty());
