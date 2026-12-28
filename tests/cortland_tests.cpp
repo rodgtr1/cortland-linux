@@ -20317,8 +20317,10 @@ private slots:
     void quitSaysHowManyLeadQueueWorkers() {
         Automation automation;
         automation.applyDaemonStateEvent({{"kind", "queue_leads"},
-            {"leads", QJsonArray{ledItem("q1", "running", "p1"), ledItem("q2", "blocked", "p1"), ledItem("q3", "ready", "p2")}}});
-        QCOMPARE(automation.queueLeadPanes(), QStringList{"p1"});
+            {"leads", QJsonArray{ledItem("q1", "running", "p1"), ledItem("q2", "blocked", "p1"), ledItem("q3", "ready", "p1"),
+                                 ledItem("q4", "ready", "p2"), ledItem("q5", "stale", "p2"), ledItem("q6", "draft", "p3")}}});
+        // Each once, with items in progress or only to start; not for drafts alone.
+        QCOMPARE(automation.queueLeadPanes(), (QStringList{"p1", "p2"}));
         QuitRig rig;
         QVERIFY(rig.window);
         const auto message = [&](const QStringList& leads) {
@@ -20330,6 +20332,20 @@ private slots:
         };
         QCOMPARE(message(automation.queueLeadPanes()),
                  QString("1 agent is working. 1 of them leads queue workers. Also running: npm."));
+        // Both kinds, in the prompt together.
+        rig.automation.insert("agentInbox", QVariantList{QVariantMap{{"paneId", "p2"}, {"state", "working"}, {"headless", true}}});
+        QCOMPARE(message(automation.queueLeadPanes()),
+                 QString("2 agents are working. 2 of them lead queue workers. 1 runs in the background, with no pane. Also running: npm."));
+        rig.automation.insert("agentInbox", QVariantList{});
+        // One with items only to start; then a draft alone; then all finished.
+        const auto leading = [&](const QJsonArray& items) {
+            automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", items}});
+            return message(automation.queueLeadPanes());
+        };
+        QCOMPARE(leading({ledItem("q1", "ready", "p1")}),
+                 QString("1 agent is working. 1 of them leads queue workers. Also running: npm."));
+        QCOMPARE(leading({ledItem("q1", "draft", "p1")}), QString("1 agent is working. Also running: npm."));
+        QCOMPARE(leading({}), QString("1 agent is working. Also running: npm."));
         // One that isn't in this window's prompt isn't counted.
         QCOMPARE(message({"elsewhere"}), QString("1 agent is working. Also running: npm."));
     }

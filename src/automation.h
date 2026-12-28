@@ -71,7 +71,8 @@ class Automation : public QObject {
     // every tag has failed (an unacknowledged failed command), for the
     // header's avatar.
     Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
-    // The panes that lead queue items in progress, for the quit prompt.
+    // The panes that lead queue items in progress or to start (not drafts
+    // alone), for the quit prompt.
     Q_PROPERTY(QStringList queueLeadPanes READ queueLeadPanes NOTIFY agentRowsChanged)
     // Each terminal pane's short id ("482"), by pane id; see panenames::shortId.
     Q_PROPERTY(QVariantMap shortIds READ shortIds NOTIFY agentRowsChanged)

@@ -1956,7 +1956,8 @@ questions; the reviewer checks the work.
   - With `confirm_close` off nothing is asked, except about unsaved edits.
     `cortland-ctl pane close` never asks.
   - Quitting can keep sessions, and a kept lead goes on leading: the quit
-    prompt only adds how many of the agents lead queue workers.
+    prompt only adds how many of the agents lead queue workers, those with
+    items only to start included.
 - **What goes to it:** a worker's question (`cortland-ctl ask`), when the
   item has a lead whose pane is open and runs an agent. It's typed into the
   lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`

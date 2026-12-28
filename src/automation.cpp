@@ -2040,7 +2040,7 @@ QStringList Automation::queueLeadPanes() const {
     QStringList out;
     for (const QJsonObject& o : m_queueLed) {
         const QString lead = o.value("lead").toString();
-        if (queueInProgress(o.value("state").toString()) && !out.contains(lead)) out << lead;
+        if (o.value("state").toString() != "draft" && !out.contains(lead)) out << lead;
     }
     return out;
 }
