@@ -96,6 +96,8 @@ struct ProcessResult {
     // as modified that use a filter that's off there, so may not be
     // (gitguard.h).
     QStringList unfiltered;
+    // And the hooks a commit or push there would skip.
+    gitguard::SkippedHooks skippedHooks;
 
     bool succeeded() const { return started && !timedOut && exitCode == 0; }
     // Decoded lossily: one byte that is not UTF-8 (a Latin-1 file in a diff)
@@ -215,6 +217,7 @@ struct RepositoryState {
     // diff), as sentences. A failed status fails the whole refresh instead.
     QStringList warnings;
     QStringList unfiltered;  // ProcessResult::unfiltered of its status
+    gitguard::SkippedHooks skippedHooks;  // and its skippedHooks
 };
 
 // MARK: - Pure parsing (exposed for tests)
@@ -249,7 +252,8 @@ public:
     QString repositoryRoot(const QString& path) const;
 
     // Reading
-    Result<QList<StatusEntry>> status(const QString& root, QStringList* unfiltered = nullptr) const;
+    Result<QList<StatusEntry>> status(const QString& root, QStringList* unfiltered = nullptr,
+                                     gitguard::SkippedHooks* skippedHooks = nullptr) const;
     Result<StatusSummary> statusSummary(const QString& root) const;
     Result<QString> currentBranch(const QString& root) const;
     // nullopt when the current branch has no upstream.

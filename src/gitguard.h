@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -9,8 +10,8 @@
 class QProcessEnvironment;
 
 // Keeps git, run by Cortland outside any sandbox, from running a program a
-// sandboxed agent supplied: a filter `.gitattributes` names, or a hook defined
-// in git config. Every place that starts git asks forCommand first
+// sandboxed agent supplied: a filter `.gitattributes` names, a hook defined in
+// git config, or one in a folder it can write. Every place that starts git asks forCommand first
 // (git::runGit, worktrees.cpp, cortlandd's git and its RPC for remote windows,
 // verify.cpp). What may run is one rule, shared with the commands that write a
 // worktree (worktree::safeCheckoutArgs).
@@ -34,6 +35,20 @@ bool isSandboxed(const QString& dir);
 
 // MARK: - Before a git command
 
+// Hooks that don't run, as an agent can change them, though plain git would
+// run them. Names are as people know them.
+struct SkippedHooks {
+    QString folder;      // ".husky"; empty when its hooks run, or it has none
+    QString link;        // the hook in it that's the reason, being a link an agent can change
+    QStringList config;  // those defined in git config, by name
+    bool isEmpty() const { return folder.isEmpty() && config.isEmpty(); }
+    // "The hooks in .husky were skipped."; empty when none were.
+    QString said() const;
+    QJsonObject toJson() const;
+    static SkippedHooks fromJson(const QJsonObject& o);
+    bool operator==(const SkippedHooks&) const = default;
+};
+
 struct Guard {
     QStringList args;     // to go before the subcommand
     QString refusal;      // why the command mustn't run at all; empty: it may
@@ -46,9 +61,14 @@ struct Guard {
     QStringList instead{};   // when set, run this and not the command asked about,
     QStringList after{};     // then, once it succeeded, this
     QString reflogAction{};  // and GIT_REFLOG_ACTION for it
+    // For a status: what a commit or push there wouldn't run.
+    SkippedHooks skipped{};
 };
 // What to add to `git <args>` run in `dir`. Nothing for a checkout no sandbox
-// has been in, and for a command that never reads files through a filter.
+// has been in, and for a command that never reads files through a filter and
+// runs no hook. Hooks an agent can change are skipped, never a reason to refuse.
+// A merge of a branch a sandbox has worked on counts too, wherever it goes:
+// it brings the agent's hooks along.
 // With a filter off, git would store or write the wrong form of a file, so one
 // that would do that to a file (stage, discard, merge) is refused, before it
 // changes anything. An `add`, `checkout`, `commit` or the like comes with
@@ -63,6 +83,9 @@ Guard afterFetch(const QString& dir, const QStringList& args, const Guard& befor
 // The same for a program that runs git itself (gh), through its environment.
 // Returns why it mustn't run, or empty.
 QString guardEnvironment(const QString& dir, QProcessEnvironment& env);
+
+// Which of the hooks for `events` ("pre-push") git doesn't run there.
+SkippedHooks skippedHooks(const QString& dir, const QStringList& events);
 
 // The files among `paths` (relative to the top of the checkout at `dir`) that
 // use a filter that's off there; nullopt when that can't be told. With a
@@ -110,10 +133,18 @@ QString commonDirOf(const QString& root);
 struct AgentPlaces {
     QStringList dirs;  // links resolved
     QString common;    // the git directory, among them: its config is protected
+    bool ownHooksSafe;  // and its hooks, unless a sandbox could have made it
     AgentPlaces(const QString& root, const QString& worktree);
     bool inside(const QString& path) const;
     // The config files sandboxes mount read-only (addGitDir in sandbox.cpp).
     bool isProtectedConfig(const QString& path) const;
+    // The repository's own hooks folder and what's in it, mounted read-only
+    // too. Never when a sandbox could have made the repository (ownHooksSafe).
+    bool isOwnHooks(const QString& path) const;
+    // Where `path` leads, there now or not, links resolved; nullopt when an
+    // agent could change that. `hooks`: a link in the repository's own hooks
+    // folder isn't its to change.
+    std::optional<QString> leadsTo(const QString& path, bool hooks = false) const;
     // Whether an agent could choose what's at `path`, there now or not: it's
     // in one of these folders, or reached through something in them.
     bool holds(const QString& path) const;
@@ -138,6 +169,20 @@ ConfigView readConfig(const QString& dir, const QStringList& gitArgs = {});
 // Why no git command may run with this config: it's read from a file an agent
 // can write, or would be if that existed. Empty when it may.
 QString configRefusal(const ConfigView& v, const AgentPlaces& agent);
+
+// The folder git takes hooks from with this config, and whether they may run:
+// those in the repository's own hooks folder (but for a repository a sandbox
+// could have made: ownHooksSafe) and in an absolute one outside
+// the agent's places do, unless one of them (or the folder) is a link into
+// those. `every`: whichever of the values set would count.
+struct HookFolder {
+    QString dir;
+    bool safe = true;
+    QString link;  // why not, when it's one hook: its name
+    // `-c core.hooksPath=/dev/null`, or nothing.
+    QStringList args() const;
+};
+HookFolder hookFolder(const ConfigView& v, const AgentPlaces& agent, bool every = false);
 
 // The filters and config hooks that must not run.
 struct Unsafe {

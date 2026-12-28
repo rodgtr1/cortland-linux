@@ -1568,8 +1568,11 @@ All additions are **additive on protocol v2** (`kProtocolVersion` stays `2`):
   `--upload-pack`, and unknown subcommands are rejected with an error.
   Where a sandboxed agent works or has worked (`src/gitguard.h`, by this
   host's own record, `sandboxed-checkouts.json` in its state folder),
-  `cortlandd` itself adds the `-c` settings that turn off filters and config
-  hooks an agent could supply. The reply's
+  `cortlandd` itself adds the `-c` settings that turn off filters and hooks an
+  agent could supply (for a `merge`, also where one has only worked in the
+  worktree of the branch being merged). With a `status`, the reply's
+  `skippedHooks` (`folder`, `link`, `config`) names those a commit or push
+  there would leave out, for the line by the Commit box. The reply's
   `unfiltered` then lists the files a `status --porcelain` shows as modified
   that use one. When git would read config an agent can write, it isn't run:
   `started: false`, `refused: true`, and why in `startError`. An `add`,

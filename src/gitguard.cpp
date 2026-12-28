@@ -95,9 +95,14 @@ QString commonDirOf(const QString& root) {
     return g.ok ? g.out.trimmed() : QString();
 }
 
+namespace {
+bool sandboxCouldMake(const QString& gitDir);
+}
+
 AgentPlaces::AgentPlaces(const QString& root, const QString& worktree) {
     const QString found = commonDirOf(root);
     common = found.isEmpty() ? QString() : resolved(found);
+    ownHooksSafe = !common.isEmpty() && !sandboxCouldMake(common);
     // The main checkout too, when that's a worktree's.
     const QString main = QFileInfo(common).fileName() == QLatin1String(".git") ? QFileInfo(common).path() : QString();
     dirs << common << resolved(worktree);
@@ -115,7 +120,11 @@ bool AgentPlaces::isProtectedConfig(const QString& p) const {
     return p.startsWith(each) && p.mid(each.size()).section(QLatin1Char('/'), 1) == QLatin1String("config.worktree");
 }
 
-bool AgentPlaces::holds(const QString& path) const {
+bool AgentPlaces::isOwnHooks(const QString& p) const {
+    return ownHooksSafe && within(p, common + QStringLiteral("/hooks"));
+}
+
+std::optional<QString> AgentPlaces::leadsTo(const QString& path, bool hooks) const {
     QStringList todo = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
     QString at;  // links resolved; empty for /
     int links = 0;
@@ -124,7 +133,7 @@ bool AgentPlaces::holds(const QString& path) const {
         if (part == QLatin1String(".")) continue;
         if (part == QLatin1String("..")) {
             // Out of a folder that could become a link to anywhere.
-            if (inside(at) && !dirs.contains(at) && !within(at, common)) return true;
+            if (inside(at) && !dirs.contains(at) && !within(at, common)) return std::nullopt;
             at = at.section(QLatin1Char('/'), 0, -2);
             continue;
         }
@@ -133,15 +142,20 @@ bool AgentPlaces::holds(const QString& path) const {
             at = next;
             continue;
         }
-        if (inside(next) || ++links > 40) return true;
+        if ((inside(next) && !(hooks && isOwnHooks(next))) || ++links > 40) return std::nullopt;
         std::error_code error;
         const QString to = QFile::decodeName(
             std::filesystem::read_symlink(QFile::encodeName(next).toStdString(), error).string().c_str());
-        if (error || to.isEmpty()) return true;
+        if (error || to.isEmpty()) return std::nullopt;
         if (to.startsWith(QLatin1Char('/'))) at.clear();
         todo = to.split(QLatin1Char('/'), Qt::SkipEmptyParts) + todo;
     }
-    return inside(at) && !isProtectedConfig(at);
+    return at;
+}
+
+bool AgentPlaces::holds(const QString& path) const {
+    const std::optional<QString> at = leadsTo(path);
+    return !at || (inside(*at) && !isProtectedConfig(*at));
 }
 
 bool ConfigView::has(const QString& section, const QString& subPrefix) const {
@@ -181,12 +195,17 @@ ConfigView readConfig(const QString& dir, const QStringList& gitArgs) {
 
 namespace {
 
+// A path as git's config has it, with ~ and %(prefix) filled in; empty when git
+// can't say.
+QString expanded(const ConfigView& v, const QString& path) {
+    if (!path.startsWith(QLatin1Char('~')) && !path.startsWith(QLatin1String("%(prefix)/"))) return path;
+    const Git g = ask(v.dir, {"-c", "cortland.path=" + path, "config", "-z", "--path", "--get", "cortland.path"}, 10000);
+    return g.ok ? g.out.section(QChar(0), 0, 0) : QString();
+}
+
 // The file an include names, or empty when git can't say.
 QString includedFile(const ConfigView& v, const ConfigEntry& e) {
-    if (e.value.startsWith(QLatin1Char('~')) || e.value.startsWith(QLatin1String("%(prefix)/"))) {
-        const Git g = ask(v.dir, {"-c", "cortland.path=" + e.value, "config", "-z", "--path", "--get", "cortland.path"}, 10000);
-        return g.ok ? g.out.section(QChar(0), 0, 0) : QString();
-    }
+    if (e.value.startsWith(QLatin1Char('~')) || e.value.startsWith(QLatin1String("%(prefix)/"))) return expanded(v, e.value);
     if (e.value.startsWith(QLatin1Char('/'))) return e.value;
     return e.file.isEmpty() || e.value.isEmpty() ? QString() : QFileInfo(e.file).path() + QLatin1Char('/') + e.value;
 }
@@ -270,6 +289,44 @@ QString configRefusal(const ConfigView& v, const AgentPlaces& agent) {
     return QStringLiteral("git would read config from %1, which an agent can write, so Cortland doesn't run it. "
                           "Run it in a terminal.")
         .arg(file);
+}
+
+QStringList HookFolder::args() const {
+    return safe ? QStringList() : QStringList{QStringLiteral("-c"), QStringLiteral("core.hooksPath=/dev/null")};
+}
+
+HookFolder hookFolder(const ConfigView& v, const AgentPlaces& agent, bool every) {
+    auto look = [&agent](const QString& path) {
+        HookFolder f{QDir::cleanPath(path), false, {}};
+        const std::optional<QString> at = agent.leadsTo(path, true);
+        auto agents = [&agent](const std::optional<QString>& p) { return !p || (agent.inside(*p) && !agent.isOwnHooks(*p)); };
+        if (agents(at)) {
+            if (agent.isOwnHooks(f.dir)) f.dir = resolved(f.dir);  // a link: where it leads says more
+            return f;
+        }
+        // A hook's name has no dot: not pre-commit.sample, or a library.
+        static const QRegularExpression hook(QStringLiteral("^[a-z0-9-]+$"));
+        for (const QFileInfo& e : QDir(*at).entryInfoList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot, QDir::Name)) {
+            if (!e.isSymLink() || !hook.match(e.fileName()).hasMatch() || !agents(agent.leadsTo(e.filePath(), true))) continue;
+            f.link = e.fileName();
+            return f;
+        }
+        f.safe = true;
+        return f;
+    };
+    QStringList values;
+    for (const ConfigEntry& e : v.entries)
+        if (e.section == QLatin1String("core") && e.name == QLatin1String("hookspath") && e.sub.isEmpty()) values << e.value;
+    if (values.isEmpty()) return look(agent.common + QStringLiteral("/hooks"));
+    HookFolder f;
+    for (qsizetype i = values.size(); i-- > 0;) {  // the last one counts
+        const QString path = expanded(v, values[i]);
+        if (path.isEmpty()) f = HookFolder{{}, false, {}};
+        else if (!path.startsWith(QLatin1Char('/'))) f = HookFolder{QDir::cleanPath(v.dir + QLatin1Char('/') + path), false, {}};
+        else f = look(path);
+        if (!f.safe || !every) break;
+    }
+    return f;
 }
 
 void Unsafe::add(const ConfigView& v, const AgentPlaces& agent, bool every, bool noHooks) {
@@ -415,6 +472,19 @@ Match match(const QString& dir, const QString& top) {
     return m;
 }
 
+// Whether a sandbox could have written all of the git directory `gitDir`,
+// hooks too: it's in a recorded workspace, and isn't the .git that workspace
+// had when it was recorded, which is mounted with its hooks read-only. One
+// below the workspace may have been too, but a folder around it can be moved
+// away and another put there.
+bool sandboxCouldMake(const QString& gitDir) {
+    const QMutexLocker lock(&recordMutex);
+    const Record r = readRecord();
+    return std::any_of(r.entries.cbegin(), r.entries.cend(), [&](const Entry& e) {
+        return within(gitDir, e.path) && (e.around || gitDir != e.path + QStringLiteral("/.git"));
+    });
+}
+
 }  // namespace
 
 void setRecordFile(const QString& path) {
@@ -535,11 +605,56 @@ struct Look {
     QString top;
     QStringList where;  // git's own options to find the repository there
     Unsafe unsafe;
+    ConfigView config;
+    HookFolder hooks;
+    QString common;
     bool sandboxed = false;
     bool filtersOff() const { return guard.refusal.isEmpty() && !unsafe.filters.isEmpty(); }
     // Has git fail rather than store or write a file that uses one.
-    void require() { guard.args = where + unsafe.args(true); }
+    void require() { guard.args = where + hooks.args() + unsafe.args(true); }
+    // Which hooks for `events` there are that don't run.
+    SkippedHooks skipped(const QStringList& events) const;
 };
+
+// `path` as people name it: from the top of the checkout, .git or home.
+QString shown(const QString& path, const QString& top, const QString& common) {
+    const QString home = QDir::homePath();
+    for (const QString& p : {path, resolved(path)}) {
+        if (within(p, common) && QFileInfo(common).fileName() == QLatin1String(".git"))
+            return QStringLiteral(".git") + p.mid(common.size());
+        if (p != top && within(p, top)) return p.mid(top.size() + 1);
+    }
+    return within(path, home) ? QStringLiteral("~") + path.mid(home.size()) : path;
+}
+
+SkippedHooks Look::skipped(const QStringList& events) const {
+    SkippedHooks s;
+    if (!sandboxed || !guard.refusal.isEmpty()) return s;
+    if (!hooks.safe && !hooks.dir.isEmpty() && std::any_of(events.cbegin(), events.cend(), [this](const QString& event) {
+            const QFileInfo f(hooks.dir + QLatin1Char('/') + event);
+            return f.isFile() && f.isExecutable();
+        })) {
+        s.folder = shown(hooks.dir, top, common);
+        s.link = hooks.link;
+    }
+    for (const QString& name : unsafe.hooks) {
+        bool enabled = true;
+        QStringList on;
+        for (const ConfigEntry& e : config.entries) {
+            if (e.section != QLatin1String("hook") || e.sub != name) continue;
+            if (e.name == QLatin1String("enabled")) {
+                const QString value = e.value.toLower();
+                enabled = value != QLatin1String("false") && value != QLatin1String("no") && value != QLatin1String("off") &&
+                          value != QLatin1String("0");
+            } else if (e.name == QLatin1String("event")) {
+                if (e.value.isEmpty()) on.clear();  // starts the list again
+                else on << e.value;
+            }
+        }
+        if (enabled && std::any_of(on.cbegin(), on.cend(), [&](const QString& event) { return events.contains(event); })) s.config << name;
+    }
+    return s;
+}
 
 Look look(const QString& dir, bool required = false) {
     Look l;
@@ -578,7 +693,10 @@ Look look(const QString& dir, bool required = false) {
     if (const QString why = addOtherBranches(v, agent); !why.isEmpty()) return refuse(why);
     l.unsafe.add(v, agent, every);
     if (const QString why = l.unsafe.refusal(); !why.isEmpty()) return refuse(why);
-    l.guard.args = l.where + l.unsafe.args(required);
+    l.hooks = hookFolder(v, agent, every);
+    l.config = v;
+    l.common = common;
+    l.guard.args = l.where + l.hooks.args() + l.unsafe.args(required);
     l.guard.filters = l.unsafe.filters;
     return l;
 }
@@ -592,13 +710,13 @@ qsizetype subcommandAt(const QStringList& args) {
 }
 
 // These never look at a file of the work tree through a filter, nor write the
-// index or a ref, for which git runs hooks its config names. Writing the index
-// also reads again any file as new as it is. Any other subcommand is taken to
+// index or a ref or push, for which git runs hooks. Writing the index also
+// reads again any file as new as it is. Any other subcommand is taken to
 // do either, so that a new one is guarded.
 bool readsNoFiles(const QString& sub, const QStringList& args) {
     static const QSet<QString> none{
         "cat-file", "check-attr", "check-ref-format", "cherry", "commit-tree", "config",    "diff-tree", "for-each-ref", "init",    "log",
-        "ls-files", "ls-remote",  "ls-tree",          "merge-base", "push",    "reflog",    "remote",    "rev-list",     "rev-parse", "show-ref",
+        "ls-files", "ls-remote",  "ls-tree",          "merge-base", "reflog",    "remote",    "rev-list",     "rev-parse", "show-ref",
         "version"};
     // To read one, not to set or delete it.
     if (sub == QLatin1String("symbolic-ref"))
@@ -835,9 +953,56 @@ Guard unlessFiltered(const Look& l, const Converted& c) {
     return l.guard;
 }
 
+// The guard for `git merge <rest>` into a checkout no sandbox has been in, by
+// whether one has been in the worktree of a branch it merges, there still or
+// not: the hooks it would run after are then what the agent wrote. For an
+// --abort, the branches of the merge that's going on. Only hooks are judged.
+Guard forMergeOf(const QString& top, const QStringList& rest, bool ending) {
+    if (top.isEmpty()) return {};
+    QStringList branches;
+    if (ending) {
+        branches = ask(top, {"for-each-ref", "--points-at=MERGE_HEAD", "--format=%(refname)", "refs/heads"})
+                       .out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    } else {
+        for (const QString& a : rest)
+            if (!a.startsWith(QLatin1Char('-'))) branches << a;
+    }
+    for (QString& b : branches)
+        if (b.startsWith(QLatin1String("refs/heads/"))) b.remove(0, 11);
+    if (branches.isEmpty()) return {};
+    QStringList places;
+    QString path;
+    for (const QString& line : ask(top, {"worktree", "list", "--porcelain"}).out.split(QLatin1Char('\n'))) {
+        if (line.startsWith(QLatin1String("worktree "))) path = line.mid(9);
+        else if (line.startsWith(QLatin1String("branch refs/heads/")) && branches.contains(line.mid(18))) places << path;
+    }
+    const QString common = resolved(commonDirOf(top));
+    const QString main = QFileInfo(common).fileName() == QLatin1String(".git") ? QFileInfo(common).path() : top;
+    for (QString b : std::as_const(branches)) places << worktreesFolder(main) + QLatin1Char('/') + b.replace(QLatin1Char('/'), QLatin1Char('-'));
+    for (const QString& place : std::as_const(places)) {
+        const Match m = match(place, QFileInfo::exists(place) ? checkoutAt(place) : QString());
+        if (!m.sandboxed) continue;
+        AgentPlaces agent(top, place);
+        agent.dirs += m.roots;
+        const ConfigView v = readConfig(top);
+        HookFolder hooks = hookFolder(v, agent);
+        if (!v.error.isEmpty() || agent.common.isEmpty()) hooks.safe = false;
+        Unsafe unsafe;
+        unsafe.add(v, agent);
+        unsafe.filters.clear();
+        Guard g;
+        g.refusal = unsafe.refusal();
+        g.args = hooks.args() + unsafe.args(false);
+        return g;
+    }
+    return {};
+}
+
 // The guard for a command that stages, commits or writes the person's files.
 Guard forWrite(const QString& dir, const QString& sub, const QStringList& rest) {
     Look l = look(dir);
+    if (!l.sandboxed && sub == QLatin1String("merge"))
+        return forMergeOf(l.top, rest, rest.contains(QLatin1String("--abort")) || rest.contains(QLatin1String("--continue")));
     if (!l.sandboxed || !l.guard.refusal.isEmpty() || l.top.isEmpty()) return l.guard;
     if (sub == QLatin1String("add")) {
         Guard g = l.filtersOff() ? unlessFiltered(l, stagedBy(l, dir, rest)) : l.guard;
@@ -896,6 +1061,17 @@ Guard forCommand(const QString& dir, const QStringList& args, bool privateIndex)
     const QStringList rest = args.mid(at + 1);
     if (readsNoFiles(sub, rest)) return {};
     if (sub == QLatin1String("worktree")) {
+        if (rest.value(0) == QLatin1String("add")) {
+            // It runs post-checkout. What it writes is the caller's to look at
+            // (worktree::safeCheckoutArgs).
+            Look l = look(dir);
+            if (!l.sandboxed || l.top.isEmpty()) return {};
+            if (!l.guard.refusal.isEmpty()) l.hooks.safe = false;
+            l.unsafe.filters.clear();
+            Guard g;
+            g.args = l.hooks.args() + (l.unsafe.refusal().isEmpty() ? l.unsafe.args(false) : QStringList());
+            return g;
+        }
         // Without --force, `remove` runs a git status in that worktree, with
         // the settings given here.
         if (rest.value(0) != QLatin1String("remove") || rest.contains(QLatin1String("--force")) || rest.contains(QLatin1String("-f")))
@@ -912,7 +1088,36 @@ Guard forCommand(const QString& dir, const QStringList& args, bool privateIndex)
     if (sub == QLatin1String("rebase") || sub == QLatin1String("clone")) return {};
     if (writesFiles(sub) && !(privateIndex && sub == QLatin1String("add"))) return forWrite(dir, sub, rest);
     // Puts a snapshot's files back: never one in the wrong form.
-    return look(dir, sub == QLatin1String("checkout-index")).guard;
+    Look l = look(dir, sub == QLatin1String("checkout-index"));
+    // What a commit or a push runs, git's own housekeeping aside.
+    static const QStringList events{"pre-commit",        "prepare-commit-msg",    "commit-msg", "post-commit",
+                                    "post-index-change", "reference-transaction", "pre-push"};
+    if (sub == QLatin1String("status")) l.guard.skipped = l.skipped(events);
+    return l.guard;
+}
+
+SkippedHooks skippedHooks(const QString& dir, const QStringList& events) { return look(dir).skipped(events); }
+
+QString SkippedHooks::said() const {
+    QStringList out;
+    if (!folder.isEmpty())
+        out << (link.isEmpty() ? QStringLiteral("The hooks in %1 were skipped.").arg(folder)
+                               : QStringLiteral("The hooks in %1 were skipped, as %1/%2 is a link an agent can change.").arg(folder, link));
+    if (!config.isEmpty())
+        out << (config.size() == 1 ? QStringLiteral("The hook \"%1\" in git's config was skipped.").arg(config.first())
+                                   : QStringLiteral("These hooks in git's config were skipped: %1.").arg(fileList(config)));
+    return out.join(QLatin1Char(' '));
+}
+
+QJsonObject SkippedHooks::toJson() const {
+    if (isEmpty()) return {};
+    return {{QStringLiteral("folder"), folder}, {QStringLiteral("link"), link}, {QStringLiteral("config"), QJsonArray::fromStringList(config)}};
+}
+
+SkippedHooks SkippedHooks::fromJson(const QJsonObject& o) {
+    SkippedHooks s{o.value(QLatin1String("folder")).toString(), o.value(QLatin1String("link")).toString(), {}};
+    for (const QJsonValue& v : o.value(QLatin1String("config")).toArray()) s.config << v.toString();
+    return s;
 }
 
 Guard afterFetch(const QString& dir, const QStringList& args, const Guard& before) {

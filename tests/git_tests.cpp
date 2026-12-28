@@ -2245,6 +2245,335 @@ private slots:
         QVERIFY(rig.ran());
     }
 
+    // MARK: - No hook an agent can change
+
+private:
+    // A clone whose hooks note that they ran, and every git command Cortland
+    // runs there that can run one.
+    struct HookRig : PullRig {
+        const QString log = clone + "-hooks", side = clone + ".worktrees/side";
+        int n = 0;
+        HookRig() : PullRig(true) {}
+        // Hooks for all of git's events in `dir`.
+        void plant(const QString& dir) const {
+            QDir().mkpath(dir);
+            for (const char* event : {"pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-merge-commit", "post-merge",
+                                      "pre-push", "post-checkout", "post-index-change", "reference-transaction", "pre-rebase", "post-rewrite"})
+                hook(dir + '/' + event);
+        }
+        void hook(const QString& path) const {
+            WorktreeRig::write(path, "#!/bin/sh\necho $(basename \"$0\") >> '" + log.toUtf8() + "'\n");
+            QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        // As in a terminal, with no guard.
+        static bool plain(const QString& dir, const QStringList& args) {
+            QProcess p;
+            p.start("git", QStringList{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@t"} + args);
+            return p.waitForFinished() && p.exitCode() == 0;
+        }
+        static bool quiet(const QString& dir, const QStringList& args) { return plain(dir, QStringList{"-c", "core.hooksPath=/dev/null"} + args); }
+        QStringList ran() const {
+            if (!QFileInfo::exists(log)) return {};
+            const QStringList out = QString::fromUtf8(WorktreeRig::read(log)).split('\n', Qt::SkipEmptyParts);
+            QFile::remove(log);
+            return out;
+        }
+        // Each command, what it must have run when hooks do, and what it ran.
+        struct Did {
+            const char* what;
+            QString event;
+            bool ok;
+            QStringList ran;
+        };
+        QList<Did> everything() {
+            const git::Service s;
+            QList<Did> out;
+            const QByteArray text = "edit " + QByteArray::number(++n) + '\n';
+            auto edit = [&](const QString& root) { WorktreeRig::write(root + "/mine.txt", text); };
+            auto did = [&](const char* what, const char* event, bool ok) { out << Did{what, event, ok, ran()}; };
+            ran();
+            edit(clone);
+            did("stage", "post-index-change", s.stage(clone, "mine.txt").ok());
+            did("unstage", "post-index-change", s.unstage(clone, "mine.txt").ok());
+            did("stage all", "post-index-change", s.stageAll(clone).ok());
+            did("unstage all", "post-index-change", s.unstageAll(clone).ok());
+            (void)s.stageAll(clone);
+            ran();
+            did("commit", "pre-commit", s.commit(clone, "mine " + QString::number(n)).ok());
+            WorktreeRig::write(clone + "/mine.txt", "undo me\n");
+            did("discard", "post-checkout", discardOf(clone, "mine.txt").ok());
+            upstream.write("theirs.txt", text);
+            upstream.commitAll("theirs " + QString::number(n));
+            did("fetch", "reference-transaction", s.fetch(clone).ok());
+            did("pull", "post-merge", s.pull(clone).ok());
+            (void)quiet(upstream.path, {"config", "receive.denyCurrentBranch", "ignore"});
+            did("push", "pre-push", s.push(clone).ok());
+            (void)quiet(upstream.path, {"reset", "-q", "--hard"});
+            // A worktree's Commit all, and its merge.
+            if (!QFileInfo::exists(side)) (void)quiet(clone, {"worktree", "add", "-q", "-b", "side", side});
+            WorktreeRig::write(side + "/side.txt", text);
+            did("commit all", "pre-commit", worktree::commitAll(side, "side " + QString::number(n)).value.has_value());
+            did("merge", "post-merge", worktree::merge("side", clone).value.has_value());
+            // The push of Open PR; there's no GitHub to open one on.
+            (void)quiet(clone, {"checkout", "-q", "-B", "topic" + QString::number(n)});
+            ran();
+            (void)gh::createPullRequest(clone, "main", "T", "B", false);
+            did("open PR", "pre-push", plain(clone, {"rev-parse", "--verify", "-q", "refs/remotes/origin/topic" + QString::number(n)}));
+            (void)quiet(clone, {"checkout", "-q", "main"});
+            ran();
+            return out;
+        }
+    };
+
+private slots:
+    void onlyHooksNoAgentCanChangeRun_data() {
+        QTest::addColumn<QString>("path");    // core.hooksPath; CLONE and OUT filled in
+        QTest::addColumn<QString>("folder");  // where the hooks are
+        QTest::addColumn<QString>("link");    // from, then where it leads
+        QTest::addColumn<QString>("shown");   // empty: they run
+        QTest::newRow("in the checkout") << ".husky" << "CLONE/.husky" << "" << ".husky";
+        QTest::newRow("Husky's") << ".husky/_" << "CLONE/.husky/_" << "" << ".husky/_";
+        QTest::newRow("in the checkout, by its whole path") << "CLONE/.husky" << "CLONE/.husky" << "" << ".husky";
+        QTest::newRow("in its worktrees") << "CLONE.worktrees/hooks" << "CLONE.worktrees/hooks" << "" << "CLONE.worktrees/hooks";
+        QTest::newRow("outside, but a link into the checkout") << "OUT/linked" << "CLONE/.husky" << "OUT/linked>CLONE/.husky" << ".husky";
+        QTest::newRow("in .git/hooks") << "" << "CLONE/.git/hooks" << "" << "";
+        QTest::newRow("in .git/hooks, by its whole path") << "CLONE/.git/hooks" << "CLONE/.git/hooks" << "" << "";
+        QTest::newRow("outside") << "OUT/hooks" << "OUT/hooks" << "" << "";
+        QTest::newRow("in .git/hooks, one a link into the checkout")
+            << "" << "CLONE/.git/hooks" << "CLONE/.git/hooks/pre-commit>../../scripts/pre-commit" << ".git/hooks";
+        QTest::newRow("outside, one a link into the checkout") << "OUT/hooks" << "OUT/hooks" << "OUT/hooks/pre-commit>CLONE/scripts/pre-commit" << "OUT/hooks";
+        QTest::newRow("in .git/hooks, one a link outside") << "" << "CLONE/.git/hooks" << "CLONE/.git/hooks/pre-commit>OUT/pre-commit" << "";
+        QTest::newRow("in .git/hooks, one a link to its neighbour") << "" << "CLONE/.git/hooks" << "CLONE/.git/hooks/pre-commit>shared.sh" << "";
+    }
+    void onlyHooksNoAgentCanChangeRun() {
+        QFETCH(QString, path);
+        QFETCH(QString, folder);
+        QFETCH(QString, link);
+        QFETCH(QString, shown);
+        HookRig rig;
+        // No GitHub, and no gh of the person's.
+        const QByteArray oldPath = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        const QString out = QFileInfo(rig.parent.path()).canonicalFilePath() + "/out";
+        QVERIFY(QDir().mkpath(out + "/bin") && QDir().mkpath(rig.clone + "/scripts"));
+        WorktreeRig::write(out + "/bin/gh", "#!/bin/sh\nexit 1\n");
+        QFile::setPermissions(out + "/bin/gh", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        qputenv("PATH", (out + "/bin:").toUtf8() + oldPath);
+        auto filled = [&](QString s) { return s.replace("CLONE", rig.clone).replace("OUT", out); };
+        rig.plant(filled(folder));
+        if (!link.isEmpty()) {
+            const QString from = filled(link.section('>', 0, 0)), to = filled(link.section('>', 1));
+            if (from.endsWith("/pre-commit")) {
+                QFile::remove(from);
+                rig.hook(QDir(QFileInfo(from).path()).absoluteFilePath(to));
+            }
+            QVERIFY(QFile::link(to, from));
+        }
+        QVERIFY(rig.quiet(rig.clone, {"add", "-A"}));
+        QVERIFY(rig.quiet(rig.clone, {"commit", "-q", "--allow-empty", "-m", "hooks"}));
+        if (!path.isEmpty()) QVERIFY(rig.plain(rig.clone, {"config", "core.hooksPath", filled(path)}));
+
+        // Plain git runs them, and so does Cortland where no agent has been.
+        rig.ran();
+        QVERIFY(rig.plain(rig.clone, {"commit", "-q", "--allow-empty", "-m", "armed"}));
+        QCOMPARE(rig.ran().count("pre-commit"), 1);
+        const bool shim = link.endsWith("shared.sh");  // named for what it runs
+        for (const HookRig::Did& d : rig.everything()) {
+            QVERIFY2(d.ok, d.what);
+            QVERIFY2(d.ran.contains(d.event) || shim, d.what);
+        }
+        QVERIFY(git::Service().repositoryState(rig.clone)->skippedHooks.isEmpty());
+
+        // The agent's pane has closed, and Cortland was started again.
+        QVERIFY(gitguard::recordSandbox(rig.clone));
+        QVERIFY(gitguard::recordSandbox(rig.side));
+        forgetInMemory();
+        for (const HookRig::Did& d : rig.everything()) {
+            QVERIFY2(d.ok, d.what);
+            if (!shown.isEmpty()) {
+                QVERIFY2(d.ran.isEmpty(), qPrintable(d.what + QStringLiteral(" ran ") + d.ran.join(' ')));
+            } else if (d.event == "pre-commit" || d.event == "pre-push") {
+                QVERIFY2(d.ran.count(d.event) == 1, qPrintable(d.what + QStringLiteral(" ran ") + d.ran.join(' ')));
+            } else {
+                QVERIFY2(d.ran.contains(d.event), d.what);
+            }
+        }
+        const auto state = git::Service().repositoryState(rig.clone);
+        QVERIFY(state.ok());
+        QCOMPARE(state->skippedHooks.folder, filled(shown));
+        QCOMPARE(state->skippedHooks.link, !shown.isEmpty() && link.contains("/pre-commit>") ? QString("pre-commit") : QString());
+        QCOMPARE(worktree::safeHookArgs(rig.clone).isEmpty(), shown.isEmpty());
+        QVERIFY(rig.plain(rig.clone, {"commit", "-q", "--allow-empty", "-m", "still armed"}));
+        QCOMPARE(rig.ran().count("pre-commit"), 1);
+    }
+
+    // .git/hooks is no sandbox's to write, unless the repository is one it
+    // could have made: in its workspace, and not there when it started.
+    void ownHooksAreOffInARepositoryAnAgentCouldMake_data() {
+        QTest::addColumn<QString>("sandbox");
+        QTest::addColumn<bool>("runs");
+        QTest::newRow("below the workspace") << "above" << false;
+        QTest::newRow("a workspace that became a repository later") << "before" << false;
+        QTest::newRow("a linked worktree") << "worktree" << true;
+        QTest::newRow("a subfolder of the repository") << "subfolder" << true;
+    }
+    void ownHooksAreOffInARepositoryAnAgentCouldMake() {
+        QFETCH(QString, sandbox);
+        QFETCH(bool, runs);
+        HookRig rig;
+        const git::Service s;
+        rig.plant(rig.clone + "/.git/hooks");
+        QVERIFY(rig.quiet(rig.clone, {"worktree", "add", "-q", "-b", "side", rig.side}));
+        QVERIFY(rig.quiet(rig.clone, {"config", "push.default", "current"}));
+        QVERIFY(rig.quiet(rig.upstream.path, {"checkout", "-q", "--detach"}));
+        QVERIFY(rig.quiet(rig.clone, {"pull", "-q", "--no-rebase"}));
+        const QString root = sandbox == "worktree" ? rig.side : rig.clone;
+        QVERIFY(QDir().mkpath(root + "/sub"));
+        // Plain git runs them, and so does Cortland before.
+        rig.ran();
+        QVERIFY(rig.plain(root, {"commit", "-q", "--allow-empty", "-m", "armed"}));
+        QCOMPARE(rig.ran().count("pre-commit"), 1);
+        QVERIFY(rig.plain(root, {"push", "-q", "origin", "HEAD"}));
+        QCOMPARE(rig.ran().count("pre-push"), 1);
+
+        const QString git = rig.clone + "/.git", away = rig.clone + "/git-later";
+        if (sandbox == "before") QVERIFY(QDir().rename(git, away));
+        QVERIFY(gitguard::recordSandbox(sandbox == "above" ? QFileInfo(rig.clone).path() : sandbox == "subfolder" ? root + "/sub" : root));
+        if (sandbox == "before") QVERIFY(QDir().rename(away, git));
+        forgetInMemory();  // the pane has closed, and Cortland started again
+        QVERIFY(gitguard::isSandboxed(root));
+
+        WorktreeRig::write(root + "/mine.txt", "mine\n");
+        QVERIFY(s.stage(root, "mine.txt").ok());
+        QCOMPARE(rig.ran().contains("post-index-change"), runs);
+        const auto committed = s.commit(root, "mine");
+        QVERIFY2(committed.ok(), qPrintable(committed.error.message()));
+        QCOMPARE(rig.ran().count("pre-commit"), int(runs));
+        const auto pushed = s.push(root);
+        QVERIFY2(pushed.ok(), qPrintable(pushed.error.message()));
+        QCOMPARE(rig.ran().count("pre-push"), int(runs));
+        QCOMPARE(worktree::safeHookArgs(root).isEmpty(), runs);
+        const auto state = s.repositoryState(root);
+        QVERIFY(state.ok());
+        QCOMPARE(state->skippedHooks.folder, runs ? QString() : QString(".git/hooks"));
+        QCOMPARE(state->skippedHooks.link, QString());
+        QVERIFY(rig.plain(root, {"commit", "-q", "--allow-empty", "-m", "still armed"}));
+        QCOMPARE(rig.ran().count("pre-commit"), 1);
+    }
+
+    // Config an agent can write can name any program: a push is refused for
+    // it as a fetch is, and never for hooks alone.
+    void pushIsRefusedForConfigAnAgentCanWrite() {
+        HookRig rig;
+        const git::Service s;
+        QVERIFY(rig.quiet(rig.clone, {"checkout", "-q", "-b", "topic"}));
+        QVERIFY(rig.plain(rig.clone, {"config", "include.path", "../.gitconfig"}));
+        QVERIFY(gitguard::recordSandbox(rig.clone));
+        const auto fetched = s.fetch(rig.clone);
+        QVERIFY(!fetched.ok());
+        QVERIFY2(fetched.error.message().contains("which an agent can write"), qPrintable(fetched.error.message()));
+        QCOMPARE(s.push(rig.clone).error.message(), fetched.error.message());
+        QCOMPARE(gh::createPullRequest(rig.clone, "main", "T", "B", false).error, fetched.error.message());
+        QVERIFY(!rig.plain(rig.upstream.path, {"rev-parse", "--verify", "-q", "refs/heads/topic"}));
+    }
+
+    // The main checkout is the person's own, but the branch is what an agent
+    // wrote: merging it runs none of the hooks it brings, conflicts included.
+    void mergingAnAgentsBranchRunsNoHookItBrings() {
+        HookRig rig;
+        QVERIFY(rig.plain(rig.clone, {"config", "core.hooksPath", ".husky"}));
+        for (const char* branch : {"side", "own"}) {
+            const QString at = rig.clone + ".worktrees/" + branch;
+            QVERIFY(rig.quiet(rig.clone, {"worktree", "add", "-q", "-b", branch, at}));
+            WorktreeRig::write(at + '/' + branch, "1\n");
+            if (branch == QByteArray("side")) rig.plant(at + "/.husky");
+            QVERIFY(rig.quiet(at, {"add", "-A"}) && rig.quiet(at, {"commit", "-q", "-m", branch}));
+        }
+        const QString head = rig.git({"rev-parse", "HEAD"});
+        auto merge = [&](const char* branch) {
+            rig.ran();
+            const auto r = worktree::merge(branch, rig.clone);
+            if (!r.value) qWarning("%s", qPrintable(r.error));
+            return r.value.has_value();
+        };
+        auto back = [&] { return rig.quiet(rig.clone, {"reset", "-q", "--hard", head}); };
+        QVERIFY(merge("side"));
+        QVERIFY(rig.ran().contains("post-merge"));
+        QVERIFY(back());
+        QVERIFY(gitguard::recordSandbox(rig.side));
+        QVERIFY(!gitguard::isSandboxed(rig.clone));
+        QVERIFY(merge("side"));
+        QCOMPARE(rig.ran(), QStringList());
+        // Now they're the person's to run, for a branch no agent worked on.
+        QVERIFY(merge("own"));
+        QVERIFY(rig.ran().contains("post-merge"));
+        QVERIFY(back());
+        // Its abort, with the hooks it brought still there.
+        rig.commit("side", "conflicts");
+        rig.ran();
+        QVERIFY(!worktree::merge("side", rig.clone).value);
+        QCOMPARE(rig.ran(), QStringList());
+        QVERIFY(WorktreeRig::status(rig.clone).isEmpty());
+        QVERIFY(back());
+        // The worktree has gone, and the branch is still what it was.
+        QVERIFY(rig.quiet(rig.clone, {"worktree", "remove", "--force", rig.side}));
+        QVERIFY(merge("side"));
+        QCOMPARE(rig.ran(), QStringList());
+    }
+
+    // What the panel says of them, before the click.
+    void panelNamesTheHooksItSkips() {
+        HookRig rig;
+        const QString root = rig.clone;
+        QVERIFY(rig.plain(root, {"config", "core.hooksPath", ".husky/_"}));
+        QVERIFY(rig.plain(root, {"config", "user.name", "t"}));
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        m.setDirectory(root);
+        QTRY_COMPARE_WITH_TIMEOUT(m.repositoryRoot(), root, 5000);
+        auto note = [&] {
+            QSignalSpy changed(&m, &GitPanelModel::changed);
+            m.refresh();
+            (void)changed.wait(5000);
+            (void)QTest::qWaitFor([&] { return !m.loading(); }, 5000);
+            return m.hooksNote();
+        };
+        // No hooks, then no agent, then neither a hook commit or push runs nor
+        // one git could run.
+        QVERIFY(gitguard::recordSandbox(root + "-other"));
+        rig.plant(root + "/.husky/_");
+        QCOMPARE(note(), QString());
+        QVERIFY(gitguard::recordSandbox(root));
+        QVERIFY(QDir(root + "/.husky").removeRecursively());
+        QCOMPARE(note(), QString());
+        QVERIFY(QDir().mkpath(root + "/.husky/_"));
+        rig.hook(root + "/.husky/_/pre-rebase");
+        WorktreeRig::write(root + "/.husky/_/pre-commit", "not a program\n");
+        QCOMPARE(note(), QString());
+        rig.hook(root + "/.husky/_/pre-push");
+        QCOMPARE(note(), QString("A sandboxed agent works here and can change the hooks in .husky/_, so Commit and Push skip them. "
+                                 "To run them, commit in a terminal."));
+        // One defined in git config, with those and alone.
+        QVERIFY(rig.plain(root, {"config", "hook.lint.command", "npm run lint"}));
+        QVERIFY(rig.plain(root, {"config", "hook.lint.event", "pre-commit"}));
+        QCOMPARE(note(), QString("A sandboxed agent works here and can change the hooks in .husky/_ and the hook \"lint\" in git's "
+                                 "config, so Commit and Push skip them. To run them, commit in a terminal."));
+        QVERIFY(rig.plain(root, {"config", "--unset", "core.hooksPath"}));
+        QCOMPARE(note(), QString("A sandboxed agent works here and can change the hook \"lint\" in git's config, so Commit and "
+                                 "Push skip it. To run it, commit in a terminal."));
+        QVERIFY(rig.plain(root, {"config", "hook.lint.enabled", "false"}));
+        QCOMPARE(note(), QString());
+        // A link is named, with the folder whose hooks are all skipped for it.
+        QVERIFY(QDir().mkpath(root + "/scripts"));
+        rig.hook(root + "/scripts/pre-commit");
+        QVERIFY(QFile::link("../../scripts/pre-commit", root + "/.git/hooks/pre-commit"));
+        QCOMPARE(note(), QString("A sandboxed agent works here and can change .git/hooks/pre-commit, which is a link, so Commit and Push skip "
+                                 "the hooks in .git/hooks. To run them, commit in a terminal."));
+        QVERIFY(QFile::remove(root + "/.git/hooks/pre-commit"));
+        rig.hook(root + "/.git/hooks/pre-commit");
+        QCOMPARE(note(), QString());
+    }
+
     // The person's own edit to a filtered file the pull has nothing to do with.
     void pullLeavesAnEditedFilteredFileAlone() {
         FilteredPull rig(false);

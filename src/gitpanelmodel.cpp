@@ -351,6 +351,29 @@ QString GitPanelModel::filterNote() const {
         .arg(m_state.unfiltered.mid(0, 5).join(QStringLiteral(", ")));
 }
 
+QString GitPanelModel::hooksNote() const {
+    const gitguard::SkippedHooks& s = m_state.skippedHooks;
+    if (s.isEmpty()) return {};
+    QStringList quoted;
+    for (const QString& name : s.config) quoted << QLatin1Char('"') + name + QLatin1Char('"');
+    const QString names = gitguard::fileList(quoted);
+    const bool one = s.config.size() == 1;
+    const QString config = one ? tr("the hook %1 in git's config").arg(names) : tr("these hooks in git's config: %1").arg(names);
+    if (s.folder.isEmpty())
+        return one ? tr("A sandboxed agent works here and can change %1, so Commit and Push skip it. To run it, commit in a terminal.").arg(config)
+                   : tr("A sandboxed agent works here, so Commit and Push skip %1. To run them, commit in a terminal.").arg(config);
+    // The hook that's a link is the reason; all in its folder are skipped.
+    const QString folder = tr("the hooks in %1").arg(s.folder);
+    QString changed = s.link.isEmpty() ? folder : tr("%1/%2, which is a link").arg(s.folder, s.link);
+    QString skipped = s.link.isEmpty() ? tr("them") : folder;
+    if (!s.config.isEmpty()) {
+        if (!s.link.isEmpty()) skipped = tr("%1 and %2").arg(folder, names);
+        changed = tr("%1 and %2").arg(changed, config);
+    }
+    return tr("A sandboxed agent works here and can change %1, so Commit and Push skip %2. To run them, commit in a terminal.")
+        .arg(changed, skipped);
+}
+
 void GitPanelModel::applyState(const git::Result<git::RepositoryState>& result) {
     if (result.ok()) {
         m_state = *result;

@@ -250,6 +250,10 @@ QJsonObject conflictRefusal(const QString& root, const QString& commit, const QS
     return out;
 }
 
+// "The hooks in .husky were skipped.", when a push from `root` leaves out a
+// pre-push hook as an agent can change it (gitguard.h); else empty.
+QString skippedByPush(const QString& root) { return gitguard::skippedHooks(root, {QStringLiteral("pre-push")}).said(); }
+
 // Push to PR (docs/queue.md, "Push to PR"): the PR Open PR opened before
 // (`url`, on its head branch `head`) gets the card's accepted `commit`, off
 // the event loop. The PR is looked up by its head branch in origin's
@@ -358,12 +362,14 @@ QJsonObject updatePr(const QString& root, const QString& branch, const QString& 
     if (const QString why = stopped(); !why.isEmpty()) return fail(why);
     // Leased on what origin had as checked: should it move meanwhile, the
     // push is refused (and it's a fast-forward, checked above).
+    const QString hooks = skippedByPush(root);
     const Git push = git(root, {QStringLiteral("push"), QStringLiteral("--force-with-lease=refs/heads/%1:%2").arg(head, remote),
                                 QStringLiteral("origin"), QStringLiteral("%1:refs/heads/%2").arg(commit, head)},
                          pushTimeoutMs);
     if (!push.ok)
         return fail(QStringLiteral("Couldn't push %1 to %2: %3").arg(branch, head, lastLine(push.err, QStringLiteral("git push failed"))));
     out[QStringLiteral("pushed")] = true;
+    if (!hooks.isEmpty()) out[QStringLiteral("hooks_skipped")] = hooks;
     confirmPublished(root, head, commit, out);
     return out;
 }
@@ -1399,7 +1405,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     // The accepted commit, not the branch as it may be by now,
                     // leased on what origin had as checked. Both ends named,
                     // so push.default can't send it elsewhere.
+                    QString hooks;
                     if (remote != commit) {
+                        hooks = skippedByPush(root);
                         const Git push = git(root, {QStringLiteral("push"),
                                                     QStringLiteral("--force-with-lease=refs/heads/%1:%2").arg(branch, remote),
                                                     QStringLiteral("origin"), QStringLiteral("%1:refs/heads/%2").arg(commit, branch)},
@@ -1422,6 +1430,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                             git(root, {QStringLiteral("branch"), QStringLiteral("--set-upstream-to=origin/") + branch, branch});
                     }
                     out[QStringLiteral("pushed")] = remote != commit;
+                    if (!hooks.isEmpty()) out[QStringLiteral("hooks_skipped")] = hooks;
+                    // A failure from here on says it too: the push was made.
+                    const QString also = hooks.isEmpty() ? QString() : QLatin1Char(' ') + hooks;
                     confirmPublished(root, branch, commit, out);
                     // A PR already open for the branch: that one.
                     const Git view = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), branch, QStringLiteral("--json"),
@@ -1438,7 +1449,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     // doesn't matter: what was pushed is what's accepted.)
                     if (const QString why = publishStopped(qdir, sid, def, fixFrom.isEmpty() ? commit : fixFrom); !why.isEmpty())
                         return failWith(remote == commit ? why
-                                                         : QStringLiteral("%1 was pushed, but no PR was opened. %2").arg(branch, why));
+                                                         : QStringLiteral("%1 was pushed, but no PR was opened. %2").arg(branch, why) + also);
                     // Else it's created, from the stack's title and sign-offs.
                     const Git create = gh(root, {QStringLiteral("pr"), QStringLiteral("create"), QStringLiteral("--base"), onto.onto,
                                                  QStringLiteral("--head"), branch, QStringLiteral("--title"), title,
@@ -1461,7 +1472,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (!create.ok || url.isEmpty()) {
                         const QString why = queue::ghFailure(create.err.trimmed().isEmpty() ? create.out : create.err);
                         return {{QStringLiteral("error"), QStringLiteral("gh couldn't create the pull request: %1")
-                                                              .arg(why.isEmpty() ? QStringLiteral("no URL") : why)}};
+                                                              .arg(why.isEmpty() ? QStringLiteral("no URL") : why) + also}};
                     }
                     out[QStringLiteral("url")] = url;
                     out[QStringLiteral("existing")] = false;

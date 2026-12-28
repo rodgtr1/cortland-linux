@@ -761,6 +761,7 @@ git::ProcessResult RemoteWorkspaceBackend::runGit(const QString& root, const QSt
     res.stdoutBytes = QByteArray::fromBase64(obj.value(QStringLiteral("stdoutBase64")).toString().toLatin1());
     res.stderrBytes = QByteArray::fromBase64(obj.value(QStringLiteral("stderrBase64")).toString().toLatin1());
     for (const QJsonValue& f : obj.value(QStringLiteral("unfiltered")).toArray()) res.unfiltered << f.toString();
+    res.skippedHooks = gitguard::SkippedHooks::fromJson(obj.value(QStringLiteral("skippedHooks")).toObject());
     const bool missing = obj.value(QStringLiteral("gitMissing")).toBool(false) ||
                          (!res.started && !res.refused &&
                           (res.startError.contains(QLatin1String("No such file or directory"), Qt::CaseInsensitive) ||

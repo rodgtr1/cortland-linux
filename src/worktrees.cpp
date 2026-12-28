@@ -258,33 +258,6 @@ Result<QList<Info>> list(const QString& directory) {
 
 namespace {
 
-// Whether git, run in `dir` with `gitArgs`, takes hooks only from the
-// repository's own hooks folder or an absolute one outside the checkout and
-// its worktrees. `every`: whichever of the values set would count.
-bool hooksPathIsSafe(const QString& dir, const QStringList& gitArgs, const QString& repoRoot, const QString& worktreePath, bool every) {
-    const Git g = git(dir, gitArgs + QStringList{QStringLiteral("config"), QStringLiteral("-z"), QStringLiteral("--path"),
-                                                 every ? QStringLiteral("--get-all") : QStringLiteral("--get"),
-                                                 QStringLiteral("core.hooksPath")},
-                      10000);
-    // Exit 1: core.hooksPath is unset, so git uses <git-common-dir>/hooks,
-    // which is mounted read-only inside sandboxed panes.
-    if (g.code == 1) return true;
-    if (!g.ok) return false;
-    const QString common = commonDirOf(repoRoot), root = resolved(repoRoot);
-    QStringList values = g.out.split(QChar(0));
-    values.removeLast();  // after the last one's end
-    for (const QString& raw : std::as_const(values)) {
-        if (raw.isEmpty() || !QDir::isAbsolutePath(raw)) return false;
-        const QString hooks = resolved(raw);
-        if (!common.isEmpty() && hooks == resolved(common + QStringLiteral("/hooks"))) continue;
-        if (within(hooks, root) || within(hooks, worktreesFolder(root))) return false;
-        if (!worktreePath.isEmpty() && within(hooks, resolved(worktreePath))) return false;
-    }
-    return !values.isEmpty();
-}
-
-const QStringList kNoHooksPath{QStringLiteral("-c"), QStringLiteral("core.hooksPath=/dev/null")};
-
 // The git directory `worktree add` would make, with only what git needs to
 // read config there as it will once the worktree is added. It has no `gitdir`
 // file, so `git worktree list` doesn't show it, and `prune` clears away one a
@@ -408,8 +381,11 @@ Result<QStringList> checkoutArgs(const Checkout& c, bool* pruned);
 } // namespace
 
 QStringList safeHookArgs(const QString& repoRoot, const QString& worktreePath) {
-    if (repoRoot.isEmpty() || !QFileInfo(repoRoot).isDir()) return kNoHooksPath;
-    return hooksPathIsSafe(repoRoot, {}, repoRoot, worktreePath, false) ? QStringList() : kNoHooksPath;
+    const QStringList none = HookFolder{{}, false, {}}.args();
+    if (repoRoot.isEmpty() || !QFileInfo(repoRoot).isDir()) return none;
+    const ConfigView v = readConfig(repoRoot);
+    const AgentPlaces agent(repoRoot, worktreePath.isEmpty() ? repoRoot : worktreePath);
+    return v.error.isEmpty() && !agent.common.isEmpty() ? hookFolder(v, agent).args() : none;
 }
 
 Result<QStringList> safeCheckoutArgs(const Checkout& c) {
@@ -440,16 +416,16 @@ Result<QStringList> checkoutArgs(const Checkout& c, bool* pruned) {
     const AgentPlaces agent(c.root, c.worktree);
     if (agent.common.isEmpty()) return R::fail(QStringLiteral("couldn't find the repository's git directory"));
     Unsafe unsafe;
-    bool safeHooksPath = !c.noHooks;
+    HookFolder hooks{{}, !c.noHooks, {}};
     for (const ConfigView& v : std::as_const(views)) {
         if (const QString why = configRefusal(v, agent); !why.isEmpty()) return R::fail(why);
         // A rebase leaves its branch and comes back to it, so what's set only
         // for the branch doesn't hide what it overrides.
         const bool every = c.existing && v.has(QStringLiteral("includeif"), QStringLiteral("onbranch:"));
-        safeHooksPath = safeHooksPath && hooksPathIsSafe(v.dir, v.gitArgs, c.root, c.worktree, every);
+        if (hooks.safe) hooks = hookFolder(v, agent, every);
         unsafe.add(v, agent, every, c.noHooks);
     }
-    QStringList args = safeHooksPath ? QStringList() : kNoHooksPath;
+    QStringList args = hooks.args();
     if (const QString why = unsafe.refusal(); !why.isEmpty()) return R::fail(why);
     // With nothing to run, git fails rather than write a file unfiltered.
     args += unsafe.args(true);

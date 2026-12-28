@@ -54,6 +54,8 @@ class GitPanelModel : public QObject {
     // Why some files may show as changed when they aren't: the filters they
     // use are off where a sandboxed agent works. Empty when there are none.
     Q_PROPERTY(QString filterNote READ filterNote NOTIFY changed)
+    // Which hooks Commit and Push skip here, and why, when there are any.
+    Q_PROPERTY(QString hooksNote READ hooksNote NOTIFY changed)
     Q_PROPERTY(QString gitMissingMessage READ gitMissingMessage NOTIFY changed)
     // Why the repository the focused pane is in isn't shown (one nested in a
     // sandboxed pane's workspace), as a sentence; empty otherwise.
@@ -77,6 +79,7 @@ public:
     QString operation() const { return m_operations.value(m_root); }
     QString error() const { return m_error; }
     QString filterNote() const;
+    QString hooksNote() const;
     QString gitMissingMessage() const;
     QString refusal() const { return m_refusal; }
 

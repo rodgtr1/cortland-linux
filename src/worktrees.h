@@ -61,11 +61,13 @@ Result<QList<Info>> list(const QString& directory);
 // The worktree for `branch`, created (with the branch, if it doesn't exist)
 // when there isn't one yet.
 // - Trusted: the person's own checkout and branch; hooks and links work as git
-//   and .worktreeinclude normally do.
+//   and .worktreeinclude normally do (but where a sandboxed agent has worked,
+//   the hooks it can change are skipped, as everywhere: gitguard.h).
 // - UntrustedBranch: the repository at `directory` is the person's own, but the
 //   branch or worktree may hold content a sandboxed agent wrote (the queue's
 //   worktrees). Hooks from inside the checkout or worktrees are skipped
-//   (.git/hooks and an absolute core.hooksPath outside the checkout still run),
+//   (.git/hooks and an absolute core.hooksPath outside the checkout still run,
+//   unless a hook there is a link into the checkout),
 //   and .worktreeinclude never writes through a link the branch has. Git
 //   filters are limited too: see safeCheckoutArgs.
 // - SandboxWritable: a sandboxed agent can write the files at `directory`, and
@@ -77,7 +79,9 @@ Result<QString> ensure(const QString& branch, const QString& directory, Source s
 // hook-executing git commands (rebase, worktree add) on a branch or worktree an
 // agent can write: keeps .git/hooks and an absolute core.hooksPath outside the
 // checkout and its worktrees working, and disables any hooksPath that resolves
-// into content an agent can write.
+// into content an agent can write, or whose folder has a hook that's a link into
+// it, and .git/hooks of a repository a sandbox could have made
+// (gitguard::hookFolder).
 QStringList safeHookArgs(const QString& repoRoot, const QString& worktreePath = {});
 // A git command that's about to write a branch an agent can write into a
 // worktree: `worktree add` (`replays` empty, `existing` false), or a
