@@ -20909,8 +20909,15 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("ready"))), 30000);
         const QString worktree = r.item(id)->worktree;
         if (sandboxed) QVERIFY(gitguard::recordSandbox(worktree));
-        // Git needs no filter to see that one with another size changed.
-        QCOMPARE(plainStatusRunsIt(r, worktree), !changed);
+        // Plain git does run it. Whether its status does for a file whose size
+        // changed turns on git's version, so there it's asked for the hash.
+        if (changed) {
+            lookRan(r);
+            r.q.rig.git({"-C", worktree, "hash-object", "a.gen"});
+            QVERIFY(lookRan(r));
+        } else {
+            QVERIFY(plainStatusRunsIt(r, worktree));
+        }
         r.q.rig.write(QStringLiteral("go"), "");
         if (changed) {
             QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->commitRounds, 1, 30000);
