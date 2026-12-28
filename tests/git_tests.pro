@@ -34,7 +34,7 @@ HEADERS += \
     ../src/sshhosts.h \
     ../src/gitbranch.h \
     ../src/imagepreview.h \
-    ../src/gitservice.h \
+    ../src/gitservice.h ../src/gitguard.h \
     ../src/github.h \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
@@ -76,7 +76,7 @@ SOURCES += \
     ../src/sshhosts.cpp \
     ../src/gitbranch.cpp \
     ../src/imagepreview.cpp \
-    ../src/gitservice.cpp \
+    ../src/gitservice.cpp ../src/gitguard.cpp \
     ../src/github.cpp \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \

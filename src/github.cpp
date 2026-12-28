@@ -310,6 +310,9 @@ git::ProcessResult run(const QString& root, const QStringList& args, int timeout
     env.insert("NO_COLOR", "1");
     env.insert("GH_PAGER", "cat");
     env.insert("GIT_TERMINAL_PROMPT", "0");
+    // `gh pr create` runs a git status of its own.
+    if (args.mid(0, 2) == QStringList{"pr", "create"})
+        if (r.startError = gitguard::guardEnvironment(root, env); !r.startError.isEmpty()) return r;
     p.setProcessEnvironment(env);
     p.start(program, args);
     if (!p.waitForStarted(30000)) {

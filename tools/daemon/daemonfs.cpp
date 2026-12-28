@@ -634,34 +634,18 @@ QJsonObject runSearch(quint64 id, const QJsonObject& req, const QStringList& all
     };
 }
 
-QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& allowedRoots,
-                      const std::shared_ptr<std::atomic<bool>>& cancel) {
-    QString code, err;
-    const QString canonRoot = resolveAllowedRoot(req.value(QStringLiteral("root")).toString(), allowedRoots, &code, &err);
-    if (canonRoot.isEmpty()) return makeErrorResponse(id, code, err);
-
-    const QString reqDir = req.value(QStringLiteral("path")).toString();
-    const QString resolvedDir =
-        reqDir.isEmpty() ? canonRoot : resolveWithinRoot(canonRoot, reqDir, false, &code, &err);
-    if (resolvedDir.isEmpty()) return makeErrorResponse(id, code, err);
-
-    QStringList rawArgs;
-    for (const QJsonValue& v : req.value(QStringLiteral("args")).toArray()) rawArgs << v.toString();
-
-    QStringList cleanArgs;
-    if (!validateGitArgs(rawArgs, &cleanArgs, &err)) {
-        return makeErrorResponse(id, QStringLiteral("git_disallowed"), err);
-    }
-
-    const bool optionalLocks = req.value(QStringLiteral("optionalLocks")).toBool(true);
-    const int timeoutMs = std::clamp(req.value(QStringLiteral("timeoutMs")).toInt(120000), 1000, 30 * 60 * 1000);
-
+// Runs `git <cleanArgs>` with what `guard` adds, and makes the reply, whose
+// output starts with `stdoutBytes` and `stderrBytes`.
+QJsonObject runGuardedGit(quint64 id, const QString& resolvedDir, const QStringList& cleanArgs, const gitguard::Guard& guard,
+                          bool optionalLocks, int timeoutMs, const std::shared_ptr<std::atomic<bool>>& cancel,
+                          QByteArray stdoutBytes = {}, QByteArray stderrBytes = {}) {
     QProcess proc;
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     if (!env.contains(QStringLiteral("GIT_ASKPASS"))) env.insert(QStringLiteral("GIT_ASKPASS"), QStringLiteral("true"));
     if (!optionalLocks) env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
+    if (!guard.reflogAction.isEmpty()) env.insert(QStringLiteral("GIT_REFLOG_ACTION"), guard.reflogAction);
     proc.setProcessEnvironment(env);
 
     QStringList fullArgs;
@@ -670,7 +654,7 @@ QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& all
         cleanArgs[1] != QLatin1String("core.fsmonitor=false")) {
         fullArgs << QStringLiteral("-c") << QStringLiteral("core.fsmonitor=false");
     }
-    fullArgs << QStringLiteral("-C") << resolvedDir << cleanArgs;
+    fullArgs << QStringLiteral("-C") << resolvedDir << guard.args << cleanArgs;
 
     const QString gitBin = QStandardPaths::findExecutable(QStringLiteral("git"));
     if (gitBin.isEmpty()) {
@@ -698,8 +682,6 @@ QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& all
         };
     }
 
-    QByteArray stdoutBytes;
-    QByteArray stderrBytes;
     bool timedOut = false;
     bool cancelled = false;
     QElapsedTimer timer;
@@ -736,6 +718,8 @@ QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& all
     }
 
     const int exitCode = (!timedOut && proc.exitStatus() == QProcess::NormalExit) ? proc.exitCode() : -1;
+    QStringList unfiltered;
+    if (exitCode == 0) unfiltered = git::unfilteredIn(resolvedDir, cleanArgs, guard, stdoutBytes);
     return {
         {QStringLiteral("id"), qint64(id)},
         {QStringLiteral("ok"), true},
@@ -744,7 +728,68 @@ QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& all
         {QStringLiteral("exitCode"), exitCode},
         {QStringLiteral("stdoutBase64"), QString::fromLatin1(stdoutBytes.toBase64())},
         {QStringLiteral("stderrBase64"), QString::fromLatin1(stderrBytes.toBase64())},
+        {QStringLiteral("unfiltered"), QJsonArray::fromStringList(unfiltered)},
     };
+}
+
+QJsonObject runGitRpc(quint64 id, const QJsonObject& req, const QStringList& allowedRoots,
+                      const std::shared_ptr<std::atomic<bool>>& cancel) {
+    QString code, err;
+    const QString canonRoot = resolveAllowedRoot(req.value(QStringLiteral("root")).toString(), allowedRoots, &code, &err);
+    if (canonRoot.isEmpty()) return makeErrorResponse(id, code, err);
+
+    const QString reqDir = req.value(QStringLiteral("path")).toString();
+    const QString resolvedDir =
+        reqDir.isEmpty() ? canonRoot : resolveWithinRoot(canonRoot, reqDir, false, &code, &err);
+    if (resolvedDir.isEmpty()) return makeErrorResponse(id, code, err);
+
+    QStringList rawArgs;
+    for (const QJsonValue& v : req.value(QStringLiteral("args")).toArray()) rawArgs << v.toString();
+
+    QStringList cleanArgs;
+    if (!validateGitArgs(rawArgs, &cleanArgs, &err)) {
+        return makeErrorResponse(id, QStringLiteral("git_disallowed"), err);
+    }
+
+    const bool optionalLocks = req.value(QStringLiteral("optionalLocks")).toBool(true);
+    const int timeoutMs = std::clamp(req.value(QStringLiteral("timeoutMs")).toInt(120000), 1000, 30 * 60 * 1000);
+
+    // A sandboxed agent may have worked there: its filters don't run
+    // (gitguard.h). Decided here, on the host, from its own record.
+    auto refused = [id](const QString& why) {
+        return QJsonObject{
+            {QStringLiteral("id"), qint64(id)},
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("started"), false},
+            {QStringLiteral("refused"), true},
+            {QStringLiteral("timedOut"), false},
+            {QStringLiteral("exitCode"), -1},
+            {QStringLiteral("startError"), why},
+        };
+    };
+    gitguard::Guard guard = gitguard::forCommand(resolvedDir, cleanArgs);
+    if (!guard.refusal.isEmpty()) return refused(guard.refusal);
+    // What the window runs next is looked at too, before anything changes.
+    for (const QJsonValue& command : req.value(QStringLiteral("next")).toArray()) {
+        QStringList raw, next;
+        for (const QJsonValue& v : command.toArray()) raw << v.toString();
+        if (!validateGitArgs(raw, &next, &err)) return makeErrorResponse(id, QStringLiteral("git_disallowed"), err);
+        if (const QString why = gitguard::forCommand(resolvedDir, next).refusal; !why.isEmpty()) return refused(why);
+    }
+    QByteArray fetchedOut, fetchedErr;
+    if (guard.fetchFirst) {
+        const QJsonObject fetched = runGuardedGit(id, resolvedDir, {QStringLiteral("fetch")}, guard, optionalLocks, timeoutMs, cancel);
+        if (!fetched.value(QStringLiteral("ok")).toBool() || fetched.value(QStringLiteral("exitCode")).toInt(-1) != 0) return fetched;
+        guard = gitguard::afterFetch(resolvedDir, cleanArgs, guard);
+        if (!guard.refusal.isEmpty()) return refused(guard.refusal);
+        fetchedOut = QByteArray::fromBase64(fetched.value(QStringLiteral("stdoutBase64")).toString().toLatin1());
+        fetchedErr = QByteArray::fromBase64(fetched.value(QStringLiteral("stderrBase64")).toString().toLatin1());
+    }
+    if (!guard.instead.isEmpty()) cleanArgs = guard.instead;
+    const QJsonObject reply = runGuardedGit(id, resolvedDir, cleanArgs, guard, optionalLocks, timeoutMs, cancel, fetchedOut, fetchedErr);
+    if (guard.after.isEmpty() || !reply.value(QStringLiteral("ok")).toBool() || reply.value(QStringLiteral("exitCode")).toInt(-1) != 0)
+        return reply;
+    return runGuardedGit(id, resolvedDir, guard.after, guard, optionalLocks, timeoutMs, cancel);
 }
 
 QJsonObject runHead(quint64 id, const QJsonObject& req, const QStringList& allowedRoots) {

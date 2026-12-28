@@ -8,5 +8,5 @@ DEFINES += CORTLANDD_DAEMON
 TARGET = risktrial
 TEMPLATE = app
 INCLUDEPATH += ../src
-HEADERS += ../src/riskscan.h ../src/gitservice.h
-SOURCES += risktrial.cpp ../src/riskscan.cpp ../src/gitservice.cpp
+HEADERS += ../src/riskscan.h ../src/gitservice.h ../src/gitguard.h
+SOURCES += risktrial.cpp ../src/riskscan.cpp ../src/gitservice.cpp ../src/gitguard.cpp

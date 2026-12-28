@@ -348,6 +348,31 @@ git::Result<QString> SnapshotService::currentHead(const QString& root) const {
     return git::Result<QString>::success(r.succeeded() ? r.out().trimmed() : QString());
 }
 
+git::Result<QStringList> SnapshotService::recordNestedCommits(const QString& root, const QMap<QString, QString>& index) const {
+    using R = git::Result<QStringList>;
+    const auto entries = gitOut(root, {"ls-files", "-s", "-z"}, index, false);
+    if (!entries.ok()) return R::failure(entries.error);
+    QStringList except;
+    for (const QString& entry : splitNul(*entries)) {
+        // "<mode> <id> <stage>\t<path>"
+        if (!entry.startsWith(QLatin1String("160000 "))) continue;
+        const QString path = entry.section('\t', 1), absolute = root + '/' + path;
+        const QFileInfo there(absolute);
+        if (there.isDir() && !there.isSymLink()) {
+            except << ":(exclude,top,literal)" + path;
+            // An empty first line: it's a repository of its own, not a plain
+            // folder of this one. Without a commit it stays as it was.
+            const git::ProcessResult head = runGit(absolute, {"rev-parse", "--show-cdup", "HEAD"});
+            if (!head.succeeded() || !head.out().startsWith('\n')) continue;
+            const auto set = gitOut(root, {"update-index", "--cacheinfo", "160000," + head.out().trimmed() + ',' + path}, index);
+            if (!set.ok()) return R::failure(set.error);
+        } else if (const auto gone = gitOut(root, {"update-index", "--force-remove", "--", path}, index); !gone.ok()) {
+            return R::failure(gone.error);
+        }
+    }
+    return R::success(except);
+}
+
 git::Result<QString> SnapshotService::writeWorkingTree(const QString& root) const {
     using R = git::Result<QString>;
     // The real index, resolved through git so a linked worktree's own index is found.
@@ -376,7 +401,13 @@ git::Result<QString> SnapshotService::writeWorkingTree(const QString& root) cons
             if (!done.ok()) return done;
         }
     }
-    const auto added = gitOut(root, {"add", "-A"}, temp.env());
+    QStringList addArgs{"add", "-A"};
+    if (gitguard::isSandboxed(root)) {
+        const auto nested = recordNestedCommits(root, temp.env());
+        if (!nested.ok()) return R::failure(nested.error);
+        if (!nested->isEmpty()) addArgs << "--" << "." << *nested;
+    }
+    const auto added = gitOut(root, addArgs, temp.env());
     if (!added.ok()) return added;
     return gitOut(root, {"write-tree"}, temp.env());
 }
@@ -460,10 +491,13 @@ git::Result<QList<Change>> SnapshotService::changesSinceSnapshot(const QString& 
     const git::ProcessResult refresh = runGit(root, {"update-index", "-q", "--refresh"}, temp.env());
     if (!refresh.started || refresh.timedOut) return R::failure(git::failureOf({"update-index"}, refresh));
 
-    const auto nameStatus = gitOut(root, QStringList{"diff"} + kNameStatusFlags + QStringList{"--no-renames", "--name-status"},
+    // Never into a nested repository where a sandboxed agent works: its own
+    // config names what git runs there. A changed commit still shows.
+    const QStringList outside = gitguard::isSandboxed(root) ? QStringList{"--ignore-submodules=dirty"} : QStringList();
+    const auto nameStatus = gitOut(root, QStringList{"diff"} + kNameStatusFlags + outside + QStringList{"--no-renames", "--name-status"},
                                 temp.env(), false);
     if (!nameStatus.ok()) return R::failure(nameStatus.error);
-    const auto patches = gitOut(root, QStringList{"diff"} + kPatchFlags + QStringList{"--no-renames"}, temp.env(), false);
+    const auto patches = gitOut(root, QStringList{"diff"} + kPatchFlags + outside + QStringList{"--no-renames"}, temp.env(), false);
     if (!patches.ok()) return R::failure(patches.error);
     const QHash<QString, QString> byPath = git::splitDiffByFile(*patches);
 
@@ -483,7 +517,25 @@ git::Result<QList<Change>> SnapshotService::changesSinceSnapshot(const QString& 
     return R::success(changes);
 }
 
-git::VoidResult SnapshotService::checkRestoreIsUnblocked(const QList<Change>& changes, const QString& root) const {
+git::VoidResult SnapshotService::dropUnchangedFiltered(QList<Change>& changes, const QString& commit, const QString& root) const {
+    QStringList modified;
+    for (const Change& c : changes)
+        if (c.status == git::FileStatus::Modified) modified << c.path;
+    const auto filtered = gitguard::filteredFiles(root, modified, commit);
+    if (!filtered || filtered->isEmpty()) return git::succeeded();
+    const auto now = writeWorkingTree(root);
+    if (!now.ok()) return git::VoidResult::failure(now.error);
+    const auto listed = gitOut(root, {"diff-tree", "-r", "-z", "--name-only", "--no-renames", commit, *now}, {}, false);
+    if (!listed.ok()) return git::VoidResult::failure(listed.error);
+    const QStringList differ = splitNul(*listed);
+    changes.removeIf([&](const Change& c) {
+        return c.status == git::FileStatus::Modified && filtered->contains(c.path) && !differ.contains(c.path);
+    });
+    return git::succeeded();
+}
+
+git::VoidResult SnapshotService::checkRestoreIsUnblocked(const QList<Change>& changes, const QString& commit,
+                                                         const QString& root) const {
     QStringList restored, created;
     for (const Change& c : changes) {
         if (c.status != git::FileStatus::Added) restored << c.path;
@@ -497,6 +549,15 @@ git::VoidResult SnapshotService::checkRestoreIsUnblocked(const QList<Change>& ch
         e.isDirectory = blocker->isDirectory;
         return git::VoidResult::failure(e);
     }
+    // Nor can a file be put back as it was with its filter off, whether the
+    // snapshot's .gitattributes name it or the ones there now.
+    const auto filtered = gitguard::filteredFiles(root, restored, commit);
+    if (!filtered) {
+        const QString why = gitguard::forCommand(root, {"checkout-index"}).refusal;
+        return git::VoidResult::failure(git::Error::io(
+            why.isEmpty() ? QStringLiteral("Couldn't tell which git filters the files use. Nothing was changed.") : why));
+    }
+    if (!filtered->isEmpty()) return git::VoidResult::failure(git::Error::io(gitguard::filesRefusal(*filtered)));
     return git::succeeded();
 }
 
@@ -576,9 +637,10 @@ git::Result<QSet<QString>> SnapshotService::restoreWorkingTree(const QList<Chang
 git::Result<QList<Change>> SnapshotService::rewind(const QString& commit, const QString& root) {
     using R = git::Result<QList<Change>>;
     QMutexLocker lock(&m_writeLock);
-    const auto changes = changesSinceSnapshot(commit, root);
+    auto changes = changesSinceSnapshot(commit, root);
     if (!changes.ok()) return changes;
-    if (auto unblocked = checkRestoreIsUnblocked(*changes, root); !unblocked.ok()) return R::failure(unblocked.error);
+    if (auto dropped = dropUnchangedFiltered(*changes, commit, root); !dropped.ok()) return R::failure(dropped.error);
+    if (auto unblocked = checkRestoreIsUnblocked(*changes, commit, root); !unblocked.ok()) return R::failure(unblocked.error);
 
     // Save the tree as it is now, replacing any earlier undo, before touching it.
     const auto tree = writeWorkingTree(root);
@@ -609,9 +671,10 @@ git::VoidResult SnapshotService::undoRewind(const QString& root) {
         return git::VoidResult::failure(e);
     }
     const QString commit = **undo;
-    const auto changes = changesSinceSnapshot(commit, root);
+    auto changes = changesSinceSnapshot(commit, root);
     if (!changes.ok()) return git::VoidResult::failure(changes.error);
-    if (auto unblocked = checkRestoreIsUnblocked(*changes, root); !unblocked.ok()) return unblocked;
+    if (auto dropped = dropUnchangedFiltered(*changes, commit, root); !dropped.ok()) return dropped;
+    if (auto unblocked = checkRestoreIsUnblocked(*changes, commit, root); !unblocked.ok()) return unblocked;
     if (auto restored = restoreWorkingTree(*changes, commit, root); !restored.ok())
         return git::VoidResult::failure(restored.error);
     if (auto deleted = gitOut(root, {"update-ref", "-d", kRewindUndoRef, commit}); !deleted.ok())

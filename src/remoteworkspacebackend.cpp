@@ -736,9 +736,12 @@ git::ProcessResult RemoteWorkspaceBackend::runGit(const QString& root, const QSt
     }
     QJsonArray argsArr;
     for (const QString& a : args) argsArr.append(a);
+    QJsonArray next;
+    for (const QStringList& command : options.next) next.append(QJsonArray::fromStringList(command));
     const QJsonObject obj = sendRequest(
         {
             {QStringLiteral("op"), QStringLiteral("git")},
+            {QStringLiteral("next"), next},
             {QStringLiteral("root"), root},
             {QStringLiteral("args"), argsArr},
             {QStringLiteral("optionalLocks"), options.optionalLocks},
@@ -751,13 +754,15 @@ git::ProcessResult RemoteWorkspaceBackend::runGit(const QString& root, const QSt
         return res;
     }
     res.started = obj.value(QStringLiteral("started")).toBool(false);
+    res.refused = obj.value(QStringLiteral("refused")).toBool(false);
     res.timedOut = obj.value(QStringLiteral("timedOut")).toBool(false);
     res.exitCode = obj.value(QStringLiteral("exitCode")).toInt(-1);
     res.startError = obj.value(QStringLiteral("startError")).toString();
     res.stdoutBytes = QByteArray::fromBase64(obj.value(QStringLiteral("stdoutBase64")).toString().toLatin1());
     res.stderrBytes = QByteArray::fromBase64(obj.value(QStringLiteral("stderrBase64")).toString().toLatin1());
+    for (const QJsonValue& f : obj.value(QStringLiteral("unfiltered")).toArray()) res.unfiltered << f.toString();
     const bool missing = obj.value(QStringLiteral("gitMissing")).toBool(false) ||
-                         (!res.started &&
+                         (!res.started && !res.refused &&
                           (res.startError.contains(QLatin1String("No such file or directory"), Qt::CaseInsensitive) ||
                            res.startError.contains(QLatin1String("not found"), Qt::CaseInsensitive)));
     if (missing) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gitguard.h"
+
 #include <QByteArray>
 #include <QChar>
 #include <QHash>
@@ -76,6 +78,9 @@ struct RunOptions {
     // False sets GIT_OPTIONAL_LOCKS=0, so a read never refreshes or locks the
     // index an agent is about to `git add` into (and never re-fires a watcher).
     bool optionalLocks = true;
+    // Git commands the caller will run after this one: it isn't run when one
+    // of them would be refused (gitguard.h), so that they don't stop halfway.
+    QList<QStringList> next;
 };
 
 struct ProcessResult {
@@ -86,6 +91,11 @@ struct ProcessResult {
     QByteArray stdoutBytes;
     QByteArray stderrBytes;
     QString startError;
+    bool refused = false;  // by Cortland (gitguard.h); startError says why
+    // A status, in a checkout a sandboxed agent works in: the files it lists
+    // as modified that use a filter that's off there, so may not be
+    // (gitguard.h).
+    QStringList unfiltered;
 
     bool succeeded() const { return started && !timedOut && exitCode == 0; }
     // Decoded lossily: one byte that is not UTF-8 (a Latin-1 file in a diff)
@@ -97,7 +107,13 @@ struct ProcessResult {
 // Runs `git -C <repositoryRoot> <args>` and waits for it. Sets LC_ALL=C and
 // GIT_TERMINAL_PROMPT=0 (and GIT_ASKPASS to `true` when none is set) so git
 // never waits on a prompt; kills git when it overruns `options.timeoutMs`.
+// Where a sandboxed agent has worked, its filters don't run, and it isn't
+// started (startError says why) when that can't be ensured (gitguard.h).
 ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, const RunOptions& options = {});
+
+// The files `git <args>`, a porcelain status, lists as modified in the work
+// tree that use one of the filters `guard` turned off. `out`: what it printed.
+QStringList unfilteredIn(const QString& root, const QStringList& args, const gitguard::Guard& guard, const QByteArray& out);
 
 // The read-only query for the settings that say how `git pull` combines
 // commits. cortlandd lets exactly these arguments through for remote windows,
@@ -198,6 +214,7 @@ struct RepositoryState {
     // Failures that do not stop the panel (branch name, upstream, branch
     // diff), as sentences. A failed status fails the whole refresh instead.
     QStringList warnings;
+    QStringList unfiltered;  // ProcessResult::unfiltered of its status
 };
 
 // MARK: - Pure parsing (exposed for tests)
@@ -232,7 +249,7 @@ public:
     QString repositoryRoot(const QString& path) const;
 
     // Reading
-    Result<QList<StatusEntry>> status(const QString& root) const;
+    Result<QList<StatusEntry>> status(const QString& root, QStringList* unfiltered = nullptr) const;
     Result<StatusSummary> statusSummary(const QString& root) const;
     Result<QString> currentBranch(const QString& root) const;
     // nullopt when the current branch has no upstream.

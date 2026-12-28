@@ -18,7 +18,7 @@ HEADERS += \
     ../src/gitbranch.h \
     ../src/gitdiff.h \
     ../src/imagepreview.h \
-    ../src/gitservice.h \
+    ../src/gitservice.h ../src/gitguard.h \
     ../src/gitwatch.h \
     ../src/searchcore.h \
     ../src/workspacebackend.h \
@@ -35,7 +35,7 @@ SOURCES += \
     ../src/gitbranch.cpp \
     ../src/gitdiff.cpp \
     ../src/imagepreview.cpp \
-    ../src/gitservice.cpp \
+    ../src/gitservice.cpp ../src/gitguard.cpp \
     ../src/gitwatch.cpp \
     ../src/searchcore.cpp \
     ../src/workspacebackend.cpp \

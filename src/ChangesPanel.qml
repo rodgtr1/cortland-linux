@@ -851,6 +851,7 @@ Item {
         readonly property var items: {
             const out = [{ kind: "uncommitted" }]
             if (panel.uncommittedOpen) {
+                if (gitModel.filterNote.length > 0) out.push({ kind: "note", text: gitModel.filterNote })
                 for (const f of gitModel.files) out.push({ kind: "file", file: f })
                 if (gitModel.clean) out.push({ kind: "clean" })
             }
@@ -885,7 +886,7 @@ Item {
             if (n === 0 || !panel.uncommittedOpen) return
             const i = Math.max(0, Math.min(n - 1, selectedIndex() + delta))
             selectedPath = gitModel.files[i].path
-            positionViewAtIndex(i + 1, ListView.Contain)
+            positionViewAtIndex(i + (gitModel.filterNote.length > 0 ? 2 : 1), ListView.Contain)
         }
         Keys.onPressed: (event) => {
             const i = panel.uncommittedOpen ? selectedIndex() : -1
@@ -912,7 +913,8 @@ Item {
             readonly property var file: modelData.file || null
             width: ListView.view.width
             sourceComponent: modelData.kind === "file" ? fileCell
-                             : modelData.kind === "uncommitted" ? uncommittedCell : cleanCell
+                             : modelData.kind === "uncommitted" ? uncommittedCell
+                             : modelData.kind === "note" ? noteCell : cleanCell
 
             Component {
                 id: uncommittedCell
@@ -928,6 +930,20 @@ Item {
                         label: unstage ? qsTr("Unstage all") : qsTr("Stage all")
                         onClicked: unstage ? gitModel.unstageAll() : gitModel.stageAll()
                     }
+                }
+            }
+            Component {
+                id: noteCell
+                Text {
+                    objectName: "filterNote"
+                    leftPadding: 30
+                    rightPadding: 12
+                    bottomPadding: 8
+                    wrapMode: Text.Wrap
+                    text: cell.modelData.text
+                    textFormat: Text.PlainText
+                    color: appTheme.overlay0
+                    font.pixelSize: panel.small
                 }
             }
             Component {

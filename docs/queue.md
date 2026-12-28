@@ -1237,7 +1237,13 @@ any ──drop──▶ dropped
   reviewer's brief names them. A report whose worktree is gone or isn't a
   git checkout goes on to the checks as before, with "couldn't check for
   uncommitted changes: <git's error>" on the item (`commit_note`), which the
-  drawer and the reviewer's brief show too.
+  drawer and the reviewer's brief show too. Where a sandboxed agent works, the
+  look runs no git filter but Git LFS's, git-crypt's and `cat`, so git can
+  list a file that uses another one as modified when it isn't. One whose size
+  or mode isn't what git recorded has changed, and counts. For any other,
+  Cortland can't tell: it isn't sent back, and `commit_note` says "can't tell
+  whether these have uncommitted changes, as git's filters are off where a
+  sandboxed agent works: <files>".
 - **Move to draft:** a hold on one item, yours alone (`queue_unready`,
   `cortland-ctl queue unready <id>`, or **Move to draft** beside the item in
   its track, on a loose item, a waiting phase or a fix, and in its drawer).
