@@ -1072,6 +1072,11 @@ struct QueueHarness {
     // Wrapped content can push the next action below the viewport.
     // Scroll as a user would, then exercise the actual pointer target.
     void tapVisible(QQuickItem* item) {
+        scrollTo(item);
+        if (!QTest::currentTestFailed()) tap(item);
+    }
+    // Scrolls to the item where it's out of view; fails if it still is.
+    void scrollTo(QQuickItem* item) {
         QVERIFY(item);
         QVERIFY(QQuickTest::qWaitForPolish(&window));
         for (auto* f = item->parentItem(); f; f = f->parentItem()) {
@@ -1084,7 +1089,6 @@ struct QueueHarness {
             QVERIFY(QQuickTest::qWaitForPolish(&window));
         }
         QVERIFY2(QRectF(QPointF(), window.size()).contains(item->mapToScene(item->boundingRect().center())), qPrintable(item->objectName()));
-        tap(item);
     }
     // Show `view` (QueueModel.view) instead of the harness's own.
     void setView(const QVariantMap& v) {
@@ -20185,7 +20189,10 @@ private slots:
             };
             auto idle = [&] { return label() == "Drop" && !drop->property("primary").toBool(); };
             QVERIFY2(idle(), qPrintable(what + ": " + label()));
-            // Where the person clicks, both times.
+            // Where the person clicks, both times. In a narrow drawer with a
+            // wide font it can be below the window's edge: scroll to it first.
+            h.scrollTo(drop);
+            if (QTest::currentTestFailed()) return;
             const QPoint at = drop->mapToScene(QPointF(drop->width() / 2, drop->height() / 2)).toPoint();
             auto click = [&] { QTest::mouseClick(&h.window, Qt::LeftButton, {}, at); };
             FakeQueueModel::s_actions.clear();
