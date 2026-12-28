@@ -1723,7 +1723,12 @@ below the item's worker in the queue's tab, sandboxed like it and in the
 same worktree. Its brief is the spec (the task's request) and what it's done
 when, the base and branch, the checks' result, and how to give a verdict. It
 reads `git diff <base>...<branch>` and the code, not the worker's report, and
-mustn't change anything. From the moment its checks pass (while its
+mustn't change anything. It asks what happens right after the changed step
+and, when that's quick with what's built, tries the situation you described
+through to the end, not only the part that changed. That leaves no files or
+processes behind and never touches your running Cortland. Its sign-off says
+what it tried, or that it only read the change; trying nothing isn't a reason
+for `send_back` or `needs_you`. From the moment its checks pass (while its
 reviewer is still starting, too: `review_pending`) until its verdict, the
 item stays in `review` but isn't yours yet: it's off Needs you, its station says "Agent reviewing…"
 with no Accept or Send back, and `queue accept` / `queue send-back` are

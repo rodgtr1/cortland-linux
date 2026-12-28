@@ -2714,7 +2714,11 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
                        "worker. A worker did it on branch %2, started from %3; this worktree is that branch.\n"
                        "Read the change itself: git diff %3...%2 (and git log %3..%2), and the code around it. "
                        "Judge it against the spec above and what it's done when. Don't go by the worker's report "
-                       "or its commit messages: check the work, with fresh eyes.\n")
+                       "or its commit messages: check the work, with fresh eyes.\n"
+                       "Ask what happens right after the changed step, and when it's quick with what's built, try the "
+                       "situation the person described, through to the end, not only the part that changed (leave no files "
+                       "or processes behind, and never touch the person's running Cortland). Say in your sign-off what "
+                       "you tried, or that you only read it: trying nothing is no reason for send_back or needs_you.\n")
                        .arg(it.id, branch, base);
     part += QStringLiteral("Checks: %1\n").arg(checks.trimmed().isEmpty() ? QStringLiteral("none ran") : checks.trimmed());
     if (!evidence.isEmpty())
