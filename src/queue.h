@@ -1400,6 +1400,14 @@ LeadRoute routeQuestion(const Item& item, const LeadPane& lead);
 // The same for anything else that's the lead's first (a verdict): whether its
 // pane, or the one its conversation moved to, can be asked.
 LeadRoute routeToLead(const Item& item, const LeadPane& lead);
+// What routing to an item's lead reads of it (its lead, that one's
+// conversation and workspace, and its task and worker), and back. Empty
+// without a lead.
+QJsonObject leadJson(const Item& item);
+Item leadItem(const QJsonObject& lead);
+// Whose lead a stack shows: its first unfinished item, in its order (then any
+// other naming it). Null when nothing is unfinished.
+const Item* firstUnfinished(const Stack& stack, const QList<Item>& items);
 // The lead has the item now: its worker's question, or a send back verdict
 // past the automatic rounds. Not the person's until it replies or falls back.
 bool leadHas(const Item& item);

@@ -18450,6 +18450,7 @@ private slots:
             QCOMPARE(bucket("worker"), state == "approval" ? "approval" : "failed");
             QCOMPARE(automation.inboxNeedsYou(), 1);
             QVERIFY(automation.agentInbox().first().toMap().value("status").toString().startsWith("Done"));
+            QCOMPARE(automation.agentInbox().first().toMap().value("stateWord").toString(), QString("done"));
         }
         // Another worker in that checkout has the failure, then gives up.
         checks("worker", "failed", "/b");
@@ -23354,6 +23355,266 @@ private slots:
         QTRY_COMPARE(h.find("queueDrawerVerdictBanner")->property("headline").toString(), QString("Agent approved it"));
         QVERIFY(h.find("queueDrawerAccept")->property("primary").toBool());
         QVERIFY(!h.find("queueDrawerSendBack")->property("primary").toBool());
+    }
+
+    // The Lead line (docs/queue.md, "The lead"): under a stack's count line,
+    // its lead's label and state as the Agents panel has them, live; a tap
+    // goes to that pane. No line for a stack with no lead_pane.
+    void queueTrackNamesItsLead() {
+        AgentInboxModel agents;
+        auto row = [](const char* word, const char* bucket) {
+            return QVariantMap{{"paneId", "lead-1"}, {"stateWord", word}, {"bucketName", bucket}};
+        };
+        agents.setRows({row("idle", "quiet")});
+        QQmlPropertyMap automation;
+        automation.insert("inboxModel", QVariant::fromValue(&agents));
+        const QVariantMap led{{"pane", "lead-1"}, {"label", "Plan search work for the next release"}, {"open", true}, {"agent", true}};
+        auto withLead = [](const QVariant& lead) {
+            QVariantMap v = FakeQueueModel::s_view;
+            QVariantList tracks = v["tracks"].toList();
+            QVariantMap t = tracks[0].toMap();
+            if (lead.isValid()) t["lead_pane"] = lead;
+            else t.remove("lead_pane");
+            tracks[0] = t;
+            v["tracks"] = tracks;
+            return v;
+        };
+        auto shot = [](QueueHarness& h, const char* name) {
+            if (const QString to = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !to.isEmpty()) {
+                QTest::qWait(300);
+                h.window.grabWindow().save(QString(to).replace(".png", QString("-lead-%1.png").arg(name)));
+            }
+        };
+        for (const bool wide : {true, false}) {
+            QueueHarness h(wide ? 1000 : 320);
+            QVERIFY(h.view);
+            h.window.rootContext()->setContextProperty("automation", &automation);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            const QString name = "queueTrackLead:s";
+            auto line = [&]() -> QQuickItem* {
+                QQuickItem* l = h.find(name);
+                return l && l->isVisible() ? l : nullptr;
+            };
+            auto text = [&](const QString& part) {
+                QQuickItem* i = h.find(name + part);
+                return i && i->isVisible() ? i->property("text").toString() : QString();
+            };
+            // No lead: no line, and no room for one.
+            QVERIFY(!line());
+            QQuickItem* phases = nullptr;
+            if (!wide) {
+                // Folded, a track stays one line, lead or not.
+                QQuickItem* title = h.find("queueTrackTitle:s");
+                QVERIFY(title);
+                const qreal other = h.find("queueTrackTitle:t")->mapToScene({}).y();
+                h.setView(withLead(led));
+                QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+                QVERIFY(!line());
+                QCOMPARE(h.find("queueTrackTitle:t")->mapToScene({}).y(), other);
+                shot(h, "narrow-folded");
+                QMetaObject::invokeMethod(h.view, "toggleExpanded", Q_ARG(QVariant, "s"));
+                QTRY_VERIFY((phases = h.find("queueTrackPhases:s")) && phases->isVisible());
+            } else {
+                h.setView(withLead(led));
+            }
+            agents.setRows({row("idle", "quiet")});
+            QTRY_VERIFY(line());
+            QCOMPARE(text(":label"), QString("Plan search work for the next release"));
+            QCOMPARE(text(":state"), QString(" · idle"));
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            // The label gives way, the state doesn't.
+            QQuickItem* state = h.find(name + ":state");
+            QVERIFY(state->width() >= state->implicitWidth());
+            QVERIFY(state->mapToItem(line(), QPointF(state->width(), 0)).x() <= line()->width() + 0.5);
+            if (wide) {
+                QVERIFY(h.find(name + ":label")->property("truncated").toBool());
+                QQuickItem* count = h.find("queueTrackCount:s");
+                QVERIFY(line()->mapToScene({}).y() >= count->mapToScene({0, count->height()}).y());
+                QCOMPARE(state->property("font").value<QFont>().pixelSize(), count->property("font").value<QFont>().pixelSize());
+                QCOMPARE(state->property("color"), count->property("color"));
+            } else {
+                QVERIFY(line()->mapToScene({0, line()->height()}).y() <= h.find("queueTrackRow:q1")->mapToScene({}).y());
+            }
+            shot(h, wide ? "wide" : "narrow");
+            // Its state follows the window's own, with nothing asked of cortlandd.
+            FakeQueueModel::s_requests.clear();
+            agents.setRows({row("working", "working")});
+            QTRY_COMPARE(text(":state"), QString(" · working"));
+            QCOMPARE(h.find(name + ":dot")->property("color").value<QColor>(), h.theme.property("warning").value<QColor>());
+            QVERIFY(FakeQueueModel::s_requests.isEmpty());
+            // A state too long to share the line has its own, whole.
+            agents.setRows({row("edit waiting for review", "approval")});
+            QTRY_VERIFY(text(":state").contains("edit waiting for review"));
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            QVERIFY(h.find(name + ":label")->width() >= 40);
+            QVERIFY(state->mapToItem(line(), QPointF(state->width(), 0)).x() <= line()->width() + 0.5);
+            // A pane of another window: its label alone.
+            agents.setRows({});
+            QTRY_COMPARE(text(":state"), QString());
+            QCOMPARE(text(":label"), QString("Plan search work for the next release"));
+            agents.setRows({row("needs input", "asking")});
+            QTRY_COMPARE(text(":state").remove(" · "), QString("needs input"));
+
+            // A tap goes to the pane, and opens nothing.
+            QSignalSpy went(h.view, SIGNAL(goToPane(QString)));
+            h.tap(h.find(name + ":label"));
+            QTRY_COMPARE(went.size(), 1);
+            QCOMPARE(went.first().first().toString(), QString("lead-1"));
+            QVERIFY(!h.view->property("drawerOpen").toBool());
+            // Its conversation's new pane, as cortlandd gives it.
+            QVariantMap moved = led;
+            moved["pane"] = "lead-2";
+            moved["moved"] = true;
+            h.setView(withLead(moved));
+            QTRY_VERIFY(line());
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            h.tap(h.find(name + ":label"));
+            QTRY_COMPARE(went.size(), 2);
+            QCOMPARE(went.last().first().toString(), QString("lead-2"));
+
+            // Open, with no agent in it; then closed: why, and Change lead….
+            QVariantMap gone = led;
+            gone["agent"] = false;
+            h.setView(withLead(gone));
+            QTRY_COMPARE(text(":problem"), QString("No agent in the lead's pane · questions come to you"));
+            shot(h, wide ? "wide-no-agent" : "narrow-no-agent");
+            gone["open"] = false;
+            h.setView(withLead(gone));
+            QTRY_COMPARE(text(":problem"), QString("Lead closed · questions come to you"));
+            QCOMPARE(h.find(name + ":problem")->property("color").value<QColor>(), h.view->property("cBlocked").value<QColor>());
+            QVERIFY(!h.find(name + ":label")->isVisible());
+            shot(h, wide ? "wide-closed" : "narrow-closed");
+            FakeQueueModel::s_requestOk = true;
+            auto reset = qScopeGuard([] { FakeQueueModel::s_requestOk = false; FakeQueueModel::s_result.clear(); });
+            FakeQueueModel::s_result = {{"panes", QVariantList{QVariantMap{{"pane", "lead-3"}, {"label", "planner"}, {"tab", "Plan"}}}},
+                                        {"stack", "s"}};
+            FakeQueueModel::s_requests.clear();
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            h.tap(h.find(name + ":change"));
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("action").toString(), QString("queue_lead_panes"));
+            QList<QQuickItem*> choices;
+            QTRY_COMPARE((choices = h.findAll("queueLeadChoice", h.window.contentItem())).size(), 2);
+            shot(h, wide ? "wide-change" : "narrow-change");
+            QTRY_VERIFY(h.view->findChild<QObject*>("queueLeadPicker")->property("opened").toBool());
+            FakeQueueModel::s_requests.clear();
+            h.tap(choices[0]);
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            const QVariantMap req = FakeQueueModel::s_requests.first().toMap();
+            QCOMPARE(req.value("action").toString(), QString("queue_set_lead"));
+            QCOMPARE(req.value("id").toString(), QString("s"));
+            QCOMPARE(req.value("pane").toString(), QString("lead-3"));
+            QTRY_COMPARE(h.view->property("notice").toString(), QString("planner now leads s."));
+        }
+    }
+
+    // The sidebar's short status of a question its lead has says so, and one
+    // that's yours stays short.
+    void queueNarrowStatusSaysAskedTheLead() {
+        QueueHarness h(320);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QVariantMap v = FakeQueueModel::s_view;
+        QVariantList tracks = v["tracks"].toList();
+        QVariantMap t = tracks[0].toMap();
+        QVariantList stations = t["stations"].toList();
+        QVariantMap q2 = stations[1].toMap(), q3 = stations[2].toMap();
+        q2["state"] = q2["role"] = q3["state"] = q3["role"] = "blocked";
+        q2["status"] = "Blocked · asks you";
+        q3["status"] = "Blocked · asked the lead";
+        q3["lead_asked"] = "2026-12-14T15:00:00Z";
+        stations[1] = q2;
+        stations[2] = q3;
+        t["stations"] = stations;
+        tracks[0] = t;
+        v["tracks"] = tracks;
+        v["loose"] = QVariantList{q3};
+        h.setView(v);
+        QMetaObject::invokeMethod(h.view, "toggleExpanded", Q_ARG(QVariant, "s"));
+        QTRY_VERIFY(h.find("queueTrackRowStatus:q3"));
+        QCOMPARE(h.find("queueTrackRowStatus:q3")->property("text").toString(), QString("q3 · Blocked · asked the lead"));
+        QCOMPARE(h.find("queueTrackRowStatus:q2")->property("text").toString(), QString("q2 · Blocked"));
+        QCOMPARE(h.find("queueLooseStatus:q3")->property("text").toString(), QString("q3 · Blocked · asked the lead"));
+    }
+
+    // Large text in the sidebar: every part of the Lead line stays inside it.
+    void queueLeadLineFitsLargeTextNarrow() {
+        AgentInboxModel agents;
+        agents.setRows({QVariantMap{{"paneId", "lead-1"}, {"stateWord", "needs input"}, {"bucketName", "asking"}}});
+        QQmlPropertyMap automation;
+        automation.insert("inboxModel", QVariant::fromValue(&agents));
+        QueueHarness h(240);
+        QVERIFY(h.view);
+        h.window.rootContext()->setContextProperty("automation", &automation);
+        h.config.insert("sidebarTextScale", 2.0);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QMetaObject::invokeMethod(h.view, "toggleExpanded", Q_ARG(QVariant, "s"));
+        for (const bool led : {true, false}) {
+            QVariantMap v = FakeQueueModel::s_view;
+            QVariantList tracks = v["tracks"].toList();
+            QVariantMap t = tracks[0].toMap();
+            t["lead_pane"] = QVariantMap{{"pane", "lead-1"}, {"label", "Plan search work"}, {"open", led}, {"agent", led}};
+            tracks[0] = t;
+            v["tracks"] = tracks;
+            h.setView(v);
+            QQuickItem* line = nullptr;
+            QTRY_VERIFY((line = h.find("queueTrackLead:s")) && line->isVisible());
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            for (const char* part : led ? std::initializer_list<const char*>{":label", ":state"}
+                                        : std::initializer_list<const char*>{":problem", ":change"}) {
+                QQuickItem* i = h.find(QString("queueTrackLead:s") + part);
+                QVERIFY2(i && i->isVisible() && i->width() > 20, part);
+                QVERIFY2(i->mapToItem(line, QPointF(i->width(), 0)).x() <= line->width() + 0.5, part);
+                QVERIFY2(i->mapToItem(line, QPointF(0, i->height())).y() <= line->height() + 0.5, part);
+            }
+            if (const QString to = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !to.isEmpty()) {
+                QTest::qWait(300);
+                h.window.grabWindow().save(QString(to).replace(".png", led ? "-lead-large.png" : "-lead-large-closed.png"));
+            }
+        }
+    }
+
+    // The drawer's Lead line, from queue_show's lead_pane: a loose item's
+    // too, which the list itself leaves out.
+    void queueDrawerNamesTheLead() {
+        AgentInboxModel agents;
+        agents.setRows({QVariantMap{{"paneId", "lead-1"}, {"stateWord", "idle"}, {"bucketName", "quiet"}}});
+        QQmlPropertyMap automation;
+        automation.insert("inboxModel", QVariant::fromValue(&agents));
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_requestOk = false; FakeQueueModel::s_result.clear(); });
+        FakeQueueModel::s_loose = {QVariantMap{{"id", "q9"}, {"title", "Loose"}, {"state", "ready"}, {"role", "waiting"},
+                                               {"dot", "ring"}, {"status", "Ready"}, {"lead", "lead-1"}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        h.window.rootContext()->setContextProperty("automation", &automation);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QVERIFY(!h.findText("Plan search work"));
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q9"));
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QVERIFY(!h.find("queueDrawerLead")->isVisible());
+        QVariantMap lead{{"pane", "lead-1"}, {"label", "Plan search work"}, {"open", true}, {"agent", true}};
+        h.view->setProperty("detail", QVariantMap{{"id", "q9"}, {"state", "ready"}, {"spec", "Do it."}, {"lead_pane", lead}});
+        QTRY_VERIFY(h.find("queueDrawerLead")->isVisible());
+        QCOMPARE(h.find("queueDrawerLead:state")->property("text").toString(), QString(" · idle"));
+        if (const QString to = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !to.isEmpty()) {
+            QTest::qWait(300);
+            h.window.grabWindow().save(QString(to).replace(".png", "-lead-drawer.png"));
+        }
+        QSignalSpy went(h.view, SIGNAL(goToPane(QString)));
+        h.tap(h.find("queueDrawerLead:label"));
+        QTRY_COMPARE(went.size(), 1);
+        QCOMPARE(went.first().first().toString(), QString("lead-1"));
+        lead["open"] = lead["agent"] = false;
+        h.view->setProperty("detail", QVariantMap{{"id", "q9"}, {"state", "ready"}, {"spec", "Do it."}, {"lead_pane", lead}});
+        QTRY_VERIFY(h.find("queueDrawerLead:problem")->isVisible());
+        FakeQueueModel::s_requestOk = true;
+        FakeQueueModel::s_result = {{"panes", QVariantList{}}};
+        FakeQueueModel::s_requests.clear();
+        QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+        h.tap(h.find("queueDrawerLead:change"));
+        QTRY_VERIFY(!FakeQueueModel::s_requests.isEmpty());
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("action").toString(), QString("queue_lead_panes"));
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("id").toString(), QString("q9"));
     }
 
     // Change lead… (docs/queue.md, "Change the lead"): behind the drawer's ⋯

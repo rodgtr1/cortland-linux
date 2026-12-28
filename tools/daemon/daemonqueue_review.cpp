@@ -801,6 +801,66 @@ queue::LeadPane DaemonServer::queueLeadPane(const queue::Item& item, const QStri
     return lp;
 }
 
+QJsonObject DaemonServer::queueLeadJson(const queue::Item& item) const {
+    const QString lead = queue::leadOf(item);
+    if (lead.isEmpty()) return {};
+    const queue::LeadPane lp = queueLeadPane(item, queueWorkerPane(item));
+    const queue::LeadRoute route = queue::routeToLead(item, lp);
+    const bool moved = !route.movedTo.isEmpty();
+    const QString pane = moved ? route.movedTo : lead;
+    QJsonObject o{{QStringLiteral("pane"), pane},
+                  {QStringLiteral("label"), senderLabel(pane)},
+                  {QStringLiteral("open"), lp.live || moved},
+                  {QStringLiteral("agent"), route.toLead}};
+    if (moved) o[QStringLiteral("moved")] = true;
+    return o;
+}
+
+void DaemonServer::queueWatchLeads(const QString& root, const QJsonArray& items) {
+    QHash<QString, QueueRunner::LeadSeen> now;
+    bool changed = false;
+    QueueRunner& run = m_queues[root];
+    for (const QJsonValue& v : items) {
+        const queue::Item it = queue::leadItem(v.toObject());
+        const QString key = QStringList{it.lead, it.leadConversation, it.leadWorkspace}.join(QLatin1Char('\n'));
+        if (now.contains(key)) continue;
+        const QJsonObject o = queueLeadJson(it);
+        // Another window was told otherwise.
+        if (const auto was = run.leads.constFind(key); was != run.leads.cend() && was->told != o) changed = true;
+        now.insert(key, {it, o});
+    }
+    run.leads = now;
+    if (changed) queueChanged(root);
+    if (now.isEmpty()) return;
+    if (!m_queueLeadWatch) {
+        m_queueLeadWatch = new QTimer(this);
+        m_queueLeadWatch->setInterval(1000);
+        connect(m_queueLeadWatch, &QTimer::timeout, this, [this] { queueCheckLeads(); });
+    }
+    if (!m_queueLeadWatch->isActive()) m_queueLeadWatch->start();
+}
+
+void DaemonServer::queueCheckLeads() {
+    // Nobody to tell: the next queue_list starts it again.
+    const bool heard = !m_clients.isEmpty() || !m_subscribers.isEmpty();
+    bool any = false;
+    QStringList changed;
+    for (auto r = m_queues.begin(); r != m_queues.end(); ++r) {
+        if (!heard) r->leads.clear();
+        bool moved = false;
+        for (QueueRunner::LeadSeen& seen : r->leads) {
+            any = true;
+            const QJsonObject o = queueLeadJson(seen.item);
+            if (o == seen.told) continue;
+            seen.told = o;
+            moved = true;
+        }
+        if (moved) changed << r.key();
+    }
+    if (!any) m_queueLeadWatch->stop();
+    for (const QString& root : std::as_const(changed)) queueChanged(root);
+}
+
 void DaemonServer::queueAskVerdict(const QString& root, queue::Item& item, const QString& movedTo) {
     const QString qdir = queue::queueDir(root);
     if (!movedTo.isEmpty()) queueMoveLead(root, item, movedTo, {});

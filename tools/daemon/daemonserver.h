@@ -720,6 +720,13 @@ private:
             qint64 nextMs = 0;  // when the next round is due (0: no PR is open)
         };
         PrWatch prWatch;
+        // The leads of its unfinished items, each as last told (lead_pane),
+        // by lead and conversation (queueWatchLeads).
+        struct LeadSeen {
+            queue::Item item;  // what queueLeadJson reads of one it leads
+            QJsonObject told;
+        };
+        QHash<QString, LeadSeen> leads;
         // Each unit's integration status, as queue_list or queue_show last
         // read it (queueViewsRead).
         QHash<QString, QString> viewStatus;
@@ -907,6 +914,7 @@ private:
     // A worker's cost from its telemetry: budget_usd.
     void queueWorkerCost(const QString& paneId, double costUsd);
     QTimer* m_queueClock = nullptr;
+    QTimer* m_queueLeadWatch = nullptr;  // queueWatchLeads
     QFileSystemWatcher* m_queueWatcher = nullptr;
     // Mail and events for a queue lead; true when `childId` reports to one.
     bool queueWorkerEvent(const QString& childId, const QJsonObject& event);
@@ -1111,6 +1119,15 @@ private:
     // Where something that's the lead's first goes: its pane, or the one its
     // conversation moved to; else why it can't be asked.
     queue::LeadPane queueLeadPane(const queue::Item& item, const QString& workerPane) const;
+    // `lead_pane` (docs/protocol.md): where `item`'s questions would go now,
+    // {pane, label, open, agent, moved?}. It moves nothing. Empty without a lead.
+    QJsonObject queueLeadJson(const queue::Item& item) const;
+    // Looks at these leads every second (panes and processes only, no files)
+    // while a window or a subscriber is there, and says the queue changed when
+    // one's pane closed, its agent ended, or either came back. `items`:
+    // queue::leadJson of each unfinished item with a lead.
+    void queueWatchLeads(const QString& root, const QJsonArray& items);
+    void queueCheckLeads();
     // A send back past the automatic rounds, its lead's first (docs/queue.md,
     // "A verdict for the lead"). The last verdict in its review history is
     // typed into the lead's pane (`movedTo`: the lead follows its conversation

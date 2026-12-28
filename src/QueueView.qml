@@ -352,6 +352,8 @@ Rectangle {
             if (then) then(res)
         })
     }
+    // The lead picker under `anchor`, for `target`: {id (an item or a stack), stack?, lead?}.
+    function changeLead(target, anchor) { leadPicker.openFor(target, anchor) }
     // A question to cortlandd that says nothing either way.
     function ask(action, id, extra, then) {
         qm.request(Object.assign({ action: action, id: id }, extra || {}), (ok, res) => { if (ok) then(res) })
@@ -824,6 +826,13 @@ Rectangle {
         const yours = x => x.role === "review" || x.role === "blocked" || x.role === "stale"
         return st.find(yours) || fixes.find(yours) || st.find(x => x.role !== "done")
                || fixes.find(x => x.role !== "done") || st[0]
+    }
+    // A status where there's little room: its first part. All of it where that
+    // alone would mislead: "Accepted" says what it waits for, and "Blocked" on
+    // a question its lead has isn't blocked on you.
+    function briefStatus(item) {
+        const all = String(item.status || "")
+        return waitsForBase(item) || item.lead_asked ? all : all.split(" · ")[0]
     }
     // Accepted, and its PR waits for its base's: cortlandd's "Accepted · waits for …".
     function waitsForBase(item) { return item.state === "done" && item.role === "waiting" }
@@ -1710,6 +1719,14 @@ Rectangle {
         ToolTip.visible: badgeHover.hovered
         ToolTip.delay: 300
         ToolTip.text: view.fixSummaryTip(badge.fixes) + (badge.of ? "\n" + qsTr("Opens %1").arg(badge.of) : "")
+    }
+    // A track's Lead line, for the lead of its first unfinished item.
+    component TrackLead: QueueLeadLine {
+        property var of: null
+        objectName: of ? "queueTrackLead:" + of.stack : ""
+        qv: view
+        leadPane: (of && of.lead_pane) || null
+        target: ({ id: of ? of.stack : "", stack: of ? of.stack : "", lead: leadPane ? leadPane.pane : "" })
     }
     component DashLine: Shape {
         id: dash
@@ -2775,6 +2792,7 @@ Rectangle {
                                         ToolTip.delay: 600
                                         ToolTip.text: view.termTip("phase")
                                     }
+                                    TrackLead { of: track.t; width: parent.width }
                                     Rectangle {
                                         width: view.px(120); height: 3; radius: 2
                                         color: view.cLine
@@ -3254,10 +3272,7 @@ Rectangle {
                                         y: looseRow.lowY + (looseRow.split || !looseReady.visible ? 0 : (looseReady.height - height) / 2)
                                         width: Math.min(implicitWidth, looseRow.split ? looseRow.lowWidth : looseRow.lowStatus)
                                         elide: Text.ElideRight
-                                        // The status's first part; all of it where that's
-                                        // only "Accepted", so it says what it waits for.
-                                        text: line.isStack ? "" : view.idLine(line.r.t, view.waitsForBase(line.r.t)
-                                            ? line.r.t.status : String(line.r.t.status || "").split(" · ")[0])
+                                        text: line.isStack ? "" : view.idLine(line.r.t, view.briefStatus(line.r.t))
                                         textFormat: Text.PlainText
                                         color: line.isStack ? view.cSub : view.tone(line.r.t.role)
                                         font.pixelSize: view.px(11)
@@ -3317,6 +3332,11 @@ Rectangle {
                                 y: head.height
                                 width: parent.width
                                 bottomPadding: view.px(6)
+                                TrackLead {
+                                    x: view.px(22)
+                                    width: phases.width - x - view.px(4)
+                                    of: line.open ? line.r.t : null
+                                }
                                 Repeater {
                                     model: line.open ? line.r.t.stations : []
                                     delegate: Column {
@@ -4083,7 +4103,7 @@ Rectangle {
             y: pr.lowY + (pr.split ? 0 : (pr.lineHeight - height) / 2)
             width: Math.min(implicitWidth, pr.split ? pr.lowWidth : pr.statusRoom)
             elide: Text.ElideRight
-            text: view.idLine(pr.item, String(pr.item.status || "").split(" · ")[0])
+            text: view.idLine(pr.item, view.briefStatus(pr.item))
             textFormat: Text.PlainText
             color: view.tone(pr.item.role)
             font.pixelSize: view.px(11)
@@ -4142,6 +4162,13 @@ Rectangle {
         visible: opacity > 0
         Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
         Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+    }
+
+    // --- Change lead… ------------------------------------------------------------------------------
+    QueueLeadPicker {
+        id: leadPicker
+        parent: view
+        qv: view
     }
 
     // --- the review box ----------------------------------------------------------------------------

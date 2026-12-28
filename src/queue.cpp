@@ -4804,7 +4804,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         const int total = phases + fixCount, done = phasesDone + fixesDone;
         if (done == total) continue;  // nothing open
         const QJsonObject first = byId.value(tree.roots.first());
-        tracks << QJsonObject{{QStringLiteral("stack"), sid},
+        QJsonObject track{{QStringLiteral("stack"), sid},
                               {QStringLiteral("title"), stackTitle(sid)},
                               {QStringLiteral("done"), phasesDone},
                               {QStringLiteral("total"), phases},
@@ -4813,6 +4813,10 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                               {QStringLiteral("progress"), double(done) / total},
                               {QStringLiteral("worker"), workerOf(first)},
                               {QStringLiteral("stations"), stations}};
+        // Who leads what's unfinished of it (queue_list's lead_pane).
+        if (const QJsonValue lead = stackById.value(sid).value(QStringLiteral("lead_pane")); lead.isObject())
+            track[QStringLiteral("lead_pane")] = lead;
+        tracks << track;
         units << QJsonObject{{QStringLiteral("stack"), sid}, {QStringLiteral("items"), QJsonArray::fromStringList(all)}};
     }
     // Past runs: stacks whose every item is done or dropped, and loose items
@@ -5385,6 +5389,39 @@ LeadRoute routeToLead(const Item& it, const LeadPane& lead) {
     }
     if (!lead.agent) return {false, QStringLiteral("Not asked the lead: no agent runs in its pane"), {}};
     return {true, {}, {}};
+}
+
+QJsonObject leadJson(const Item& it) {
+    if (leadOf(it).isEmpty()) return {};
+    return {{QStringLiteral("lead"), leadOf(it)},
+            {QStringLiteral("conversation"), it.leadConversation},
+            {QStringLiteral("workspace"), it.leadWorkspace},
+            {QStringLiteral("task"), it.task},
+            {QStringLiteral("worker_id"), it.workerId}};
+}
+
+Item leadItem(const QJsonObject& o) {
+    Item it;
+    it.lead = o.value(QStringLiteral("lead")).toString();
+    it.leadConversation = o.value(QStringLiteral("conversation")).toString();
+    it.leadWorkspace = o.value(QStringLiteral("workspace")).toString();
+    it.task = o.value(QStringLiteral("task")).toString();
+    it.workerId = o.value(QStringLiteral("worker_id")).toString();
+    return it;
+}
+
+const Item* firstUnfinished(const Stack& stack, const QList<Item>& items) {
+    const Item* first = nullptr;
+    qsizetype best = 0;
+    for (const Item& it : items) {
+        if (it.stack != stack.id || it.state == State::Done || it.state == State::Dropped) continue;
+        qsizetype at = stack.items.indexOf(it.id);
+        if (at < 0) at = stack.items.size();
+        if (first && at >= best) continue;
+        first = &it;
+        best = at;
+    }
+    return first;
 }
 
 bool leadHas(const Item& it) {

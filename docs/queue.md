@@ -1908,6 +1908,21 @@ questions; the reviewer checks the work.
   `to`), and the question goes to it as usual. So a lead whose agent comes
   back in a new pane (Cortland restarted, its session resumed) keeps
   leading.
+- **In the queue view:** a line under a stack's title says who leads it,
+  `Lead: ● Plan search work · idle`: the pane's label and its agent's state, in
+  the Agents panel's words and color. Tap it to go to that pane. In the sidebar
+  it's the first line of an opened stack; a folded one stays on one line. An
+  item's drawer has it too, a loose item's included (the list has none for
+  loose items).
+  - **When questions come to you instead:** "Lead closed · questions come to
+    you" or "No agent in the lead's pane · questions come to you", with
+    **Change lead…** beside it (Change the lead, below). A lead whose
+    conversation is open in exactly one other pane isn't closed: the line
+    names that pane, where the next question goes. Showing it moves nothing.
+  - **No line** without a lead, or with nothing unfinished in the stack. When
+    its items have different leads, it's the first unfinished item's.
+  - The line follows the lead's pane: its state at once, and its pane closing
+    or its agent ending within a couple of seconds.
 - **What goes to it:** a worker's question (`cortland-ctl ask`), when the
   item has a lead whose pane is open and runs an agent. It's typed into the
   lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`
@@ -2068,10 +2083,11 @@ lead knows what the spec was for, and settles what you'd otherwise ask it.
 ### Change the lead
 
 The lead is yours to hand on: **Change lead…** in the drawer's ⋯ menu, or
+beside a Lead line that says questions come to you, or
 `cortland-ctl queue set-lead <item-or-stack-id> <pane>`, never from an agent's
 pane. The pane is anything `pane` commands take (an id, a short id, a name),
 or `none`. It must be open, run an agent, and not be a worker's or reviewer's
-pane of any task (the drawer lists only those that may lead, and None).
+pane of any task (the menu lists only those that may lead, and None).
 
 - **What moves:** `lead:` on the stack and each of its unfinished items (an
   item names its stack; a loose item, itself), with the new pane's

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import "AgentColors.js" as AgentColors
 
 // The Agents panel: edits waiting for review on top, then the inbox, one row
 // per agent session (in a pane, or headless in cortlandd), sorted by what
@@ -26,12 +27,8 @@ Rectangle {
     signal activated(string paneId)
 
     function bucketColor(bucket) {
-        if (bucket === "asking") return appTheme.success
-        if (bucket === "approval") return appTheme.palette(4)
-        if (bucket === "failed") return appTheme.error
-        if (bucket === "done") return appTheme.accent
-        if (bucket === "working") return appTheme.warning
-        return appTheme.overlay0
+        appTheme.foreground  // palette() isn't a property: follow theme changes
+        return AgentColors.bucket(appTheme, bucket)
     }
     function contextColor(fraction) {
         if (fraction < 0.6) return appTheme.success

@@ -392,6 +392,7 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
         return;
     }
     // The verdict is the item's reviewer's alone, from its pane.
+    r[QStringLiteral("_caller_pane")] = callerPane;  // who lead_pane may be told to
     if (action == QLatin1String("queue_verdict")) return queueVerdict(conn, r, callerPane);
     // An answer or escalation is the item's lead's alone, from its pane.
     if (action == QLatin1String("queue_answer") || action == QLatin1String("queue_escalate"))
@@ -645,7 +646,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (it.state == queue::State::Ready)
                         o[QStringLiteral("_unready_blocker")] = queue::unreadyBlocker(it);
                 };
-                auto withLookups = [&next](QJsonObject res) {
+                // The leads of what's unfinished, for queueWatchLeads.
+                QJsonArray leads;
+                for (const queue::Item& it : items)
+                    if (it.state != queue::State::Done && it.state != queue::State::Dropped && !queue::leadOf(it).isEmpty())
+                        leads << queue::leadJson(it);
+                auto withLookups = [&next, &leads](QJsonObject res) {
+                    res[QStringLiteral("_leads")] = leads;
                     if (!next.empty())
                         res[QStringLiteral("_lookups")] = QJsonObject{
                             {QStringLiteral("heads"), next.heads}, {QStringLiteral("prs"), QJsonArray::fromStringList(next.prUrls)}};
@@ -656,6 +663,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         if (it.id != id) continue;
                         QJsonObject o = itemWithGit(root, it, def, true);
                         annotate(o, it);
+                        if (const QJsonObject lead = queue::leadJson(it); !lead.isEmpty()) o[QStringLiteral("_lead")] = lead;
                         // Why its checks came to what they did (queueexplain.h): the
                         // facts here, the explanation once the pane is known.
                         if (const QJsonObject f = checksFacts(root, qdir, it, def, items, true); !f.isEmpty())
@@ -777,6 +785,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     QJsonObject so{{QStringLiteral("id"), st->id}, {QStringLiteral("title"), st->title},
                                    {QStringLiteral("items"), QJsonArray::fromStringList(st->items)}};
                     if (!st->prUrl.isEmpty()) so[QStringLiteral("pr_url")] = st->prUrl;
+                    if (const queue::Item* it = queue::firstUnfinished(*st, items))
+                        if (const QJsonObject lead = queue::leadJson(*it); !lead.isEmpty()) so[QStringLiteral("_lead")] = lead;
                     // Every phase accepted: the stack's review, with what git
                     // and the evidence folders know.
                     // Every phase accepted but a fix still open (a draft
@@ -868,7 +878,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (!errors.isEmpty()) res[QStringLiteral("errors")] = QJsonArray::fromStringList(errors);
                 return withLookups(res);
             },
-            [this, c, root, refresh, merging = queueCandidateRuns(root)](QJsonObject res) {
+            [this, c, root, refresh, callerPane = r.value(QStringLiteral("_caller_pane")).toString(), merging = queueCandidateRuns(root)](QJsonObject res) {
+                if (res.contains(QStringLiteral("_leads"))) queueWatchLeads(root, res.take(QStringLiteral("_leads")).toArray());
                 // A unit git now finds merged is announced.
                 const QJsonObject shown =
                     res.value(QStringLiteral("item")).toObject().value(QStringLiteral("integration")).toObject();
@@ -945,6 +956,16 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     }
                     return o;
                 };
+                // Who leads it: lead_pane. Not for a sandboxed caller that may
+                // not see that pane.
+                auto withLead = [this, c, callerPane](QJsonObject o) {
+                    const QJsonObject lead = queueLeadJson(queue::leadItem(o.take(QStringLiteral("_lead")).toObject()));
+                    if (lead.isEmpty()) return o;
+                    if (!c->restricted() || maySee(c, findSessionByPaneId(lead.value(QStringLiteral("pane")).toString()),
+                                                   findSessionByPaneId(callerPane)))
+                        o[QStringLiteral("lead_pane")] = lead;
+                    return o;
+                };
                 // The task's latest question, when the item's reason is cut from it
                 // (an older one, or a reason from elsewhere, isn't what it waits on).
                 auto latestQuestion = [](const QJsonObject& o, const QString& asked) {
@@ -955,7 +976,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     return full.simplified().startsWith(reason.trimmed()) ? full : QString();
                 };
                 if (res.contains(QStringLiteral("item"))) {
-                    QJsonObject item = withPane(res.value(QStringLiteral("item")).toObject());
+                    QJsonObject item = withLead(withPane(res.value(QStringLiteral("item")).toObject()));
                     // Blocked on something in the pane (a prompt, a limit, a denial):
                     // what the pane shows now, since an answer can't pick a menu option.
                     const QString kind = item.value(QStringLiteral("blocked_kind")).toString();
@@ -1016,6 +1037,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     QJsonArray items;
                     for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray()) items << withPane(v.toObject());
                     res[QStringLiteral("items")] = items;
+                    QJsonArray led;
+                    for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray()) led << withLead(v.toObject());
+                    res[QStringLiteral("stacks")] = led;
                     // Open PR at work and a fix's open pane, on each view and
                     // on its card's copy of it.
                     if (!m_queues[root].publishes.isEmpty() || !m_queues[root].fixBranches.isEmpty()) {

@@ -19076,6 +19076,97 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(r.item(ids[0])->state, queue::State::Running, 5000);
     }
 
+    // lead_pane (docs/protocol.md): queue_list's on each stack and queue_show's
+    // on each item with a lead. An open lead with its name; its agent gone,
+    // then its pane, each told to the window within a couple of seconds; its
+    // conversation's new pane, which moves nothing in the files; and none for
+    // a stack with no lead or nothing unfinished.
+    void queueLeadPaneSaysWhoLeads() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QStringList ids = r.startStackLead({QStringLiteral("claude"), QStringLiteral("--resume"), conv});
+        QVERIFY2(ids.size() == 2 && !ids[0].isEmpty() && !ids[1].isEmpty(), r.q.rig.read(QStringLiteral("add.out")).constData());
+        auto listed = [&]() {
+            const QJsonArray stacks = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                                   {QStringLiteral("cwd"), r.q.root}})
+                                          .value(QStringLiteral("result")).toObject().value(QStringLiteral("stacks")).toArray();
+            return stacks.isEmpty() ? QJsonObject() : stacks.first().toObject().value(QStringLiteral("lead_pane")).toObject();
+        };
+        const QString qLead = r.leadPane;
+        // Its pane closed after adding them.
+        QJsonObject lead = listed();
+        QCOMPARE(lead.value(QStringLiteral("pane")).toString(), qLead);
+        QCOMPARE(lead.value(QStringLiteral("open")), QJsonValue(false));
+        QCOMPARE(lead.value(QStringLiteral("agent")), QJsonValue(false));
+        QVERIFY(!lead.contains(QStringLiteral("moved")));
+        QCOMPARE(r.show(ids[1]).value(QStringLiteral("lead_pane")).toObject(), lead);
+
+        // Its conversation in another pane: that one, and the window hears.
+        r.events.clear();
+        const QString moved = r.agentPane({QStringLiteral("claude"), QStringLiteral("--resume"), conv}, QStringLiteral("moved"));
+        QVERIFY(!moved.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(listed().value(QStringLiteral("pane")).toString(), moved, 5000);
+        lead = listed();
+        QCOMPARE(lead.value(QStringLiteral("open")), QJsonValue(true));
+        QCOMPARE(lead.value(QStringLiteral("agent")), QJsonValue(true));
+        QCOMPARE(lead.value(QStringLiteral("moved")), QJsonValue(true));
+        QVERIFY(!lead.value(QStringLiteral("label")).toString().isEmpty());
+        QCOMPARE(r.show(ids[0]).value(QStringLiteral("lead_pane")).toObject(), lead);
+        // Reading it moves nothing.
+        QCOMPARE(r.item(ids[0])->lead, qLead);
+        QCOMPARE(r.stack(ids[0])->lead, qLead);
+
+        // A lead of your choice, whose agent ends and whose pane then closes.
+        const QString d = r.q.rig.dir.path();
+        const QString own = r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; "
+                                                  "while [ ! -e %1/agent-end ]; do sleep 0.1; done; "
+                                                  "printf '\\033]666;vte.ext.cortland.agent=idle\\033\\\\'; "
+                                                  "while [ ! -e %1/pane-end ]; do sleep 0.1; done").arg(d));
+        QVERIFY(mayLead(r, own));
+        QVERIFY(setLead(r, ids[0], own).value(QStringLiteral("ok")).toBool());
+        lead = listed();
+        QCOMPARE(lead.value(QStringLiteral("pane")).toString(), own);
+        QCOMPARE(lead.value(QStringLiteral("agent")), QJsonValue(true));
+        QVERIFY(!lead.contains(QStringLiteral("moved")));
+        QTest::qWait(1500);  // the change's own events
+        r.events.clear();
+        r.q.rig.write(QStringLiteral("agent-end"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 3000);
+        lead = listed();
+        QCOMPARE(lead.value(QStringLiteral("open")), QJsonValue(true));
+        QCOMPARE(lead.value(QStringLiteral("agent")), QJsonValue(false));
+        r.events.clear();
+        r.q.rig.write(QStringLiteral("pane-end"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 3000);
+        QCOMPARE(listed().value(QStringLiteral("open")), QJsonValue(false));
+        // Then it's quiet: told once.
+        QTest::qWait(500);
+        r.events.clear();
+        QTest::qWait(2500);
+        QVERIFY(r.events.isEmpty());
+
+        // Different leads: the first unfinished item's. Nothing unfinished, or
+        // no lead: none.
+        queue::Item one = *r.item(ids[0]);
+        one.state = queue::State::Done;
+        one.lead = moved;
+        QVERIFY(queue::saveItem(r.q.qdir, one));
+        QCOMPARE(listed().value(QStringLiteral("pane")).toString(), own);
+        queue::Item two = *r.item(ids[1]);
+        two.lead = QStringLiteral("none");
+        QVERIFY(queue::saveItem(r.q.qdir, two));
+        QVERIFY(listed().isEmpty());
+        QVERIFY(!r.show(ids[1]).contains(QStringLiteral("lead_pane")));
+        two.lead = own;
+        two.state = queue::State::Done;
+        QVERIFY(queue::saveItem(r.q.qdir, two));
+        QVERIFY(listed().isEmpty());
+    }
+
     // Change the lead (docs/queue.md, "Change the lead"): the panes it may go
     // to, and set-lead, as you. Helpers for the tests below.
     static QJsonObject setLead(LeadRig& r, const QString& id, const QString& pane) {

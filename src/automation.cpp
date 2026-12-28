@@ -1229,6 +1229,17 @@ QVariantList Automation::agentInbox() const {
         case agentinbox::Working: status = tr("Working · %1").arg(clock); break;
         case agentinbox::Quiet: status = f.headless ? tr("Starting") : tr("Idle"); break;
         }
+        // The same without the time, for a line that names the agent elsewhere
+        // (QueueLeadLine).
+        QString word;
+        switch (bucket) {
+        case agentinbox::Asking: word = tr("needs input"); break;
+        case agentinbox::Approval: word = tr("edit waiting for review"); break;
+        case agentinbox::Failed: word = f.exited ? tr("exited %1").arg(f.exitCode) : tr("command failed"); break;
+        case agentinbox::Done: word = f.exited ? tr("exited") : tr("done"); break;
+        case agentinbox::Working: word = tr("working"); break;
+        case agentinbox::Quiet: word = f.headless ? tr("starting") : tr("idle"); break;
+        }
         // After its status: it's still done, with checks that need someone.
         bucket = agentinbox::withChecks(bucket, f.checks.value("state").toString(),
                                         beingFixed.contains(f.checks.value("root").toString()));
@@ -1269,6 +1280,7 @@ QVariantList Automation::agentInbox() const {
                         {"bucketName", agentinbox::bucketName(bucket)},
                         {"title", title},
                         {"status", status},
+                        {"stateWord", word},
                         {"sinceSeconds", sinceSeconds},
                         {"sandboxed", f.sandboxed},
                         {"network", f.network},  // Sandbox::networkMode
