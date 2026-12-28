@@ -124,6 +124,9 @@ QString SessionStore::quitPromptText(const QVariantMap& running) {
     add(idle, tr("1 agent is idle"), tr("%1 agents are idle"), tr("1 is idle"), tr("%1 are idle"));
     if (agents.size() > 1) agents.last().prepend(tr("and "));
     if (!agents.isEmpty()) parts << agents.join(QStringLiteral(", ")) + QLatin1Char('.');
+    // "them" is the agents: before the sentences about anything else.
+    if (const int leads = running.value(QStringLiteral("queueLeads")).toInt(); leads > 0 && !agents.isEmpty())
+        parts << (leads == 1 ? tr("1 of them leads queue workers.") : tr("%1 of them lead queue workers.").arg(leads));
     if (headless > 0)
         parts << (headless == 1 ? tr("1 runs in the background, with no pane.")
                                 : tr("%1 run in the background, with no pane.").arg(headless));

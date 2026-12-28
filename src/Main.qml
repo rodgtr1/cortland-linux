@@ -277,24 +277,27 @@ ApplicationWindow {
     // an editor's unsaved edits (asked whatever confirm_close says), which it
     // offers to save. `message` names the processes (%1); `unsavedMessage` the
     // files when nothing is running. `unsavedEditors()`: the editors with
-    // edits in what's closing.
-    function confirmThen(processes, message, action, unsavedEditors, unsavedMessage) {
+    // edits in what's closing. `lead`: what to say instead of `message` when a
+    // lead is closing ({title, text}, Automation.closingLeads, and `question`,
+    // the unsaved dialog's first words); without a title, there's none.
+    function confirmThen(processes, message, action, unsavedEditors, unsavedMessage, lead) {
         const files = unsavedEditors().map(v => v.document.fileName).join(", ")
-        const running = config.confirmClose && processes.length > 0
+        const leads = config.confirmClose && lead && lead.title ? lead : null
+        const running = config.confirmClose && processes.length > 0 || leads !== null
         if (!running && files.length === 0) {
             action()
             return
         }
         saveBeforeClose.stop()
         if (files.length === 0) {
-            confirm.title = qsTr("Still running")
-            confirm.message = message.arg(processes.join(", "))
+            confirm.title = leads ? leads.title : qsTr("Still running")
+            confirm.message = leads ? leads.text : message.arg(processes.join(", "))
             confirm.action = action
             confirm.open()
             return
         }
         unsavedDialog.message = running
-            ? message.arg(processes.join(", ")) + " " + qsTr("Unsaved changes to %1 will be lost.").arg(files)
+            ? (leads ? leads.question + " " + leads.text : message.arg(processes.join(", "))) + " " + qsTr("Unsaved changes to %1 will be lost.").arg(files)
             : unsavedMessage.arg(files)
         unsavedDialog.unsavedEditors = unsavedEditors
         unsavedDialog.action = action
@@ -333,7 +336,8 @@ ApplicationWindow {
         const unsaved = () => { const at = tabIndexOf(tabId); return at >= 0 ? grids.itemAt(at).unsavedEditors() : [] }
         confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."),
                     () => { const at = tabIndexOf(tabId); if (at >= 0) removeTab(at, true) },
-                    unsaved, qsTr("Close this tab? Unsaved changes to %1 will be lost."))
+                    unsaved, qsTr("Close this tab? Unsaved changes to %1 will be lost."),
+                    Object.assign({ question: qsTr("Close this tab?") }, automation.closingLeads(paneLayout.panes(g.tree), true)))
     }
 
     function closePane() {
@@ -356,7 +360,8 @@ ApplicationWindow {
         const unsaved = () => { const at = grid(); return at ? at.unsavedEditors().filter(e => e.paneId === id) : [] }
         confirmThen(v.hasRunningProcess() ? [v.foregroundProcess()] : [],
                     qsTr("Close this pane? It is still running %1."), () => { const at = grid(); if (at && at.hasPane(id)) at.removePane(id, true) },
-                    unsaved, qsTr("Close this pane? Unsaved changes to %1 will be lost."))
+                    unsaved, qsTr("Close this pane? Unsaved changes to %1 will be lost."),
+                    Object.assign({ question: qsTr("Close this pane?") }, automation.closingLeads([id], false)))
     }
 
     function sessionState() {
@@ -2560,9 +2565,11 @@ ApplicationWindow {
         title: qsTr("Still running")
         Material.roundedScale: appTheme.radius
         standardButtons: Dialog.Ok | Dialog.Cancel
-        implicitWidth: Math.min(460, win.width - 80)
+        // Wider for a title that needs it: titles aren't wrapped, but cut.
+        implicitWidth: Math.min(Math.max(460, header ? header.implicitWidth : 0), win.width - 80)
         Label {
             text: confirm.message
+            textFormat: Text.PlainText
             wrapMode: Text.WordWrap
             width: confirm.availableWidth
         }
@@ -2655,6 +2662,7 @@ ApplicationWindow {
         }
         Label {
             text: unsavedDialog.message
+            textFormat: Text.PlainText
             wrapMode: Text.WordWrap
             width: unsavedDialog.availableWidth
         }

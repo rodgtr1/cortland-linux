@@ -71,6 +71,8 @@ class Automation : public QObject {
     // every tag has failed (an unacknowledged failed command), for the
     // header's avatar.
     Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
+    // The panes that lead queue items in progress, for the quit prompt.
+    Q_PROPERTY(QStringList queueLeadPanes READ queueLeadPanes NOTIFY agentRowsChanged)
     // Each terminal pane's short id ("482"), by pane id; see panenames::shortId.
     Q_PROPERTY(QVariantMap shortIds READ shortIds NOTIFY agentRowsChanged)
     // Whether bwrap is installed, for sandboxed panes (sandbox.h).
@@ -229,6 +231,11 @@ public:
     void setAgentViewPane(const QString& paneId);
     QVariantMap sessionTotals() const;
     QVariantMap paneTags() const;
+    QStringList queueLeadPanes() const;
+    // What closing `panes` (one, or a tab's: `tab`) means when one of them runs
+    // an agent that leads work: {title, text} for the close dialog. Empty when
+    // none does, or when all its workers close too.
+    Q_INVOKABLE QVariantMap closingLeads(const QStringList& panes, bool tab) const;
     QVariantMap shortIds() const;
     QString shortIdOf(const QString& paneId) const;
     QStringList tabOrder() const { return m_tabOrder; }
@@ -425,6 +432,8 @@ private:
     // `tag`, or a header of its own when that's empty.
     void addQueueLead(QVariantMap& tag, const QString& paneId) const;
     static QString leadStatus(int waiting, int open);
+    // Whether a queue item in `state` has work under way.
+    static bool queueInProgress(const QString& state);
     // The open task a tab's lead runs, or null.
     const taskboard::Task* taskOfTab(const QString& tabId) const;
     // Why a worker's pane can't be closed yet (still working, or a worktree

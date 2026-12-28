@@ -30,7 +30,7 @@ QtObject {
     // What's running, for SessionStore.quitPromptText, with `sessions`: how
     // many sessions the quit dialog can keep or end.
     function running() {
-        const r = { needsYou: 0, working: 0, idle: 0, headless: 0, programs: [], local: [], unsaved: [],
+        const r = { needsYou: 0, working: 0, idle: 0, headless: 0, queueLeads: 0, programs: [], local: [], unsaved: [],
                     otherWindows: multiWindow.otherWindowCount > 0, sessions: 0 }
         const count = tabGrids ? tabGrids.count : 0
         // Edits in an editor are this window's alone, whoever has the sessions.
@@ -45,8 +45,10 @@ QtObject {
         const inbox = automation.agentInbox
         const waiting = {}  // an edit of its waits for review
         for (const row of inbox) if (row.approvalWaiting) waiting[row.paneId] = true
+        const queueLeads = automation.queueLeadPanes
         // "ready" is stopped for input, as the Agents inbox has it.
         const addAgent = a => {
+            if (queueLeads.includes(a.paneId)) ++r.queueLeads
             if (a.state === "ready" || waiting[a.paneId]) ++r.needsYou
             else if (a.state === "working") ++r.working
             else ++r.idle

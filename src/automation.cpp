@@ -2032,6 +2032,69 @@ QString Automation::leadStatus(int waiting, int open) {
     return waiting ? tr("%1 waiting on lead").arg(waiting) : open == 1 ? tr("1 worker") : tr("%1 workers").arg(open);
 }
 
+bool Automation::queueInProgress(const QString& state) {
+    return state == "running" || state == "checking" || state == "review" || state == "blocked";
+}
+
+QStringList Automation::queueLeadPanes() const {
+    QStringList out;
+    for (const QJsonObject& o : m_queueLed) {
+        const QString lead = o.value("lead").toString();
+        if (queueInProgress(o.value("state").toString()) && !out.contains(lead)) out << lead;
+    }
+    return out;
+}
+
+QVariantMap Automation::closingLeads(const QStringList& panes, bool tab) const {
+    // Questions go only to a pane with an agent in it: closing any other
+    // changes nothing for its workers.
+    const auto leads = [&](const QString& id) { return panes.contains(id) && runsAgent(pane(id)); };
+    QStringList inProgress, toStart, workers;
+    for (const QJsonObject& o : m_queueLed) {
+        if (!leads(o.value("lead").toString())) continue;
+        const QString state = o.value("state").toString(), title = o.value("title").toString();
+        if (!queueInProgress(state)) {
+            if (state != "draft") toStart << title;
+        } else if (!panes.contains(o.value("pane").toString())) {
+            inProgress << title;
+        }
+    }
+    for (const taskboard::Task& t : m_tasks) {
+        if (t.done || !leads(t.leadPane)) continue;
+        for (const taskboard::Worker& w : t.workers)
+            if (taskboard::atWork(w) && workerOpen(w) && !panes.contains(w.paneId)) workers << taskboard::label(w);
+    }
+    const int active = int(inProgress.size() + workers.size());
+    if (active == 0 && toStart.isEmpty()) return {};
+
+    // At most two by name. Filled in at once: a title may have a "%1" in it.
+    const auto names = [](const QStringList& all) {
+        if (all.size() == 1) return all[0];
+        if (all.size() == 2) return tr("%1 and %2").arg(all[0], all[1]);
+        return tr("%1, %2 and %3 more").arg(all[0], all[1], QString::number(all.size() - 2));
+    };
+    QStringList text;
+    if (inProgress.size() == 1)
+        text << tr("%1 will keep running, and its questions will come to you instead.").arg(inProgress[0]);
+    else if (!inProgress.isEmpty())
+        text << tr("%1 will keep running, and their questions will come to you instead.").arg(names(inProgress));
+    else if (!toStart.isEmpty())
+        text << tr("Questions from %1 will come to you instead.").arg(names(toStart));
+    if (!text.isEmpty()) text << tr("To make it the lead again, resume its conversation in a new pane.");
+    if (workers.size() == 1)
+        text << tr("%1 will keep running, but nobody reads what it reports while its lead is closed. "
+                   "Its reports stay in the task's file.").arg(workers[0]);
+    else if (!workers.isEmpty())
+        text << tr("%1 will keep running, but nobody reads what they report while their lead is closed. "
+                   "Their reports stay in the task's file.").arg(names(workers));
+
+    QString title;
+    if (active == 0) title = tab ? tr("This tab leads work that hasn't started") : tr("This pane leads work that hasn't started");
+    else if (active == 1) title = tab ? tr("This tab leads 1 active worker") : tr("This pane leads 1 active worker");
+    else title = (tab ? tr("This tab leads %1 active workers") : tr("This pane leads %1 active workers")).arg(active);
+    return {{"title", title}, {"text", text.join(QLatin1Char(' '))}};
+}
+
 void Automation::addQueueLead(QVariantMap& tag, const QString& paneId) const {
     int waiting = 0, inProgress = 0, busy = 0, toStart = 0, loose = 0;
     QSet<QString> stacks;

@@ -331,6 +331,7 @@ struct QuitRig {
         daemon.insert("displacedByLabel", QStringLiteral("desktop-b (local)"));
         multi.insert("otherWindowCount", 0);
         automation.insert("agentInbox", QVariantList{});
+        automation.insert("queueLeadPanes", QStringList{});
         QQmlContext* ctx = engine.rootContext();
         ctx->setContextProperty("appTheme", &theme);
         ctx->setContextProperty("session", &session);
@@ -7353,6 +7354,170 @@ private slots:
         QTRY_VERIFY(rig.open("confirm"));
         QCOMPARE(rig.eval("confirm.title").toString(), QStringLiteral("Still running"));
         QVERIFY(rig.gone("unsavedDialog"));
+    }
+
+    // Closing a lead's pane or tab says what that means for its workers, in the
+    // dialog there always was (docs/queue.md, "The lead"). (Screenshots in
+    // CORTLAND_PROOF_SHOT_DIR.)
+    void closingALeadSaysWhatItMeans() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.tabs() == 2 && rig.running(1), 15000);
+        const QString lead = rig.pane(1), other = rig.pane(0);
+        auto* view = rig.eval("grids.itemAt(1).activeView").value<TerminalView*>();
+        QVERIFY(view);
+        const auto agent = [&](AgentStateDetector::State s) { view->agent()->restoreState(s, QDateTime::currentDateTimeUtc(), true); };
+        agent(AgentStateDetector::Done);
+        const auto leads = [&](const QJsonArray& items) {
+            rig.automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", items}});
+        };
+        // Workers w1, w2, w3, in another window's panes, with these states.
+        for (const char* w : {"w1", "w2", "w3"})
+            rig.automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", QString("s-") + w}, {"paneId", w},
+                                                  {"meta", QJsonObject{{"paneId", w}}}});
+        const auto task = [&](const QStringList& states, bool done = false, const QString& firstPane = "w1") {
+            taskboard::Task t;
+            t.id = "tk3f9";
+            t.leadPane = lead;
+            t.done = done;
+            for (int i = 0; i < states.size(); ++i)
+                t.workers << taskboard::Worker{QString("tk3f9.%1").arg(i + 1), i ? QString("w%1").arg(i + 1) : firstPane,
+                                               i ? "tests" : "impl", "part", {}, "claude", states[i]};
+            rig.automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray{taskboard::toJson(t)}}, {"parentOf", QJsonObject{}}});
+        };
+        // Asks to close; what the one dialog says, "title | text". Cancelled.
+        const auto asked = [&](bool tab = false, const char* shot = "") {
+            rig.eval(tab ? QString("win.closeTab(1)") : QString("win.closePaneIn(grids.itemAt(1), '%1')").arg(lead));
+            if (!QTest::qWaitFor([&] { return rig.open("confirm") || rig.open("unsavedDialog"); }, 5000)) return QString("nothing asked");
+            if (*shot) rig.shot(shot);
+            const QString id = rig.gone("confirm") ? "unsavedDialog" : "confirm";
+            if (id == "confirm" && !rig.gone("unsavedDialog")) return QString("two dialogs");
+            if (rig.eval(id + ".header.truncated").toBool()) return QString("title cut off");
+            const QString out = rig.eval(id + ".title").toString() + " | " + rig.eval(id + ".message").toString();
+            rig.eval(id + ".reject()");
+            return QTest::qWaitFor([&] { return rig.gone(id); }, 5000) ? out : QString("still open");
+        };
+        const auto item = [&](const char* id, const char* state, const char* title, const QString& pane = {}) {
+            return ledItem(id, state, lead, {{"title", title}, {"pane", pane}});
+        };
+        const QString again = " To make it the lead again, resume its conversation in a new pane.";
+
+        // The queue's: one, two and three, each in progress; what's to start isn't counted.
+        const QJsonObject rank = item("q1", "running", "Rank & sort", "p1"), show = item("q2", "blocked", "Show results"),
+                          docs = item("q3", "review", "Write docs"), later = item("q4", "ready", "Tidy up");
+        leads({rank, later});
+        QCOMPARE(asked(false, "queue-one"), "This pane leads 1 active worker | Rank & sort will keep running, and its questions "
+                                            "will come to you instead." + again);
+        leads({rank, show, later});
+        QCOMPARE(asked(false, "queue-two"), "This pane leads 2 active workers | Rank & sort and Show results will keep running, "
+                                            "and their questions will come to you instead." + again);
+        // A title is only text, whatever is in it.
+        leads({item("q1", "running", "Rank <b>%1</b>", "p1"), show, docs});
+        QCOMPARE(asked(), "This pane leads 3 active workers | Rank <b>%1</b>, Show results and 1 more will keep running, "
+                          "and their questions will come to you instead." + again);
+
+        // None in progress.
+        leads({later, item("q5", "stale", "Ship it"), item("q6", "draft", "An idea")});
+        QCOMPARE(asked(false, "queue-to-start"), "This pane leads work that hasn't started | Questions from Tidy up and Ship it will "
+                                                 "come to you instead." + again);
+
+        // A task's: those still working.
+        leads({});
+        task({"working", "reported", "accepted"});
+        QCOMPARE(asked(false, "task-one"), QString("This pane leads 1 active worker | tk3f9.1 impl will keep running, but nobody reads what it "
+                                                   "reports while its lead is closed. Its reports stay in the task's file."));
+        task({"working", "waiting on lead"});
+        const QString taskText = "tk3f9.1 impl and tk3f9.2 tests will keep running, but nobody reads what they report while "
+                                 "their lead is closed. Their reports stay in the task's file.";
+        QCOMPARE(asked(false, "task-two"), "This pane leads 2 active workers | " + taskText);
+
+        // Both: the queue's text, then the task's, counted together.
+        leads({rank});
+        QCOMPARE(asked(false, "both"), "This pane leads 3 active workers | Rank & sort will keep running, and its questions "
+                                       "will come to you instead." + again + " " + taskText);
+        leads({later});
+        QCOMPARE(asked(), "This pane leads 2 active workers | Questions from Tidy up will come to you instead." + again + " " + taskText);
+
+        // A tab: the same, but not for workers that close with it.
+        leads({rank});
+        QCOMPARE(asked(true, "tab"), "This tab leads 3 active workers | Rank & sort will keep running, and its questions "
+                                     "will come to you instead." + again + " " + taskText);
+        rig.eval("config.setStringList('shell', 'args', [])");  // a shell beside it, to run something in
+        rig.eval("win.selectTab(1); win.splitCurrent('row')");
+        QTRY_COMPARE(rig.eval("paneLayout.panes(grids.itemAt(1).tree).length").toInt(), 2);
+        const QString inTab = rig.eval(QString("paneLayout.panes(grids.itemAt(1).tree).find(p => p !== '%1')").arg(lead)).toString();
+        const QJsonObject rankHere = item("q1", "running", "Rank", inTab);
+        task({"working"}, false, inTab);
+        leads({rankHere, show});
+        QCOMPARE(asked(true), "This tab leads 1 active worker | Show results will keep running, and its questions will come to you instead." + again);
+        leads({rankHere, later});
+        QCOMPARE(asked(true), "This tab leads work that hasn't started | Questions from Tidy up will come to you instead." + again);
+        leads({rankHere});
+        QVERIFY(rig.automation.closingLeads({lead, inTab}, true).isEmpty());
+        QCOMPARE(rig.automation.closingLeads({lead}, false).value("title").toString(), QString("This pane leads 2 active workers"));
+
+        // Today's words when no worker is left, or there's no lead to lose:
+        // all finished, or no agent in its pane.
+        auto* shell = rig.eval(QString("grids.itemAt(1).views['%1']").arg(inTab)).value<TerminalView*>();
+        QVERIFY(shell);
+        QTRY_VERIFY_WITH_TIMEOUT(shell->running(), 15000);
+        shell->sendText("cat\n");
+        QTRY_VERIFY_WITH_TIMEOUT(shell->hasRunningProcess() && shell->foregroundProcess() == "cat", 15000);
+        const QString today = "Still running | Close this tab? It is still running cat.";
+        QCOMPARE(asked(true), today);
+        leads({});
+        task({"working"}, true);
+        QCOMPARE(asked(true, "finished-lead"), today);
+        leads({show});
+        agent(AgentStateDetector::Idle);
+        QCOMPARE(asked(true), today);
+        agent(AgentStateDetector::Working);
+        QVERIFY(asked(true).startsWith("This tab leads 1 active worker | "));
+
+        // Unsaved edits too: that dialog, with the lead's text.
+        rig.edit(1, "a.txt");
+        QCOMPARE(asked(true, "unsaved"), "Unsaved changes | Close this tab? Show results will keep running, and its questions will come to "
+                                         "you instead." + again + " Unsaved changes to a.txt will be lost.");
+        // confirm_close off: only the edits are asked about.
+        rig.eval("config.setBool('behavior', 'confirm_close', false)");
+        QCOMPARE(asked(true), QString("Unsaved changes | Close this tab? Unsaved changes to a.txt will be lost."));
+        QCOMPARE(rig.doc(1, "a.txt")->save(), QString());
+        rig.eval(QString("win.closePaneIn(grids.itemAt(1), '%1')").arg(lead));
+        QVERIFY(!rig.has(1, lead));
+        QVERIFY(rig.gone("confirm") && rig.gone("unsavedDialog"));
+        QVERIFY(rig.automation.pane(other));
+    }
+
+    // OK closes it. By command, nothing is asked.
+    void closingALeadCloses() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        for (int tab : {1, 2}) {
+            rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+            QTRY_VERIFY_WITH_TIMEOUT(rig.tabs() == tab + 1 && rig.running(tab), 15000);
+            rig.eval(QString("grids.itemAt(%1).activeView").arg(tab)).value<TerminalView*>()
+                ->agent()->restoreState(AgentStateDetector::Working, QDateTime::currentDateTimeUtc(), true);
+        }
+        const QString byHand = rig.pane(1), byCommand = rig.pane(2);
+        rig.automation.applyDaemonStateEvent({{"kind", "queue_leads"},
+            {"leads", QJsonArray{ledItem("q1", "running", byHand), ledItem("q2", "running", byCommand)}}});
+        rig.eval("win.closeTab(1)");
+        QTRY_VERIFY(rig.open("confirm"));
+        QCOMPARE(rig.eval("confirm.title").toString(), QString("This tab leads 1 active worker"));
+        QCOMPARE(rig.tabs(), 3);
+        rig.eval("confirm.accept()");
+        QTRY_COMPARE(rig.tabs(), 2);
+        QTRY_VERIFY(rig.gone("confirm"));
+
+        QLocalSocket s;
+        s.connectToServer(rig.server.path());
+        s.write(QJsonDocument(QJsonObject{{"action", "pane_close"}, {"pane_id", byCommand}, {"close_tab", true}}).toJson(QJsonDocument::Compact) + "\n");
+        QByteArray reply;
+        QTRY_VERIFY((reply += s.readAll()).contains('\n'));
+        QVERIFY2(reply.contains("true"), reply.constData());
+        QTRY_COMPARE(rig.tabs(), 1);
+        QVERIFY(rig.gone("confirm") && rig.gone("unsavedDialog"));
     }
 
     void lastCommandIsWordedAsOnTheMac() {
@@ -20146,6 +20311,27 @@ private slots:
         check(rig.remote, "isRemote");
         check(rig.daemon, "displaced");
         check(rig.daemon, "pendingTakeover");
+    }
+
+    // Quitting can keep a lead, so its prompt only says how many there are.
+    void quitSaysHowManyLeadQueueWorkers() {
+        Automation automation;
+        automation.applyDaemonStateEvent({{"kind", "queue_leads"},
+            {"leads", QJsonArray{ledItem("q1", "running", "p1"), ledItem("q2", "blocked", "p1"), ledItem("q3", "ready", "p2")}}});
+        QCOMPARE(automation.queueLeadPanes(), QStringList{"p1"});
+        QuitRig rig;
+        QVERIFY(rig.window);
+        const auto message = [&](const QStringList& leads) {
+            rig.automation.insert("queueLeadPanes", leads);
+            if (!rig.open({})) return QString("no window");
+            rig.window->close();
+            QTest::qWaitFor([&] { return !rig.asked().isEmpty(); }, 5000);
+            return rig.asked().value("message").toString();
+        };
+        QCOMPARE(message(automation.queueLeadPanes()),
+                 QString("1 agent is working. 1 of them leads queue workers. Also running: npm."));
+        // One that isn't in this window's prompt isn't counted.
+        QCOMPARE(message({"elsewhere"}), QString("1 agent is working. Also running: npm."));
     }
 
     // The paused banner's Close window goes through the window's close
