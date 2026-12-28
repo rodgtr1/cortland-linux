@@ -19156,6 +19156,41 @@ private slots:
         one.lead = moved;
         QVERIFY(queue::saveItem(r.q.qdir, one));
         QCOMPARE(listed().value(QStringLiteral("pane")).toString(), own);
+
+        // The finished one keeps its own lead, another than the stack's, and
+        // that one's agent ending is told too; so is its pane closing, once
+        // the whole stack is finished.
+        const QString past = r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; "
+                                                   "while [ ! -e %1/past-agent-end ]; do sleep 0.1; done; "
+                                                   "printf '\\033]666;vte.ext.cortland.agent=idle\\033\\\\'; "
+                                                   "while [ ! -e %1/past-pane-end ]; do sleep 0.1; done").arg(d));
+        QVERIFY(mayLead(r, past));
+        one.lead = past;
+        one.leadConversation.clear();
+        QVERIFY(queue::saveItem(r.q.qdir, one));
+        auto finishedLead = [&] { return r.show(ids[0]).value(QStringLiteral("lead_pane")).toObject(); };
+        QCOMPARE(finishedLead().value(QStringLiteral("pane")).toString(), past);
+        QCOMPARE(finishedLead().value(QStringLiteral("agent")), QJsonValue(true));
+        QCOMPARE(listed().value(QStringLiteral("pane")).toString(), own);
+        QTest::qWait(1500);  // the save's own events
+        r.events.clear();
+        r.q.rig.write(QStringLiteral("past-agent-end"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 3000);
+        QCOMPARE(finishedLead().value(QStringLiteral("open")), QJsonValue(true));
+        QCOMPARE(finishedLead().value(QStringLiteral("agent")), QJsonValue(false));
+        queue::Item last = *r.item(ids[1]);
+        last.state = queue::State::Done;
+        QVERIFY(queue::saveItem(r.q.qdir, last));
+        QVERIFY(listed().isEmpty());
+        QTest::qWait(1500);
+        r.events.clear();
+        r.q.rig.write(QStringLiteral("past-pane-end"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 3000);
+        QCOMPARE(finishedLead().value(QStringLiteral("open")), QJsonValue(false));
+        QVERIFY(listed().isEmpty());
+        last.state = queue::State::Draft;
+        QVERIFY(queue::saveItem(r.q.qdir, last));
+
         queue::Item two = *r.item(ids[1]);
         two.lead = QStringLiteral("none");
         QVERIFY(queue::saveItem(r.q.qdir, two));

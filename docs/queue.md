@@ -1913,7 +1913,8 @@ questions; the reviewer checks the work.
   the Agents panel's words and color. Tap it to go to that pane. In the sidebar
   it's the first line of an opened stack; a folded one stays on one line. An
   item's drawer has it too, a loose item's included (the list has none for
-  loose items).
+  loose items), and a finished one's, which only says "Lead closed" or "No
+  agent in the lead's pane" once that's so.
   - **When questions come to you instead:** "Lead closed · questions come to
     you" or "No agent in the lead's pane · questions come to you", with
     **Change lead…** beside it (Change the lead, below). A lead whose

@@ -18,6 +18,8 @@ Item {
     // "Lead: " in front: not where a label says it.
     property bool prefix: true
     property bool canChange: true
+    // It may still have questions. Finished: only whether the lead is there.
+    property bool asks: true
     property int size: 12
 
     readonly property bool led: !!leadPane && !!leadPane.open && !!leadPane.agent
@@ -39,6 +41,7 @@ Item {
     }
     readonly property string stateText: row.stateWord || ""
     readonly property string problem: !leadPane || led ? ""
+        : !asks ? (leadPane.open ? qsTr("No agent in the lead's pane") : qsTr("Lead closed"))
         : leadPane.open ? qsTr("No agent in the lead's pane · questions come to you")
                         : qsTr("Lead closed · questions come to you")
 
@@ -107,7 +110,8 @@ Item {
         }
         ToolTip.visible: hover.hovered
         ToolTip.delay: 600
-        ToolTip.text: lead.target.stack ? qsTr("Go to the lead: this stack's workers ask it first")
+        ToolTip.text: !lead.asks ? qsTr("Go to the lead")
+                                 : lead.target.stack ? qsTr("Go to the lead: this stack's workers ask it first")
                                         : qsTr("Go to the lead: its worker asks it first")
     }
     function go() { if (led) qv.goToPane(leadPane.pane) }
@@ -122,7 +126,7 @@ Item {
             width: Math.min(implicitWidth, lead.width)
             wrapMode: Text.WordWrap
             text: lead.problem
-            color: lead.qv.cBlocked
+            color: lead.asks ? lead.qv.cBlocked : lead.qv.cSub
             font.pixelSize: lead.qv.px(lead.size)
         }
         QueueButton {

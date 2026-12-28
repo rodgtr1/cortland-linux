@@ -646,10 +646,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (it.state == queue::State::Ready)
                         o[QStringLiteral("_unready_blocker")] = queue::unreadyBlocker(it);
                 };
-                // The leads of what's unfinished, for queueWatchLeads.
+                // Every item's lead, for queueWatchLeads: a finished item's
+                // too, as its drawer still shows it.
                 QJsonArray leads;
                 for (const queue::Item& it : items)
-                    if (it.state != queue::State::Done && it.state != queue::State::Dropped && !queue::leadOf(it).isEmpty())
+                    if (!queue::leadOf(it).isEmpty())
                         leads << queue::leadJson(it);
                 auto withLookups = [&next, &leads](QJsonObject res) {
                     res[QStringLiteral("_leads")] = leads;

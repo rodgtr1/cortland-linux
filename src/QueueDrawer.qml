@@ -37,12 +37,8 @@ Rectangle {
     // Change lead…: while anything of it is left to lead.
     readonly property bool canChangeLead: !readOnly && state_ !== "" && state_ !== "done" && state_ !== "dropped"
     readonly property var leadTarget: ({ id: it.id || "", stack: it.stack || "", lead: it.lead || "" })
-    // Its lead_pane (queue_show's), once the detail is this item's. A finished
-    // item asks nothing more, so only a lead still there to go to.
-    readonly property var leadPane: {
-        const p = (d.id === it.id && d.lead_pane) || null
-        return p && (canChangeLead || (p.open && p.agent)) ? p : null
-    }
+    // Its lead_pane (queue_show's), once the detail is this item's.
+    readonly property var leadPane: (d.id === it.id && d.lead_pane) || null
 
     color: v.narrow ? appTheme.mantle : appTheme.mantle
     Rectangle { width: 1; height: parent.height; color: v.cLine; visible: !v.narrow }
@@ -717,23 +713,31 @@ Rectangle {
                 width: parent.width
                 spacing: drawer.v.px(8)
                 Field { label: qsTr("Worker"); value: drawer.it.worker || drawer.v.status.default_worker || "" }
-                Row {
+                // Its lead, beside its label as a Field is, or under it with the
+                // whole row where the label's column would leave it too little.
+                Item {
+                    id: leadField
+                    readonly property bool tight: width - drawer.v.px(84) < drawer.v.px(110)
                     visible: !!drawer.leadPane
                     width: parent.width
-                    spacing: drawer.v.px(12)
+                    height: drawerLead.y + drawerLead.height
                     Text {
-                        width: drawer.v.px(72)
+                        id: leadHeading
                         text: qsTr("Lead")
                         color: drawer.v.cSub
                         font.pixelSize: drawer.v.px(13)
                     }
                     QueueLeadLine {
+                        id: drawerLead
                         objectName: "queueDrawerLead"
-                        width: parent.width - drawer.v.px(84)
+                        x: leadField.tight ? 0 : drawer.v.px(84)
+                        y: leadField.tight ? leadHeading.height + drawer.v.px(2) : 0
+                        width: leadField.width - x
                         qv: drawer.v
                         leadPane: drawer.leadPane
                         target: drawer.leadTarget
                         canChange: drawer.canChangeLead
+                        asks: drawer.canChangeLead
                         prefix: false
                         size: 13
                     }

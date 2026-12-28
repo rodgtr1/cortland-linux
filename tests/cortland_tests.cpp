@@ -23508,6 +23508,86 @@ private slots:
         }
     }
 
+    // The drawer in the narrowest usual sidebar, at the usual text size and at
+    // the largest (24 pt): the lead has the row to itself where its column
+    // would be too small, and nothing of it is cut off.
+    void queueDrawerLeadFitsNarrow() {
+        AgentInboxModel agents;
+        agents.setRows({QVariantMap{{"paneId", "lead-1"}, {"stateWord", "needs input"}, {"bucketName", "asking"}}});
+        QQmlPropertyMap automation;
+        automation.insert("inboxModel", QVariant::fromValue(&agents));
+        for (const bool large : {false, true}) {
+            QueueHarness h(240);
+            QVERIFY(h.view);
+            h.window.rootContext()->setContextProperty("automation", &automation);
+            if (large) h.config.insert("sidebarTextScale", 24 / 13.0);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            for (const bool led : {true, false}) {
+                h.view->setProperty("detail", QVariantMap{{"id", "q3"}, {"state", "running"}, {"spec", "Do it."},
+                    {"lead_pane", QVariantMap{{"pane", "lead-1"}, {"label", "Plan search work"}, {"open", led}, {"agent", led}}}});
+                QQuickItem* line = h.find("queueDrawerLead");
+                QTRY_VERIFY(line->isVisible());
+                QTRY_COMPARE(h.find("queueDrawerLead:label")->isVisible(), led);
+                h.scrollTo(line);
+                QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+                for (const char* part : led ? std::initializer_list<const char*>{":label", ":state"}
+                                            : std::initializer_list<const char*>{":problem", ":change"}) {
+                    QQuickItem* i = h.find(QString("queueDrawerLead") + part);
+                    QVERIFY2(i && i->isVisible() && i->width() >= 40, part);
+                    QVERIFY2(i->mapToItem(line, QPointF(i->width(), 0)).x() <= line->width() + 0.5, part);
+                    QVERIFY2(i->mapToItem(line, QPointF(0, i->height())).y() <= line->height() + 0.5, part);
+                    QVERIFY2(i->mapToScene(QPointF(i->width(), 0)).x() <= h.window.width(), part);
+                }
+                if (!led) QVERIFY(h.find("queueDrawerLead:change")->width() >= h.find("queueDrawerLead:change")->property("chrome").toReal() + 60);
+                if (const QString to = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !to.isEmpty()) {
+                    QTest::qWait(300);
+                    h.window.grabWindow().save(QString(to).replace(".png", QString("-lead-drawer-narrow%1%2.png")
+                                                                               .arg(large ? "-large" : "", led ? "" : "-closed")));
+                }
+            }
+        }
+    }
+
+    // A finished item's drawer keeps its lead, and follows it as the queue
+    // refreshes: open, its agent gone, closed. Nothing there changes it.
+    void queueDrawerFollowsAFinishedItemsLead() {
+        AgentInboxModel agents;
+        agents.setRows({QVariantMap{{"paneId", "lead-1"}, {"stateWord", "idle"}, {"bucketName", "quiet"}}});
+        QQmlPropertyMap automation;
+        automation.insert("inboxModel", QVariant::fromValue(&agents));
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        h.window.rootContext()->setContextProperty("automation", &automation);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        auto reset = qScopeGuard([] { FakeQueueModel::s_requestOk = false; FakeQueueModel::s_result.clear(); });
+        FakeQueueModel::s_requestOk = true;
+        const QVariantMap view = FakeQueueModel::s_view;
+        auto refresh = [&](bool open, bool agent) {
+            FakeQueueModel::s_result = {{"item", QVariantMap{{"id", "q1"}, {"state", "done"}, {"spec", "Done."},
+                {"lead_pane", QVariantMap{{"pane", "lead-1"}, {"label", "First planner"}, {"open", open}, {"agent", agent}}}}}};
+            h.setView(view);
+        };
+        refresh(true, true);
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q1"));
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QTRY_VERIFY(h.find("queueDrawerLead:label")->isVisible());
+        QCOMPARE(h.find("queueDrawerLead:label")->property("text").toString(), QString("First planner"));
+        QQuickItem* problem = h.find("queueDrawerLead:problem");
+        refresh(true, false);
+        QTRY_VERIFY(problem->isVisible());
+        QCOMPARE(problem->property("text").toString(), QString("No agent in the lead's pane"));
+        refresh(false, false);
+        QTRY_COMPARE(problem->property("text").toString(), QString("Lead closed"));
+        QVERIFY(!h.find("queueDrawerLead:label")->isVisible());
+        QVERIFY(!h.find("queueDrawerLead:change")->isVisible());
+        if (const QString to = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !to.isEmpty()) {
+            QTest::qWait(300);
+            h.window.grabWindow().save(QString(to).replace(".png", "-lead-drawer-finished-closed.png"));
+        }
+    }
+
     // The sidebar's short status of a question its lead has says so, and one
     // that's yours stays short.
     void queueNarrowStatusSaysAskedTheLead() {
