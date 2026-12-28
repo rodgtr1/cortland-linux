@@ -171,6 +171,7 @@ ProcessResult runGuarded(const QString& repositoryRoot, const QStringList& args,
     r.stderrBytes = p.readAllStandardError();
     r.exitCode = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
     if (r.succeeded()) r.unfiltered = unfilteredIn(repositoryRoot, args, guard, r.stdoutBytes);
+    r.skippedHooks = guard.skipped;
     return r;
 }
 
@@ -557,7 +558,8 @@ bool Service::hasHead(const QString& root) const {
     return exec(root, {"rev-parse", "--verify", "--quiet", "HEAD^{commit}"}, kDefaultTimeoutMs, false).succeeded();
 }
 
-Result<QList<StatusEntry>> Service::status(const QString& root, QStringList* unfiltered) const {
+Result<QList<StatusEntry>> Service::status(const QString& root, QStringList* unfiltered,
+                                          gitguard::SkippedHooks* skippedHooks) const {
     // --untracked-files=all lists each untracked file instead of collapsing a
     // new directory into one "?? dir/" entry (nested repositories still come
     // back as one entry; git will not recurse into them). A nested
@@ -570,6 +572,7 @@ Result<QList<StatusEntry>> Service::status(const QString& root, QStringList* unf
     // clean tree.
     if (!r.succeeded()) return Result<QList<StatusEntry>>::failure(failureOf(args, r));
     if (unfiltered) *unfiltered = r.unfiltered;
+    if (skippedHooks) *skippedHooks = r.skippedHooks;
     return Result<QList<StatusEntry>>::success(parseStatusOutput(r.out()));
 }
 
@@ -663,7 +666,7 @@ Result<QList<BranchDiffEntry>> Service::changedFilesAgainstDefaultBranch(const Q
 Result<RepositoryState> Service::repositoryState(const QString& root) const {
     RepositoryState state;
     state.repositoryRoot = root;
-    const auto files = status(root, &state.unfiltered);
+    const auto files = status(root, &state.unfiltered, &state.skippedHooks);
     if (!files.ok()) return Result<RepositoryState>::failure(files.error);
     state.files = sortedByPath(*files);
 

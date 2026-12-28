@@ -1384,9 +1384,26 @@ Item {
         height: panel.hasRepository ? commitButtons.y + commitButtons.height + 10 : 0
         color: appTheme.crust
 
+        // Said before the click, as skipping the person's own checks silently
+        // would be wrong.
+        Text {
+            id: hooksNote
+            objectName: "hooksNote"
+            visible: gitModel.hooksNote.length > 0
+            y: 10
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: 12
+            anchors.rightMargin: 12
+            wrapMode: Text.Wrap
+            text: gitModel.hooksNote
+            textFormat: Text.PlainText
+            color: appTheme.overlay0
+            font.pixelSize: panel.small
+        }
         Rectangle {
             id: commitBox
-            y: 10
+            y: hooksNote.visible ? hooksNote.y + hooksNote.height + 8 : 10
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.leftMargin: 12

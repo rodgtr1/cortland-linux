@@ -221,7 +221,8 @@ and building from source.
   it until it restarts.
 
   Git can run programs named in a checkout's files: a filter in
-  `.gitattributes`, or a hook defined in git config. An agent could write
+  `.gitattributes`, a hook in a folder of the checkout (`core.hooksPath`, as
+  Husky sets up), or one defined in git config. An agent could write
   those, and Cortland's own git runs outside the sandbox. So where a sandboxed
   agent works or has worked, when Cortland looks at it (the Changes panel,
   snapshots of turns, the queue), it runs no filter but Git LFS's, git-crypt's
@@ -232,12 +233,38 @@ and building from source.
   there either. As git would then store or write the wrong form of a file that
   uses one, Cortland refuses, before anything changes, when such a file is
   among those it would touch, and names it: run it in a terminal. Other files
-  work as usual. A commit, merge or pull there skips a hook defined in git config
-  that isn't a program outside the checkout. If git would read config from a file an agent can write,
-  Cortland doesn't run it, and says why. Cortland keeps the list of those
-  checkouts in `~/.local/state/cortland/sandboxed-checkouts.json`, which
-  sandboxes can't write. Sandboxes from before Cortland kept it aren't in it,
-  unless they were still running when Cortland was updated.
+  work as usual.
+
+  Hooks an agent can change are skipped there, and the command still runs:
+  staging, unstaging, discarding, committing, pushing, pulling, fetching and
+  merging, and the queue's own pushes. Those are the hooks in a folder of the
+  checkout or its worktrees, and those defined in git config that aren't a
+  program outside it. Merging an agent's branch into the main checkout counts
+  too. Hooks in `.git/hooks`, which a sandbox can't write, and in an absolute
+  `core.hooksPath` outside the checkout still run, unless one of them is a
+  link into the checkout: then none in that folder do. `.git/hooks` is skipped
+  too in a repository an agent could have made itself: one below the folder
+  the sandbox was opened on, or in that folder if it became a repository
+  later. So if you open a folder of several repositories as one sandbox, your
+  own hooks are skipped in each of them. The Changes panel says
+  by the Commit box which hooks Commit and Push would skip, and Open PR and
+  Update PR say so when they skipped one. To run them, commit or push in a
+  terminal.
+
+  This doesn't cover what a hook that still runs goes on to read. One in
+  `.git/hooks` that runs a tool configured in the checkout runs what an agent
+  wrote there: pre-commit reads `.pre-commit-config.yaml`, and Lefthook reads
+  `lefthook.yml`. Look at changes to those files before you commit. And a
+  repository an agent made has a `.git/config` the agent wrote, which can name
+  other programs git runs, such as the one that signs commits (`gpg.program`).
+  Once its sandbox has closed, Cortland's git goes by that config, as git in a
+  terminal does. Read it before you commit there.
+
+  If git would read config from a file an agent can write, Cortland doesn't
+  run it, and says why. Cortland keeps the list of those checkouts in
+  `~/.local/state/cortland/sandboxed-checkouts.json`, which sandboxes can't
+  write. Sandboxes from before Cortland kept it aren't in it, unless they were
+  still running when Cortland was updated.
 - **The rest of an editor's sidebar.** Files (with git status), Search
   (ripgrep), quick open (`Ctrl+Shift+O`), and a command palette
   (`Ctrl+Shift+P`) that also runs your tagged skills.

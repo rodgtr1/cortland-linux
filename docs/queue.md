@@ -530,6 +530,12 @@ the push that follows passes back what the preview showed (`expect_remote`,
 `expect_commit`), and is refused, with nothing pushed, if origin's head or
 the commit to publish changed in between.
 
+Open PR and Push to PR push from the main checkout, whose `pre-push` hook
+runs as in a terminal. Where a sandboxed agent works or has worked in that
+checkout, one it can change is skipped, by the same rule as for a rebase
+("Update onto its base" below), and the result says so: "The hooks in .husky
+were skipped." (`hooks_skipped`).
+
 **Before a PR is pushed**, Open PR and Push to PR, their previews too, check
 that the accepted commit still merges into the branch the PR goes onto.
 They ask origin where that branch is, fetch it if its commit isn't here, and
@@ -1431,7 +1437,12 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     branch, hooks from `.git/hooks` or an absolute `core.hooksPath` outside
     the checkout and its worktrees still run, while a relative or
     in-checkout `core.hooksPath` (such as `.githooks`, which a sandboxed
-    worker can commit into) is disabled, and `.worktreeinclude` never writes
+    worker can commit into) is disabled. A hook in an allowed folder that's a
+    link into the checkout or its worktrees (`.git/hooks/pre-rebase` →
+    `../../scripts/pre-rebase`) is the worker's to write too: with one there,
+    no hook in that folder runs. `.git/hooks` is off too when a sandbox could
+    have made the repository: its git directory is in a sandbox's workspace
+    and isn't the `.git` that workspace had when the sandbox started. And `.worktreeinclude` never writes
     through a symbolic link committed on the branch. The same goes for the
     worktrees of a comparison with the base and of a merge check, and for
     the fast-forward before a fix. For all of these:

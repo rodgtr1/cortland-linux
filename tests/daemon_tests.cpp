@@ -9277,7 +9277,24 @@ private slots:
         const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
         QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
         q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        // A sandboxed agent worked in the main checkout, and can change its
+        // pre-push hook: the push leaves it out, and the answer says so.
+        const QString prePush = q.rig.dir.filePath(QStringLiteral("pre-push-ran"));
+        auto plantPrePush = [&](const QString& file) {
+            q.rig.write(QStringLiteral("repo/") + file, "#!/bin/sh\necho x >> '" + prePush.toUtf8() + "'\n");
+            return QFile(q.root + QLatin1Char('/') + file)
+                .setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        };
+        QVERIFY(plantPrePush(QStringLiteral(".husky/pre-push")));
+        q.rig.git({QStringLiteral("config"), QStringLiteral("core.hooksPath"), QStringLiteral(".husky")});
+        QCOMPARE(QProcess::execute(QStringLiteral("git"), {QStringLiteral("-C"), q.root, QStringLiteral("push"), QStringLiteral("-q"),
+                                                           QStringLiteral("--dry-run"), QStringLiteral("origin"), QStringLiteral("main")}), 0);
+        QVERIFY(QFile::remove(prePush));
+        QVERIFY(gitguard::recordSandbox(q.root));
         const QJsonObject pr = ipc("queue_stack_pr", QStringLiteral("qlone"));
+        QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("hooks_skipped")).toString(),
+                 QStringLiteral("The hooks in .husky were skipped."));
+        QVERIFY(!QFileInfo::exists(prePush));
         QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
         QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
                  QStringLiteral("https://github.com/o/r/pull/9"));
@@ -9320,7 +9337,12 @@ private slots:
         q.rig.write(QStringLiteral("bin/pr.json"),
                     "{\"url\":\"https://github.com/o/r/pull/9\",\"number\":9,\"state\":\"OPEN\","
                     "\"headRefName\":\"queue/qlone-x\",\"baseRefName\":\"main\",\"isCrossRepository\":false}");
+        // One in .git/hooks, which no sandbox can write, runs.
+        q.rig.git({QStringLiteral("config"), QStringLiteral("--unset"), QStringLiteral("core.hooksPath")});
+        QVERIFY(plantPrePush(QStringLiteral(".git/hooks/pre-push")));
         const QJsonObject upd = ipc("queue_stack_pr", QStringLiteral("qlone"));
+        QCOMPARE(q.rig.read(QStringLiteral("pre-push-ran")), QByteArray("x\n"));
+        QVERIFY(!upd.value(QStringLiteral("result")).toObject().contains(QStringLiteral("hooks_skipped")));
         QVERIFY2(upd.value(QStringLiteral("ok")).toBool(), qPrintable(upd.value(QStringLiteral("error")).toString()));
         QCOMPARE(upd.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
                  QStringLiteral("https://github.com/o/r/pull/9"));
@@ -20631,6 +20653,26 @@ private slots:
         QVERIFY2(updated2.value(QStringLiteral("ok")).toBool(), qPrintable(updated2.value(QStringLiteral("error")).toString()));
         QVERIFY2(QFileInfo::exists(ranExt), "person's own external core.hooksPath should still run");
 
+        // One hook there that's a link into a worktree is the worker's to write:
+        // none in that folder runs.
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state == queue::State::Review, 15000);
+        QVERIFY(QFile::remove(ranExt));
+        QVERIFY(QFile::link(wtHooks + QStringLiteral("/post-rewrite"), extDir + QStringLiteral("/post-rewrite")));
+        q.rig.git({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"), QStringLiteral("main moves 3")});
+        const QJsonObject updated3 = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_update_base")},
+                                                {QStringLiteral("id"), id},
+                                                {QStringLiteral("cwd"), q.root},
+                                                {QStringLiteral("expect_head"), sha(it.branch)},
+                                                {QStringLiteral("expect_onto"), sha(QStringLiteral("main"))}});
+        QVERIFY2(updated3.value(QStringLiteral("ok")).toBool(), qPrintable(updated3.value(QStringLiteral("error")).toString()));
+        QVERIFY2(!QFileInfo::exists(ranRewrite), "a hook that links into the worktree ran outside the sandbox");
+        QVERIFY2(!QFileInfo::exists(ranExt), "hooks still ran from a folder with a link into the worktree");
+        // Plain git runs both.
+        QCOMPARE(QProcess::execute(QStringLiteral("git"), {QStringLiteral("-C"), it.worktree, QStringLiteral("-c"), QStringLiteral("user.name=t"),
+                                                           QStringLiteral("-c"), QStringLiteral("user.email=t@t"), QStringLiteral("rebase"),
+                                                           QStringLiteral("-q"), QStringLiteral("--force-rebase"), QStringLiteral("HEAD~1")}), 0);
+        QVERIFY(QFileInfo::exists(ranRewrite) && QFileInfo::exists(ranExt));
+
         // 3. Queue worktree creation (.worktreeinclude) must not write through
         //    a symlink directory committed on the worker's branch.
         const QString outside = q.rig.dir.filePath(QStringLiteral("outside"));
@@ -20973,6 +21015,26 @@ private slots:
         // Its own sandbox can't write the record.
         QCOMPARE(QFileInfo(gitguard::recordFile()).permissions() & (QFile::WriteOther | QFile::ReadOther | QFile::WriteGroup), QFile::Permissions());
         QVERIFY(!pathutil::isWithin(gitguard::recordFile(), launch.sandboxRoot));
+    }
+
+    // cortlandd's own pushes go by the same look as its fetches.
+    void queuePushIsRefusedForConfigAnAgentCanWrite() {
+        HeadlessChecksRig rig;
+        const QString origin = rig.dir.filePath("push-origin.git");
+        QCOMPARE(QProcess::execute("git", {"init", "-q", "--bare", origin}), 0);
+        rig.git({"remote", "add", "push-origin", origin});
+        QVERIFY(gitguard::recordSandbox(rig.repo));
+        auto run = [&](const QStringList& args) {
+            return std::async(std::launch::async, [&] { return cortlandd::daemonqueue::git(rig.repo, args, 30000); }).get();
+        };
+        const QStringList push{"push", "push-origin", "HEAD:refs/heads/x"};
+        rig.git({"config", "include.path", "../.gitconfig"});
+        const auto refused = run(push);
+        QVERIFY(!refused.ok);
+        QVERIFY2(refused.err.contains("which an agent can write"), qPrintable(refused.err));
+        QCOMPARE(run({"fetch", "push-origin"}).err, refused.err);
+        rig.git({"config", "--unset", "include.path"});
+        QVERIFY(run(push).ok);
     }
 
     // gh runs a git status of its own before it opens a PR.
@@ -28048,6 +28110,21 @@ private slots:
         QVERIFY(QFile::exists(repo + QStringLiteral("/moved.txt")));
         QCOMPARE(run({"mv", "moved.txt", "a.gen"}), 0);
         QCOMPARE(run({"checkout", "-q", "HEAD", "--", "."}), 0);
+        // Hooks in the checkout: the host leaves them out, and says which.
+        QVERIFY(QDir().mkpath(repo + QStringLiteral("/.husky")));
+        FilterTrap::script(repo + QStringLiteral("/.husky/pre-commit"), "touch '" + ran.toUtf8() + "'\n");
+        QCOMPARE(run({"config", "core.hooksPath", ".husky"}), 0);
+        QCOMPARE(run({"commit", "-q", "--allow-empty", "-m", "armed"}), 0);
+        QVERIFY(QFile::remove(ran));
+        writeText(repo + QStringLiteral("/hello.txt"), "edited again, longer\n");
+        QVERIFY(remote.stage(repo, QStringLiteral("hello.txt")).ok());
+        const auto unhooked = remote.commit(repo, QStringLiteral("more text"));
+        QVERIFY2(unhooked.ok(), qPrintable(unhooked.error.message()));
+        QVERIFY(!QFile::exists(ran));
+        QCOMPARE(remote.repositoryState(repo)->skippedHooks, (gitguard::SkippedHooks{QStringLiteral(".husky"), {}, {}}));
+        QCOMPARE(run({"config", "--unset", "core.hooksPath"}), 0);
+        QVERIFY(QDir(repo + QStringLiteral("/.husky")).removeRecursively());
+        QCOMPARE(remote.repositoryState(repo)->skippedHooks, gitguard::SkippedHooks());
         // A pull is refused by what it fetched, and another works.
         const QString upstream = dir.filePath(QStringLiteral("up")), branch = QStringLiteral("HEAD:refs/heads/line");
         QCOMPARE(QProcess::execute("git", {"clone", "-q", "--bare", repo, upstream}), 0);

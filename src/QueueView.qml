@@ -486,9 +486,10 @@ Rectangle {
             Qt.openUrlExternally(res.url)
             // Push to PR: the fix's commit went onto the PR's own branch.
             const onto = res.pr_branch && res.pr_branch !== res.branch
-            say(onto ? qsTr("Pushed %1 to %2 and opened its pull request.").arg(res.branch).arg(res.pr_branch)
+            const hooks = res.hooks_skipped ? " " + res.hooks_skipped : ""
+            say((onto ? qsTr("Pushed %1 to %2 and opened its pull request.").arg(res.branch).arg(res.pr_branch)
                 : res.existing ? qsTr("Pushed %1 and opened its pull request.").arg(res.branch)
-                : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base), false)
+                : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base)) + hooks, false)
         })
     }
     // It was sent and no answer came (`why`), so it may have gone through or

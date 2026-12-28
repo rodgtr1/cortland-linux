@@ -8549,6 +8549,38 @@ private slots:
             QTest::qWait(300);
             QVERIFY(window.grabWindow().save(shots + "/changes-panel-filters-off.png"));
         }
+
+        // The hooks Commit and Push skip, over the Commit box: with Husky's
+        // layout, and only once there's a hook in it.
+        auto* hooksNote = root->findChild<QQuickItem*>("hooksNote");
+        QVERIFY(hooksNote);
+        QVERIFY(git(repo, {"config", "core.hooksPath", ".husky/_"}));
+        auto refreshed = [&] {
+            QSignalSpy changed(&gitModel, &GitPanelModel::changed);
+            gitModel.refresh();
+            return changed.wait(10000);
+        };
+        QVERIFY(refreshed());
+        QVERIFY(!hooksNote->isVisible());
+        QVERIFY(QDir().mkpath(repo + "/.husky/_"));
+        write(".husky/_/pre-commit", "#!/bin/sh\n");
+        QVERIFY(QFile::setPermissions(repo + "/.husky/_/pre-commit", QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        QVERIFY(refreshed());
+        QTRY_VERIFY_WITH_TIMEOUT(hooksNote->isVisible(), 5000);
+        QCOMPARE(hooksNote->property("text").toString(),
+                 QString("A sandboxed agent works here and can change the hooks in .husky/_, so Commit and Push skip them. "
+                         "To run them, commit in a terminal."));
+        for (const auto& [name, width] : {std::pair{"sidebar", 280}, std::pair{"full-width", 1100}}) {
+            window.resize(width, 640);
+            root->setProperty("width", width);
+            root->setProperty("height", 640);
+            QTRY_VERIFY_WITH_TIMEOUT(hooksNote->width() > width - 40 && hooksNote->width() < width, 5000);
+            QCOMPARE(hooksNote->property("truncated").toBool(), false);
+            if (const QString shots = qEnvironmentVariable("CORTLAND_CHANGES_SHOT_DIR"); !shots.isEmpty()) {
+                QTest::qWait(300);
+                QVERIFY(window.grabWindow().save(shots + "/hooks-line-" + name + ".png"));
+            }
+        }
     }
 
     void taskStatusCarriesEachWorkersProof() {

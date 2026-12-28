@@ -729,6 +729,7 @@ QJsonObject runGuardedGit(quint64 id, const QString& resolvedDir, const QStringL
         {QStringLiteral("stdoutBase64"), QString::fromLatin1(stdoutBytes.toBase64())},
         {QStringLiteral("stderrBase64"), QString::fromLatin1(stderrBytes.toBase64())},
         {QStringLiteral("unfiltered"), QJsonArray::fromStringList(unfiltered)},
+        {QStringLiteral("skippedHooks"), guard.skipped.toJson()},
     };
 }
 
