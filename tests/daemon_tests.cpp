@@ -12344,6 +12344,101 @@ private slots:
         QCOMPARE(runningSince(r, holds), holder);
     }
 
+    // What a worker is doing, from its hooks through the real helper: in
+    // queue_show and to the windows, gone with the tool, the turn or the
+    // program, and never the command. Its tests' time stays in the timeline.
+    void queueSaysWhatAWorkerIsDoing() {
+        const QString helper = NestRig::helper("cortland-agent-status");
+        if (!QFileInfo(helper).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()) QSKIP("setsid not installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString id = QStringLiteral("qdoes"), quiet = QStringLiteral("qmute");
+        QVERIFY(toldWorkers(r, "", {id, quiet}));
+        QStringList pushed;
+        QByteArray wire;
+        QObject::connect(&r.q.win, &DaemonControlClient::stateEvent, &r.q.window->context, [&](const QJsonObject& e) {
+            wire += QJsonDocument(e).toJson();
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue_activity") && e.value(QStringLiteral("id")).toString() == id)
+                pushed << e.value(QStringLiteral("doing")).toObject().value(QStringLiteral("text")).toString();
+        });
+        const auto doing = [&](const QString& of) {
+            const QJsonObject tl = r.show(of).value(QStringLiteral("timeline")).toObject();
+            for (const QJsonValue& v : tl.value(QStringLiteral("steps")).toArray())
+                if (const QJsonObject s = v.toObject(); s.contains(QStringLiteral("doing")))
+                    return s.value(QStringLiteral("doing")).toObject().value(QStringLiteral("text")).toString();
+            return QString();
+        };
+        // A hook without a terminal, as Claude Code's (`setsid`), or with one.
+        const auto hook = [&](const char* status, const QByteArray& payload, bool tty = false) {
+            tell(r, id, "printf '%s' '" + payload + "' | " + (tty ? "" : "setsid -w ") + "'" + helper.toUtf8() + "' " + status + "\n");
+        };
+        const auto claude = [](const char* event, const char* tool, const char* key, const char* value, const char* more = "") {
+            return QByteArray("{\"cwd\":\"/tmp\",\"hook_event_name\":\"") + event + "\",\"tool_name\":\"" + tool + "\",\"tool_use_id\":\"t1\",\"tool_input\":{\"" +
+                   key + "\":\"" + value + "\"}" + more + "}";
+        };
+        hook("busy", "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"hunter2\"}");
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Thinking"), 10000);
+        hook("busy", claude("PreToolUse", "Bash", "command", "TOKEN=hunter2 bin/test daemon"));
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Running tests"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(pushed.contains(QStringLiteral("Running tests")), 5000);
+        QCOMPARE(doing(quiet), QString());  // its agent says nothing
+        QTest::qWait(1200);
+        hook("busy", claude("PostToolUse", "Bash", "command", "TOKEN=hunter2 bin/test daemon"));
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Thinking"), 10000);
+        const auto testRuns = [&] {
+            QList<QJsonObject> out;
+            for (const QJsonObject& e : queue::loadTimeline(r.q.qdir, id))
+                if (e.value(QStringLiteral("event")).toString() == QLatin1String("tests")) out << e;
+            return out;
+        };
+        QCOMPARE(testRuns().size(), 1);
+        QVERIFY(!testRuns().first().contains(QStringLiteral("unknown")));
+        const qint64 ran = clockOf(testRuns().first().value(QStringLiteral("from")).toString())
+                               .msecsTo(clockOf(testRuns().first().value(QStringLiteral("at")).toString()));
+        QVERIFY2(ran >= 1000 && ran < 20000, qPrintable(QString::number(ran)));
+
+        // By its terminal too: the status there, what it does by the socket.
+        hook("busy", "{\"hookEventName\":\"PreToolUse\",\"toolCall\":{\"id\":\"k\",\"name\":\"run_command\",\"args\":{\"CommandLine\":\"deploy hunter2\"}}}", true);
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Running a command"), 10000);
+        // It needs the person: no line.
+        hook("ready", "{}");
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QString(), 10000);
+        // Codex starts a tool, and nobody says when it ends: no line.
+        const QString pane = r.show(id).value(QStringLiteral("pane")).toString();
+        const auto state = [&] {
+            for (const QJsonValue& v : r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
+                                           .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray())
+                if (v.toObject().value(QStringLiteral("pane_id")).toString() == pane)
+                    return v.toObject().value(QStringLiteral("agent_status")).toString();
+            return QString();
+        };
+        hook("busy", claude("PreToolUse", "Bash", "command", "cargo test", ",\"turn_id\":\"u\""));
+        QTRY_COMPARE_WITH_TIMEOUT(state(), QStringLiteral("working"), 10000);
+        QTest::qWait(300);
+        QCOMPARE(doing(id), QString());
+        // The turn ends with no word of the tool's end.
+        hook("busy", claude("PreToolUse", "Bash", "command", "npm test"));
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Running tests"), 10000);
+        hook("done", "{\"hook_event_name\":\"Stop\"}");
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QString(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
+        QCOMPARE(testRuns().size(), 2);
+        QVERIFY(testRuns().last().value(QStringLiteral("unknown")).toBool());
+        // Its program stops in the middle of one.
+        hook("busy", claude("PreToolUse", "Read", "file_path", "/hunter2/a"));
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Reading the code"), 10000);
+        tell(r, id, "exit 1\n");
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QString(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
+
+        QCOMPARE(doing(quiet), QString());
+        QVERIFY(!wire.contains("hunter2"));
+        QVERIFY(!r.q.rig.read(QStringLiteral("repo/.cortland/queue/reports/") + id + QStringLiteral(".timeline.jsonl")).contains("hunter2"));
+        QVERIFY(!QJsonDocument(r.show(id)).toJson().contains("hunter2"));
+    }
+
     // Dropped while its checks wait: they never run, and the next goes.
     // Dropped while they run: their result, when it comes, is dropped (the
     // item stays as you left it). No permit is left held.

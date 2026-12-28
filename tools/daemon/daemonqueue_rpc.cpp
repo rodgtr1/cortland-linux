@@ -606,12 +606,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         for (const CheckWait& w : std::as_const(m_checkWaits))
             if (w.root == root && (!w.alive || w.alive()) && (!ownWaits.contains(w.item) || w.sinceMs < ownWaits.value(w.item)))
                 ownWaits.insert(w.item, w.sinceMs);
+        const QHash<QString, QJsonObject> doing = show ? queueDoing(root) : QHash<QString, QJsonObject>();
         QHash<QString, taskboard::Task> tasks;
         for (auto t = m_tasks.cbegin(); t != m_tasks.cend(); ++t)
             if (!t->queueItem.isEmpty()) tasks.insert(t.key(), *t);
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, ownWaits, tasks]() -> QJsonObject {
+            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, ownWaits, doing, tasks]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
@@ -660,7 +661,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     queue::TimelineLive live;
                     live.waitsForWindow = it.state == queue::State::Checking && windowWaits.contains(it.id);
                     live.waitsForSlot = it.state == queue::State::Checking && checkWaits.contains(it.id) && !live.waitsForWindow;
-                    if (it.state == queue::State::Running) live.ownWaitMs = ownWaits.value(it.id);
+                    if (it.state == queue::State::Running) {
+                        live.ownWaitMs = ownWaits.value(it.id);
+                        live.doing = doing.value(it.id);
+                    }
                     return queue::timeline(it, queue::timelineRecords(qdir, it, items, tasks, deep), live,
                                            QDateTime::currentMSecsSinceEpoch());
                 };

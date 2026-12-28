@@ -40,6 +40,19 @@ Column {
         if (s.state === "now") return s.since ? qv.stepTime(nowMs - Date.parse(s.since) - (s.less_ms || 0)) : ""
         return s.ms === undefined ? "" : qv.stepTime(s.ms)
     }
+    // What its worker is doing on the step going on now: "Running tests · 6m".
+    // As cortlandd last said it live, else as the detail has it; "" when its
+    // agent doesn't say. The minutes are left out before the first.
+    function doingOf(s) {
+        if (s.state !== "now" || !s.worker || item.state !== "running") return ""
+        const live = (qv.model.doing || {})[item.id]
+        const doing = live === undefined ? s.doing : live
+        if (!doing || !doing.text) return ""
+        const ms = doing.since ? Math.max(nowMs, Date.now()) - Date.parse(doing.since) : 0
+        return ms < 60000 ? doing.text : doing.text + " · " + qv.stepTime(ms)
+    }
+    // Under a finished turn: "22m of it running tests".
+    function testsOf(s) { return s.tests_ms ? qsTr("%1 of it running tests").arg(qv.stepTime(s.tests_ms)) : "" }
     function glyph(s) {
         return s.state === "done" ? "✓" : s.state === "failed" ? "✕" : s.state === "now" ? "●"
              : s.state === "next" ? "○" : s.state === "fold" ? (opened[s.key] ? "⌄" : "›") : "–"
@@ -110,6 +123,16 @@ Column {
                         onPressedChanged: view.qv.press(pressed)
                         onTapped: view.toggle(row.s.key)
                     }
+                }
+                Text {
+                    objectName: "queueStepDoing:" + row.index
+                    visible: text !== ""
+                    width: parent.width
+                    text: view.doingOf(row.s) || view.testsOf(row.s)
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WordWrap
+                    color: view.qv.cSub
+                    font.pixelSize: view.qv.px(12)
                 }
                 // Why, in a line: a click opens the whole of it, as on the step.
                 Item {

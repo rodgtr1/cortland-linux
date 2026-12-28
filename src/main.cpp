@@ -723,6 +723,11 @@ int main(int argc, char* argv[]) {
                 QueueEvents::instance()->notifyMergeLine(ev.value(QStringLiteral("root")).toString(), ev.toVariantMap());
                 return;
             }
+            if (kind == QLatin1String("queue_activity")) {
+                QueueEvents::instance()->notifyDoing(ev.value(QStringLiteral("root")).toString(), ev.value(QStringLiteral("id")).toString(),
+                                                     ev.value(QStringLiteral("doing")).toObject().toVariantMap());
+                return;
+            }
             if (kind == QLatin1String("queue")) {
                 QueueEvents::instance()->notify(ev.value(QStringLiteral("root")).toString(),
                                                 ev.value(QStringLiteral("renamed")).toArray().toVariantList());

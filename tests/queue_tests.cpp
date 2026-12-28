@@ -19,6 +19,7 @@
 #include "queuefollowup.h"
 #include "followupfixture.h"
 #include "queueexplain.h"
+#include "agentactivity.h"
 #include "queuetimeline.h"
 
 #include <sys/stat.h>
@@ -8642,6 +8643,219 @@ private slots:
         QCOMPARE(n.tell(5)["headline"].toString(), QString("Writing the code"));
         QVERIFY(timeline(make("qnone", State::Draft), {}, {}, 0).isEmpty());
         QVERIFY(timeline(make("qnone", State::Ready), {}, {}, 0).isEmpty());
+    }
+
+    // How long a turn ran tests: two at once count once, a wait for a slot not
+    // at all, and nothing is said when any of them isn't known.
+    void timeline_keepsTheTimeTestsRan() {
+        const auto testsOf = [](const Told& t, int step = 0) {
+            return t.tell(90)["steps"].toArray().at(step).toObject()["tests_ms"].toDouble() / 60000;
+        };
+        Told t;
+        t.running(0);
+        t.event(20, "tests", {{"from", Told::iso(5)}});
+        t.event(22, "tests", {{"from", Told::iso(10)}});
+        t.event(45, "tests", {{"from", Told::iso(40)}});
+        t.report(50);
+        t.reviewing(50.5);
+        t.approved(52);
+        QCOMPARE(t.lines(90).first(), QString("done Worker wrote the code 50m"));
+        QCOMPARE(testsOf(t), 22.0);
+        Told waited = t;
+        waited.event(12, "waited", {{"from", Told::iso(6)}});
+        QCOMPARE(testsOf(waited, 1), 16.0);
+        Told unknown = t;
+        unknown.event(48, "tests", {{"from", Told::iso(30)}, {"unknown", true}});
+        QCOMPARE(testsOf(unknown), 0.0);
+        QVERIFY(!unknown.tell(90)["steps"].toArray().at(0).toObject().contains("tests_ms"));
+
+        Told none;  // its agent never said
+        none.running(0);
+        QVERIFY(!none.tell(5)["now"].toObject().contains("doing"));
+        none.report(50);
+        QVERIFY(!none.tell(51)["steps"].toArray().at(0).toObject().contains("tests_ms"));
+
+        // Now: on the worker's own step, and not while its checks wait.
+        Told now;
+        now.running(0);
+        now.live.doing = QJsonObject{{"text", "Running tests"}, {"since", Told::iso(4)}};
+        QJsonObject step = now.tell(10)["steps"].toArray().at(0).toObject();
+        QVERIFY(step["worker"].toBool());
+        QCOMPARE(step["doing"].toObject(), now.live.doing);
+        now.live.ownWaitMs = Told::at(8).toMSecsSinceEpoch();
+        step = now.tell(10)["steps"].toArray().at(1).toObject();
+        QCOMPARE(step["text"].toString(), QString("Waiting for a checks slot"));
+        QVERIFY(!step.contains("doing") && !step.contains("worker"));
+    }
+
+    // ---- What an agent is doing (agentactivity.h) ----
+
+    void activity_commandsBecomeAFewPhrases_data() {
+        QTest::addColumn<QString>("command");
+        QTest::addColumn<QString>("kind");
+        const auto rows = [](const char* kind, const QStringList& commands) {
+            for (const QString& c : commands) QTest::newRow(qPrintable(c.left(60))) << c << QString::fromLatin1(kind);
+        };
+        rows("tests", {"make test", "make -C build check", "npm test", "npm run test:unit -- --watch=false", "yarn test", "pytest -x tests/a.py",
+                       "python3 -m pytest", "cargo test --all", "cargo nextest run", "go test ./...", "ctest --output-on-failure",
+                       "bin/test daemon", "./run-tests.sh", "build/tests/queue_tests", "timeout 10m bin/test app 2>&1 | tail -20",
+                       "cd web && CI=1 npx vitest run", "bash -c 'cd x && make test'", "bash tests/run_tests.sh",
+                       "cortland-ctl verify --wait", "./gradlew :app:test", "make && make test", "set -e\nmake test",
+                       "env -u FOO mvn -q verify", "if ! make test; then echo no; fi"});
+        rows("build", {"make", "make -j8", "make -j 8 all", "bin/build", "cmake --build build", "cargo build --release", "npm run build",
+                       "go build ./...", "docker build ."});
+        rows("command", {"ls -la", "git commit -m 'make test'", "git commit -m \"fix; npm test\"", "echo make test", "grep -rn 'npm test' docs",
+                         "make install", "make deploy TEST=make", "npm install", "npm run deploy", "test -f a.txt", "cat tests/a.py",
+                         "rm -rf tests", "cat > a.sh <<'X'\nmake test\nX", "# make test\nls", "frobnicate --all", "", "'unclosed",
+                         "python3 scripts/seed.py", "cargo run", "sudo"});
+    }
+    void activity_commandsBecomeAFewPhrases() {
+        QFETCH(QString, command);
+        QFETCH(QString, kind);
+        QCOMPARE(agentactivity::kindName(agentactivity::commandKind(command)), kind);
+    }
+
+    void activity_theRepositorysChecksAreTests() {
+        QTemporaryDir dir;
+        const auto put = [&](const QString& name, const QByteArray& text) {
+            QDir().mkpath(QFileInfo(dir.filePath(name)).path());
+            QFile f(dir.filePath(name));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        put("repo/.cortland/verify.toml", "# commands = [\"tools/old\"]\ncommands = [\n  { name = \"Lint\", run = \"tools/lint --all && tools/spell\" },\n"
+                                         "  'tools/it \"a b\"',  # \"tools/no\"\n]\n[proof]\nserve = \"tools/serve\"\n");
+        put("home/.config/cortland/config.toml", "shell = \"tools/shell\"\n[verify]\ncommands = [\"tools/mine\"]\n[queue]\nworker = \"tools/worker\"\n");
+        put("wt/.git", "gitdir: " + dir.filePath("repo").toUtf8() + "/.git/worktrees/wt\n");
+        QDir().mkpath(dir.filePath("repo/.git"));
+        QDir().mkpath(dir.filePath("repo/src/deep"));
+        for (const char* at : {"repo", "repo/src/deep", "wt"}) {
+            const QStringList checks = agentactivity::configuredChecks(dir.filePath(at), dir.filePath("home"));
+            const auto kind = [&](const char* c) { return agentactivity::kindName(agentactivity::commandKind(c, checks)); };
+            for (const char* c : {"cd x; timeout 5m tools/lint --all && tools/spell | tail", "tools/it 'a b'", "tools/mine"}) QCOMPARE(kind(c), QString("tests"));
+            for (const char* c : {"tools/lint", "tools/old", "tools/no", "tools/serve", "tools/shell", "tools/worker", "tools/it a b"})
+                QCOMPARE(kind(c), QString("command"));
+        }
+        QVERIFY(agentactivity::configuredChecks("", "").isEmpty());
+    }
+
+    // What each agent's hook sends, and what leaves it: a kind and opaque ids,
+    // never the command, a path or a secret.
+    void activity_fromEachAgentsPayload() {
+        const auto from = [](const char* json, bool busy = true) {
+            const QJsonDocument doc = QJsonDocument::fromJson(json);
+            if (!doc.isObject()) qFatal("bad payload: %s", json);
+            return agentactivity::fromPayload(doc.object(), busy, {});
+        };
+        using O = QJsonObject;
+        // Claude Code 2.1.358, as captured.
+        QCOMPARE(from(R"({"session_id":"s","cwd":"/r","permission_mode":"default","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"make test","description":"Run make test"},"tool_use_id":"toolu_1"})"),
+                 (O{{"event", "start"}, {"kind", "tests"}, {"id", "toolu_1"}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"make test"},"tool_response":{"stdout":"ok"},"tool_use_id":"toolu_1","duration_ms":2024})"),
+                 (O{{"event", "end"}, {"kind", "tests"}, {"id", "toolu_1"}, {"ms", 2024}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"false"},"error":"Exit code 1","tool_use_id":"t"})"),
+                 (O{{"event", "end"}, {"kind", "command"}, {"id", "t"}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"npm test"},"tool_response":{"backgroundTaskId":"b1"},"tool_use_id":"t"})")["background"].toBool(), true);
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/r/hunter2.txt"},"tool_use_id":"t","agent_id":"a7"})"),
+                 (O{{"event", "start"}, {"kind", "read"}, {"id", "t"}, {"agent", "a7"}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"/r/a"},"tool_use_id":"t"})")["kind"].toString(), QString("edit"));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"mcp__x__y","tool_input":{},"tool_use_id":"t"})")["kind"].toString(), QString("tool"));
+        QVERIFY(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"prompt":"make test"},"tool_use_id":"t"})").isEmpty());
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"UserPromptSubmit","prompt":"make test"})"), (O{{"event", "turn"}}));
+        const char* stop = R"({"cwd":"/r","hook_event_name":"Stop","background_tasks":[{"id":"b","type":"shell","status":"running","command":"sleep 3"},{"id":"c","type":"shell","status":"running","command":"bin/test"}]})";
+        QCOMPARE(from(stop), (O{{"event", "wait"}, {"kind", "tests"}}));
+        QVERIFY(from(stop, false).isEmpty());
+        // Codex 0.180.0, by its hook schema: it says a tool starts, and Cortland
+        // hears no end, so nothing is sent and there's no line.
+        for (const char* p : {R"({"cwd":"/r","hook_event_name":"PreToolUse","model":"m","permission_mode":"default","session_id":"s","tool_input":{"command":"cargo test"},"tool_name":"Bash","tool_use_id":"call_1","transcript_path":null,"turn_id":"u"})",
+                              R"({"cwd":"/r","hook_event_name":"UserPromptSubmit","model":"m","permission_mode":"default","session_id":"s","prompt":"make test","transcript_path":null,"turn_id":"u"})"})
+            QVERIFY(from(p).isEmpty());
+        // Antigravity 1.6.4: its hooks reference.
+        QCOMPARE(from(R"({"conversationId":"v","rootConversationId":"v","hookEventName":"PreToolUse","cwd":"/r","stepIdx":3,"toolCall":{"id":"k","name":"run_command","args":{"CommandLine":"npm test","WaitMsBeforeAsync":5000}}})"),
+                 (O{{"event", "start"}, {"kind", "tests"}, {"id", "k"}}));
+        QCOMPARE(from(R"({"conversationId":"w","rootConversationId":"v","hookEventName":"PostToolUse","cwd":"/r","toolCall":{"id":"k","name":"run_command","args":{"CommandLine":"npm test","WaitMsBeforeAsync":5000}},"result":"x"})"),
+                 (O{{"event", "end"}, {"kind", "tests"}, {"id", "k"}, {"agent", "w"}, {"async_ms", 5000}}));
+        QCOMPARE(from(R"({"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"/r/a"}}})"), (O{{"event", "start"}, {"kind", "read"}}));
+        QCOMPARE(from(R"({"hookEventName":"PreInvocation","conversationId":"v"})"), (O{{"event", "turn"}}));
+        QCOMPARE(from(R"({"hookEventName":"Stop","fullyIdle":false})"), (O{{"event", "wait"}}));
+        // One that says nothing of it.
+        for (const char* p : {"{}", R"({"message":"hi"})", R"({"hook_event_name":"PreToolUse"})", R"({"hook_event_name":"Notification"})"})
+            QVERIFY(from(p).isEmpty());
+
+        // A secret in the command, the path, the text or a check goes nowhere.
+        for (const char* p : {R"({"cwd":"/r/hunter2","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"TOKEN=hunter2 make test --key hunter2","description":"hunter2"},"tool_use_id":"t"})",
+                              R"({"cwd":"/r","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"curl -H 'Authorization: hunter2' x"},"tool_response":{"stdout":"hunter2"},"tool_use_id":"t"})",
+                              R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/hunter2","content":"hunter2"},"tool_use_id":"t"})",
+                              R"({"hookEventName":"PreToolUse","cwd":"/r","toolCall":{"id":"k","name":"run_command","args":{"CommandLine":"deploy hunter2"}}})"}) {
+            const O sent = from(p);
+            QVERIFY(!sent.isEmpty());
+            QVERIFY2(!QJsonDocument(sent).toJson().contains("hunter2"), QJsonDocument(sent).toJson().constData());
+        }
+    }
+
+    // The line follows the tools, and goes when that can't be told.
+    void activity_neverShowsAnOldOne() {
+        using agentactivity::Tracker;
+        using Runs = QList<Tracker::TestRun>;
+        const auto ev = [](const char* event, const char* kind = "", const char* id = "", QJsonObject more = {}) {
+            more["event"] = event;
+            if (*kind) more["kind"] = kind;
+            if (*id) more["id"] = id;
+            return more;
+        };
+        const auto says = [](const Tracker& t) { return t.doing()["text"].toString(); };
+        Tracker t;
+        QVERIFY(t.doing().isEmpty());  // nothing sent
+        QVERIFY(t.take(ev("turn"), 1000).isEmpty());
+        QCOMPARE(says(t), QString("Thinking"));
+        QVERIFY(t.take(ev("start", "tests", "a"), 2000).isEmpty());
+        QCOMPARE(says(t), QString("Running tests"));
+        QCOMPARE(t.take(ev("end", "tests", "a"), 62000), (Runs{{2000, 62000}}));
+        QCOMPARE(says(t), QString("Thinking"));
+
+        // A missed end: the next tool takes its place, and it isn't back after.
+        t.take(ev("start", "tests", "b"), 70000);
+        t.take(ev("start", "read", "c"), 80000);
+        QCOMPARE(says(t), QString("Reading the code"));
+        t.take(ev("end", "read", "c"), 81000);
+        QCOMPARE(says(t), QString());  // b may run still, or not
+        t.take(ev("start", "edit", "d"), 82000);
+        t.take(ev("end", "edit", "d"), 83000);
+        QCOMPARE(says(t), QString("Thinking"));
+        QCOMPARE(t.ended(), (Runs{{70000, 0}}));  // for how long, nobody knows
+        QVERIFY(t.doing().isEmpty());
+
+        // The turn ends with one open; the next prompt clears it too.
+        t.take(ev("start", "tests", "e"), 90000);
+        QCOMPARE(t.take(ev("turn"), 95000), (Runs{{90000, 0}}));
+        QCOMPARE(says(t), QString("Thinking"));
+
+        // It asks the person: no line, till the next word. Its own count of
+        // the time leaves the wait out.
+        t.take(ev("start", "tests", "f"), 100000);
+        t.asked();
+        QVERIFY(t.doing().isEmpty());
+        QCOMPARE(t.take(ev("end", "tests", "f", {{"ms", 5000}}), 200000), (Runs{{195000, 200000}}));
+        t.take(ev("start", "tests", "g"), 210000);
+        t.asked();
+        QCOMPARE(t.take(ev("end", "tests", "g"), 220000), (Runs{{210000, 0}}));
+
+        // In the background: over for the agent only.
+        t.take(ev("start", "tests", "h"), 230000);
+        QCOMPARE(t.take(ev("end", "tests", "h", {{"background", true}, {"ms", 2}}), 231000), (Runs{{230000, 0}}));
+        t.take(ev("wait", "tests"), 240000);
+        QCOMPARE(says(t), QString("Running tests"));
+        t.take(ev("wait"), 241000);
+        QVERIFY(t.doing().isEmpty());
+        t.take(ev("start", "tests", "i"), 250000);
+        QCOMPARE(t.take(ev("end", "tests", "i", {{"async_ms", 5000}}), 260000), (Runs{{250000, 0}}));
+        // An end whose start never came.
+        QCOMPARE(t.take(ev("end", "tests", "zz"), 270000), (Runs{{270000, 0}}));
+
+        // Nonsense changes nothing.
+        Tracker odd;
+        for (const QJsonObject& o : {QJsonObject(), ev("start"), ev("start", "rm -rf /"), ev("boo", "tests")}) QVERIFY(odd.take(o, 1).isEmpty());
+        QVERIFY(odd.doing().isEmpty());
     }
 
     void timeline_firstSentenceIsPlain() {

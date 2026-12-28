@@ -335,6 +335,56 @@ void DaemonServer::checkWaitsRestart(const QString& root, const queue::Item& ite
     }
 }
 
+// ---- What a worker is doing (agentactivity.h) ----
+
+QString DaemonServer::workedItem(const DaemonSession* s, QString* root) const {
+    const taskboard::Worker* w = nullptr;
+    const taskboard::Task* t = s && !s->exited ? taskOfWorkerConst(s->paneId(), &w) : nullptr;
+    // Not its reviewer.
+    if (!t || !w || !isQueueLead(t->leadPane) || t->queueItem.isEmpty() || w->role != t->queueItem) return {};
+    *root = queueRootOf(t->leadPane);
+    return t->queueItem;
+}
+
+QHash<QString, QJsonObject> DaemonServer::queueDoing(const QString& root) const {
+    QHash<QString, QJsonObject> out;
+    for (const DaemonSession* s : m_sessions) {
+        const QJsonObject doing = s->activity.doing();
+        QString of;
+        if (doing.isEmpty()) continue;
+        if (const QString id = workedItem(s, &of); !id.isEmpty() && of == root) out.insert(id, doing);
+    }
+    return out;
+}
+
+void DaemonServer::noteActivity(DaemonSession* s, const QList<agentactivity::Tracker::TestRun>& tests) {
+    QString root;
+    const QString id = workedItem(s, &root);
+    if (id.isEmpty()) return;
+    auto iso = [](qint64 ms) { return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC).toString(Qt::ISODateWithMs); };
+    for (const auto& run : tests) {
+        if (run.to && run.to - run.from < 1000) continue;
+        QJsonObject e{{QStringLiteral("event"), QStringLiteral("tests")}, {QStringLiteral("from"), iso(run.from)}};
+        if (run.to) e[QStringLiteral("at")] = iso(run.to);
+        else e[QStringLiteral("unknown")] = true;
+        queue::noteTimelineEvent(queue::queueDir(root), id, e);
+    }
+    const QString sid = s->id;
+    if (m_activityToPush.contains(sid) || s->activity.doing() == s->activityPushed) return;
+    m_activityToPush.insert(sid);
+    QTimer::singleShot(200, this, [this, sid, root, id] {
+        m_activityToPush.remove(sid);
+        DaemonSession* s = m_sessions.value(sid, nullptr);
+        const QJsonObject doing = s ? s->activity.doing() : QJsonObject();
+        if (s && doing == s->activityPushed) return;
+        if (s) s->activityPushed = doing;
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue_activity")},
+                        {QStringLiteral("root"), root},
+                        {QStringLiteral("id"), id},
+                        {QStringLiteral("doing"), doing}});
+    });
+}
+
 void DaemonServer::checkWaitsSave(const QString& root, const QString& id) {
     const QString qdir = queue::queueDir(root);
     auto item = queue::loadItem(qdir, id);

@@ -168,6 +168,7 @@ class FakeQueueModel : public QObject {
     Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
     Q_PROPERTY(QStringList errors READ errors NOTIFY changed)
     Q_PROPERTY(QVariantMap drafts READ drafts NOTIFY draftsChanged)
+    Q_PROPERTY(QVariantMap doing MEMBER s_doing NOTIFY doingChanged)
     Q_PROPERTY(QVariantMap advice READ advice NOTIFY adviceChanged)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY changed)
@@ -182,6 +183,7 @@ public:
     QVariantMap drafts() const { return s_drafts; }
     static inline QVariantMap s_advice;  // the lead's advice on your questions, by item
     QVariantMap advice() const { return s_advice; }
+    static inline QVariantMap s_doing;  // what workers are doing, live, by item
     static inline QVariantMap s_view;
     static inline QStringList s_actions;  // each request's action, in order
     static inline QStringList s_order;    // the last reorder's ids
@@ -264,6 +266,7 @@ public:
 signals:
     void changed();
     void draftsChanged();
+    void doingChanged();
     void adviceChanged();
     void heldChanged();
 
@@ -24285,6 +24288,51 @@ private slots:
         QCOMPARE(h.find("queueDrawerVerdictBanner")->property("signoff").toString(), QString("Looks right."));
         for (const char* name : {"queueDrawerVerdictBanner", "queueDrawerAccept", "queueDrawerSendBack"})
             QTRY_VERIFY2(h.find(name)->mapToScene(QPointF(0, 0)).y() < h.find("queueStep:0")->mapToScene(QPointF(0, 0)).y(), name);
+    }
+
+    // Under the step going on, what the worker is doing: live, else as the
+    // detail has it, and never on a step that isn't the worker's. A finished
+    // turn keeps how long it ran tests.
+    void queueDrawerSaysWhatTheWorkerDoes() {
+        const auto ago = [](int secs) { return QDateTime::currentDateTimeUtc().addSecs(-secs).toString(Qt::ISODateWithMs); };
+        const auto doing = [&](const char* text, int secs) { return QVariantMap{{"text", text}, {"since", ago(secs)}}; };
+        QVariantMap now{{"key", "n"}, {"state", "now"}, {"text", "Worker is fixing it"}, {"since", ago(3600)}, {"worker", true},
+                        {"doing", doing("Running tests", 390)}};
+        const QVariantMap done{{"key", "d"}, {"state", "done"}, {"text", "Worker wrote the code"}, {"ms", 50 * 60000.0}, {"tests_ms", 22 * 60000.0}};
+        QVariantMap item{{"id", "q8"}, {"title", "Make the box"}, {"state", "running"}, {"status", "Fixing"}, {"role", "running"},
+                         {"dot", "filled"}, {"where", "Loose item"}};
+        FakeQueueModel::s_loose = {item};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_doing.clear(); });
+        for (const int width : {300, 1000}) {
+            FakeQueueModel::s_doing.clear();
+            QueueHarness h(width);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+            const auto show = [&](const QVariantMap& step) {
+                h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"timeline", QVariantMap{{"steps", QVariantList{done, step}}}}});
+            };
+            const auto line = [&](int i) {
+                QQuickItem* t = h.find("queueStepDoing:" + QString::number(i));
+                return t && t->isVisible() ? t->property("text").toString() : QString();
+            };
+            const auto live = [&](const QVariantMap& d) {
+                h.view->property("model").value<QObject*>()->setProperty("doing", QVariantMap{{"q8", d}});
+            };
+            show(now);
+            QTRY_COMPARE(line(1), QString("Running tests · 6m"));
+            QCOMPARE(line(0), QString("22m of it running tests"));
+            live(doing("Thinking", 5));
+            QTRY_COMPARE(line(1), QString("Thinking"));  // no minutes yet
+            live({});
+            QTRY_COMPARE(line(1), QString());  // it no longer says: not the detail's old one
+            live(doing("Building", 130));
+            QTRY_COMPARE(line(1), QString("Building · 2m"));
+            QVariantMap waits = now;
+            waits.remove("worker");
+            waits["text"] = "Waiting for a checks slot";
+            show(waits);
+            QTRY_COMPARE(line(1), QString());
+        }
     }
 
     // Under agent review the item isn't yours yet: the drawer has no Accept

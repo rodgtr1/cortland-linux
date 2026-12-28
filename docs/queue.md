@@ -2501,12 +2501,14 @@ can see where the time went and why it went round again:
     Fixing what the reviewer found · round 3 · 2h 19m so far
 
     ✓ Worker wrote the code                          50m
+        22m of it running tests
     ✓ Checks passed                                  <1m
     ✕ Reviewer sent it back                           1m
         A question reaches you while the lead is still working.
     ✓ Worker fixed it                                18m
     …
     ● Worker is fixing it                            12m
+        Running tests · 6m
     ○ Checks
     ○ Review
 
@@ -2521,6 +2523,18 @@ can see where the time went and why it went round again:
   who hasn't read the code. The step opens to all of it; checks open to each
   check with its time, a worker's finished turn to its report, a question to
   the question and its answer.
+- **What the worker is doing** is a line under its step, live: "Running tests ·
+  6m", "Building", "Reading the code", "Editing files", "Running a command",
+  "Using a tool" or "Thinking". It comes from the agent's own hooks
+  (protocol.md §7.6), and the command itself is never shown or kept. An agent
+  that doesn't say has no line, and neither does one that needs you or whose
+  turn ended. Codex workers show no line for now, nor their time in tests: Cortland
+  has no hook for the end of Codex's tools, so a line would outlive the tool, and
+  adding one is a hook each person must trust in Codex's `/hooks` first.
+- **Time in tests:** a worker's finished turn says how much of it ran tests
+  ("22m of it running tests"), from a minute on, waits for a slot left out. Not
+  when some run's time isn't known: its end was missed, or it ran in the
+  background.
 - **Rounds** count what the reviewer, the lead or you sent back. Checks that
   failed and went back by themselves don't start another. Past eight steps the
   earlier rounds fold into one line ("2 earlier rounds · 1h 10m") that opens.
@@ -2528,7 +2542,8 @@ can see where the time went and why it went round again:
   `queue show` returns it as `timeline`; `queue list`'s items have the step
   that's going on as `step`. The panel's rows, cards and drawer say it from
   those. The times are in `.cortland/queue/reports/<id>.timeline.jsonl`, a line
-  each time the item moves on, so they survive a restart and a retry; the texts
+  each time the item moves on (and one for each test run of its worker's: when,
+  never what), so they survive a restart and a retry; the texts
   are the task files', the kept checks' and the reviews'. For an item from
   before that file, the steps come from those alone, and a time they don't have
   is left out.

@@ -642,6 +642,12 @@ private:
     void sentBack(const Mark& m, const QString& verdictText);
     // The worker's own checks waiting for a slot, within it.
     qint64 ownWaits(qint64 from, qint64 to) const;
+    // How long it ran tests within it, those waits left out; 0 when that
+    // isn't known for all of them.
+    qint64 ownTests(qint64 from, qint64 to) const;
+    using Spans = QList<std::pair<qint64, qint64>>;
+    Spans spansOf(const char* event, qint64 from, qint64 to) const;
+    static qint64 lengthOf(Spans spans);  // two at once count once
     void upcoming();
     QJsonArray folded() const;
 
@@ -661,16 +667,32 @@ private:
     qint64 m_since = 0, m_less = 0;
 };
 
-qint64 Builder::ownWaits(qint64 from, qint64 to) const {
-    if (!from) return 0;
-    QList<std::pair<qint64, qint64>> spans;
+Builder::Spans Builder::spansOf(const char* event, qint64 from, qint64 to) const {
+    Spans spans;
     for (const QJsonObject& e : m_r.journal)
-        if (str(e, "event") == QLatin1String("waited")) {
+        if (str(e, "event") == QLatin1String(event)) {
             const qint64 a = qMax(from, msOf(str(e, "from"))), b = qMin(to, msOf(str(e, "at")));
             if (b > a) spans << std::pair(a, b);
         }
+    return spans;
+}
+
+qint64 Builder::ownWaits(qint64 from, qint64 to) const {
+    return from ? lengthOf(spansOf("waited", from, to)) : 0;
+}
+
+qint64 Builder::ownTests(qint64 from, qint64 to) const {
+    if (!from || !to) return 0;
+    for (const QJsonObject& e : m_r.journal)
+        if (str(e, "event") == QLatin1String("tests") && e.value(QStringLiteral("unknown")).toBool())
+            if (const qint64 at = msOf(str(e, "from")); at >= from && at <= to) return 0;
+    const Spans waits = spansOf("waited", from, to);
+    return lengthOf(spansOf("tests", from, to) + waits) - lengthOf(waits);
+}
+
+qint64 Builder::lengthOf(Spans spans) {
     std::sort(spans.begin(), spans.end());
-    qint64 sum = 0, upTo = 0;  // two at once count once
+    qint64 sum = 0, upTo = 0;
     for (const auto& [a, b] : std::as_const(spans)) {
         sum += qMax<qint64>(0, b - qMax(a, upTo));
         upTo = qMax(upTo, b);
@@ -749,6 +771,9 @@ void Builder::running(qsizetype i) {
         else if (m_fix == Fix::Checks) words = QStringLiteral("Fixing the failed checks");
         current(words, fixing ? QStringLiteral("Worker is fixing it") : QStringLiteral("Worker is writing the code"), m.from,
                 waited);
+        QJsonObject& now = m_steps.last().o;
+        now[QStringLiteral("worker")] = true;
+        if (!m_live.doing.isEmpty()) now[QStringLiteral("doing")] = m_live.doing;
         return;
     }
     const qint64 waited = n->from ? ownWaits(m.from, n->from) : 0;
@@ -760,6 +785,7 @@ void Builder::running(qsizetype i) {
     else if (!m_began) text = fixing ? QStringLiteral("Worker started on the fix") : QStringLiteral("Worker started on the code");
     else text = QStringLiteral("Worker carried on");
     Step& s = add("done", text, m.from, m.to, waited >= kMinute ? waited : 0);
+    if (const qint64 tests = ownTests(m.from, m.to); tests >= kMinute) s.o[QStringLiteral("tests_ms")] = double(tests);
     m_began = !reported;
     if (reported && m.to)
         if (const auto* e = entry(m.to, m.from ? m.from - kSlack : m.to - kSlack, m.to + kSlack, [&](const taskboard::Entry& e) {

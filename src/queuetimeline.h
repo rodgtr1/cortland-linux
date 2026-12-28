@@ -33,8 +33,10 @@ QJsonObject timelineMark(const Item& it);
 // createItem call it). Nothing for a draft that never was anything else.
 void noteTimeline(const QString& dir, const Item& it);
 // Adds something that happened within a step: {event: "checks_started"} (they
-// got their slot), "checks_held" (no window to run them in), or "waited"
-// (its worker's own checks waited for a slot, from `from` to `at`).
+// got their slot), "checks_held" (no window to run them in), "waited"
+// (its worker's own checks waited for a slot, from `from` to `at`), or
+// "tests" (its worker ran tests itself, from `from` to `at`; `unknown`: until
+// when can't be told).
 void noteTimelineEvent(const QString& dir, const QString& id, QJsonObject event);
 QList<QJsonObject> loadTimeline(const QString& dir, const QString& id);
 
@@ -57,6 +59,7 @@ TimelineRecords timelineRecords(const QString& dir, const Item& it, const QList<
 struct TimelineLive {
     bool waitsForSlot = false;    // its checks wait for a checks slot
     bool waitsForWindow = false;  // … or for a window
+    QJsonObject doing;            // what its worker is doing: {text, since} (agentactivity.h)
     qint64 ownWaitMs = 0;         // since when its worker's own checks wait for one; 0: they don't
 };
 
@@ -70,6 +73,10 @@ struct TimelineLive {
 //   state   done, failed (sent back, failed, stopped), wait, now or next
 //   ms      how long it took; absent when that wasn't recorded
 //   since, less_ms   on the step going on now, as in `now`
+//   worker  true on the one going on now when its worker is at it; `doing`,
+//           {text, since}, is then what it's doing, if its agent says
+//   tests_ms  how much of a worker's turn it ran tests, from a minute on;
+//           absent when that isn't known
 //   reason  why, in a line; body: the whole text (feedback, report, question
 //           and answer), Markdown
 //   checks  [{name, state, ms?}]
