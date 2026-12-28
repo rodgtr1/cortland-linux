@@ -1119,11 +1119,11 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
             queueTurnEnded(root, *item, childId);
         } else if (state == QLatin1String("working")) {
             queueWorkerActive(root, w->id, item->id);
-            // At work again: a prompt it waited on is answered, an API error or
-            // idle block is over.
+            // At work again: a prompt it waited on is answered, an API error,
+            // login or idle block is over.
             const QString kind = queue::blockedKind(*item);
             if ((kind == QLatin1String("prompt") || kind == QLatin1String("api_error") ||
-                 kind == QLatin1String("idle")) &&
+                 kind == QLatin1String("login") || kind == QLatin1String("idle")) &&
                 queue::apply(*item, queue::Event::Answer))
                 queue::saveItem(qdir, *item);
         }
@@ -1191,6 +1191,20 @@ void DaemonServer::queueTurnEnded(const QString& root, queue::Item& item, const 
         }
         queueChanged(root);
         return;
+    }
+    // Not logged in: yours to fix, in its pane. The runner stays on.
+    if (!queue::loginLine(screen).isEmpty()) {
+        const bool claude = queue::isClaudeCommand(queue::workerArgv(item, m_config ? m_config->queueWorker() : QString()));
+        if (queueApply(root, item, queue::Event::Ask, nullptr, queue::loginBlockedReason(shortIdOf(paneId), claude))) {
+            queue::saveItem(qdir, item);
+            taskboard::Task* t = m_tasks.contains(item.task) ? &m_tasks[item.task] : nullptr;
+            if (t && t->worker(item.workerId))
+                logToTask(*t, QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
+                          QStringLiteral("%1's turn ended not logged in. Log in in its pane, then answer it to go on.")
+                              .arg(item.workerId));
+            queueNeedsYou(root, item, paneId);
+            return;
+        }
     }
     if (item.sandbox) {
         if (const QString line = queue::sandboxDenialLine(screen); !line.isEmpty()) {

@@ -1234,19 +1234,21 @@ Prunable pruneQueue(const QString& queueDir, const QDateTime& now, int retainDay
 // What a blocked item waits on, from the start of its reason: the runner's
 // "waiting on a prompt in pane N" (an approval or menu in the pane), a
 // "sandbox denied: …" (from the worker's question or its screen), a "usage
-// limit: …", "API error in pane N: …" (its turn ended on one), "idle without
-// reporting in pane N" (its turn ended twice without a report, see
-// IdleClock), or else a question from the worker.
+// limit: …", "Not logged in in pane N: …" (its CLI needs a login), "API error
+// in pane N: …" (its turn ended on one), "idle without reporting in pane N"
+// (its turn ended twice without a report, see IdleClock), or else a question
+// from the worker.
 // Empty unless blocked.
 inline constexpr char kPromptReason[] = "waiting on a prompt";
 inline constexpr char kSandboxReason[] = "sandbox denied";
 inline constexpr char kLimitReason[] = "usage limit";
 inline constexpr char kApiErrorReason[] = "API error in pane";
+inline constexpr char kLoginReason[] = "Not logged in in pane";
 inline constexpr char kIdleReason[] = "idle without reporting";
 // worktree_note when Accept left the worktree in place because it has
 // uncommitted or untracked changes (Stack ready warns about it).
 inline constexpr char kUncommittedNote[] = "left in place: it has uncommitted changes";
-// "prompt" | "sandbox" | "limit" | "api_error" | "idle" | "question" | ""
+// "prompt" | "sandbox" | "limit" | "api_error" | "login" | "idle" | "question" | ""
 QString blockedKind(const Item& item);
 // A worker's question cut to the short reason the item file and the cards
 // keep: at most max characters, at a word, with an ellipsis when cut. The
@@ -1312,6 +1314,16 @@ private:
 // with the row it wrapped onto; empty when there's none. A 429 matches too:
 // ask rateLimitLine first.
 QString apiErrorLine(const QString& screen);
+// The line on a worker's screen where its CLI says it isn't logged in; empty
+// when there's none. It starts its row, after the CLI's own marks: the same
+// words quoted, in code or in a diff don't count. A narrow pane wraps it, so
+// the rows below are read with it, spaces aside.
+QString loginLine(const QString& screen);
+// The reason for a worker whose turn ended not logged in: `claude` when its
+// CLI is Claude Code, which logs in with /login.
+QString loginBlockedReason(const QString& shortPane, bool claude);
+// Whether a worker's command runs Claude Code.
+bool isClaudeCommand(const QStringList& argv);
 // Claude Code's background shells on a worker's screen: the footer's "2
 // shells still running" (or "1 shell"), or "· 2 shells" in its status line.
 // 0 when none is shown. Read when its turn ends without a report.
