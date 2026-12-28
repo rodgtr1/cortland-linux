@@ -18097,8 +18097,17 @@ private slots:
     }
 
     // The lead begins a turn between the paste and Enter: Enter waits for the
-    // end of that turn. The question is typed once, and stays the lead's.
+    // end of that turn. The question is typed once, and stays the lead's. If
+    // the person types there during the turn, it's still the lead's until the
+    // turn ends; then their text holds it, and it's never sent for them.
+    void agentMailTurnBeginsBeforeEnter_data() {
+        QTest::addColumn<int>("typedAfterMs");  // -1: nobody types
+        QTest::newRow("untouched") << -1;
+        QTest::newRow("typed at once") << 0;
+        QTest::newRow("typed later in the turn") << 1000;
+    }
     void agentMailTurnBeginsBeforeEnter() {
+        QFETCH(int, typedAfterMs);
         MailRig m;
         wire(m.r.q.rig);
         QVERIFY(m.ready());
@@ -18109,12 +18118,28 @@ private slots:
         m.ask(lead, id, QStringLiteral("which one?"));
         QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("which one?</cortland>"), 5000);
         QVERIFY(m.status(lead, QStringLiteral("busy")));
+        if (typedAfterMs >= 0) {
+            if (typedAfterMs) QTest::qWait(typedAfterMs);
+            m.type(lead, "mine");
+        }
         QTest::qWait(4000);
         QVERIFY2(!m.raw(a).contains('\r'), m.raw(a).constData());
         QVERIFY(m.r.item(id)->unsent.isEmpty());
-        QVERIFY(!m.r.item(id)->leadAsked.isEmpty());
+        QVERIFY2(!m.r.item(id)->leadAsked.isEmpty(), qPrintable(m.r.item(id)->leadNote));
         m.mode(a, "");
+        QElapsedTimer sinceTurn;
+        sinceTurn.start();
         QVERIFY(m.status(lead, QStringLiteral("done")));
+        if (typedAfterMs >= 0) {
+            QTRY_VERIFY_WITH_TIMEOUT(m.r.item(id)->leadAsked.isEmpty(), 8000);
+            QVERIFY2(sinceTurn.elapsed() >= 1500, qPrintable(QString::number(sinceTurn.elapsed())));
+            QCOMPARE(m.r.item(id)->unsent, QStringLiteral("question"));
+            QTRY_VERIFY_WITH_TIMEOUT(m.r.needsYou(id), 5000);
+            QTest::qWait(1000);
+            QVERIFY2(!m.raw(a).contains('\r'), m.raw(a).constData());
+            QVERIFY(m.box(a).endsWith(QStringLiteral("mine")));
+            return;
+        }
         QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), 8000);
         QCOMPARE(m.submitted(a).size(), 1);
         QCOMPARE(m.raw(a).count("which one?"), 1);
@@ -18172,6 +18197,44 @@ private slots:
         QVERIFY(m.r.item(two)->leadNote.isEmpty());
         QVERIFY(m.r.item(two)->unsent.isEmpty());
         QVERIFY(!m.r.needsYou(two));
+    }
+
+    // Cortland's own leftover is still known for its own by the cortlandd that
+    // takes over, which alone is told: no window hears of inputOnlyMail.
+    void agentMailLeftoverSurvivesTakeover() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        QByteArray heard;
+        connect(&m.r.q.win, &DaemonControlClient::stateEvent, this,
+                [&](const QJsonObject& e) { heard += QJsonDocument(e).toJson(QJsonDocument::Compact); });
+        const QString a = QStringLiteral("a"), one = QStringLiteral("qwtah"), two = QStringLiteral("qwtai");
+        const QString lead = m.agent(a);
+        QVERIFY(!lead.isEmpty());
+        m.mode(a, "ignore-enter");
+        m.ask(lead, one, QStringLiteral("earlier"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(one)->unsent, QStringLiteral("question"), 8000);
+        heard.clear();
+        QVERIFY(m.status(lead, QStringLiteral("ready")));  // an idle notice: its state goes to the window
+        QTRY_VERIFY_WITH_TIMEOUT(heard.contains("\"inputDraft\":true"), 5000);
+        QVERIFY2(!heard.contains("inputOnlyMail"), heard.constData());
+        DaemonControlClient other;
+        other.setMultiAttach(true);
+        QVERIFY(other.attach(m.r.q.rig.sock, m.r.q.rig.ctrl, false, 3000));
+        const QByteArray snapshot = QJsonDocument(other.snapshot()).toJson(QJsonDocument::Compact);
+        QVERIFY2(!snapshot.contains("inputOnlyMail"), snapshot.constData());
+        other.detach();
+
+        m.r.q.rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        QVERIFY(takeOver(m.r.q.rig));
+        m.mode(a, "");
+        m.ask(lead, two, QStringLiteral("later"));
+        QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(two)->leadDelivered.isEmpty(), 15000);
+        const QStringList got = m.submitted(a);
+        QCOMPARE(got.size(), 2);
+        QVERIFY(got[0].contains(QStringLiteral("earlier")) && !got[0].contains(QStringLiteral("later")));
+        QVERIFY(got[1].endsWith(QStringLiteral("later</cortland>")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(one)->unsent.isEmpty(), 5000);
     }
 
     // The person's text in the lead's box, by itself or after Cortland's own

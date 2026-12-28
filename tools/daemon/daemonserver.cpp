@@ -483,7 +483,6 @@ QJsonObject DaemonSession::agentStateJson() const {
     obj[QStringLiteral("staleHelper")] = staleHelper;
     // Survives a takeover: mail must not land on text nobody sent.
     if (inputBox.draft()) obj[QStringLiteral("inputDraft")] = true;
-    if (inputBox.onlyMail()) obj[QStringLiteral("inputOnlyMail")] = true;
     if (!name().isEmpty()) obj[QStringLiteral("name")] = name();
     if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
     if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
@@ -1749,6 +1748,8 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         if (const auto mail = m_outbox.constFind(s->paneId());
             mail != m_outbox.cend() && !mail->isEmpty() && mail->first().typed())
             agentState[QStringLiteral("inputDraft")] = true;
+        // For the next cortlandd alone: windows get agentStateJson without it.
+        if (s->inputBox.onlyMail()) agentState[QStringLiteral("inputOnlyMail")] = true;
         sObj[QStringLiteral("agentState")] = agentState;
 
         const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);

@@ -768,8 +768,12 @@ void DaemonServer::flushOutbox(const QString& paneId) {
         }
         if (m.inBox) {
             if (!s->runsAgent()) return leftInBox(QStringLiteral("the agent stopped before it took the message"));
-            if (!s->inputBox.onlyMail())
-                return leftInBox(QStringLiteral("someone typed in the pane while Cortland typed the message, so it didn't press Enter"));
+            // Keys there during the lead's turn: the question stays the
+            // lead's until that turn is over. Text still in the box then
+            // holds it as any draft does (`own` is false, so no Enter); an
+            // empty box means they sent or cleared it.
+            if (!s->inputBox.draft() && state != QLatin1String("working"))
+                return leftInBox(QStringLiteral("someone typed in the pane before the agent took the message"));
         }
         // Only Cortland's own mail can be in the box, and the pane has shown
         // it: Enter sends it, and can't send anything of the person's.
@@ -851,14 +855,17 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             scheduleFlush(paneId, kMailWaitMs);
             return;
         }
-        if (s->lastUserInputMs >= m.stageMs)
+        const bool changed = s->agent && s->agent->changedAt().toMSecsSinceEpoch() > m.stageMs;
+        const bool question = m.tag.kind == QLatin1String("question");
+        // (Once a lead's turn has begun, their keys wait for its end too.)
+        if (s->lastUserInputMs >= m.stageMs && !(question && changed && s->runsAgent()))
             return leftInBox(QStringLiteral("someone typed in the pane while Cortland typed the message, so it didn't press Enter"));
         if (!mailStillWanted(paneId, m.tag))
             return leftInBox(QStringLiteral("the question was settled before Cortland pressed Enter"));
-        if (!s->runsAgent() || (s->agent && s->agent->changedAt().toMSecsSinceEpoch() > m.stageMs)) {
+        if (!s->runsAgent() || changed) {
             // A question to a lead that just got busy: Enter waits for the
             // end of that turn, as typing it would have.
-            if (s->runsAgent() && m.tag.kind == QLatin1String("question")) {
+            if (s->runsAgent() && question) {
                 m.stage = OutMail::Queued;
                 m.inBox = true;
                 m.heldSinceMs = 0;

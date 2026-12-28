@@ -826,7 +826,9 @@ frames (`kProtocolVersion` remains `2`):
      session, the same agent state, no keys typed, and (a lead's question)
      still the lead's. Otherwise no Enter, except that a question whose lead
      only began a turn stays first in line (`OutMail::inBox`) and gets its
-     Enter when that turn ends, if no key was pressed there.
+     Enter when that turn ends. If a key was pressed there meanwhile it gets
+     none: it stays the lead's through the turn, and text still in the box
+     then holds it for the usual 20 s before it goes to the person.
   3. **Confirmed** when the agent starts its turn (`working`, from its
      `UserPromptSubmit` hook or the detector) within 5 s of Enter, before
      anyone types there.

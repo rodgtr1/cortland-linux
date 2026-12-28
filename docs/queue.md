@@ -1912,7 +1912,9 @@ questions; the reviewer checks the work.
   the box: the 20 s start when the turn ends. It does count toward `[queue]
   lead_timeout`, which runs from when the worker asked and is the one limit on
   how long a lead may take. If the lead begins a turn just after the question
-  is typed, before Enter, Cortland presses Enter when that turn ends.
+  is typed, before Enter, Cortland presses Enter when that turn ends. If you
+  typed there during that turn, it doesn't press Enter, and the 20 s on your
+  text start when the turn ends.
 - **When Cortland's own message is still in the box** (one it typed and
   couldn't confirm), that isn't your text. If no key was pressed there since,
   the next question goes: Cortland presses Enter on the leftover, waits for the
