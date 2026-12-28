@@ -426,16 +426,23 @@ public:
     QStringList proofs, agents;
     Q_INVOKABLE void showProof(const QString& paneId) { proofs << paneId; }
     Q_INVOKABLE void showAgentView(const QString& paneId) { agents << paneId; }
+    QStringList changes;  // "<root> <pane>" of each turn opened
+    Q_INVOKABLE void openChanges(const QString& root, const QVariantMap& how) {
+        changes << root + " " + how.value("followedPane").toString();
+    }
 };
 
-// Its `turnTracker`: no turn changed anything.
+// Its `turnTracker`: no turn changed anything, but for `files`' panes.
 class FakeTurnTracker : public QObject {
     Q_OBJECT
     Q_PROPERTY(int changedFilesTick READ tick CONSTANT)
 public:
     int tick() const { return 0; }
     Q_INVOKABLE void recomputeStopped() {}
-    Q_INVOKABLE QVariantMap rowFiles(const QStringList&) const { return {{"count", 0}}; }
+    QVariantMap files;
+    Q_INVOKABLE QVariantMap rowFiles(const QStringList& panes) const {
+        return files.value(panes.value(0), QVariantMap{{"count", 0}}).toMap();
+    }
 };
 
 // `daemonControl` for a whole window with no cortlandd.
@@ -19015,53 +19022,215 @@ private slots:
         QVERIFY(under["queueWorker"].toBool());  // so its nested row shows its task
         QVERIFY(!under.contains("proofLevel"));
 
-        // As the panel draws it: indented, with its task still on its row.
-        {
-            QTemporaryDir themeDir;
-            Theme theme(themeDir.path());
-            ProofCard card;
-            FakePanelWindow win;
-            FakeTurnTracker turns;
-            QQmlPropertyMap config, approvals, multi, verify, risks;
-            config.insert("sidebarTextScale", 1.0);
-            approvals.insert("count", 0);
-            approvals.insert("pending", QVariantList());
-            multi.insert("openedElsewhere", QVariantList());
-            verify.insert("paneChecks", QVariantMap());
-            QQuickView window;
-            const QList<std::pair<const char*, QObject*>> objects{
-                {"appTheme", &theme}, {"config", &config}, {"automation", &automation}, {"proofCard", &card},
-                {"win", &win}, {"approvals", &approvals}, {"multiWindow", &multi}, {"turnTracker", &turns},
-                {"verifyModel", &verify}, {"riskCenter", &risks}};
-            for (const auto& [name, object] : objects) window.rootContext()->setContextProperty(name, object);
-            window.setResizeMode(QQuickView::SizeRootObjectToView);
-            window.resize(340, 420);
-            window.setSource(QUrl("qrc:/AgentsPanel.qml"));
-            QVERIFY(window.rootObject());
-            window.show();
-            QVERIFY(QTest::qWaitForWindowExposed(&window));
-            automation.refreshInbox();
-            QVERIFY(QQuickTest::qWaitForPolish(&window));
-            QStringList texts;
-            std::function<void(QQuickItem*)> walk = [&](QQuickItem* i) {
-                if (!i->isVisible()) return;
-                texts << i->property("text").toString();
-                for (QQuickItem* c : i->childItems()) walk(c);
-            };
-            walk(window.rootObject());
-            const QString line = under["status"].toString() + "  ·  " + under["task"].toString();
-            QVERIFY(!under["task"].toString().isEmpty());
-            QVERIFY2(texts.contains(line), qPrintable(texts.join('|')));
-            if (const QString to = qEnvironmentVariable("CORTLAND_LEAD_SHOT_DIR"); !to.isEmpty()) {
-                QTest::qWait(250);
-                QVERIFY(window.grabWindow().save(to + "/agents-panel.png"));
-            }
-        }
-
         // Its lead isn't in the list: on its own again.
         lead.reset();
         QCOMPARE(order(), (QStringList{"another", "w1"}));
         QCOMPARE(automation.inboxRow("w1")["depth"].toInt(), 0);
+    }
+
+    // Grouped under a lead in another repository, a queue worker's row says all
+    // it said on its own, its files' link too. A task's worker says less.
+    void panelKeepsWhatAGroupedQueueWorkerSays() {
+        QTemporaryDir dir;
+        Automation automation;
+        TerminalView lead, worker;
+        const QList<std::tuple<TerminalView*, QString, QString>> panes{{&lead, "lead-pane", "planner-repo"}, {&worker, "w1", "search-repo"}};
+        for (const auto& [view, id, repo] : panes) {
+            const QString path = dir.filePath(repo);
+            QVERIFY(QDir().mkpath(path));
+            QCOMPARE(QProcess::execute("git", {"-C", path, "init", "-q", "-b", "topic"}), 0);
+            view->setPaneId(id);
+            view->setTabId(id + "-tab");
+            view->setWorkingDirectory(path);
+            view->agent()->restoreState(AgentStateDetector::Done, QDateTime::currentDateTimeUtc(), true);
+            view->refreshBranch();
+            QTRY_COMPARE(QFileInfo(view->repoRoot()).fileName(), repo);
+        }
+        taskboard::Task task;
+        task.id = "tqueu";
+        task.title = "Queue q1: Item q1";
+        task.leadPane = "queue:/r";
+        task.queueItem = "q1";
+        task.workers << taskboard::Worker{"tqueu.1", "w1", "q1", "part", {}, "claude", "working"};
+        auto setTask = [&] {
+            automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        };
+        setTask();
+        automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", "w1"},
+                                          {"telemetry", QJsonObject{{"inputTokens", 1}, {"outputTokens", 1}, {"cacheReadTokens", 0},
+                                                                     {"cacheCreation5mTokens", 0}, {"cacheCreation1hTokens", 0},
+                                                                     {"assistantResponses", 9}, {"userPrompts", 7}, {"contextTokens", 0}}}});
+
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        ProofCard card;
+        FakePanelWindow win;
+        FakeTurnTracker turns;
+        turns.files["w1"] = QVariantMap{{"count", 3}, {"repositoryRoot", worker.repoRoot()}, {"paneId", "w1"}};
+        QQmlPropertyMap config, approvals, multi, verify, risks;
+        config.insert("sidebarTextScale", 1.0);
+        approvals.insert("count", 0);
+        approvals.insert("pending", QVariantList());
+        multi.insert("openedElsewhere", QVariantList());
+        verify.insert("paneChecks", QVariantMap());
+        QQuickView window;
+        const QList<std::pair<const char*, QObject*>> objects{
+            {"appTheme", &theme}, {"config", &config}, {"automation", &automation}, {"proofCard", &card},
+            {"win", &win}, {"approvals", &approvals}, {"multiWindow", &multi}, {"turnTracker", &turns},
+            {"verifyModel", &verify}, {"riskCenter", &risks}};
+        for (const auto& [name, object] : objects) window.rootContext()->setContextProperty(name, object);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(340, 420);
+        window.setSource(QUrl("qrc:/AgentsPanel.qml"));
+        QVERIFY(window.rootObject());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        // The worker's row, and what it says.
+        QQuickItem *row = nullptr, *files = nullptr;
+        QStringList texts;
+        auto read = [&] {
+            automation.refreshInbox();
+            QVERIFY(QQuickTest::qWaitForPolish(&window));
+            row = files = nullptr;
+            texts.clear();
+            std::function<void(QQuickItem*, bool)> walk = [&](QQuickItem* i, bool in) {
+                if (!i->isVisible()) return;
+                if (i->property("nested").isValid() && i->property("row").toMap()["paneId"] == "w1") {
+                    row = i;
+                    in = true;
+                }
+                if (in && i->objectName() == "filesLine") files = i;
+                if (in && !i->property("text").toString().isEmpty()) texts << i->property("text").toString();
+                for (QQuickItem* c : i->childItems()) walk(c, in);
+            };
+            walk(window.rootObject(), false);
+        };
+        auto lead1 = [&](const QJsonArray& leads) {
+            automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", leads}});
+            read();
+        };
+        read();
+        QVERIFY(row && !row->property("nested").toBool());
+        const QStringList alone = texts;
+        const QString all = alone.join('|');
+        QVERIFY2(all.contains("search-repo ⎇ topic") && all.contains("7t") && all.contains("Queue q1: Item q1"), qPrintable(all));
+        QVERIFY2(alone.contains("3 files changed"), qPrintable(all));
+        auto clickFiles = [&] {
+            QTest::qWait(300);  // rows that moved
+            QTest::mouseClick(&window, Qt::LeftButton, {}, files->mapToScene(QPointF(10, files->height() / 2)).toPoint());
+        };
+        clickFiles();
+        QTRY_COMPARE(win.changes, QStringList{worker.repoRoot() + " w1"});
+
+        lead1({ledItem("q1", "running", "lead-pane", {{"pane", "w1"}})});
+        QVERIFY(row && row->property("nested").toBool());
+        QCOMPARE(texts, alone);
+        QVERIFY(files);
+        clickFiles();
+        QTRY_COMPARE(win.changes.size(), 2);
+        QCOMPARE(win.changes[1], win.changes[0]);
+        if (const QString to = qEnvironmentVariable("CORTLAND_LEAD_SHOT_DIR"); !to.isEmpty()) {
+            QTest::qWait(250);
+            QVERIFY(window.grabWindow().save(to + "/agents-panel.png"));
+        }
+
+        // A task's worker, as before: compact.
+        task.leadPane = "lead-pane";
+        task.queueItem.clear();
+        setTask();
+        lead1({});
+        QVERIFY(row && row->property("nested").toBool());
+        QVERIFY(!files);
+        QVERIFY2(!texts.join('|').contains("search-repo") && !texts.join('|').contains("7t"), qPrintable(texts.join('|')));
+    }
+
+    // Two windows on one cortlandd: "led by" and the menu go to a pane only the
+    // other window has, by opening its session here.
+    void leadHeaderGoesToPanesOfAnotherWindow() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        MainWindowRig w;
+        QVERIFY(w.window);
+        w.window->resize(1100, 700);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        w.window->requestActivate();
+        QTRY_COMPARE(w.tabs(), 1);
+        const QString here = w.pane(0);
+        MultiWindowState multi;
+        multi.setOpenHereCheck([&](const QString& sid) {
+            for (int i = 0; i < w.tabs(); ++i)
+                if (w.eval(QString("grids.itemAt(%1).activeView.daemonSessionId || ''").arg(i)).toString() == sid) return true;
+            return false;
+        });
+        w.engine.rootContext()->setContextProperty("multiWindow", &multi);
+        auto unset = qScopeGuard([&] { w.engine.rootContext()->setContextProperty("multiWindow", w.maps["multiWindow"]); });
+
+        // The other window's panes: one this window was told of, one it wasn't
+        // (from before it attached).
+        TestTerminalView others[4];
+        const QStringList ids{"other-lead", "other-lead-2", "other-worker", "other-worker-2"};
+        QStringList sessions;
+        for (int i = 0; i < 4; ++i) {
+            others[i].classBegin();
+            others[i].setPaneId(ids[i]);
+            others[i].setSize(QSizeF(800, 500));
+            others[i].setProperty("argv", QStringList{"/bin/sh", "-c", "printf STARTED; exec cat"});
+            others[i].componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(others[i].outputContains("STARTED"), 15000);
+            sessions << others[i].daemonSessionId();
+            if (i % 2 == 0)
+                multi.applyStateEvent({{"kind", "session_opened"}, {"sessionId", sessions[i]}, {"paneId", ids[i]},
+                                       {"meta", QJsonObject{{"paneId", ids[i]}, {"cwd", "/tmp"}}}});
+        }
+        auto leads = [&](const QJsonArray& items) {
+            w.automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", items}});
+            QVERIFY(QQuickTest::qWaitForPolish(w.window));
+        };
+        auto arrived = [&](int i) {
+            QTRY_COMPARE(w.eval("win.currentGrid.activePane").toString(), ids[i]);
+            QTRY_COMPARE_WITH_TIMEOUT(w.eval("win.currentGrid.activeView.daemonSessionId").toString(), sessions[i], 15000);
+            QTRY_VERIFY_WITH_TIMEOUT(w.eval("win.currentGrid.activeView").value<TerminalView*>()->outputContains("STARTED"), 15000);
+            QVERIFY(others[i].running());
+        };
+        // The worker here, its lead there.
+        taskboard::Task task;
+        task.id = "tqueu";
+        task.leadPane = "queue:/r";
+        task.queueItem = "q1";
+        task.workers << taskboard::Worker{"tqueu.1", here, "q1", "part", {}, "claude", "working"};
+        w.automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        for (int i : {0, 1}) {
+            w.eval("win.selectTab(win.gridIndexFor('" + here + "'))");
+            leads({ledItem("q1", "running", ids[i], {{"pane", here}})});
+            QTRY_VERIFY(w.find("paneLedBy"));
+            w.click(w.find("paneLedBy"));
+            arrived(i);
+            QCOMPARE(w.tabs(), 2 + i);
+        }
+        // The lead here, its worker there: the pane, not the queue view.
+        for (int i : {2, 3}) {
+            w.eval("win.selectTab(win.gridIndexFor('" + here + "'))");
+            // No task's worker any more: one can't lead.
+            w.automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray()}, {"parentOf", QJsonObject{}}});
+            leads({ledItem("q1", "running", here, {{"pane", ids[i]}})});
+            QTRY_VERIFY(!w.find("paneLeadsItem"));  // the last menu's closing
+            w.click(w.find("paneLeadsArea"));
+            QTRY_VERIFY(w.find("paneLeadsItem"));
+            QTest::qWait(300);
+            w.click(w.find("paneLeadsItem"));
+            arrived(i);
+            QCOMPARE(w.tabs(), 2 + i);
+        }
+        QVERIFY(!w.eval("!!win.currentGrid.activeView.isQueuePane").toBool());
+        // Going again uses the pane open here.
+        w.eval("win.goToLed({ pane: 'other-lead' })");
+        QTRY_COMPARE(w.eval("win.currentGrid.activePane").toString(), ids[0]);
+        QCOMPARE(w.tabs(), 5);
     }
 
     // The headers in the real window: a lead's status opens what it leads,
@@ -19169,6 +19338,39 @@ private slots:
         QVERIFY(!w.find("paneLedBy"));
         w.eval("win.selectTab(0)");
         QTRY_VERIFY(!w.find("paneRole"));
+
+        // A long title gives way to its state, which shows whole inside the
+        // menu, at large text too.
+        const QString longTitle = "Phase 2: a pane says who it leads, or who leads it, and where that is";
+        leads({ledItem("q1", "blocked", lead, {{"title", longTitle}, {"waiting", true}}),
+               ledItem("q2", "running", lead, {{"title", "Short"}})});
+        for (const int size : {13, 24}) {
+            QVERIFY(w.config->setNumber("sidebar", "font_size", size));
+            QTRY_COMPARE(w.config->sidebarFontSize(), qreal(size));
+            QTRY_VERIFY(menuItems().isEmpty());
+            QVERIFY(QQuickTest::qWaitForPolish(w.window));
+            w.click(w.find("paneLeadsArea"));
+            QTRY_COMPARE(menuItems().size(), 2);
+            QTest::qWait(300);
+            QQuickItem* menuRow = menuItems()[0];
+            QQuickItem *title = w.find("paneLeadsTitle", menuRow), *state = w.find("paneLeadsState", menuRow);
+            QVERIFY(title && state);
+            QCOMPARE(title->property("text").toString(), longTitle);
+            QVERIFY(title->property("truncated").toBool());
+            QCOMPARE(state->property("text").toString(), QString(" · waiting on lead"));
+            QVERIFY(!state->property("truncated").toBool());
+            QVERIFY(state->width() >= state->implicitWidth());
+            QVERIFY(title->width() > 60);
+            QVERIFY(title->mapToItem(menuRow, QPointF(title->width(), 0)).x() <= state->mapToItem(menuRow, QPointF()).x() + 0.5);
+            QVERIFY(state->mapToItem(menuRow, QPointF(state->width(), 0)).x() <= menuRow->width());
+            QVERIFY(state->mapToScene(QPointF(state->width(), 0)).x() <= w.window->width());
+            QVERIFY(!w.find("paneLeadsTitle", menuItems()[1])->property("truncated").toBool());
+            shot(size > 13 ? "lead-menu-long-title-large" : "lead-menu-long-title");
+            QTest::keyClick(w.window, Qt::Key_Escape);
+        }
+        QVERIFY(w.config->setNumber("sidebar", "font_size", 13));
+        leads({});
+        QTRY_VERIFY(menuItems().isEmpty());
 
         // A task lead's opens its workers the same way.
         task.leadPane = lead;

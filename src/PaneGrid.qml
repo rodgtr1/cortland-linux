@@ -69,8 +69,8 @@ Item {
     signal confirmLink(string url)
     // The queue pane's Go to pane, Open and Open diff.
     signal queueGoToPane(string paneId)
-    // From a lead's header: a worker it leads ({pane, root?, item?}, see
-    // Automation's paneTags), at its pane or in the queue view.
+    // From a pane's header: its lead ({pane}), or what it leads ({pane, root?,
+    // item?}, see Automation's paneTags), at its pane or in the queue view.
     signal goToLed(var led)
     signal queueOpenWorkers(string title, var paneIds, var done)
     signal queueOpenDiff(string worktree, string base)
@@ -714,7 +714,7 @@ Item {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: grid.queueGoToPane(header.tag.ledByPane)
+                            onClicked: grid.goToLed({ pane: header.tag.ledByPane })
                         }
                     }
                 }
@@ -785,11 +785,37 @@ Item {
                         delegate: MenuItem {
                             required property var modelData
                             objectName: "paneLeadsItem"
-                            // A long title is cut, never the state. "&" is a
+                            id: ledRow
+                            // The whole line, for a screen reader; "&" is a
                             // menu's mnemonic mark: doubled, it's itself.
-                            text: {
-                                const t = modelData.title
-                                return ((t.length > 40 ? t.slice(0, 39) + "\u2026" : t) + " \u00b7 " + modelData.state).replace(/&/g, "&&")
+                            text: (modelData.title + " \u00b7 " + modelData.state).replace(/&/g, "&&")
+                            implicitHeight: Math.round(32 * config.sidebarTextScale)
+                            // The title takes the room the state leaves.
+                            contentItem: Item {
+                                Text {
+                                    objectName: "paneLeadsTitle"
+                                    width: Math.min(implicitWidth, Math.max(0, parent.width - ledState.width))
+                                    height: parent.height
+                                    text: ledRow.modelData.title
+                                    textFormat: Text.PlainText
+                                    color: appTheme.foreground
+                                    font.pixelSize: Math.round(13 * config.sidebarTextScale)
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                    Text {
+                                        id: ledState
+                                        objectName: "paneLeadsState"
+                                        x: parent.width
+                                        width: Math.min(implicitWidth, ledRow.contentItem.width)
+                                        height: parent.height
+                                        text: " \u00b7 " + ledRow.modelData.state
+                                        textFormat: Text.PlainText
+                                        color: appTheme.subtext0
+                                        font: parent.font
+                                        verticalAlignment: Text.AlignVCenter
+                                        elide: Text.ElideRight
+                                    }
+                                }
                             }
                             onTriggered: grid.goToLed(modelData)
                         }

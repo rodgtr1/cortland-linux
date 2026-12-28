@@ -278,6 +278,10 @@ Rectangle {
             readonly property color tone: panel.bucketColor(row.bucketName)
             // A worker under its lead: indented, compact.
             readonly property bool nested: (row.depth || 0) > 0
+            // A task's worker says less than its lead, which has the rest. A
+            // queue worker says all it would on its own: its lead's row doesn't
+            // have it, and may be in another repository.
+            readonly property bool compact: nested && !row.queueWorker
             readonly property real indent: nested ? 16 : 0
             // The tree line runs down from the lead's dot, at its centre.
             readonly property real treeX: 10 + dot.implicitWidth / 2
@@ -437,12 +441,11 @@ Rectangle {
                     elide: Text.ElideRight
                 }
                 // The live one-line status, then the task: once, on its lead
-                // (or on a worker whose lead isn't listed, or a queue
-                // worker, as its lead's row doesn't have it).
+                // (or on a worker that isn't compact).
                 Text {
                     width: parent.width
                     text: rowItem.row.status
-                          + (rowItem.row.task && (!rowItem.nested || rowItem.row.queueWorker) && !rowItem.row.kept ? "  ·  " + rowItem.row.task : "")
+                          + (rowItem.row.task && !rowItem.compact && !rowItem.row.kept ? "  ·  " + rowItem.row.task : "")
                     color: rowItem.tone
                     font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     elide: Text.ElideRight
@@ -456,10 +459,10 @@ Rectangle {
                     width: parent.width
                     // Turns so far follow the cost, except on a compact worker row.
                     readonly property string usage: [rowItem.row.cost || "",
-                                                     rowItem.nested || rowItem.row.turns === undefined
+                                                     rowItem.compact || rowItem.row.turns === undefined
                                                          ? "" : rowItem.row.turns + "t"]
                                                     .filter(t => t.length > 0).join(" · ")
-                    text: [rowItem.nested ? (rowItem.row.branch ? "⎇ " + rowItem.row.branch : "") : where,
+                    text: [rowItem.compact ? (rowItem.row.branch ? "⎇ " + rowItem.row.branch : "") : where,
                            usage].filter(t => t.length > 0).join("  ·  ")
                     color: appTheme.subtext0
                     font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
@@ -545,7 +548,7 @@ Rectangle {
                 // Not on a compact worker row.
                 Text {
                     id: filesLine
-                    readonly property var files: rowItem.nested || rowItem.row.headless
+                    readonly property var files: rowItem.compact || rowItem.row.headless
                                                  ? ({ count: 0 })
                                                  : (turnTracker.changedFilesTick,
                                                     turnTracker.rowFiles([rowItem.paneId]))
@@ -562,6 +565,7 @@ Rectangle {
                     visible: files.count > 0
                     width: parent.width
                     textFormat: Text.StyledText
+                    objectName: "filesLine"
                     text: (files.count === 1 ? qsTr("1 file changed") : qsTr("%1 files changed").arg(files.count))
                           + (checks === "failed" ? "  ·  <font color='" + appTheme.error + "'>"
                                                    + (failedCount === 1 ? qsTr("1 check failed")
@@ -570,15 +574,19 @@ Rectangle {
                              : checks === "running" ? "  ·  <font color='" + appTheme.warning + "'>" + qsTr("checks running") + "</font>"
                              : checks === "passed" ? "  ·  " + qsTr("checks passed") : "")
                     color: filesHover.hovered ? appTheme.accent : appTheme.overlay0
-                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     font.features: { "tnum": 1 }
                     elide: Text.ElideRight
-                    HoverHandler { id: filesHover; cursorShape: Qt.PointingHandCursor }
                     // Takes the tap, so the row's own handler doesn't fire too.
-                    TapHandler {
-                        gesturePolicy: TapHandler.ReleaseWithinBounds
-                        onTapped: win.openChanges(filesLine.files.repositoryRoot,
-                                                  { followedPane: filesLine.files.paneId })
+                    // On an Item: a Text lets the list have it instead.
+                    Item {
+                        anchors.fill: parent
+                        HoverHandler { id: filesHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler {
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onTapped: win.openChanges(filesLine.files.repositoryRoot,
+                                                      { followedPane: filesLine.files.paneId })
+                        }
                     }
                 }
                 // A headless or queue worker's checks, which cortlandd runs: their result,

@@ -1932,14 +1932,15 @@ questions; the reviewer checks the work.
   those (drafts don't count), or "1 waiting on lead" while a question or a
   verdict waits on it. Click the status for those in progress, each with its
   state: one goes to its worker's pane, or to the item in the queue view when
-  that pane isn't open. A pane that leads a task too has one header, the
+  that pane isn't open. A pane only another window has opens here too. A pane that leads a task too has one header, the
   task's, with both counted and listed.
-  - A worker's own header adds "led by <lead>"; click it to go to the lead.
+  - A worker's own header adds "led by <lead>"; click it to go to the lead,
+    in whichever window it is.
     Nothing is added without a lead, or once the lead's pane is closed.
   - The header goes once nothing it leads is unfinished, or when another pane
     becomes the lead.
   - In the Agents panel, a queue worker is listed under its lead's row while
-    the lead is in the list. Its reviewer isn't: it answers to no lead.
+    the lead is in the list, saying all it does on its own. Its reviewer isn't: it answers to no lead.
 - **What goes to it:** a worker's question (`cortland-ctl ask`), when the
   item has a lead whose pane is open and runs an agent. It's typed into the
   lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`

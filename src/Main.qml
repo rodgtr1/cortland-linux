@@ -1537,11 +1537,34 @@ ApplicationWindow {
         if (v && v.isQueuePane) v.view.select(id)
     }
 
-    // What a lead's header menu goes to: the worker's pane here, else a queue
-    // item in the queue view, else a worker with no pane in the agent view.
+    // The pane here, or its session opened in a tab here when only another
+    // window has it. False when it's in no window.
+    function goToOpenPane(paneId) {
+        if (!paneId) return false
+        if (gridIndexFor(paneId) >= 0) {
+            focusPaneAnywhere(paneId)
+            return true
+        }
+        const other = (multiWindow.openedElsewhere || []).find(s => s.paneId === paneId)
+        if (other) {
+            openElsewhereSession(other.sessionId)
+            return true
+        }
+        // One from before this window attached, or whose tab here has closed:
+        // cortlandd's own list, which leaves out workers with no pane.
+        const s = session.reconcileOrphanSessions([], "", true, allPaneIds()).sessions.find(s => s.paneId === paneId)
+        if (!s) return false
+        openSessionTab(s, allPaneIds(), true)
+        return true
+    }
+
+    // What a pane's header goes to, a lead or a worker it leads: its pane, in
+    // whichever window, else a queue item in the queue view, else a worker
+    // with no pane in the agent view.
     function goToLed(led) {
-        if (led.item && gridIndexFor(led.pane) < 0) openQueueItem(led.root, led.item)
-        else showAgent(led.pane)
+        if (goToOpenPane(led.pane)) return
+        if (led.item) openQueueItem(led.root, led.item)
+        else showAgent(led.pane || "")
     }
 
     // An editor showing a file the queue's folder watcher adopted follows it
