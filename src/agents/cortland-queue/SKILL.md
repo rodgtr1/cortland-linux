@@ -148,6 +148,11 @@ a capable engineer who has never seen the discussion:
   other. Never "the full suite passes repeatedly". A change that isn't about flakiness
   needs no repeated runs: the checks are enough.
 - **If stuck**: what to ask about rather than guess.
+- **The bar**, so review ends: name the cases that must work, each with its test, and say
+  what's out of scope. Add, for the reviewer: "Other edge cases go in your report as
+  follow-ups, not as a reason to send it back, unless they lose data, leak a secret or let
+  a sandbox out." Guards, sandboxes and timing work need it most: a reviewer can find
+  another case every round.
 - One reviewable change per item. If it would take a reviewer more than one sitting,
   split it into phases.
 
@@ -276,6 +281,26 @@ question: keep it, so a late reply can't land on the worker's next question.
   (the worker gets their correction).
 - Questions about prompts, sandbox denials, usage limits and API errors never come to you: they're
   the person's.
+
+### A verdict
+
+Once a reviewer has sent an item back as many times as Cortland does by itself, its next
+send back comes to you: `<cortland … queue="q7k2m" kind="verdict">` with the reviewer's
+verdict, the rounds before it and the worktree. Read the diff, then reply once:
+
+```sh
+cortland-ctl queue send-back q7k2m --for <key> "<what the worker changes>"
+cortland-ctl queue accept q7k2m --for <key> "<why it's done>"     # only if the person let an agent accept
+cortland-ctl queue escalate q7k2m --for <key> "<why it's the person's>" --reply "<feedback you propose>"
+```
+
+- Judge it against the spec's bar, not every case the reviewer can think of. A finding
+  that loses data, leaks a secret or lets a sandbox out is a send back. Other edge cases
+  beyond the spec are follow-ups: accept, or escalate if accepting isn't yours.
+- A round that made things worse: send it back to the last good round rather than patch on
+  top.
+- Escalate a change of scope, a product choice or anything you'd be guessing at, as for a
+  question.
 
 ## Asked to draft an answer
 

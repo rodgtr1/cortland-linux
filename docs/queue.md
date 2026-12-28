@@ -417,7 +417,7 @@ Needs you:
   with the base it goes onto (the first phase's), "behind main by N" and
   "+N −M" for the whole stack;
 - **each phase's sign-off:** the agent review's verdict and its sign-off
-  text, who accepted it (agent or you; recorded as `accepted_by` on the
+  text, who accepted it (agent, lead or you; recorded as `accepted_by` on the
   item), and how many evidence files it has;
 - **the fix items** added to the stack (by the reviewer's follow-ups, a
   worker, or you) with their state;
@@ -1271,7 +1271,8 @@ any ──drop──▶ dropped
   again). Not from an agent's pane. `queue unready` is not `queue draft`,
   which drafts an answer to a worker's question (Ask an agent).
 - **Send back count:** there's no limit when you're the one sending. The
-  reviewer's own send backs stop at `max_review_rounds`, and the automatic
+  reviewer's own send backs stop at `max_review_rounds`, the lead's after them
+  at as many again, and the automatic
   round on failed checks is limited to one.
 
 ## The runner
@@ -1683,7 +1684,7 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `--remove-worktree`. Branches always stay.
 - **Item file:** the runner records `task`, `worker_id`, `branch`, `base`,
   `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
-  `reason`, `finished`, `worktree_note`, `accepted_by` (you or agent) and
+  `reason`, `finished`, `worktree_note`, `accepted_by` (you, agent or lead) and
   `accepted_commit` (the commit accepted; a retry clears it),
   `fix_started` and `reviewed_commit` ("Fix with an agent"; a retry clears
   both, and accepting the fix's commits clears `fix_started`),
@@ -1758,7 +1759,8 @@ reviewer can't start, the item is yours as soon as its checks pass.
     fills the Send back box; you click.
   - `send_back`: a send back goes to the worker by itself (from the
     reviewer, logged as feedback) up to `[queue] max_review_rounds` reviews
-    (default 2); the next one is yours. Accepting stays yours.
+    (default 2); the next one goes to the item's lead, else to you (A verdict
+    for the lead, below). Accepting stays yours.
   - `accept`: also accepts on `accept` and `follow_ups`, unless the change
     weakens tests (below). Accept never
     merges: it lets the next phase start, so a stack can run overnight.
@@ -1826,11 +1828,14 @@ reviewer can't start, the item is yours as soon as its checks pass.
   `reviewer` (its worker id), `review_model` (the reviewer's model, as the
   sign-off names it), `review_started`, `review_round`, `review_head`,
   `review_tree`, `verdict`, `verdict_text` (the sign-off or feedback on one
-  line) and `followups`; a send back clears the verdict, retry clears them
+  line) and `followups`, and for a verdict its lead gets `lead_asked`,
+  `lead_delivered` and `lead_note`; a send back clears the verdict, retry clears them
   all, Decide without the reviewer clears the reviewer, its model and
   start, and a done item keeps its sign-off. Every verdict, whole, with its
   round, mode, model (`review_model`), follow-ups and what the runner did
-  with it (`accepted`, `sent_back`, or `for_you` and why), goes in
+  with it (`accepted`, `sent_back`, `for_lead`, or `for_you` and why), and
+  what the lead did with one (`lead_sent_back`, `lead_accepted` or
+  `lead_escalated`, with its text), goes in
   `.cortland/queue/reports/<id>.reviews.json` (`queue show`'s `reviews`) and
   in the task file: the review's start, the verdict with its text, the
   feedback it sent, and "For you: …".
@@ -2006,6 +2011,45 @@ questions; the reviewer checks the work.
   is on the answer): in review its report is in, so Send back carries a
   correction, and the drawer hides Overrule. The item keeps `lead` and `lead_conversation`, and while it's blocked
   `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
+
+### A verdict for the lead
+
+Once the reviewer has sent an item back `[queue] max_review_rounds` times by
+itself, its next send back goes to the lead first, as a question does: the
+lead knows what the spec was for, and settles what you'd otherwise ask it.
+
+- **Which verdicts:** a `send_back` past the automatic rounds, with `review:
+  send_back` or `accept`, on an item whose lead can be asked (its pane, or the
+  one its conversation moved to, is open and runs an agent) and whose worker
+  can take feedback. `needs_you`, an approval, weakened tests, `review:
+  suggest` and an item with no lead come to you as before.
+- **What it gets:** one message, `kind="verdict"`, delivered as a question is
+  (it waits for a busy lead): the item, the round, how to reply, the worktree
+  and branch, the reviewer's whole verdict, what each round before it said and
+  what was done with it, and the worker's report. Meanwhile the item says "With its
+  lead": no Needs you card, no notification. You can still accept, send back
+  or drop it from the drawer; what you do wins, and the lead's late reply is
+  refused.
+- **Its one reply,** from its own pane, with the key the message gives:
+  - `cortland-ctl queue send-back <id> --for <key> "<feedback>"`: to the
+    worker, as your Send back; the next report gets a fresh review.
+  - `cortland-ctl queue accept <id> --for <key> "<why>"`: only with `review:
+    accept` ("Accepting <id> is the person's: escalate it." otherwise), at
+    the commit that was reviewed, and never with weakened tests the spec doesn't
+    allow. Recorded as `accepted_by: lead`.
+  - `cortland-ctl queue escalate <id> --for <key> "<why>" [--reply
+    "<feedback>"]`: the review card is yours, with **From its lead** (its note)
+    under the reviewer's verdict, and the feedback it proposes in the Send
+    back box, marked as the lead's. Nothing goes to the worker until you send it.
+- **How often:** the lead may send back as many times as the reviewer did by
+  itself (`max_review_rounds`, counted in the run's review history; every
+  review counts in `review_round`, whoever sent it back). After that the next
+  verdict is yours, with the lead's last note.
+- **Falls back to you** as a question does, saying why: no reply within
+  `[queue] lead_timeout`, its pane closed, the message couldn't be typed, or
+  the worker couldn't be resumed for its feedback (kept for your Send back).
+- **Change the lead** hands a verdict the old lead still has to the new one,
+  with a new key, or to you with `none`.
 
 ### Change the lead
 
@@ -2213,6 +2257,8 @@ cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
 cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
 cortland-ctl queue escalate <id> "<why>" [--reply "<reply>"]   # the item's lead only: the question is yours,
                                            # with the reply it proposes (both take --for <key> after the id)
+cortland-ctl queue send-back <id> --for <key> "<feedback>"   # the item's lead only, on a verdict it was sent;
+cortland-ctl queue accept <id> --for <key> "<why>"           # accept only with review: accept (or escalate it)
 cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
 cortland-ctl queue draft <id> "<answer>" --why "<why>"   # the pane asked to draft only (Ask an agent)
 cortland-ctl queue draft <id> --yours "<why it's yours>"  # …: it's the person's to decide

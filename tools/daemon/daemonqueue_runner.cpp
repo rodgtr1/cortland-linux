@@ -207,10 +207,10 @@ void DaemonServer::queueRecoverReviews(const QString& root) {
     }
     // Reviewers from before this cortlandd that aren't live: replaced, or yours.
     queueSweepGoneReviewers(root);
-    // A question asked of a lead before this cortlandd, whose pane is gone:
+    // A question or verdict asked of a lead before this cortlandd, whose pane is gone:
     // yours. (One whose lead is still open waits on lead_timeout.)
     for (queue::Item& it : queue::loadItems(qdir)) {
-        if (it.state != queue::State::Blocked || it.leadAsked.isEmpty()) continue;
+        if (!queue::leadHas(it)) continue;
         const QDateTime asked = QDateTime::fromString(it.leadAsked, Qt::ISODateWithMs);
         if (asked.isValid() && asked.toMSecsSinceEpoch() >= m_queueSinceMs) continue;
         const DaemonSession* lead = findSessionByPaneId(queue::leadOf(it));
@@ -1466,6 +1466,11 @@ void DaemonServer::queueCheckLimits() {
                 }
             }
             if (queue::reviewerStarted(it)) anyRunning = true;  // its reviewer may go (queueSweepGoneReviewers)
+            if (it.state == queue::State::Review && queue::leadHas(it)) {
+                anyRunning = true;
+                queueCheckLead(root, it, nowUtc);
+                continue;
+            }
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;
             const QString defaultTimeout = m_config ? m_config->queueTimeout() : QString();
@@ -1475,16 +1480,7 @@ void DaemonServer::queueCheckLimits() {
             if (const QString why = queue::timeoutReason(ran, nowUtc, defaultTimeout); !why.isEmpty())
                 queueStopWorker(root, it, why, queue::timeoutLimit(it, defaultTimeout));
             if (it.state == queue::State::Running) queueCheckIdle(root, it, nowUtc.toMSecsSinceEpoch());
-            // A question the lead has: past lead_timeout, or its pane gone, it's yours.
-            if (it.state != queue::State::Blocked || it.leadAsked.isEmpty()) continue;
-            const DaemonSession* lead = findSessionByPaneId(queue::leadOf(it));
-            if (!lead || lead->exited)
-                queueLeadFallback(root, it, QStringLiteral("The lead's pane closed before it answered"),
-                                  QStringLiteral("fallback"), QStringLiteral("Cortland"));
-            else if (const QString why = queue::leadTimeoutReason(it, nowUtc, m_config ? m_config->queueLeadTimeout()
-                                                                                         : QString());
-                     !why.isEmpty())
-                queueLeadFallback(root, it, why, QStringLiteral("fallback"), QStringLiteral("Cortland"));
+            if (queue::leadHas(it)) queueCheckLead(root, it, nowUtc);
         }
     }
     if (!anyRunning && m_queueClock) m_queueClock->stop();
@@ -1834,7 +1830,7 @@ QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, cons
     const QList<queue::Item> looseBefore = it.stack.isEmpty() ? queue::loadItems(qdir) : QList<queue::Item>();
     if (!queue::apply(it, queue::Event::Accept, &error)) return error;
     it.finished = now();
-    it.acceptedBy = by == QLatin1String("you") ? QStringLiteral("you") : QStringLiteral("agent");
+    it.acceptedBy = by == QLatin1String("you") || by == QLatin1String("lead") ? by : QStringLiteral("agent");
     it.acceptedCommit = commit;
     if (!queue::saveItem(qdir, it, &error)) return error;
     if (m_tasks.contains(it.task)) {

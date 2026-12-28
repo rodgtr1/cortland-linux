@@ -268,6 +268,8 @@ Rectangle {
         function onSelectedChanged() {
             feedback.text = ""
             drawer.prefilledFor = ""
+            drawer.filled = ""
+            drawer.fromLead = false
             drawer.wanted = null
             drawer.keepBox()
             drawer.openBox(drawer.v.selected)
@@ -291,6 +293,8 @@ Rectangle {
     Timer { id: dropLapsedTimer; interval: 1500; onTriggered: drawer.dropLapsed = false }
     // As the review box: the reviewer's feedback fills Send back, once per review.
     property string prefilledFor: ""
+    property string filled: ""      // the reviewer's feedback, as it was put in the box
+    property bool fromLead: false   // the box has what the lead proposes
     function prefill() {
         const key = (it.id || "") + ":" + (it.review_round || 0)
         // Feedback a Send back couldn't deliver (no worker, none resumed):
@@ -300,12 +304,23 @@ Rectangle {
             if (!feedback.text.trim()) feedback.text = d.unsent_feedback
             return
         }
+        // The feedback its lead proposes, over the reviewer's if you haven't touched that.
+        const lead = v.leadAdvice(it, d)
+        if (lead && lead.reply && prefilledFor !== key + ":unsent") {
+            if (prefilledFor === key + ":lead") return
+            prefilledFor = key + ":lead"
+            if (!feedback.text.trim() || feedback.text === filled) {
+                feedback.text = lead.reply
+                fromLead = true
+            }
+            return
+        }
         // With the item's detail: its reviews hold the whole feedback.
         if (state_ !== "review" || it.verdict !== "send_back" || prefilledFor === key || prefilledFor === key + ":unsent" || d.id !== it.id) return
         const text = v.verdictText(it, d)
         if (!text) return
         prefilledFor = key
-        if (!feedback.text.trim()) feedback.text = text
+        if (!feedback.text.trim()) { feedback.text = text; filled = feedback.text }
     }
     onItChanged: prefill()
     readonly property var reviews: d.reviews || []
@@ -668,7 +683,7 @@ Rectangle {
                                     id: fixReview
                                     objectName: "queueDrawerFixReview:" + fixRow.f.id
                                     qv: drawer.v; maxWidth: fixCol.width; size: 28; primary: true
-                                    shown: fixRow.mine && fixRow.st === "review" && !drawer.v.agentReviewing(fixRow.f)
+                                    shown: fixRow.mine && fixRow.st === "review" && !drawer.v.agentReviewing(fixRow.f) && !fixRow.f.lead_asked
                                     text: qsTr("Review")
                                     onClicked: drawer.v.openReview(fixRow.f.id)
                                 }
@@ -791,6 +806,7 @@ Rectangle {
                     label: drawer.state_ === "dropped" ? qsTr("Dropped") : qsTr("Accepted")
                     value: drawer.v.dayText(drawer.it.finished)
                            + (drawer.it.accepted_by === "agent" ? " · " + qsTr("by agent")
+                              : drawer.it.accepted_by === "lead" ? " · " + qsTr("by the lead")
                               : drawer.it.accepted_by === "you" ? " · " + qsTr("by you") : "")
                     mono: false
                 }
@@ -1777,6 +1793,25 @@ Rectangle {
                     verdict: drawer.state_ === "review" ? drawer.v.verdict(drawer.it) : ""
                     detail: drawer.v.verdictDetail(drawer.it)
                 }
+                // Its lead has the verdict; or what the lead said of it.
+                Text {
+                    objectName: "queueDrawerWithLead"
+                    visible: drawer.state_ === "review" && !!drawer.it.lead_asked
+                    width: parent.width
+                    text: qsTr("With its lead: the agent that planned it has this verdict and decides first. You can decide before it does.")
+                    color: drawer.v.cSub
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: drawer.v.px(12)
+                }
+                QueueVerdict {
+                    objectName: "queueDrawerLeadVerdict"
+                    width: parent.width
+                    qv: drawer.v
+                    headline: signoff ? qsTr("From its lead") : ""
+                    tone: drawer.v.cBlocked
+                    glyph: "→"
+                    signoff: drawer.v.leadNote(drawer.it, drawer.d)
+                }
                 Text {
                     objectName: "queueDrawerVerdict"
                     visible: text.length > 0 && !(drawer.state_ === "review" && drawer.v.verdict(drawer.it))
@@ -1797,7 +1832,9 @@ Rectangle {
                         Text {
                             width: parent.width
                             // "Review 1 (opus) · accepted · left for you"; "Fix · not reviewed · accepted by you"
-                            text: (modelData.action === "fix_accepted" ? qsTr("Fix")
+                            text: modelData.by === "lead"
+                                  ? qsTr("Review %1 · %2").arg(modelData.round || 1).arg(drawer.v.reviewActionText(modelData))
+                                  : (modelData.action === "fix_accepted" ? qsTr("Fix")
                                    : modelData.review_model
                                    ? qsTr("Review %1 (%2)").arg(modelData.round || 1).arg(modelData.review_model)
                                    : qsTr("Review %1").arg(modelData.round || 1))
@@ -1809,6 +1846,16 @@ Rectangle {
                             font.pixelSize: drawer.v.px(12)
                         }
                         Markdown { width: parent.width; text: String(modelData.text || "").trim() }
+                        // The feedback an escalating lead proposed.
+                        Text {
+                            visible: !!modelData.reply
+                            width: parent.width
+                            text: qsTr("Feedback the lead proposed: %1").arg(modelData.reply || "")
+                            textFormat: Text.PlainText
+                            color: drawer.v.cSub
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: drawer.v.px(12)
+                        }
                     }
                 }
             }
@@ -1842,7 +1889,11 @@ Rectangle {
 
                 Text {
                     visible: drawer.deciding
-                    text: qsTr("Feedback for the worker (Send back)")
+                    objectName: "queueFeedbackLabel"
+                    text: drawer.fromLead ? qsTr("Feedback for the worker, proposed by the lead, not sent: edit it, then Send back")
+                                          : qsTr("Feedback for the worker (Send back)")
+                    width: parent.width
+                    wrapMode: Text.WordWrap
                     color: drawer.v.cSub
                     font.pixelSize: drawer.v.px(12)
                 }

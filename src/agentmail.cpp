@@ -10,7 +10,7 @@ QString label(const QString& name, const QString& shortId) {
     return name.isEmpty() ? QStringLiteral("#") + shortId : name;
 }
 
-QString clean(const QString& text) {
+QString clean(const QString& text, int max) {
     QString out;
     out.reserve(text.size());
     for (const QChar c : text) {
@@ -30,14 +30,13 @@ QString clean(const QString& text) {
     // "</cortland" lose their angle bracket to a look-alike.
     static const QRegularExpression tag(QStringLiteral("<(/?)(cortland)"), QRegularExpression::CaseInsensitiveOption);
     out.replace(tag, QStringLiteral("‹\\1\\2"));
-    constexpr int kMax = 16000;
-    if (out.size() > kMax) out = out.left(kMax) + QStringLiteral("\n[… cut at 16000 characters]");
+    if (out.size() > max) out = out.left(max) + QStringLiteral("\n[… cut at %1 characters]").arg(max);
     return out.trimmed();
 }
 
 QString wrap(const QString& from, const QString& text) { return wrap(from, text, {}); }
 
-QString wrap(const QString& from, const QString& text, const QList<QPair<QString, QString>>& attributes) {
+QString wrap(const QString& from, const QString& text, const QList<QPair<QString, QString>>& attributes, int max) {
     auto attr = [](const QString& v) {
         QString s = clean(v);
         s.replace(QLatin1Char('"'), QLatin1Char('\''));
@@ -48,7 +47,7 @@ QString wrap(const QString& from, const QString& text, const QList<QPair<QString
     if (!from.isEmpty()) open += QStringLiteral(" from=\"%1\"").arg(attr(from));
     for (const auto& [key, value] : attributes)
         if (!value.isEmpty()) open += QStringLiteral(" %1=\"%2\"").arg(key, attr(value));
-    return open + QLatin1Char('>') + clean(text) + QStringLiteral("</cortland>");
+    return open + QLatin1Char('>') + clean(text, max) + QStringLiteral("</cortland>");
 }
 
 QString lastLines(const QString& screen, int count, int maxChars) {

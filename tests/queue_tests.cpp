@@ -3253,6 +3253,38 @@ private slots:
         QVERIFY(decideReview(Verdict::SendBack, ReviewMode::SendBack, 1, 0).action == ReviewAction::ForYou);
     }
 
+    // Which verdicts may go to the lead, and how often it may send back.
+    void reviewer_verdictForLead() {
+        QVERIFY(verdictForLead(Verdict::SendBack, ReviewMode::SendBack, 3, 2, 0));
+        QVERIFY(verdictForLead(Verdict::SendBack, ReviewMode::Accept, 4, 2, 1));
+        QVERIFY(!verdictForLead(Verdict::SendBack, ReviewMode::SendBack, 2, 2, 0));  // still automatic
+        QVERIFY(!verdictForLead(Verdict::SendBack, ReviewMode::SendBack, 5, 2, 2));  // its own used up
+        QVERIFY(!verdictForLead(Verdict::SendBack, ReviewMode::SendBack, 1, 0, 0));
+        for (const ReviewMode m : {ReviewMode::Suggest, ReviewMode::Off}) QVERIFY(!verdictForLead(Verdict::SendBack, m, 3, 2, 0));
+        for (const Verdict v : {Verdict::Accept, Verdict::FollowUps, Verdict::NeedsYou})
+            QVERIFY(!verdictForLead(v, ReviewMode::Accept, 3, 2, 0));
+    }
+
+    // The longest verdict reaches the lead whole, with the commands, in what's typed.
+    void lead_verdictFitsItsMessage() {
+        Item it;
+        it.id = QStringLiteral("q7k2m");
+        it.title = QStringLiteral("100%3 done");
+        it.state = State::Review;
+        it.verdict = QStringLiteral("send_back");
+        it.reviewRound = 41;
+        QJsonArray reviews;
+        for (int i = 1; i <= 41; ++i)
+            reviews << QJsonObject{{"round", i}, {"verdict", "send_back"}, {"label", "send it back"}, {"action", "sent_back"},
+                                   {"text", QString(19999, QLatin1Char('x')) + QLatin1Char('E')}};
+        const QString text = leadVerdict(it, reviews, QString(50000, QLatin1Char('r')), false, QStringLiteral("k1"));
+        QVERIFY2(text.size() <= kLeadVerdictMax, qPrintable(QString::number(text.size())));
+        QVERIFY(text.contains(QString(19999, QLatin1Char('x')) + QLatin1Char('E')));
+        QVERIFY(text.contains(QStringLiteral("\"100%3 done\"")));
+        QVERIFY(text.indexOf(QStringLiteral("queue escalate q7k2m --for k1")) < text.indexOf(QStringLiteral("xxx")));
+        QVERIFY(text.contains(QStringLiteral("- Review 40: ")));
+    }
+
     void reviewer_namesAndModes() {
         for (const char* n : {"accept", "follow_ups", "send_back", "needs_you"}) {
             const auto v = verdictFromName(QLatin1String(n));

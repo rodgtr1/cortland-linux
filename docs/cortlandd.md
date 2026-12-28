@@ -846,6 +846,7 @@ frames (`kProtocolVersion` remains `2`):
   Enter that starts no turn isn't pressed again: the mail holds as for a draft.
   A `--takeover` hands all of this to the next `cortlandd` (`inputOnlyMail`,
   and `clearing` for an Enter still waiting for its turn), never to a window.
+  A review's verdict for the lead is handled as a question is throughout.
   Mail tied to a queue item (a lead's question, an answer,
   feedback, a proposal's notice) marks the item `unsent` with the pane and
   why: a Needs you card in Queue, with Go to pane. Mail never typed that waits

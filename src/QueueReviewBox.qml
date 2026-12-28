@@ -60,6 +60,8 @@ Item {
         function onSelectedChanged() {
             feedback.text = ""
             box.prefilledFor = ""
+            box.filled = ""
+            box.fromLead = false
             box.showOutput = false
             flick.contentY = 0
         }
@@ -67,6 +69,8 @@ Item {
     // The reviewer would send it back (review: suggest): its feedback fills
     // Send back, once per review, for you to edit and send.
     property string prefilledFor: ""
+    property string filled: ""      // the reviewer's feedback, as it was put in the box
+    property bool fromLead: false   // the box has what the lead proposes
     function prefill() {
         const key = (it.id || "") + ":" + (it.review_round || 0)
         // Feedback a Send back couldn't deliver (no worker, none resumed):
@@ -76,12 +80,23 @@ Item {
             if (!feedback.text.trim()) feedback.text = d.unsent_feedback
             return
         }
+        // The feedback its lead proposes, over the reviewer's if you haven't touched that.
+        const lead = v.leadAdvice(it, d)
+        if (lead && lead.reply && prefilledFor !== key + ":unsent") {
+            if (prefilledFor === key + ":lead") return
+            prefilledFor = key + ":lead"
+            if (!feedback.text.trim() || feedback.text === filled) {
+                feedback.text = lead.reply
+                fromLead = true
+            }
+            return
+        }
         // With the item's detail: its reviews hold the whole feedback.
         if (it.state !== "review" || it.verdict !== "send_back" || prefilledFor === key || prefilledFor === key + ":unsent" || d.id !== it.id) return
         const text = v.verdictText(it, d)
         if (!text) return
         prefilledFor = key
-        if (!feedback.text.trim()) feedback.text = text
+        if (!feedback.text.trim()) { feedback.text = text; filled = feedback.text }
     }
     onItChanged: prefill()
     onDChanged: prefill()
@@ -277,6 +292,16 @@ Item {
                     detail: box.v.verdictDetail(box.it)
                     signoff: box.v.verdictText(box.it, box.d)
                 }
+                // What its lead said of that verdict, or why the lead didn't decide it.
+                QueueVerdict {
+                    objectName: "queueReviewLeadNote"
+                    width: parent.width
+                    qv: box.v
+                    headline: signoff ? qsTr("From its lead") : ""
+                    tone: box.v.cBlocked
+                    glyph: "→"
+                    signoff: box.v.leadNote(box.it, box.d)
+                }
 
                 // What was asked, to judge the result against.
                 Column {
@@ -345,6 +370,15 @@ Item {
                     }
                 }
 
+                Text {
+                    objectName: "queueReviewFromLead"
+                    visible: box.fromLead
+                    width: parent.width
+                    text: qsTr("Proposed by the lead, not sent: edit it, then Send back")
+                    color: box.v.cSub
+                    wrapMode: Text.Wrap
+                    font.pixelSize: box.v.px(12)
+                }
                 ThemedTextArea {
                     id: feedback
                     objectName: "queueReviewFeedback"

@@ -23,14 +23,15 @@ QString label(const QString& name, const QString& shortId);
 
 // The text as it goes inside an envelope: control characters other than
 // newline and tab removed, anything that would open or close an envelope
-// defused, and at most 16000 characters (cut with a marker).
-QString clean(const QString& text);
+// defused, and at most `max` characters (cut with a marker).
+inline constexpr int kMaxText = 16000;
+QString clean(const QString& text, int max = kMaxText);
 
 // `text` in an envelope from `from` (`from` empty: Cortland itself, with no
 // from attribute).
 QString wrap(const QString& from, const QString& text);
 // The same, with more attributes after `from`, e.g. {{"task","tk3f9"},{"kind","question"}}.
-QString wrap(const QString& from, const QString& text, const QList<QPair<QString, QString>>& attributes);
+QString wrap(const QString& from, const QString& text, const QList<QPair<QString, QString>>& attributes, int max = kMaxText);
 
 // The last `count` non-blank lines of a screen, trimmed and joined with
 // " · ", at most `maxChars` characters (the start is cut, with "…").

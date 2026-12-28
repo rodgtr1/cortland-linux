@@ -515,8 +515,11 @@ private:
     struct MailTag {
         QString root;   // the queue's repository
         QString item;   // its item id
-        QString kind;   // question, answer, feedback, proposal
-        QString stamp;  // a question's lead_asked: a newer ask makes it stale
+        QString kind;   // question, verdict, answer, feedback, proposal
+        QString stamp;  // a question's or verdict's lead_asked: a newer ask makes it stale
+        // The lead's to answer: a worker's question or a review's verdict. The
+        // mail code says "question" for both.
+        bool toLead() const { return kind == QLatin1String("question") || kind == QLatin1String("verdict"); }
     };
     // `event`: what it says as a wait_children event, when a worker's news for
     // its lead (tellLead).
@@ -1105,12 +1108,33 @@ private:
     // so it never goes to the lead.
     void queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane, const QString& question,
                             bool yours = false);
+    // Where something that's the lead's first goes: its pane, or the one its
+    // conversation moved to; else why it can't be asked.
+    queue::LeadPane queueLeadPane(const queue::Item& item, const QString& workerPane) const;
+    // A send back past the automatic rounds, its lead's first (docs/queue.md,
+    // "A verdict for the lead"). The last verdict in its review history is
+    // typed into the lead's pane (`movedTo`: the lead follows its conversation
+    // there first).
+    void queueAskVerdict(const QString& root, queue::Item& item, const QString& movedTo);
+    // Adds to its review history what the lead did with that verdict.
+    void queueLeadReviewed(const QString& root, const queue::Item& item, int round, const QString& action,
+                           const QString& text, const QString& reply = {});
+    // queueLeadFallback, for a verdict.
+    void queueVerdictFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,
+                              const QString& text, const QString& reply);
+    // The lead's reply to it: queue_send_back, queue_accept or queue_escalate
+    // with its key (`for`).
+    void queueLeadDecide(IpcConnection* conn, const QString& action, const QString& id, const QString& text,
+                         const QString& reply, const QString& key, const QString& root, queue::Item item);
+    // Has the lead's turn on the item ended without a reply? Then it's yours.
+    void queueCheckLead(const QString& root, queue::Item& item, const QDateTime& nowUtc);
     // The lead's question is yours now (it didn't answer in time, its pane
     // closed, or it escalated): `note` shows above the question. An
     // escalation may come with the `reply` the lead proposes you send.
     void queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,
                            const QString& by, const QString& text = {}, const QString& reply = {});
-    // queue_answer and queue_escalate, from the item's lead's pane only.
+    // queue_answer and queue_escalate, and queue_send_back and queue_accept
+    // with a verdict's key, from the item's lead's pane only.
     void queueLeadReply(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane);
     // The rest, once the item and its repository are found (and loaded).
     // `key` (--for): the question it replies to; refused once it's another.
@@ -1149,7 +1173,7 @@ private:
     // what a draft is for. Empty when the task's log has none. With `qdir`, a
     // task not loaded (after a restart) is read from its file.
     QPair<QString, QString> queueOpenQuestion(const queue::Item& item, const QString& qdir = {}) const;
-    // The lead's escalation of the question the item waits on now, while it's
+    // The lead's escalation of the question or verdict the item waits on now, while it's
     // yours (else empty): queue_show's lead_advice.
     QJsonObject queueLeadAdvice(const QString& qdir, const queue::Item& item) const;
     // The item's draft request, while it's for the question it waits on now
