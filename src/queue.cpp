@@ -4300,7 +4300,11 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             const QString checks = str(o, "checks");
             // The agent review, once checks passed: running, or its verdict.
             // Not yours yet: no decision until its verdict lands.
-            if (str(o, "agent_review") == QLatin1String("reviewing")) return QStringLiteral("Agent reviewing\u2026");
+            if (str(o, "agent_review") == QLatin1String("reviewing")) {
+                if (!o.value(QStringLiteral("waits_for_window")).toBool()) return QStringLiteral("Agent reviewing\u2026");
+                return (checks == QLatin1String("none") ? QStringLiteral("No checks") : QStringLiteral("Checks passed")) +
+                       QStringLiteral(" · review waits for a window");
+            }
             // Its send back is the lead's to decide first (leadHas).
             if (!str(o, "lead_asked").isEmpty()) return QStringLiteral("With its lead");
             // Paused at its time limit: Resume carries it on.

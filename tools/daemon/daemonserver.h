@@ -428,7 +428,9 @@ private:
     void forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane,
                          std::function<void(const QJsonObject&)> onResponse = {},
                          DaemonClient* targetWindow = nullptr);
-    void failPendingForwards(const QString& error, bool noWindow);
+    // windowClosed: they fail because their window went (window_closed), as
+    // failPendingForwardsForWindow's always do.
+    void failPendingForwards(const QString& error, bool noWindow, bool windowClosed = false);
     void failPendingForwardsForWindow(const QString& windowToken, const QString& error, bool noWindow);
     void pushStateEvent(const QJsonObject& event);
     void pushApprovalsChanged();
@@ -678,6 +680,9 @@ private:
         // open to run them, and their trigger: they start once one attaches
         // (queueRunHeldChecks).
         QHash<QString, QString> windowWaiting;
+        // Items whose review waits for a window to show its reviewer
+        // (queueHoldReview); review_pending is what keeps it on disk.
+        QSet<QString> reviewWaiting;
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
         QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict
@@ -882,7 +887,7 @@ private:
     void queueWorkerToReview(const QString& root, const QString& id, const QString& reason);
     // A window can show panes: localWindowClient or activeWindowClient.
     bool queueHasWindow() const;
-    // A window attached: items waiting on one (a resume, a gone reviewer)
+    // A window attached: items waiting on one (a resume, a review, a gone reviewer)
     // go on, as the runner's starts do.
     void queueWindowAttached();
     // A reviewing item whose reviewer is gone before its verdict (it exited,
@@ -1063,6 +1068,18 @@ private:
     // review, its reason saying why.
     bool queueReviewTrusted(const QString& root, queue::Item& item);
     void queueSpawnReviewer(const QString& root, const QString& id, const QString& head, const QString& tree);
+    // No window to show its reviewer: its review waits, still pending (so
+    // not yours, and kept across restarts), until one attaches.
+    void queueHoldReview(const QString& root, const queue::Item& item);
+    // A pending review with no reviewer started (held, or left by the last
+    // cortlandd): it starts, or waits again.
+    void queueStartPendingReview(const QString& root, const QString& id);
+    // The reviews that wait for a window: one just attached. As
+    // queueRunHeldChecks, up to `tries` times while it puts its panes back.
+    void queueRunHeldReviews(int tries);
+    // Closes the panes of reviewers of `task` that opened too late for
+    // Cortland to hear of it (their window went), so aren't its workers.
+    void queueCloseStrayReviewers(const taskboard::Task& task);
     // Weakened tests (docs/queue.md): keeps a scan on the item it's of, and
     // scans one that went to review with no agent to review it.
     void queueRecordWeakened(const QString& root, queue::Item& item, int reported, const daemonqueue::WeakenedScan& scan);

@@ -1487,6 +1487,15 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   closes with its last worker. If you close the tab, the next worker opens a
   new one. With no window attached, nothing starts and `queue status` says
   why (headless workers can come later).
+- **With no window open,** what needs a pane waits for a window and goes on by
+  itself, once, when one opens. The rest doesn't need one:
+
+  | Waits for a window | Doesn't |
+  |---|---|
+  | starting the next item's worker | a worker already at work, and its report |
+  | resuming a worker that's gone | a report's checks, and a failure sent back to its worker |
+  | the checks of a worker whose program has ended | a reviewer already at work, its verdict and what follows from it |
+  | starting an item's reviewer, or replacing one that's gone | what you decide with `cortland-ctl queue` (accept, decide, drop, retry, or send back to a worker still open) |
 - **Worker:** the item's `worker:` command, else `[queue] worker` (default
   `claude`), started with `task_spawn` and Cortland's brief. The task's
   request is the spec verbatim plus a handoff note per dependency (its id,
@@ -1728,6 +1737,19 @@ decide <id>`) stops the reviewer first (its pane closes; the task file says
 "stopped by you"), and then the item is yours. A reviewer whose pane was
 still opening closes as soon as it opens. With `review: off`, or when the
 reviewer can't start, the item is yours as soon as its checks pass.
+
+**With no window open** nothing can show the reviewer's pane, so the review
+waits: "Checks passed · review waits for a window", still under review and
+not yours (no Needs you, notification or verdict), across a `cortlandd`
+restart or upgrade too. It starts by itself, once, when a window opens (once
+the window has its worker's pane back, or after 10 seconds). A window that
+closes while the reviewer's pane is opening counts as no window: the same
+review waits, or starts in another window that's open. Decide without the
+reviewer works while it waits; so do Drop and Retry, and none of them leaves
+a reviewer to start later. Send back is refused until you decide without the
+reviewer, as during any review. An item whose review was skipped for want of
+a window before this ("The reviewer couldn't start: No window attached")
+stays yours.
 
 - **Who reviews:** the item's `review_by:` (or the stack plan's, as for
   `worker:`), else `[queue] reviewer`, else a reviewer at least as capable

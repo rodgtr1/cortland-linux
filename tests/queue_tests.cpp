@@ -3894,6 +3894,15 @@ private slots:
         QCOMPARE(view(item)["counts"].toObject()["reviewing"].toInt(), 1);
         QCOMPARE(status(item), QStringLiteral("Agent reviewing…"));
         QCOMPARE(station(item)["dot"].toString(), QStringLiteral("filled"));
+        // Its review waits for a window: said so, and still not yours.
+        {
+            QJsonObject waits = item;
+            waits["waits_for_window"] = true;
+            QCOMPARE(status(waits), QStringLiteral("Checks passed · review waits for a window"));
+            QVERIFY(view(waits)["needs"].toArray().isEmpty());
+            waits["checks"] = "none";
+            QCOMPARE(status(waits), QStringLiteral("No checks · review waits for a window"));
+        }
         // In a stack too: on its track, not in Needs you.
         {
             QJsonObject phase = item;

@@ -155,6 +155,9 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     const taskboard::Worker* worker = t.worker(it->workerId);
     const QStringList argv = queue::reviewerArgv(*it, m_config->queueReviewer(), m_config->queueWorker(), cliInstalled);
     if (argv.isEmpty()) return queueReviewNotStarting(root, *it);
+    if (!queueHasWindow()) return queueHoldReview(root, *it);
+    m_queues[root].reviewWaiting.remove(id);
+    queueCloseStrayReviewers(t);
     // The worker's evidence folder, read-only (made now for a run from before
     // there was one: a mount needs a folder). Never a link's target.
     // Below its worker, in the queue's tab; else beside another worker
@@ -249,6 +252,19 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                 queueChanged(root);
                 return;
             }
+            if (resp.value(QStringLiteral("no_window")).toBool() || resp.value(QStringLiteral("window_closed")).toBool()) {
+                // Its window went as its pane opened: the same review, not
+                // started yet. It waits for a window, or starts in another.
+                fresh->reviewRound = qMax(0, fresh->reviewRound - 1);
+                fresh->reviewStarted.clear();
+                fresh->reviewModel.clear();
+                fresh->reviewPending = now(true);
+                queue::saveItem(qdir, *fresh);
+                if (m_shuttingDown) return;  // the next cortlandd starts it
+                if (!queueHasWindow()) queueHoldReview(root, *fresh);
+                else queueStartPendingReview(root, id);
+                return;
+            }
             if (!resp.value(QStringLiteral("ok")).toBool()) {
                 const QString why = resp.value(QStringLiteral("error")).toString();
                 fresh->verdict = queue::verdictName(queue::Verdict::NeedsYou);
@@ -283,10 +299,82 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     QPointer<IpcConnection> cptr(conn);
     inBackground(
         this, [root, branch = it->branch, wt = it->worktree] { return trustItemWorktree(root, branch, wt); },
-        [this, cptr, spawn, root](const QString& log) {
+        [this, cptr, spawn, root, splitFrom](const QString& log) {
             if (!log.isEmpty()) qInfo("cortlandd: %s", qPrintable(log));
+            // The window it was to open in may have gone meanwhile; split from
+            // a pane in none, it would start with no pane.
+            const DaemonSession* beside = splitFrom.isEmpty() ? nullptr : findSessionByPaneId(splitFrom);
+            if (cptr && beside && !beside->exited && !windowForSession(beside)) {
+                cptr->reply({{QStringLiteral("ok"), false},
+                             {QStringLiteral("error"), QStringLiteral("Window disconnected")},
+                             {QStringLiteral("window_closed"), true}});
+                return;
+            }
             if (cptr) handleTask(cptr, QStringLiteral("task_spawn"), spawn, QString(), kLeadPrefix + root, nullptr);
         });
+}
+
+void DaemonServer::queueHoldReview(const QString& root, const queue::Item& item) {
+    QueueRunner& run = m_queues[root];
+    if (run.reviewWaiting.contains(item.id)) return;
+    run.reviewWaiting.insert(item.id);
+    qInfo("queue %s: %s's review waits for a window to show its reviewer", qPrintable(root), qPrintable(item.id));
+    if (m_tasks.contains(item.task))
+        logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QString(), QStringLiteral("review"),
+                  QStringLiteral("%1's review waits: no Cortland window is open to show its reviewer. It starts once one is.")
+                      .arg(item.id));
+    queueChanged(root);
+}
+
+void DaemonServer::queueStartPendingReview(const QString& root, const QString& id) {
+    const auto it = queue::loadItem(queue::queueDir(root), id);
+    if (!it || it->state != queue::State::Review || it->reviewPending.isEmpty() || queue::reviewerStarted(*it)) return;
+    // Read back from its task file after a restart: this cortlandd loads
+    // only tasks with a live session.
+    queueTaskOf(root, it->task);
+    // A gone reviewer's replacement goes by the snapshot its review started
+    // with (queueReviewerGone).
+    if (it->reviewRestarted && !it->reviewHead.isEmpty())
+        return queueSpawnReviewer(root, id, it->reviewHead, it->reviewTree);
+    queueStartReview(root, id);
+}
+
+void DaemonServer::queueRunHeldReviews(int tries) {
+    if (!queueHasWindow()) return;  // the next one to attach comes here
+    bool again = false;
+    const QStringList roots = m_queues.keys();
+    for (const QString& root : roots) {
+        const QSet<QString> ids = m_queues[root].reviewWaiting;
+        for (const QString& id : ids) {
+            const auto it = queue::loadItem(queue::queueDir(root), id);
+            // Its reviewer opens below its worker: a window just opened is
+            // still putting its panes back.
+            const DaemonSession* s = it ? findSessionByPaneId(queueWorkerPane(*it)) : nullptr;
+            if (s && !s->paneless && !windowForSession(s, false) && tries > 0) {
+                again = true;
+                continue;
+            }
+            m_queues[root].reviewWaiting.remove(id);
+            queueStartPendingReview(root, id);
+            queueChanged(root);
+        }
+    }
+    if (again) QTimer::singleShot(500, this, [this, tries] { queueRunHeldReviews(tries - 1); });
+}
+
+void DaemonServer::queueCloseStrayReviewers(const taskboard::Task& task) {
+    // By the first line of the brief it was started with (taskboard::brief).
+    static const QRegularExpression first(QStringLiteral("^You are worker \\S+ \\(reviewer\\) on task ([^\\s,]+),"));
+    QStringList strays;
+    for (const DaemonSession* s : std::as_const(m_sessions)) {
+        if (s->exited) continue;
+        const QString brief = s->meta.value(QStringLiteral("argv")).toArray().last().toString();
+        const QString pane = s->paneId();
+        if (first.match(brief).captured(1) == task.id &&
+            std::none_of(task.workers.cbegin(), task.workers.cend(), [&](const taskboard::Worker& w) { return w.paneId == pane; }))
+            strays << pane;
+    }
+    for (const QString& pane : std::as_const(strays)) queueClosePane(pane);
 }
 
 bool DaemonServer::agentDrivesQueueReviewer(const DaemonSession* caller, const DaemonSession* target) const {
@@ -582,6 +670,7 @@ void DaemonServer::queueStopReview(const QString& root, queue::Item& item, const
                       QStringLiteral("Review stopped before its reviewer started: %1.").arg(why));
         }
     }
+    m_queues[root].reviewWaiting.remove(item.id);
     item.reviewPending.clear();
     item.reviewStarted.clear();
     item.reviewer.clear();

@@ -13039,6 +13039,352 @@ private slots:
         QCOMPARE(r.item(id)->state, queue::State::Review);
     }
 
+    // ---- A review with no window to show its reviewer (docs/queue.md, "With no window open") ----
+
+    // queueCheckConfig with the agent review on.
+    static QByteArray windowReviewConfig(HeadlessChecksRig& rig, const QByteArray& review) {
+        return queueCheckConfig(rig).replace("review = \"off\"", "max_running = 1\nreview = \"" + review + "\"");
+    }
+    // The window closes; its panes' sessions carry on. They're returned (pane
+    // and session) for reopenWindow, which puts them back as a window does.
+    static QHash<QString, QString> closeWindow(ReviewRig& r) {
+        QHash<QString, QString> open;
+        for (auto p = r.q.window->byPane.cbegin(); p != r.q.window->byPane.cend(); ++p) open.insert(p.key(), p.value()->sessionId());
+        r.q.win.detach();
+        r.q.window->byPane.clear();
+        r.q.window->ptys.clear();
+        return open;
+    }
+    static bool reopenWindow(ReviewRig& r, const QHash<QString, QString>& panes) {
+        if (!r.q.win.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000)) return false;
+        for (auto p = panes.cbegin(); p != panes.cend(); ++p) {
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setWindowToken(r.q.win.windowToken());
+            if (!pty->attach(p.value(), 80, 24, 0, 0)) return false;
+            r.q.window->byPane.insert(p.key(), pty.get());
+            r.q.window->ptys.push_back(std::move(pty));
+        }
+        return true;
+    }
+    static QJsonObject queueAct(ReviewRig& r, const char* action, const QString& id, const QJsonObject& more = {}) {
+        QJsonObject req{{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("id"), id},
+                        {QStringLiteral("cwd"), r.q.root}};
+        for (auto m = more.begin(); m != more.end(); ++m) req[m.key()] = m.value();
+        return r.q.rig.ipc(req);
+    }
+    // `id` started with the window open, which then closes; the worker
+    // reports, its checks pass, and its review waits.
+    static void reviewWithNoWindow(ReviewRig& r, const QString& id, QHash<QString, QString>* panes) {
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && r.q.window->ptys.size() == 1, 30000);
+        *panes = closeWindow(r);
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 30000);
+        QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        QTest::qWait(2000);  // past its snapshot
+        reviewWaits(r, id);
+    }
+    // Under review, not the person's, and it says what it waits for.
+    static void reviewWaits(ReviewRig& r, const QString& id) {
+        const queue::Item it = *r.item(id);
+        QVERIFY2(it.verdict.isEmpty(), qPrintable(it.verdictText));
+        QVERIFY(queue::reviewing(it));
+        QVERIFY(!queue::reviewerStarted(it));
+        QCOMPARE(it.reviewRound, 0);
+        const QJsonObject shown = r.show(id);
+        QCOMPARE(shown.value(QStringLiteral("agent_review")).toString(), QStringLiteral("reviewing"));
+        QVERIFY(shown.value(QStringLiteral("waits_for_window")).toBool());
+        const QJsonObject view = queue::panelView({shown}, {}, 0, QStringLiteral("claude"));
+        QVERIFY(view.value(QStringLiteral("needs")).toArray().isEmpty());
+        QCOMPARE(view.value(QStringLiteral("loose")).toArray().first().toObject().value(QStringLiteral("status")).toString(),
+                 QStringLiteral("Checks passed · review waits for a window"));
+        // Said once in the task's log (the file repeats it in its data, at its end).
+        QTRY_COMPARE_WITH_TIMEOUT(r.taskFile(id).section(QStringLiteral("<!-- cortland-task:"), 0, 0)
+                                      .count(QStringLiteral("review waits: no Cortland window is open")), 1, 5000);
+    }
+    // One reviewer ever ran on `id`, on round 1, and its verdict stands.
+    static void reviewedOnce(ReviewRig& r, const QString& id, const QString& verdict) {
+        QTRY_COMPARE_WITH_TIMEOUT(r.show(id).value(QStringLiteral("reviews")).toArray().size(), 1, 30000);
+        QTest::qWait(2000);
+        QCOMPARE(r.reviewerSplits().size(), 1);
+        const QJsonArray reviews = r.show(id).value(QStringLiteral("reviews")).toArray();
+        QCOMPARE(reviews.size(), 1);
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("verdict")).toString(), verdict);
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("round")).toInt(), 1);
+        QCOMPARE(r.item(id)->reviewRound, 1);
+        QVERIFY(!r.show(id).contains(QStringLiteral("waits_for_window")));
+        QCOMPARE(r.q.rig.runs(), 1);
+    }
+
+    // The window closed before the report: the review waits, and starts once
+    // when a window opens. With review: accept the next phase then starts.
+    void queueReviewWaitsForAWindow_data() {
+        QTest::addColumn<QByteArray>("mode");
+        QTest::newRow("suggest") << QByteArray("suggest");
+        QTest::newRow("accept") << QByteArray("accept");
+    }
+    void queueReviewWaitsForAWindow() {
+        QFETCH(QByteArray, mode);
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready(windowReviewConfig(r.q.rig, mode)));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.verdict("accept", "Looks right.");
+        const QString id = QStringLiteral("qwaia"), next = QStringLiteral("qwaib");
+        r.add(id);
+        r.add(next);
+        queue::Item after = *r.item(next);
+        after.after = {id};
+        queue::saveItem(r.q.qdir, after);
+        QHash<QString, QString> panes;
+        reviewWithNoWindow(r, id, &panes);
+        if (QTest::currentTestFailed()) return;
+        QVERIFY(r.item(next)->task.isEmpty());
+
+        r.events.clear();
+        QVERIFY(reopenWindow(r, panes));
+        QTRY_COMPARE_WITH_TIMEOUT(r.reviewerSplits().size(), 1, 15000);
+        // Below its worker, whose pane the window put back.
+        QCOMPARE(r.reviewerSplits().first().value(QStringLiteral("pane_id")).toString(), panes.keys().first());
+        reviewedOnce(r, id, QStringLiteral("accept"));
+        if (QTest::currentTestFailed()) return;
+        if (mode == "accept") {
+            QCOMPARE(r.item(id)->state, queue::State::Done);
+            QCOMPARE(r.item(id)->acceptedBy, QStringLiteral("agent"));
+            QTRY_VERIFY_WITH_TIMEOUT(!r.item(next)->task.isEmpty(), 15000);
+            QVERIFY(!r.needsYou(id, QStringLiteral("review")));
+        } else {
+            QCOMPARE(r.item(id)->state, queue::State::Review);
+            QCOMPARE(r.item(id)->verdict, QStringLiteral("accept"));
+            QVERIFY(r.item(next)->task.isEmpty());
+        }
+    }
+
+    // It still waits after cortlandd stops (its task and worker gone with it)
+    // or is upgraded, and starts once then too.
+    void queueReviewWaitsForAWindowAcrossARestart_data() {
+        QTest::addColumn<bool>("upgrade");
+        QTest::newRow("restart") << false;
+        QTest::newRow("upgrade") << true;
+    }
+    void queueReviewWaitsForAWindowAcrossARestart() {
+        QFETCH(bool, upgrade);
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready(windowReviewConfig(r.q.rig, "suggest")));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.verdict("accept", "Looks right.");
+        const QString id = QStringLiteral("qwair");
+        r.add(id);
+        QHash<QString, QString> panes;
+        reviewWithNoWindow(r, id, &panes);
+        if (QTest::currentTestFailed()) return;
+
+        if (upgrade) {
+            auto fresh = std::make_unique<TestDaemon>(r.q.rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                      cortlandd::kMaxRetainedExitedSessions, r.q.rig.ctrl,
+                                                      r.q.rig.dir.filePath(QStringLiteral("config.toml")));
+            fresh->setBuildIdForTest(QStringLiteral("new-build"));
+            bool ok = false;
+            QMetaObject::invokeMethod(fresh->server, [&] { ok = fresh->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+            r.q.rig.daemon = std::move(fresh);
+            QVERIFY(ok);
+        } else {
+            DaemonPty::killAllSessions(r.q.rig.sock);
+            panes.clear();
+            r.q.rig.daemon.reset();
+            QVERIFY(r.q.rig.listen());
+        }
+        QVERIFY(r.q.status().contains(QStringLiteral("running")));  // the first queue action
+        QTRY_VERIFY_WITH_TIMEOUT(r.show(id).value(QStringLiteral("waits_for_window")).toBool(), 10000);
+        QVERIFY2(r.item(id)->verdict.isEmpty() && queue::reviewing(*r.item(id)), qPrintable(r.item(id)->verdictText));
+
+        QVERIFY(reopenWindow(r, panes));
+        reviewedOnce(r, id, QStringLiteral("accept"));
+        if (QTest::currentTestFailed()) return;
+        QCOMPARE(r.item(id)->verdict, QStringLiteral("accept"));
+    }
+
+    // The window closes as the reviewer's pane opens: the review waits, as
+    // with no window, not a failed one. A pane that opened all the same, but
+    // too late to be this review's, closes when the review starts again.
+    void queueReviewerWindowClosesAsItStarts_data() {
+        QTest::addColumn<bool>("opened");
+        QTest::newRow("its pane never opened") << false;
+        QTest::newRow("its pane opened unheard") << true;
+    }
+    void queueReviewerWindowClosesAsItStarts() {
+        QFETCH(bool, opened);
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready(windowReviewConfig(r.q.rig, "suggest")));
+        r.q.window->commandPanes = true;
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.verdict("accept", "Looks right.");
+        r.q.window->splitDelay = [opened](const QJsonObject& req) {
+            const bool reviewer = QJsonDocument(req.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh");
+            return !reviewer ? 0 : opened ? 1500 : 600000;
+        };
+        const QString id = QStringLiteral("qwaic");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.reviewerSplits().size(), 1, 40000);
+        const QHash<QString, QString> panes = closeWindow(r);
+        QTRY_VERIFY_WITH_TIMEOUT(r.show(id).value(QStringLiteral("waits_for_window")).toBool(), 5000);
+        reviewWaits(r, id);
+        if (QTest::currentTestFailed()) return;
+        QString stray;
+        auto livePanes = [&] {
+            QStringList out;
+            for (const QJsonValue& v : r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
+                                           .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray())
+                if (!v.toObject().value(QStringLiteral("exited")).toBool()) out << v.toObject().value(QStringLiteral("pane_id")).toString();
+            return out;
+        };
+        if (opened) {
+            QTRY_COMPARE_WITH_TIMEOUT(r.q.window->byPane.size(), 1, 10000);
+            stray = r.q.window->byPane.keys().first();
+            // Its verdict isn't the review's.
+            QTRY_VERIFY_WITH_TIMEOUT(!r.q.rig.read(QStringLiteral("verdict.out")).isEmpty(), 10000);
+            QVERIFY(r.item(id)->verdict.isEmpty());
+            QVERIFY(livePanes().contains(stray));
+        }
+        r.q.window->splitDelay = {};
+        r.q.window->forwarded.clear();
+        QVERIFY(reopenWindow(r, panes));
+        reviewedOnce(r, id, QStringLiteral("accept"));
+        if (QTest::currentTestFailed()) return;
+        QVERIFY(!r.taskFile(id).contains(QStringLiteral("couldn't start")));
+        if (opened) {
+            // The window, which has that pane, was asked to close it; the reviewer's own wasn't until its verdict.
+            QStringList closed;
+            for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
+                closed << c.value(QStringLiteral("pane_id")).toString();
+            QCOMPARE(closed.value(0), stray);
+            QCOMPARE(closed.count(stray), 1);
+        }
+    }
+
+    // The same with another window open: the review starts there, at once.
+    void queueReviewerWindowClosesWithAnotherOpen() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready(windowReviewConfig(r.q.rig, "suggest")));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.verdict("accept", "Looks right.");
+        r.q.window->splitDelay = [](const QJsonObject& req) {
+            return QJsonDocument(req.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh") ? 600000 : 0;
+        };
+        const QString id = QStringLiteral("qwaio");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && r.q.window->ptys.size() == 1, 30000);
+        DaemonControlClient other;
+        other.setMultiAttach(true);
+        QVERIFY(other.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        QueueWindow second(other, r.q.rig.repo);
+        second.runCommands = true;
+        second.env = r.q.window->env;
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.reviewerSplits().size(), 1, 40000);
+        closeWindow(r);
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->verdict, QStringLiteral("accept"), 15000);
+        QCOMPARE(second.requests(QStringLiteral("pane_split")).size(), 1);
+        QCOMPARE(r.item(id)->reviewRound, 1);
+        QVERIFY(!r.taskFile(id).contains(QStringLiteral("review waits")));
+        other.detach();
+    }
+
+    // Any other reason the reviewer can't start is still the person's.
+    void queueReviewerThatCantStartIsYours() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready(windowReviewConfig(r.q.rig, "suggest")));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        r.q.window->refuseSplit = [](const QJsonObject& req) {
+            return QJsonDocument(req.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh")
+                       ? QStringLiteral("Tab limit (20) reached; close a tab first") : QString();
+        };
+        const QString id = QStringLiteral("qwaie");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->verdict, QStringLiteral("needs_you"), 40000);
+        QCOMPARE(r.item(id)->verdictText, QStringLiteral("The reviewer couldn't start: Tab limit (20) reached; close a tab first"));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("review")), 5000);
+    }
+
+    // Decided, sent back, dropped or retried while it waits: a window that
+    // opens later starts no reviewer. Nor for an item whose review was
+    // skipped before reviews waited.
+    void queueWaitingReviewLeftStartsNoReviewer_data() {
+        QTest::addColumn<QString>("how");
+        for (const char* how : {"decide", "send back", "drop", "retry", "old verdict"}) QTest::newRow(how) << QString::fromLatin1(how);
+    }
+    void queueWaitingReviewLeftStartsNoReviewer() {
+        QFETCH(QString, how);
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready(windowReviewConfig(r.q.rig, "suggest")));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        const QString id = QStringLiteral("qwail");
+        r.add(id);
+        QHash<QString, QString> panes;
+        reviewWithNoWindow(r, id, &panes);
+        if (QTest::currentTestFailed()) return;
+        auto ok = [&](const QJsonObject& res) {
+            QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        };
+        if (how == QLatin1String("decide") || how == QLatin1String("send back")) {
+            // As under any agent review: refused until you decide without it.
+            const QJsonObject early = queueAct(r, "queue_accept", id);
+            QVERIFY2(early.value(QStringLiteral("error")).toString().contains(QStringLiteral("waits for a Cortland window")),
+                     qPrintable(early.value(QStringLiteral("error")).toString()));
+            ok(queueAct(r, "queue_decide", id));
+            QVERIFY(!queue::reviewing(*r.item(id)));
+            QVERIFY(!r.show(id).contains(QStringLiteral("waits_for_window")));
+            if (how == QLatin1String("send back"))
+                ok(queueAct(r, "queue_send_back", id, {{QStringLiteral("text"), QStringLiteral("Again.")}}));
+        } else if (how == QLatin1String("drop")) {
+            ok(queueAct(r, "queue_drop", id));
+        } else if (how == QLatin1String("retry")) {
+            // Stopped first, so its next run doesn't start here.
+            ok(r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), r.q.root}}));
+            ok(queueAct(r, "queue_retry", id));
+        } else {
+            queue::Item it = *r.item(id);
+            it.reviewPending.clear();
+            it.reviewStarted = QStringLiteral("2026-12-24T10:00:00.000Z");
+            it.reviewRound = 1;
+            it.verdict = QStringLiteral("needs_you");
+            it.verdictText = QStringLiteral("The reviewer couldn't start: No window attached");
+            queue::saveItem(r.q.qdir, it);
+        }
+        if (QTest::currentTestFailed()) return;
+        const queue::Item left = *r.item(id);
+        if (how == QLatin1String("drop") || how == QLatin1String("retry")) panes.clear();  // its worker's went too
+        QVERIFY(reopenWindow(r, panes));
+        QTest::qWait(4000);
+        QVERIFY(r.reviewerSplits().isEmpty());
+        QCOMPARE(r.item(id)->state, left.state);
+        QCOMPARE(r.item(id)->verdictText, left.verdictText);
+        QVERIFY(!queue::reviewing(*r.item(id)));
+        if (how == QLatin1String("decide")) ok(queueAct(r, "queue_accept", id));
+    }
+
     // ---- Why checks failed, Recheck, Update and recheck (docs/queue.md) ----
 
     // q2c98 replayed on a disposable repository: a UI test that already

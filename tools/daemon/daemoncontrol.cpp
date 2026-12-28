@@ -674,7 +674,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
             }
 
             // 2. Fail any in-flight forwards owned by displaced windows.
-            failPendingForwards(QStringLiteral("Window displaced by takeover"), false);
+            failPendingForwards(QStringLiteral("Window displaced by takeover"), false, true);
 
             // 3. Detach and close PTY connections bound to displaced windows (or
             //    legacy PTY connections with no windowToken). Sessions stay live.
@@ -779,8 +779,8 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         applyHandoffState(initState, true);
     }
     reloadOpenTasksFromSessions();
-    // Queue work that waits on a window (a gone worker's resume, a gone
-    // reviewer's replacement) goes on once this one's settled in.
+    // Queue work that waits on a window (a gone worker's resume, a review, a
+    // gone reviewer's replacement) goes on once this one's settled in.
     QTimer::singleShot(1000, this, [this] { queueWindowAttached(); });
 
     QJsonObject ack{
@@ -1113,10 +1113,11 @@ void DaemonServer::forwardToWindow(IpcConnection* conn, const QJsonObject& reque
     target->sendJson(FrameType::ForwardRequest, msg);
 }
 
-void DaemonServer::failPendingForwards(const QString& error, bool noWindow) {
+void DaemonServer::failPendingForwards(const QString& error, bool noWindow, bool windowClosed) {
     const auto pending = m_pendingForwards;
     m_pendingForwards.clear();
-    const QJsonObject err = ipcFail(error, noWindow);
+    QJsonObject err = ipcFail(error, noWindow);
+    if (windowClosed) err[QStringLiteral("window_closed")] = true;
     for (auto it = pending.cbegin(); it != pending.cend(); ++it) {
         if (it.value().onResponse) it.value().onResponse(err);
         else if (it.value().connection && !it.value().connection->closed()) it.value().connection->reply(err);
@@ -1135,7 +1136,8 @@ void DaemonServer::failPendingForwardsForWindow(const QString& windowToken, cons
         }
     }
     if (toFail.isEmpty()) return;
-    const QJsonObject err = ipcFail(error, noWindow);
+    QJsonObject err = ipcFail(error, noWindow);
+    err[QStringLiteral("window_closed")] = true;
     for (const PendingForward& pf : toFail) {
         if (pf.onResponse) pf.onResponse(err);
         else if (pf.connection && !pf.connection->closed()) pf.connection->reply(err);
