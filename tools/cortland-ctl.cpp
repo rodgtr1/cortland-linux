@@ -601,6 +601,21 @@ QJsonObject queueRequest(QStringList args) {
         r["path"] = QFileInfo(args[2]).absoluteFilePath();
         return r;
     }
+    // --for <key>: the item's lead's, on a verdict it was sent, as that
+    // message gives it; without it accept and send-back are the person's.
+    auto verdictKey = [&](const char* what) {
+        if (args.value(2) != "--for") return;
+        if (args.size() < 5) throw CliError{QStringLiteral("queue %1 --for takes the verdict's key, then %2").arg(sub, QLatin1String(what))};
+        r["for"] = args[3];
+        args.remove(2, 2);
+    };
+    if (sub == "accept" && args.value(2) == "--for") {
+        r["action"] = "queue_accept";
+        needId("an item id");
+        verdictKey("why it's done");
+        r["text"] = textArg(args.mid(2));
+        return r;
+    }
     if (sub == "ready" || sub == "accept" || sub == "decide" || sub == "resume" || sub == "unready") {
         r["action"] = "queue_" + sub;
         needId(sub == "ready" ? "an item or stack id" : "an item id");
@@ -610,6 +625,7 @@ QJsonObject queueRequest(QStringList args) {
     if (sub == "send-back") {
         r["action"] = "queue_send_back";
         needId("an item id and your feedback");
+        verdictKey("your feedback");
         if (args.size() < 3) throw CliError{"queue send-back requires your feedback (or - to read it from stdin)"};
         r["text"] = textArg(args.mid(2));
         return r;
@@ -1028,6 +1044,9 @@ QJsonObject makeRequest(const QStringList& args) {
                           question, or hand it to the person (scope changes, product choices);
                           --reply: the reply you propose, which they edit and send themselves;
                           --for: the question it's for, as the question's message gives it
+  queue send-back <id> --for <key> <feedback | ->   queue accept <id> --for <key> <why | ->
+                          from the item's lead only: decide a verdict it was sent (or queue escalate it,
+                          --reply the feedback you propose); accept only if the person let an agent accept
   queue draft <id> <answer | -> --why <text>   queue draft <id> --yours <why>
                           from the pane Cortland asked to draft (Ask an agent): your draft goes to the
                           person's answer box, not the worker; --yours: it's theirs to decide, and why

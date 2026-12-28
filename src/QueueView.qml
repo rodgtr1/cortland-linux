@@ -125,7 +125,7 @@ Rectangle {
     property bool reviewing: false
     // Not while the agent reviews it: that isn't yours yet, so the drawer.
     readonly property bool reviewOpen: reviewing && selected.length > 0 && sel !== null && sel.state === "review"
-                                       && !agentReviewing(sel)
+                                       && !agentReviewing(sel) && !sel.lead_asked
     readonly property bool drawerOpen: selected.length > 0 && sel !== null && !reviewOpen
 
     // --- Past runs (docs/queue.md, "Past runs") ------------------------------------------------------
@@ -203,6 +203,7 @@ Rectangle {
             parts.push(p.review_model ? qsTr("review (%1): %2").arg(p.review_model).arg(p.verdict_label)
                                       : qsTr("review: %1").arg(p.verdict_label))
         if (p.accepted_by === "agent") parts.push(qsTr("accepted by agent"))
+        else if (p.accepted_by === "lead") parts.push(qsTr("accepted by the lead"))
         else if (p.accepted_by === "you") parts.push(qsTr("accepted by you"))
         return parts.join(" · ")
     }
@@ -673,6 +674,7 @@ Rectangle {
             parts.push(p.review_model ? qsTr("review (%1): %2").arg(p.review_model).arg(p.verdict_label)
                                       : qsTr("review: %1").arg(p.verdict_label))
         parts.push(p.accepted_by === "agent" ? qsTr("accepted by agent")
+                   : p.accepted_by === "lead" ? qsTr("accepted by the lead")
                    : p.accepted_by === "you" ? qsTr("accepted by you") : qsTr("accepted"))
         if (p.evidence) parts.push(p.evidence === 1 ? qsTr("1 evidence file") : qsTr("%1 evidence files").arg(p.evidence))
         return parts.join(" · ")
@@ -754,7 +756,7 @@ Rectangle {
         const list = fixes || []
         const open = list.filter(f => f.state !== "done" && f.state !== "dropped")
         // As the Needs you cards: not while its agent review or its lead has it.
-        const yours = open.filter(f => f.role === "stale" || (f.role === "review" && !agentReviewing(f))
+        const yours = open.filter(f => f.role === "stale" || (f.role === "review" && !agentReviewing(f) && !f.lead_asked)
                                        || (f.role === "blocked" && !f.lead_asked))
         const n = open.length, y = yours.length
         const text = n === 0 ? (list.length === 1 ? qsTr("1 fix done") : qsTr("%1 fixes done").arg(list.length))
@@ -1096,16 +1098,39 @@ Rectangle {
     function verdictText(item, detail) {
         if (!item || !item.verdict) return ""
         const reviews = (detail && detail.id === item.id && detail.reviews) || []
-        const last = reviews.length ? reviews[reviews.length - 1] : null
+        // (What its lead did with it comes after it.)
+        const given = reviews.filter(r => r.verdict)
+        const last = given.length ? given[given.length - 1] : null
         if (last && last.verdict === item.verdict && (!item.review_round || last.round === item.review_round))
             return String(last.text || "")
         return String(item.verdict_text || "")
+    }
+    // The detail is this item's, and of the review it's in: the list can say
+    // there's a new round before the detail follows.
+    function detailIsCurrent(item, detail) {
+        return !!item && !!detail && detail.id === item.id
+            && (detail.review_round === undefined || detail.review_round === (item.review_round || 0))
+    }
+    // Its lead's escalation of that verdict (queue_show's lead_advice), while
+    // it's yours: {text, reply?, at}; null without one.
+    function leadAdvice(item, detail) {
+        return (item && item.state === "review" && !item.lead_asked && detailIsCurrent(item, detail) && detail.lead_advice) || null
+    }
+    // What the lead said of the verdict, whole, or why it's yours and not the lead's.
+    function leadNote(item, detail) {
+        if (!item || item.state !== "review" || item.lead_asked) return ""
+        const a = leadAdvice(item, detail)
+        return String((a && a.text) || item.lead_note || "").trim()
     }
     // What a review history entry's runner did, in words.
     function reviewActionText(entry) {
         const a = (entry && entry.action) || ""
         if (a === "sent_back") return qsTr("sent back by itself")
         if (a === "accepted") return qsTr("accepted by itself")
+        if (a === "for_lead") return qsTr("went to the lead")
+        if (a === "lead_sent_back") return qsTr("sent back by the lead")
+        if (a === "lead_accepted") return qsTr("accepted by the lead")
+        if (a === "lead_escalated") return qsTr("left for you by the lead")
         if (a === "stopped") return qsTr("stopped by you")
         if (a === "fix_accepted") return qsTr("accepted by you")
         return qsTr("left for you")
@@ -2163,6 +2188,18 @@ Rectangle {
                                     compact: true
                                     verdict: card.n.verdict || ""
                                     signoff: card.n.signoff || ""
+                                }
+                                // What its lead said of that verdict, or why the
+                                // lead didn't decide it.
+                                QueueVerdict {
+                                    objectName: "queueNeedsLeadNote:" + card.n.id
+                                    width: parent.width
+                                    qv: view
+                                    compact: true
+                                    headline: card.n.role === "review" && card.n.lead_note ? qsTr("From its lead") : ""
+                                    tone: view.cBlocked
+                                    glyph: "→"
+                                    signoff: card.n.lead_note || ""
                                 }
                                 // A sign-off without a verdict this view knows.
                                 Text {

@@ -649,7 +649,7 @@ void DaemonServer::mailBoxEmptied(const QString& paneId, bool questionsOnly) {
             bool changed = false;
             for (queue::Item& it : queue::loadItems(qdir)) {
                 if (it.unsentPane != paneId || queue::unsentStage(it.unsentNote) != QLatin1String("unconfirmed")) continue;
-                if (questionsOnly && it.unsent != QLatin1String("question")) continue;
+                if (questionsOnly && it.unsent != QLatin1String("question") && it.unsent != QLatin1String("verdict")) continue;
                 queue::clearUnsent(it);
                 queue::saveItem(qdir, it);
                 changed = true;
@@ -695,11 +695,11 @@ DaemonServer::MailTag DaemonServer::workerMailTag(const QString& paneId, const Q
 }
 
 bool DaemonServer::mailStillWanted(const QString& paneId, const MailTag& tag) const {
-    if (tag.kind != QLatin1String("question") || tag.root.isEmpty()) return true;
-    // A question the lead no longer has (answered, yours, asked again, or
-    // the lead moved): typing it now would only ask a stale question.
+    if (!tag.toLead() || tag.root.isEmpty()) return true;
+    // A question or verdict the lead no longer has (answered, yours, asked
+    // again, or the lead moved): typing it now would only ask a stale question.
     const std::optional<queue::Item> it = queue::loadItem(queue::queueDir(tag.root), tag.item);
-    return it && it->state == queue::State::Blocked && it->leadAsked == tag.stamp && queue::leadOf(*it) == paneId;
+    return it && queue::leadHas(*it) && it->leadAsked == tag.stamp && queue::leadOf(*it) == paneId;
 }
 
 void DaemonServer::flushOutbox(const QString& paneId) {
@@ -783,7 +783,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
         // otherwise wait there until lead_timeout.
         const auto questionWaits = [&] {
             return std::any_of(box->cbegin(), box->cend(), [&](const OutMail& w) {
-                return w.tag.kind == QLatin1String("question") && mailStillWanted(paneId, w.tag);
+                return w.tag.toLead() && mailStillWanted(paneId, w.tag);
             });
         };
         const bool own = s->inputBox.onlyMail() && s->totalOutputBytes > s->leftover.outputAt &&
@@ -816,7 +816,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             if (hold.human && !m.heldReported && nowMs - m.heldSinceMs >= m_mailHumanMs && !m.tag.root.isEmpty()) {
                 m.heldReported = true;
                 if (m.inBox) return leftInBox(hold.why);
-                if (m.tag.kind == QLatin1String("question")) {
+                if (m.tag.toLead()) {
                     finish(MailOutcome::Held, hold.why);
                     return;
                 }
@@ -825,7 +825,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             // No agent there: it goes when the detector sees one
             // (onSessionAgentStateChanged). Anything else: look again soon.
             if (gate.agent) scheduleFlush(paneId, kMailWaitMs);
-            else if (m.tag.kind == QLatin1String("question")) scheduleFlush(paneId, kMailWaitMs);
+            else if (m.tag.toLead()) scheduleFlush(paneId, kMailWaitMs);
             return;
         }
         if (own) {
@@ -845,7 +845,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
         const QByteArray bytes = agentmail::pasteBytes(m.envelope, agentmail::bracketedPasteOn(s->replay.snapshot()));
         s->pty->write(bytes);
         s->inputBox.mailTyped();  // its text is in the box until the agent takes it
-        s->leftover = {m.tag.kind == QLatin1String("question"), false, s->totalOutputBytes};
+        s->leftover = {m.tag.toLead(), false, s->totalOutputBytes};
         m.stage = OutMail::Pasted;
         m.sessionId = s->id;
         m.stageMs = nowMs;
@@ -864,7 +864,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             return;
         }
         const bool changed = s->agent && s->agent->changedAt().toMSecsSinceEpoch() > m.stageMs;
-        const bool question = m.tag.kind == QLatin1String("question");
+        const bool question = m.tag.toLead();
         // (Once a lead's turn has begun, their keys wait for its end too.)
         if (s->lastUserInputMs >= m.stageMs && !(question && changed && s->runsAgent()))
             return leftInBox(QStringLiteral("someone typed in the pane while Cortland typed the message, so it didn't press Enter"));
@@ -928,11 +928,12 @@ void DaemonServer::mailOutcome(const QString& paneId, const MailTag& tag, MailOu
     const QString qdir = queue::queueDir(tag.root);
     std::optional<queue::Item> it = queue::loadItem(qdir, tag.item);
     if (!it) return;
-    const bool question = tag.kind == QLatin1String("question");
-    const bool asked = question && it->state == queue::State::Blocked && it->leadAsked == tag.stamp &&
+    const bool question = tag.toLead();
+    const bool asked = question && queue::leadHas(*it) && it->leadAsked == tag.stamp &&
                        queue::leadOf(*it) == paneId;
     const QString pane = QStringLiteral("pane %1").arg(shortIdOf(paneId));
-    const QString what = question                                   ? QStringLiteral("question to the lead")
+    const QString what = tag.kind == QLatin1String("verdict")       ? QStringLiteral("verdict to the lead")
+                         : question                                 ? QStringLiteral("question to the lead")
                          : tag.kind == QLatin1String("answer")      ? QStringLiteral("lead's answer to the worker")
                          : tag.kind == QLatin1String("feedback")    ? QStringLiteral("feedback to the worker")
                          : tag.kind == QLatin1String("proposal")    ? QStringLiteral("message to the planning agent")

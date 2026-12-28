@@ -878,7 +878,7 @@ void restartRun(Item& it, const QDateTime& now) {
 static bool unsentMoot(const Item& it, Event e) {
     if (unsentStage(it.unsentNote) != QLatin1String("unconfirmed") || it.unsentNote.contains(kUnsentHeldBehind))
         return false;
-    if (it.unsent == QLatin1String("question")) return true;
+    if (it.unsent == QLatin1String("question") || it.unsent == QLatin1String("verdict")) return true;
     switch (e) {
     case Event::Start:
     case Event::Report:
@@ -1040,6 +1040,12 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
     // everything again.
     case Event::Unready: it.reason.clear(); break;
     default: break;
+    }
+    // The lead's turn on it is over once it's neither blocked nor in review.
+    if (it.state != State::Blocked && it.state != State::Review) {
+        it.leadAsked.clear();
+        it.leadNote.clear();
+        it.leadDelivered.clear();
     }
     if (unsentMoot(it, e)) clearUnsent(it);
     return true;
@@ -2505,7 +2511,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("published_at", it.publishedAt);
     put("lead", leadOf(it));
     if (!leadOf(it).isEmpty()) put("lead_conversation", it.leadConversation);
-    if (it.state == State::Blocked) {
+    if (it.state == State::Blocked || (it.state == State::Review && !it.verdict.isEmpty())) {
         put("lead_asked", it.leadAsked);
         put("lead_note", it.leadNote);
         if (!it.leadAsked.isEmpty()) put("lead_delivered", it.leadDelivered);
@@ -2610,6 +2616,24 @@ ReviewDecision decideReview(Verdict v, ReviewMode mode, int round, int maxRounds
                 maxRounds == 1 ? QStringLiteral("sent back once already; the next round is yours")
                                : QStringLiteral("sent back %1 times already; the next round is yours").arg(maxRounds)};
     }
+    return {};
+}
+
+bool verdictForLead(Verdict v, ReviewMode mode, int round, int maxRounds, int leadSendBacks) {
+    return v == Verdict::SendBack && (mode == ReviewMode::SendBack || mode == ReviewMode::Accept) && round > maxRounds &&
+           leadSendBacks < maxRounds;
+}
+
+int leadSendBacks(const QJsonArray& reviews) {
+    return int(std::count_if(reviews.begin(), reviews.end(), [](const QJsonValue& v) {
+        return v.toObject().value(QStringLiteral("action")).toString() == QLatin1String("lead_sent_back");
+    }));
+}
+
+QString lastLeadNote(const QJsonArray& reviews) {
+    for (auto v = reviews.end(); v != reviews.begin();)
+        if (const QJsonObject o = (--v)->toObject(); o.value(QStringLiteral("action")).toString() == QLatin1String("lead_sent_back"))
+            return o.value(QStringLiteral("text")).toString().trimmed();
     return {};
 }
 
@@ -3322,6 +3346,7 @@ QString stackPrBody(const Stack& stack, const StackReady& r, const QList<Item>& 
             parts << (it->reviewModel.isEmpty() ? QStringLiteral("review: %1").arg(v)
                                                 : QStringLiteral("review (%1): %2").arg(it->reviewModel, v));
         if (it->acceptedBy == QLatin1String("agent")) parts << QStringLiteral("accepted by agent");
+        else if (it->acceptedBy == QLatin1String("lead")) parts << QStringLiteral("accepted by the lead");
         else if (it->acceptedBy == QLatin1String("you")) parts << QStringLiteral("accepted by you");
         if (!it->reviewedCommit.isEmpty())
             parts << QStringLiteral("commits since %1 are from a fix, not reviewed").arg(it->reviewedCommit.left(7));
@@ -4276,6 +4301,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             // The agent review, once checks passed: running, or its verdict.
             // Not yours yet: no decision until its verdict lands.
             if (str(o, "agent_review") == QLatin1String("reviewing")) return QStringLiteral("Agent reviewing\u2026");
+            // Its send back is the lead's to decide first (leadHas).
+            if (!str(o, "lead_asked").isEmpty()) return QStringLiteral("With its lead");
             // Paused at its time limit: Resume carries it on.
             if (const QString limit = str(o, "timed_out"); !limit.isEmpty())
                 return QStringLiteral("Timed out after %1").arg(limit);
@@ -4368,8 +4395,10 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         QJsonObject s = byId.value(id);
         const QString r = role(s);
         s[QStringLiteral("role")] = r;
-        // Under agent review it's at work, not waiting on you.
-        s[QStringLiteral("dot")] = agentReviewing(s) ? QStringLiteral("filled") : dotOf(r);
+        // Under agent review, or its verdict with the lead, it's at work, not waiting on you.
+        s[QStringLiteral("dot")] = agentReviewing(s) || (r == QLatin1String("review") && !str(s, "lead_asked").isEmpty())
+                                       ? QStringLiteral("filled")
+                                       : dotOf(r);
         s[QStringLiteral("status")] = statusOf(s);
         s[QStringLiteral("where")] = str(s, "stack").isEmpty() ? QStringLiteral("Loose item") : stackTitle(str(s, "stack"));
         if (const QString pr = itemPrLabel(id); !pr.isEmpty()) s[QStringLiteral("pr_label")] = pr;
@@ -4437,8 +4466,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         // Under agent review: not yours until its verdict lands, so no card
         // of its own (its track says "Agent reviewing…").
         const bool reviewing = waitsOnYou && agentReviewing(o);
-        // A question the lead has: not yours (yet), so no card of its own.
-        const bool withLead = waitsOnYou && !reviewing && r == QLatin1String("blocked") &&
+        // A question or a verdict the lead has: not yours (yet), so no card of its own.
+        const bool withLead = waitsOnYou && !reviewing &&
+                              (r == QLatin1String("blocked") || r == QLatin1String("review")) &&
                               !str(o, "lead_asked").isEmpty();
         if (reviewing) counts[QStringLiteral("reviewing")] = counts.value(QStringLiteral("reviewing")).toInt() + 1;
         if (withLead) counts[QStringLiteral("with_lead")] = counts.value(QStringLiteral("with_lead")).toInt() + 1;
@@ -4483,6 +4513,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                           : QStringLiteral("reviewed by agent (%1): %2").arg(model, verdict));
                 card[QStringLiteral("signoff")] = str(o, "verdict_text");
                 card[QStringLiteral("verdict")] = str(o, "verdict");
+                // What its lead said of it, or why the lead didn't decide it.
+                if (!str(o, "lead_note").isEmpty()) card[QStringLiteral("lead_note")] = str(o, "lead_note");
             }
             // On its own line: a held accept's text has it too, but the card
             // shows only that text's start.
@@ -5289,7 +5321,11 @@ QString leadOf(const Item& it) {
 }
 
 LeadRoute routeQuestion(const Item& it, const LeadPane& lead) {
-    if (blockedKind(it) != QLatin1String("question") || leadOf(it).isEmpty()) return {};
+    return blockedKind(it) == QLatin1String("question") ? routeToLead(it, lead) : LeadRoute{};
+}
+
+LeadRoute routeToLead(const Item& it, const LeadPane& lead) {
+    if (leadOf(it).isEmpty()) return {};
     if (!lead.live) {
         // Its conversation in one other pane: the lead moved there.
         if (!it.leadConversation.isEmpty() && lead.sameConversation.size() == 1)
@@ -5301,6 +5337,12 @@ LeadRoute routeQuestion(const Item& it, const LeadPane& lead) {
     }
     if (!lead.agent) return {false, QStringLiteral("Not asked the lead: no agent runs in its pane"), {}};
     return {true, {}, {}};
+}
+
+bool leadHas(const Item& it) {
+    return !it.leadAsked.isEmpty() &&
+           (it.state == State::Blocked ||
+            (it.state == State::Review && it.verdict == verdictName(Verdict::SendBack)));
 }
 
 QString launchConversation(const QStringList& argv) {
@@ -5466,7 +5508,7 @@ QString leadMovedText(const QString& from, const QString& to, const QString& why
 }
 
 QString leadTimeoutReason(const Item& it, const QDateTime& now, const QString& timeout) {
-    if (it.state != State::Blocked || it.leadAsked.isEmpty()) return {};
+    if (!leadHas(it)) return {};
     const auto parsed = durationSeconds(timeout);
     const qint64 limit = parsed && *parsed > 0 ? *parsed : 600;
     const QDateTime asked = QDateTime::fromString(it.leadAsked, Qt::ISODate);
@@ -5569,6 +5611,58 @@ QString answersText(const QJsonArray& answers) {
     return out;
 }
 }  // namespace
+
+QString leadVerdict(const Item& it, const QJsonArray& reviews, const QString& report, bool mayAccept, const QString& key) {
+    auto text = [](const QJsonObject& o, const char* k) { return o.value(QLatin1String(k)).toString().trimmed(); };
+    // The verdict it's about: the last entry that is one.
+    qsizetype at = reviews.size() - 1;
+    while (at >= 0 && text(reviews.at(at).toObject(), "verdict").isEmpty()) --at;
+    const QString verdict = at < 0 ? it.verdictText : text(reviews.at(at).toObject(), "text");
+    QString out = QStringLiteral("%1's reviewer would send it back (queue item %1, \"%2\"; you added it, so you're its "
+                                 "lead). This is review %3, and Cortland sends back no more by itself, so you decide. "
+                                 "Read the diff, then reply once:\n\n")
+                      .arg(it.id, it.title, QString::number(qMax(1, it.reviewRound)));
+    out += QStringLiteral("cortland-ctl queue send-back %1 --for %2 \"<what the worker changes>\"\n").arg(it.id, key);
+    out += QStringLiteral("cortland-ctl queue accept %1 --for %2 \"<why it's done>\"%3\n")
+               .arg(it.id, key, mayAccept ? QString() : QStringLiteral("   (refused here: accepting it is the person's)"));
+    out += QStringLiteral("cortland-ctl queue escalate %1 --for %2 \"<why it's the person's>\" --reply \"<feedback you propose>\"\n")
+               .arg(it.id, key);
+    out += QStringLiteral("\nWorktree: %1\nBranch: %2").arg(it.worktree.isEmpty() ? QStringLiteral("(none)") : it.worktree,
+                                                             it.branch.isEmpty() ? QStringLiteral("(none)") : it.branch);
+    if (!it.base.isEmpty()) out += QStringLiteral(" (from %1)").arg(it.base);
+    out += QStringLiteral("\n\n## The reviewer's verdict: %1\n\n%2\n").arg(verdictLabel(it.verdict), verdict);
+    if (at > 0) {
+        // Enough of each to follow the rounds; queue show has them whole.
+        const int each = int(qBound(qsizetype(200), qsizetype(12000 / at), qsizetype(2000)));
+        out += QStringLiteral("\n## The rounds before it\n\n");
+        for (qsizetype i = 0; i < at; ++i) {
+            const QJsonObject o = reviews.at(i).toObject();
+            const QString action = text(o, "action");
+            const QString done = action == QLatin1String("sent_back")        ? QStringLiteral("sent back by itself")
+                                 : action == QLatin1String("accepted")       ? QStringLiteral("accepted by itself")
+                                 : action == QLatin1String("for_lead")       ? QStringLiteral("went to the lead")
+                                 : action == QLatin1String("lead_sent_back") ? QStringLiteral("the lead sent it back")
+                                 : action == QLatin1String("lead_accepted")  ? QStringLiteral("the lead accepted it")
+                                 : action == QLatin1String("lead_escalated") ? QStringLiteral("the lead escalated it")
+                                 : action == QLatin1String("stopped")        ? QStringLiteral("stopped by the person")
+                                                                             : QStringLiteral("left for the person");
+            const QString label = text(o, "verdict").isEmpty() ? QString() : text(o, "label") + QStringLiteral(", ");
+            out += QStringLiteral("- Review %1: %2%3. %4\n")
+                       .arg(QString::number(qMax(1, o.value(QStringLiteral("round")).toInt())), label, done,
+                            draftCut(text(o, "text"), each));
+        }
+    }
+    out += QStringLiteral("\n## The worker's report\n\n%1\n").arg(report.trimmed().isEmpty() ? QStringLiteral("(none)") : draftCut(report, 12000));
+    return out;
+}
+
+QJsonObject leadVerdictAdvice(const QJsonArray& reviews) {
+    const QJsonObject o = reviews.isEmpty() ? QJsonObject() : reviews.last().toObject();
+    if (o.value(QStringLiteral("action")).toString() != QLatin1String("lead_escalated")) return {};
+    QJsonObject out{{QStringLiteral("text"), o.value(QStringLiteral("text"))}, {QStringLiteral("at"), o.value(QStringLiteral("at"))}};
+    if (const QString reply = o.value(QStringLiteral("reply")).toString(); !reply.isEmpty()) out[QStringLiteral("reply")] = reply;
+    return out;
+}
 
 QString draftHowToReply(const QString& id) {
     return QStringLiteral(

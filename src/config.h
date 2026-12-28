@@ -150,8 +150,8 @@ public:
     // else codex, else claude --model opus (queue::defaultReviewer; a Codex
     // or agy worker gets Opus). review: how far its verdict goes
     // (suggest | send_back | accept | off); max_review_rounds: send backs it
-    // makes by itself before the item is yours; followups: draft | ready, what
-    // the fix items it adds start as.
+    // makes by itself before the lead decides (as many again), then you;
+    // followups: draft | ready, what the fix items it adds start as.
     QString queueReviewer() const { return str("queue", "reviewer", QString()); }
     QString queueReview() const { return str("queue", "review", QStringLiteral("suggest")); }
     // [queue] lead_timeout: how long a worker's question waits for the

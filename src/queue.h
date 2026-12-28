@@ -156,7 +156,8 @@ struct Item {
     // changes) when the review started: a reviewer must leave both as they were.
     QString reviewHead;  // review_head
     QString reviewTree;  // review_tree
-    // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
+    // Who accepted it: "you", "agent" (the reviewer, with review: accept), or
+    // "lead" (its lead, on a verdict that went to it, likewise).
     QString acceptedBy;  // accepted_by
     // accepted_commit: the commit its branch had when it was accepted (the
     // one reviewed, for the agent's accept), set by the accept and moved
@@ -198,14 +199,15 @@ struct Item {
     // Added by Cortland: when the worker's open question went to the lead
     // (cleared once it's answered, escalated or falls back to you), and the
     // note shown above it once it's yours (the lead's escalation, or why the
-    // lead wasn't asked or didn't answer).
+    // lead wasn't asked or didn't answer). In review: the same, for a send
+    // back verdict past the automatic rounds (leadHas).
     QString leadAsked;  // lead_asked
     QString leadNote;   // lead_note
     // Added by Cortland once the lead's agent took the question (started
     // its turn on it); until then the question is still on its way.
     QString leadDelivered;  // lead_delivered
-    // Added by Cortland: its message (unsent: question, answer, feedback,
-    // proposal) to an agent's pane (unsent_pane) that it couldn't confirm
+    // Added by Cortland: its message (unsent: question, verdict, answer,
+    // feedback, proposal) to an agent's pane (unsent_pane) that it couldn't confirm
     // was sent, or that waits on the person, and why (unsent_note). The
     // person clears it once they've looked at the pane (queue_unsent_clear);
     // it goes by itself once that pane's input box is empty again, the
@@ -793,6 +795,16 @@ struct ReviewDecision {
 // `round` is the review that gave the verdict (1 for the first); a send back
 // goes by itself only while round <= maxRounds. needs_you is always yours.
 ReviewDecision decideReview(Verdict verdict, ReviewMode mode, int round, int maxRounds);
+// Whether that verdict, not acted on by itself, may go to the item's lead
+// first (docs/queue.md, "A verdict for the lead"): a send back past the
+// automatic rounds, in a mode that lets an agent send back, while the lead has
+// sent back fewer than maxRounds times (`leadSendBacks`). Whether the lead can
+// be reached is routeToLead's.
+bool verdictForLead(Verdict verdict, ReviewMode mode, int round, int maxRounds, int leadSendBacks);
+// The lead's own send backs in an item's review history (queue_show's reviews).
+int leadSendBacks(const QJsonArray& reviews);
+// Its latest one's text; empty without one.
+QString lastLeadNote(const QJsonArray& reviews);
 
 // The agent review is running: in review, no verdict yet, and its reviewer
 // started or starting (review_pending, from the moment checks pass). It isn't
@@ -1373,6 +1385,12 @@ struct LeadRoute {
     QString movedTo;
 };
 LeadRoute routeQuestion(const Item& item, const LeadPane& lead);
+// The same for anything else that's the lead's first (a verdict): whether its
+// pane, or the one its conversation moved to, can be asked.
+LeadRoute routeToLead(const Item& item, const LeadPane& lead);
+// The lead has the item now: its worker's question, or a send back verdict
+// past the automatic rounds. Not the person's until it replies or falls back.
+bool leadHas(const Item& item);
 // The agent conversation a pane was launched into, from the argv Cortland
 // started it with: "claude:<id>" for `claude --resume <id>` (also -r,
 // --resume=<id>, --session-id <id>), "codex:<id>" for `codex resume <id>`,
@@ -1408,7 +1426,7 @@ QString transcriptConversation(const QString& path);
 // "lead moved from pane <from> to pane <to>: <why>" ("same conversation" when
 // the question followed it, "set by you" for queue_set_lead).
 QString leadMovedText(const QString& from, const QString& to, const QString& why = QStringLiteral("same conversation"));
-// Why the lead's turn is over: blocked on a question it was asked more than
+// Why the lead's turn is over: it has had the item (leadHas) for more than
 // `timeout` ("10m"; a bad value means 10m) ago. Empty while it may still answer.
 QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString& timeout);
 // What the lead reads: the item, the spec's title, the worker's whole question,
@@ -1416,8 +1434,20 @@ QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString&
 // `key` (questionKey) goes in the commands it's given, so a late reply can't
 // land on the next question.
 QString leadQuestion(const Item& item, const QString& question, const QString& key = {});
+// What the lead reads of a send back past the automatic rounds: the item, how
+// to reply (first: a very long message is cut at its end), where the work is,
+// the reviewer's whole verdict, what each earlier entry of `reviews` said and
+// what was done with it, and the worker's report. `reviews` ends with that
+// verdict's entry; `mayAccept`: the item's review mode lets an agent accept.
+QString leadVerdict(const Item& item, const QJsonArray& reviews, const QString& report, bool mayAccept,
+                    const QString& key);
+// The most characters of it that are typed.
+inline constexpr int kLeadVerdictMax = 48000;
+// The lead's escalation of the verdict the item waits on, as leadAdvice gives
+// a question's: {text, reply?, at}. Empty unless it's the history's last word.
+QJsonObject leadVerdictAdvice(const QJsonArray& reviews);
 // A short name for the question asked at `questionAt` (ISO with ms): what
-// queue answer and escalate --for take. Empty for a bad time.
+// queue answer and escalate --for take (a verdict's: its lead_asked). Empty for a bad time.
 QString questionKey(const QString& questionAt);
 // The lead's escalation of the question asked at `questionAt` (the task log's
 // time, ISO with ms), from the item's answers: {text (its advice, whole),

@@ -58,8 +58,8 @@ Item {
     Connections {
         target: box.v
         function onSelectedChanged() {
-            feedback.text = ""
-            box.prefilledFor = ""
+            box.newBox("")
+            box.prefill()
             box.showOutput = false
             flick.contentY = 0
         }
@@ -67,13 +67,40 @@ Item {
     // The reviewer would send it back (review: suggest): its feedback fills
     // Send back, once per review, for you to edit and send.
     property string prefilledFor: ""
+    property string filled: ""      // the reviewer's feedback, as it was put in the box
+    property bool fromLead: false   // the box has what the lead proposes
+    // The review the box is for. What's in it, filled in or yours, ends with
+    // that review: with the next round, or once the item leaves review (sent
+    // back from the card's box or the drawer, the other one still has it).
+    property string boxFor: ""
+    function newBox(key) {
+        feedback.text = ""
+        prefilledFor = ""
+        filled = ""
+        fromLead = false
+        boxFor = key
+    }
     function prefill() {
         const key = (it.id || "") + ":" + (it.review_round || 0)
+        const review = it.state === "review" ? key : ""
+        if (it.id && boxFor !== review) newBox(review)
+        if (!v.detailIsCurrent(it, d)) return
         // Feedback a Send back couldn't deliver (no worker, none resumed):
         // kept on the item, and filled in to try again with.
         if (it.state === "review" && d.id === it.id && d.unsent_feedback && prefilledFor !== key + ":unsent") {
             prefilledFor = key + ":unsent"
-            if (!feedback.text.trim()) feedback.text = d.unsent_feedback
+            if (!feedback.text.trim()) { feedback.text = d.unsent_feedback; fromLead = false }
+            return
+        }
+        // The feedback its lead proposes, over the reviewer's if you haven't touched that.
+        const lead = v.leadAdvice(it, d)
+        if (lead && lead.reply && prefilledFor !== key + ":unsent") {
+            if (prefilledFor === key + ":lead") return
+            prefilledFor = key + ":lead"
+            if (!feedback.text.trim() || feedback.text === filled) {
+                feedback.text = lead.reply
+                fromLead = true
+            }
             return
         }
         // With the item's detail: its reviews hold the whole feedback.
@@ -81,7 +108,7 @@ Item {
         const text = v.verdictText(it, d)
         if (!text) return
         prefilledFor = key
-        if (!feedback.text.trim()) feedback.text = text
+        if (!feedback.text.trim()) { feedback.text = text; filled = feedback.text; fromLead = false }
     }
     onItChanged: prefill()
     onDChanged: prefill()
@@ -277,6 +304,16 @@ Item {
                     detail: box.v.verdictDetail(box.it)
                     signoff: box.v.verdictText(box.it, box.d)
                 }
+                // What its lead said of that verdict, or why the lead didn't decide it.
+                QueueVerdict {
+                    objectName: "queueReviewLeadNote"
+                    width: parent.width
+                    qv: box.v
+                    headline: signoff ? qsTr("From its lead") : ""
+                    tone: box.v.cBlocked
+                    glyph: "→"
+                    signoff: box.v.leadNote(box.it, box.d)
+                }
 
                 // What was asked, to judge the result against.
                 Column {
@@ -345,6 +382,15 @@ Item {
                     }
                 }
 
+                Text {
+                    objectName: "queueReviewFromLead"
+                    visible: box.fromLead
+                    width: parent.width
+                    text: qsTr("Proposed by the lead, not sent: edit it, then Send back")
+                    color: box.v.cSub
+                    wrapMode: Text.Wrap
+                    font.pixelSize: box.v.px(12)
+                }
                 ThemedTextArea {
                     id: feedback
                     objectName: "queueReviewFeedback"
@@ -352,6 +398,7 @@ Item {
                     implicitHeight: box.v.px(64)
                     radius: 8
                     placeholderText: qsTr("Feedback for the worker, to send it back…")
+                    onTextChanged: if (!text.trim()) box.fromLead = false
                 }
 
                 Item {

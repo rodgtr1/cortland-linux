@@ -481,6 +481,27 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
     queue::ReviewDecision d = forYou.isEmpty() ? queue::decideReview(verdict, mode, round, maxRounds)
                                                : queue::ReviewDecision{queue::ReviewAction::ForYou, forYou};
     QString acted = QStringLiteral("for_you");
+    QJsonArray reviews = readReviews(qdir, item.id);
+    // Past the automatic rounds, a send back is the lead's to decide first,
+    // while it has send backs of its own left and can be asked.
+    QString leadMovedTo;
+    if (d.action == queue::ReviewAction::ForYou && forYou.isEmpty() && verdict == queue::Verdict::SendBack &&
+        round > maxRounds && !queue::leadOf(item).isEmpty() && queueSendBackError(root, item).isEmpty()) {
+        const int leadSent = queue::leadSendBacks(reviews);
+        if (queue::verdictForLead(verdict, mode, round, maxRounds, leadSent)) {
+            const queue::LeadRoute route = queue::routeToLead(item, queueLeadPane(item, queueWorkerPane(item)));
+            leadMovedTo = route.movedTo;
+            if (route.toLead) acted = QStringLiteral("for_lead");
+            else item.leadNote = route.why;
+        } else if (leadSent > 0 && (mode == queue::ReviewMode::SendBack || mode == queue::ReviewMode::Accept)) {
+            d.why = leadSent == 1 ? QStringLiteral("the lead sent it back once already; the next round is yours")
+                                  : QStringLiteral("the lead sent it back %1 times already; the next round is yours").arg(leadSent);
+            item.leadNote = (leadSent == 1 ? QStringLiteral("The lead sent it back once already. Its note: ")
+                                           : QStringLiteral("The lead sent it back %1 times already. Its last note: ").arg(leadSent)) +
+                            queue::shortReason(queue::lastLeadNote(reviews), 300);
+        }
+        if (!item.leadNote.isEmpty()) queue::saveItem(qdir, item);
+    }
     if (d.action == queue::ReviewAction::SendBack) {
         // A gone worker is resumed for it; if that fails later, it's yours.
         const QString iid = item.id;
@@ -507,13 +528,13 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
     if (acted == QLatin1String("for_you")) {
         if (t)
             logToTask(*t, QStringLiteral("Cortland"), QString(), QStringLiteral("review"),
-                      QStringLiteral("For you: %1.").arg(d.why));
+                      QStringLiteral("For you: %1.").arg(d.why) +
+                          (item.leadNote.isEmpty() ? QString() : QLatin1Char(' ') + item.leadNote + QLatin1Char('.')));
         queueNeedsYou(root, item, workerPane, QStringLiteral("review"),
                       QStringLiteral("Reviewed by agent: %1. %2").arg(queue::verdictLabel(item.verdict), item.verdictText));
     }
 
     // Its history, whole: the drawer's, and Send back's feedback.
-    QJsonArray reviews = readReviews(qdir, item.id);
     QJsonObject entry{{QStringLiteral("round"), round},
                       {QStringLiteral("verdict"), queue::verdictName(verdict)},
                       {QStringLiteral("label"), queue::verdictLabel(queue::verdictName(verdict))},
@@ -529,6 +550,7 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
     if (!readied.isEmpty()) entry[QStringLiteral("readied")] = QJsonArray::fromStringList(readied);
     reviews << entry;
     writeText(reviewsPath(qdir, item.id), QString::fromUtf8(QJsonDocument(reviews).toJson(QJsonDocument::Indented)));
+    if (acted == QLatin1String("for_lead")) queueAskVerdict(root, item, leadMovedTo);
     if (t) saveTask(*t);
     queueChanged(root);
     queueTick(root);
@@ -538,6 +560,7 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
                     {QStringLiteral("action"), acted},
                     {QStringLiteral("state"), queue::stateName(item.state)}};
     if (acted == QLatin1String("for_you")) out[QStringLiteral("note")] = QStringLiteral("For the person: %1").arg(d.why);
+    if (acted == QLatin1String("for_lead")) out[QStringLiteral("note")] = QStringLiteral("For the item's lead: it decides first");
     if (!item.followups.isEmpty()) out[QStringLiteral("followups")] = QJsonArray::fromStringList(item.followups);
     return out;
 }
@@ -768,16 +791,60 @@ QString DaemonServer::queueWorkerPane(const queue::Item& item) const {
     return {};
 }
 
-void DaemonServer::queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane,
-                                      const QString& question, bool yours) {
-    const QString qdir = queue::queueDir(root);
+queue::LeadPane DaemonServer::queueLeadPane(const queue::Item& item, const QString& workerPane) const {
     const QString leadPane = queue::leadOf(item);
     const DaemonSession* s = leadPane.isEmpty() ? nullptr : findSessionByPaneId(leadPane);
     queue::LeadPane lp;
     lp.live = s && !s->exited && leadPane != workerPane;
     lp.agent = lp.live && s->runsAgent();
     if (!lp.live) lp.sameConversation = queueSameConversation(item, workerPane);
-    queue::LeadRoute route = queue::routeQuestion(item, lp);
+    return lp;
+}
+
+void DaemonServer::queueAskVerdict(const QString& root, queue::Item& item, const QString& movedTo) {
+    const QString qdir = queue::queueDir(root);
+    if (!movedTo.isEmpty()) queueMoveLead(root, item, movedTo, {});
+    const QString askPane = queue::leadOf(item);
+    item.leadAsked = now(true);
+    item.leadDelivered.clear();
+    item.leadNote.clear();
+    queue::saveItem(qdir, item);
+    const QJsonArray reviews = readReviews(qdir, item.id);
+    QString from = QStringLiteral("reviewer");
+    for (const QJsonValue& v : reviews)
+        if (!v.toObject().value(QStringLiteral("verdict")).toString().isEmpty())
+            from = v.toObject().value(QStringLiteral("by")).toString();
+    const bool mayAccept =
+        queue::reviewModeOf(item, m_config ? m_config->queueReview() : QString()) == queue::ReviewMode::Accept;
+    QList<QPair<QString, QString>> attrs{{QStringLiteral("queue"), item.id}, {QStringLiteral("kind"), QStringLiteral("verdict")}};
+    if (!item.task.isEmpty()) attrs.prepend({QStringLiteral("task"), item.task});
+    deliverMail(askPane,
+                agentmail::wrap(from,
+                                queue::leadVerdict(item, reviews, readText(queue::reportPath(qdir, item.id)), mayAccept,
+                                                   queue::questionKey(item.leadAsked)),
+                                attrs, queue::kLeadVerdictMax),
+                {root, item.id, QStringLiteral("verdict"), item.leadAsked});
+    if (m_tasks.contains(item.task))
+        logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QStringLiteral("lead"), QStringLiteral("note"),
+                  QStringLiteral("The verdict went to the stack's lead (pane %1) first.").arg(shortIdOf(askPane)));
+    if (m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
+    queueChanged(root);
+}
+
+void DaemonServer::queueCheckLead(const QString& root, queue::Item& item, const QDateTime& nowUtc) {
+    const DaemonSession* lead = findSessionByPaneId(queue::leadOf(item));
+    if (!lead || lead->exited)
+        queueLeadFallback(root, item, QStringLiteral("The lead's pane closed before it answered"),
+                          QStringLiteral("fallback"), QStringLiteral("Cortland"));
+    else if (const QString why = queue::leadTimeoutReason(item, nowUtc, m_config ? m_config->queueLeadTimeout() : QString());
+             !why.isEmpty())
+        queueLeadFallback(root, item, why, QStringLiteral("fallback"), QStringLiteral("Cortland"));
+}
+
+void DaemonServer::queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane,
+                                      const QString& question, bool yours) {
+    const QString qdir = queue::queueDir(root);
+    queue::LeadRoute route = queue::routeQuestion(item, queueLeadPane(item, workerPane));
     if (yours && route.toLead)
         route = {false, QStringLiteral("Not asked the lead: the worker's last question was already yours"), {}};
     if (!route.toLead) {
@@ -992,12 +1059,22 @@ QJsonObject DaemonServer::queueSetLead(const QString& root, const QString& id, c
         if (x.state == queue::State::Blocked && queue::blockedKind(x) == QLatin1String("question") &&
             !x.leadAsked.isEmpty())
             reask << x;
+        // So is a verdict it has.
+        else if (x.state == queue::State::Review && queue::leadHas(x))
+            reask << x;
     }
     for (queue::Item& x : reask) {
         if (none) {
             queueLeadFallback(root, x, QStringLiteral("Not asked the lead: you set the lead to none"),
                               QStringLiteral("fallback"), QStringLiteral("Cortland"));
             yours << x.id;
+            continue;
+        }
+        if (x.state == queue::State::Review) {
+            const queue::LeadRoute route = queue::routeToLead(x, queueLeadPane(x, queueWorkerPane(x)));
+            if (route.toLead) queueAskVerdict(root, x, route.movedTo);
+            else queueLeadFallback(root, x, route.why, QStringLiteral("fallback"), QStringLiteral("Cortland"));
+            (x.leadAsked.isEmpty() ? yours : asked) << x.id;
             continue;
         }
         const QString question = [&] {
@@ -1019,6 +1096,7 @@ QJsonObject DaemonServer::queueSetLead(const QString& root, const QString& id, c
 
 void DaemonServer::queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,
                                      const QString& by, const QString& text, const QString& reply) {
+    if (item.state == queue::State::Review) return queueVerdictFallback(root, item, note, kind, text, reply);
     const QString qdir = queue::queueDir(root);
     const auto [question, questionAt] = queueOpenQuestion(item);
     item.leadAsked.clear();
@@ -1041,14 +1119,164 @@ void DaemonServer::queueLeadFallback(const QString& root, queue::Item& item, con
     queueNeedsYou(root, item, queueWorkerPane(item));
 }
 
+void DaemonServer::queueLeadReviewed(const QString& root, const queue::Item& item, int round, const QString& action,
+                                     const QString& text, const QString& reply) {
+    const QString qdir = queue::queueDir(root);
+    QJsonArray reviews = readReviews(qdir, item.id);
+    QJsonObject entry{{QStringLiteral("round"), round},
+                      {QStringLiteral("verdict"), QString()},
+                      {QStringLiteral("label"), QStringLiteral("lead")},
+                      {QStringLiteral("text"), text},
+                      {QStringLiteral("by"), QStringLiteral("lead")},
+                      {QStringLiteral("action"), action},
+                      {QStringLiteral("at"), now()}};
+    if (!reply.isEmpty()) entry[QStringLiteral("reply")] = reply;
+    reviews << entry;
+    writeText(reviewsPath(qdir, item.id), QString::fromUtf8(QJsonDocument(reviews).toJson(QJsonDocument::Indented)));
+}
+
+void DaemonServer::queueVerdictFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,
+                                        const QString& text, const QString& reply) {
+    const QString qdir = queue::queueDir(root);
+    const bool escalated = kind == QLatin1String("escalate");
+    item.leadAsked.clear();
+    item.leadDelivered.clear();
+    item.leadNote = note;
+    // Before the item says it's yours, so whoever looks then finds the lead's note.
+    if (escalated) {
+        queueLeadReviewed(root, item, qMax(1, item.reviewRound), QStringLiteral("lead_escalated"), text, reply);
+    } else {
+        // Not decided by the lead after all: that verdict was left for you.
+        QJsonArray reviews = readReviews(qdir, item.id);
+        for (qsizetype i = reviews.size() - 1; i >= 0; --i) {
+            QJsonObject o = reviews.at(i).toObject();
+            if (o.value(QStringLiteral("action")).toString() != QLatin1String("for_lead")) continue;
+            o[QStringLiteral("action")] = QStringLiteral("for_you");
+            o[QStringLiteral("why")] = note;
+            reviews[i] = o;
+            writeText(reviewsPath(qdir, item.id), QString::fromUtf8(QJsonDocument(reviews).toJson(QJsonDocument::Indented)));
+            break;
+        }
+    }
+    queue::saveItem(qdir, item);
+    if (m_tasks.contains(item.task))
+        logToTask(m_tasks[item.task], escalated ? QStringLiteral("lead") : QStringLiteral("Cortland"), QStringLiteral("you"),
+                  escalated ? QStringLiteral("escalate") : QStringLiteral("note"),
+                  (escalated ? text : note + QLatin1Char('.')) +
+                      (reply.isEmpty() ? QString() : QStringLiteral("\n\nProposed feedback, not sent: ") + reply));
+    queueNeedsYou(root, item, queueWorkerPane(item), QStringLiteral("review"),
+                  QStringLiteral("Reviewed by agent: %1. %2").arg(queue::verdictLabel(item.verdict), item.verdictText));
+}
+
+void DaemonServer::queueLeadDecide(IpcConnection* conn, const QString& action, const QString& id, const QString& text,
+                                   const QString& reply, const QString& key, const QString& root, queue::Item item) {
+    if (item.state != queue::State::Review)
+        return conn->reply(qFail(QStringLiteral("%1 has no verdict waiting on you (it's %2)").arg(id, queue::stateName(item.state))));
+    if (!queue::leadHas(item))
+        return conn->reply(qFail(queue::reviewing(item)
+                                     ? QStringLiteral("%1 has no verdict waiting on you (an agent is reviewing it)").arg(id)
+                                     : QStringLiteral("%1's verdict is the person's now (%2)")
+                                           .arg(id, item.leadNote.isEmpty() ? QStringLiteral("it went to them") : item.leadNote)));
+    if (key != queue::questionKey(item.leadAsked))
+        return conn->reply(qFail(key.isEmpty() ? QStringLiteral("Reply to %1's verdict with the command its message gives "
+                                                                "(--for <key>)").arg(id)
+                                               : QStringLiteral("That key isn't for the verdict %1 waits on now: reply with the "
+                                                                "command that verdict's message gives").arg(id)));
+    if (action == QLatin1String("queue_escalate")) {
+        queueLeadFallback(root, item, QStringLiteral("The lead escalated: %1").arg(queue::shortReason(text, 300)),
+                          QStringLiteral("escalate"), QStringLiteral("lead"), text, reply);
+        return conn->reply(qOk({{QStringLiteral("id"), id}, {QStringLiteral("escalated"), true},
+                                {QStringLiteral("note"),
+                                 reply.isEmpty() ? QStringLiteral("It's the person's now, with your note")
+                                                 : QStringLiteral("It's the person's now, with your note and the feedback you "
+                                                                  "propose: they edit it and send it. The worker doesn't "
+                                                                  "get it from you.")}}));
+    }
+    if (m_queues[root].updating.contains(id))
+        return conn->reply(qFail(QStringLiteral("%1 is being updated onto its base: try again once that's done").arg(id)));
+    const int round = qMax(1, item.reviewRound);
+    if (action == QLatin1String("queue_send_back")) {
+        // Its one reply: the turn is over before the worker is resumed, if it's gone.
+        item.leadAsked.clear();
+        item.leadDelivered.clear();
+        queue::saveItem(queue::queueDir(root), item);
+        QPointer<IpcConnection> c(conn);
+        const QString error = queueSendBackItem(root, item, QStringLiteral("lead"), text, [this, c, root, id, text, round](const QString& e) {
+            const auto x = queue::loadItem(queue::queueDir(root), id);
+            if (e.isEmpty()) {
+                if (x) queueLeadReviewed(root, *x, round, QStringLiteral("lead_sent_back"), text);
+                queueChanged(root);
+                if (c && !c->closed())
+                    c->reply(qOk({{QStringLiteral("id"), id}, {QStringLiteral("state"), QStringLiteral("running")}}));
+                return;
+            }
+            if (x && x->state == queue::State::Review) {
+                queue::Item fresh = *x;
+                queueLeadFallback(root, fresh, QStringLiteral("The lead sent it back, but its worker couldn't be resumed: %1").arg(e),
+                                  QStringLiteral("fallback"), QStringLiteral("Cortland"));
+            }
+            if (c && !c->closed()) c->reply(qFail(e));
+        });
+        if (error.isEmpty()) return;
+        if (auto x = queue::loadItem(queue::queueDir(root), id); x && x->state == queue::State::Review)
+            queueLeadFallback(root, *x, QStringLiteral("The lead sent it back, but it couldn't go to its worker: %1").arg(error),
+                              QStringLiteral("fallback"), QStringLiteral("Cortland"));
+        return conn->reply(qFail(error));
+    }
+    // Accepting: only where you let an agent sign off, and as far as it could.
+    const QString refused = QStringLiteral("Accepting %1 is the person's: escalate it.").arg(id);
+    auto mayAccept = [this, root](const queue::Item& x) {
+        return queue::reviewModeOf(x, m_config ? m_config->queueReview() : QString()) == queue::ReviewMode::Accept &&
+               queue::privilegedTrusted(queue::TrustStore(), root, x);
+    };
+    if (!mayAccept(item)) return conn->reply(qFail(refused));
+    QPointer<IpcConnection> c(conn);
+    inBackground(
+        this,
+        [root, branch = item.branch]() -> QString {
+            return branch.isEmpty() ? QString() : branchCommit(root, QStringLiteral("refs/heads/") + branch);
+        },
+        [this, c, root, id, text, round, refused, mayAccept, asked = item.leadAsked](const QString& commit) {
+            auto fail = [c](const QString& e) {
+                if (c && !c->closed()) c->reply(qFail(e));
+            };
+            auto x = queue::loadItem(queue::queueDir(root), id);
+            if (!x || !queue::leadHas(*x) || x->state != queue::State::Review || x->leadAsked != asked)
+                return fail(QStringLiteral("%1's verdict isn't yours to decide any more (the person acted first)").arg(id));
+            if (m_queues[root].updating.contains(id))
+                return fail(QStringLiteral("%1 is being updated onto its base: try again once that's done").arg(id));
+            if (!mayAccept(*x)) return fail(refused);
+            // An agent accepts only the commit that was reviewed, and never
+            // weakened tests the spec doesn't allow (docs/queue.md, "Weakened tests").
+            if (commit != x->reviewHead)
+                return fail(QStringLiteral("%1's branch isn't at the commit that was reviewed any more. %2").arg(id, refused));
+            if (!queue::allowsWeakenedTests(*x))
+                if (const QString held = queue::weakenedHold(*x, commit); !held.isEmpty())
+                    return fail(QStringLiteral("%1 %2").arg(refused, held));
+            if (const QString e = queueAcceptItem(root, *x, QStringLiteral("lead"), text, commit); !e.isEmpty()) return fail(e);
+            queueLeadReviewed(root, *x, round, QStringLiteral("lead_accepted"), text);
+            queueChanged(root);
+            QJsonObject out{{QStringLiteral("id"), id}, {QStringLiteral("state"), queue::stateName(x->state)},
+                            {QStringLiteral("branch"), x->branch}};
+            if (!commit.isEmpty()) out[QStringLiteral("accepted_commit")] = commit;
+            if (c && !c->closed()) c->reply(qOk(out));
+        });
+}
+
 void DaemonServer::queueLeadReply(IpcConnection* conn, const QString& action, const QJsonObject& r,
                                   const QString& callerPane) {
     const bool answer = action == QLatin1String("queue_answer");
+    // A verdict's (with its key): the feedback, or why it's done.
+    const bool sendBack = action == QLatin1String("queue_send_back"), accept = action == QLatin1String("queue_accept");
     const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
     const QString text = r.value(QStringLiteral("text")).toString().trimmed();
-    if (!queue::isItemId(id)) return conn->reply(qFail(QStringLiteral("queue %1 needs an item id (q…)").arg(answer ? "answer" : "escalate")));
+    if (!queue::isItemId(id))
+        return conn->reply(qFail(QStringLiteral("queue %1 needs an item id (q…)")
+                                     .arg(answer ? "answer" : sendBack ? "send-back" : accept ? "accept" : "escalate")));
     if (text.isEmpty())
-        return conn->reply(qFail(answer ? QStringLiteral("queue answer needs the answer for the worker")
+        return conn->reply(qFail(sendBack ? QStringLiteral("send-back needs your feedback")
+                                 : accept ? QStringLiteral("queue accept --for needs why it's done")
+                                 : answer ? QStringLiteral("queue answer needs the answer for the worker")
                                         : QStringLiteral("queue escalate needs why it's the person's to decide")));
     // With an escalation: the reply the lead proposes the person sends.
     const QString reply = r.value(QStringLiteral("reply")).toString().trimmed();
@@ -1077,7 +1305,11 @@ void DaemonServer::queueLeadReply(IpcConnection* conn, const QString& action, co
     const QString cwd = !caller || caller->exited ? QString()
                         : conn->restricted()      ? caller->sandboxRoot()
                                                   : caller->currentCwd();
-    auto refuse = [id](IpcConnection* c) {
+    auto refuse = [id, verdict = sendBack || accept](IpcConnection* c) {
+        if (verdict)
+            return c->reply(qFail(QStringLiteral("Only %1's lead decides a verdict it was sent (--for), from its own pane "
+                                                 "(the planning agent's pane that added it)")
+                                      .arg(id)));
         c->reply(qFail(QStringLiteral("Only %1's lead answers or escalates its questions, from its own pane "
                                       "(the planning agent's pane that added it)")
                            .arg(id)));
@@ -1097,6 +1329,9 @@ void DaemonServer::queueLeadReplyIn(IpcConnection* conn, const QString& action, 
     const bool answer = action == QLatin1String("queue_answer");
     // Its queue, loaded if it wasn't: watched, timed, and recovered.
     if (!m_queues.contains(root)) queueWatch(root);
+    if (action == QLatin1String("queue_send_back") || action == QLatin1String("queue_accept") ||
+        (!answer && found.state == queue::State::Review && !found.verdict.isEmpty()))
+        return queueLeadDecide(conn, action, id, text, reply, key, root, std::move(found));
     std::optional<queue::Item> item = std::move(found);
     if (item->state != queue::State::Blocked || queue::blockedKind(*item) != QLatin1String("question"))
         return conn->reply(qFail(QStringLiteral("%1 isn't waiting on a question (it's %2)").arg(id, queue::stateName(item->state))));
@@ -1166,6 +1401,9 @@ QPair<QString, QString> DaemonServer::queueOpenQuestion(const queue::Item& item,
 }
 
 QJsonObject DaemonServer::queueLeadAdvice(const QString& qdir, const queue::Item& item) const {
+    if (item.state == queue::State::Review)
+        return item.verdict.isEmpty() || !item.leadAsked.isEmpty() ? QJsonObject()
+                                                                   : queue::leadVerdictAdvice(readReviews(qdir, item.id));
     if (item.state != queue::State::Blocked || queue::blockedKind(item) != QLatin1String("question") ||
         !item.leadAsked.isEmpty())
         return {};

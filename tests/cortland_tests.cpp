@@ -1072,6 +1072,11 @@ struct QueueHarness {
     // Wrapped content can push the next action below the viewport.
     // Scroll as a user would, then exercise the actual pointer target.
     void tapVisible(QQuickItem* item) {
+        scrollTo(item);
+        if (!QTest::currentTestFailed()) tap(item);
+    }
+    // Scrolls to the item where it's out of view; fails if it still is.
+    void scrollTo(QQuickItem* item) {
         QVERIFY(item);
         QVERIFY(QQuickTest::qWaitForPolish(&window));
         for (auto* f = item->parentItem(); f; f = f->parentItem()) {
@@ -1084,7 +1089,6 @@ struct QueueHarness {
             QVERIFY(QQuickTest::qWaitForPolish(&window));
         }
         QVERIFY2(QRectF(QPointF(), window.size()).contains(item->mapToScene(item->boundingRect().center())), qPrintable(item->objectName()));
-        tap(item);
     }
     // Show `view` (QueueModel.view) instead of the harness's own.
     void setView(const QVariantMap& v) {
@@ -20185,7 +20189,10 @@ private slots:
             };
             auto idle = [&] { return label() == "Drop" && !drop->property("primary").toBool(); };
             QVERIFY2(idle(), qPrintable(what + ": " + label()));
-            // Where the person clicks, both times.
+            // Where the person clicks, both times. In a narrow drawer with a
+            // wide font it can be below the window's edge: scroll to it first.
+            h.scrollTo(drop);
+            if (QTest::currentTestFailed()) return;
             const QPoint at = drop->mapToScene(QPointF(drop->width() / 2, drop->height() / 2)).toPoint();
             auto click = [&] { QTest::mouseClick(&h.window, Qt::LeftButton, {}, at); };
             FakeQueueModel::s_actions.clear();
@@ -22971,6 +22978,184 @@ private slots:
             QTest::mouseClick(&h.window, Qt::LeftButton, {}, QPoint(3, h.window.height() - 3));
             QTRY_VERIFY(!h.view->property("reviewOpen").toBool());
             QVERIFY(!h.view->property("drawerOpen").toBool());
+        }
+    }
+
+    // An escalated verdict: the lead's note beside the reviewer's on the card,
+    // the box and the drawer, and the feedback it proposes in Send back, marked
+    // as the lead's. While the lead has it, the drawer says so.
+    void queueReviewShowsWhatTheLeadSaid() {
+        const QString note = "The cache wasn't in the plan: whether to keep it is yours.";
+        const QVariantMap review{{"id", "q8"}, {"title", "Make the box"}, {"state", "review"}, {"status", "review"},
+                                 {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                                 {"meta", "Checks passed · reviewed by agent: send it back"}, {"checks", "pass"},
+                                 {"signoff", "The cache is never cleared."}, {"verdict", "send_back"},
+                                 {"verdict_label", "send it back"}, {"verdict_text", "The cache is never cleared."},
+                                 {"lead_note", "The lead escalated: " + note}, {"review_round", 3}, {"review_model", "opus"}};
+        FakeQueueModel::s_loose = {review};
+        FakeQueueModel::s_needs = {review};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        const QVariantMap detail{
+            {"id", "q8"}, {"state", "review"}, {"spec", "A box."}, {"checks", "pass"},
+            {"lead_advice", QVariantMap{{"text", note}, {"reply", "Drop the cache and its setting."}, {"at", "x"}}},
+            {"reviews", QVariantList{QVariantMap{{"round", 2}, {"verdict", "send_back"}, {"label", "send it back"},
+                                                 {"action", "for_lead"}, {"text", "No tests."}, {"review_model", "opus"}},
+                                     QVariantMap{{"round", 2}, {"verdict", ""}, {"label", "lead"}, {"by", "lead"},
+                                                 {"action", "lead_sent_back"}, {"text", "Test the empty case only."}},
+                                     QVariantMap{{"round", 3}, {"verdict", "send_back"}, {"label", "send it back"},
+                                                 {"action", "for_lead"}, {"text", "The cache is never cleared."}, {"review_model", "opus"}},
+                                     QVariantMap{{"round", 3}, {"verdict", ""}, {"label", "lead"}, {"by", "lead"},
+                                                 {"action", "lead_escalated"}, {"text", note},
+                                                 {"reply", "Drop the cache and its setting."}}}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        // Evidence for a review: CORTLAND_TEST_SHOTS names a folder.
+        auto shot = [&](const char* name) {
+            if (const QString dir = qEnvironmentVariable("CORTLAND_TEST_SHOTS"); !dir.isEmpty()) {
+                QTest::qWait(400);
+                QVERIFY(h.window.grabWindow().save(dir + "/" + name + ".png"));
+            }
+        };
+        QQuickItem* card = nullptr;
+        QTRY_VERIFY((card = h.find("queueNeedsLeadNote:q8")) && card->isVisible());
+        QCOMPARE(card->property("signoff").toString(), "The lead escalated: " + note);
+        shot("card");
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        h.view->setProperty("detail", detail);
+        QTRY_COMPARE(h.find("queueReviewLeadNote")->property("signoff").toString(), note);
+        QCOMPARE(h.find("queueReviewVerdictBanner")->property("signoff").toString(), QString("The cache is never cleared."));
+        QCOMPARE(h.find("queueReviewFeedback")->property("text").toString(), QString("Drop the cache and its setting."));
+        QVERIFY(h.find("queueReviewFromLead")->isVisible());
+        shot("review-box");
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        h.view->setProperty("detail", detail);
+        QTRY_VERIFY(h.find("queueDrawerAgentReview")->isVisible());
+        QTRY_COMPARE(h.find("queueDrawerLeadVerdict")->property("signoff").toString(), note);
+        QTRY_COMPARE(h.find("queueFeedback")->property("text").toString(), QString("Drop the cache and its setting."));
+        QVERIFY(h.find("queueFeedbackLabel")->property("text").toString().contains("proposed by the lead"));
+        QVERIFY(h.findText("Review 2 · sent back by the lead"));
+        QVERIFY(h.findText("Review 3 · left for you by the lead"));
+        QVERIFY(!h.find("queueDrawerWithLead")->isVisible());
+        shot("drawer-escalated");
+    }
+
+    // One item kept selected over several rounds: each review's feedback box
+    // starts afresh in the box and the drawer, shown or not, so an earlier
+    // proposal is never offered as this round's. Your edits stay while it's the
+    // same review, and only what the lead proposed is marked as the lead's.
+    void queueFeedbackIsForTheReviewItWasWrittenFor() {
+        auto item = [](const QString& state, int round) {
+            return QVariantMap{{"id", "q8"}, {"title", "Make the box"}, {"state", state}, {"status", state},
+                               {"role", state}, {"dot", "ring"}, {"where", "loose"}, {"checks", "pass"},
+                               {"verdict", state == "review" ? "send_back" : ""}, {"review_round", round}};
+        };
+        auto detail = [](int round, const QString& finding, const QString& reply) {
+            QVariantMap d{{"id", "q8"}, {"state", "review"}, {"spec", "A box."}, {"review_round", round},
+                          {"reviews", QVariantList{QVariantMap{{"round", round}, {"verdict", "send_back"}, {"action", "for_you"},
+                                                               {"text", finding}}}}};
+            if (!reply.isEmpty()) d["lead_advice"] = QVariantMap{{"text", "Yours."}, {"reply", reply}, {"at", "x"}};
+            return d;
+        };
+        FakeQueueModel::s_loose = {item("review", 3)};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QObject* qm = h.view->findChild<FakeQueueModel*>();
+        QVERIFY(qm);
+        auto list = [&](const QVariantMap& it) {
+            FakeQueueModel::s_view["loose"] = QVariantList{it};
+            QMetaObject::invokeMethod(qm, "changed");
+        };
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+        QMetaObject::invokeMethod(h.view, "fullDetails");
+        QQuickItem* drawer = h.find("queueFeedback");
+        QQuickItem* box = h.find("queueReviewFeedback");
+        auto text = [](QQuickItem* i) { return i->property("text").toString(); };
+        auto marked = [&] {
+            return QList<bool>{h.find("queueDrawer")->property("fromLead").toBool(), h.find("queueReviewBox")->property("fromLead").toBool()};
+        };
+        const QList<bool> both{true, true}, neither{false, false};
+
+        h.view->setProperty("detail", detail(3, "Finding 3.", "Proposal A."));
+        QCOMPARE(text(drawer), QString("Proposal A."));
+        QCOMPARE(text(box), QString("Proposal A."));
+        QCOMPARE(marked(), both);
+        // Edited, it's kept through a refresh of the same review, still marked.
+        drawer->setProperty("text", "Proposal A, edited.");
+        list(item("review", 3));
+        h.view->setProperty("detail", detail(3, "Finding 3.", "Proposal A."));
+        QCOMPARE(text(drawer), QString("Proposal A, edited."));
+        QCOMPARE(marked(), both);
+
+        // Sent from the drawer: the box, not shown, had it too.
+        FakeQueueModel::s_requestOk = true;
+        auto fail = qScopeGuard([] { FakeQueueModel::s_requestOk = false; });
+        QMetaObject::invokeMethod(h.view, "sendBack", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, QVariant::fromValue(drawer)),
+                                  Q_ARG(QVariant, QVariant()));
+        FakeQueueModel::s_requestOk = false;
+        QCOMPARE(FakeQueueModel::s_requests.last().toMap().value("text").toString(), QString("Proposal A, edited."));
+        list(item("running", 3));
+        QCOMPARE(h.view->property("selected").toString(), QString("q8"));
+        QCOMPARE(text(drawer) + text(box), QString());
+        QCOMPARE(marked(), neither);
+
+        // The next round's list comes before its detail: nothing old is offered.
+        h.view->setProperty("detail", detail(3, "Finding 3.", "Proposal A."));
+        list(item("review", 4));
+        QCOMPARE(text(drawer) + text(box), QString());
+        h.view->setProperty("detail", detail(4, "Finding 4.", "Proposal B."));
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+        QCOMPARE(text(box), QString("Proposal B."));
+        QCOMPARE(text(drawer), QString("Proposal B."));
+        QCOMPARE(marked(), both);
+        QTRY_VERIFY(h.find("queueReviewFromLead")->isVisible());
+
+        // A round with only the reviewer's: its feedback, not marked, even when
+        // the list never showed the item running in between.
+        list(item("review", 5));
+        h.view->setProperty("detail", detail(5, "Finding 5.", QString()));
+        QCOMPARE(text(box), QString("Finding 5."));
+        QCOMPARE(text(drawer), QString("Finding 5."));
+        QCOMPARE(marked(), neither);
+        QVERIFY(!h.find("queueReviewFromLead")->isVisible());
+        QVERIFY(!h.find("queueFeedbackLabel")->property("text").toString().contains("lead"));
+    }
+
+    // While its lead has the verdict: no card, "With its lead" on the item, and
+    // the drawer says who decides first, with your own buttons still there.
+    void queueShowsAVerdictItsLeadHas() {
+        const QVariantMap review{{"id", "q8"}, {"title", "Make the box"}, {"state", "review"}, {"status", "With its lead"},
+                                 {"role", "review"}, {"dot", "filled"}, {"kind", "Review"}, {"where", "loose"},
+                                 {"checks", "pass"}, {"verdict", "send_back"}, {"verdict_label", "send it back"},
+                                 {"verdict_text", "The cache is never cleared."}, {"lead_asked", "2026-12-27T10:00:00.000Z"},
+                                 {"review_round", 3}, {"review_model", "opus"}};
+        FakeQueueModel::s_loose = {review};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        const QVariantMap detail{
+            {"id", "q8"}, {"state", "review"}, {"spec", "A box."}, {"checks", "pass"},
+            {"reviews", QVariantList{QVariantMap{{"round", 3}, {"verdict", "send_back"}, {"label", "send it back"},
+                                                 {"action", "for_lead"}, {"text", "The cache is never cleared."},
+                                                 {"review_model", "opus"}}}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QTRY_VERIFY(h.findText("q8 · With its lead"));
+        QVERIFY(!h.find("queueNeedsVerdict:q8"));
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        h.view->setProperty("detail", detail);
+        QTRY_VERIFY(h.find("queueDrawerWithLead")->isVisible());
+        QVERIFY(h.find("queueDrawerLeadVerdict")->property("signoff").toString().isEmpty());
+        QVERIFY(h.find("queueDrawerSendBack")->isVisible());
+        QVERIFY(h.findText("Review 3 (opus) · send it back · went to the lead"));
+        if (const QString dir = qEnvironmentVariable("CORTLAND_TEST_SHOTS"); !dir.isEmpty()) {
+            QTest::qWait(400);
+            QVERIFY(h.window.grabWindow().save(dir + "/with-its-lead.png"));
         }
     }
 

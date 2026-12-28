@@ -1100,6 +1100,7 @@ struct LeadRig {
     QList<QJsonObject> events;  // the window's queue events
     std::vector<std::unique_ptr<DaemonPty>> panes;
     QByteArray workerCommand;  // [queue]'s worker, when not worker.sh
+    QByteArray review = "off";  // [queue] review
     QStringList env() const {
         return {QStringLiteral("CORTLAND_SOCKET_PATH=") + q.rig.ctrl, QStringLiteral("CTL=") + ctl,
                 QStringLiteral("SANDBOX_SOCK=") + cortlandd::sandboxControlSocketPath(q.rig.ctrl),
@@ -1110,7 +1111,7 @@ struct LeadRig {
         // [queue]'s worker: an item an agent's pane adds can't name its own.
         q.worker = workerCommand.isEmpty() ? "bash " + q.rig.dir.filePath(QStringLiteral("worker.sh")).toUtf8()
                                            : workerCommand;
-        if (!q.ready("review = \"off\"\n" + config)) return false;
+        if (!q.ready("review = \"" + review + "\"\n" + config)) return false;
         q.window->runCommands = true;
         q.window->commandPanes = true;
         q.window->env = env();
@@ -1278,6 +1279,92 @@ struct LeadRig {
                 return true;
         }
         return false;
+    }
+};
+
+// A verdict for the lead (docs/queue.md, "A verdict for the lead"): one
+// automatic round, then the lead's. lead.sh's pane adds the item, then each
+// verdict typed into it is logged to lead-got and the nth runs the test's
+// decide<n> (a bash snippet: $ID, $KEY), its output in decide<n>.out. The
+// worker commits and reports, and again for each feedback (logged to
+// worker-got); the reviewer gives the verdict in `verdict`, saying "Finding <n>".
+struct VerdictRig {
+    LeadRig r;
+    QString id;
+    QByteArray work = "echo \"$n\" >>work.txt";  // what the worker does each round
+    bool ready(const QByteArray& mode, const QByteArray& config = {}) {
+        const QByteArray d = r.q.rig.dir.path().toUtf8();
+        r.review = mode;
+        r.workerCommand = "bash " + d + "/verdict-worker.sh";
+        if (!r.ready("reviewer = \"bash " + d + "/reviewer.sh\"\nmax_review_rounds = 1\n" + config)) return false;
+        r.q.rig.write(QStringLiteral("work.sh"), work + "\n");
+        r.q.rig.write(QStringLiteral("verdict"), "send_back");
+        r.q.rig.write(QStringLiteral("verdict-worker.sh"),
+                      ReviewRig::inWorktree() + QByteArray(kHook) +
+                          "n=0\nround() { n=$((n+1)); . \"$d/work.sh\"; git add -A\n"
+                          "  git -c user.name=t -c user.email=t@t commit -qm \"round $n\"; \"$CTL\" report \"Report $n\" >/dev/null 2>&1; }\n"
+                          "hook busy; sleep 1; round; hook done\n"
+                          "while IFS= read -r line; do\n  printf '%s\\n' \"$line\" >>\"$d/worker-got\"\n"
+                          "  case \"$line\" in *'</cortland>'*) hook busy; sleep 0.3; round; hook done ;; esac\ndone\n");
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "echo x >>\"$d/reviews-run\"; n=$(wc -l <\"$d/reviews-run\")\n"
+                      "\"$CTL\" queue verdict \"$id\" \"$(cat \"$d/verdict\")\" \"Finding $n.\" >>\"$d/verdict.out\" 2>&1\nsleep 60\n");
+        r.q.rig.write(QStringLiteral("lead.sh"),
+                      "d=$(dirname \"$0\")\n" + QByteArray(kHook) + "hook busy; sleep 0.5\n"
+                      "\"$CTL\" queue add --file \"$d/plan.md\" >\"$d/add.out\" 2>&1\nhook done\n"
+                      "while IFS= read -r line; do\n  printf '%s\\n' \"$line\" >>\"$d/lead-got\"\n"
+                      "  case \"$line\" in *'<cortland '*) head=$line KEY= ;; esac\n"
+                      "  [ -z \"$KEY\" ] && [[ $line =~ --for\\ ([a-z0-9]+) ]] && KEY=${BASH_REMATCH[1]}\n"
+                      "  case \"$line\" in *'</cortland>'*) ;; *) continue ;; esac\n"
+                      "  hook busy\n  case \"$head\" in *'kind=\"verdict\"'*)\n"
+                      "    ID=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$head\" | cut -d'\"' -f2); export ID KEY; m=$((m+1))\n"
+                      "    ( n=$m; while [ ! -e \"$d/decide$n\" ]; do sleep 0.1; done; . \"$d/decide$n\" >\"$d/decide$n.part\" 2>&1\n"
+                      "      mv \"$d/decide$n.part\" \"$d/decide$n.out\" ) & ;;\n  esac\n  hook done\ndone\n");
+        return true;
+    }
+    // The lead adds the item (`front`: more front matter) and it runs.
+    bool run(const QByteArray& front = {}) {
+        r.q.rig.write(QStringLiteral("plan.md"), "---\ntitle: Phase 2\ndone_when: It works.\n" + front + "---\nDo phase 2.\n");
+        id = r.startLead();
+        return !id.isEmpty() && r.run(id);
+    }
+    queue::Item item() { return r.item(id).value_or(queue::Item{}); }
+    // Round `n`'s verdict is the lead's.
+    bool withLead(int n) {
+        return QTest::qWaitFor([&] { const auto it = item(); return it.reviewRound == n && queue::leadHas(it); }, 40000);
+    }
+    // Round `n`'s verdict is the person's.
+    bool withYou(int n) {
+        return QTest::qWaitFor([&] {
+            const auto it = item();
+            return it.reviewRound == n && !it.verdict.isEmpty() && !queue::leadHas(it) && r.needsYou(id, QStringLiteral("review"));
+        }, 40000);
+    }
+    int verdictsToLead() { return int(r.q.rig.read(QStringLiteral("lead-got")).count("kind=\"verdict\"")); }
+    QByteArray decide(int n, const QByteArray& snippet) {
+        r.q.rig.write(QStringLiteral("decide%1").arg(n), snippet + "\n");
+        (void)QTest::qWaitFor([&] { return QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("decide%1.out").arg(n))); }, 20000);
+        return r.q.rig.read(QStringLiteral("decide%1.out").arg(n));
+    }
+    QStringList actions() {
+        QStringList out;
+        for (const QJsonValue& v : r.show(id).value(QStringLiteral("reviews")).toArray())
+            out << v.toObject().value(QStringLiteral("action")).toString();
+        return out;
+    }
+    QJsonObject lastReview() { return r.show(id).value(QStringLiteral("reviews")).toArray().last().toObject(); }
+    // As the panel shows it: what panelView makes of queue_list's items.
+    QJsonObject panel() {
+        const QJsonObject res = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                             {QStringLiteral("cwd"), r.q.root}}).value(QStringLiteral("result")).toObject();
+        return queue::panelView(res.value(QStringLiteral("items")).toArray(), res.value(QStringLiteral("stacks")).toArray(), 0,
+                                QStringLiteral("bash"));
+    }
+    QJsonObject act(const char* action, const QString& text = {}) {
+        return r.q.rig.ipc({{QStringLiteral("action"), QLatin1String(action)}, {QStringLiteral("id"), id},
+                            {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("text"), text}});
     }
 };
 
@@ -19124,6 +19211,252 @@ private slots:
         // Too late for the old lead.
         r.q.rig.write(QStringLiteral("lead-reply"), "answer\nLate.");
         QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead.out")).contains("Only " + id.toUtf8() + "'s lead"), 5000);
+    }
+
+    // A send back past the automatic rounds goes to the lead: one message with
+    // all it needs, no card, no notification. Its send back reaches the worker
+    // as feedback and the item runs again; once it has sent back as often as
+    // the reviewer did by itself, the next verdict is yours, with its note.
+    void queueVerdictPastTheRoundsGoesToTheLead() {
+        VerdictRig v;
+        if (!QFileInfo(v.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(v.r.q.rig);
+        QVERIFY(v.ready("send_back"));
+        QVERIFY2(v.run(), v.r.q.rig.read(QStringLiteral("add.out")).constData());
+        QVERIFY2(v.withLead(2), v.r.q.rig.read(QStringLiteral("verdict.out")).constData());
+        QTRY_VERIFY_WITH_TIMEOUT(!v.item().leadDelivered.isEmpty(), 20000);
+        const queue::Item it = v.item();
+        QCOMPARE(it.state, queue::State::Review);
+        QCOMPARE(v.verdictsToLead(), 1);
+        const QByteArray got = v.r.q.rig.read(QStringLiteral("lead-got"));
+        const QByteArray id = v.id.toUtf8(), key = queue::questionKey(it.leadAsked).toUtf8();
+        for (const QByteArray& want :
+             {"queue=\"" + id + "\" kind=\"verdict\"", QByteArray("\"Phase 2\""), QByteArray("review 2"), QByteArray("Finding 2."),
+              QByteArray("- Review 1: send it back, sent back by itself. Finding 1."), QByteArray("Report 2"),
+              it.worktree.toUtf8(), it.branch.toUtf8(), "queue send-back " + id + " --for " + key, "queue accept " + id + " --for " + key,
+              "queue escalate " + id + " --for " + key})
+            QVERIFY2(got.contains(want), (want + " | " + got).constData());
+        QVERIFY(!v.r.needsYou(v.id));
+        QJsonObject panel = v.panel();
+        QVERIFY(panel.value(QStringLiteral("needs")).toArray().isEmpty());
+        QCOMPARE(panel.value(QStringLiteral("counts")).toObject().value(QStringLiteral("with_lead")).toInt(), 1);
+        QCOMPARE(panel.value(QStringLiteral("loose")).toArray().first().toObject().value(QStringLiteral("status")).toString(),
+                 QStringLiteral("With its lead"));
+        QCOMPARE(v.actions(), (QStringList{QStringLiteral("sent_back"), QStringLiteral("for_lead")}));
+
+        const QByteArray sent = v.decide(1, "\"$CTL\" queue send-back $ID --for $KEY 'Only the empty case.'");
+        QTRY_VERIFY2_WITH_TIMEOUT(v.r.q.rig.read(QStringLiteral("worker-got")).contains("Only the empty case."), sent.constData(), 10000);
+        QVERIFY2(sent.contains("running"), sent.constData());
+        const QByteArray toWorker = v.r.q.rig.read(QStringLiteral("worker-got"));
+        QVERIFY2(toWorker.contains("from=\"lead\"") && toWorker.count("kind=\"feedback\"") == 2, toWorker.constData());
+        QTRY_VERIFY_WITH_TIMEOUT(v.r.taskFile(v.id).contains(QStringLiteral("Only the empty case.")), 5000);
+
+        // The lead's one send back (max_review_rounds) is used: this one is yours.
+        QVERIFY(v.withYou(3));
+        QCOMPARE(v.verdictsToLead(), 1);
+        QCOMPARE(v.actions(), (QStringList{QStringLiteral("sent_back"), QStringLiteral("for_lead"), QStringLiteral("lead_sent_back"),
+                                           QStringLiteral("for_you")}));
+        QCOMPARE(v.item().leadNote, QStringLiteral("The lead sent it back once already. Its note: Only the empty case."));
+        panel = v.panel();
+        QCOMPARE(panel.value(QStringLiteral("needs")).toArray().size(), 1);
+        QCOMPARE(panel.value(QStringLiteral("needs")).toArray().first().toObject().value(QStringLiteral("lead_note")).toString(),
+                 v.item().leadNote);
+    }
+
+    // With review: send_back accepting is yours, so the lead's accept is
+    // refused; a wrong key, no key and another pane are too. Escalated, it's the
+    // review card with the lead's note and the feedback it proposes, and the
+    // lead's turn is over.
+    void queueLeadEscalatesAVerdict() {
+        VerdictRig v;
+        if (!QFileInfo(v.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(v.r.q.rig);
+        QVERIFY(v.ready("send_back"));
+        QVERIFY(v.run());
+        QVERIFY(v.withLead(2));
+        const QString key = queue::questionKey(v.item().leadAsked);
+        // Another agent's pane with the right key, and no pane at all.
+        v.r.pane(QStringLiteral("d=%1; for a in send-back accept escalate; do \"$CTL\" queue $a %2 --for %3 'Stranger.'; done "
+                                ">$d/stranger.part 2>&1; mv $d/stranger.part $d/stranger.out; sleep 60")
+                     .arg(v.r.q.rig.dir.path(), v.id, key));
+        QTRY_COMPARE_WITH_TIMEOUT(v.r.q.rig.read(QStringLiteral("stranger.out")).count("Only " + v.id.toUtf8() + "'s lead"), 3, 10000);
+        QVERIFY(!v.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_send_back")}, {QStringLiteral("id"), v.id},
+                                {QStringLiteral("cwd"), v.r.q.root}, {QStringLiteral("for"), key},
+                                {QStringLiteral("text"), QStringLiteral("No pane.")}}).value(QStringLiteral("ok")).toBool());
+        QVERIFY(queue::leadHas(v.item()));
+
+        const QByteArray out = v.decide(1,
+            "\"$CTL\" queue accept $ID --for $KEY 'Done.'; \"$CTL\" queue send-back $ID --for stale1 'Late.'\n"
+            "\"$CTL\" queue escalate $ID 'No key.'\n"
+            "CORTLAND_SOCKET_PATH=$SANDBOX_SOCK \"$CTL\" queue escalate $ID --for $KEY 'It changes the scope.' --reply 'Drop the cache.'\n"
+            "\"$CTL\" queue send-back $ID --for $KEY 'Twice.'");
+        QVERIFY2(out.contains("Accepting " + v.id.toUtf8() + " is the person's: escalate it."), out.constData());
+        QVERIFY2(out.contains("That key isn't for the verdict") && out.contains("Reply to " + v.id.toUtf8() + "'s verdict with"), out.constData());
+        QVERIFY2(out.contains("verdict is the person's now"), out.constData());
+        QVERIFY(v.withYou(2));
+        const queue::Item it = v.item();
+        QCOMPARE(it.state, queue::State::Review);
+        QCOMPARE(it.leadNote, QStringLiteral("The lead escalated: It changes the scope."));
+        const QJsonObject shown = v.r.show(v.id);
+        const QJsonObject advice = shown.value(QStringLiteral("lead_advice")).toObject();
+        QCOMPARE(advice.value(QStringLiteral("text")).toString(), QStringLiteral("It changes the scope."));
+        QCOMPARE(advice.value(QStringLiteral("reply")).toString(), QStringLiteral("Drop the cache."));
+        QCOMPARE(v.lastReview().value(QStringLiteral("action")).toString(), QStringLiteral("lead_escalated"));
+        QCOMPARE(v.lastReview().value(QStringLiteral("text")).toString(), QStringLiteral("It changes the scope."));
+        const QJsonObject card = v.panel().value(QStringLiteral("needs")).toArray().first().toObject();
+        QCOMPARE(card.value(QStringLiteral("role")).toString(), QStringLiteral("review"));
+        QCOMPARE(card.value(QStringLiteral("signoff")).toString(), QStringLiteral("Finding 2."));
+        QCOMPARE(card.value(QStringLiteral("lead_note")).toString(), it.leadNote);
+        QTRY_VERIFY_WITH_TIMEOUT(v.r.taskFile(v.id).contains(QStringLiteral("(escalate)")), 5000);
+        QVERIFY(!v.r.q.rig.read(QStringLiteral("worker-got")).contains("Drop the cache."));
+    }
+
+    // review: accept: the lead may sign off, and it's recorded as the lead's.
+    void queueLeadAcceptsWhereAnAgentMay() {
+        VerdictRig v;
+        if (!QFileInfo(v.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(v.r.q.rig);
+        QVERIFY(v.ready("accept"));
+        QVERIFY(v.run());
+        QVERIFY(v.withLead(2));
+        const QString reviewed = v.item().reviewHead;
+        const QByteArray out = v.decide(1, "\"$CTL\" queue accept $ID --for $KEY 'The rest are follow-ups.'");
+        QTRY_VERIFY2_WITH_TIMEOUT(v.item().state == queue::State::Done, out.constData(), 10000);
+        QCOMPARE(v.item().acceptedBy, QStringLiteral("lead"));
+        QCOMPARE(v.item().acceptedCommit, reviewed);
+        QVERIFY(v.item().leadAsked.isEmpty());
+        QCOMPARE(v.lastReview().value(QStringLiteral("action")).toString(), QStringLiteral("lead_accepted"));
+        QCOMPARE(v.lastReview().value(QStringLiteral("text")).toString(), QStringLiteral("The rest are follow-ups."));
+        QTRY_VERIFY_WITH_TIMEOUT(v.r.taskFile(v.id).contains(QStringLiteral("The rest are follow-ups.")), 5000);
+        QVERIFY(!v.r.needsYou(v.id, QStringLiteral("review")));
+    }
+
+    // Weakened tests are yours, whichever agent would accept them.
+    void queueLeadDoesNotAcceptWeakenedTests() {
+        VerdictRig v;
+        if (!QFileInfo(v.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(v.r.q.rig);
+        v.work = "echo \"$n\" >>work.txt; rm -f tests/cart.test.ts";
+        QVERIFY(v.ready("accept"));
+        v.r.q.rig.write(QStringLiteral("repo/tests/cart.test.ts"), "it('adds', () => {\n  expect(add(1)).toBe(1)\n})\n");
+        v.r.q.rig.git({QStringLiteral("add"), QStringLiteral("tests")});
+        v.r.q.rig.git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("tests")});
+        QVERIFY(v.run());
+        QVERIFY(v.withLead(2));
+        const QByteArray out = v.decide(1, "\"$CTL\" queue accept $ID --for $KEY 'Fine.'");
+        QVERIFY2(out.contains("is the person's: escalate it.") && out.contains("test file deleted"), out.constData());
+        QVERIFY(queue::leadHas(v.item()));  // still its to send back or escalate
+    }
+
+    // No reply within lead_timeout, or its pane closed: yours, and why.
+    void queueLeadVerdictFallsBackToYou_data() {
+        QTest::addColumn<bool>("closes");
+        QTest::newRow("no reply") << false;
+        QTest::newRow("its pane closes") << true;
+    }
+    void queueLeadVerdictFallsBackToYou() {
+        QFETCH(bool, closes);
+        VerdictRig v;
+        if (!QFileInfo(v.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(v.r.q.rig);
+        QVERIFY(v.ready("send_back", closes ? "" : "lead_timeout = \"4s\"\n"));
+        QVERIFY(v.run());
+        QVERIFY(v.withLead(2));
+        QTRY_COMPARE_WITH_TIMEOUT(v.verdictsToLead(), 1, 10000);
+        if (closes) v.r.panes.front()->closeSession();
+        QVERIFY(v.withYou(2));
+        QCOMPARE(v.item().leadNote, closes ? QStringLiteral("The lead's pane closed before it answered")
+                                           : QStringLiteral("The lead didn't answer within 4s"));
+        QCOMPARE(v.actions(), (QStringList{QStringLiteral("sent_back"), QStringLiteral("for_you")}));
+        QCOMPARE(v.panel().value(QStringLiteral("needs")).toArray().size(), 1);
+        if (!closes) {
+            const QByteArray late = v.decide(1, "\"$CTL\" queue send-back $ID --for $KEY 'Late.'");
+            QVERIFY2(late.contains("verdict is the person's now"), late.constData());
+            QCOMPARE(v.item().state, queue::State::Review);
+        }
+    }
+
+    // No lead, review: suggest and needs_you: yours, as before, and the lead
+    // hears nothing.
+    void queueVerdictsThatAreStillYours_data() {
+        QTest::addColumn<QByteArray>("mode");
+        QTest::addColumn<QByteArray>("front");
+        QTest::addColumn<QByteArray>("last");
+        QTest::addColumn<int>("round");
+        QTest::newRow("lead: none") << QByteArray("send_back") << QByteArray("lead: none\n") << QByteArray("send_back") << 2;
+        QTest::newRow("suggest") << QByteArray("suggest") << QByteArray() << QByteArray("send_back") << 1;
+        QTest::newRow("needs_you") << QByteArray("send_back") << QByteArray() << QByteArray("needs_you") << 2;
+    }
+    void queueVerdictsThatAreStillYours() {
+        QFETCH(QByteArray, mode);
+        QFETCH(QByteArray, front);
+        QFETCH(QByteArray, last);
+        QFETCH(int, round);
+        VerdictRig v;
+        if (!QFileInfo(v.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(v.r.q.rig);
+        QVERIFY(v.ready(mode));
+        QVERIFY(v.run(front));
+        if (round > 1) {
+            QTRY_VERIFY_WITH_TIMEOUT(v.r.q.rig.read(QStringLiteral("verdict.out")).contains("sent_back"), 40000);
+            v.r.q.rig.write(QStringLiteral("verdict"), last);
+        }
+        QVERIFY(v.withYou(round));
+        QCOMPARE(v.item().verdict.toUtf8(), last);
+        QVERIFY(v.item().leadNote.isEmpty());
+        QCOMPARE(v.lastReview().value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
+        QTest::qWait(500);
+        QCOMPARE(v.verdictsToLead(), 0);
+    }
+
+    // You can decide while the lead has it: yours wins, its late reply is refused.
+    void queueYouDecideBeforeTheLead_data() {
+        QTest::addColumn<QByteArray>("action");
+        QTest::newRow("accept") << QByteArray("queue_accept");
+        QTest::newRow("send back") << QByteArray("queue_send_back");
+        QTest::newRow("drop") << QByteArray("queue_drop");
+    }
+    void queueYouDecideBeforeTheLead() {
+        QFETCH(QByteArray, action);
+        VerdictRig v;
+        if (!QFileInfo(v.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(v.r.q.rig);
+        QVERIFY(v.ready("accept"));
+        QVERIFY(v.run());
+        QVERIFY(v.withLead(2));
+        QTRY_VERIFY_WITH_TIMEOUT(!v.item().leadDelivered.isEmpty(), 20000);
+        const QJsonObject acted = v.act(action.constData(), QStringLiteral("Mine."));
+        QVERIFY2(acted.value(QStringLiteral("ok")).toBool(), qPrintable(acted.value(QStringLiteral("error")).toString()));
+        QVERIFY(v.item().leadAsked.isEmpty());
+        const QByteArray late = v.decide(1, "for a in send-back accept escalate; do \"$CTL\" queue $a $ID --for $KEY 'Late.' "
+                                            "&& echo TAKEN; done");
+        QVERIFY2(!late.isEmpty() && !late.contains("TAKEN"), late.constData());
+        QVERIFY(!v.r.q.rig.read(QStringLiteral("worker-got")).contains("Late."));
+        QVERIFY(v.item().acceptedBy != QLatin1String("lead"));
+    }
+
+    // Change the lead while the old one has a verdict: the new lead gets it,
+    // with a key of its own; none makes it yours.
+    void queueSetLeadHandsOnAVerdict() {
+        VerdictRig v;
+        if (!QFileInfo(v.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(v.r.q.rig);
+        QVERIFY(v.ready("send_back"));
+        QVERIFY(v.run());
+        QVERIFY(v.withLead(2));
+        QTRY_VERIFY_WITH_TIMEOUT(!v.item().leadDelivered.isEmpty(), 20000);
+        const QString old = v.item().leadAsked;
+        const QString fresh = v.r.agentPane({QStringLiteral("claude"), QStringLiteral("--resume"),
+                                             QUuid::createUuid().toString(QUuid::WithoutBraces)}, QStringLiteral("fresh"));
+        QVERIFY(mayLead(v.r, fresh));
+        QVERIFY(setLead(v.r, v.id, fresh).value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(v.r.q.rig.read(QStringLiteral("fresh-got")).contains("Finding 2."), 10000);
+        QVERIFY(v.item().leadAsked != old);
+        QVERIFY(v.decide(1, "\"$CTL\" queue send-back $ID --for $KEY 'Late.'").contains("Only " + v.id.toUtf8() + "'s lead"));
+        QVERIFY(!v.r.needsYou(v.id));
+        QVERIFY(setLead(v.r, v.id, QStringLiteral("none")).value(QStringLiteral("ok")).toBool());
+        QVERIFY(v.withYou(2));
+        QCOMPARE(v.item().leadNote, QStringLiteral("Not asked the lead: you set the lead to none"));
     }
 
     // Ask an agent (docs/queue.md, "Ask an agent"), the lead's way: the lead

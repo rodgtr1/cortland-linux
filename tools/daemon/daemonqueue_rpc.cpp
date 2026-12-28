@@ -396,6 +396,11 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
     // An answer or escalation is the item's lead's alone, from its pane.
     if (action == QLatin1String("queue_answer") || action == QLatin1String("queue_escalate"))
         return queueLeadReply(conn, action, r, callerPane);
+    // So is its decision on a verdict it was sent, which names the verdict's
+    // key; without one these are yours, from no agent's pane (below).
+    if ((action == QLatin1String("queue_send_back") || action == QLatin1String("queue_accept")) &&
+        r.contains(QStringLiteral("for")))
+        return queueLeadReply(conn, action, r, callerPane);
     // A draft of your answer is the asked pane's alone, from that pane.
     if (action == QLatin1String("queue_draft")) return queueDraft(conn, r, callerPane, conn->restricted());
     const bool restricted = conn->restricted();
@@ -975,6 +980,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                 item[QStringLiteral("draft")] = d;
                         }
                     }
+                    // In review: the lead's escalation of its verdict.
+                    if (item.value(QStringLiteral("state")).toString() == QLatin1String("review"))
+                        if (const auto it = queue::loadItem(qdir, item.value(QStringLiteral("id")).toString()))
+                            if (const QJsonObject a = queueLeadAdvice(qdir, *it); !a.isEmpty())
+                                item[QStringLiteral("lead_advice")] = a;
                     // Stopped by a host its sandbox refused, and all it refused.
                     // Not for a sandboxed caller, who may not see that pane:
                     // the lines have config.toml's lists in them.
