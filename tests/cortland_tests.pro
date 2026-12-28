@@ -68,6 +68,7 @@ HEADERS += \
     ../src/agentinbox.h \
     ../src/taskboard.h \
     ../src/queue.h \
+    ../src/queuetimeline.h \
     ../src/queuemodel.h \
     ../src/markdowntext.h \
     ../src/editor/markdownreader.h \
@@ -163,6 +164,7 @@ SOURCES += \
     ../src/agentinbox.cpp \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
+    ../src/queuetimeline.cpp \
     ../src/queuenext.cpp \
     ../src/queuecandidate.cpp \
     ../src/queueoverlap.cpp \

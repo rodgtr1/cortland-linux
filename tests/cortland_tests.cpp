@@ -1045,6 +1045,11 @@ struct QueueHarness {
         }
         window.show();
     }
+    // Opens a closed section of the drawer, as a tap on its row does.
+    void openFold(const char* name) {
+        QMetaObject::invokeMethod(find("queueDrawer"), "setOpen", Q_ARG(QVariant, QString::fromLatin1(name)), Q_ARG(QVariant, true));
+        QTest::qWait(30);  // laid out with the next frame
+    }
     // The visible Text showing exactly `text`, through the item tree.
     QQuickItem* findText(const QString& text, QQuickItem* in = nullptr) {
         if (!in) in = qobject_cast<QQuickItem*>(view);
@@ -22383,6 +22388,8 @@ private slots:
             h.view->setProperty("detail", QVariantMap{{"id", "q3"}, {"spec", spec}, {"file", repo.path() + "/q3.md"},
                                                      {"report", "# Done\n\n* **Built** it; ran `make`."}});
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            h.openFold("spec");
+            h.openFold("report");
             for (const char* name : {"queueSpec", "queueReport"}) {
                 QQuickItem* md = h.find(name);
                 QVERIFY2(md, name);
@@ -23846,6 +23853,8 @@ private slots:
             QVERIFY(!h.view->property("reviewOpen").toBool());
             QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
             QTRY_VERIFY(!box->isVisible());
+            h.openFold("done_when");
+            h.openFold("report");
             QQuickItem* drawerDone = h.find("queueDoneWhen");
             QVERIFY(drawerDone && drawerDone->isVisible());
             QTRY_VERIFY(plain(drawerDone).contains("box opens"));
@@ -23869,9 +23878,9 @@ private slots:
             bare.remove("done_when");
             h.view->setProperty("detail", bare);
             QTRY_COMPARE(plain(drawerDone).trimmed(), QString("The repository's checks pass."));
-            // Not in review (a running item): no Done when.
+            // Another item's starts closed.
             QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
-            QTRY_VERIFY(!h.find("queueDrawerDoneWhen")->isVisible());
+            QTRY_VERIFY(!h.find("queueDoneWhen")->isVisible());
 
             // The card's Send back: the box, its feedback box focused.
             QMetaObject::invokeMethod(h.view, "closeDrawer");
@@ -23939,6 +23948,7 @@ private slots:
         QTRY_VERIFY(h.view->property("drawerOpen").toBool());
         h.view->setProperty("detail", detail);
         QTRY_VERIFY(h.find("queueDrawerAgentReview")->isVisible());
+        h.openFold("review");
         QTRY_COMPARE(h.find("queueDrawerLeadVerdict")->property("signoff").toString(), note);
         QTRY_COMPARE(h.find("queueFeedback")->property("text").toString(), QString("Drop the cache and its setting."));
         QVERIFY(h.find("queueFeedbackLabel")->property("text").toString().contains("proposed by the lead"));
@@ -24057,6 +24067,7 @@ private slots:
         QTRY_VERIFY(h.find("queueDrawerWithLead")->isVisible());
         QVERIFY(h.find("queueDrawerLeadVerdict")->property("signoff").toString().isEmpty());
         QVERIFY(h.find("queueDrawerSendBack")->isVisible());
+        h.openFold("review");
         QVERIFY(h.findText("Review 3 (opus) · send it back · went to the lead"));
         if (const QString dir = qEnvironmentVariable("CORTLAND_TEST_SHOTS"); !dir.isEmpty()) {
             QTest::qWait(400);
@@ -24129,6 +24140,7 @@ private slots:
         QTRY_VERIFY(h.view->property("drawerOpen").toBool());
         h.view->setProperty("detail", detail);
         QTRY_VERIFY(h.find("queueDrawerAgentReview")->isVisible());
+        h.openFold("review");
         QVERIFY(h.find("queueDrawerVerdictBanner")->isVisible());
         QCOMPARE(h.find("queueDrawerVerdictBanner")->property("headline").toString(), QString("Agent says send it back"));
         QVERIFY(h.find("queueDrawerSendBack")->property("primary").toBool());
@@ -24155,6 +24167,124 @@ private slots:
         const QVariantMap failing{{"checks", "fail"}};
         QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, failing));
         QVERIFY(line.toString().isEmpty());
+    }
+
+    // The drawer's timeline (docs/queue.md, "The timeline"): what needs you,
+    // then the steps with their times and why each send back, then the long
+    // text as closed rows in order. A step or a line of earlier rounds opens
+    // on a tap. The rows and cards say the same step.
+    void queueDrawerShowsTheTimeline() {
+        auto step = [](const char* state, const char* text, double ms = -1, QVariantMap more = {}) {
+            more["key"] = QString("%1:%2").arg(QLatin1String(text)).arg(ms);
+            more["state"] = QLatin1String(state);
+            more["text"] = QString::fromUtf8(text);
+            if (ms >= 0) more["ms"] = ms;
+            return more;
+        };
+        const double min = 60000;
+        const QString since = QDateTime::currentDateTimeUtc().addSecs(-725).toString(Qt::ISODateWithMs);
+        const QVariantMap back{{"reason", "An update loses track of whether Enter is safe."},
+                               {"body", "An update loses track of whether Enter is safe.\n\nSee **src/a.cpp**."}};
+        const QVariantMap checks{{"checks", QVariantList{QVariantMap{{"name", "build"}, {"state", "passed"}, {"ms", 61000}},
+                                                         QVariantMap{{"name", "daemon"}, {"state", "failed"}, {"ms", 5000}}}}};
+        const QVariantList steps{
+            step("fold", "2 earlier rounds", 70 * min, {{"steps", QVariantList{step("done", "Worker wrote the code", 50 * min)}}}),
+            step("done", "Worker fixed it", 18 * min), step("failed", "Checks failed: daemon", 20000, checks),
+            step("failed", "Reviewer sent it back", min, back), step("done", "Worker with no time"),
+            step("now", "Worker is fixing it", -1, {{"since", since}}), step("next", "Checks"), step("next", "Review")};
+        const QString line = "Fixing what the reviewer found · round 3 · 12m (1h 16m in all)";
+        const QVariantMap item{{"id", "q8"}, {"title", "Make the box"}, {"state", "running"}, {"status", line},
+                               {"headline", "Fixing what the reviewer found · round 3 · 1h 16m so far"},
+                               {"step", QVariantMap{{"text", "Fixing what the reviewer found"}}},
+                               {"role", "running"}, {"dot", "filled"}, {"where", "Loose item"}, {"checks", "pass"}};
+        FakeQueueModel::s_loose = {item};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        for (const int width : {300, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            // The sidebar's row: the step alone.
+            if (width < 620) QTRY_VERIFY(h.findText("q8 · Fixing what the reviewer found"));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+            QVariantMap detail{{"id", "q8"}, {"spec", "The whole ask."}, {"report", "What came of it."}, {"timeline", QVariantMap{{"steps", steps}}},
+                               {"checks_results", QVariantList{QVariantMap{{"name", "app"}, {"state", "passed"}}}},
+                               {"evidence", QVariantList{QVariantMap{{"name", "log.txt"}, {"kind", "text"}, {"path", "/tmp/log.txt"}}}},
+                               {"reviews", QVariantList{QVariantMap{{"round", 1}, {"label", "send it back"}, {"text", "Whole."}}}}};
+            h.view->setProperty("detail", detail);
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            QCOMPARE(h.find("queueDrawerHeadline")->property("text").toString(),
+                     QString("Fixing what the reviewer found · round 3 · 1h 16m so far"));
+            auto words = [&](int i) { return h.find("queueStepText:" + QString::number(i))->property("text").toString(); };
+            auto time = [&](int i) { return h.find("queueStepTime:" + QString::number(i))->property("text").toString(); };
+            QTRY_VERIFY(h.find("queueStepText:7"));
+            QCOMPARE(words(0), QString("2 earlier rounds"));
+            QCOMPARE(time(0), QString("1h 10m"));
+            QCOMPARE(time(2), QString("<1m"));
+            QCOMPARE(time(4), QString());  // not recorded: left out
+            QCOMPARE(time(5), QString("12m"));
+            QCOMPARE(time(7), QString());
+            QQuickItem* reason = h.find("queueStepReason:3");
+            QVERIFY(reason && reason->isVisible());
+            QCOMPARE(reason->property("text").toString(), back.value("reason").toString());
+            QVERIFY(reason->property("lineCount").toInt() <= 2);
+            // The long text under it, in order and closed.
+            double y = h.find("queueStep:7")->mapToScene(QPointF(0, 0)).y();
+            for (const char* name : {"queueFoldSpec", "queueDrawerDoneWhen", "queueFoldReport", "queueEvidence", "queueDrawerAgentReview",
+                                     "queueFoldChecks"}) {
+                QQuickItem* fold = h.find(name);
+                QVERIFY2(fold && fold->isVisible() && !fold->property("open").toBool(), name);
+                const double at = fold->mapToScene(QPointF(0, 0)).y();
+                QVERIFY2(at > y, name);
+                y = at;
+            }
+            QVERIFY(!h.find("queueSpec")->isVisible());
+            // Each opens on a tap.
+            h.tapVisible(h.find("queueStepText:3"));
+            QTRY_VERIFY(h.find("queueStepBody:3"));
+            QVERIFY(!reason->isVisible());
+            h.tapVisible(h.find("queueStepText:2"));
+            QTRY_VERIFY(h.findText("✕ daemon"));
+            QVERIFY(h.findText("1m 1s"));
+            h.tapVisible(h.find("queueStepText:0"));
+            QTRY_COMPARE(words(1), QString("Worker wrote the code"));
+            h.tapVisible(h.find("queueFoldSpecRow"));
+            QTRY_VERIFY(h.find("queueSpec")->isVisible());
+            // A refresh keeps what's open.
+            h.view->setProperty("detail", QVariantMap(detail));
+            QTRY_COMPARE(words(1), QString("Worker wrote the code"));
+            QVERIFY(h.find("queueSpec")->isVisible());
+        }
+
+        // Finished: what came of it, in place of a bare "Done" (or, opened
+        // from its PR card, nothing).
+        for (const char* status : {"Done", ""}) {
+            FakeQueueModel::s_loose = {QVariantMap{{"id", "q8"}, {"title", "Make the box"}, {"state", "done"}, {"status", status},
+                                                   {"role", "done"}, {"dot", "filled"}, {"where", "loose"}}};
+            QueueHarness h(1000);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"timeline", QVariantMap{{"steps", QVariantList{step("done", "Accepted")}},
+                                                                                            {"headline", "Accepted · 2 rounds · 3m in all"}}}});
+            QTRY_COMPARE(h.find("queueDrawerHeadline")->property("text").toString(), QString("Accepted · 2 rounds · 3m in all"));
+        }
+
+        // Yours to decide: the verdict and its buttons come first.
+        QVariantMap review = item;
+        review["state"] = review["role"] = "review";
+        review["verdict"] = "accept";
+        review["verdict_label"] = "approved";
+        review["verdict_text"] = "Looks right.";
+        FakeQueueModel::s_loose = {review};
+        QueueHarness h(1000);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"spec", "x"}, {"timeline", QVariantMap{{"steps", steps}}}});
+        QTRY_VERIFY(h.find("queueStep:0") && h.find("queueStep:0")->isVisible());
+        QTRY_VERIFY(h.find("queueDrawerVerdictBanner")->isVisible());
+        QCOMPARE(h.find("queueDrawerVerdictBanner")->property("signoff").toString(), QString("Looks right."));
+        for (const char* name : {"queueDrawerVerdictBanner", "queueDrawerAccept", "queueDrawerSendBack"})
+            QTRY_VERIFY2(h.find(name)->mapToScene(QPointF(0, 0)).y() < h.find("queueStep:0")->mapToScene(QPointF(0, 0)).y(), name);
     }
 
     // Under agent review the item isn't yours yet: the drawer has no Accept
@@ -25508,6 +25638,7 @@ private slots:
         h.view->setProperty("detail", detail);
         QTRY_VERIFY(h.view->property("drawerOpen").toBool());
         QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        h.openFold("checks");
         QQuickItem* checks = h.find("queueDrawerChecks");
         QVERIFY(checks);
         auto inChecks = [&](const char* name) -> QQuickItem* {
@@ -25770,10 +25901,10 @@ private slots:
             QVERIFY(notesLink && videoLink && notesLink->isVisible());
 
             QSignalSpy opened(h.view, SIGNAL(openFile(QString)));
-            h.tap(thumb);
+            h.tapVisible(thumb);
             QTRY_COMPARE(opened.count(), 1);
             QCOMPARE(opened.takeFirst().first().toString(), after);
-            h.tap(notesLink);
+            h.tapVisible(notesLink);
             QTRY_COMPARE(opened.count(), 1);
             QCOMPARE(opened.takeFirst().first().toString(), notes);
             // A video goes to the model's check as it's opened (by its
@@ -25781,13 +25912,13 @@ private slots:
             catcher.urls.clear();
             FakeQueueModel::s_videoOpens.clear();
             FakeQueueModel::s_videoOk = true;
-            h.tap(videoLink);
+            h.tapVisible(videoLink);
             QTRY_COMPARE(FakeQueueModel::s_videoOpens, QStringList{"q8 " + video});
             QTest::qWait(50);
             QCOMPARE(opened.count(), 0);
             // ...or, when it isn't one after all, the editor does.
             FakeQueueModel::s_videoOk = false;
-            h.tap(videoLink);
+            h.tapVisible(videoLink);
             QTRY_COMPARE(opened.count(), 1);
             QCOMPARE(opened.takeFirst().first().toString(), video);
             QCOMPARE(FakeQueueModel::s_videoOpens.size(), 2);
@@ -25796,7 +25927,7 @@ private slots:
             for (const QString& path : {desktop, script, fake}) {
                 QQuickItem* l = h.find("queueEvidenceLink:" + QFileInfo(path).fileName());
                 QVERIFY(l && l->isVisible());
-                h.tap(l);
+                h.tapVisible(l);
                 QTRY_COMPARE(opened.count(), 1);
                 QCOMPARE(opened.takeFirst().first().toString(), path);
             }

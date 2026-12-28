@@ -1799,6 +1799,7 @@ void DaemonServer::queueHoldChecks(const QString& root, const QString& id) {
     const auto it = queue::loadItem(queue::queueDir(root), id);
     if (!it || it->state != queue::State::Checking) return;
     q.windowWaiting.insert(id, trigger);
+    queue::noteTimelineEvent(queue::queueDir(root), id, {{QStringLiteral("event"), QStringLiteral("checks_held")}});
     qInfo("queue %s: %s's checks wait for a window to run in", qPrintable(root), qPrintable(id));
     if (m_tasks.contains(it->task))
         logToTask(m_tasks[it->task], QStringLiteral("Cortland"), QString(), QStringLiteral("note"),

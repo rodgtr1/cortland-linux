@@ -202,7 +202,10 @@ void DaemonServer::gateStart(quint64 id) {
     QSet<QString> roots;
     for (const GateCall& c : std::as_const(pending)) {
         ++ticket.running;
-        if (!c.item.isEmpty()) roots.insert(c.queueRoot);
+        if (c.item.isEmpty()) continue;
+        roots.insert(c.queueRoot);
+        // Its wait for a slot ends here, for its timeline.
+        queue::noteTimelineEvent(queue::queueDir(c.queueRoot), c.item, {{QStringLiteral("event"), QStringLiteral("checks_started")}});
     }
     if (ticket.running == 0) {
         // Nobody left to run them for: the permit goes to the next.
@@ -313,7 +316,17 @@ void DaemonServer::checkWaitsRestart(const QString& root, const queue::Item& ite
     for (auto it = m_checkWaits.begin(); it != m_checkWaits.end();) {
         if (!it->of(root, item)) {
             ++it;
-        } else if (it->alive && !it->alive()) {
+            continue;
+        }
+        // Kept for its timeline, where it isn't the worker's time.
+        const qint64 until = it->alive && !it->alive() ? it->seenMs : nowMs;
+        if (until - it->sinceMs >= 1000) {
+            auto at = [](qint64 ms) { return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC).toString(Qt::ISODateWithMs); };
+            queue::noteTimelineEvent(queue::queueDir(root), item.id, {{QStringLiteral("event"), QStringLiteral("waited")},
+                                                                      {QStringLiteral("from"), at(it->sinceMs)},
+                                                                      {QStringLiteral("at"), at(until)}});
+        }
+        if (it->alive && !it->alive()) {
             it = m_checkWaits.erase(it);
         } else {
             it->sinceMs = it->seenMs = nowMs;

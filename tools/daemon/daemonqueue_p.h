@@ -7,6 +7,7 @@
 #include "gitservice.h"
 #include "queue.h"
 #include "queuecandidate.h"
+#include "queuetimeline.h"
 #include "queuererun.h"
 #include "taskboard.h"
 
