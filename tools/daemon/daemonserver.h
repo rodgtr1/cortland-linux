@@ -530,10 +530,10 @@ private:
     bool mailStillWanted(const QString& paneId, const MailTag& tag) const;
     void scheduleFlush(const QString& paneId, int ms);
     // Keys for a pane's input box (DaemonSession::feedInputBox). When they
-    // leave it empty of mail Cortland couldn't confirm, the Queue's notes
-    // about that mail go too.
+    // send or clear mail Cortland couldn't confirm, whatever they type after
+    // it, the Queue's notes about that mail go too.
     bool feedInputBox(DaemonSession* s, const QByteArray& bytes);
-    // `paneId`'s box is empty again: clears the notes that mail may sit
+    // `paneId`'s box has none of Cortland's mail any more: clears the notes that mail may sit
     // unsent there (`questionsOnly`: a lead's questions', not other mail's).
     void mailBoxEmptied(const QString& paneId, bool questionsOnly = false);
     // A queue worker's pane: its item, for mail to it (empty: not one).

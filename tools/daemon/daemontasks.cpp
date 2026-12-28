@@ -636,7 +636,8 @@ bool DaemonSession::feedInputBox(const QByteArray& bytes) {
 bool DaemonServer::feedInputBox(DaemonSession* s, const QByteArray& bytes) {
     const bool mail = s->inputBox.mail();
     const bool pressed = s->feedInputBox(bytes);
-    if (mail && !s->inputBox.draft()) mailBoxEmptied(s->paneId());
+    // (Gone even when the same keys left a draft of their own there.)
+    if (mail && !s->inputBox.mail()) mailBoxEmptied(s->paneId());
     return pressed;
 }
 
@@ -771,9 +772,9 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             if (!s->runsAgent()) return leftInBox(QStringLiteral("the agent stopped before it took the message"));
             // Keys there during the lead's turn: the question stays the
             // lead's until that turn is over. Text still in the box then
-            // holds it as any draft does (`own` is false, so no Enter); an
-            // empty box means they sent or cleared it.
-            if (!s->inputBox.draft() && state != QLatin1String("working"))
+            // holds it as any draft does (`own` is false, so no Enter); a box
+            // without it, empty or not, means they sent or cleared it.
+            if (!s->inputBox.mail() && state != QLatin1String("working"))
                 return leftInBox(QStringLiteral("someone typed in the pane before the agent took the message"));
         }
         // Only Cortland's own mail can be in the box, and the pane has shown
@@ -986,8 +987,9 @@ void DaemonServer::mailOutcome(const QString& paneId, const MailTag& tag, MailOu
             // text, if it's in the box, goes ahead of the next mail there.
             if (!asked) return;
             const DaemonSession* s = findSessionByPaneId(paneId);
-            if (!s || s->exited || !s->inputBox.draft()) {
-                // Not in the box (its pane closed, or they sent or cleared it).
+            if (!s || s->exited || !s->inputBox.mail()) {
+                // Not in the box (its pane closed, or they sent or cleared
+                // it): a draft there now is all theirs.
                 queueLeadFallback(tag.root, *it,
                                   QStringLiteral("Cortland couldn't confirm the %1 was sent: %2").arg(what, why),
                                   QStringLiteral("fallback"), QStringLiteral("Cortland"));

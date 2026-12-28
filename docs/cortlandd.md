@@ -854,7 +854,8 @@ frames (`kProtocolVersion` remains `2`):
   agent, or is typed. `queue_unsent_clear` says the box is empty: refused when
   text may have come in since the person looked (`look`, `seen`), saved before
   any mail goes, and never applied to a message being typed. An `unconfirmed`
-  note goes by itself when keys leave the box empty, the agent takes what was
+  note goes by itself when keys send or clear what was in the box (also when
+  the same keys go on to type a new draft), the agent takes what was
   left there, the pane's agent ends (a question's), or the item moves on
   (`queue::apply`); a question settled or not in the box gets none. A question that can't go
   (waiting 20 s on the person's draft, typing or prompt, or unconfirmed)

@@ -18389,6 +18389,56 @@ private slots:
         QVERIFY(m.r.item(one)->unsentPane.isEmpty() && m.r.item(one)->unsentNote.isEmpty());
     }
 
+    // The person clears Cortland's leftover and starts a draft of their own
+    // in the same keys: the card goes, or never comes when they did it before
+    // Cortland knew the lead hadn't taken the question. Their draft is never
+    // sent or typed over, by a later question either.
+    void agentMailClearedAndRetypedAtOnce_data() {
+        QTest::addColumn<bool>("early");
+        QTest::newRow("after the card") << false;
+        QTest::newRow("before the delivery check") << true;
+    }
+    void agentMailClearedAndRetypedAtOnce() {
+        QFETCH(bool, early);
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), one = QStringLiteral("qwtam"), two = QStringLiteral("qwtan");
+        const QString lead = m.agent(a);
+        QVERIFY(!lead.isEmpty());
+        if (early) {  // time to type before Cortland gives up on the Enter
+            auto* server = m.r.q.rig.daemon->server;
+            QMetaObject::invokeMethod(server, [=] { server->setMailWaitsForTest(1500, 8000); }, Qt::BlockingQueuedConnection);
+        }
+        m.mode(a, "ignore-enter");
+        m.ask(lead, one, QStringLiteral("earlier"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.raw(a).count('\r'), 1, 5000);
+        if (early) QVERIFY(!m.r.item(one)->leadAsked.isEmpty());
+        else QTRY_COMPARE_WITH_TIMEOUT(m.r.item(one)->unsent, QStringLiteral("question"), 8000);
+        m.type(lead, "\x03mine");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("mine"), 5000);
+        if (early)
+            QTRY_COMPARE_WITH_TIMEOUT(m.r.item(one)->leadNote,
+                                      QStringLiteral("Cortland couldn't confirm the question to the lead was sent: "
+                                                     "someone typed in the pane before the agent took the message"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(one)->unsent.isEmpty(), 5000);
+        m.mode(a, "");
+        m.ask(lead, two, QStringLiteral("later"));
+        QTRY_VERIFY2_WITH_TIMEOUT(m.r.item(two)->leadNote.startsWith(QStringLiteral("Not sent to the lead")),
+                                  qPrintable(m.r.item(two)->leadNote), 10000);
+        QVERIFY(m.r.item(one)->unsent.isEmpty() && m.r.item(one)->unsentNote.isEmpty());
+        QVERIFY(m.r.item(two)->unsent.isEmpty());
+        QCOMPARE(m.box(a), QStringLiteral("mine"));
+        QCOMPARE(m.raw(a).count('\r'), 1);
+        QVERIFY(!m.raw(a).contains("later"));
+        QVERIFY(m.submitted(a).isEmpty());
+        // Cleared by itself: the box is free, and no card comes back.
+        m.type(lead, "\x03");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QString(), 5000);
+        QTest::qWait(500);
+        QVERIFY(m.r.item(one)->unsent.isEmpty());
+    }
+
     // A real worker's question the lead's Enter was ignored on: its Unsent
     // note goes when the person answers it, with the text still in the box.
     void agentMailUnsentGoesWithTheAnswer() {
