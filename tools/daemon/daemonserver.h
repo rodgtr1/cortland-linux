@@ -1077,9 +1077,12 @@ private:
     // The reviews that wait for a window: one just attached. As
     // queueRunHeldChecks, up to `tries` times while it puts its panes back.
     void queueRunHeldReviews(int tries);
-    // Closes the panes of reviewers of `task` that opened too late for
-    // Cortland to hear of it (their window went), so aren't its workers.
-    void queueCloseStrayReviewers(const taskboard::Task& task);
+    // A reviewer whose pane opened but whose window went before saying so:
+    // its queue task doesn't have it as a worker, so it's no review's.
+    bool queueStrayReviewer(const DaemonSession& session) const;
+    // Closes their panes: when a reviewer's start fails, when one opens
+    // later still (handleSpawn), and before another starts.
+    void queueCloseStrayReviewers();
     // Weakened tests (docs/queue.md): keeps a scan on the item it's of, and
     // scans one that went to review with no agent to review it.
     void queueRecordWeakened(const QString& root, queue::Item& item, int reported, const daemonqueue::WeakenedScan& scan);

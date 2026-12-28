@@ -1744,7 +1744,8 @@ not yours (no Needs you, notification or verdict), across a `cortlandd`
 restart or upgrade too. It starts by itself, once, when a window opens (once
 the window has its worker's pane back, or after 10 seconds). A window that
 closes while the reviewer's pane is opening counts as no window: the same
-review waits, or starts in another window that's open. Decide without the
+review waits, or starts in another window that's open. If that pane opened
+all the same, even later, its reviewer is stopped. Decide without the
 reviewer works while it waits; so do Drop and Retry, and none of them leaves
 a reviewer to start later. Send back is refused until you decide without the
 reviewer, as during any review. An item whose review was skipped for want of

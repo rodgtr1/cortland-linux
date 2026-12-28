@@ -402,6 +402,9 @@ struct QueueWindow {
     // Refuses a pane_split with the error it returns (empty: opens it), as a
     // window that can't open the pane.
     std::function<QString(const QJsonObject&)> refuseSplit;
+    // Opens the pane of a pane_split it's true for but never says so, as a
+    // window that closes in between.
+    std::function<bool(const QJsonObject&)> unanswered;
     // verify_run is answered only once released (releaseVerify), as checks
     // that take a while: what cortlandd lets run at once can be seen.
     // Where a pane opens (empty: cwd), as a window opens it in its worktree.
@@ -495,6 +498,7 @@ struct QueueWindow {
             resp[QStringLiteral("result")] =
                 QJsonObject{{QStringLiteral("pane"), QJsonObject{{QStringLiteral("pane_id"), paneId}}}};
         }
+        if (isSplit && unanswered && unanswered(req)) return;
         win.sendForwardResponse(reqId, resp);
     }
     QList<QJsonObject> requests(const QString& action) const {
@@ -13210,15 +13214,19 @@ private slots:
     }
 
     // The window closes as the reviewer's pane opens: the review waits, as
-    // with no window, not a failed one. A pane that opened all the same, but
-    // too late to be this review's, closes when the review starts again.
+    // with no window, not a failed one. A pane that opened all the same, before
+    // the window went or after, isn't the review's: its reviewer is stopped,
+    // whether the review starts again or you decide, drop or retry instead.
     void queueReviewerWindowClosesAsItStarts_data() {
-        QTest::addColumn<bool>("opened");
-        QTest::newRow("its pane never opened") << false;
-        QTest::newRow("its pane opened unheard") << true;
+        QTest::addColumn<QString>("pane");
+        QTest::addColumn<QString>("then");
+        for (const char* pane : {"never opens", "opened unheard", "opens late"})
+            for (const char* then : {"reopen", "decide", "drop", "retry"})
+                QTest::addRow("%s, %s", pane, then) << QString::fromLatin1(pane) << QString::fromLatin1(then);
     }
     void queueReviewerWindowClosesAsItStarts() {
-        QFETCH(bool, opened);
+        QFETCH(QString, pane);
+        QFETCH(QString, then);
         ReviewRig r;
         if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
         wire(r.q.rig);
@@ -13227,20 +13235,13 @@ private slots:
         r.q.window->commandPanes = true;
         r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
         r.verdict("accept", "Looks right.");
-        r.q.window->splitDelay = [opened](const QJsonObject& req) {
-            const bool reviewer = QJsonDocument(req.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh");
-            return !reviewer ? 0 : opened ? 1500 : 600000;
+        auto isReviewer = [](const QJsonObject& req) {
+            return QJsonDocument(req.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh");
         };
-        const QString id = QStringLiteral("qwaic");
-        r.add(id);
-        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
-        r.q.rig.write(QStringLiteral("go"), "");
-        QTRY_COMPARE_WITH_TIMEOUT(r.reviewerSplits().size(), 1, 40000);
-        const QHash<QString, QString> panes = closeWindow(r);
-        QTRY_VERIFY_WITH_TIMEOUT(r.show(id).value(QStringLiteral("waits_for_window")).toBool(), 5000);
-        reviewWaits(r, id);
-        if (QTest::currentTestFailed()) return;
-        QString stray;
+        const bool unheard = pane == QLatin1String("opened unheard"), late = pane == QLatin1String("opens late");
+        if (unheard) r.q.window->unanswered = isReviewer;
+        // Late: once what's done below (but reopening) is done.
+        else r.q.window->splitDelay = [=](const QJsonObject& req) { return !isReviewer(req) ? 0 : late ? 5000 : 600000; };
         auto livePanes = [&] {
             QStringList out;
             for (const QJsonValue& v : r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
@@ -13248,27 +13249,58 @@ private slots:
                 if (!v.toObject().value(QStringLiteral("exited")).toBool()) out << v.toObject().value(QStringLiteral("pane_id")).toString();
             return out;
         };
-        if (opened) {
+        const QString id = QStringLiteral("qwaic");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->byPane.size(), 1, 30000);
+        const QString worker = r.q.window->byPane.keys().first();
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.reviewerSplits().size(), 1, 40000);
+        QHash<QString, QString> panes;
+        QString stray;
+        if (unheard) {
+            QTRY_COMPARE_WITH_TIMEOUT(r.q.window->byPane.size(), 2, 5000);
+            for (const QString& p : r.q.window->byPane.keys())
+                if (p != worker) stray = p;
+            QTRY_VERIFY_WITH_TIMEOUT(livePanes().contains(stray), 5000);
+        }
+        panes = closeWindow(r);
+        panes.remove(stray);
+        QTRY_VERIFY_WITH_TIMEOUT(r.show(id).value(QStringLiteral("waits_for_window")).toBool(), 5000);
+        if (then == QLatin1String("reopen")) {
+            reviewWaits(r, id);
+            if (QTest::currentTestFailed()) return;
+        } else {
+            if (then == QLatin1String("retry"))  // so its next run doesn't start here
+                QVERIFY(r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), r.q.root}})
+                            .value(QStringLiteral("ok")).toBool());
+            const QJsonObject res = queueAct(r, qPrintable(QStringLiteral("queue_") + then), id);
+            QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        }
+        if (late) {
+            QVERIFY(r.q.window->byPane.isEmpty());  // not open yet
             QTRY_COMPARE_WITH_TIMEOUT(r.q.window->byPane.size(), 1, 10000);
             stray = r.q.window->byPane.keys().first();
-            // Its verdict isn't the review's.
-            QTRY_VERIFY_WITH_TIMEOUT(!r.q.rig.read(QStringLiteral("verdict.out")).isEmpty(), 10000);
-            QVERIFY(r.item(id)->verdict.isEmpty());
-            QVERIFY(livePanes().contains(stray));
         }
+        // Stopped by itself, with no window and no other reviewer to start.
+        if (!stray.isEmpty()) QTRY_VERIFY_WITH_TIMEOUT(!livePanes().contains(stray), 5000);
+        if (then == QLatin1String("drop") || then == QLatin1String("retry")) panes.clear();  // its worker's went too
+        QCOMPARE(livePanes().size(), panes.size());
+
         r.q.window->splitDelay = {};
+        r.q.window->unanswered = {};
         r.q.window->forwarded.clear();
         QVERIFY(reopenWindow(r, panes));
-        reviewedOnce(r, id, QStringLiteral("accept"));
-        if (QTest::currentTestFailed()) return;
-        QVERIFY(!r.taskFile(id).contains(QStringLiteral("couldn't start")));
-        if (opened) {
-            // The window, which has that pane, was asked to close it; the reviewer's own wasn't until its verdict.
-            QStringList closed;
-            for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
-                closed << c.value(QStringLiteral("pane_id")).toString();
-            QCOMPARE(closed.value(0), stray);
-            QCOMPARE(closed.count(stray), 1);
+        if (then == QLatin1String("reopen")) {
+            reviewedOnce(r, id, QStringLiteral("accept"));
+            if (QTest::currentTestFailed()) return;
+            QVERIFY(!r.taskFile(id).contains(QStringLiteral("couldn't start")));
+        } else {
+            QTest::qWait(3000);
+            QVERIFY(r.reviewerSplits().isEmpty());
+            QVERIFY(!queue::reviewing(*r.item(id)));
+            QVERIFY(r.item(id)->verdict.isEmpty());
+            QCOMPARE(livePanes().size(), panes.size());
         }
     }
 
