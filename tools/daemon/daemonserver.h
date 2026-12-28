@@ -725,6 +725,19 @@ private:
             qint64 nextMs = 0;  // when the next round is due (0: no PR is open)
         };
         PrWatch prWatch;
+        // The leads of its items, each as last told (lead_pane),
+        // by lead and conversation (queueWatchLeads).
+        struct LeadSeen {
+            queue::Item item;  // what queueLeadJson reads of one it leads
+            QJsonObject told;
+        };
+        QHash<QString, LeadSeen> leads;
+        // Its unfinished items with a lead (queue::ledItems), as last read
+        // from its files, and whether they're being read, or must be again
+        // once they are (queueReadLed).
+        QJsonArray led;
+        bool ledReading = false;
+        bool ledAgain = false;
         // Each unit's integration status, as queue_list or queue_show last
         // read it (queueViewsRead).
         QHash<QString, QString> viewStatus;
@@ -912,6 +925,10 @@ private:
     // A worker's cost from its telemetry: budget_usd.
     void queueWorkerCost(const QString& paneId, double costUsd);
     QTimer* m_queueClock = nullptr;
+    QTimer* m_queueLeadWatch = nullptr;  // queueWatchLeads
+    QJsonArray m_queueLedTold;           // queuePushLed
+    QTimer* m_queueLook = nullptr;       // queueLookForQueues
+    QSet<QString> m_queueLooked;         // the directories it looked in
     QFileSystemWatcher* m_queueWatcher = nullptr;
     // Mail and events for a queue lead; true when `childId` reports to one.
     bool queueWorkerEvent(const QString& childId, const QJsonObject& event);
@@ -1131,6 +1148,31 @@ private:
     // Where something that's the lead's first goes: its pane, or the one its
     // conversation moved to; else why it can't be asked.
     queue::LeadPane queueLeadPane(const queue::Item& item, const QString& workerPane) const;
+    // `lead_pane` (docs/protocol.md): where `item`'s questions would go now,
+    // {pane, label, open, agent, moved?}. It moves nothing. Empty without a lead.
+    QJsonObject queueLeadJson(const queue::Item& item) const;
+    // Looks at these leads every second (panes and processes only, no files)
+    // while a window or a subscriber is there, and says the queue changed when
+    // one's pane closed, its agent ended, or either came back. `items`:
+    // queue::leadJson of each item with a lead, finished ones too.
+    void queueWatchLeads(const QString& root, const QJsonArray& items);
+    void queueCheckLeads();
+    void queueStartLeadWatch();
+    // Which panes lead what, in every queue loaded, for the pane headers and
+    // the Agents panel (docs/cortlandd.md, `queue_leads`). Reads this queue's
+    // items in the background, then tells the windows if it changed. Called
+    // whenever the queue changes.
+    void queueReadLed(const QString& root);
+    // Each queue's led items with where their leads and workers are now;
+    // those whose lead's pane is closed are left out.
+    QJsonArray queueLedNow() const;
+    // Tells the windows queueLedNow() when it isn't what they were last told.
+    // To windows only, never the control sockets, which sandboxed panes read.
+    void queuePushLed();
+    // Loads the queues of the repositories open panes are in, so a lead's
+    // header doesn't wait for someone to look at its queue. Soon, once for a
+    // burst of new panes, and once for each directory.
+    void queueLookForQueues();
     // A send back past the automatic rounds, its lead's first (docs/queue.md,
     // "A verdict for the lead"). The last verdict in its review history is
     // typed into the lead's pane (`movedTo`: the lead follows its conversation

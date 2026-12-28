@@ -3854,6 +3854,86 @@ private slots:
         QVERIFY(panelView(QJsonArray{items[2]}, {}, 0)["past"].toArray().isEmpty());
     }
 
+    // Whose lead a stack shows: its first unfinished item's, in its order; its
+    // lead_pane goes on the track, and routing reads all it needs of the item.
+    void stackShowsItsFirstUnfinishedItemsLead() {
+        Stack st;
+        st.id = QStringLiteral("s1abc");
+        st.items = {QStringLiteral("qaaaa"), QStringLiteral("qbbbb"), QStringLiteral("qcccc")};
+        QList<Item> items;
+        for (const char* id : {"qextr", "qcccc", "qbbbb", "qaaaa"}) {
+            Item it = make(QString::fromLatin1(id), State::Draft);
+            it.stack = st.id;
+            items << it;
+        }
+        items[3].state = State::Done;
+        QCOMPARE(firstUnfinished(st, items)->id, QStringLiteral("qbbbb"));
+        items[2].state = State::Dropped;
+        QCOMPARE(firstUnfinished(st, items)->id, QStringLiteral("qcccc"));
+        items[1].state = State::Done;
+        QCOMPARE(firstUnfinished(st, items)->id, QStringLiteral("qextr"));  // names the stack, not in its order
+        items[0].state = State::Done;
+        QVERIFY(!firstUnfinished(st, items));
+
+        Item led = items[0];
+        led.lead = QStringLiteral("pane-1");
+        led.leadConversation = QStringLiteral("claude:abc");
+        led.leadWorkspace = QStringLiteral("/ws");
+        led.task = QStringLiteral("tabcd");
+        led.workerId = QStringLiteral("tabcd.1");
+        const Item back = leadItem(leadJson(led));
+        QCOMPARE(back.lead, led.lead);
+        QCOMPARE(back.leadConversation, led.leadConversation);
+        QCOMPARE(back.leadWorkspace, led.leadWorkspace);
+        QCOMPARE(back.task, led.task);
+        QCOMPARE(back.workerId, led.workerId);
+        led.lead = QStringLiteral("none");
+        QVERIFY(leadJson(led).isEmpty());
+
+        const QJsonObject lead{{"pane", "pane-1"}, {"label", "planner"}, {"open", true}, {"agent", true}};
+        QJsonObject open{{"id", "qaaaa"}, {"title", "One"}, {"state", "draft"}, {"stack", "s1abc"}};
+        QJsonObject stack{{"id", "s1abc"}, {"title", "S"}, {"items", QJsonArray{"qaaaa"}}, {"lead_pane", lead}};
+        QCOMPARE(panelView({open}, {stack}, 0)["tracks"].toArray()[0].toObject()["lead_pane"].toObject(), lead);
+        stack.remove("lead_pane");
+        QVERIFY(!panelView({open}, {stack}, 0)["tracks"].toArray()[0].toObject().contains("lead_pane"));
+    }
+
+    // What the pane headers count (docs/cortlandd.md, `queue_leads`): unfinished
+    // items with a lead, each with its stack's title and what's waiting on it.
+    void ledItemsAreTheUnfinishedOnesWithALead() {
+        Stack st;
+        st.id = QStringLiteral("s1abc");
+        st.title = QStringLiteral("Search");
+        QList<Item> items;
+        for (const char* id : {"qaaaa", "qbbbb", "qcccc", "qdddd", "qeeee", "qffff"}) {
+            Item it = make(QString::fromLatin1(id), State::Ready);
+            it.lead = QStringLiteral("pane-1");
+            items << it;
+        }
+        items[0].stack = st.id;
+        items[0].state = State::Blocked;
+        items[0].leadAsked = QStringLiteral("2026-12-10T10:00:00.000Z");
+        items[1].stack = QStringLiteral("s2gone");  // its file isn't there
+        items[2].state = State::Done;
+        items[3].state = State::Dropped;
+        items[4].lead = QStringLiteral("none");
+        items[5].state = State::Review;
+        items[5].leadAsked = items[0].leadAsked;
+        items[5].verdict = QStringLiteral("send_back");
+        const QJsonArray led = ledItems(items, {st});
+        QCOMPARE(led.size(), 3);
+        const QJsonObject a = led[0].toObject(), b = led[1].toObject(), f = led[2].toObject();
+        QCOMPARE(a["id"].toString(), QStringLiteral("qaaaa"));
+        QCOMPARE(a["stack_title"].toString(), QStringLiteral("Search"));
+        QCOMPARE(a["state"].toString(), QStringLiteral("blocked"));
+        QCOMPARE(a["waiting"], QJsonValue(true));
+        QCOMPARE(leadItem(a["_lead"].toObject()).lead, QStringLiteral("pane-1"));
+        QCOMPARE(b["stack_title"].toString(), QStringLiteral("s2gone"));
+        QVERIFY(!b.contains("waiting"));
+        QVERIFY(!f.contains("stack"));
+        QCOMPARE(f["waiting"], QJsonValue(true));  // a verdict
+    }
+
     void panelView_startingReviewIsNotYours() {
         Item it = make(QStringLiteral("qstrt"), State::Review);
         it.checks = QStringLiteral("pass");

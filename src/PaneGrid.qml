@@ -69,6 +69,9 @@ Item {
     signal confirmLink(string url)
     // The queue pane's Go to pane, Open and Open diff.
     signal queueGoToPane(string paneId)
+    // From a pane's header: its lead ({pane}), or what it leads ({pane, root?,
+    // item?}, see Automation's paneTags), at its pane or in the queue view.
+    signal goToLed(var led)
     signal queueOpenWorkers(string title, var paneIds, var done)
     signal queueOpenDiff(string worktree, string base)
     // The queue pane's Plan work with an agent or Fix with an agent: a new agent pane.
@@ -688,10 +691,31 @@ Item {
                         font.features: { "tnum": 1 }
                     }
                     Text {
+                        objectName: "paneRole"
                         text: header.tag.role || ""
+                        textFormat: Text.PlainText
                         color: appTheme.overlay0
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)
                         elide: Text.ElideRight
+                    }
+                    // A queue worker's lead: a click goes to its pane.
+                    Text {
+                        objectName: "paneLedBy"
+                        visible: (header.tag.ledByPane || "").length > 0
+                        text: qsTr("led by %1").arg(header.tag.ledBy || "")
+                        textFormat: Text.PlainText
+                        color: ledByArea.containsMouse ? appTheme.accent : appTheme.overlay0
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                        font.underline: ledByArea.containsMouse
+                        // Not a TapHandler: the header's own would fire too
+                        // and bring this pane back.
+                        MouseArea {
+                            id: ledByArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: grid.goToLed({ pane: header.tag.ledByPane })
+                        }
                     }
                 }
                 // Closes the pane, asking first if it still runs something.
@@ -711,6 +735,7 @@ Item {
                 }
                 Row {
                     id: status
+                    objectName: "paneStatus"
                     visible: (header.tag.status || "").length > 0
                     anchors.right: headerClose.left
                     anchors.rightMargin: 10
@@ -723,9 +748,77 @@ Item {
                         font.pixelSize: Math.round(8 * config.sidebarTextScale)
                     }
                     Text {
+                        objectName: "paneStatusText"
                         text: header.tag.status || ""
-                        color: header.tag.tone === "quiet" ? appTheme.overlay0 : header.toneColor
+                        textFormat: Text.PlainText
+                        color: header.tag.tone === "quiet" && !statusArea.containsMouse ? appTheme.overlay0 : header.toneColor
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                        font.underline: statusArea.containsMouse
+                    }
+                }
+                // A lead's status opens what it leads that's in progress.
+                MouseArea {
+                    id: statusArea
+                    objectName: "paneLeadsArea"
+                    anchors.fill: status
+                    visible: status.visible && (header.tag.leads || []).length > 0
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        // As they are now: the rows don't change under the pointer.
+                        leadsMenu.leads = header.tag.leads
+                        leadsMenu.popup(statusArea, 0, statusArea.height)
+                    }
+                }
+                Menu {
+                    id: leadsMenu
+                    objectName: "paneLeadsMenu"
+                    property var leads: []
+                    width: Math.min(Math.round(360 * config.sidebarTextScale), grid.width)
+                    background: Rectangle {
+                        color: appTheme.surface
+                        radius: Math.min(6, appTheme.radius)
+                        border.color: appTheme.surface0
+                    }
+                    Repeater {
+                        model: leadsMenu.leads
+                        delegate: MenuItem {
+                            required property var modelData
+                            objectName: "paneLeadsItem"
+                            id: ledRow
+                            // The whole line, for a screen reader; "&" is a
+                            // menu's mnemonic mark: doubled, it's itself.
+                            text: (modelData.title + " \u00b7 " + modelData.state).replace(/&/g, "&&")
+                            implicitHeight: Math.round(32 * config.sidebarTextScale)
+                            // The title takes the room the state leaves.
+                            contentItem: Item {
+                                Text {
+                                    objectName: "paneLeadsTitle"
+                                    width: Math.min(implicitWidth, Math.max(0, parent.width - ledState.width))
+                                    height: parent.height
+                                    text: ledRow.modelData.title
+                                    textFormat: Text.PlainText
+                                    color: appTheme.foreground
+                                    font.pixelSize: Math.round(13 * config.sidebarTextScale)
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                    Text {
+                                        id: ledState
+                                        objectName: "paneLeadsState"
+                                        x: parent.width
+                                        width: Math.min(implicitWidth, ledRow.contentItem.width)
+                                        height: parent.height
+                                        text: " \u00b7 " + ledRow.modelData.state
+                                        textFormat: Text.PlainText
+                                        color: appTheme.subtext0
+                                        font: parent.font
+                                        verticalAlignment: Text.AlignVCenter
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                            }
+                            onTriggered: grid.goToLed(modelData)
+                        }
                     }
                 }
                 Rectangle {

@@ -119,6 +119,12 @@ void inBackground(QObject* owner, Work work, Done done) {
     watcher->setFuture(QtConcurrent::run(work));
 }
 
+QList<QJsonObject> objects(const QJsonArray& a) {
+    QList<QJsonObject> out;
+    for (const QJsonValue& v : a) out << v.toObject();
+    return out;
+}
+
 } // namespace
 
 Automation::Automation(QObject* parent) : QObject(parent), m_rates(telemetry::defaultRates()) {
@@ -1229,6 +1235,17 @@ QVariantList Automation::agentInbox() const {
         case agentinbox::Working: status = tr("Working · %1").arg(clock); break;
         case agentinbox::Quiet: status = f.headless ? tr("Starting") : tr("Idle"); break;
         }
+        // The same without the time, for a line that names the agent elsewhere
+        // (QueueLeadLine).
+        QString word;
+        switch (bucket) {
+        case agentinbox::Asking: word = tr("needs input"); break;
+        case agentinbox::Approval: word = tr("edit waiting for review"); break;
+        case agentinbox::Failed: word = f.exited ? tr("exited %1").arg(f.exitCode) : tr("command failed"); break;
+        case agentinbox::Done: word = f.exited ? tr("exited") : tr("done"); break;
+        case agentinbox::Working: word = tr("working"); break;
+        case agentinbox::Quiet: word = f.headless ? tr("starting") : tr("idle"); break;
+        }
         // After its status: it's still done, with checks that need someone.
         bucket = agentinbox::withChecks(bucket, f.checks.value("state").toString(),
                                         beingFixed.contains(f.checks.value("root").toString()));
@@ -1269,6 +1286,7 @@ QVariantList Automation::agentInbox() const {
                         {"bucketName", agentinbox::bucketName(bucket)},
                         {"title", title},
                         {"status", status},
+                        {"stateWord", word},
                         {"sinceSeconds", sinceSeconds},
                         {"sandboxed", f.sandboxed},
                         {"network", f.network},  // Sandbox::networkMode
@@ -1298,6 +1316,14 @@ QVariantList Automation::agentInbox() const {
             row["worker"] = w->id;
             // Listed under its lead (agentinbox::sort), when the lead is listed.
             row["parentPane"] = task->leadPane;
+            // A queue worker's: the stack's lead. It keeps its task on its row,
+            // as its lead's row doesn't have it.
+            for (const QJsonObject& o : m_queueLed)
+                if (o.value("pane").toString() == f.paneId) {
+                    row["parentPane"] = o.value("lead").toString();
+                    row["queueWorker"] = true;
+                    break;
+                }
         }
         if (f.startedAt.isValid()) row["running"] = elapsed(std::max<qint64>(0, f.startedAt.secsTo(now)));
         if (const auto u = usageFrom(m_telemetry.value(f.paneId)); u && u->assistantResponses > 0) {
@@ -2001,6 +2027,130 @@ const taskboard::Task* Automation::taskOfTab(const QString& tabId) const {
     return nullptr;
 }
 
+// A lead's status, from how many wait on it and how many are open.
+QString Automation::leadStatus(int waiting, int open) {
+    return waiting ? tr("%1 waiting on lead").arg(waiting) : open == 1 ? tr("1 worker") : tr("%1 workers").arg(open);
+}
+
+bool Automation::queueInProgress(const QString& state) {
+    return state == "running" || state == "checking" || state == "review" || state == "blocked";
+}
+
+QStringList Automation::queueLeadPanes() const {
+    QStringList out;
+    for (const QJsonObject& o : m_queueLed) {
+        const QString lead = o.value("lead").toString();
+        if (o.value("state").toString() != "draft" && !out.contains(lead)) out << lead;
+    }
+    return out;
+}
+
+QVariantMap Automation::closingLeads(const QStringList& panes, bool tab) const {
+    // Questions go only to a pane with an agent in it: closing any other
+    // changes nothing for its workers.
+    const auto leads = [&](const QString& id) { return panes.contains(id) && runsAgent(pane(id)); };
+    QStringList inProgress, toStart, workers;
+    for (const QJsonObject& o : m_queueLed) {
+        if (!leads(o.value("lead").toString())) continue;
+        const QString state = o.value("state").toString(), title = o.value("title").toString();
+        if (!queueInProgress(state)) {
+            if (state != "draft") toStart << title;
+        } else if (!panes.contains(o.value("pane").toString())) {
+            inProgress << title;
+        }
+    }
+    for (const taskboard::Task& t : m_tasks) {
+        if (t.done || !leads(t.leadPane)) continue;
+        for (const taskboard::Worker& w : t.workers)
+            if (taskboard::atWork(w) && workerOpen(w) && !panes.contains(w.paneId)) workers << taskboard::label(w);
+    }
+    const int active = int(inProgress.size() + workers.size());
+    if (active == 0 && toStart.isEmpty()) return {};
+
+    // At most two by name. Filled in at once: a title may have a "%1" in it.
+    const auto names = [](const QStringList& all) {
+        if (all.size() == 1) return all[0];
+        if (all.size() == 2) return tr("%1 and %2").arg(all[0], all[1]);
+        return tr("%1, %2 and %3 more").arg(all[0], all[1], QString::number(all.size() - 2));
+    };
+    QStringList text;
+    if (inProgress.size() == 1)
+        text << tr("%1 will keep running, and its questions will come to you instead.").arg(inProgress[0]);
+    else if (!inProgress.isEmpty())
+        text << tr("%1 will keep running, and their questions will come to you instead.").arg(names(inProgress));
+    else if (!toStart.isEmpty())
+        text << tr("Questions from %1 will come to you instead.").arg(names(toStart));
+    if (!text.isEmpty()) text << tr("To make it the lead again, resume its conversation in a new pane.");
+    if (workers.size() == 1)
+        text << tr("%1 will keep running, but nobody reads what it reports while its lead is closed. "
+                   "Its reports stay in the task's file.").arg(workers[0]);
+    else if (!workers.isEmpty())
+        text << tr("%1 will keep running, but nobody reads what they report while their lead is closed. "
+                   "Their reports stay in the task's file.").arg(names(workers));
+
+    QString title;
+    if (active == 0) title = tab ? tr("This tab leads work that hasn't started") : tr("This pane leads work that hasn't started");
+    else if (active == 1) title = tab ? tr("This tab leads 1 active worker") : tr("This pane leads 1 active worker");
+    else title = (tab ? tr("This tab leads %1 active workers") : tr("This pane leads %1 active workers")).arg(active);
+    return {{"title", title}, {"text", text.join(QLatin1Char(' '))}};
+}
+
+void Automation::addQueueLead(QVariantMap& tag, const QString& paneId) const {
+    int waiting = 0, inProgress = 0, busy = 0, toStart = 0, loose = 0;
+    QSet<QString> stacks;
+    QString title;  // of the one stack or item
+    QVariantList leads;
+    for (const QJsonObject& o : m_queueLed) {
+        if (o.value("lead").toString() != paneId) continue;
+        const QString state = o.value("state").toString(), stack = o.value("stack").toString();
+        if (stack.isEmpty()) ++loose;
+        else stacks.insert(o.value("root").toString() + QLatin1Char('\n') + stack);
+        title = o.value(stack.isEmpty() ? "title" : "stack_title").toString();
+        const bool asks = o.value("waiting").toBool();
+        QString word;
+        if (state == "running") word = tr("working");
+        else if (state == "checking") word = tr("checking");
+        else if (state == "review") word = asks ? tr("waiting on lead") : tr("in review");
+        else if (state == "blocked") word = asks ? tr("waiting on lead") : tr("blocked");
+        if (word.isEmpty()) {
+            // Not under way: a draft isn't yet to start, anything else is.
+            if (state != "draft") ++toStart;
+            continue;
+        }
+        ++inProgress;
+        if (asks) ++waiting;
+        if (state == "running") ++busy;
+        leads << QVariantMap{{"title", o.value("title").toString()}, {"state", word}, {"pane", o.value("pane").toString()},
+                             {"root", o.value("root").toString()}, {"item", o.value("id").toString()}};
+    }
+    const int taskWaiting = tag.take("waitingWorkers").toInt(), taskOpen = tag.take("openWorkers").toInt();
+    if (loose == 0 && stacks.isEmpty()) return;
+    if (tag.isEmpty()) {
+        const QString inStacks = stacks.size() == 1 ? tr("1 stack") : tr("%1 stacks").arg(stacks.size());
+        const QString items = loose == 1 ? tr("1 item") : tr("%1 items").arg(loose);
+        const QString what = stacks.size() + loose == 1 ? title
+                             : loose == 0               ? inStacks
+                             : stacks.isEmpty()         ? items
+                                                        : inStacks + QStringLiteral(", ") + items;
+        tag = {{"title", pane(paneId) ? pane(paneId)->paneName() : QString()}, {"role", tr("lead · %1").arg(what)}, {"lead", true}};
+    }
+    waiting += taskWaiting;
+    const int open = inProgress + taskOpen;
+    // Drafts alone: nothing to count.
+    tag["status"] = waiting || open ? leadStatus(waiting, open) : toStart ? tr("%1 to start").arg(toStart) : QString();
+    tag["tone"] = waiting ? "waiting" : "quiet";
+    tag["busyWorkers"] = tag.value("busyWorkers").toInt() + busy;
+    tag["leads"] = tag.value("leads").toList() + leads;
+}
+
+bool Automation::workerOpen(const taskboard::Worker& w) const {
+    if (pane(w.paneId)) return true;
+    if (const auto h = m_headless.constFind(w.paneId); h != m_headless.cend()) return !h->exited;
+    // Another window's pane says nothing here when its agent exits: the task does.
+    if (w.paneId.isEmpty() || w.status.startsWith("exited") || w.status == "ended") return false;
+    return std::any_of(m_sessionPanes.cbegin(), m_sessionPanes.cend(), [&](const QString& id) { return id == w.paneId; });
+}
+
 QVariantMap Automation::paneTags() const {
     QHash<QString, int> perTab;
     for (TerminalView* v : panes()) ++perTab[v->tabId()];
@@ -2015,22 +2165,37 @@ QVariantMap Automation::paneTags() const {
                 tag["role"] = w->role;
             } else if (t.leadPane == id && !t.done) {
                 int waiting = 0, open = 0, busy = 0;
+                QVariantList leads;
                 for (const taskboard::Worker& w : t.workers) {
+                    const bool isOpen = workerOpen(w);
+                    if (isOpen)
+                        leads << QVariantMap{{"title", taskboard::label(w)},
+                                             {"state", workerBadge(w).value("status")},
+                                             {"pane", w.paneId}};
                     if (w.status == "waiting on lead" || w.status == "reported") ++waiting;
                     // Busy = still working; a worker waiting on the lead isn't.
                     if (w.status == "starting" || w.status == "working") ++busy;
-                    // Its workers with a pane, and those with none (headless).
-                    if (pane(w.paneId) || (m_headless.contains(w.paneId) && !m_headless[w.paneId].exited)) ++open;
+                    if (isOpen) ++open;
                 }
                 tag = {{"title", t.id},
                        {"role", t.title.isEmpty() ? tr("lead") : tr("lead · %1").arg(t.title)},
-                       {"status", waiting ? tr("%1 waiting on lead").arg(waiting)
-                                  : open == 1 ? tr("1 worker") : tr("%1 workers").arg(open)},
+                       {"status", leadStatus(waiting, open)},
                        {"tone", waiting ? "waiting" : "quiet"},
                        {"lead", true},
-                       {"busyWorkers", busy}};
+                       {"waitingWorkers", waiting},
+                       {"openWorkers", open},
+                       {"busyWorkers", busy},
+                       {"leads", leads}};
             }
         }
+        if (tag.isEmpty() || tag.value("lead").toBool()) addQueueLead(tag, id);
+        else
+            for (const QJsonObject& o : m_queueLed)
+                if (o.value("pane").toString() == id) {
+                    tag["ledBy"] = o.value("lead_label").toString();
+                    tag["ledByPane"] = o.value("lead").toString();
+                    break;
+                }
         // Every pane in a split tab gets a header, so each one's short id
         // shows; a pane alone in its tab shows it on the tab instead.
         if (tag.isEmpty() && perTab.value(v->tabId()) > 1)
@@ -3437,11 +3602,13 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
     }
     m_headless.clear();
     m_headlessOrder.clear();
+    m_sessionPanes.clear();
     m_tabChecks.clear();
     for (auto it = sessions.constBegin(); it != sessions.constEnd(); ++it) {
         const QJsonObject st = it.value().toObject();
         const QString paneId = st.value(QStringLiteral("paneId")).toString();
         if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) {
+            if (!paneId.isEmpty()) m_sessionPanes.insert(it.key(), paneId);
             // A queue worker in a tab (whose pane may not be back yet).
             if (const QJsonObject c = st.value(QStringLiteral("checks")).toObject(); !paneId.isEmpty() && !c.isEmpty())
                 m_tabChecks.insert(paneId, c.toVariantMap());
@@ -3467,6 +3634,7 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it)
             if (it.value().isObject() && !it.value().toObject().isEmpty()) m_paneProofs.insert(it.key(), it.value().toObject());
     }
+    m_queueLed = objects(snapshot.value(QStringLiteral("queueLeads")).toArray());
     // Finished proof of closed panes, as cortlandd keeps it.
     if (snapshot.value(QStringLiteral("keptProofs")).isArray())
         m_keptProofs = keptproof::fromJson(snapshot.value(QStringLiteral("keptProofs")).toArray());
@@ -3507,7 +3675,13 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     if (kind == QLatin1String("session_opened")) {
         const QJsonObject meta = event.value(QStringLiteral("meta")).toObject();
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
-        if (!meta.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) return;
+        if (paneId.isEmpty()) return;
+        if (!meta.value(QStringLiteral("headless")).toBool()) {
+            m_sessionPanes.insert(event.value(QStringLiteral("sessionId")).toString(), paneId);
+            emit agentRowsChanged();
+            return;
+        }
+        if (paneHere(paneId)) return;
         Headless h;
         h.sessionId = event.value(QStringLiteral("sessionId")).toString();
         h.paneId = paneId;
@@ -3523,6 +3697,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     if (kind == QLatin1String("session_exited") || kind == QLatin1String("session_closed")) {
         if (kind == QLatin1String("session_closed")) m_tabChecks.remove(event.value(QStringLiteral("paneId")).toString());
         const QString sid = event.value(QStringLiteral("sessionId")).toString();
+        if (kind == QLatin1String("session_closed") && m_sessionPanes.remove(sid) > 0) emit agentRowsChanged();
         for (auto it = m_headless.begin(); it != m_headless.end(); ++it) {
             if (it->sessionId != sid) continue;
             if (kind == QLatin1String("session_closed")) {
@@ -3596,6 +3771,11 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
             m_paneLog.remove(paneId);
         }
         emit telemetryChanged(paneId);
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("queue_leads")) {
+        m_queueLed = objects(event.value(QStringLiteral("leads")).toArray());
         emit agentRowsChanged();
         return;
     }

@@ -1936,6 +1936,56 @@ questions; the reviewer checks the work.
   `to`), and the question goes to it as usual. So a lead whose agent comes
   back in a new pane (Cortland restarted, its session resumed) keeps
   leading.
+- **In the queue view:** a line under a stack's title says who leads it,
+  `Lead: ● Plan search work · idle`: the pane's label and its agent's state, in
+  the Agents panel's words and color. Tap it to go to that pane. In the sidebar
+  it's the first line of an opened stack; a folded one stays on one line. An
+  item's drawer has it too, a loose item's included (the list has none for
+  loose items), and a finished one's, which only says "Lead closed" or "No
+  agent in the lead's pane" once that's so.
+  - **When questions come to you instead:** "Lead closed · questions come to
+    you" or "No agent in the lead's pane · questions come to you", with
+    **Change lead…** beside it (Change the lead, below). A lead whose
+    conversation is open in exactly one other pane isn't closed: the line
+    names that pane, where the next question goes. Showing it moves nothing.
+  - **No line** without a lead, or with nothing unfinished in the stack. When
+    its items have different leads, it's the first unfinished item's.
+  - The line follows the lead's pane: its state at once, and its pane closing
+    or its agent ending within a couple of seconds.
+- **In the pane headers:** a pane that leads something unfinished has a header,
+  as a task's lead does, even alone in its tab: "lead · <the stack's title>"
+  ("lead · 2 stacks" for more than one, and a loose item's own title). Its
+  status counts what it leads in every repository's queue: "2 workers" (its
+  items running, in checks, in review or blocked), "3 to start" with none of
+  those (drafts don't count), or "1 waiting on lead" while a question or a
+  verdict waits on it. Click the status for those in progress, each with its
+  state: one goes to its worker's pane, or to the item in the queue view when
+  that pane isn't open. A pane only another window has opens here too. A task lead's status lists
+  its workers the same way. A pane that leads a task too has one header, the
+  task's, with both counted and listed.
+  - A worker's own header adds "led by <lead>"; click it to go to the lead,
+    in whichever window it is.
+    Nothing is added without a lead, or once the lead's pane is closed.
+  - The header goes once nothing it leads is unfinished, or when another pane
+    becomes the lead.
+  - In the Agents panel, a queue worker is listed under its lead's row while
+    the lead is in the list, saying all it does on its own. Its reviewer isn't: it answers to no lead.
+- **Closing it:** closing the pane or tab of a lead whose agent is running
+  asks first, and says what that means: "This pane leads 2 active workers",
+  which ones keep running, and that their questions come to you instead. With
+  nothing in progress it's "This pane leads work that hasn't started" (drafts
+  don't count). To make it the lead again, resume its conversation in a new
+  pane.
+  - A task's lead says it too: its workers keep running, but nobody reads what
+    they report; their reports stay in the task's file. A pane that leads both
+    says both, with one count.
+  - Closing a tab doesn't count the workers that close with it. With no other
+    work led from there, it asks as for any tab.
+  - With `confirm_close` off nothing is asked, except about unsaved edits.
+    `cortland-ctl pane close` never asks.
+  - Quitting can keep sessions, and a kept lead goes on leading: the quit
+    prompt only adds how many of the agents lead queue workers, those with
+    items only to start included.
 - **What goes to it:** a worker's question (`cortland-ctl ask`), when the
   item has a lead whose pane is open and runs an agent. It's typed into the
   lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`
@@ -2096,10 +2146,11 @@ lead knows what the spec was for, and settles what you'd otherwise ask it.
 ### Change the lead
 
 The lead is yours to hand on: **Change lead…** in the drawer's ⋯ menu, or
+beside a Lead line that says questions come to you, or
 `cortland-ctl queue set-lead <item-or-stack-id> <pane>`, never from an agent's
 pane. The pane is anything `pane` commands take (an id, a short id, a name),
 or `none`. It must be open, run an agent, and not be a worker's or reviewer's
-pane of any task (the drawer lists only those that may lead, and None).
+pane of any task (the menu lists only those that may lead, and None).
 
 - **What moves:** `lead:` on the stack and each of its unfinished items (an
   item names its stack; a loose item, itself), with the new pane's

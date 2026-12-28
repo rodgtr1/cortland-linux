@@ -291,6 +291,7 @@ void DaemonServer::applyConfig() {
     // [queue] enabled read live: turned on in Preferences, the open tasks'
     // queues load now, as at startup; requests check the flag each time.
     queueLoadTaskRoots();
+    queueLookForQueues();
 }
 
 bool DaemonServer::startControlSockets() {
@@ -782,6 +783,9 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     // Queue work that waits on a window (a gone worker's resume, a review, a
     // gone reviewer's replacement) goes on once this one's settled in.
     QTimer::singleShot(1000, this, [this] { queueWindowAttached(); });
+    queueLookForQueues();
+    // Now, so the snapshot has what every other window was told.
+    queuePushLed();
 
     QJsonObject ack{
         {QStringLiteral("ok"), true},
@@ -1201,6 +1205,8 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
     snap[QStringLiteral("proofs")] = proofs;
     // Finished proof of panes that have closed, until dismissed (keptproof.h).
     snap[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
+    // Which panes lead what in the queues (queuePushLed).
+    snap[QStringLiteral("queueLeads")] = m_queueLedTold;
     return snap;
 }
 

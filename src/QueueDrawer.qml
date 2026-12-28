@@ -36,29 +36,9 @@ Rectangle {
     readonly property bool agentReviewing: !readOnly && state_ === "review" && !deciding
     // Change lead…: while anything of it is left to lead.
     readonly property bool canChangeLead: !readOnly && state_ !== "" && state_ !== "done" && state_ !== "dropped"
-    property var leadPanes: []
-    property bool leadPanesLoaded: false
-    function openLeadPicker() {
-        leadPanes = []
-        leadPanesLoaded = false
-        leadPicker.open()
-        v.model.request({ action: "queue_lead_panes", id: it.id }, (ok, res) => {
-            leadPanesLoaded = true
-            if (!ok) { v.say(String(res), true); return }
-            leadPanes = res.panes || []
-        })
-    }
-    function setLead(pane, label) {
-        leadPicker.close()
-        const id = it.id
-        v.act("queue_set_lead", id, { pane: pane }, (res) => {
-            const asked = (res.asked || []).length
-            v.say(pane === "none"
-                  ? qsTr("%1 has no lead now: its questions come to you.").arg(res.stack || id)
-                  : asked > 0 ? qsTr("%1 now leads %2, and has its waiting question.").arg(label).arg(res.stack || id)
-                              : qsTr("%1 now leads %2.").arg(label).arg(res.stack || id), false)
-        })
-    }
+    readonly property var leadTarget: ({ id: it.id || "", stack: it.stack || "", lead: it.lead || "" })
+    // Its lead_pane (queue_show's), once the detail is this item's.
+    readonly property var leadPane: (d.id === it.id && d.lead_pane) || null
 
     color: v.narrow ? appTheme.mantle : appTheme.mantle
     Rectangle { width: 1; height: parent.height; color: v.cLine; visible: !v.narrow }
@@ -393,7 +373,7 @@ Rectangle {
         ToolTip.delay: 600
         ToolTip.text: drawer.it.stack ? qsTr("Hand its stack's questions to another agent's pane, or to you")
                                       : qsTr("Hand its questions to another agent's pane, or to you")
-        onTriggered: drawer.openLeadPicker()
+        onTriggered: drawer.v.changeLead(drawer.leadTarget, reviewMore)
     }
     component Heading: Text {
         color: drawer.v.cSub
@@ -733,6 +713,35 @@ Rectangle {
                 width: parent.width
                 spacing: drawer.v.px(8)
                 Field { label: qsTr("Worker"); value: drawer.it.worker || drawer.v.status.default_worker || "" }
+                // Its lead, beside its label as a Field is, or under it with the
+                // whole row where the label's column would leave it too little.
+                Item {
+                    id: leadField
+                    readonly property bool tight: width - drawer.v.px(84) < drawer.v.px(110)
+                    visible: !!drawer.leadPane
+                    width: parent.width
+                    height: drawerLead.y + drawerLead.height
+                    Text {
+                        id: leadHeading
+                        text: qsTr("Lead")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(13)
+                    }
+                    QueueLeadLine {
+                        id: drawerLead
+                        objectName: "queueDrawerLead"
+                        x: leadField.tight ? 0 : drawer.v.px(84)
+                        y: leadField.tight ? leadHeading.height + drawer.v.px(2) : 0
+                        width: leadField.width - x
+                        qv: drawer.v
+                        leadPane: drawer.leadPane
+                        target: drawer.leadTarget
+                        canChange: drawer.canChangeLead
+                        asks: drawer.canChangeLead
+                        prefix: false
+                        size: 13
+                    }
+                }
                 // What the item's own front matter changes about how it runs,
                 // so Mark ready isn't blind to it.
                 Field {
@@ -2066,76 +2075,6 @@ Rectangle {
                         border.color: appTheme.surface0
                     }
                     ChangeLeadItem { objectName: "queueDrawerChangeLead" }
-                }
-                // Change lead: the agent panes that may lead (not a task's
-                // worker or reviewer), and None (questions are yours).
-                Popup {
-                    id: leadPicker
-                    objectName: "queueLeadPicker"
-                    x: reviewMore.mapToItem(parent, 0, 0).x
-                    y: reviewMore.mapToItem(parent, 0, 0).y + reviewMore.height
-                    width: Math.min(drawer.width - drawer.v.px(32), drawer.v.px(320))
-                    padding: drawer.v.px(8)
-                    modal: false
-                    focus: true
-                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-                    background: Rectangle {
-                        color: appTheme.surface
-                        radius: Math.min(6, appTheme.radius)
-                        border.color: appTheme.surface0
-                    }
-                    contentItem: Column {
-                        spacing: drawer.v.px(2)
-                        Text {
-                            width: parent.width
-                            wrapMode: Text.WordWrap
-                            text: drawer.it.stack ? qsTr("Lead of its stack: its unfinished items' questions go to it first")
-                                                  : qsTr("Lead: its worker's questions go to it first")
-                            color: drawer.v.cSub
-                            font.pixelSize: drawer.v.px(12)
-                            bottomPadding: drawer.v.px(4)
-                        }
-                        Text {
-                            visible: drawer.leadPanes.length === 0
-                            width: parent.width
-                            wrapMode: Text.WordWrap
-                            text: drawer.leadPanesLoaded ? qsTr("No other agent's pane is open.") : qsTr("Looking for agent panes\u2026")
-                            color: drawer.v.cMuted
-                            font.pixelSize: drawer.v.px(12)
-                        }
-                        Repeater {
-                            model: drawer.leadPanes.concat([{ pane: "none", label: qsTr("None"), tab: qsTr("its questions come to you") }])
-                            delegate: Rectangle {
-                                required property var modelData
-                                readonly property bool current: (drawer.it.lead || "none") === modelData.pane
-                                objectName: "queueLeadChoice"
-                                width: parent.width
-                                height: drawer.v.px(30)
-                                radius: Math.min(4, appTheme.radius)
-                                color: choiceArea.containsMouse ? drawer.v.cLine : "transparent"
-                                Text {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: drawer.v.px(6)
-                                    anchors.rightMargin: drawer.v.px(6)
-                                    verticalAlignment: Text.AlignVCenter
-                                    elide: Text.ElideRight
-                                    textFormat: Text.PlainText
-                                    text: (parent.current ? "\u2713 " : "") + modelData.label
-                                          + (modelData.tab ? " \u00b7 " + modelData.tab : "")
-                                    color: parent.current ? drawer.v.cSub : drawer.v.cText
-                                    font.pixelSize: drawer.v.px(13)
-                                }
-                                MouseArea {
-                                    id: choiceArea
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    enabled: !parent.current
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: drawer.setLead(modelData.pane, modelData.label)
-                                }
-                            }
-                        }
-                    }
                 }
                 Text {
                     objectName: "queueDrawerNotice"

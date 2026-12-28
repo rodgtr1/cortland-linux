@@ -64,10 +64,16 @@ class Automation : public QObject {
     // A header for panes that take part in a task, and for named panes in a
     // split tab: {paneId: {title, role, status, tone}}. tone is one of
     // attention (needs the person), active, waiting, good, bad, quiet. A
-    // lead's tag adds lead: true and busyWorkers (its workers at work);
+    // lead's tag, a task's or a queue stack's, adds lead: true, busyWorkers
+    // (its workers at work) and leads, what its status opens: [{title, state,
+    // pane, root?, item?}] (root and item: a queue item's). A queue worker's
+    // adds ledBy (its lead's label) and ledByPane;
     // every tag has failed (an unacknowledged failed command), for the
     // header's avatar.
     Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
+    // The panes that lead queue items in progress or to start (not drafts
+    // alone), for the quit prompt.
+    Q_PROPERTY(QStringList queueLeadPanes READ queueLeadPanes NOTIFY agentRowsChanged)
     // Each terminal pane's short id ("482"), by pane id; see panenames::shortId.
     Q_PROPERTY(QVariantMap shortIds READ shortIds NOTIFY agentRowsChanged)
     // Whether bwrap is installed, for sandboxed panes (sandbox.h).
@@ -226,6 +232,11 @@ public:
     void setAgentViewPane(const QString& paneId);
     QVariantMap sessionTotals() const;
     QVariantMap paneTags() const;
+    QStringList queueLeadPanes() const;
+    // What closing `panes` (one, or a tab's: `tab`) means when one of them runs
+    // an agent that leads work: {title, text} for the close dialog. Empty when
+    // none does, or when all its workers close too.
+    Q_INVOKABLE QVariantMap closingLeads(const QStringList& panes, bool tab) const;
     QVariantMap shortIds() const;
     QString shortIdOf(const QString& paneId) const;
     QStringList tabOrder() const { return m_tabOrder; }
@@ -418,6 +429,12 @@ private:
     // A worker's status as its header and the Agents panel show it:
     // {status, tone}. "needs you" when its agent stopped for the person.
     QVariantMap workerBadge(const taskboard::Worker& worker) const;
+    // Adds what `paneId` leads in the queues to its header: to a task lead's
+    // `tag`, or a header of its own when that's empty.
+    void addQueueLead(QVariantMap& tag, const QString& paneId) const;
+    static QString leadStatus(int waiting, int open);
+    // Whether a queue item in `state` has work under way.
+    static bool queueInProgress(const QString& state);
     // The open task a tab's lead runs, or null.
     const taskboard::Task* taskOfTab(const QString& tabId) const;
     // Why a worker's pane can't be closed yet (still working, or a worktree
@@ -450,6 +467,9 @@ private:
     };
     QHash<QString, LastCommand> m_lastCommand;
     QStringList m_tabOrder;
+    // cortlandd's `queue_leads`: the queues' unfinished items whose lead's
+    // pane is open, each with its lead and its worker's pane.
+    QList<QJsonObject> m_queueLed;
     QHash<QString, QVariantMap> m_telemetry;
     telemetry::RateCard m_rates;
     QHash<QString, QString> m_tabTitles;
@@ -573,6 +593,12 @@ private:
     QHash<QString, QVariantMap> m_releasedChecks;  // whose pane hasn't attached yet
     void passOnReleasedChecks(const QString& paneId);
     QStringList m_headlessOrder;
+    // The pane of each other session cortlandd has, by session id: from its
+    // snapshot, and those other windows open since. Some are open here too.
+    QHash<QString, QString> m_sessionPanes;
+    // Whether a task's worker is running somewhere to go to: a pane here, no
+    // pane (headless), or a pane of another window.
+    bool workerOpen(const taskboard::Worker& w) const;
     void applyHeadlessAgentState(Headless& h, const QJsonObject& agentState);
     // When each pane here joined, for its row's running time.
     QHash<QString, QDateTime> m_registeredAt;
