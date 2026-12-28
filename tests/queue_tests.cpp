@@ -4533,6 +4533,15 @@ private slots:
         QCOMPARE(blockedKind(it), QStringLiteral("limit"));
         it.reason = QStringLiteral("API error in pane 7: API Error: Can't reach the API server");
         QCOMPARE(blockedKind(it), QStringLiteral("api_error"));
+        it.reason = loginBlockedReason(QStringLiteral("448"), true);
+        QCOMPARE(it.reason, QStringLiteral("Not logged in in pane 448: run /login there, then send it a message"));
+        QCOMPARE(blockedKind(it), QStringLiteral("login"));
+        it.reason = loginBlockedReason(QStringLiteral("448"), false);
+        QCOMPARE(it.reason, QStringLiteral("Not logged in in pane 448: log in there, then send it a message"));
+        QCOMPARE(blockedKind(it), QStringLiteral("login"));
+        // A worker's own question that starts like it.
+        it.reason = QStringLiteral("Not logged in to the registry: which token should I use?");
+        QCOMPARE(blockedKind(it), QStringLiteral("question"));
         it.reason = idleBlockedReason(QStringLiteral("7"));
         QCOMPARE(it.reason, QStringLiteral("idle without reporting in pane 7"));
         QCOMPARE(blockedKind(it), QStringLiteral("idle"));
@@ -4955,6 +4964,42 @@ private slots:
         QCOMPARE(rateLimitLine(QStringLiteral("API Error: 500 Internal server error")), QString());
     }
 
+    // The screens of the Mac's testANotLoggedInLineIsFound, each over the
+    // input box a CLI draws below.
+    void loginLine_fromTheScreen() {
+        const QString box = QStringLiteral("\n\n╭──╮\n│ > │\n╰──╯\n  ? for shortcuts\n");
+        for (const char* screen : {"> Do it\n  ⎿  Not logged in · Please run /login",
+                                   "⏺ Not logged in · Run /login",
+                                   "  ⎿  Not logged in", "Please run /login", "Not logged in.",
+                                   "  ⎿  Not\n     logged\n     in", "Please run\n/login", "Please run /lo\ngin",
+                                   "Please run /login · API Error: 401 authentication_error",
+                                   // Narrow rows: wrapped at a word, and through one.
+                                   "  ⎿  Not logged\n     in · Please\n     run /login",
+                                   "  ⎿  Not log\nged in · Plea\nse run /lo\ngin",
+                                   "■ Your access token could not be refreshed. Please log out and sign in again.",
+                                   "not signed in; run 'agy login' to sign in",
+                                   "Error: authentication required. Run 'agy' to log in, then retry."})
+            QVERIFY2(!loginLine(QString::fromUtf8(screen) + box).isEmpty(), screen);
+        QCOMPARE(loginLine(QStringLiteral("> Do it\n  Not logged in\n╭─╮\n")), QStringLiteral("Not logged in ╭─╮"));
+        QCOMPARE(loginLine(QStringLiteral("> Do it\n  Not logged in · Please\n  run /login\n\n> \n")),
+                 QStringLiteral("Not logged in · Please run /login"));
+        for (const char* screen : {"all tests passed", "I added a check for \"Not logged in · Please run /login\".",
+                                   "  42 +    print(\"Not logged in · Please run /login\")",
+                                   "+ Not logged in · Please run /login",
+                                   "Not logged in to the registry, so I skipped the push.",
+                                   "Not logged in\nto the registry, so I skipped the push.", "Please run /login\nbefore you push."})
+            QCOMPARE(loginLine(QString::fromUtf8(screen) + box), QString());
+        QCOMPARE(loginLine(QString()), QString());
+    }
+
+    // Which workers log in with /login.
+    void isClaudeCommand_byItsName() {
+        QVERIFY(isClaudeCommand({QStringLiteral("claude"), QStringLiteral("--model"), QStringLiteral("opus")}));
+        QVERIFY(isClaudeCommand({QStringLiteral("/usr/bin/claude")}));
+        QVERIFY(!isClaudeCommand({QStringLiteral("codex")}));
+        QVERIFY(!isClaudeCommand({}));
+    }
+
     void sandboxAllow_roundTrips() {
         Item it = make(QStringLiteral("q7k2m"), State::Ready);
         it.sandboxAllow = {QStringLiteral("/home/me/.cache/x"), QStringLiteral("/srv/data")};
@@ -5000,6 +5045,8 @@ private slots:
                         {"reason", "idle without reporting in pane 4"}},
             QJsonObject{{"id", "qeeee"}, {"title", "Error"}, {"state", "blocked"}, {"blocked_kind", "api_error"},
                         {"reason", "API error in pane 4: API Error: 500"}},
+            QJsonObject{{"id", "qffff"}, {"title", "Login"}, {"state", "blocked"}, {"blocked_kind", "login"},
+                        {"reason", "Not logged in in pane 4: run /login there, then send it a message"}},
         };
         const QJsonObject v = panelView(items, {}, now, {}, true);
         auto statusOf = [&](const QString& id) {
@@ -5013,6 +5060,7 @@ private slots:
         QVERIFY(!statusOf("qcccc").contains(QStringLiteral("waiting")));
         QCOMPARE(statusOf("qdddd"), QStringLiteral("Blocked · idle without reporting"));
         QCOMPARE(statusOf("qeeee"), QStringLiteral("Blocked · API error"));
+        QCOMPARE(statusOf("qffff"), QStringLiteral("Blocked · not logged in"));
     }
 
     // A running item Cortland resumed by itself (auto_resumes) says so after
@@ -5725,9 +5773,10 @@ private slots:
         r = routeQuestion(it, shell);
         QVERIFY(!r.toLead);
         QCOMPARE(r.why, QStringLiteral("Not asked the lead: no agent runs in its pane"));
-        // Prompts, sandbox denials, usage limits and API errors are always yours.
+        // Prompts, sandbox denials, usage limits, API errors and logins are always yours.
         for (const QString& reason : {QStringLiteral("waiting on a prompt in pane 3"),
                                       QStringLiteral("API error in pane 3: API Error: 500"),
+                                      loginBlockedReason(QStringLiteral("3"), true),
                                       QStringLiteral("sandbox denied: /etc/x"), QStringLiteral("usage limit: resets 5pm")}) {
             it.reason = reason;
             r = routeQuestion(it, live);

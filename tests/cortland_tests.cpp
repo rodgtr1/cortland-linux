@@ -22713,6 +22713,55 @@ private slots:
             h.window.grabWindow().save(QString(shot).replace(".png", "-api-error-drawer.png"));
     }
 
+    // An item whose worker isn't logged in: the drawer says so with what to
+    // do, and going to its pane comes first, as logging in happens there. An
+    // empty answer tells the worker to go on.
+    void queueDrawerNotLoggedIn() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        const QString reason = QStringLiteral("Not logged in in pane 448: run /login there, then send it a message");
+        // The panel as cortlandd's item makes it, its Needs you card too.
+        const QVariantMap panel = queue::panelView(
+            QJsonArray{QJsonObject{{"id", "q7"}, {"title", "Sort the list"}, {"state", "blocked"},
+                                   {"blocked_kind", "login"}, {"reason", reason}, {"pane", "p7"}}},
+            {}, 0, QStringLiteral("claude"), true).toVariantMap();
+        FakeQueueModel::s_loose = panel["loose"].toList();
+        FakeQueueModel::s_needs = panel["needs"].toList();
+        QCOMPARE(FakeQueueModel::s_needs.size(), 1);
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QTRY_VERIFY(h.findText("q7 · Blocked · not logged in"));
+        QTRY_VERIFY(h.find("queueNeedsAnswer:q7") && h.find("queueNeedsAnswer:q7")->isVisible());
+        QVERIFY(h.findText(reason));
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-login-panel.png"));
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q7"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q7"}, {"state", "blocked"}, {"blocked_kind", "login"},
+                                                 {"screen", "  ⎿  Not logged in · Please run /login\n\n> "},
+                                                 {"spec", "Sort it."}});
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QQuickItem* heading = nullptr;
+        QTRY_VERIFY((heading = h.find("queueBlockedHeading")) && heading->isVisible());
+        QCOMPARE(heading->property("text").toString(), QString("The worker isn't logged in"));
+        bool said = false;  // the reason, in the drawer's own box
+        for (QQuickItem* t : heading->parentItem()->childItems())
+            said = said || (t->isVisible() && t->property("text").toString() == reason);
+        QVERIFY(said);
+        QTRY_VERIFY(h.find("queueGoToPane") && h.find("queueGoToPane")->isVisible());
+        QVERIFY(h.find("queueGoToPane")->property("primary").toBool());
+        QVERIFY(h.find("queueSendAnswer")->isVisible());
+        QVERIFY(!h.find("queueSendAnswer")->property("primary").toBool());
+        QVERIFY(h.find("queueAnswer")->isVisible());
+        QCOMPARE(h.find("queueAnswer")->property("placeholderText").toString(), QString("Go on where you left off."));
+        QCOMPARE(h.find("queueAnswerLabel")->property("text").toString(), QString("Once you've logged in, tell it to go on"));
+        QVERIFY(!h.find("queueAskAgent")->isVisible());
+        QVERIFY(h.find("queuePromptText")->isVisible());
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-login-drawer.png"));
+    }
+
     // A running item Cortland resumed by itself: its line says so whole, in a
     // phase's column, on a fix's spur and on a loose item, and stays inside
     // it; a narrow row says only "Running" after its id. The drawer says how many times

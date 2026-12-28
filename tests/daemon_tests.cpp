@@ -1091,7 +1091,7 @@ struct NarrowRig {
 // cortland-ctl (an escalation through the sandbox socket, which a lead's own
 // pane may use too). With lead-die it ends right after adding. The worker
 // (worker.sh) first tries to answer its own item, then asks (worker-mode:
-// a question, "prompt", or "sandbox" for a denial) and logs what it's sent to
+// a question, "prompt", "login" for a CLI not logged in, or "sandbox" for a denial) and logs what it's sent to
 // worker-got. The test sets q.rig.ipc (wire) before ready().
 struct LeadRig {
     QueueTabRig q;
@@ -1135,6 +1135,7 @@ struct LeadRig {
                     "\"$CTL\" queue answer \"$id\" 'From the worker.' >\"$d/worker-answer.out\" 2>&1\n"
                     "case \"$(cat \"$d/worker-mode\" 2>/dev/null)\" in\n"
                     "  prompt) echo 'Allow this? 1. Yes 2. No'; printf '\\033]666;vte.ext.cortland.agent=ready\\033\\\\' ;;\n"
+                    "  login) echo '  ⎿  Not logged in · Please run /login'; sleep 0.5 ;;\n"
                     "  sandbox) \"$CTL\" ask 'sandbox denied: /usr/x is a read-only file system' >/dev/null ;;\n"
                     "  *) \"$CTL\" ask \"Should $id merge phase 1 from the card?\" >/dev/null ;;\n"
                     "esac\n"
@@ -12049,6 +12050,60 @@ private slots:
         QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
     }
 
+    // A worker's turn ends as its CLI isn't logged in: blocked at once and
+    // yours, sandboxed or not, with the runner still on; an API error on the
+    // same screen doesn't hide it. A message sets it running again, and so
+    // does the worker going back to work by itself.
+    void queueNotLoggedInBlocksAtOnce() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString id = QStringLiteral("qlogn");
+        QVERIFY(toldWorkers(r, "", {id}, {}, true));
+        const QByteArray ends = QByteArray(kHook) +
+                                "echo '  ⎿  Not logged in · Please run /login'\nsleep 0.5\nhook done\n";
+        tell(r, id, ends + "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/got\"; "
+                           "case \"$line\" in *'</cortland>'*) break;; esac; done\nhook busy\nclear\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Blocked, 10000);
+        const queue::Item blocked = *r.item(id);
+        QCOMPARE(queue::blockedKind(blocked), QStringLiteral("login"));
+        // The fake worker's command is bash, so not Claude's /login.
+        static const QRegularExpression says(QStringLiteral("^Not logged in in pane \\S+: log in there, then send it a message$"));
+        QVERIFY2(says.match(blocked.reason).hasMatch(), qPrintable(blocked.reason));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("login")), 5000);
+        const QString note = blocked.workerId +
+                             QStringLiteral("'s turn ended not logged in. Log in in its pane, then answer it to go on.");
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(note), 5000);  // written up to 250 ms later
+        QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
+        QVERIFY(!r.q.status().contains(QStringLiteral("paused_why")));
+
+        // Messaged: it runs again, and stays so.
+        const QString pane = r.show(id).value(QStringLiteral("pane")).toString();
+        QVERIFY(!pane.isEmpty());
+        const QJsonObject said = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                              {QStringLiteral("pane_id"), pane}, {QStringLiteral("text"), QStringLiteral("Go on.")}});
+        QVERIFY2(said.value(QStringLiteral("ok")).toBool(), QJsonDocument(said).toJson());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("got")).contains("Go on."), 10000);
+        QTest::qWait(500);
+        QCOMPARE(r.item(id)->state, queue::State::Running);
+
+        // Again, with a denial and an API error on the screen too, its worker
+        // now Claude's and sandboxed as the item says: the login comes first.
+        queue::Item it = *r.item(id);
+        it.worker = QStringLiteral("/opt/claude --model opus");
+        it.sandbox = true;
+        QVERIFY(queue::saveItem(r.q.qdir, it));
+        tell(r, id, "echo 'touch: /usr/x: Read-only file system'\necho 'API Error: 500'\n" + ends);
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Blocked, 10000);
+        QVERIFY2(r.item(id)->reason.endsWith(QStringLiteral(": run /login there, then send it a message")),
+                 qPrintable(r.item(id)->reason));
+        // This time it goes back to work by itself.
+        tell(r, id, "hook busy\n");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 10000);
+        QCOMPARE(r.q.status().value(QStringLiteral("running")), QJsonValue(true));
+    }
+
     // A worker its sandbox kept from its model, whatever its screen says: the
     // item says which host, and stays so when the worker then gives up.
     void queueRefusedHostBlocksAsDenied() {
@@ -19464,9 +19519,10 @@ private slots:
         QVERIFY(!r.q.rig.read(QStringLiteral("two-got")).contains("kind=\"question\""));
     }
 
-    // Prompts and sandbox denials never go to the lead, live as it is.
+    // Prompts, sandbox denials and a worker not logged in never go to the
+    // lead, live as it is.
     void queuePromptsAndDenialsSkipTheLead() {
-        for (const QByteArray mode : {QByteArray("prompt"), QByteArray("sandbox")}) {
+        for (const QByteArray mode : {QByteArray("prompt"), QByteArray("sandbox"), QByteArray("login")}) {
             LeadRig r;
             if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
             wire(r.q.rig);

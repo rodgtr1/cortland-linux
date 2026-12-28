@@ -1571,6 +1571,15 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     running worker keeps its list. There is no per-item setting for hosts, and
     `queue allow` takes paths only. When none of this settles on a host, the
     turn is judged as any other, and the drawer still lists what was refused.
+    A worker whose CLI isn't logged in ("Not logged in · Please run /login",
+    and Codex's and agy's own words) blocks the item at once with "Not logged
+    in in pane N: run /login there, then send it a message" ("log in there" for
+    any CLI but Claude; blocked kind `login`, "Blocked · not logged in"), with
+    a note in the task log. That goes for a sandboxed worker or not, and comes
+    before a denial or an API error; the runner stays on. Go to its pane and
+    log in, then send it a message (Send answer with the box empty tells it to
+    go on); once it works again it's `running` again. The words count only
+    where they start their row, so code or a diff with them doesn't.
     An API error (no network, a 5xx) blocks the item at once with "API error
     in pane N: <the error>" (blocked kind `api_error`, "Blocked · API
     error"), with a note in the task log; the runner stays on. Answer it to
@@ -1652,7 +1661,7 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   priced from its telemetry with the rate card, crosses it, and puts the item
   in review with the reason.
 - **Idle without reporting:** a running item's worker whose turn ended
-  without a report (and no usage limit, sandbox denial or API error) starts
+  without a report (and no usage limit, login to do, sandbox denial or API error) starts
   an idle clock. Working again (`busy`/`working`), a report, a question or its exit
   clears it. After `[queue] idle_timeout` (default `15m`, parsed like
   `lead_timeout`; `0` or `off` turns it off) of idling, the worker gets one
@@ -1904,7 +1913,7 @@ questions; the reviewer checks the work.
   comes to you at once with why ("Not sent to the lead (pane …): …", or
   "Cortland couldn't confirm the question to the lead was sent: …"). Prompts in
   the worker's pane, sandbox denials ("sandbox denied: …" questions too),
-  usage limits and API errors are always yours.
+  usage limits, API errors and a worker that isn't logged in are always yours.
 - **When the lead is busy,** the question waits for its turn to end, however
   long that is, and is typed then. Several go one at a time, in the order they
   were asked: each is typed once the lead has finished the turn it spent on the

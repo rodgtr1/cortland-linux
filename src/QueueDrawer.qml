@@ -1041,6 +1041,7 @@ Rectangle {
                               : drawer.deniedHost ? qsTr("The sandbox refused a host the worker needs")
                               : drawer.blockedKind === "sandbox" ? qsTr("The sandbox denied something")
                               : drawer.blockedKind === "api_error" ? qsTr("The worker hit an API error")
+                              : drawer.blockedKind === "login" ? qsTr("The worker isn't logged in")
                               : drawer.blockedKind === "idle" ? qsTr("The worker went idle without reporting")
                               : drawer.it.lead_asked && !drawer.it.lead_delivered ? qsTr("The worker asks · on its way to the lead")
                               : drawer.it.lead_asked ? qsTr("The worker asks · asked the lead")
@@ -1143,7 +1144,8 @@ Rectangle {
                     }
                     Text {
                         visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "limit"
-                                 || drawer.blockedKind === "api_error" || drawer.blockedKind === "idle"
+                                 || drawer.blockedKind === "api_error" || drawer.blockedKind === "login"
+                                 || drawer.blockedKind === "idle"
                         width: parent.width
                         text: drawer.it.reason || ""
                         color: drawer.v.cText
@@ -1192,7 +1194,8 @@ Rectangle {
                     }
                     QueueButton {
                         objectName: "queueGoToPane"
-                        visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "api_error" || drawer.blockedKind === "idle"
+                        visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "api_error" || drawer.blockedKind === "login"
+                                 || drawer.blockedKind === "idle"
                         qv: drawer.v
                         text: qsTr("Go to pane")
                         primary: drawer.blockedKind !== "api_error"  // answering it is
@@ -1352,6 +1355,7 @@ Rectangle {
                         text: drawer.boxStale ? qsTr("You wrote this before the worker's latest question: check it before you send")
                               : drawer.blockedKind === "limit" ? qsTr("Once the limit resets, tell it to go on")
                               : drawer.blockedKind === "api_error" ? qsTr("Answer it to try again")
+                              : drawer.blockedKind === "login" ? qsTr("Once you've logged in, tell it to go on")
                               : drawer.blockedKind === "idle" ? qsTr("Or tell the worker")
                               : !drawer.boxFrom ? qsTr("Your answer")
                               : drawer.boxFrom.kind === "reply" ? qsTr("Proposed by the lead, not sent: edit it, then send")
@@ -1369,7 +1373,8 @@ Rectangle {
                         // Room to read and edit what's in it, to a point: then it scrolls.
                         implicitHeight: Math.max(drawer.v.px(64), Math.min(drawer.v.px(220), textArea.contentHeight + 22))
                         radius: 8
-                        placeholderText: drawer.blockedKind === "limit" || drawer.blockedKind === "api_error" ? qsTr("Go on where you left off.")
+                        placeholderText: drawer.blockedKind === "limit" || drawer.blockedKind === "api_error" || drawer.blockedKind === "login"
+                                         ? qsTr("Go on where you left off.")
                                          : drawer.blockedKind === "idle" ? qsTr("Stop what's stuck, then report.")
                                                                         : qsTr("Type the answer the worker gets…")
                     }
@@ -1417,11 +1422,12 @@ Rectangle {
                             objectName: "queueSendAnswer"
                             qv: drawer.v
                             text: qsTr("Send answer")
-                            primary: drawer.blockedKind !== "sandbox" && drawer.blockedKind !== "idle"
+                            primary: drawer.blockedKind !== "sandbox" && drawer.blockedKind !== "idle" && drawer.blockedKind !== "login"
                             fill: drawer.v.cBlocked
                             onClicked: {
                                 const text = answer.text.trim()
-                                             || (drawer.blockedKind === "limit" || drawer.blockedKind === "api_error" || drawer.blockedKind === "idle"
+                                             || (drawer.blockedKind === "limit" || drawer.blockedKind === "api_error" || drawer.blockedKind === "login"
+                                                 || drawer.blockedKind === "idle"
                                                  ? answer.placeholderText : "")
                                 if (!text) { answer.forceActiveFocus(); return }
                                 if (!drawer.it.pane) { drawer.v.say(drawer.it.resumable ? qsTr("The worker's pane is gone: resume or retry it instead.") : qsTr("The worker's pane is gone: retry instead."), true); return }

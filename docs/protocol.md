@@ -2948,7 +2948,7 @@ back for uncommitted changes this run), uncommitted? (files still uncommitted
 when the checks ran anyway), commit_note? ("couldn't check for uncommitted
 changes: …"), fixes?, fix_of?, timeout?,
 budget_usd?, sandbox_allow? (paths), blocked_kind? ("question" | "prompt" |
-"limit" | "sandbox" | "api_error" | "idle", while blocked), behind?, behind_text? ("behind main by
+"limit" | "sandbox" | "api_error" | "login" | "idle", while blocked), behind?, behind_text? ("behind main by
 3"), waiting? (why a ready item can't start yet, a full `max_running` aside), review_by?, review?
 ("suggest" | "send_back" | "accept" | "off"), weakened_tests? ("allow"),
 weakened_text? (the weakened tests Cortland's scan found in its change, with
@@ -3194,7 +3194,11 @@ review with the reason; agent state `ready` blocks it with "waiting on a
 prompt in pane N" until the agent works again. Agent state `done` while it's
 still running (its turn ended with no report) reads the pane: a usage or
 rate limit blocks it with "usage limit: <line>" and pauses the runner
-(`paused_why`); in a sandboxed item, a denial (a read-only file system,
+(`paused_why`); a line where its CLI says it isn't logged in ("Not logged in ·
+Please run /login") blocks it with "Not logged in in pane N: run /login there,
+then send it a message" (for a CLI other than Claude, "log in there, …") until
+it's messaged or the agent works again, and the runner stays on; in a sandboxed
+item, a denial (a read-only file system,
 permission denied, `bwrap:`) blocks it with "sandbox denied: <line>"; a line
 starting "API Error:" blocks it with "API error in pane N: <line>" until it's
 answered or the agent works again, and the runner stays on. A question

@@ -4293,6 +4293,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (kind == QLatin1String("sandbox")) return QStringLiteral("Blocked · sandbox denied");
             if (kind == QLatin1String("limit")) return QStringLiteral("Blocked · usage limit");
             if (kind == QLatin1String("api_error")) return QStringLiteral("Blocked · API error");
+            if (kind == QLatin1String("login")) return QStringLiteral("Blocked · not logged in");
             if (kind == QLatin1String("idle")) return QStringLiteral("Blocked · idle without reporting");
             if (!str(o, "lead_asked").isEmpty())
                 return str(o, "lead_delivered").isEmpty() ? QStringLiteral("Blocked · on its way to the lead")
@@ -5010,6 +5011,7 @@ QString blockedKind(const Item& it) {
     if (it.reason.startsWith(QLatin1String(kSandboxReason), Qt::CaseInsensitive)) return QStringLiteral("sandbox");
     if (it.reason.startsWith(QLatin1String(kLimitReason))) return QStringLiteral("limit");
     if (it.reason.startsWith(QLatin1String(kApiErrorReason))) return QStringLiteral("api_error");
+    if (it.reason.startsWith(QLatin1String(kLoginReason))) return QStringLiteral("login");
     if (it.reason.startsWith(QLatin1String(kIdleReason))) return QStringLiteral("idle");
     return QStringLiteral("question");
 }
@@ -5192,6 +5194,52 @@ QString apiErrorLine(const QString& screen) {
         return line.left(300);
     }
     return {};
+}
+
+QString loginLine(const QString& screen) {
+    // Claude Code's, then Codex's and agy's, as their binaries have them,
+    // without the spaces.
+    static const QRegularExpression whole(
+        QStringLiteral("^(notloggedin[·∙•](please)?run/login|pleaserun/login[·∙•]"
+                       "|youraccesstokencouldnotberefreshed|notsignedin;run.{1,40}login.?tosignin"
+                       "|(error:)?authenticationrequired\\.run.{1,40}tologin)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression either(QStringLiteral("^(notloggedin|pleaserun/login)\\.?$"),
+                                           QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression marks(QStringLiteral("^[^\\p{L}\\p{N}\"'`+\\-]+"));
+    // Without its spaces, nor the CLI's marks before it.
+    auto bare = [](QString s) {
+        s.removeIf([](QChar c) { return c.isSpace(); });
+        return s.remove(marks);
+    };
+    const QStringList lines = screen.split(QLatin1Char('\n'));
+    for (qsizetype i = lines.size() - 1; i >= 0; --i) {
+        // A blank row starts nothing: the next one does.
+        if (bare(lines[i]).isEmpty()) continue;
+        const qsizetype end = qMin(i + 8, lines.size());
+        QString joined;
+        bool alone = false;
+        for (qsizetype n = i; n < end; ++n) {
+            joined += lines[n];
+            // Either of Claude's on its own is the whole line: no words go on below.
+            const QString after = n + 1 < lines.size() ? lines[n + 1].trimmed() : QString();
+            if (either.match(bare(joined)).hasMatch() && (after.isEmpty() || !after[0].isLetterOrNumber())) alone = true;
+        }
+        if (!alone && !whole.match(bare(joined)).hasMatch()) continue;
+        QStringList text;
+        for (qsizetype n = i; n < end && !lines[n].trimmed().isEmpty(); ++n) text << lines[n];
+        return text.join(QLatin1Char(' ')).simplified().left(300);
+    }
+    return {};
+}
+
+QString loginBlockedReason(const QString& shortPane, bool claude) {
+    return QStringLiteral("%1 %2: %3 there, then send it a message")
+        .arg(QLatin1String(kLoginReason), shortPane, claude ? QStringLiteral("run /login") : QStringLiteral("log in"));
+}
+
+bool isClaudeCommand(const QStringList& argv) {
+    return !argv.isEmpty() && QFileInfo(argv.first()).fileName() == QLatin1String("claude");
 }
 
 int backgroundShells(const QString& screen) {
