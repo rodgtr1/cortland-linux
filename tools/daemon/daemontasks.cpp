@@ -2485,6 +2485,11 @@ QJsonObject DaemonServer::serializeHandoffState() const {
             }
             // Typed, but not confirmed: the next cortlandd never types it again.
             if (m.typed()) o[QStringLiteral("typed")] = true;
+            // Enter is out on the mail before it: the next one waits for that.
+            if (m.stage == OutMail::Clearing) {
+                o[QStringLiteral("clearing")] = m.stageMs;
+                if (m.started) o[QStringLiteral("started")] = true;
+            }
             if (!m.event.isEmpty()) o[QStringLiteral("event")] = m.event;
             mails.append(o);
         }
@@ -2595,6 +2600,12 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
                     m.event = o.value(QStringLiteral("event")).toObject();
                     m.tag = {o.value(QStringLiteral("root")).toString(), o.value(QStringLiteral("item")).toString(),
                              o.value(QStringLiteral("kind")).toString(), o.value(QStringLiteral("stamp")).toString()};
+                    if (const DaemonSession* s = findSessionByPaneId(pane); s && o.contains(QStringLiteral("clearing"))) {
+                        m.stage = OutMail::Clearing;
+                        m.sessionId = s->id;
+                        m.stageMs = qint64(o.value(QStringLiteral("clearing")).toInteger(0));
+                        m.started = o.value(QStringLiteral("started")).toBool();
+                    }
                     if (o.value(QStringLiteral("typed")).toBool()) {
                         // The old cortlandd typed it and never saw it taken: it
                         // may sit in the input box. Never typed again.

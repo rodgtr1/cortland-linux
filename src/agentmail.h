@@ -90,6 +90,8 @@ public:
 
     void clear();       // known empty
     void setUnknown();  // holds text whose length isn't known (Cortland's paste, a draft kept over a restart)
+    // Cortland pressed Enter on that mail.
+    bool enterPressed() const { return m_entered; }
     // Cortland typed its mail into it; `only`: with nothing else there.
     void mailTyped(bool only = true);
     // A turn began that Cortland wasn't waiting for: once Enter has been

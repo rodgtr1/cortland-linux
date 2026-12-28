@@ -18199,21 +18199,41 @@ private slots:
         QVERIFY(!m.r.needsYou(two));
     }
 
-    // Cortland's own leftover is still known for its own by the cortlandd that
-    // takes over, which alone is told: no window hears of inputOnlyMail.
+    // What Cortland knows of its own leftover goes to the cortlandd that
+    // takes over, and to no window: whether Enter was tried on it again (or
+    // is out on it now), so none is pressed a third time, and that it's a
+    // settled question, which gives way to any mail.
+    void agentMailLeftoverSurvivesTakeover_data() {
+        QTest::addColumn<QString>("how");
+        for (const char* how : {"ignored", "ignored again", "retry out", "retry taken after", "settled"})
+            QTest::newRow(how) << QString::fromLatin1(how);
+    }
     void agentMailLeftoverSurvivesTakeover() {
+        QFETCH(QString, how);
         MailRig m;
         wire(m.r.q.rig);
         QVERIFY(m.ready());
         QByteArray heard;
         connect(&m.r.q.win, &DaemonControlClient::stateEvent, this,
                 [&](const QJsonObject& e) { heard += QJsonDocument(e).toJson(QJsonDocument::Compact); });
-        const QString a = QStringLiteral("a"), one = QStringLiteral("qwtah"), two = QStringLiteral("qwtai");
+        const QString a = QStringLiteral("a"), one = QStringLiteral("qwtah"), two = QStringLiteral("qwtai"),
+                      three = QStringLiteral("qwtaj");
         const QString lead = m.agent(a);
         QVERIFY(!lead.isEmpty());
-        m.mode(a, "ignore-enter");
+        const bool settled = how == QLatin1String("settled"), again = how == QLatin1String("ignored again");
+        const bool taken = how == QLatin1String("retry taken after"), out = taken || how == QLatin1String("retry out");
+        m.mode(a, settled ? "slow-echo 1" : "ignore-enter");
         m.ask(lead, one, QStringLiteral("earlier"));
-        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(one)->unsent, QStringLiteral("question"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("earlier</cortland>"), 5000);
+        if (settled) {
+            queue::Item it = *m.r.item(one);
+            QVERIFY(queue::apply(it, queue::Event::Answer));
+            QVERIFY(queue::saveItem(m.r.q.qdir, it));
+            QTest::qWait(1500);  // dropped, and its text shown
+            QVERIFY(!m.raw(a).contains('\r'));
+        } else {
+            QTRY_COMPARE_WITH_TIMEOUT(m.r.item(one)->unsent, QStringLiteral("question"), 8000);
+        }
         heard.clear();
         QVERIFY(m.status(lead, QStringLiteral("ready")));  // an idle notice: its state goes to the window
         QTRY_VERIFY_WITH_TIMEOUT(heard.contains("\"inputDraft\":true"), 5000);
@@ -18225,15 +18245,53 @@ private slots:
         QVERIFY2(!snapshot.contains("inputOnlyMail"), snapshot.constData());
         other.detach();
 
+        if (again || out) {
+            m.ask(lead, two, QStringLiteral("later"));
+            QTRY_COMPARE_WITH_TIMEOUT(m.raw(a).count('\r'), 2, 5000);
+            if (again)
+                QTRY_VERIFY_WITH_TIMEOUT(m.r.item(two)->leadNote.startsWith(QStringLiteral("Not sent to the lead")), 10000);
+        }
         m.r.q.rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
         QVERIFY(takeOver(m.r.q.rig));
+        if (!taken) {
+            auto* server = m.r.q.rig.daemon->server;
+            QMetaObject::invokeMethod(server, [=] { server->setMailWaitsForTest(1500, 1500); }, Qt::BlockingQueuedConnection);
+        }
+        if (again || (out && !taken)) {
+            // An unknown box: no Enter more, and the question is yours.
+            const QString last = again ? three : two;
+            if (again) m.ask(lead, three, QStringLiteral("third"));
+            QTRY_VERIFY2_WITH_TIMEOUT(m.r.item(last)->leadNote.startsWith(QStringLiteral("Not sent to the lead")),
+                                      qPrintable(m.r.item(last)->leadNote), 15000);
+            QCOMPARE(m.raw(a).count('\r'), 2);
+            QVERIFY(!m.raw(a).contains("later") && !m.raw(a).contains("third"));
+            return;
+        }
+        if (taken) {
+            // The lead takes the leftover now; the question follows its turn.
+            m.r.q.status();
+            m.mode(a, "drop-box");
+            QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QString(), 3000);
+            QVERIFY(m.status(lead, QStringLiteral("busy")));
+            m.mode(a, "");
+            QTest::qWait(800);
+            QVERIFY(!m.raw(a).contains("later"));
+            QVERIFY(m.status(lead, QStringLiteral("done")));
+            QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(two)->leadDelivered.isEmpty(), 10000);
+            QCOMPARE(m.submitted(a).size(), 1);
+            QVERIFY(m.submitted(a)[0].endsWith(QStringLiteral("later</cortland>")));
+            QTRY_VERIFY_WITH_TIMEOUT(m.r.item(one)->unsent.isEmpty(), 5000);
+            return;
+        }
         m.mode(a, "");
+        if (settled) QVERIFY(m.send(lead, QStringLiteral("a message")));  // ahead of the next question
         m.ask(lead, two, QStringLiteral("later"));
         QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(two)->leadDelivered.isEmpty(), 15000);
         const QStringList got = m.submitted(a);
-        QCOMPARE(got.size(), 2);
+        QCOMPARE(got.size(), settled ? 3 : 2);
         QVERIFY(got[0].contains(QStringLiteral("earlier")) && !got[0].contains(QStringLiteral("later")));
-        QVERIFY(got[1].endsWith(QStringLiteral("later</cortland>")));
+        if (settled) QVERIFY(got[1].endsWith(QStringLiteral("a message</cortland>")));
+        QVERIFY(got.last().endsWith(QStringLiteral("later</cortland>")) && got.last().count(QStringLiteral("<cortland")) == 1);
         QTRY_VERIFY_WITH_TIMEOUT(m.r.item(one)->unsent.isEmpty(), 5000);
     }
 

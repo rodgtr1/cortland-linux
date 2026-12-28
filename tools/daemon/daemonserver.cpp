@@ -508,9 +508,11 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
     if (obj.value(QStringLiteral("inputDraft")).toBool()) {
         // It may be mail nobody confirmed; nothing else, only if it says so.
         inputBox.setUnknown();
-        const bool only = obj.value(QStringLiteral("inputOnlyMail")).toBool();
-        inputBox.mailTyped(only);
-        if (only) inputBox.entered();  // it may have been: a turn from here on may take it
+        const QJsonObject only = obj.value(QStringLiteral("inputOnlyMail")).toObject();
+        inputBox.mailTyped(!only.isEmpty());
+        if (only.value(QStringLiteral("entered")).toBool()) inputBox.entered();
+        leftover = {only.value(QStringLiteral("question")).toBool(), only.value(QStringLiteral("tried")).toBool(),
+                    quint64(only.value(QStringLiteral("outputAt")).toInteger(0))};
     }
     if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
     if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
@@ -1749,7 +1751,17 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
             mail != m_outbox.cend() && !mail->isEmpty() && mail->first().typed())
             agentState[QStringLiteral("inputDraft")] = true;
         // For the next cortlandd alone: windows get agentStateJson without it.
-        if (s->inputBox.onlyMail()) agentState[QStringLiteral("inputOnlyMail")] = true;
+        // All that decides whether Enter may go to that mail goes along; an
+        // Enter still waiting for its turn counts as one that did nothing.
+        if (s->inputBox.onlyMail()) {
+            const auto mail = m_outbox.constFind(s->paneId());
+            const bool clearing = mail != m_outbox.cend() && !mail->isEmpty() && mail->first().stage == OutMail::Clearing;
+            agentState[QStringLiteral("inputOnlyMail")] =
+                QJsonObject{{QStringLiteral("entered"), s->inputBox.enterPressed()},
+                            {QStringLiteral("question"), s->leftover.question},
+                            {QStringLiteral("tried"), s->leftover.tried || clearing},
+                            {QStringLiteral("outputAt"), qint64(s->leftover.outputAt)}};
+        }
         sObj[QStringLiteral("agentState")] = agentState;
 
         const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);
