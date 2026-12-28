@@ -12356,12 +12356,12 @@ private slots:
         wire(r.q.rig);
         const QString id = QStringLiteral("qdoes"), quiet = QStringLiteral("qmute");
         QVERIFY(toldWorkers(r, "", {id, quiet}));
-        QStringList pushed;
+        QStringList pushed, pushedQuiet;
         QByteArray wire;
         QObject::connect(&r.q.win, &DaemonControlClient::stateEvent, &r.q.window->context, [&](const QJsonObject& e) {
             wire += QJsonDocument(e).toJson();
-            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue_activity") && e.value(QStringLiteral("id")).toString() == id)
-                pushed << e.value(QStringLiteral("doing")).toObject().value(QStringLiteral("text")).toString();
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue_activity"))
+                (e.value(QStringLiteral("id")).toString() == id ? pushed : pushedQuiet) << e.value(QStringLiteral("doing")).toObject().value(QStringLiteral("text")).toString();
         });
         const auto doing = [&](const QString& of) {
             const QJsonObject tl = r.show(of).value(QStringLiteral("timeline")).toObject();
@@ -12434,6 +12434,22 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
 
         QCOMPARE(doing(quiet), QString());
+
+        // Its pane closes in the middle of a test run, so nothing says it
+        // exited: the windows drop its line, and how long it ran isn't known.
+        const QString quietPane = r.show(quiet).value(QStringLiteral("pane")).toString();
+        QVERIFY(r.q.window->byPane.contains(quietPane));
+        QVERIFY(pushedQuiet.isEmpty());
+        tell(r, quiet, "printf '%s' '" + claude("PreToolUse", "Bash", "command", "npm test") + "' | setsid -w '" + helper.toUtf8() + "' busy\n");
+        QTRY_VERIFY_WITH_TIMEOUT(!pushedQuiet.isEmpty() && pushedQuiet.last() == QLatin1String("Running tests"), 10000);
+        QVERIFY(DaemonPty::killSession(r.q.window->byPane.value(quietPane)->sessionId(), r.q.rig.sock));
+        QTRY_COMPARE_WITH_TIMEOUT(pushedQuiet.last(), QString(), 5000);
+        QList<QJsonObject> cut;
+        for (const QJsonObject& e : queue::loadTimeline(r.q.qdir, quiet))
+            if (e.value(QStringLiteral("event")).toString() == QLatin1String("tests")) cut << e;
+        QCOMPARE(cut.size(), 1);
+        QVERIFY(cut.first().value(QStringLiteral("unknown")).toBool());
+
         QVERIFY(!wire.contains("hunter2"));
         QVERIFY(!r.q.rig.read(QStringLiteral("repo/.cortland/queue/reports/") + id + QStringLiteral(".timeline.jsonl")).contains("hunter2"));
         QVERIFY(!QJsonDocument(r.show(id)).toJson().contains("hunter2"));
