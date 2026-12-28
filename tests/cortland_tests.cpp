@@ -23291,6 +23291,10 @@ private slots:
         QVariant line;
         QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, running));
         QCOMPARE(line.toString(), QString("Checks passed · agent reviewing…"));
+        QVariantMap waits = running;
+        waits["waits_for_window"] = true;
+        QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, waits));
+        QCOMPARE(line.toString(), QString("Checks passed · review waits for a window"));
         QVariant text;
         QMetaObject::invokeMethod(h.view, "verdictText", Q_RETURN_ARG(QVariant, text), Q_ARG(QVariant, running),
                                   Q_ARG(QVariant, detail));

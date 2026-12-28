@@ -1856,9 +1856,9 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         t.workers.removeIf([&](const taskboard::Worker& x) { return x.id == wid; });
         saveTask(t);
     };
-    auto failAndRollback = [&](const QString& msg) {
+    auto failAndRollback = [&](const QString& msg, bool noWindow = false) {
         rollbackWorker();
-        if (conn && !conn->closed()) conn->reply(ipcFail(msg));
+        if (conn && !conn->closed()) conn->reply(ipcFail(msg, noWindow));
     };
 
     const QString dir = r.value(QStringLiteral("direction")).toString();
@@ -1946,7 +1946,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     if (newTab) {
         newTabWin = localWindowClient();
         if (!newTabWin) newTabWin = activeWindowClient(true);
-        if (headless || !newTabWin) return failAndRollback(QStringLiteral("No window attached"));
+        if (headless || !newTabWin) return failAndRollback(QStringLiteral("No window attached"), !newTabWin);
     }
     if (DaemonClient* targetWin = newTab ? newTabWin : headless ? nullptr : windowForSession(source)) {
         QJsonObject fwd = r;

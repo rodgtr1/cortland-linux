@@ -3459,6 +3459,15 @@ private slots:
         QVERIFY(part.startsWith(QStringLiteral("Review queue item q7k2m")));  // the fake reviewer reads the id from here
         QVERIFY(part.contains(QStringLiteral("git diff main...queue/q7k2m-x")));
         QVERIFY(part.contains(QStringLiteral("Don't go by the worker's report")));
+        // Beside judging it: try the situation, not only the change, and say so.
+        const qsizetype tries = part.indexOf(QStringLiteral("try the situation the person described, through to the end, not only the part that changed"));
+        QVERIFY(tries > part.indexOf(QStringLiteral("Judge it against the spec")));
+        QVERIFY(tries < part.indexOf(QStringLiteral("Checks: ")));
+        QVERIFY(part.contains(QStringLiteral("what happens right after the changed step")));
+        QVERIFY(part.contains(QStringLiteral("when it's quick with what's built")));
+        QVERIFY(part.contains(QStringLiteral("leave no files or processes behind, and never touch the person's running Cortland")));
+        QVERIFY(part.contains(QStringLiteral("Say in your sign-off what you tried, or that you only read it")));
+        QVERIFY(part.contains(QStringLiteral("trying nothing is no reason for send_back or needs_you")));
         QVERIFY(part.contains(QStringLiteral("checks passed (build, tests)")));
         QVERIFY(part.contains(QStringLiteral("Don't change anything")));
         for (const char* v : {"- accept:", "- follow_ups:", "- send_back:", "- needs_you:"}) QVERIFY2(part.contains(QLatin1String(v)), v);
@@ -3894,6 +3903,15 @@ private slots:
         QCOMPARE(view(item)["counts"].toObject()["reviewing"].toInt(), 1);
         QCOMPARE(status(item), QStringLiteral("Agent reviewing…"));
         QCOMPARE(station(item)["dot"].toString(), QStringLiteral("filled"));
+        // Its review waits for a window: said so, and still not yours.
+        {
+            QJsonObject waits = item;
+            waits["waits_for_window"] = true;
+            QCOMPARE(status(waits), QStringLiteral("Checks passed · review waits for a window"));
+            QVERIFY(view(waits)["needs"].toArray().isEmpty());
+            waits["checks"] = "none";
+            QCOMPARE(status(waits), QStringLiteral("No checks · review waits for a window"));
+        }
         // In a stack too: on its track, not in Needs you.
         {
             QJsonObject phase = item;

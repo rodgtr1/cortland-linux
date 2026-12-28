@@ -201,7 +201,7 @@ void DaemonServer::queueRecoverReviews(const QString& root) {
             const QDateTime pending = QDateTime::fromString(it.reviewPending, Qt::ISODateWithMs);
             if (!(pending.isValid() && pending.toMSecsSinceEpoch() >= m_queueSinceMs) &&
                 !m_queues[root].reviewStarting.contains(it.id))
-                queueStartReview(root, it.id);
+                queueStartPendingReview(root, it.id);
             continue;
         }
     }
@@ -934,6 +934,7 @@ void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool
         gateCancelItem(root, run.id);
     }
     m_queues[root].windowWaiting.remove(run.id);
+    m_queues[root].reviewWaiting.remove(run.id);
     queueBaselineCancel(root, run.id);
     queueCandidateItemMoved(root, run);
     if (m_tasks.contains(run.task)) {
@@ -1457,6 +1458,7 @@ void DaemonServer::queueWindowAttached() {
     if (m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
     queueCheckLimits();
     queueRunHeldChecks(20);
+    queueRunHeldReviews(20);
     const QStringList roots = m_queues.keys();
     for (const QString& root : roots) queueTick(root);  // the runners that are on
     queuePrWatchAll();
