@@ -20951,14 +20951,15 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("ready"))), 30000);
         const QString worktree = r.item(id)->worktree;
         if (sandboxed) QVERIFY(gitguard::recordSandbox(worktree));
-        // The size git recorded tells that one changed, so Cortland needs no
-        // filter for it. Git itself may run it even then (2.98 does, 2.56 not).
-        const QByteArray recorded = r.q.rig.git({"-C", worktree, "ls-files", "--debug", "a.gen"});
-        const QByteArray size = "  size: " + QByteArray::number(QFileInfo(worktree + "/a.gen").size()) + "\t";
-        QVERIFY2(recorded.contains("  size: "), recorded.constData());
-        QCOMPARE(recorded.contains(size), !changed);
-        const bool plainRunsIt = plainStatusRunsIt(r, worktree);
-        if (!changed) QVERIFY(plainRunsIt);
+        // Plain git does run it. Whether its status does for a file whose size
+        // changed turns on git's version, so there it's asked for the hash.
+        if (changed) {
+            lookRan(r);
+            r.q.rig.git({"-C", worktree, "hash-object", "a.gen"});
+            QVERIFY(lookRan(r));
+        } else {
+            QVERIFY(plainStatusRunsIt(r, worktree));
+        }
         r.q.rig.write(QStringLiteral("go"), "");
         if (changed) {
             QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->commitRounds, 1, 30000);
