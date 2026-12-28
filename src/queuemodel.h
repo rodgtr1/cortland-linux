@@ -59,7 +59,9 @@ class QueueModel : public QObject {
     Q_PROPERTY(bool counting READ counting WRITE setCounting NOTIFY countingChanged)
     // What needs you, as the rail's badge counts it: items in review,
     // blocked or stale (the Needs you strip's own, so not one the agent is
-    // reviewing or whose question its lead has) plus plans agents proposed.
+    // reviewing or whose question its lead has), Stack ready and Ready for PR
+    // cards (not one whose PR is open or that a draft fix holds) plus plans
+    // agents proposed.
     Q_PROPERTY(int attention READ attention NOTIFY attentionChanged)
     Q_PROPERTY(QString root READ root NOTIFY changed)
     Q_PROPERTY(QString repoName READ repoName NOTIFY changed)

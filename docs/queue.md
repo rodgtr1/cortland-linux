@@ -695,9 +695,10 @@ always counts. Any other base (work started on top of another item's, with
 `after:`) must be on `origin` first: the card goes by git's record of it,
 and Open PR asks origin itself (`git ls-remote`) before pushing anything.
 Another queue item's branch reaches origin only when its own PR is opened
-(a stack pushes only its last branch), so until then the card doesn't offer
-Open PR and says what it waits for: "Waits for <stack or item title> to
-have a PR: this builds on it". Once that PR is open, this one goes onto that
+(a stack pushes only its last branch), so until then a stack's card doesn't
+offer Open PR and says what it waits for: "Waits for <stack or item title> to
+have a PR: this builds on it". A loose item has no card until then (see "A
+loose item gets one too" below). Once that PR is open, this one goes onto that
 branch (onto the stack's PR branch when the base is a phase before its
 last). Once the base has merged into the default branch, the PR goes onto
 the default branch and the card says so, adding "Rebase this branch onto
@@ -736,7 +737,11 @@ branch and base, its verdict and sign-off, its fix items (an open fix of it,
 a draft included, holds the card back; a done fix moves the branch), and the same Copy
 branch, Open diff, Open PR and Dismiss. A loose item added `after:` an
 item that's still in an unfinished stack builds on that item's branch, so
-its card waits for that stack's PR (see "Where Open PR aims" above).
+it can't have a PR before that stack does (see "Where Open PR aims" above).
+Until then there's nothing for you to do, so it has no card: it's under Loose
+items as "Accepted · waits for <title> to have a PR: this builds on it", not
+in Past runs. The card comes once the base has a PR or has merged. One whose
+own PR was merged into a branch other than the default one keeps its card.
 Its fix items are the whole chain: a fix of a fix (at any depth) counts
 like a fix of the item, open (a draft too) holding the card back, done moving the
 branch to the newest accept (the one built on the others, by `fix_of:` and
@@ -2252,10 +2257,14 @@ sketched below where they differ.
 - **Needs you** strip at the top: a ready stack's card first (Stack
   ready), then review and blocked items as a few large cards with their
   actions (Accept, Send back, Diff / Answer).
+- **The rail's Queue badge** counts what needs you: items in review, blocked
+  or stale, Stack ready and Ready for PR cards, and proposed plans. A card
+  whose PR is open, or that a draft fix holds, isn't counted.
 - **Ids and PR numbers:** you talk about work by id, so the panel shows it.
   The line under a station's, a fix's or a finished phase's title starts with
   its id, then its PR ("q9z7u · PR #37 · Running · 14m"; the sidebar has only
-  the status's first part, "Running"). The PR is its stack's, or the loose
+  the status's first part, "Running", but all of an accepted item's that waits
+  for its base). The PR is its stack's, or the loose
   item's. A card's first line has them too: "Review · q9z7u · PR #7 · Search
   sort", "Stack ready · s1abc · one PR onto main", "PR #7 open · s1abc · onto
   main", and the card's words below it then say only "PR". A track's count
@@ -2278,7 +2287,9 @@ sketched below where they differ.
   fixes hang right under it on dashed spurs, at any depth (a fix of a fix
   under that fix), each with its title, status, drawer and Mark ready or
   Move to draft, and nowhere else (the sidebar: Fixes in the sidebar, below). An accepted item stays there, not yet in
-  Past runs, while a fix under it is open; the row's count leaves it out.
+  Past runs, while a fix under it is open; the row's count leaves it out. So
+  does one that waits for its base to have a PR, counted apart: "2 open · 1
+  waiting for a PR".
   A fix whose owner is gone, dropped or in a stack shows as an item itself.
   Dragging a loose item takes its fixes along.
 - **Detail drawer** slides in from the right (no modal): id, stack, status,
