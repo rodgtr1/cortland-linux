@@ -1918,7 +1918,8 @@ questions; the reviewer checks the work.
 - **When Cortland's own message is still in the box** (one it typed and
   couldn't confirm), that isn't your text. If no key was pressed there since,
   the next question goes: Cortland presses Enter on the leftover, waits for the
-  lead to take it and finish that turn, then types the question. If that Enter
+  lead to take it and finish that turn, then types the question, after any other
+  message that was already waiting for that pane. If that Enter
   does nothing, a key was pressed there, or a later turn may have taken the
   leftover already, Cortland can't tell what the box holds, and the question
   waits on you as above.

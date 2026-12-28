@@ -839,9 +839,10 @@ frames (`kProtocolVersion` remains `2`):
   a turn later doesn't settle it: something else may have started that turn.
   The exception is a leftover known to be all the box can hold
   (`InputBox::onlyMail`: no key since the paste but a menu's, and no turn since
-  an Enter on it). When the next message is a lead's question, or the leftover
-  is one, Enter is pressed on the leftover (`OutMail::Clearing`), and the
-  message is typed once the agent has taken it and is back at its prompt. An
+  an Enter on it). When a lead's question still waits for the pane, first in
+  line or behind other mail, or the leftover is one, Enter is pressed on the
+  leftover (`OutMail::Clearing`), and the next message is typed once the agent
+  has taken it and is back at its prompt; the rest follow in order. An
   Enter that starts no turn isn't pressed again: the mail holds as for a draft.
   A `--takeover` hands all of this to the next `cortlandd` (`inputOnlyMail`,
   and `clearing` for an Enter still waiting for its turn), never to a window.

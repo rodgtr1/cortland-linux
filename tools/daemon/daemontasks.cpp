@@ -608,7 +608,8 @@ QString DaemonServer::closeBlocker(const taskboard::Worker& w) const {
 // counts as sent only when the agent starts its turn. Nothing is typed twice:
 // mail Cortland can't confirm is left where it is and its queue item says so
 // (unsent), naming the pane, for the person to look at. When it's all the box
-// can hold (InputBox::onlyMail), a later question sends it, then follows it.
+// can hold (InputBox::onlyMail), a question waiting for the pane has it sent,
+// and the mail that waits follows in order.
 namespace {
 constexpr int kMailPollMs = 50;       // while a paste or an Enter is checked
 constexpr int kMailWaitMs = 500;      // while mail waits for the pane
@@ -777,9 +778,15 @@ void DaemonServer::flushOutbox(const QString& paneId) {
         }
         // Only Cortland's own mail can be in the box, and the pane has shown
         // it: Enter sends it, and can't send anything of the person's.
+        // It's done for a question, also one behind other mail, which would
+        // otherwise wait there until lead_timeout.
+        const auto questionWaits = [&] {
+            return std::any_of(box->cbegin(), box->cend(), [&](const OutMail& w) {
+                return w.tag.kind == QLatin1String("question") && mailStillWanted(paneId, w.tag);
+            });
+        };
         const bool own = s->inputBox.onlyMail() && s->totalOutputBytes > s->leftover.outputAt &&
-                         (m.inBox || (!s->leftover.tried &&
-                                      (s->leftover.question || m.tag.kind == QLatin1String("question"))));
+                         (m.inBox || (!s->leftover.tried && (s->leftover.question || questionWaits())));
         agentmail::MailGate gate;
         gate.agent = s->runsAgent();
         gate.state = state;

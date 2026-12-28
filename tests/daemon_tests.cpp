@@ -16937,6 +16937,55 @@ private slots:
         QCOMPARE(m.raw(QStringLiteral("a")).count("one</cortland>"), 1);
     }
 
+    // An ordinary message left in the lead's box and another waiting behind
+    // it: a worker's question behind both has the first one sent, and all
+    // three go by themselves, in order. Not once the person typed there.
+    void agentMailQuestionFreesMailAhead_data() {
+        QTest::addColumn<bool>("typed");
+        QTest::newRow("untouched") << false;
+        QTest::newRow("they typed there") << true;
+    }
+    void agentMailQuestionFreesMailAhead() {
+        QFETCH(bool, typed);
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qwtak");
+        const QString lead = m.agent(a);
+        QVERIFY(!lead.isEmpty());
+        m.mode(a, "ignore-enter");
+        QVERIFY(m.send(lead, QStringLiteral("one")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("one</cortland>\x1b[201~\r"), 5000);
+        QTest::qWait(2500);  // past the wait for its turn to start
+        QVERIFY(m.send(lead, QStringLiteral("two")));
+        QTest::qWait(1500);
+        QCOMPARE(m.raw(a).count('\r'), 1);  // no question waits: no Enter more
+        QVERIFY(!m.raw(a).contains("two"));
+        m.mode(a, "");
+        if (typed) {
+            m.type(lead, "mine");
+            QTRY_VERIFY_WITH_TIMEOUT(m.box(a).endsWith(QStringLiteral("mine")), 5000);
+        }
+        m.ask(lead, id, QStringLiteral("which one?"));
+        if (typed) {
+            QTest::qWait(3500);
+            QCOMPARE(m.raw(a).count('\r'), 1);
+            QVERIFY(!m.raw(a).contains("two") && !m.raw(a).contains("which one?"));
+            QVERIFY(m.submitted(a).isEmpty());
+            return;
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), 15000);
+        const QStringList got = m.submitted(a);
+        QCOMPARE(got.size(), 3);
+        QVERIFY(got[0].contains(QStringLiteral("one</cortland>")));
+        QVERIFY(got[1].endsWith(QStringLiteral("two</cortland>")));
+        QVERIFY(got[2].endsWith(QStringLiteral("which one?</cortland>")));
+        for (const QString& g : got) QCOMPARE(g.count(QStringLiteral("</cortland>")), 1);
+        QVERIFY(m.r.item(id)->leadNote.isEmpty());
+        QVERIFY(m.r.item(id)->unsent.isEmpty());
+        QVERIFY(!m.r.needsYou(id));
+    }
+
     // A paste the pane doesn't show (it's still taking it in): no Enter,
     // however late it shows. One that shows late, but in time, goes.
     void agentMailDelayedPasteGetsNoBlindEnter() {
