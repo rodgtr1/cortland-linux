@@ -19202,6 +19202,93 @@ private slots:
         QVERIFY(listed().isEmpty());
     }
 
+    // queue_leads (docs/cortlandd.md): the windows are told which open panes lead
+    // what, as it changes and in a new window's snapshot, for a queue nobody
+    // looks at too. Not the event stream, nor a sandboxed pane.
+    void queueLeadsAreToldToWindows() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        QJsonArray told;
+        int pushes = 0;
+        QObject::connect(&r.q.win, &DaemonControlClient::stateEvent, &r.q.window->context, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() != QLatin1String("queue_leads")) return;
+            told = e.value(QStringLiteral("leads")).toArray();
+            ++pushes;
+        });
+        const QString d = r.q.rig.dir.path();
+        // An agent's pane, open until <name>-end is written.
+        auto agent = [&](const QString& name) {
+            return r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; "
+                                         "while [ ! -e %1/%2-end ]; do sleep 0.1; done").arg(d, name));
+        };
+        EventsFollower stream;
+        QVERIFY(stream.follow(r.q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("events")}}));
+        const QString one = agent(QStringLiteral("one")), two = agent(QStringLiteral("two"));
+        QVERIFY(mayLead(r, one) && mayLead(r, two));
+        r.q.addStack(QStringLiteral("s2abc"), QStringLiteral("Search"), {QStringLiteral("q2aaa"), QStringLiteral("q2bbb")});
+        QVERIFY(setLead(r, QStringLiteral("q2aaa"), one).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(told.size(), 2, 5000);
+        const QJsonObject o = told.first().toObject();
+        QCOMPARE(o.value(QStringLiteral("root")).toString(), r.q.root);
+        QCOMPARE(o.value(QStringLiteral("lead")).toString(), one);
+        QVERIFY(!o.value(QStringLiteral("lead_label")).toString().isEmpty());
+        QCOMPARE(o.value(QStringLiteral("stack_title")).toString(), QStringLiteral("Search"));
+        QCOMPARE(o.value(QStringLiteral("state")).toString(), QStringLiteral("ready"));
+        QVERIFY(!o.contains(QStringLiteral("_lead")));
+        QVERIFY(!o.contains(QStringLiteral("pane")));
+
+        // A second window: in its snapshot.
+        DaemonControlClient second;
+        second.setMultiAttach(true);
+        QVERIFY2(second.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000), qPrintable(second.lastError()));
+        QCOMPARE(second.snapshot().value(QStringLiteral("queueLeads")).toArray(), told);
+        second.detach();
+
+        // Another lead; one finished; then its pane closed.
+        QVERIFY(setLead(r, QStringLiteral("q2aaa"), two).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(told.first().toObject().value(QStringLiteral("lead")).toString(), two, 5000);
+        QCOMPARE(told.last().toObject().value(QStringLiteral("lead")).toString(), two);
+        queue::Item done = *r.item(QStringLiteral("q2aaa"));
+        done.state = queue::State::Done;
+        QVERIFY(queue::saveItem(r.q.qdir, done));
+        QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 5000);
+        QTest::qWait(1500);
+        pushes = 0;
+        QTest::qWait(2500);
+        QCOMPARE(pushes, 0);  // quiet while nothing changes
+        r.q.rig.write(QStringLiteral("two-end"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(told.isEmpty(), 5000);
+        // The socket agents read never had it.
+        QVERIFY(!stream.ofType(QStringLiteral("queue")).isEmpty());
+        for (const QJsonObject& line : stream.lines())
+            QVERIFY2(!QJsonDocument(line).toJson().contains("lead"), QJsonDocument(line).toJson().constData());
+    }
+
+    // A queue nothing has loaded since cortlandd started: a pane opening in its
+    // repository is enough for its lead's header.
+    void queueLeadsFoundWithoutLookingAtTheQueue() {
+        LeadRig r;
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        QJsonArray told;
+        QObject::connect(&r.q.win, &DaemonControlClient::stateEvent, &r.q.window->context, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue_leads"))
+                told = e.value(QStringLiteral("leads")).toArray();
+        });
+        const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        queue::Item it;
+        it.id = QStringLiteral("q2aaa");
+        it.title = QStringLiteral("Search");
+        it.state = queue::State::Ready;
+        it.lead = pane;
+        QVERIFY(queue::saveItem(r.q.qdir, it));
+        QVERIFY(!r.pane(QStringLiteral("sleep 60"), pane).isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 10000);
+        QCOMPARE(told.first().toObject().value(QStringLiteral("lead")).toString(), pane);
+    }
+
     // Change the lead (docs/queue.md, "Change the lead"): the panes it may go
     // to, and set-lead, as you. Helpers for the tests below.
     static QJsonObject setLead(LeadRig& r, const QString& id, const QString& pane) {

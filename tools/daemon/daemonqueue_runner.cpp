@@ -109,6 +109,7 @@ void DaemonServer::queueWatch(const QString& root) {
     queueRestoreRunner(root);
     if (!run.reviewsRecovered) {
         run.reviewsRecovered = true;
+        queueReadLed(root);
         QTimer::singleShot(0, this, [this, root] {
             queueRecoverReviews(root);
             queueWatchFixes(root);
@@ -291,6 +292,7 @@ void DaemonServer::queueChanged(const QString& root, const QJsonArray& renamed, 
     if (!renamed.isEmpty()) ev[QStringLiteral("renamed")] = renamed;
     if (!needs.isEmpty()) ev[QStringLiteral("needs")] = needs;
     pushStateEvent(ev);
+    queueReadLed(root);
     // The public events stream (§4.3): live only, never in a backlog.
     if (m_subscribers.isEmpty()) return;
     QJsonObject pub{{QStringLiteral("type"), QStringLiteral("queue")},
@@ -1453,6 +1455,9 @@ void DaemonServer::queueWorkerToReview(const QString& root, const QString& id, c
 bool DaemonServer::queueHasWindow() const { return localWindowClient() || activeWindowClient(true); }
 
 void DaemonServer::queueWindowAttached() {
+    // What each pane leads is followed again, now there's a header to show it.
+    for (const QueueRunner& q : std::as_const(m_queues))
+        if (!q.led.isEmpty()) queueStartLeadWatch();
     if (!m_config || !m_config->queueEnabled() || m_queues.isEmpty()) return;
     if (m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
     queueCheckLimits();

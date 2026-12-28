@@ -5424,6 +5424,29 @@ const Item* firstUnfinished(const Stack& stack, const QList<Item>& items) {
     return first;
 }
 
+QJsonArray ledItems(const QList<Item>& items, const QList<Stack>& stacks) {
+    QHash<QString, QString> titles;
+    for (const Stack& st : stacks) titles.insert(st.id, st.title);
+    QJsonArray out;
+    for (const Item& it : items) {
+        if (it.state == State::Done || it.state == State::Dropped) continue;
+        const QJsonObject lead = leadJson(it);
+        if (lead.isEmpty()) continue;
+        QJsonObject o{{QStringLiteral("id"), it.id},
+                      {QStringLiteral("title"), it.title.isEmpty() ? it.id : it.title},
+                      {QStringLiteral("state"), stateName(it.state)},
+                      {QStringLiteral("_lead"), lead}};
+        if (!it.stack.isEmpty()) {
+            const QString title = titles.value(it.stack);
+            o[QStringLiteral("stack")] = it.stack;
+            o[QStringLiteral("stack_title")] = title.isEmpty() ? it.stack : title;
+        }
+        if (leadHas(it)) o[QStringLiteral("waiting")] = true;
+        out << o;
+    }
+    return out;
+}
+
 bool leadHas(const Item& it) {
     return !it.leadAsked.isEmpty() &&
            (it.state == State::Blocked ||

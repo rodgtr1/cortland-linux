@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <atomic>
 #include <optional>
+#include <utility>
 
 namespace cortlandd {
 
@@ -831,7 +832,10 @@ void DaemonServer::queueWatchLeads(const QString& root, const QJsonArray& items)
     }
     run.leads = now;
     if (changed) queueChanged(root);
-    if (now.isEmpty()) return;
+    if (!now.isEmpty()) queueStartLeadWatch();
+}
+
+void DaemonServer::queueStartLeadWatch() {
     if (!m_queueLeadWatch) {
         m_queueLeadWatch = new QTimer(this);
         m_queueLeadWatch->setInterval(1000);
@@ -857,8 +861,108 @@ void DaemonServer::queueCheckLeads() {
         }
         if (moved) changed << r.key();
     }
+    // The headers' too, while a window shows them.
+    if (!m_windows.isEmpty()) {
+        for (const QueueRunner& q : std::as_const(m_queues)) any = any || !q.led.isEmpty();
+        queuePushLed();
+    }
     if (!any) m_queueLeadWatch->stop();
     for (const QString& root : std::as_const(changed)) queueChanged(root);
+}
+
+void DaemonServer::queueReadLed(const QString& root) {
+    if (!m_queues.contains(root)) return;
+    QueueRunner& run = m_queues[root];
+    if (run.ledReading) {
+        run.ledAgain = true;
+        return;
+    }
+    run.ledReading = true;
+    inBackground(
+        this,
+        [qdir = queue::queueDir(root)] {
+            const QList<queue::Item> items = queue::loadItems(qdir);
+            QList<queue::Stack> stacks;
+            QSet<QString> seen;
+            for (const queue::Item& it : items) {
+                if (it.stack.isEmpty() || seen.contains(it.stack) || queue::leadOf(it).isEmpty()) continue;
+                seen.insert(it.stack);
+                if (const auto st = queue::loadStack(qdir, it.stack)) stacks << *st;
+            }
+            return queue::ledItems(items, stacks);
+        },
+        [this, root](const QJsonArray& led) {
+            QueueRunner& run = m_queues[root];
+            run.ledReading = false;
+            run.led = led;
+            if (!led.isEmpty() && !m_windows.isEmpty()) queueStartLeadWatch();
+            queuePushLed();
+            if (std::exchange(run.ledAgain, false)) queueReadLed(root);
+        });
+}
+
+QJsonArray DaemonServer::queueLedNow() const {
+    QJsonArray out;
+    if (!m_config || !m_config->queueEnabled()) return out;
+    QStringList roots = m_queues.keys();
+    roots.sort();  // the same order each time: it's compared
+    for (const QString& root : std::as_const(roots)) {
+        for (const QJsonValue& v : m_queues.constFind(root)->led) {
+            QJsonObject o = v.toObject();
+            const queue::Item it = queue::leadItem(o.take(QStringLiteral("_lead")).toObject());
+            const QJsonObject lead = queueLeadJson(it);
+            if (!lead.value(QStringLiteral("open")).toBool()) continue;
+            o[QStringLiteral("root")] = root;
+            o[QStringLiteral("lead")] = lead.value(QStringLiteral("pane"));
+            o[QStringLiteral("lead_label")] = lead.value(QStringLiteral("label"));
+            if (const QString pane = queueWorkerPane(it); !pane.isEmpty()) o[QStringLiteral("pane")] = pane;
+            out << o;
+        }
+    }
+    return out;
+}
+
+void DaemonServer::queuePushLed() {
+    const QJsonArray now = queueLedNow();
+    if (now == m_queueLedTold) return;
+    m_queueLedTold = now;
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue_leads")}, {QStringLiteral("leads"), now}});
+}
+
+void DaemonServer::queueLookForQueues() {
+    if (!m_config || !m_config->queueEnabled()) return;
+    if (!m_queueLook) {
+        m_queueLook = new QTimer(this);
+        m_queueLook->setSingleShot(true);
+        m_queueLook->setInterval(500);
+        connect(m_queueLook, &QTimer::timeout, this, [this] {
+            QStringList dirs;
+            for (const DaemonSession* s : std::as_const(m_sessions)) {
+                if (s->exited) continue;
+                const QString dir = s->currentCwd();
+                if (!dir.startsWith(QLatin1Char('/')) || m_queueLooked.contains(dir)) continue;
+                m_queueLooked.insert(dir);
+                dirs << dir;
+            }
+            if (dirs.isEmpty()) return;
+            inBackground(
+                this,
+                [dirs] {
+                    QStringList roots;
+                    for (const QString& dir : dirs)
+                        if (const QString root = mainRoot(dir); !root.isEmpty() && !roots.contains(root) &&
+                                                                QFileInfo(queue::queueDir(root)).isDir())
+                            roots << root;
+                    return roots;
+                },
+                [this](const QStringList& roots) {
+                    if (!m_config || !m_config->queueEnabled()) return;
+                    for (const QString& root : roots)
+                        if (!m_queues.contains(root)) queueWatch(root);
+                });
+        });
+    }
+    if (!m_queueLook->isActive()) m_queueLook->start();
 }
 
 void DaemonServer::queueAskVerdict(const QString& root, queue::Item& item, const QString& movedTo) {

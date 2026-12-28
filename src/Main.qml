@@ -1227,6 +1227,7 @@ ApplicationWindow {
                         onOpenFile: (path, line, column) => win.openInEditor(path, line, column)
                         onClosePaneRequested: (paneId) => win.closePaneIn(grid, paneId)
                         onQueueGoToPane: (paneId) => win.focusPaneAnywhere(paneId)
+                        onGoToLed: (led) => win.goToLed(led)
                         onQueueOpenWorkers: (title, paneIds, done) => done(win.openQueueWorkers(title, paneIds))
                         onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base, closeWhenGone: true })
                         onQueueOpenAgent: (directory, argv, title) => win.openWorkerTab(directory, argv, title)
@@ -1527,6 +1528,20 @@ ApplicationWindow {
         const panes = {}
         panes[paneId] = { queue: { root: root } }
         openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
+    }
+
+    // The queue full width, with an item selected.
+    function openQueueItem(root, id) {
+        openQueue(root)
+        const v = currentGrid ? currentGrid.activeView : null
+        if (v && v.isQueuePane) v.view.select(id)
+    }
+
+    // What a lead's header menu goes to: the worker's pane here, else a queue
+    // item in the queue view, else a worker with no pane in the agent view.
+    function goToLed(led) {
+        if (led.item && gridIndexFor(led.pane) < 0) openQueueItem(led.root, led.item)
+        else showAgent(led.pane)
     }
 
     // An editor showing a file the queue's folder watcher adopted follows it

@@ -3889,6 +3889,42 @@ private slots:
         QVERIFY(!panelView({open}, {stack}, 0)["tracks"].toArray()[0].toObject().contains("lead_pane"));
     }
 
+    // What the pane headers count (docs/cortlandd.md, `queue_leads`): unfinished
+    // items with a lead, each with its stack's title and what's waiting on it.
+    void ledItemsAreTheUnfinishedOnesWithALead() {
+        Stack st;
+        st.id = QStringLiteral("s1abc");
+        st.title = QStringLiteral("Search");
+        QList<Item> items;
+        for (const char* id : {"qaaaa", "qbbbb", "qcccc", "qdddd", "qeeee", "qffff"}) {
+            Item it = make(QString::fromLatin1(id), State::Ready);
+            it.lead = QStringLiteral("pane-1");
+            items << it;
+        }
+        items[0].stack = st.id;
+        items[0].state = State::Blocked;
+        items[0].leadAsked = QStringLiteral("2026-12-10T10:00:00.000Z");
+        items[1].stack = QStringLiteral("s2gone");  // its file isn't there
+        items[2].state = State::Done;
+        items[3].state = State::Dropped;
+        items[4].lead = QStringLiteral("none");
+        items[5].state = State::Review;
+        items[5].leadAsked = items[0].leadAsked;
+        items[5].verdict = QStringLiteral("send_back");
+        const QJsonArray led = ledItems(items, {st});
+        QCOMPARE(led.size(), 3);
+        const QJsonObject a = led[0].toObject(), b = led[1].toObject(), f = led[2].toObject();
+        QCOMPARE(a["id"].toString(), QStringLiteral("qaaaa"));
+        QCOMPARE(a["stack_title"].toString(), QStringLiteral("Search"));
+        QCOMPARE(a["state"].toString(), QStringLiteral("blocked"));
+        QCOMPARE(a["waiting"], QJsonValue(true));
+        QCOMPARE(leadItem(a["_lead"].toObject()).lead, QStringLiteral("pane-1"));
+        QCOMPARE(b["stack_title"].toString(), QStringLiteral("s2gone"));
+        QVERIFY(!b.contains("waiting"));
+        QVERIFY(!f.contains("stack"));
+        QCOMPARE(f["waiting"], QJsonValue(true));  // a verdict
+    }
+
     void panelView_startingReviewIsNotYours() {
         Item it = make(QStringLiteral("qstrt"), State::Review);
         it.checks = QStringLiteral("pass");

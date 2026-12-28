@@ -1924,6 +1924,22 @@ questions; the reviewer checks the work.
     its items have different leads, it's the first unfinished item's.
   - The line follows the lead's pane: its state at once, and its pane closing
     or its agent ending within a couple of seconds.
+- **In the pane headers:** a pane that leads something unfinished has a header,
+  as a task's lead does, even alone in its tab: "lead · <the stack's title>"
+  ("lead · 2 stacks" for more than one, and a loose item's own title). Its
+  status counts what it leads in every repository's queue: "2 workers" (its
+  items running, in checks, in review or blocked), "3 to start" with none of
+  those (drafts don't count), or "1 waiting on lead" while a question or a
+  verdict waits on it. Click the status for those in progress, each with its
+  state: one goes to its worker's pane, or to the item in the queue view when
+  that pane isn't open. A pane that leads a task too has one header, the
+  task's, with both counted and listed.
+  - A worker's own header adds "led by <lead>"; click it to go to the lead.
+    Nothing is added without a lead, or once the lead's pane is closed.
+  - The header goes once nothing it leads is unfinished, or when another pane
+    becomes the lead.
+  - In the Agents panel, a queue worker is listed under its lead's row while
+    the lead is in the list. Its reviewer isn't: it answers to no lead.
 - **What goes to it:** a worker's question (`cortland-ctl ask`), when the
   item has a lead whose pane is open and runs an agent. It's typed into the
   lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`

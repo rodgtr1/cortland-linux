@@ -119,6 +119,12 @@ void inBackground(QObject* owner, Work work, Done done) {
     watcher->setFuture(QtConcurrent::run(work));
 }
 
+QList<QJsonObject> objects(const QJsonArray& a) {
+    QList<QJsonObject> out;
+    for (const QJsonValue& v : a) out << v.toObject();
+    return out;
+}
+
 } // namespace
 
 Automation::Automation(QObject* parent) : QObject(parent), m_rates(telemetry::defaultRates()) {
@@ -1310,6 +1316,14 @@ QVariantList Automation::agentInbox() const {
             row["worker"] = w->id;
             // Listed under its lead (agentinbox::sort), when the lead is listed.
             row["parentPane"] = task->leadPane;
+            // A queue worker's: the stack's lead. It keeps its task on its row,
+            // as its lead's row doesn't have it.
+            for (const QJsonObject& o : m_queueLed)
+                if (o.value("pane").toString() == f.paneId) {
+                    row["parentPane"] = o.value("lead").toString();
+                    row["queueWorker"] = true;
+                    break;
+                }
         }
         if (f.startedAt.isValid()) row["running"] = elapsed(std::max<qint64>(0, f.startedAt.secsTo(now)));
         if (const auto u = usageFrom(m_telemetry.value(f.paneId)); u && u->assistantResponses > 0) {
@@ -2013,6 +2027,59 @@ const taskboard::Task* Automation::taskOfTab(const QString& tabId) const {
     return nullptr;
 }
 
+// A lead's status, from how many wait on it and how many are open.
+QString Automation::leadStatus(int waiting, int open) {
+    return waiting ? tr("%1 waiting on lead").arg(waiting) : open == 1 ? tr("1 worker") : tr("%1 workers").arg(open);
+}
+
+void Automation::addQueueLead(QVariantMap& tag, const QString& paneId) const {
+    int waiting = 0, inProgress = 0, busy = 0, toStart = 0, loose = 0;
+    QSet<QString> stacks;
+    QString title;  // of the one stack or item
+    QVariantList leads;
+    for (const QJsonObject& o : m_queueLed) {
+        if (o.value("lead").toString() != paneId) continue;
+        const QString state = o.value("state").toString(), stack = o.value("stack").toString();
+        if (stack.isEmpty()) ++loose;
+        else stacks.insert(o.value("root").toString() + QLatin1Char('\n') + stack);
+        title = o.value(stack.isEmpty() ? "title" : "stack_title").toString();
+        const bool asks = o.value("waiting").toBool();
+        QString word;
+        if (state == "running") word = tr("working");
+        else if (state == "checking") word = tr("checking");
+        else if (state == "review") word = asks ? tr("waiting on lead") : tr("in review");
+        else if (state == "blocked") word = asks ? tr("waiting on lead") : tr("blocked");
+        if (word.isEmpty()) {
+            // Not under way: a draft isn't yet to start, anything else is.
+            if (state != "draft") ++toStart;
+            continue;
+        }
+        ++inProgress;
+        if (asks) ++waiting;
+        if (state == "running") ++busy;
+        leads << QVariantMap{{"title", o.value("title").toString()}, {"state", word}, {"pane", o.value("pane").toString()},
+                             {"root", o.value("root").toString()}, {"item", o.value("id").toString()}};
+    }
+    const int taskWaiting = tag.take("waitingWorkers").toInt(), taskOpen = tag.take("openWorkers").toInt();
+    if (loose == 0 && stacks.isEmpty()) return;
+    if (tag.isEmpty()) {
+        const QString inStacks = stacks.size() == 1 ? tr("1 stack") : tr("%1 stacks").arg(stacks.size());
+        const QString items = loose == 1 ? tr("1 item") : tr("%1 items").arg(loose);
+        const QString what = stacks.size() + loose == 1 ? title
+                             : loose == 0               ? inStacks
+                             : stacks.isEmpty()         ? items
+                                                        : inStacks + QStringLiteral(", ") + items;
+        tag = {{"title", pane(paneId) ? pane(paneId)->paneName() : QString()}, {"role", tr("lead · %1").arg(what)}, {"lead", true}};
+    }
+    waiting += taskWaiting;
+    const int open = inProgress + taskOpen;
+    // Drafts alone: nothing to count.
+    tag["status"] = waiting || open ? leadStatus(waiting, open) : toStart ? tr("%1 to start").arg(toStart) : QString();
+    tag["tone"] = waiting ? "waiting" : "quiet";
+    tag["busyWorkers"] = tag.value("busyWorkers").toInt() + busy;
+    tag["leads"] = tag.value("leads").toList() + leads;
+}
+
 QVariantMap Automation::paneTags() const {
     QHash<QString, int> perTab;
     for (TerminalView* v : panes()) ++perTab[v->tabId()];
@@ -2027,22 +2094,39 @@ QVariantMap Automation::paneTags() const {
                 tag["role"] = w->role;
             } else if (t.leadPane == id && !t.done) {
                 int waiting = 0, open = 0, busy = 0;
+                QVariantList leads;
                 for (const taskboard::Worker& w : t.workers) {
+                    const auto headless = m_headless.constFind(w.paneId);
+                    const bool here = pane(w.paneId) || (headless != m_headless.cend() && !headless->exited);
+                    if (here)
+                        leads << QVariantMap{{"title", taskboard::label(w)},
+                                             {"state", workerBadge(w).value("status")},
+                                             {"pane", w.paneId}};
                     if (w.status == "waiting on lead" || w.status == "reported") ++waiting;
                     // Busy = still working; a worker waiting on the lead isn't.
                     if (w.status == "starting" || w.status == "working") ++busy;
                     // Its workers with a pane, and those with none (headless).
-                    if (pane(w.paneId) || (m_headless.contains(w.paneId) && !m_headless[w.paneId].exited)) ++open;
+                    if (here) ++open;
                 }
                 tag = {{"title", t.id},
                        {"role", t.title.isEmpty() ? tr("lead") : tr("lead · %1").arg(t.title)},
-                       {"status", waiting ? tr("%1 waiting on lead").arg(waiting)
-                                  : open == 1 ? tr("1 worker") : tr("%1 workers").arg(open)},
+                       {"status", leadStatus(waiting, open)},
                        {"tone", waiting ? "waiting" : "quiet"},
                        {"lead", true},
-                       {"busyWorkers", busy}};
+                       {"waitingWorkers", waiting},
+                       {"openWorkers", open},
+                       {"busyWorkers", busy},
+                       {"leads", leads}};
             }
         }
+        if (tag.isEmpty() || tag.value("lead").toBool()) addQueueLead(tag, id);
+        else
+            for (const QJsonObject& o : m_queueLed)
+                if (o.value("pane").toString() == id) {
+                    tag["ledBy"] = o.value("lead_label").toString();
+                    tag["ledByPane"] = o.value("lead").toString();
+                    break;
+                }
         // Every pane in a split tab gets a header, so each one's short id
         // shows; a pane alone in its tab shows it on the tab instead.
         if (tag.isEmpty() && perTab.value(v->tabId()) > 1)
@@ -3479,6 +3563,7 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it)
             if (it.value().isObject() && !it.value().toObject().isEmpty()) m_paneProofs.insert(it.key(), it.value().toObject());
     }
+    m_queueLed = objects(snapshot.value(QStringLiteral("queueLeads")).toArray());
     // Finished proof of closed panes, as cortlandd keeps it.
     if (snapshot.value(QStringLiteral("keptProofs")).isArray())
         m_keptProofs = keptproof::fromJson(snapshot.value(QStringLiteral("keptProofs")).toArray());
@@ -3608,6 +3693,11 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
             m_paneLog.remove(paneId);
         }
         emit telemetryChanged(paneId);
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("queue_leads")) {
+        m_queueLed = objects(event.value(QStringLiteral("leads")).toArray());
         emit agentRowsChanged();
         return;
     }

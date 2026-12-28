@@ -18856,6 +18856,337 @@ private slots:
         check();
     }
 
+    // One of cortlandd's `queue_leads`: `extra` over a running item of the
+    // stack "Search" that `lead` leads.
+    static QJsonObject ledItem(const char* id, const char* state, const QString& lead, const QJsonObject& extra = {}) {
+        QJsonObject o{{"root", "/r"}, {"id", id}, {"title", QString("Item ") + id}, {"state", state},
+                      {"stack", "s1"}, {"stack_title", "Search"}, {"lead", lead}, {"lead_label", "planner"}};
+        for (auto it = extra.begin(); it != extra.end(); ++it) {
+            if (it.value().isNull()) o.remove(it.key());
+            else o[it.key()] = it.value();
+        }
+        return o;
+    }
+
+    // A queue lead's header (docs/queue.md, "The lead"): alone in its tab too,
+    // with what it counts, joined to a task's when it leads both.
+    void queueLeadHasAPaneHeader() {
+        Automation automation;
+        TerminalView lead, other;
+        lead.setPaneId("lead-pane");
+        lead.setTabId("lead-tab");
+        other.setPaneId("other-pane");
+        other.setTabId("other-tab");
+        auto leads = [&](const QJsonArray& items) {
+            automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", items}});
+        };
+        auto tag = [&](const char* pane = "lead-pane") { return automation.paneTags().value(pane).toMap(); };
+        auto lines = [&] {
+            QStringList out;
+            for (const QVariant& v : tag()["leads"].toList())
+                out << v.toMap()["title"].toString() + " · " + v.toMap()["state"].toString();
+            return out;
+        };
+        const QString me = "lead-pane";
+        const QJsonValue none(QJsonValue::Null);
+        QVERIFY(tag().isEmpty());
+
+        // To start: ready and stale ones, not drafts. Nothing to open.
+        leads({ledItem("q1", "ready", me), ledItem("q2", "stale", me), ledItem("q3", "draft", me)});
+        QCOMPARE(tag()["role"].toString(), QString("lead · Search"));
+        QCOMPARE(tag()["status"].toString(), QString("2 to start"));
+        QCOMPARE(tag()["tone"].toString(), QString("quiet"));
+        QVERIFY(tag()["lead"].toBool());
+        QVERIFY(lines().isEmpty());
+        QVERIFY(tag("other-pane").isEmpty());
+        leads({ledItem("q3", "draft", me)});
+        QCOMPARE(tag()["role"].toString(), QString("lead · Search"));
+        QCOMPARE(tag()["status"].toString(), QString());
+
+        // In progress, whatever its state; then one that waits on the lead.
+        leads({ledItem("q1", "running", me, {{"pane", "w1"}}), ledItem("q2", "ready", me)});
+        QCOMPARE(tag()["status"].toString(), QString("1 worker"));
+        QCOMPARE(tag()["busyWorkers"].toInt(), 1);
+        QCOMPARE(lines(), QStringList{"Item q1 · working"});
+        QCOMPARE(tag()["leads"].toList()[0].toMap()["pane"].toString(), QString("w1"));
+        QCOMPARE(tag()["leads"].toList()[0].toMap()["item"].toString(), QString("q1"));
+        QCOMPARE(tag()["leads"].toList()[0].toMap()["root"].toString(), QString("/r"));
+        leads({ledItem("q1", "running", me), ledItem("q2", "checking", me), ledItem("q3", "review", me), ledItem("q4", "blocked", me)});
+        QCOMPARE(tag()["status"].toString(), QString("4 workers"));
+        QCOMPARE(lines(), (QStringList{"Item q1 · working", "Item q2 · checking", "Item q3 · in review", "Item q4 · blocked"}));
+        leads({ledItem("q1", "running", me), ledItem("q4", "blocked", me, {{"waiting", true}})});
+        QCOMPARE(tag()["status"].toString(), QString("1 waiting on lead"));
+        QCOMPARE(tag()["tone"].toString(), QString("waiting"));
+        QCOMPARE(lines(), (QStringList{"Item q1 · working", "Item q4 · waiting on lead"}));
+
+        // More than one stack, the same id in another repository too; loose items.
+        leads({ledItem("q1", "running", me), ledItem("q2", "ready", me, {{"root", "/other"}, {"stack_title", "Theirs"}})});
+        QCOMPARE(tag()["role"].toString(), QString("lead · 2 stacks"));
+        const QJsonObject loose{{"stack", none}, {"stack_title", none}};
+        leads({ledItem("q1", "running", me, loose)});
+        QCOMPARE(tag()["role"].toString(), QString("lead · Item q1"));
+        leads({ledItem("q1", "running", me, loose), ledItem("q2", "ready", me, loose)});
+        QCOMPARE(tag()["role"].toString(), QString("lead · 2 items"));
+        leads({ledItem("q1", "running", me, loose), ledItem("q2", "ready", me)});
+        QCOMPARE(tag()["role"].toString(), QString("lead · 1 stack, 1 item"));
+
+        // A task's lead too: one header, its role, both counts, both lists.
+        TerminalView worker;
+        worker.setPaneId("task-worker");
+        worker.setTabId("worker-tab");
+        taskboard::Task task;
+        task.id = "tboth";
+        task.title = "Fix it";
+        task.leadPane = me;
+        task.workers << taskboard::Worker{"tboth.1", "task-worker", "impl", "part", {}, "claude", "working"};
+        auto setTask = [&] {
+            automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        };
+        setTask();
+        leads({ledItem("q1", "running", me), ledItem("q2", "ready", me)});
+        QCOMPARE(tag()["title"].toString(), QString("tboth"));
+        QCOMPARE(tag()["role"].toString(), QString("lead · Fix it"));
+        QCOMPARE(tag()["status"].toString(), QString("2 workers"));
+        QCOMPARE(tag()["busyWorkers"].toInt(), 2);
+        QCOMPARE(lines(), (QStringList{"tboth.1 impl · working", "Item q1 · working"}));
+        task.workers[0].status = "reported";
+        setTask();
+        leads({ledItem("q1", "blocked", me, {{"waiting", true}})});
+        QCOMPARE(tag()["status"].toString(), QString("2 waiting on lead"));
+        // The queue's part done: the task's own again.
+        leads({});
+        QCOMPARE(tag()["status"].toString(), QString("1 waiting on lead"));
+        QCOMPARE(lines(), QStringList{"tboth.1 impl · reported"});
+        task.done = true;
+        setTask();
+        QVERIFY(tag().isEmpty());
+
+        // Another pane leads it now: the header goes there. Finished: nowhere.
+        leads({ledItem("q1", "running", me)});
+        QVERIFY(!tag().isEmpty());
+        leads({ledItem("q1", "running", "other-pane")});
+        QVERIFY(tag().isEmpty());
+        QCOMPARE(tag("other-pane")["role"].toString(), QString("lead · Search"));
+        leads({});
+        QVERIFY(tag("other-pane").isEmpty());
+        // A window that attaches has them from the snapshot.
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{}}, {"queueLeads", QJsonArray{ledItem("q1", "running", me)}}});
+        QCOMPARE(tag()["status"].toString(), QString("1 worker"));
+    }
+
+    // In the Agents panel a queue worker is under its lead's row, saying what it
+    // said before; with no lead listed it stays where it was.
+    void inboxListsQueueWorkersUnderTheirLead() {
+        Automation automation;
+        taskboard::Task task;
+        task.id = "tqueu";
+        task.title = "Queue q1: Item q1";
+        task.leadPane = "queue:/r";
+        task.queueItem = "q1";
+        task.workers << taskboard::Worker{"tqueu.1", "w1", "q1", "part", {}, "claude", "working"};
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const QJsonObject session{{"paneId", "w1"}, {"state", "working"}, {"changedAtMs", nowMs}, {"headless", true},
+                                  {"meta", QJsonObject{{"paneId", "w1"}, {"cwd", "/r"}}}};
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"sid1", session}}}, {"tasks", QJsonArray{taskboard::toJson(task)}}});
+        auto lead = std::make_unique<TerminalView>();
+        lead->setPaneId("lead-pane");
+        lead->setTabId("lead-tab");
+        lead->agent()->restoreState(AgentStateDetector::Done, QDateTime::currentDateTimeUtc(), true);
+        TerminalView between;  // sorted between them when they aren't grouped
+        between.setPaneId("another");
+        between.setTabId("another-tab");
+        between.agent()->restoreState(AgentStateDetector::Done, QDateTime::currentDateTimeUtc(), true);
+        auto order = [&] {
+            QStringList out;
+            for (const QVariant& v : automation.agentInbox()) out << v.toMap()["paneId"].toString();
+            return out;
+        };
+        QCOMPARE(order(), (QStringList{"lead-pane", "another", "w1"}));
+        const QVariantMap alone = automation.inboxRow("w1");
+        QCOMPARE(alone["depth"].toInt(), 0);
+
+        automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", QJsonArray{ledItem("q1", "running", "lead-pane", {{"pane", "w1"}})}}});
+        QCOMPARE(order(), (QStringList{"lead-pane", "w1", "another"}));
+        QCOMPARE(automation.inboxRow("lead-pane")["children"].toInt(), 1);
+        const QVariantMap under = automation.inboxRow("w1");
+        QCOMPARE(under["depth"].toInt(), 1);
+        QCOMPARE(under["title"], alone["title"]);
+        QCOMPARE(under["task"], alone["task"]);
+        QVERIFY(under["queueWorker"].toBool());  // so its nested row shows its task
+        QVERIFY(!under.contains("proofLevel"));
+
+        // As the panel draws it: indented, with its task still on its row.
+        {
+            QTemporaryDir themeDir;
+            Theme theme(themeDir.path());
+            ProofCard card;
+            FakePanelWindow win;
+            FakeTurnTracker turns;
+            QQmlPropertyMap config, approvals, multi, verify, risks;
+            config.insert("sidebarTextScale", 1.0);
+            approvals.insert("count", 0);
+            approvals.insert("pending", QVariantList());
+            multi.insert("openedElsewhere", QVariantList());
+            verify.insert("paneChecks", QVariantMap());
+            QQuickView window;
+            const QList<std::pair<const char*, QObject*>> objects{
+                {"appTheme", &theme}, {"config", &config}, {"automation", &automation}, {"proofCard", &card},
+                {"win", &win}, {"approvals", &approvals}, {"multiWindow", &multi}, {"turnTracker", &turns},
+                {"verifyModel", &verify}, {"riskCenter", &risks}};
+            for (const auto& [name, object] : objects) window.rootContext()->setContextProperty(name, object);
+            window.setResizeMode(QQuickView::SizeRootObjectToView);
+            window.resize(340, 420);
+            window.setSource(QUrl("qrc:/AgentsPanel.qml"));
+            QVERIFY(window.rootObject());
+            window.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&window));
+            automation.refreshInbox();
+            QVERIFY(QQuickTest::qWaitForPolish(&window));
+            QStringList texts;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* i) {
+                if (!i->isVisible()) return;
+                texts << i->property("text").toString();
+                for (QQuickItem* c : i->childItems()) walk(c);
+            };
+            walk(window.rootObject());
+            const QString line = under["status"].toString() + "  ·  " + under["task"].toString();
+            QVERIFY(!under["task"].toString().isEmpty());
+            QVERIFY2(texts.contains(line), qPrintable(texts.join('|')));
+            if (const QString to = qEnvironmentVariable("CORTLAND_LEAD_SHOT_DIR"); !to.isEmpty()) {
+                QTest::qWait(250);
+                QVERIFY(window.grabWindow().save(to + "/agents-panel.png"));
+            }
+        }
+
+        // Its lead isn't in the list: on its own again.
+        lead.reset();
+        QCOMPARE(order(), (QStringList{"another", "w1"}));
+        QCOMPARE(automation.inboxRow("w1")["depth"].toInt(), 0);
+    }
+
+    // The headers in the real window: a lead's status opens what it leads,
+    // which goes to a worker's pane or to the item in the queue view, and a
+    // worker's "led by" goes back. (Screenshots in CORTLAND_LEAD_SHOT_DIR.)
+    void leadHeaderGoesToWorkersAndBack() {
+        MainWindowRig w;
+        QVERIFY(w.window);
+        w.window->resize(1100, 700);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        w.window->requestActivate();
+        QTRY_COMPARE(w.tabs(), 1);
+        w.eval("win.newTab()");
+        QTRY_COMPARE(w.tabs(), 2);
+        const QString lead = w.pane(0), worker = w.pane(1);
+        auto shot = [&](const char* name) {
+            const QString to = qEnvironmentVariable("CORTLAND_LEAD_SHOT_DIR");
+            if (to.isEmpty()) return;
+            QTest::qWait(400);
+            QVERIFY(w.window->grabWindow().save(to + "/" + name + ".png"));
+        };
+        auto text = [&](const char* name) {
+            QQuickItem* i = w.find(name);
+            return i ? i->property("text").toString() : QString();
+        };
+        auto leads = [&](const QJsonArray& items) {
+            w.automation.applyDaemonStateEvent({{"kind", "queue_leads"}, {"leads", items}});
+            QVERIFY(QQuickTest::qWaitForPolish(w.window));
+        };
+        auto menuItems = [&] {
+            QList<QQuickItem*> out;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* i) {
+                if (!i->isVisible()) return;
+                if (i->objectName() == "paneLeadsItem") out << i;
+                for (QQuickItem* c : i->childItems()) walk(c);
+            };
+            walk(w.window->contentItem());
+            return out;
+        };
+        taskboard::Task task;
+        task.id = "tqueu";
+        task.leadPane = "queue:/r";
+        task.queueItem = "q1";
+        task.workers << taskboard::Worker{"tqueu.1", worker, "q1", "part", {}, "claude", "working"};
+        w.automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+
+        // Alone in its tab, with nothing in progress: a header, nothing to click.
+        w.eval("win.selectTab(0)");
+        QVERIFY(!w.find("paneRole"));
+        leads({ledItem("q2", "ready", lead)});
+        QTRY_COMPARE(text("paneRole"), QString("lead · Search"));
+        QCOMPARE(text("paneStatusText"), QString("1 to start"));
+        QVERIFY(!w.find("paneLeadsArea"));
+        w.click(w.find("paneStatus"));
+        QVERIFY(menuItems().isEmpty());
+        shot("lead-to-start");
+
+        leads({ledItem("q1", "running", lead, {{"title", "Rank & sort"}, {"pane", worker}}),
+               ledItem("q2", "blocked", lead, {{"title", "Show results"}, {"waiting", true}}), ledItem("q3", "ready", lead)});
+        QTRY_COMPARE(text("paneStatusText"), QString("1 waiting on lead"));
+        QVERIFY(w.find("paneLeadsArea"));
+        shot("lead-waiting");
+        w.click(w.find("paneLeadsArea"));
+        QTRY_COMPARE(menuItems().size(), 2);
+        QCOMPARE(menuItems()[0]->property("text").toString(), QString("Rank && sort · working"));
+        QCOMPARE(menuItems()[1]->property("text").toString(), QString("Show results · waiting on lead"));
+        QTest::qWait(300);  // the menu's opening
+        // Its rows stay as they were while the agents go on.
+        leads({ledItem("q1", "checking", lead, {{"title", "Rank & sort"}, {"pane", worker}}), ledItem("q3", "ready", lead)});
+        QTest::qWait(300);
+        QCOMPARE(menuItems().size(), 2);
+        shot("lead-menu");
+        w.click(menuItems()[0]);
+        QTRY_COMPARE(w.current(), 1);
+        QCOMPARE(w.pane(1), worker);
+
+        // The worker's: who leads it, and back.
+        QTRY_COMPARE(text("paneLedBy"), QString("led by planner"));
+        QCOMPARE(text("paneRole"), QString("q1"));
+        shot("worker-led-by");
+        w.click(w.find("paneLedBy"));
+        QTRY_COMPARE(w.current(), 0);
+        QCOMPARE(w.tabs(), 2);
+
+        // No pane open: the item, in the queue view.
+        QTRY_VERIFY(menuItems().isEmpty());
+        FakeQueueModel::s_view = {{"units", QVariantList()}, {"tracks", QVariantList()},
+                                  {"loose", QVariantList{QVariantMap{{"id", "q2"}, {"title", "Show results"}, {"state", "blocked"}}}}};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_view.clear(); });
+        leads({ledItem("q2", "blocked", lead, {{"root", "/tmp/fake-queue-repo"}, {"title", "Show results"}, {"waiting", true}})});
+        QTest::qWait(300);
+        w.click(w.find("paneLeadsArea"));
+        QTRY_COMPARE(menuItems().size(), 1);
+        QTest::qWait(300);
+        w.click(menuItems()[0]);
+        QTRY_COMPARE(w.tabs(), 3);
+        QTRY_VERIFY(w.eval("!!win.currentGrid.activeView && win.currentGrid.activeView.isQueuePane === true").toBool());
+        QCOMPARE(w.eval("win.currentGrid.activeView.view.selected").toString(), QString("q2"));
+
+        // No lead: nothing on the worker, and the lead's header is gone.
+        leads({});
+        const int workerTab = w.eval(QString("win.gridIndexFor('%1')").arg(worker)).toInt();  // the queue's came before it
+        w.eval(QString("win.selectTab(%1)").arg(workerTab));
+        QTRY_COMPARE(text("paneRole"), QString("q1"));
+        QVERIFY(!w.find("paneLedBy"));
+        w.eval("win.selectTab(0)");
+        QTRY_VERIFY(!w.find("paneRole"));
+
+        // A task lead's opens its workers the same way.
+        task.leadPane = lead;
+        task.queueItem.clear();
+        task.title = "Tidy up";
+        w.automation.applyDaemonStateEvent({{"kind", "tasks"}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        QTRY_COMPARE(text("paneStatusText"), QString("1 worker"));
+        QTRY_VERIFY(menuItems().isEmpty());  // the last one's closing
+        QVERIFY(QQuickTest::qWaitForPolish(w.window));
+        w.click(w.find("paneLeadsArea"));
+        QTRY_COMPARE(menuItems().size(), 1);
+        QCOMPARE(menuItems()[0]->property("text").toString(), QString("tqueu.1 q1 · working"));
+        QTest::qWait(300);
+        shot("task-lead-menu");
+        w.click(menuItems()[0]);
+        QTRY_COMPARE(w.current(), workerTab);
+    }
+
     // The agent view shows a headless worker in a pane of the window without
     // making it a pane: it stays one headless row, its worker stays open when
     // the view closes, and only keeping it in a tab makes it a pane. The lead's

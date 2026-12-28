@@ -1340,6 +1340,7 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     session->initialPid = session->pty->pid();
     connectSessionAgent(session);
     reloadOpenTasksFromSessions();
+    queueLookForQueues();
     updateIdleTimer();
 
     QJsonObject spawnedReply{

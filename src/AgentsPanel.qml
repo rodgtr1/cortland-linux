@@ -437,11 +437,12 @@ Rectangle {
                     elide: Text.ElideRight
                 }
                 // The live one-line status, then the task: once, on its lead
-                // (or on a worker whose lead isn't listed).
+                // (or on a worker whose lead isn't listed, or a queue
+                // worker, as its lead's row doesn't have it).
                 Text {
                     width: parent.width
                     text: rowItem.row.status
-                          + (rowItem.row.task && !rowItem.nested && !rowItem.row.kept ? "  ·  " + rowItem.row.task : "")
+                          + (rowItem.row.task && (!rowItem.nested || rowItem.row.queueWorker) && !rowItem.row.kept ? "  ·  " + rowItem.row.task : "")
                     color: rowItem.tone
                     font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     elide: Text.ElideRight
