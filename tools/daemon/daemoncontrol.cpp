@@ -432,15 +432,20 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
                     {QStringLiteral("paneId"), pid},
                     {QStringLiteral("agentState"), s->agentStateJson()}});
     // No agent any more (its program ended): whatever its box held went with it.
-    if (s->agent->state() == AgentStateDetector::Idle) s->inputBox.clear();
+    if (s->agent->state() == AgentStateDetector::Idle) {
+        if (s->inputBox.mail()) mailBoxEmptied(pid, true);
+        s->inputBox.clear();
+    }
     // Mail Cortland just pressed Enter on: the agent starting its turn is
     // what says it was sent. Noted now, as the turn may be over by the
     // outbox's next look.
-    if (auto box = m_outbox.find(pid); box != m_outbox.end() && !box->isEmpty()) {
-        OutMail& head = box->first();
-        if (head.stage == OutMail::Entered && head.sessionId == sessionId &&
-            s->agent->state() == AgentStateDetector::Working)
-            head.started = true;
+    if (s->agent->state() == AgentStateDetector::Working) {
+        auto box = m_outbox.find(pid);
+        OutMail* head = box != m_outbox.end() && !box->isEmpty() ? &box->first() : nullptr;
+        if (head && (head->stage == OutMail::Entered || head->stage == OutMail::Clearing) && head->sessionId == sessionId)
+            head->started = true;
+        else
+            s->inputBox.turnBegan();
     }
     // Mail held while no agent ran here, or while it was busy, goes now.
     // Deferred: delivery feeds the detector, which must not re-enter here.
@@ -1686,7 +1691,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
                                      ? headlessvt::encodePaste(text, s->pasteMode.enabled())
                                      : text.toUtf8();
         // Text typed into its box: agent mail never joins it (agentmail.h).
-        s->feedInputBox(bytes);
+        feedInputBox(s, bytes);
         if (s->agent && !bytes.isEmpty()) s->agent->handleInput(bytes);
         if (!bytes.isEmpty()) s->pty->write(bytes);
         if (action == QLatin1String("pane_send_text")) {
@@ -1697,7 +1702,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         const QString sid = s->id;
         QTimer::singleShot(150, this, [this, cptr, sid] {
             if (DaemonSession* target = m_sessions.value(sid, nullptr); target && !target->exited && target->pty) {
-                target->feedInputBox(QByteArrayLiteral("\r"));
+                feedInputBox(target, QByteArrayLiteral("\r"));
                 if (target->agent) target->agent->handleInput(QByteArrayLiteral("\r"));
                 target->pty->write(QByteArrayLiteral("\r"));
             }
@@ -1723,7 +1728,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             return;
         }
         const bool hadDraft = s->inputBox.draft();
-        s->feedInputBox(bytes);
+        feedInputBox(s, bytes);
         if (s->agent) s->agent->handleInput(bytes);
         s->pty->write(bytes);
         if (hadDraft && !s->inputBox.draft()) scheduleFlush(paneId, 0);  // its box cleared: held mail can go

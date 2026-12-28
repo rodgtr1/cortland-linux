@@ -6254,6 +6254,30 @@ private slots:
         QCOMPARE(view["counts"].toObject()["unsent"].toInt(), 2);
     }
 
+    // A note that a message may be unsent ends once nothing hangs on it: a
+    // question's at any step, other mail's once its turn is over. A message
+    // that still waits to be typed keeps its note.
+    void unsentGoesWhenTheItemMovesOn() {
+        const auto after = [](State from, const char* kind, const QString& note, Event e) {
+            Item it = make(QStringLiteral("qun5a"), from);
+            it.unsent = QLatin1String(kind);
+            it.unsentPane = QStringLiteral("p");
+            it.unsentNote = note;
+            return apply(it, e) && it.unsent.isEmpty() && it.unsentPane.isEmpty() && it.unsentNote.isEmpty();
+        };
+        const QString typed = QStringLiteral("Cortland couldn't confirm it"), held = QStringLiteral("Waiting to type it");
+        QVERIFY(after(State::Blocked, "question", typed, Event::Answer));
+        QVERIFY(after(State::Running, "question", typed, Event::Ask));
+        QVERIFY(after(State::Blocked, "question", typed, Event::DependencyChanged));
+        QVERIFY(!after(State::Running, "answer", typed, Event::Ask));
+        QVERIFY(!after(State::Running, "feedback", typed, Event::Exit));
+        QVERIFY(after(State::Running, "feedback", typed, Event::Report));
+        QVERIFY(!after(State::Running, "feedback", held, Event::Report));
+        QVERIFY(!after(State::Running, "feedback", typed + kUnsentHeldBehind, Event::Report));
+        QVERIFY(after(State::Ready, "proposal", typed, Event::Start));
+        QVERIFY(!after(State::Draft, "proposal", typed, Event::MarkReady));
+    }
+
     // The fields round-trip, and a retry starts clean.
     void unsentFieldsRoundTripAndRetryClears() {
         QTemporaryDir dir;

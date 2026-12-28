@@ -105,6 +105,14 @@ void InputBox::clear() {
     m_text = Empty;
     m_chars = 0;
     m_newline = m_backslash = m_below = m_typed = false;
+    m_mail = m_touched = m_entered = m_maybeTaken = false;
+}
+
+void InputBox::mailTyped(bool only) {
+    m_touched = !only;
+    m_mail = true;
+    m_entered = m_maybeTaken = false;
+    setUnknown();
 }
 
 void InputBox::setUnknown() {
@@ -115,9 +123,16 @@ void InputBox::setUnknown() {
 
 void InputBox::entered() {
     m_below = draft();
+    m_entered = true;
     m_text = Empty;
     m_chars = 0;
     m_newline = m_backslash = false;
+}
+
+void InputBox::taken() {
+    m_below = false;
+    if (m_text == Empty) return clear();
+    m_mail = m_entered = m_maybeTaken = false;
 }
 
 void InputBox::addText(int chars) {
@@ -139,10 +154,13 @@ void InputBox::edited() {
 
 void InputBox::sentOrCleared(Where where) {
     // At a menu the key was the menu's: what's in the box under it stays.
-    const bool below = where == AtMenu && m_below, typed = m_typed;
+    if (where == AtMenu && m_below) {
+        m_text = Empty;
+        m_chars = 0;
+        m_newline = m_backslash = false;
+        return;
+    }
     clear();
-    m_below = below;
-    m_typed = below && typed;
 }
 
 void InputBox::key(int code, int mods, Where where) {
@@ -350,6 +368,8 @@ bool InputBox::feed(const QByteArray& input, Where where) {
         else if (c < 0x80) key(c, 0, where);
         else addText();
     }
+    // (At a menu, a key that left no text was the menu's.)
+    if (pressed && !(where == AtMenu && m_text == Empty)) m_touched = true;
     return pressed;
 }
 
@@ -362,6 +382,10 @@ bool inputLeavesDraft(const QByteArray& input, bool draftBefore) {
 
 MailHold mailHold(const MailGate& g) {
     if (!g.agent) return {QStringLiteral("no agent runs there"), false};
+    // First: a busy agent isn't an absent one. Whatever else is in the way
+    // counts once the turn is over.
+    if (g.state == QLatin1String("working"))
+        return {QStringLiteral("it is busy: the message goes once it finishes its turn"), false};
     if (g.draft)
         return {QStringLiteral("its input box may hold text nobody sent"), true};
     if (g.msSinceInput >= 0 && g.msSinceInput < 1500) return {QStringLiteral("someone is typing there"), true};
@@ -372,8 +396,6 @@ MailHold mailHold(const MailGate& g) {
         if (g.hookAuthoritative && !g.promptOnScreen) return {};
         return {QStringLiteral("it waits at a prompt only you can answer"), true};
     }
-    if (g.state == QLatin1String("working"))
-        return {QStringLiteral("it is busy: the message goes once it finishes its turn"), false};
     return {QStringLiteral("no agent runs there"), false};
 }
 

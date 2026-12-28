@@ -505,7 +505,15 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
         }
     }
     staleHelper = obj.value(QStringLiteral("staleHelper")).toBool(false);
-    if (obj.value(QStringLiteral("inputDraft")).toBool()) inputBox.setUnknown();
+    if (obj.value(QStringLiteral("inputDraft")).toBool()) {
+        // It may be mail nobody confirmed; nothing else, only if it says so.
+        inputBox.setUnknown();
+        const QJsonObject only = obj.value(QStringLiteral("inputOnlyMail")).toObject();
+        inputBox.mailTyped(!only.isEmpty());
+        if (only.value(QStringLiteral("entered")).toBool()) inputBox.entered();
+        leftover = {only.value(QStringLiteral("question")).toBool(), only.value(QStringLiteral("tried")).toBool(),
+                    quint64(only.value(QStringLiteral("outputAt")).toInteger(0))};
+    }
     if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
     if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
     if (obj.contains(QStringLiteral("tabTitle")))
@@ -1555,7 +1563,7 @@ void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) 
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         // What the window's terminal sends by itself (focus and mouse
         // reports, replies to the program's queries) isn't someone typing.
-        if (s->feedInputBox(payload)) s->lastUserInputMs = nowMs;
+        if (feedInputBox(s, payload)) s->lastUserInputMs = nowMs;
         if (s->agent) s->agent->handleInput(payload);
         s->pty->write(payload);
         if (PtyAttachment* att = s->findAttachment(client)) {
@@ -1740,8 +1748,20 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         // next cortlandd holds the pane's mail from the start, before any key
         // the person presses can clear it.
         if (const auto mail = m_outbox.constFind(s->paneId());
-            mail != m_outbox.cend() && !mail->isEmpty() && mail->first().stage != OutMail::Queued)
+            mail != m_outbox.cend() && !mail->isEmpty() && mail->first().typed())
             agentState[QStringLiteral("inputDraft")] = true;
+        // For the next cortlandd alone: windows get agentStateJson without it.
+        // All that decides whether Enter may go to that mail goes along; an
+        // Enter still waiting for its turn counts as one that did nothing.
+        if (s->inputBox.onlyMail()) {
+            const auto mail = m_outbox.constFind(s->paneId());
+            const bool clearing = mail != m_outbox.cend() && !mail->isEmpty() && mail->first().stage == OutMail::Clearing;
+            agentState[QStringLiteral("inputOnlyMail")] =
+                QJsonObject{{QStringLiteral("entered"), s->inputBox.enterPressed()},
+                            {QStringLiteral("question"), s->leftover.question},
+                            {QStringLiteral("tried"), s->leftover.tried || clearing},
+                            {QStringLiteral("outputAt"), qint64(s->leftover.outputAt)}};
+        }
         sObj[QStringLiteral("agentState")] = agentState;
 
         const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);

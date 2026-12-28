@@ -605,16 +605,18 @@ QString DaemonServer::closeBlocker(const taskboard::Worker& w) const {
 // prompt typed text would answer, or into anything but an agent. It goes as
 // one paste; Enter follows only once the pane has shown it and nothing has
 // changed since (the same session, the same agent state, no typing), and it
-// counts as sent only when the agent starts its turn. Nothing is retried:
+// counts as sent only when the agent starts its turn. Nothing is typed twice:
 // mail Cortland can't confirm is left where it is and its queue item says so
-// (unsent), naming the pane, for the person to look at.
+// (unsent), naming the pane, for the person to look at. When it's all the box
+// can hold (InputBox::onlyMail), a question waiting for the pane has it sent,
+// and the mail that waits follows in order.
 namespace {
 constexpr int kMailPollMs = 50;       // while a paste or an Enter is checked
 constexpr int kMailWaitMs = 500;      // while mail waits for the pane
 constexpr int kMailShowMs = 3000;     // a paste must show by then
 constexpr int kMailQuietMs = 120;     // and the pane go quiet after it
 // Added to an unconfirmed message's note while a later one waits for it.
-constexpr QLatin1StringView kHeldBehind{" A later message to that pane waits behind it and hasn't been typed yet."};
+constexpr QLatin1StringView kHeldBehind = queue::kUnsentHeldBehind;
 
 // A question (permission, menu) shows on the pane's screen.
 bool promptOnScreen(const DaemonSession* s) {
@@ -629,6 +631,40 @@ bool DaemonSession::feedInputBox(const QByteArray& bytes) {
     return inputBox.feed(bytes, state == AgentStateDetector::Working                          ? Box::Busy
                                 : state == AgentStateDetector::Ready && promptOnScreen(this) ? Box::AtMenu
                                                                                              : Box::AtPrompt);
+}
+
+bool DaemonServer::feedInputBox(DaemonSession* s, const QByteArray& bytes) {
+    const bool mail = s->inputBox.mail();
+    const bool pressed = s->feedInputBox(bytes);
+    // (Gone even when the same keys left a draft of their own there.)
+    if (mail && !s->inputBox.mail()) mailBoxEmptied(s->paneId());
+    return pressed;
+}
+
+void DaemonServer::mailBoxEmptied(const QString& paneId, bool questionsOnly) {
+    // Deferred: a key goes to its pane before the queue's files are read.
+    QTimer::singleShot(0, this, [this, paneId, questionsOnly] {
+        for (const QString& root : m_queues.keys()) {
+            const QString qdir = queue::queueDir(root);
+            bool changed = false;
+            for (queue::Item& it : queue::loadItems(qdir)) {
+                if (it.unsentPane != paneId || queue::unsentStage(it.unsentNote) != QLatin1String("unconfirmed")) continue;
+                if (questionsOnly && it.unsent != QLatin1String("question")) continue;
+                queue::clearUnsent(it);
+                queue::saveItem(qdir, it);
+                changed = true;
+                // Mail of its own that waited behind: said anew if it still
+                // has to wait on the person.
+                if (auto box = m_outbox.find(paneId); box != m_outbox.end())
+                    for (OutMail& m : *box)
+                        if (!m.typed() && m.tag.root == root && m.tag.item == it.id) {
+                            m.heldReported = false;
+                            m.heldSinceMs = 0;
+                        }
+            }
+            if (changed) queueChanged(root);
+        }
+    });
 }
 
 void DaemonServer::deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag,
@@ -680,7 +716,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
         // Nobody left to read it. Mail already in the box went with the pane.
         const QList<OutMail> gone = m_outbox.take(paneId);
         for (const OutMail& m : gone) {
-            if (m.stage != OutMail::Queued) mailOutcome(paneId, m.tag, MailOutcome::Unconfirmed, QStringLiteral("its pane closed"));
+            if (m.typed()) mailOutcome(paneId, m.tag, MailOutcome::Unconfirmed, QStringLiteral("its pane closed"));
             else if (s && !m.event.isEmpty()) keepChildEvent(paneId, m.event);  // for a wait, if it runs again
         }
         return;
@@ -704,18 +740,59 @@ void DaemonServer::flushOutbox(const QString& paneId) {
     };
     const QString state = s->agent ? s->agent->stateName() : QStringLiteral("idle");
 
+    if (m.stage == OutMail::Clearing) {
+        const bool same = s->id == m.sessionId;
+        const bool taken = same && (m.started || (s->agent && s->agent->state() == AgentStateDetector::Working &&
+                                                  s->agent->changedAt().toMSecsSinceEpoch() >= m.stageMs));
+        if (taken) {
+            // The earlier mail went with that turn; this follows once it's over.
+            s->inputBox.taken();
+            mailBoxEmptied(paneId);
+        } else if (same && s->runsAgent() && s->lastUserInputMs < m.stageMs && s->inputBox.draft()) {
+            if (nowMs - m.stageMs < m_mailConfirmMs) return scheduleFlush(paneId, kMailPollMs);
+            s->leftover.tried = true;  // can't tell what the box holds: hold
+        }
+        m.stage = OutMail::Queued;
+        m.started = false;
+        m.heldSinceMs = 0;
+        scheduleFlush(paneId, kMailWaitMs);
+        return;
+    }
+
     if (m.stage == OutMail::Queued) {
+        if (m.inBox && s->id != m.sessionId) m.inBox = false;  // the text went with its session
         if (!mailStillWanted(paneId, m.tag)) {
+            // (Its text may be in the box: the next mail sends that first.)
             box->removeFirst();
             if (box->isEmpty()) m_outbox.erase(box);
             else scheduleFlush(paneId, 0);
             return;
         }
+        if (m.inBox) {
+            if (!s->runsAgent()) return leftInBox(QStringLiteral("the agent stopped before it took the message"));
+            // Keys there during the lead's turn: the question stays the
+            // lead's until that turn is over. Text still in the box then
+            // holds it as any draft does (`own` is false, so no Enter); a box
+            // without it, empty or not, means they sent or cleared it.
+            if (!s->inputBox.mail() && state != QLatin1String("working"))
+                return leftInBox(QStringLiteral("someone typed in the pane before the agent took the message"));
+        }
+        // Only Cortland's own mail can be in the box, and the pane has shown
+        // it: Enter sends it, and can't send anything of the person's.
+        // It's done for a question, also one behind other mail, which would
+        // otherwise wait there until lead_timeout.
+        const auto questionWaits = [&] {
+            return std::any_of(box->cbegin(), box->cend(), [&](const OutMail& w) {
+                return w.tag.kind == QLatin1String("question") && mailStillWanted(paneId, w.tag);
+            });
+        };
+        const bool own = s->inputBox.onlyMail() && s->totalOutputBytes > s->leftover.outputAt &&
+                         (m.inBox || (!s->leftover.tried && (s->leftover.question || questionWaits())));
         agentmail::MailGate gate;
         gate.agent = s->runsAgent();
         gate.state = state;
         gate.hookAuthoritative = s->agent && s->agent->hookAuthoritative();
-        gate.draft = s->inputBox.draft();
+        gate.draft = s->inputBox.draft() && !own;
         gate.msSinceInput = s->lastUserInputMs > 0 ? nowMs - s->lastUserInputMs : -1;
         if (gate.agent && state == QLatin1String("ready")) {
             gate.promptOnScreen = promptOnScreen(s);
@@ -729,7 +806,8 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             }
             // No longer on the person (they sent or cleared their text, and
             // the agent works on): the Queue's note is over, though it waits.
-            if (!hold.human && m.heldReported) {
+            // (Text still there keeps it through the agent's turns.)
+            if (!hold.human && m.heldReported && !gate.draft) {
                 m.heldReported = false;
                 mailOutcome(paneId, m.tag, MailOutcome::Released, hold.why);
             }
@@ -737,6 +815,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             // goes to the person rather than wait on them for its lead.
             if (hold.human && !m.heldReported && nowMs - m.heldSinceMs >= m_mailHumanMs && !m.tag.root.isEmpty()) {
                 m.heldReported = true;
+                if (m.inBox) return leftInBox(hold.why);
                 if (m.tag.kind == QLatin1String("question")) {
                     finish(MailOutcome::Held, hold.why);
                     return;
@@ -749,12 +828,24 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             else if (m.tag.kind == QLatin1String("question")) scheduleFlush(paneId, kMailWaitMs);
             return;
         }
+        if (own) {
+            s->pty->write(QByteArrayLiteral("\r"));
+            s->inputBox.entered();
+            m.stage = m.inBox ? OutMail::Entered : OutMail::Clearing;
+            m.inBox = false;
+            m.sessionId = s->id;
+            m.stageMs = nowMs;
+            m.started = false;
+            scheduleFlush(paneId, kMailPollMs);
+            return;
+        }
         if (m.heldReported) mailOutcome(paneId, m.tag, MailOutcome::Delivering, {});
         // Straight to the pty, not through the detector: its answer-key rule
         // would take Cortland's own Enter for the agent starting its turn.
         const QByteArray bytes = agentmail::pasteBytes(m.envelope, agentmail::bracketedPasteOn(s->replay.snapshot()));
         s->pty->write(bytes);
-        s->inputBox.setUnknown();  // its text is in the box until the agent takes it
+        s->inputBox.mailTyped();  // its text is in the box until the agent takes it
+        s->leftover = {m.tag.kind == QLatin1String("question"), false, s->totalOutputBytes};
         m.stage = OutMail::Pasted;
         m.sessionId = s->id;
         m.stageMs = nowMs;
@@ -772,12 +863,25 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             scheduleFlush(paneId, kMailWaitMs);
             return;
         }
-        if (s->lastUserInputMs >= m.stageMs)
+        const bool changed = s->agent && s->agent->changedAt().toMSecsSinceEpoch() > m.stageMs;
+        const bool question = m.tag.kind == QLatin1String("question");
+        // (Once a lead's turn has begun, their keys wait for its end too.)
+        if (s->lastUserInputMs >= m.stageMs && !(question && changed && s->runsAgent()))
             return leftInBox(QStringLiteral("someone typed in the pane while Cortland typed the message, so it didn't press Enter"));
-        if (!s->runsAgent() || (s->agent && s->agent->changedAt().toMSecsSinceEpoch() > m.stageMs))
-            return leftInBox(QStringLiteral("the agent changed state before Cortland pressed Enter"));
         if (!mailStillWanted(paneId, m.tag))
             return leftInBox(QStringLiteral("the question was settled before Cortland pressed Enter"));
+        if (!s->runsAgent() || changed) {
+            // A question to a lead that just got busy: Enter waits for the
+            // end of that turn, as typing it would have.
+            if (s->runsAgent() && question) {
+                m.stage = OutMail::Queued;
+                m.inBox = true;
+                m.heldSinceMs = 0;
+                scheduleFlush(paneId, kMailWaitMs);
+                return;
+            }
+            return leftInBox(QStringLiteral("the agent changed state before Cortland pressed Enter"));
+        }
         const bool shown = s->totalOutputBytes > m.outputAt;
         if (!shown || nowMs - s->lastOutputMs < kMailQuietMs) {
             if (nowMs - m.stageMs >= kMailShowMs)
@@ -846,9 +950,7 @@ void DaemonServer::mailOutcome(const QString& paneId, const MailTag& tag, MailOu
         // that is over. One about an earlier message nobody confirmed stays.
         if (!it->unsent.isEmpty() && it->unsentPane == paneId) {
             if (queue::unsentStage(it->unsentNote) == QLatin1String("held") && it->unsent == tag.kind) {
-                it->unsent.clear();
-                it->unsentPane.clear();
-                it->unsentNote.clear();
+                queue::clearUnsent(*it);
                 changed = true;
             } else if (const qsizetype at = it->unsentNote.indexOf(kHeldBehind); at > 0) {
                 it->unsentNote.truncate(at);
@@ -880,6 +982,20 @@ void DaemonServer::mailOutcome(const QString& paneId, const MailTag& tag, MailOu
         queueNeedsYou(tag.root, *it, paneId, QStringLiteral("unsent"), it->unsentNote);
         return;
     case MailOutcome::Unconfirmed:
+        if (question) {
+            // Settled meanwhile: nothing of it is anyone's to look after. Its
+            // text, if it's in the box, goes ahead of the next mail there.
+            if (!asked) return;
+            const DaemonSession* s = findSessionByPaneId(paneId);
+            if (!s || s->exited || !s->inputBox.mail()) {
+                // Not in the box (its pane closed, or they sent or cleared
+                // it): a draft there now is all theirs.
+                queueLeadFallback(tag.root, *it,
+                                  QStringLiteral("Cortland couldn't confirm the %1 was sent: %2").arg(what, why),
+                                  QStringLiteral("fallback"), QStringLiteral("Cortland"));
+                return;
+            }
+        }
         it->unsent = tag.kind;
         it->unsentPane = paneId;
         it->unsentNote = QStringLiteral("Cortland couldn't confirm the %1 was sent: %2. It may sit unsent in %3's input "
@@ -2376,8 +2492,13 @@ QJsonObject DaemonServer::serializeHandoffState() const {
                 o[QStringLiteral("kind")] = m.tag.kind;
                 if (!m.tag.stamp.isEmpty()) o[QStringLiteral("stamp")] = m.tag.stamp;
             }
-            // Typed, but not confirmed: the next cortlandd never presses Enter on it.
-            if (m.stage != OutMail::Queued) o[QStringLiteral("typed")] = true;
+            // Typed, but not confirmed: the next cortlandd never types it again.
+            if (m.typed()) o[QStringLiteral("typed")] = true;
+            // Enter is out on the mail before it: the next one waits for that.
+            if (m.stage == OutMail::Clearing) {
+                o[QStringLiteral("clearing")] = m.stageMs;
+                if (m.started) o[QStringLiteral("started")] = true;
+            }
             if (!m.event.isEmpty()) o[QStringLiteral("event")] = m.event;
             mails.append(o);
         }
@@ -2488,9 +2609,15 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
                     m.event = o.value(QStringLiteral("event")).toObject();
                     m.tag = {o.value(QStringLiteral("root")).toString(), o.value(QStringLiteral("item")).toString(),
                              o.value(QStringLiteral("kind")).toString(), o.value(QStringLiteral("stamp")).toString()};
+                    if (const DaemonSession* s = findSessionByPaneId(pane); s && o.contains(QStringLiteral("clearing"))) {
+                        m.stage = OutMail::Clearing;
+                        m.sessionId = s->id;
+                        m.stageMs = qint64(o.value(QStringLiteral("clearing")).toInteger(0));
+                        m.started = o.value(QStringLiteral("started")).toBool();
+                    }
                     if (o.value(QStringLiteral("typed")).toBool()) {
                         // The old cortlandd typed it and never saw it taken: it
-                        // may sit in the input box. Never Enter, never again.
+                        // may sit in the input box. Never typed again.
                         // (The pane's session came over marked as holding a
                         // draft: the handoff carries it.)
                         const MailTag tag = m.tag;

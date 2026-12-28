@@ -871,6 +871,26 @@ void restartRun(Item& it, const QDateTime& now) {
     it.timedOut.clear();
 }
 
+// Whether `e` leaves nothing to look after in a message Cortland couldn't
+// confirm. A question: any step, as it's answered, replaced, or its worker is
+// done with it. Other mail: a step past the turn it was for. A message not
+// typed yet still waits, whatever the item does.
+static bool unsentMoot(const Item& it, Event e) {
+    if (unsentStage(it.unsentNote) != QLatin1String("unconfirmed") || it.unsentNote.contains(kUnsentHeldBehind))
+        return false;
+    if (it.unsent == QLatin1String("question")) return true;
+    switch (e) {
+    case Event::Start:
+    case Event::Report:
+    case Event::SendBack:
+    case Event::Resume:
+    case Event::Accept:
+    case Event::Drop:
+    case Event::DependencyChanged: return true;
+    default: return false;
+    }
+}
+
 bool apply(Item& it, Event e, QString* error, const QString& reason, const QDateTime& when) {
     const Transition t = next(it.state, e, it.autoRounds);
     if (!t.ok()) {
@@ -990,9 +1010,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.leadAsked.clear();
         it.leadNote.clear();
         it.leadDelivered.clear();
-        it.unsent.clear();
-        it.unsentPane.clear();
-        it.unsentNote.clear();
+        clearUnsent(it);
         it.workerConversation.clear();
         it.workerWorkspace.clear();
         it.reviewerConversation.clear();
@@ -1023,6 +1041,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
     case Event::Unready: it.reason.clear(); break;
     default: break;
     }
+    if (unsentMoot(it, e)) clearUnsent(it);
     return true;
 }
 
@@ -5256,6 +5275,12 @@ QString idleBlockedReason(const QString& shortPane) {
 QString unsentStage(const QString& note) {
     if (note.isEmpty()) return {};
     return note.startsWith(QLatin1String("Waiting")) ? QStringLiteral("held") : QStringLiteral("unconfirmed");
+}
+
+void clearUnsent(Item& it) {
+    it.unsent.clear();
+    it.unsentPane.clear();
+    it.unsentNote.clear();
 }
 
 QString leadOf(const Item& it) {

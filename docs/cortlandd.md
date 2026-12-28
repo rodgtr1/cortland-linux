@@ -818,19 +818,34 @@ frames (`kProtocolVersion` remains `2`):
      the message.
      The envelope goes as one write, inside bracketed paste when the agent
      turned it on, so none of its newlines submits early. While the agent
-     works it waits: it goes when the turn ends.
+     works it waits: it goes when the turn ends. That comes before anything
+     else in the way, so a draft or typing there counts as waiting on the
+     person only from the end of the turn.
   2. **Enter** only once the pane has printed since the paste and gone quiet
      (120 ms), within 3 s, and only if nothing changed meanwhile: the same
      session, the same agent state, no keys typed, and (a lead's question)
-     still the lead's. Otherwise no Enter.
+     still the lead's. Otherwise no Enter, except that a question whose lead
+     only began a turn stays first in line (`OutMail::inBox`) and gets its
+     Enter when that turn ends. If a key was pressed there meanwhile it gets
+     none: it stays the lead's through the turn, and text still in the box
+     then holds it for the usual 20 s before it goes to the person.
   3. **Confirmed** when the agent starts its turn (`working`, from its
      `UserPromptSubmit` hook or the detector) within 5 s of Enter, before
      anyone types there.
-  Nothing is retried. A paste never pressed or an Enter never confirmed may
+  Nothing is typed twice. A paste never pressed or an Enter never confirmed may
   sit in the box, so the pane goes on holding a draft (no more mail goes
   until someone presses Enter or Ctrl-C there, or says it's empty from the
   Queue; a key pressed there meanwhile already settled it). The agent starting
   a turn later doesn't settle it: something else may have started that turn.
+  The exception is a leftover known to be all the box can hold
+  (`InputBox::onlyMail`: no key since the paste but a menu's, and no turn since
+  an Enter on it). When a lead's question still waits for the pane, first in
+  line or behind other mail, or the leftover is one, Enter is pressed on the
+  leftover (`OutMail::Clearing`), and the next message is typed once the agent
+  has taken it and is back at its prompt; the rest follow in order. An
+  Enter that starts no turn isn't pressed again: the mail holds as for a draft.
+  A `--takeover` hands all of this to the next `cortlandd` (`inputOnlyMail`,
+  and `clearing` for an Enter still waiting for its turn), never to a window.
   Mail tied to a queue item (a lead's question, an answer,
   feedback, a proposal's notice) marks the item `unsent` with the pane and
   why: a Needs you card in Queue, with Go to pane. Mail never typed that waits
@@ -838,12 +853,16 @@ frames (`kProtocolVersion` remains `2`):
   (`unsent_stage`); that note goes by itself once the mail waits only on the
   agent, or is typed. `queue_unsent_clear` says the box is empty: refused when
   text may have come in since the person looked (`look`, `seen`), saved before
-  any mail goes, and never applied to a message being typed. A question that can't go
+  any mail goes, and never applied to a message being typed. An `unconfirmed`
+  note goes by itself when keys send or clear what was in the box (also when
+  the same keys go on to type a new draft), the agent takes what was
+  left there, the pane's agent ends (a question's), or the item moves on
+  (`queue::apply`); a question settled or not in the box gets none. A question that can't go
   (waiting 20 s on the person's draft, typing or prompt, or unconfirmed)
   falls back to the person at once, so its lead never answers a stale copy;
   one settled while it waits is never typed. Mail waiting on the agent
   stays queued (and survives `--takeover`; one already typed when
-  `cortlandd` restarts counts as unconfirmed and is never entered).
+  `cortlandd` restarts counts as unconfirmed).
   `pane_message`, `task_ask` and `task_report` answer `{queued: true, note}`
   while no agent runs there. Mail for a pane that closes is dropped.
 - **Task file writes:** a log entry (`task_note`, messages, questions,

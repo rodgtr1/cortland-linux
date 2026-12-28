@@ -1910,6 +1910,24 @@ questions; the reviewer checks the work.
   "Cortland couldn't confirm the question to the lead was sent: …"). Prompts in
   the worker's pane, sandbox denials ("sandbox denied: …" questions too),
   usage limits and API errors are always yours.
+- **When the lead is busy,** the question waits for its turn to end, however
+  long that is, and is typed then. Several go one at a time, in the order they
+  were asked: each is typed once the lead has finished the turn it spent on the
+  one before. That wait isn't counted in the 20 s, even with text of yours in
+  the box: the 20 s start when the turn ends. It does count toward `[queue]
+  lead_timeout`, which runs from when the worker asked and is the one limit on
+  how long a lead may take. If the lead begins a turn just after the question
+  is typed, before Enter, Cortland presses Enter when that turn ends. If you
+  typed there during that turn, it doesn't press Enter, and the 20 s on your
+  text start when the turn ends.
+- **When Cortland's own message is still in the box** (one it typed and
+  couldn't confirm), that isn't your text. If no key was pressed there since,
+  the next question goes: Cortland presses Enter on the leftover, waits for the
+  lead to take it and finish that turn, then types the question, after any other
+  message that was already waiting for that pane. If that Enter
+  does nothing, a key was pressed there, or a later turn may have taken the
+  leftover already, Cortland can't tell what the box holds, and the question
+  waits on you as above.
 - **Asked again before an answer:** the worker's new question replaces the one
   it waits on. If the lead has that one, it gets the new one too, with its own
   key, and `lead_timeout` starts over. If that one had come to you, so does the
@@ -1962,9 +1980,15 @@ questions; the reviewer checks the work.
   confirm was sent may sit in that pane's input box. The item records it
   (`unsent`: which message, `unsent_pane`, `unsent_note`: why) and shows a
   Needs you card, "Unsent", naming the item and the pane, with Go to pane.
-  Cortland sends nothing more to that pane and never presses Enter on what's
-  there, nor types that message again: if the agent never got it, send it
-  yourself.
+  Cortland never types that message again, and sends nothing more to that pane
+  while it may be there, but for a question to its lead ("When Cortland's own
+  message is still in the box", above; a question's own leftover also gives way
+  to any other message): if the agent never got it, send it yourself.
+  The note goes by itself once the pane's input box is empty again (you sent or
+  cleared it there, or the agent took it), when the question is answered or
+  asked again, or when the item moves on (for other messages, once its worker
+  reports or it leaves the run). A question settled before Cortland pressed
+  Enter gets no note.
 - **Messages not typed yet:** feedback or an answer that waits 20 s on you
   shows the same card ("Waiting to type … It hasn't been typed yet"), which
   goes once it's typed or waits only on the agent.
