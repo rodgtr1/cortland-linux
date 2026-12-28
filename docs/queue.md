@@ -143,8 +143,9 @@ discussion already answered most of the planning questions:
    few phases;
 2. it asks only what the discussion didn't settle, usually one to three
    quick questions, each with its proposed answer (start from main or on top
-   of q…? check each step, agent signs off, or overnight? these workers and
-   reviewer, OK?), none if nothing is open;
+   of q…? check each step, agent signs off, or overnight? this worker,
+   OK?), none if nothing is open. It leaves the reviewer to the person's
+   default unless they name one;
 3. it runs `queue propose` and points the person at the preview in the
    queue panel, where they choose workers, reviewer and how hands-off, then
    Add.
