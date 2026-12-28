@@ -266,10 +266,8 @@ Rectangle {
     Connections {
         target: drawer.v
         function onSelectedChanged() {
-            feedback.text = ""
-            drawer.prefilledFor = ""
-            drawer.filled = ""
-            drawer.fromLead = false
+            drawer.newBox("")
+            drawer.prefill()
             drawer.wanted = null
             drawer.keepBox()
             drawer.openBox(drawer.v.selected)
@@ -295,13 +293,27 @@ Rectangle {
     property string prefilledFor: ""
     property string filled: ""      // the reviewer's feedback, as it was put in the box
     property bool fromLead: false   // the box has what the lead proposes
+    // The review the box is for. What's in it, filled in or yours, ends with
+    // that review: with the next round, or once the item leaves review (sent
+    // back from the card's box or the drawer, the other one still has it).
+    property string boxFor: ""
+    function newBox(key) {
+        feedback.text = ""
+        prefilledFor = ""
+        filled = ""
+        fromLead = false
+        boxFor = key
+    }
     function prefill() {
         const key = (it.id || "") + ":" + (it.review_round || 0)
+        const review = state_ === "review" ? key : ""
+        if (it.id && boxFor !== review) newBox(review)
+        if (!v.detailIsCurrent(it, d)) return
         // Feedback a Send back couldn't deliver (no worker, none resumed):
         // kept on the item, and filled in to try again with.
         if (state_ === "review" && d.id === it.id && d.unsent_feedback && prefilledFor !== key + ":unsent") {
             prefilledFor = key + ":unsent"
-            if (!feedback.text.trim()) feedback.text = d.unsent_feedback
+            if (!feedback.text.trim()) { feedback.text = d.unsent_feedback; fromLead = false }
             return
         }
         // The feedback its lead proposes, over the reviewer's if you haven't touched that.
@@ -320,7 +332,7 @@ Rectangle {
         const text = v.verdictText(it, d)
         if (!text) return
         prefilledFor = key
-        if (!feedback.text.trim()) { feedback.text = text; filled = feedback.text }
+        if (!feedback.text.trim()) { feedback.text = text; filled = feedback.text; fromLead = false }
     }
     onItChanged: prefill()
     readonly property var reviews: d.reviews || []
@@ -1905,6 +1917,7 @@ Rectangle {
                     implicitHeight: drawer.v.px(84)
                     radius: 8
                     placeholderText: qsTr("What to fix…")
+                    onTextChanged: if (!text.trim()) drawer.fromLead = false
                 }
                 Flow {
                     width: parent.width

@@ -1095,10 +1095,16 @@ Rectangle {
             return String(last.text || "")
         return String(item.verdict_text || "")
     }
+    // The detail is this item's, and of the review it's in: the list can say
+    // there's a new round before the detail follows.
+    function detailIsCurrent(item, detail) {
+        return !!item && !!detail && detail.id === item.id
+            && (detail.review_round === undefined || detail.review_round === (item.review_round || 0))
+    }
     // Its lead's escalation of that verdict (queue_show's lead_advice), while
     // it's yours: {text, reply?, at}; null without one.
     function leadAdvice(item, detail) {
-        return (item && item.state === "review" && !item.lead_asked && detail && detail.id === item.id && detail.lead_advice) || null
+        return (item && item.state === "review" && !item.lead_asked && detailIsCurrent(item, detail) && detail.lead_advice) || null
     }
     // What the lead said of the verdict, whole, or why it's yours and not the lead's.
     function leadNote(item, detail) {

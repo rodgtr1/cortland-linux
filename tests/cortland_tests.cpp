@@ -23036,6 +23036,89 @@ private slots:
         shot("drawer-escalated");
     }
 
+    // One item kept selected over several rounds: each review's feedback box
+    // starts afresh in the box and the drawer, shown or not, so an earlier
+    // proposal is never offered as this round's. Your edits stay while it's the
+    // same review, and only what the lead proposed is marked as the lead's.
+    void queueFeedbackIsForTheReviewItWasWrittenFor() {
+        auto item = [](const QString& state, int round) {
+            return QVariantMap{{"id", "q8"}, {"title", "Make the box"}, {"state", state}, {"status", state},
+                               {"role", state}, {"dot", "ring"}, {"where", "loose"}, {"checks", "pass"},
+                               {"verdict", state == "review" ? "send_back" : ""}, {"review_round", round}};
+        };
+        auto detail = [](int round, const QString& finding, const QString& reply) {
+            QVariantMap d{{"id", "q8"}, {"state", "review"}, {"spec", "A box."}, {"review_round", round},
+                          {"reviews", QVariantList{QVariantMap{{"round", round}, {"verdict", "send_back"}, {"action", "for_you"},
+                                                               {"text", finding}}}}};
+            if (!reply.isEmpty()) d["lead_advice"] = QVariantMap{{"text", "Yours."}, {"reply", reply}, {"at", "x"}};
+            return d;
+        };
+        FakeQueueModel::s_loose = {item("review", 3)};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QObject* qm = h.view->findChild<FakeQueueModel*>();
+        QVERIFY(qm);
+        auto list = [&](const QVariantMap& it) {
+            FakeQueueModel::s_view["loose"] = QVariantList{it};
+            QMetaObject::invokeMethod(qm, "changed");
+        };
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+        QMetaObject::invokeMethod(h.view, "fullDetails");
+        QQuickItem* drawer = h.find("queueFeedback");
+        QQuickItem* box = h.find("queueReviewFeedback");
+        auto text = [](QQuickItem* i) { return i->property("text").toString(); };
+        auto marked = [&] {
+            return QList<bool>{h.find("queueDrawer")->property("fromLead").toBool(), h.find("queueReviewBox")->property("fromLead").toBool()};
+        };
+        const QList<bool> both{true, true}, neither{false, false};
+
+        h.view->setProperty("detail", detail(3, "Finding 3.", "Proposal A."));
+        QCOMPARE(text(drawer), QString("Proposal A."));
+        QCOMPARE(text(box), QString("Proposal A."));
+        QCOMPARE(marked(), both);
+        // Edited, it's kept through a refresh of the same review, still marked.
+        drawer->setProperty("text", "Proposal A, edited.");
+        list(item("review", 3));
+        h.view->setProperty("detail", detail(3, "Finding 3.", "Proposal A."));
+        QCOMPARE(text(drawer), QString("Proposal A, edited."));
+        QCOMPARE(marked(), both);
+
+        // Sent from the drawer: the box, not shown, had it too.
+        FakeQueueModel::s_requestOk = true;
+        auto fail = qScopeGuard([] { FakeQueueModel::s_requestOk = false; });
+        QMetaObject::invokeMethod(h.view, "sendBack", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, QVariant::fromValue(drawer)),
+                                  Q_ARG(QVariant, QVariant()));
+        FakeQueueModel::s_requestOk = false;
+        QCOMPARE(FakeQueueModel::s_requests.last().toMap().value("text").toString(), QString("Proposal A, edited."));
+        list(item("running", 3));
+        QCOMPARE(h.view->property("selected").toString(), QString("q8"));
+        QCOMPARE(text(drawer) + text(box), QString());
+        QCOMPARE(marked(), neither);
+
+        // The next round's list comes before its detail: nothing old is offered.
+        h.view->setProperty("detail", detail(3, "Finding 3.", "Proposal A."));
+        list(item("review", 4));
+        QCOMPARE(text(drawer) + text(box), QString());
+        h.view->setProperty("detail", detail(4, "Finding 4.", "Proposal B."));
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+        QCOMPARE(text(box), QString("Proposal B."));
+        QCOMPARE(text(drawer), QString("Proposal B."));
+        QCOMPARE(marked(), both);
+        QTRY_VERIFY(h.find("queueReviewFromLead")->isVisible());
+
+        // A round with only the reviewer's: its feedback, not marked, even when
+        // the list never showed the item running in between.
+        list(item("review", 5));
+        h.view->setProperty("detail", detail(5, "Finding 5.", QString()));
+        QCOMPARE(text(box), QString("Finding 5."));
+        QCOMPARE(text(drawer), QString("Finding 5."));
+        QCOMPARE(marked(), neither);
+        QVERIFY(!h.find("queueReviewFromLead")->isVisible());
+        QVERIFY(!h.find("queueFeedbackLabel")->property("text").toString().contains("lead"));
+    }
+
     // While its lead has the verdict: no card, "With its lead" on the item, and
     // the drawer says who decides first, with your own buttons still there.
     void queueShowsAVerdictItsLeadHas() {
