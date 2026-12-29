@@ -9,6 +9,7 @@
 #include "queuecandidate.h"
 #include "queuererun.h"
 #include "queuemodel.h"
+#include "queuetimeline.h"
 #include "theme.h"
 
 #include <QDateTime>
@@ -528,7 +529,7 @@ struct Everywhere {
         docs = daemon.add("handbook",
             {M::item("qone1", "Outline", "done", {{"stack", "sbook"}}),
              M::item("qtwo1", "Write the first chapters", "running",
-                     {{"stack", "sbook"}, {"task", "t5"}, {"step", M::step("Writing the code", 12)}}),
+                     {{"stack", "sbook"}, {"task", "t5"}, {"step", M::step("Working", 12)}}),
              M::item("qthr1", "Pictures", "draft", {{"stack", "sbook"}}), M::item("qfou1", "Index", "draft", {{"stack", "sbook"}}),
              M::item("qfiv1", "Print", "draft", {{"stack", "sbook"}})},
             {QJsonObject{{"id", "sbook"}, {"title", "The handbook"}, {"items", QJsonArray{"qone1", "qtwo1", "qthr1", "qfou1", "qfiv1"}}}});
@@ -761,6 +762,89 @@ private slots:
         const int lists = p.daemon.listsShown;
         QTest::qWait(1000);
         QCOMPARE(p.daemon.listsShown, lists);
+    }
+
+    // A row and the drawer while its worker works, while the checks run (the
+    // worker's own, then the queue's) and while it's reviewed. How far the
+    // checks are is in the drawer only, under the step going on.
+    void theChecksSayHowFarTheyAre() {
+        const auto at = [](int minsAgo) { return QDateTime::currentDateTimeUtc().addSecs(-60 * minsAgo - 5); };
+        const auto iso = [&](int minsAgo) { return at(minsAgo).toString(Qt::ISODateWithMs); };
+        queue::Item it;
+        it.id = "qlos1";
+        it.state = queue::State::Running;
+        it.task = "tabcd";
+        it.workerId = "tabcd.1";
+        queue::TimelineRecords records;
+        records.journal << QJsonObject{{"state", "running"}, {"at", iso(38)}, {"task", "tabcd"}, {"worker", "tabcd.1"}};
+        for (const int width : {360, 1100}) {
+            Panel p;
+            const auto says = [&](const queue::TimelineLive& live, const queue::TimelineRecords& r) {
+                const QJsonObject tl = queue::timeline(it, r, live, QDateTime::currentMSecsSinceEpoch());
+                p.daemon.state["qlos1"] = queue::stateName(it.state);
+                p.daemon.extra["qlos1"] = QJsonObject{{"title", "Say when the checks run"}, {"task", "tabcd"}, {"pane", "p1"},
+                                                      {"started", iso(38)}, {"timeline", tl}, {"step", tl["now"]}};
+            };
+            const auto show = [&](const queue::TimelineLive& live, const queue::TimelineRecords& r) {
+                says(live, r);
+                p.daemon.changed();
+                p.settle();
+            };
+            const auto shot = [&](const char* name) {
+                QMetaObject::invokeMethod(p.view, "closeDrawer");
+                p.settle();
+                p.shot(QString("%1-row-%2").arg(name).arg(width));
+                QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qlos1"));
+                QTRY_VERIFY(p.view->property("drawerOpen").toBool());
+                p.settle();
+                p.shot(QString("%1-drawer-%2").arg(name).arg(width));
+            };
+            const auto line = [&](int i) { return p.text("queueStepDoing:" + QString::number(i)); };
+            it.state = queue::State::Running;
+            p.open(width);
+            show({}, records);
+            shot("working");
+            QTRY_COMPARE(p.text("queueStepText:0"), QString("Worker is working on it"));
+            QCOMPARE(line(0), QString());
+            QCOMPARE(p.text("queueDrawerHeadline"), QString("Working · 38m so far"));
+
+            queue::TimelineLive own;
+            own.ownRunMs = at(4).toMSecsSinceEpoch();
+            own.progress = QJsonObject{{"passed", 3}, {"failed", 0}, {"total", 5}};
+            show(own, records);
+            shot("own-checks");
+            QTRY_COMPARE(line(0), QString("Running the checks · 3 of 5 passed · 4m"));
+            QCOMPARE(p.text("queueDrawerHeadline"), QString("Running the checks · 38m so far"));
+            own.progress["failed"] = 1;
+            show(own, records);
+            QTRY_COMPARE(line(0), QString("Running the checks · 3 of 5 passed · 1 failed · 4m"));
+            // Live, its run ended: not the count of a run that's over.
+            QueueEvents::instance()->notifyDoing(p.daemon.root, "qlos1", {{"text", "Editing files"}, {"since", iso(0)}});
+            QTRY_COMPARE(line(0), QString("Editing files"));
+            QueueEvents::instance()->notifyDoing(p.daemon.root, "qlos1", {});
+            QTRY_COMPARE(line(0), QString());
+
+            queue::TimelineRecords later = records;
+            later.journal << QJsonObject{{"state", "checking"}, {"at", iso(4)}, {"task", "tabcd"}, {"worker", "tabcd.1"}};
+            it.state = queue::State::Checking;
+            queue::TimelineLive queues;
+            queues.progress = QJsonObject{{"passed", 3}, {"failed", 1}, {"total", 5}};
+            show(queues, later);
+            shot("checks");
+            QTRY_COMPARE(p.text("queueStepText:1"), QString("Running the checks"));
+            QCOMPARE(line(1), QString("3 of 5 passed · 1 failed"));
+            show({}, later);
+            QTRY_COMPARE(line(1), QString());  // not known
+
+            later.journal << QJsonObject{{"state", "review"}, {"with", "agent"}, {"at", iso(2)}, {"task", "tabcd"}};
+            it.state = queue::State::Review;
+            it.reviewStarted = iso(2);
+            show({}, later);
+            shot("reviewed");
+            QCOMPARE(p.text("queueDrawerHeadline"), QString("Being reviewed · 38m so far"));
+            it.reviewStarted.clear();
+            QueueEvents::instance()->notify(QString());
+        }
     }
 
     // An answer lands between press and release. The cards are made anew for

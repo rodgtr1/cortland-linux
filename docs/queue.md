@@ -186,7 +186,7 @@ beside "Queue".
 
     cortland-linux
       ● Queue drawer timeline
-        Running tests · 1h 16m
+        Running the checks · 4m
       ● Sign-in message
         Fixing what the reviewer found · round 3
         3 waiting · 1 draft
@@ -1828,7 +1828,7 @@ processes behind and never touches your running Cortland. Its sign-off says
 what it tried, or that it only read the change; trying nothing isn't a reason
 for `send_back` or `needs_you`. From the moment its checks pass (while its
 reviewer is still starting, too: `review_pending`) until its verdict, the
-item stays in `review` but isn't yours yet: it's off Needs you, its station says "The reviewer is looking at it"
+item stays in `review` but isn't yours yet: it's off Needs you, its station says "Being reviewed"
 with no Accept or Send back, and `queue accept` / `queue send-back` are
 refused (deciding then would race its verdict: it would land on an accepted
 item, or its send back and fix items apply to work you approved). Once the
@@ -2352,9 +2352,9 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   attaches (the task file says "it resumes once a Cortland window is
   open"), as the runner's starts wait for one.
   While it runs, the panel says so after the time, which the resume started
-  over: "Writing the code · 2m (1h 04m in all) · Recovered once" ("twice",
+  over: "Working · 2m (1h 04m in all) · Recovered once" ("twice",
   "3 times"), after any background shells. A narrow panel's rows say only
-  "Writing the code"; the drawer has the whole line, and under it that Cortland resumed the worker's
+  "Working"; the drawer has the whole line, and under it that Cortland resumed the worker's
   conversation, how many times, and that the timer measures the current run.
   Your own Resume and a replaced reviewer don't count.
 
@@ -2628,7 +2628,7 @@ can see where the time went and why it went round again:
 
     Fixing what the reviewer found · round 3 · 2h 19m so far
 
-    ✓ Worker wrote the code                          50m
+    ✓ Worker finished its work                       50m
         22m of it running tests
     ✓ Checks passed                                  <1m
     ✕ Reviewer sent it back                           1m
@@ -2640,6 +2640,31 @@ can see where the time went and why it went round again:
     ○ Checks
     ○ Review
 
+- **What goes on now**, on its row, its card, All, the drawer's headline and in
+  `cortland-ctl`:
+
+      Working · 12m
+      Running the checks · 4m
+      Being reviewed · 2m
+
+  "Working" is a worker's first turn, its own testing included; a later one says
+  what's being fixed. From the second round on they say which: "Running the
+  checks · round 2 · 4m (1h 16m in all)". The brackets have the whole item's time.
+- **"Running the checks"** is whenever the checks run, whoever started them: the
+  queue, after the worker reported, or the worker itself with `cortland-ctl
+  verify` in its turn. For the worker's own run it starts when that run gets its
+  checks slot (a narrowed one needs none), its time is that run's, and the words
+  go back to what they were when it ends in any way, or when the worker's
+  `verify --wait` is stopped. The item stays `running`, and the
+  worker's own checks are no step of their own: they're part of its turn, with a
+  live line under it. This comes from cortlandd, which runs them, not from the
+  agent's hooks, so it's there for Codex too. Tests a worker runs directly are
+  still "Working".
+- **How far the checks are** is in the drawer, under the step going on: "3 of 5
+  passed", or "3 of 5 passed · 1 failed" once one has. On its own for the queue's
+  run; for the worker's, "Running the checks · 3 of 5 passed · 4m". Rows and
+  cards don't have it, and it's left out when it isn't known (a window from
+  before cortlandd ran a worker's checks runs them).
 - **Steps:** the worker's turns, its checks (passed, or which failed), reviews
   and their verdict, questions and who answered, retries, restarts and stops,
   and accepted. A wait (for a checks slot, a window, the lead, you, or the item
@@ -2653,10 +2678,11 @@ can see where the time went and why it went round again:
   the question and its answer.
 - **What the worker is doing** is a line under its step, live: "Running tests ·
   6m", "Building", "Reading the code", "Editing files", "Running a command",
-  "Using a tool" or "Thinking". It comes from the agent's own hooks
+  "Using a tool" or "Thinking"; "Running the checks" in place of these while its
+  own checks run. The rest comes from the agent's own hooks
   (protocol.md §7.6), and the command itself is never shown or kept. An agent
   that doesn't say has no line, and neither does one that needs you or whose
-  turn ended. Codex workers show no line for now, nor their time in tests: Cortland
+  turn ended. Codex workers show no other line for now, nor their time in tests: Cortland
   has no hook for the end of Codex's tools, so a line would outlive the tool, and
   adding one is a hook each person must trust in Codex's `/hooks` first.
 - **Time in tests:** a worker's finished turn says how much of it ran tests

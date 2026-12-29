@@ -53,6 +53,7 @@ void DaemonServer::gatedChecks(GateCall call, const QString& label, bool joinRun
         // Not in a repository: nothing to share a permit with, and the
         // checks say so themselves.
         if (entered) entered(true, {});
+        ownRunBegin(call, nowMs());
         gateLaunch(0, call, 0);
         return;
     }
@@ -66,7 +67,7 @@ void DaemonServer::gateEnter(GateCall call, const QString& worktree, const QStri
     const QString repo = queue::repositoryIdentity(checkout);
     const qint64 t = nowMs();
     const queue::CheckGate::Enter e = m_gate.enter(repo, checkout, label, joinRunning, t);
-    if (!e.granted && !call.waiterItem.isEmpty()) {
+    if (!e.granted && call.waits && !call.waiterItem.isEmpty()) {
         call.wait = ++m_checkWaitNext;
         m_checkWaits.insert(call.wait, {call.waiterRoot, call.waiterItem, call.waiterTask, call.waiterId, t, t, call.alive});
     }
@@ -115,7 +116,7 @@ void DaemonServer::narrowOr(GateCall call, const QString& base, const QString& w
     if (m_gate.ticketFor(checkout)) return full(busy);
     inBackground(
         this, [checkout, base, rules = file.settings.narrow, fileRoot] { return verify::narrowFor(checkout, base, rules, fileRoot); },
-        [this, call, base, checkout, busy, started, full](const verify::Narrowed& n) {
+        [this, call, base, checkout, busy, started, full](const verify::Narrowed& n) mutable {
             if (call.alive && !call.alive()) return;
             if (!n.ok) return full(n.why);
             if (m_gate.ticketFor(checkout)) return full(busy);
@@ -128,7 +129,9 @@ void DaemonServer::narrowOr(GateCall call, const QString& base, const QString& w
                                           n.rule.paths.join(QStringLiteral(", ")));
             qInfo("cortlandd: checks for %s: %s", qPrintable(checkout), qPrintable(what));
             if (started) started(what);
-            auto answer = [call, full](const QJsonObject& resp) {
+            ownRunBegin(call, nowMs());
+            auto answer = [this, call, full](const QJsonObject& resp) {
+                ownRunEnd(call);
                 if (resp.value(QStringLiteral("ok")).toBool()) return call.done(resp, 0);
                 // It didn't run to an end. Nothing is known from it.
                 if (call.alive && !call.alive()) return;
@@ -145,7 +148,10 @@ void DaemonServer::narrowOr(GateCall call, const QString& base, const QString& w
             // than run the full checks with no permit.
             DaemonClient* win = windowForSession(s, false);
             if (!win) win = activeWindowClient(false);
-            if (!win) return full({});  // no window runs either: they're held (gateLaunch)
+            if (!win) {
+                ownRunEnd(call);
+                return full({});  // no window runs either: they're held (gateLaunch)
+            }
             forwardToWindow(nullptr,
                             {{QStringLiteral("action"), QStringLiteral("verify_narrow")},
                              {QStringLiteral("pane_id"), call.pane},
@@ -214,12 +220,16 @@ void DaemonServer::gateStart(quint64 id) {
         gateArm();
         return;
     }
+    // Both before the first starts: it may answer at once. Checks joined
+    // began when their ticket got its slot.
+    for (GateCall& c : pending) ownRunBegin(c, tk->grantedMs);
     for (const GateCall& c : std::as_const(pending)) gateLaunch(id, c, waited);
     for (const QString& root : std::as_const(roots)) queueChanged(root);
 }
 
 void DaemonServer::gateLaunch(quint64 id, const GateCall& call, qint64 waitedMs) {
     auto done = [this, id, call, waitedMs](const QJsonObject& resp) {
+        ownRunEnd(call);  // before its caller hears, and asks
         call.done(resp, waitedMs);
         if (id) gateCallEnded(id);
     };
@@ -357,6 +367,16 @@ QHash<QString, QJsonObject> DaemonServer::queueDoing(const QString& root) const 
     return out;
 }
 
+QJsonObject DaemonServer::doingNow(const DaemonSession* s) const {
+    if (!s) return {};
+    qint64 since = 0;
+    for (const OwnRun& r : m_ownRuns)
+        if (r.sid == s->id && ownRunLive(r) && (!since || r.sinceMs < since)) since = r.sinceMs;
+    if (!since) return s->activity.doing();
+    return {{QStringLiteral("text"), queue::checksRunText()},
+            {QStringLiteral("since"), QDateTime::fromMSecsSinceEpoch(since, QTimeZone::UTC).toString(Qt::ISODateWithMs)}};
+}
+
 void DaemonServer::noteActivity(DaemonSession* s, const QList<agentactivity::Tracker::TestRun>& tests) {
     QString root;
     const QString id = workedItem(s, &root);
@@ -369,13 +389,16 @@ void DaemonServer::noteActivity(DaemonSession* s, const QList<agentactivity::Tra
         else e[QStringLiteral("unknown")] = true;
         queue::noteTimelineEvent(queue::queueDir(root), id, e);
     }
-    const QString sid = s->id;
-    if (m_activityToPush.contains(sid) || s->activity.doing() == s->activityPushed) return;
+    if (doingNow(s) != s->activityPushed) pushDoing(s->id, root, id);
+}
+
+void DaemonServer::pushDoing(const QString& sid, const QString& root, const QString& id) {
+    if (m_activityToPush.contains(sid)) return;
     m_activityToPush.insert(sid);
     QTimer::singleShot(200, this, [this, sid, root, id] {
         m_activityToPush.remove(sid);
         DaemonSession* s = m_sessions.value(sid, nullptr);
-        const QJsonObject doing = s ? s->activity.doing() : QJsonObject();
+        const QJsonObject doing = doingNow(s);
         if (s && doing == s->activityPushed) return;
         if (s) s->activityPushed = doing;
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue_activity")},
@@ -402,6 +425,78 @@ void DaemonServer::checkWaitEnd(const GateCall& call) {
     if (!call.wait || !m_checkWaits.contains(call.wait)) return;
     checkWaitsSave(call.waiterRoot, call.waiterItem);
     m_checkWaits.remove(call.wait);
+}
+
+// ---- What the timeline says of the checks that run ----
+
+void DaemonServer::ownRunBegin(GateCall& call, qint64 sinceMs) {
+    if (call.waiterItem.isEmpty() || call.ownRun) return;
+    const DaemonSession* s = findSessionByPaneId(call.pane);
+    if (!s) return;
+    call.ownRun = ++m_ownRunNext;
+    m_ownRuns.insert(call.ownRun, {call.waiterRoot, call.waiterItem, call.waiterTask, call.waiterId, s->id, sinceMs, call.alive});
+    ownRunSay(call.waiterRoot, call.waiterItem, s->id);
+}
+
+void DaemonServer::ownRunEnd(const GateCall& call) {
+    const OwnRun run = m_ownRuns.take(call.ownRun);
+    if (!run.item.isEmpty()) ownRunSay(run.root, run.item, run.sid);
+}
+
+void DaemonServer::ownRunSay(const QString& root, const QString& item, const QString& sid) {
+    if (m_shuttingDown) return;
+    pushDoing(sid, root, item);
+    queueChanged(root);
+}
+
+bool DaemonServer::ownRunLive(const OwnRun& run) const {
+    const DaemonSession* s = m_sessions.value(run.sid, nullptr);
+    return s && !s->exited && (!run.alive || run.alive());
+}
+
+DaemonServer::ChecksNow DaemonServer::checksNow(const QString& root) const {
+    ChecksNow now;
+    for (const CheckWait& w : m_checkWaits)
+        if (w.root == root && (!w.alive || w.alive()) && (!now.waits.contains(w.item) || w.sinceMs < now.waits.value(w.item)))
+            now.waits.insert(w.item, w.sinceMs);
+    for (const OwnRun& r : m_ownRuns) {
+        const QString key = ChecksNow::key(r.task, r.worker);
+        if (r.root == root && ownRunLive(r) && (!now.runs.contains(key) || r.sinceMs < now.runs.value(key)))
+            now.runs.insert(key, r.sinceMs);
+    }
+    for (const DaemonSession* s : m_sessions) {
+        QString of;
+        if (!ownsChecks(s) || workedItem(s, &of).isEmpty() || of != root) continue;
+        const taskboard::Worker* w = nullptr;
+        const taskboard::Task* t = taskOfWorkerConst(s->paneId(), &w);
+        // A window from before cortlandd ran them says nothing of theirs.
+        if (const QJsonObject p = m_verify->progress(s->repoRoot()); !p.isEmpty()) now.progress.insert(ChecksNow::key(t->id, w->id), p);
+    }
+    return now;
+}
+
+void DaemonServer::ChecksNow::fill(queue::TimelineLive& live, const queue::Item& it) const {
+    const QString mine = key(it.task, it.workerId);
+    if (it.state == queue::State::Running) {
+        live.ownWaitMs = waits.value(it.id);
+        live.ownRunMs = runs.value(mine);
+    }
+    if (live.ownRunMs || (it.state == queue::State::Checking && !live.waitsForSlot && !live.waitsForWindow))
+        live.progress = progress.value(mine);
+}
+
+void DaemonServer::checksProgressed() {
+    if (m_shuttingDown) return;
+    QSet<QString> roots;
+    for (DaemonSession* s : std::as_const(m_sessions)) {
+        QString root;
+        if (!ownsChecks(s) || workedItem(s, &root).isEmpty()) continue;
+        const QJsonObject p = m_verify->progress(s->repoRoot());
+        if (p == s->progressPushed) continue;
+        s->progressPushed = p;
+        roots.insert(root);
+    }
+    for (const QString& root : std::as_const(roots)) queueChanged(root);
 }
 
 void DaemonServer::checkWaitsLook() {

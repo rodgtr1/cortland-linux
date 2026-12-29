@@ -8372,7 +8372,7 @@ private slots:
         t.report(50, "It works now.\n\n- all of it");
         t.reviewing(50.5);
         t.approved(52);
-        QCOMPARE(t.lines(90), (QStringList{"done Worker wrote the code 50m", "done Checks passed <1m",
+        QCOMPARE(t.lines(90), (QStringList{"done Worker finished its work 50m", "done Checks passed <1m",
                                            "done Reviewer approved it 1m", "done Accepted"}));
         const QJsonObject tl = t.tell(90);
         QCOMPARE(tl["headline"].toString(), QString("Accepted · 52m in all"));
@@ -8390,7 +8390,7 @@ private slots:
         t.report(70);
         t.reviewing(70.5);
         t.sentBack(72, "An update loses track of whether Enter is safe.");
-        QCOMPARE(t.lines(84), (QStringList{"done Worker wrote the code 50m", "done Checks passed <1m", "failed Reviewer sent it back 1m",
+        QCOMPARE(t.lines(84), (QStringList{"done Worker finished its work 50m", "done Checks passed <1m", "failed Reviewer sent it back 1m",
                                            "done Worker fixed it 17m", "done Checks passed <1m", "failed Reviewer sent it back 1m",
                                            "now Worker is fixing it", "next Checks", "next Review"}));
         const QJsonObject tl = t.tell(84);
@@ -8430,7 +8430,7 @@ private slots:
         t.checks(13, "fail", 0, {QJsonObject{{"name", "build"}, {"state", "passed"}, {"duration_ms", 60000}},
                                  QJsonObject{{"name", "daemon"}, {"state", "failed"}, {"duration_ms", 120000}}});
         t.running(13);
-        QCOMPARE(t.lines(20), (QStringList{"done Worker wrote the code 10m", "failed Checks failed: daemon 3m",
+        QCOMPARE(t.lines(20), (QStringList{"done Worker finished its work 10m", "failed Checks failed: daemon 3m",
                                            "now Worker is fixing it", "next Checks", "next Review"}));
         QCOMPARE(t.tell(20)["now"].toObject()["text"].toString(), QString("Fixing the failed checks"));
         QCOMPARE(t.tell(20)["now"].toObject()["round"].toInt(), 1);  // no review sent it back
@@ -8448,8 +8448,8 @@ private slots:
         t.log(15, "lead", "tabcd.1 qtime", "answer", "The first.");
         t.running(15);
         t.report(40);
-        QCOMPARE(t.lines(40.5), (QStringList{"done Worker started on the code 12m", "done The lead answered a question 3m",
-                                             "done Worker finished the code 25m", "now Checks are running", "next Review"}));
+        QCOMPARE(t.lines(40.5), (QStringList{"done Worker started work 12m", "done The lead answered a question 3m",
+                                             "done Worker finished its work 25m", "now Running the checks", "next Review"}));
         const QJsonObject q = t.tell(41)["steps"].toArray()[1].toObject();
         QCOMPARE(q["reason"].toString(), QString("Which one?"));
         QCOMPARE(q["body"].toString(), QString("Which one? I see two.\n\n**Answer:** The first."));
@@ -8473,11 +8473,11 @@ private slots:
         t.it.state = State::Checking;
         t.it.reported = Told::iso(10);
         t.live.waitsForSlot = true;
-        QCOMPARE(t.lines(15), (QStringList{"done Worker wrote the code 10m", "now Waiting for a checks slot", "next Review"}));
+        QCOMPARE(t.lines(15), (QStringList{"done Worker finished its work 10m", "now Waiting for a checks slot", "next Review"}));
         t.live.waitsForSlot = false;
         t.event(19, "checks_started");
-        QCOMPARE(t.lines(20), (QStringList{"done Worker wrote the code 10m", "wait Waited for a checks slot 9m",
-                                           "now Checks are running", "next Review"}));
+        QCOMPARE(t.lines(20), (QStringList{"done Worker finished its work 10m", "wait Waited for a checks slot 9m",
+                                           "now Running the checks", "next Review"}));
         t.reviewing(21);
         t.it.state = State::Review;
         t.it.reviewStarted = Told::iso(21);
@@ -8508,7 +8508,7 @@ private slots:
         v.event(47, "review_started");
         QCOMPARE(v.lines(50).mid(3), (QStringList{"wait Waited for a window to start its review in 30m", "now Reviewer is looking at it"}));
         QCOMPARE(stepLine(v.tell(50)["now"].toObject(), Told::at(50).toMSecsSinceEpoch()),
-                 QString("The reviewer is looking at it · 3m (50m in all)"));
+                 QString("Being reviewed · 3m (50m in all)"));
 
         // The worker's own checks: not its time either. Two at once count once.
         Told w;
@@ -8516,13 +8516,13 @@ private slots:
         w.event(20, "waited", {{"from", Told::iso(12)}});
         w.event(20, "waited", {{"from", Told::iso(14)}});
         w.report(30);
-        QCOMPARE(w.lines(30.5).mid(0, 2), (QStringList{"wait Waited for a checks slot 8m", "done Worker wrote the code 22m"}));
+        QCOMPARE(w.lines(30.5).mid(0, 2), (QStringList{"wait Waited for a checks slot 8m", "done Worker finished its work 22m"}));
         // Under a minute, it's no step.
         Told s;
         s.running(0);
         s.event(12.5, "waited", {{"from", Told::iso(12)}});
         s.report(30);
-        QCOMPARE(s.lines(30.5).at(0), QString("done Worker wrote the code 30m"));
+        QCOMPARE(s.lines(30.5).at(0), QString("done Worker finished its work 30m"));
 
         // For the item it's after, and for you.
         Told a;
@@ -8538,7 +8538,7 @@ private slots:
         a.mark(10.5, "review", {{"with", "you"}});
         a.log(40, "you", "tabcd.1 qtime", "feedback", "Use the other colour. Please.");
         a.running(40);
-        QCOMPARE(a.lines(41).mid(0, 6), (QStringList{"wait Waited for Phase 1 25m", "done Worker wrote the code 10m", "done Checks passed <1m",
+        QCOMPARE(a.lines(41).mid(0, 6), (QStringList{"wait Waited for Phase 1 25m", "done Worker finished its work 10m", "done Checks passed <1m",
                                                      "wait Waited for you 29m", "failed You sent it back", "now Worker is fixing it"}));
         QCOMPARE(a.tell(41)["now"].toObject()["text"].toString(), QString("Fixing what you sent back"));
         QCOMPARE(a.tell(41)["steps"].toArray().at(4).toObject()["reason"].toString(), QString("Use the other colour."));
@@ -8551,9 +8551,9 @@ private slots:
         t.mark(60, "review", {{"with", "you"}, {"kind", "stopped"}, {"reason", "timed out after 1h"}});
         t.mark(90, "running", {{"worker", "tabcd.4"}});
         t.report(100);
-        QCOMPARE(t.lines(100.5).mid(0, 7), (QStringList{"done Worker started on the code 20m", "failed Its worker stopped and was started again",
+        QCOMPARE(t.lines(100.5).mid(0, 7), (QStringList{"done Worker started work 20m", "failed Its worker stopped and was started again",
                                                         "done Worker carried on 40m", "failed Its worker stopped", "wait Waited for you 30m",
-                                                        "done You resumed it", "done Worker finished the code 10m"}));
+                                                        "done You resumed it", "done Worker finished its work 10m"}));
         QCOMPARE(t.tell(100.5)["steps"].toArray().at(3).toObject()["reason"].toString(), QString("Timed out after 1h"));
     }
 
@@ -8583,7 +8583,7 @@ private slots:
         QVERIFY(back);
         const QJsonObject tl = timeline(*back, timelineRecords(q, *back, {}, {}, true), {}, QDateTime::currentMSecsSinceEpoch());
         QCOMPARE(Told::lines(tl["steps"].toArray()).mid(0, 2),
-                 (QStringList{"done Worker started on the code <1m", "now Waiting for your answer"}));
+                 (QStringList{"done Worker started work <1m", "now Waiting for your answer"}));
 
         // Under way before it had a journal: when that step began isn't known.
         Item old = make("qoldr", State::Review);
@@ -8634,8 +8634,8 @@ private slots:
         t.it.acceptedBy = "you";
         t.it.finished = Told::iso(50);
         t.it.prUrl = "https://example.com/pull/1";
-        QCOMPARE(t.lines(5000), (QStringList{"done Worker started on the code 20m", "failed What it's built on changed", "wait Waited for you 10m",
-                                             "done You retried it", "done Worker wrote the code 10m", "wait Waited for you 8m",
+        QCOMPARE(t.lines(5000), (QStringList{"done Worker started work 20m", "failed What it's built on changed", "wait Waited for you 10m",
+                                             "done You retried it", "done Worker finished its work 10m", "wait Waited for you 8m",
                                              "done You accepted it"}));
         QCOMPARE(t.tell(5000)["headline"].toString(), QString("Accepted · 50m in all"));
     }
@@ -8655,7 +8655,7 @@ private slots:
         t.it.state = State::Done;
         t.it.acceptedBy = "you";
         t.it.finished = Told::iso(90);
-        QCOMPARE(t.lines(500), (QStringList{"done Worker wrote the code 30m", "done Checks passed 1m", "failed Reviewer sent it back 2m",
+        QCOMPARE(t.lines(500), (QStringList{"done Worker finished its work 30m", "done Checks passed 1m", "failed Reviewer sent it back 2m",
                                             "wait Waited for you 20m", "failed You sent it back", "done Worker fixed it 7m",
                                             "failed Checks ended, with no result kept", "done You accepted it"}));
         QCOMPARE(t.tell(500)["headline"].toString(), QString("Accepted · 2 rounds · 1h 30m in all"));
@@ -8667,7 +8667,7 @@ private slots:
         j.mark(45, "review", {{"with", "you"}, {"seen", true}});
         j.running(50);
         j.log(50, "you", "tabcd.1 qtime", "feedback", "Again.");
-        QCOMPARE(j.lines(55).mid(0, 5), (QStringList{"done Worker wrote the code 30m", "done Checks passed 1m", "wait Waited for you 19m",
+        QCOMPARE(j.lines(55).mid(0, 5), (QStringList{"done Worker finished its work 30m", "done Checks passed 1m", "wait Waited for you 19m",
                                                      "failed You sent it back", "now Worker is fixing it"}));
 
         // Its task file gone: the item's own times, and its kept checks. When
@@ -8679,13 +8679,13 @@ private slots:
                      << QJsonObject{{"at", Told::iso(81)}, {"report", Told::iso(80)}, {"outcome", "pass"}};
         g.it.state = State::Done;
         g.it.finished = Told::iso(100);
-        QCOMPARE(g.lines(500), (QStringList{"done Worker wrote the code 30m", "done Checks passed 1m", "failed You sent it back",
+        QCOMPARE(g.lines(500), (QStringList{"done Worker finished its work 30m", "done Checks passed 1m", "failed You sent it back",
                                             "done Worker fixed it", "done Checks passed 1m", "wait Waited for you 19m", "done Accepted"}));
         // Nothing but the state it's in.
         Told n;
         n.r.tasks.clear();
-        QCOMPARE(n.lines(5), (QStringList{"now Worker is writing the code", "next Checks", "next Review"}));
-        QCOMPARE(n.tell(5)["headline"].toString(), QString("Writing the code"));
+        QCOMPARE(n.lines(5), (QStringList{"now Worker is working on it", "next Checks", "next Review"}));
+        QCOMPARE(n.tell(5)["headline"].toString(), QString("Working"));
         QVERIFY(timeline(make("qnone", State::Draft), {}, {}, 0).isEmpty());
         QVERIFY(timeline(make("qnone", State::Ready), {}, {}, 0).isEmpty());
     }
@@ -8704,7 +8704,7 @@ private slots:
         t.report(50);
         t.reviewing(50.5);
         t.approved(52);
-        QCOMPARE(t.lines(90).first(), QString("done Worker wrote the code 50m"));
+        QCOMPARE(t.lines(90).first(), QString("done Worker finished its work 50m"));
         QCOMPARE(testsOf(t), 22.0);
         Told waited = t;
         waited.event(12, "waited", {{"from", Told::iso(6)}});
@@ -8731,6 +8731,69 @@ private slots:
         step = now.tell(10)["steps"].toArray().at(1).toObject();
         QCOMPARE(step["text"].toString(), QString("Waiting for a checks slot"));
         QVERIFY(!step.contains("doing") && !step.contains("worker"));
+    }
+
+    // Working, Running the checks, Being reviewed: whoever runs the checks, in
+    // a first turn and in a later round, and how far they are.
+    void timeline_checksHaveTheirOwnWords() {
+        const auto says = [](const Told& t, double min) {
+            return stepLine(t.tell(min)["now"].toObject(), Told::at(min).toMSecsSinceEpoch());
+        };
+        const auto step = [](const Told& t, double min) {
+            for (const QJsonValue& v : t.tell(min)["steps"].toArray())
+                if (v.toObject()["state"].toString() == "now") return v.toObject();
+            return QJsonObject();
+        };
+        const QJsonObject far{{"passed", 3}, {"failed", 1}, {"total", 5}};
+        Told t;
+        t.running(0);
+        QCOMPARE(says(t, 12), QString("Working · 12m"));
+        QVERIFY(!t.tell(12)["now"].toObject().contains("progress"));
+        // Its worker's own: the words and the time are the run's, the step is
+        // still its turn's, and what its agent says it does waits.
+        t.live.doing = QJsonObject{{"text", "Running tests"}, {"since", Told::iso(11)}};
+        t.live.ownRunMs = Told::at(12).toMSecsSinceEpoch();
+        t.live.progress = far;
+        QCOMPARE(says(t, 16), QString("Running the checks · 4m (16m in all)"));
+        QCOMPARE(t.tell(16)["headline"].toString(), QString("Running the checks · 16m so far"));
+        QCOMPARE(t.tell(16)["now"].toObject()["progress"].toObject(), far);
+        QCOMPARE(t.lines(16), (QStringList{"now Worker is working on it", "next Checks", "next Review"}));
+        QCOMPARE(step(t, 16)["since"].toString(), Told::iso(0));
+        QCOMPARE(step(t, 16)["doing"].toObject(), (QJsonObject{{"text", "Running the checks"}, {"since", Told::iso(12)}}));
+        // Not known how far: nothing said of it.
+        t.live.progress = {};
+        QVERIFY(!t.tell(16)["now"].toObject().contains("progress"));
+        // It ended: back to what they were, from when they were.
+        t.live.ownRunMs = 0;
+        QCOMPARE(says(t, 20), QString("Working · 20m"));
+        QCOMPARE(step(t, 20)["doing"].toObject()["text"].toString(), QString("Running tests"));
+
+        // The queue's own.
+        t.live = {};
+        t.report(30);
+        t.event(30, "checks_started");
+        t.live.progress = far;
+        QCOMPARE(says(t, 34), QString("Running the checks · 4m (34m in all)"));
+        QCOMPARE(t.tell(34)["now"].toObject()["progress"].toObject(), far);
+        QVERIFY(!step(t, 34).contains("doing") && !step(t, 34).contains("worker"));
+        t.live = {};
+        t.reviewing(35);
+        t.it.state = State::Review;
+        t.it.reviewStarted = Told::iso(35);
+        QCOMPARE(says(t, 37), QString("Being reviewed · 2m (37m in all)"));
+
+        // Round 2: what's being fixed, but for as long as its checks run.
+        t.sentBack(40, "Not yet.");
+        t.it.state = State::Running;
+        t.it.reviewStarted.clear();
+        QCOMPARE(says(t, 72), QString("Fixing what the reviewer found · round 2 · 31m (1h 12m in all)"));
+        t.live.ownRunMs = Told::at(72).toMSecsSinceEpoch();
+        QCOMPARE(says(t, 76), QString("Running the checks · round 2 · 4m (1h 16m in all)"));
+        QVERIFY(t.lines(76).contains("now Worker is fixing it"));
+        t.live.ownRunMs = 0;
+        QCOMPARE(says(t, 80), QString("Fixing what the reviewer found · round 2 · 39m (1h 20m in all)"));
+        t.report(81);
+        QCOMPARE(says(t, 85), QString("Running the checks · round 2 · 4m (1h 25m in all)"));
     }
 
     // ---- What an agent is doing (agentactivity.h) ----

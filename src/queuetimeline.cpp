@@ -167,6 +167,8 @@ TimelineRecords timelineRecords(const QString& dir, const Item& it, const QList<
 
 // ---- Its words ----
 
+QString checksRunText() { return QStringLiteral("Running the checks"); }
+
 QString firstSentence(const QString& text, int max) {
     static const QRegularExpression fence(QStringLiteral("^\\s*(```|~~~)")), heading(QStringLiteral("^\\s*#")),
         bullet(QStringLiteral("^\\s*(?:[-*+]|\\d+[.)])\\s+")), quote(QStringLiteral("^\\s*>\\s?")),
@@ -632,6 +634,7 @@ private:
     QString m_verdictText;    // of the review just ended
     QString m_nowText;
     qint64 m_since = 0, m_less = 0;
+    QJsonObject m_progress;   // of the checks that run now
 };
 
 Builder::Spans Builder::spansOf(const char* event, qint64 from, qint64 to) const {
@@ -742,32 +745,42 @@ void Builder::running(qsizetype i) {
     if (!n) {
         const qint64 waited = ownWaits(m.from, m_now), waitsNow = m_live.ownWaitMs;
         if (waited >= kMinute) add("wait", QStringLiteral("Waited for a checks slot"), m.from, m.from + waited);
-        if (waitsNow) {
+        if (waitsNow && !m_live.ownRunMs) {
             // Its worker's own checks: what it did until then is the worker's.
-            add("done", fixing ? QStringLiteral("Worker started on the fix") : QStringLiteral("Worker started on the code"),
+            add("done", fixing ? QStringLiteral("Worker started on the fix") : QStringLiteral("Worker started work"),
                 m.from, waitsNow, waited);
             current(QStringLiteral("Waiting for a checks slot"), QStringLiteral("Waiting for a checks slot"), waitsNow);
             return;
         }
-        QString words = QStringLiteral("Writing the code");
+        QString words = QStringLiteral("Working");
         if (m_fix == Fix::Reviewer) words = QStringLiteral("Fixing what the reviewer found");
         else if (m_fix == Fix::Lead) words = QStringLiteral("Fixing what the lead sent back");
         else if (m_fix == Fix::You) words = QStringLiteral("Fixing what you sent back");
         else if (m_fix == Fix::Checks) words = QStringLiteral("Fixing the failed checks");
-        current(words, fixing ? QStringLiteral("Worker is fixing it") : QStringLiteral("Worker is writing the code"), m.from,
+        current(words, fixing ? QStringLiteral("Worker is fixing it") : QStringLiteral("Worker is working on it"), m.from,
                 waited);
         QJsonObject& now = m_steps.last().o;
         now[QStringLiteral("worker")] = true;
-        if (!m_live.doing.isEmpty()) now[QStringLiteral("doing")] = m_live.doing;
+        if (m_live.ownRunMs) {
+            // Its own checks are part of its turn: the words and the time are
+            // theirs while they run, the step stays the worker's.
+            m_nowText = checksRunText();
+            m_since = m_live.ownRunMs;
+            m_less = 0;
+            m_progress = m_live.progress;
+            now[QStringLiteral("doing")] = QJsonObject{{QStringLiteral("text"), m_nowText}, {QStringLiteral("since"), isoOf(m_since)}};
+        } else if (!m_live.doing.isEmpty()) {
+            now[QStringLiteral("doing")] = m_live.doing;
+        }
         return;
     }
     const qint64 waited = n->from ? ownWaits(m.from, n->from) : 0;
     if (waited >= kMinute) add("wait", QStringLiteral("Waited for a checks slot"), m.from, m.from + waited);
     const bool reported = n->phase == Phase::Checking;
     QString text;
-    if (reported && !m_began) text = fixing ? QStringLiteral("Worker fixed it") : QStringLiteral("Worker wrote the code");
-    else if (reported) text = fixing ? QStringLiteral("Worker finished the fix") : QStringLiteral("Worker finished the code");
-    else if (!m_began) text = fixing ? QStringLiteral("Worker started on the fix") : QStringLiteral("Worker started on the code");
+    if (reported && !m_began) text = fixing ? QStringLiteral("Worker fixed it") : QStringLiteral("Worker finished its work");
+    else if (reported) text = fixing ? QStringLiteral("Worker finished the fix") : QStringLiteral("Worker finished its work");
+    else if (!m_began) text = fixing ? QStringLiteral("Worker started on the fix") : QStringLiteral("Worker started work");
     else text = QStringLiteral("Worker carried on");
     Step& s = add("done", text, m.from, m.to, waited >= kMinute ? waited : 0);
     if (const qint64 tests = ownTests(m.from, m.to); tests >= kMinute) s.o[QStringLiteral("tests_ms")] = double(tests);
@@ -801,7 +814,8 @@ void Builder::checking(qsizetype i) {
         }
         if (started - m.from >= kMinute) add("wait", QStringLiteral("Waited ") + waitText, m.from, started);
         else started = m.from;
-        current(QStringLiteral("Checks are running"), QStringLiteral("Checks are running"), started);
+        current(checksRunText(), checksRunText(), started);
+        m_progress = m_live.progress;
         return;
     }
     QJsonObject attempt;
@@ -857,7 +871,7 @@ void Builder::agent(qsizetype i) {
     const qint64 waited = lengthOf(waits), less = waited >= kMinute ? waited : 0;
     if (less) add("wait", QStringLiteral("Waited ") + waitText, waits.constFirst().first, waits.constFirst().first + waited);
     if (!n) {
-        current(QStringLiteral("The reviewer is looking at it"), QStringLiteral("Reviewer is looking at it"), m.from, less);
+        current(QStringLiteral("Being reviewed"), QStringLiteral("Reviewer is looking at it"), m.from, less);
         return;
     }
     if (n->phase == Phase::Agent) {
@@ -1131,6 +1145,7 @@ QJsonObject Builder::build() {
         if (m_since) now[QStringLiteral("since")] = isoOf(m_since);
         if (m_less) now[QStringLiteral("less_ms")] = double(m_less);
         if (began) now[QStringLiteral("began")] = isoOf(began);
+        if (!m_progress.isEmpty()) now[QStringLiteral("progress")] = m_progress;
         out[QStringLiteral("now")] = now;
         out[QStringLiteral("headline")] = stepHeadline(now, m_now);
         if (began) out[QStringLiteral("total_ms")] = double(m_now - began);

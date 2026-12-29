@@ -2113,8 +2113,10 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
                 const QString queueRoot = queueRootOf(t->leadPane);
                 if (!t->queueItem.isEmpty()) workersItem = queue::loadItem(queue::queueDir(queueRoot), t->queueItem);
                 if (workersItem && workersItem->workerId != w->id) workersItem.reset();
-                // The worker itself waits for them: its time in line isn't running time.
-                if (workersItem && wait && callerPaneId == paneId) {
+                // The worker's own: its timeline says when they run, and with
+                // --wait it waits for them, so its time in line isn't running time.
+                if (workersItem && callerPaneId == paneId) {
+                    call.waits = wait;
                     call.waiterRoot = queueRoot;
                     call.waiterItem = workersItem->id;
                     call.waiterTask = workersItem->task;
@@ -2124,6 +2126,14 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         }
         // Without --wait the run was asked for, whoever stays to hear about it.
         if (wait) call.alive = [c] { return c && !c->closed() && !c->peerGone(); };
+        // Stopped by its worker (or killed): nobody asks again by itself, so
+        // the windows hear that it isn't at its checks any more.
+        if (wait && !call.waiterItem.isEmpty()) {
+            conn->watchForHangup();
+            connect(conn, &IpcConnection::hungUp, this, [this, root = call.waiterRoot, item = call.waiterItem, sid = s->id] {
+                ownRunSay(root, item, sid);
+            });
+        }
         call.done = [c, wait](const QJsonObject& resp, qint64 waitedMs) {
             if (!wait || !c || c->closed()) return;
             QJsonObject out = resp;

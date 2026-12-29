@@ -40,16 +40,28 @@ Column {
         if (s.state === "now") return s.since ? qv.stepTime(nowMs - Date.parse(s.since) - (s.less_ms || 0)) : ""
         return s.ms === undefined ? "" : qv.stepTime(s.ms)
     }
-    // What its worker is doing on the step going on now: "Running tests · 6m".
-    // As cortlandd last said it live, else as the detail has it; "" when its
+    // How far the checks that run are: "3 of 5 passed · 1 failed"; "" when
+    // that isn't known.
+    readonly property string progress: {
+        const p = timeline && timeline.now && timeline.now.progress
+        if (!p) return ""
+        const passed = qsTr("%1 of %2 passed").arg(p.passed).arg(p.total)
+        return p.failed > 0 ? passed + " · " + qsTr("%1 failed").arg(p.failed) : passed
+    }
+    // On its own under the queue's run of them.
+    function progressOf(s) { return s.state === "now" && !s.worker ? progress : "" }
+    // What its worker is doing on the step going on now: "Running tests · 6m",
+    // or its own checks: "Running the checks · 3 of 5 passed · 4m". As cortlandd last said it live, else as the detail has it; "" when its
     // agent doesn't say. The minutes are left out before the first.
     function doingOf(s) {
         if (s.state !== "now" || !s.worker || item.state !== "running") return ""
         const live = (qv.model.doing || {})[item.id]
         const doing = live === undefined ? s.doing : live
         if (!doing || !doing.text) return ""
+        // Only beside the checks it's of: either may be newer than the other.
+        const far = progress && doing.text === timeline.now.text ? " · " + progress : ""
         const ms = doing.since ? Math.max(nowMs, Date.now()) - Date.parse(doing.since) : 0
-        return ms < 60000 ? doing.text : doing.text + " · " + qv.stepTime(ms)
+        return doing.text + far + (ms < 60000 ? "" : " · " + qv.stepTime(ms))
     }
     // Under a finished turn: "22m of it running tests".
     function testsOf(s) { return s.tests_ms ? qsTr("%1 of it running tests").arg(qv.stepTime(s.tests_ms)) : "" }
@@ -128,7 +140,7 @@ Column {
                     objectName: "queueStepDoing:" + row.index
                     visible: text !== ""
                     width: parent.width
-                    text: view.doingOf(row.s) || view.testsOf(row.s)
+                    text: view.doingOf(row.s) || view.progressOf(row.s) || view.testsOf(row.s)
                     textFormat: Text.PlainText
                     wrapMode: Text.WordWrap
                     color: view.qv.cSub
