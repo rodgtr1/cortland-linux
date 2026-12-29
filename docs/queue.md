@@ -2695,8 +2695,12 @@ can see where the time went and why it went round again:
   `verify --wait` is stopped. The item stays `running`, and the
   worker's own checks are no step of their own: they're part of its turn, with a
   live line under it. This comes from cortlandd, which runs them, not from the
-  agent's hooks, so it's there for Codex too. Tests a worker runs directly are
-  still "Working".
+  agent's hooks, so it's there for Codex too.
+- **"Running tests" and "Building"** are said there too when a worker runs them
+  directly, as its agent's hooks tell: "Running tests · 6m", with that run's time,
+  and back to what they were when it ends. Reading, editing and the rest stay
+  "Working", so rows don't flicker. A run its agent put in the background isn't
+  seen until the agent's turn ends and it lists what still runs.
 - **How far the checks are** is in the drawer, under the step going on: "3 of 5
   passed", or "3 of 5 passed · 1 failed" once one has. On its own for the queue's
   run; for the worker's, "Running the checks · 3 of 5 passed · 4m". Rows and
@@ -2738,6 +2742,23 @@ can see where the time went and why it went round again:
   are the task files', the kept checks' and the reviews'. For an item from
   before that file, the steps come from those alone, and a time they don't have
   is left out.
+
+**The same words elsewhere.** The Agents panel says what every agent is doing,
+not only a queue's, on its row in place of "Working", and under that what it's for
+when Cortland knows. The tab's tooltip has the same two lines (the active pane's),
+and in a split tab so does each pane's header; tab titles don't change.
+
+| Line | Whose |
+|---|---|
+| `Fixing sswvc · <title>` | a fix's agent (the stack, or the loose item) |
+| `Working on qczcd · <title>` | a queue worker |
+| `Reviewing qczcd · <title>` | its reviewer |
+| `Leads qczcd · <title>` | the lead of an unfinished item; of several, the one furthest along, a worker at it first: `Leads qczcd and 2 more · <title>` |
+| `Leads qczcd · its worker is running tests · 6m` | a lead whose own turn is over, while its worker is at it |
+
+An agent that doesn't say (Codex, for now) shows its state, as before. The first
+line goes when the turn ends, the agent needs you or its pane closes. cortlandd tells
+the windows (`agent_work`, docs/cortlandd.md).
 
 ## Past runs and retention
 

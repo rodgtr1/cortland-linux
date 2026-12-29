@@ -423,6 +423,11 @@ QJsonObject fromPayload(const QJsonObject& payload, bool busy, const QString& ho
     return out;
 }
 
+bool forRows(const QJsonObject& doing) {
+    const QString text = str(doing, "text");
+    return text == phrase(Kind::Tests) || text == phrase(Kind::Build);
+}
+
 // ---- Tracker ----
 
 void Tracker::show(std::optional<Kind> kind, qint64 since, const QString& id) {

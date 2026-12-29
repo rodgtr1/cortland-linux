@@ -628,13 +628,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         // Its workers' own checks, waiting or running, and how far those that
         // run are; and the queue's tasks as they are now, for the timelines.
         const ChecksNow checks = checksNow(root);
-        const QHash<QString, QJsonObject> doing = show ? queueDoing(root) : QHash<QString, QJsonObject>();
         QHash<QString, taskboard::Task> tasks;
         for (auto t = m_tasks.cbegin(); t != m_tasks.cend(); ++t)
             if (!t->queueItem.isEmpty()) tasks.insert(t.key(), *t);
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, reviewWaits, checks, doing,
+            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, reviewWaits, checks,
              tasks]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
@@ -687,7 +686,6 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     live.waitsForSlot = it.state == queue::State::Checking && checkWaits.contains(it.id) && !live.waitsForWindow;
                     live.reviewWaitsForWindow = queue::reviewing(it) && reviewWaits.contains(it.id);
                     checks.fill(live, it);
-                    if (it.state == queue::State::Running) live.doing = doing.value(it.id);
                     return queue::timeline(it, queue::timelineRecords(qdir, it, items, tasks, deep), live,
                                            QDateTime::currentMSecsSinceEpoch());
                 };

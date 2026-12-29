@@ -7748,6 +7748,171 @@ private slots:
         rig.shot("tab-tooltip-long-title");
     }
 
+    // What each agent is doing and what it's for (cortlandd's `agent_work`): on
+    // its row in the Agents panel, and on its tab and pane header.
+    static QJsonObject agentWorkOf(const char* doing, int minutes, const char* as = "", const char* id = "", const char* title = "") {
+        const auto say = [](const char* text, int minutes) {
+            return QJsonObject{{"text", text}, {"since", QDateTime::currentDateTimeUtc().addSecs(-60 * minutes - 5).toString(Qt::ISODateWithMs)}};
+        };
+        QJsonObject o;
+        if (*doing) o["doing"] = say(doing, minutes);
+        if (*as) o["for"] = QJsonObject{{"as", as}, {"id", id}, {"title", title}};
+        return o;
+    }
+    static QJsonObject leadWork() {
+        QJsonObject o = agentWorkOf("", 0, "leads", "qczcd", "Stop the timeout");
+        o["worker"] = agentWorkOf("Running tests", 6)["doing"];
+        return o;
+    }
+    void agentRowsSayWhatTheyDoAndWhatFor() {
+        Automation automation;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const auto session = [&](const char* pane, const char* name, const char* state, int minutes) {
+            return QJsonObject{{"paneId", pane}, {"state", state}, {"changedAtMs", nowMs - minutes * 60000 - 5000}, {"headless", true},
+                               {"meta", QJsonObject{{"paneId", pane}, {"headless", true}, {"name", name}, {"repoRoot", "/r/orchard"}}}};
+        };
+        const QJsonObject sessions{{"s1", session("fix", "Fix the PR", "working", 20)}, {"s2", session("lead", "Plan the work", "done", 8)},
+                                   {"s3", session("work", "worker", "working", 30)}, {"s4", session("review", "reviewer", "working", 3)},
+                                   {"s5", session("plain", "Look around", "working", 2)}, {"s6", session("codex", "Codex", "working", 9)}};
+        taskboard::Task task;
+        task.id = "tqueu";
+        task.title = "Queue qczcd: Stop the timeout";
+        task.leadPane = "queue:/r/orchard";
+        task.queueItem = "qczcd";
+        task.workers << taskboard::Worker{"tqueu.1", "work", "qczcd", "part", {}, "claude", "working"};
+        const QJsonObject work{{"fix", agentWorkOf("Running the checks", 4, "fixing", "sswvc", "Import from CSV")}, {"lead", leadWork()},
+                               {"work", agentWorkOf("Running tests", 6, "working", "qczcd", "Stop the timeout")},
+                               {"review", agentWorkOf("Reading the code", 1, "reviewing", "qrevw", "Shorter names")},
+                               {"plain", agentWorkOf("Editing files", 0)}};
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"agentWork", work}});
+        const auto row = [&](const char* pane) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap()["paneId"] == QLatin1String(pane)) return v.toMap();
+            return QVariantMap();
+        };
+        const auto says = [&](const char* pane) { return row(pane)["status"].toString() + " | " + row(pane)["workFor"].toString(); };
+        QCOMPARE(says("fix"), QString("Running the checks · 4m | Fixing sswvc · Import from CSV"));
+        QCOMPARE(says("work"), QString("Running tests · 6m | Working on qczcd · Stop the timeout"));
+        QVERIFY(row("work")["taskSaid"].toBool());
+        QCOMPARE(says("review"), QString("Reading the code · 1m | Reviewing qrevw · Shorter names"));
+        // Its worker's, and never as the lead's own.
+        QVERIFY(row("lead")["status"].toString().startsWith("Done · 8m"));
+        QCOMPARE(row("lead")["workFor"].toString(), QString("Leads qczcd · its worker is running tests · 6m"));
+        QCOMPARE(says("plain"), QString("Editing files | "));  // no queue work
+        // It doesn't say: its state, as ever.
+        QVERIFY(row("codex")["status"].toString().startsWith("Working · 9m"));
+        QVERIFY(!row("codex").contains("workFor"));
+        QCOMPARE(automation.agentLines("fix"), QString("Running the checks · 4m\nFixing sswvc · Import from CSV"));
+        QCOMPARE(automation.agentLines("lead"), QString("Leads qczcd · its worker is running tests · 6m"));
+        QCOMPARE(automation.agentLines("codex"), QString());
+
+        // As it's drawn.
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        ProofCard card;
+        FakePanelWindow win;
+        FakeTurnTracker turns;
+        QQmlPropertyMap config, approvals, multi, verify, risks;
+        config.insert("sidebarTextScale", 1.0);
+        approvals.insert("count", 0);
+        approvals.insert("pending", QVariantList());
+        multi.insert("openedElsewhere", QVariantList());
+        verify.insert("paneChecks", QVariantMap());
+        QQuickView window;
+        const QList<std::pair<const char*, QObject*>> objects{
+            {"appTheme", &theme}, {"config", &config}, {"automation", &automation}, {"proofCard", &card},
+            {"win", &win}, {"approvals", &approvals}, {"multiWindow", &multi}, {"turnTracker", &turns},
+            {"verifyModel", &verify}, {"riskCenter", &risks}};
+        for (const auto& [name, object] : objects) window.rootContext()->setContextProperty(name, object);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(360, 480);
+        window.setSource(QUrl("qrc:/AgentsPanel.qml"));
+        QVERIFY(window.rootObject());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const auto drawn = [&] {
+            automation.refreshInbox();
+            QTest::qWait(50);
+            QStringList texts;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* i) {
+                if (!i->isVisible()) return;
+                if (!i->property("text").toString().isEmpty()) texts << i->property("text").toString();
+                for (QQuickItem* c : i->childItems()) walk(c);
+            };
+            walk(window.rootObject());
+            return texts;
+        };
+        QTRY_VERIFY(drawn().contains("Leads qczcd · its worker is running tests · 6m"));
+        for (const char* text : {"Running the checks · 4m", "Fixing sswvc · Import from CSV", "Running tests · 6m", "Working on qczcd · Stop the timeout"})
+            QVERIFY2(drawn().contains(QString::fromUtf8(text)), text);
+        if (const QString to = qEnvironmentVariable("CORTLAND_AGENTS_SHOT_DIR"); !to.isEmpty()) {
+            QTest::qWait(300);
+            QVERIFY(window.grabWindow().save(to + "/agents-panel.png"));
+        }
+
+        // The turn ends: the line goes, and what it's for stays while that's so.
+        automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "s1"}, {"paneId", "fix"},
+                                          {"agentState", QJsonObject{{"state", "done"}, {"changedAtMs", nowMs}}}});
+        QVERIFY(row("fix")["status"].toString().startsWith("Done"));
+        QJsonObject over = agentWorkOf("", 0, "fixing", "sswvc", "Import from CSV");
+        automation.applyDaemonStateEvent({{"kind", "agent_work"}, {"panes", QJsonObject{{"fix", over}, {"plain", QJsonObject()}}}});
+        QCOMPARE(automation.agentLines("fix"), QString("Fixing sswvc · Import from CSV"));
+        QCOMPARE(automation.agentLines("plain"), QString());
+        QVERIFY(row("plain")["status"].toString().startsWith("Working"));
+        QCOMPARE(automation.agentLines("work"), QString("Running tests · 6m\nWorking on qczcd · Stop the timeout"));  // not in the event
+    }
+
+    void tabAndHeaderTooltipsSayWhatAnAgentDoes() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        rig.newTab();
+        QQuickItem* strip = rig.find("TabStrip");
+        QVERIFY(strip);
+        rig.eval("grids.itemAt(0).customTitle = 'Fix the PR'; grids.itemAt(1).customTitle = 'Plan the work'");
+        const QString fix = rig.pane(0), lead = rig.pane(1);
+        const auto tell = [&](const QJsonObject& panes) { rig.automation.applyDaemonStateEvent({{"kind", "agent_work"}, {"panes", panes}}); };
+        tell({{fix, agentWorkOf("Running the checks", 4, "fixing", "sswvc", "Import from CSV")}, {lead, leadWork()}});
+        // What the tooltip over tab `i` says, once it shows.
+        const auto tip = [&](int i) {
+            const QPoint at = strip->mapToScene(QPointF(i * (strip->property("tabWidth").toReal() + 1) + 30, strip->height() - 14)).toPoint();
+            QTest::mouseMove(rig.window, QPoint(at.x(), 400));
+            if (!QTest::qWaitFor([&] { return !rig.eval("win.Overlay.overlay.visible").toBool(); }, 5000)) return QString("(stuck)");
+            QTest::mouseMove(rig.window, at);
+            QTest::mouseMove(rig.window, at + QPoint(1, 0));
+            if (!QTest::qWaitFor([&] { return rig.eval("win.Overlay.overlay.visible").toBool(); }, 5000)) return QString();
+            QString text;
+            std::function<void(QQuickItem*)> walk = [&](QQuickItem* item) {
+                if (item->isVisible() && !item->property("text").toString().isEmpty()) text = item->property("text").toString();
+                for (QQuickItem* c : item->childItems()) walk(c);
+            };
+            walk(rig.eval("win.Overlay.overlay").value<QQuickItem*>());
+            return text;
+        };
+        QCOMPARE(tip(0), QString("Fix the PR\nRunning the checks · 4m\nFixing sswvc · Import from CSV"));
+        rig.shot("tab-tooltip-fix");
+        QCOMPARE(tip(1), QString("Plan the work\nLeads qczcd · its worker is running tests · 6m"));
+        rig.shot("tab-tooltip-lead");
+        QCOMPARE(rig.eval("win.tabsInfo[0].title").toString(), QString("Fix the PR"));  // no longer
+
+        // Split: each pane's header has its own.
+        rig.eval("win.selectTab(1); win.splitCurrent('row')");
+        QQuickItem* header = nullptr;
+        QTRY_VERIFY((header = rig.eval(QString("grids.itemAt(1).views['%1']").arg(lead)).value<QQuickItem*>()));
+        QTRY_VERIFY(header->property("headerHeight").toReal() > 0);
+        const qreal high = header->property("headerHeight").toReal();
+        const QPoint on = header->mapToScene(QPointF(header->width() / 2, -high / 2)).toPoint();
+        QTest::mouseMove(rig.window, on + QPoint(0, 200));
+        QTRY_VERIFY(!rig.eval("win.Overlay.overlay.visible").toBool());
+        QTest::mouseMove(rig.window, on);
+        QTest::mouseMove(rig.window, on + QPoint(1, 0));
+        QTRY_VERIFY(rig.eval("win.Overlay.overlay.visible").toBool());
+        rig.shot("pane-header-tooltip-lead");
+
+        // Nothing to say: no tooltip on a title that fits.
+        tell({{fix, QJsonObject()}});
+        QCOMPARE(tip(0), QString());
+    }
+
     // Both of a tab's files are saved. Cancelling the second one's question
     // keeps the tab, with the first file saved.
     void closingATabSavesEveryFile() {

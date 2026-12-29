@@ -449,15 +449,19 @@ QHash<QString, DaemonServer::FixWatch> DaemonServer::queueFixesStarted(const QSt
         if (it.fixStarted.isEmpty() || it.state != queue::State::Done || it.branch.isEmpty()) continue;
         const QString unit = queue::unitIdOf(it, items);
         bool gone = false;
+        QString title;
         if (queue::isStackId(unit)) {
             const auto st = queue::loadStack(qdir, unit);
+            if (st) title = st->title;
             gone = st && st->dismissed == it.branch;
         } else {
+            for (const queue::Item& r : items)
+                if (r.id == unit) title = r.title;
             gone = std::any_of(items.cbegin(), items.cend(), [&](const queue::Item& r) {
                 return r.id == unit && r.prDismissed == it.branch && r.prDismissedCommit == it.acceptedCommit;
             });
         }
-        if (!gone) out.insert(it.branch, {unit, it, {}, {}});
+        if (!gone) out.insert(it.branch, {unit, it, {}, {}, title});
     }
     return out;
 }
@@ -479,6 +483,7 @@ bool DaemonServer::queueKeepFixes(const QString& root, QHash<QString, FixWatch> 
     for (auto was = kept.branches.cbegin(); was != kept.branches.cend(); ++was)
         if (!was->pane.isEmpty() && fixes.value(was.key()).pane.isEmpty()) pushFix(root, was->unit);
     kept.branches = fixes;
+    agentWorkSoon();
     // Its next step is another one, in the list of every repository too.
     if (committed) queueOverviewLook(root);
     queueFixWatchNext(root);

@@ -994,14 +994,20 @@ void DaemonServer::queueReadLed(const QString& root) {
                 seen.insert(it.stack);
                 if (const auto st = queue::loadStack(qdir, it.stack)) stacks << *st;
             }
-            return queue::ledItems(items, stacks);
+            QHash<QString, QString> titles;
+            for (const queue::Item& it : items)
+                if (it.state != queue::State::Done && it.state != queue::State::Dropped) titles.insert(it.id, it.title);
+            return std::pair(queue::ledItems(items, stacks), titles);
         },
-        [this, root](const QJsonArray& led) {
+        [this, root](const std::pair<QJsonArray, QHash<QString, QString>>& read) {
+            const QJsonArray& led = read.first;
             QueueRunner& run = m_queues[root];
             run.ledReading = false;
             run.led = led;
+            run.titles = read.second;
             if (!led.isEmpty() && !m_windows.isEmpty()) queueStartLeadWatch();
             queuePushLed();
+            agentWorkSoon();
             if (std::exchange(run.ledAgain, false)) queueReadLed(root);
         });
 }
@@ -1031,6 +1037,7 @@ void DaemonServer::queuePushLed() {
     const QJsonArray now = queueLedNow();
     if (now == m_queueLedTold) return;
     m_queueLedTold = now;
+    agentWorkSoon();
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue_leads")}, {QStringLiteral("leads"), now}});
 }
 

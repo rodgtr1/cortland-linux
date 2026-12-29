@@ -70,6 +70,7 @@ ApplicationWindow {
                 state: g ? automation.tabState(g.tabId) : "idle",
                 failed: v ? automation.lastCommandFailed(g.activePane) : false,
                 lastCommand: v ? automation.lastCommandSummary(g.activePane) : "",
+                work: g ? automation.agentLines(g.activePane) : "",
                 unsaved: g ? g.unsavedEditors().length > 0 : false,
                 worktree: v ? v.inWorktree : false,
                 // A tab with one pane shows that pane's short id; a split

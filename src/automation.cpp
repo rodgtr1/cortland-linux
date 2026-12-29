@@ -13,6 +13,7 @@
 #include "panelayout.h"
 #include "daemonprotocol.h"
 #include "panenames.h"
+#include "queuenext.h"
 #include "sandbox.h"
 #include "sessioncosts.h"
 #include "sessionrecall.h"
@@ -1235,6 +1236,11 @@ QVariantList Automation::agentInbox() const {
         case agentinbox::Working: status = tr("Working · %1").arg(clock); break;
         case agentinbox::Quiet: status = f.headless ? tr("Starting") : tr("Idle"); break;
         }
+        // What it's doing in place of its state, when it says.
+        const QJsonObject work = m_agentWork.value(f.paneId);
+        if (bucket == agentinbox::Working || (bucket == agentinbox::Quiet && !f.headless))
+            if (const QString doing = queue::doingText(work.value("doing").toObject(), now.toMSecsSinceEpoch()); !doing.isEmpty())
+                status = doing;
         // The same without the time, for a line that names the agent elsewhere
         // (QueueLeadLine).
         QString word;
@@ -1306,6 +1312,11 @@ QVariantList Automation::agentInbox() const {
             row["riskMore"] = more > 0 ? tr("+%1 more").arg(more) : QString();
             row["riskCounts"] = risk.value("counts");
             row["riskCount"] = 1 + more;
+        }
+        if (const QString what = f.exited ? QString() : queue::workForText(work, now.toMSecsSinceEpoch()); !what.isEmpty()) {
+            row["workFor"] = what;
+            // Its task is the queue's own for that item: said once.
+            row["taskSaid"] = w && taskboard::isQueueTask(*task);
         }
         addProof(row, task, w, f.repoRoot.isEmpty() ? f.cwd : f.repoRoot, risk, agentinbox::checksText(f.checks));
         if (task) {
@@ -2149,6 +2160,14 @@ bool Automation::workerOpen(const taskboard::Worker& w) const {
     // Another window's pane says nothing here when its agent exits: the task does.
     if (w.paneId.isEmpty() || w.status.startsWith("exited") || w.status == "ended") return false;
     return std::any_of(m_sessionPanes.cbegin(), m_sessionPanes.cend(), [&](const QString& id) { return id == w.paneId; });
+}
+
+QString Automation::agentLines(const QString& paneId) const {
+    const QJsonObject work = m_agentWork.value(paneId);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QStringList lines{queue::doingText(work.value("doing").toObject(), now), queue::workForText(work, now)};
+    lines.removeAll(QString());
+    return lines.join(QLatin1Char('\n'));
 }
 
 QVariantMap Automation::paneTags() const {
@@ -3636,6 +3655,9 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
             if (it.value().isObject() && !it.value().toObject().isEmpty()) m_paneProofs.insert(it.key(), it.value().toObject());
     }
     m_queueLed = objects(snapshot.value(QStringLiteral("queueLeads")).toArray());
+    m_agentWork.clear();
+    const QJsonObject work = snapshot.value(QStringLiteral("agentWork")).toObject();
+    for (auto it = work.constBegin(); it != work.constEnd(); ++it) m_agentWork.insert(it.key(), it.value().toObject());
     // Finished proof of closed panes, as cortlandd keeps it.
     if (snapshot.value(QStringLiteral("keptProofs")).isArray())
         m_keptProofs = keptproof::fromJson(snapshot.value(QStringLiteral("keptProofs")).toArray());
@@ -3777,6 +3799,15 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     }
     if (kind == QLatin1String("queue_leads")) {
         m_queueLed = objects(event.value(QStringLiteral("leads")).toArray());
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("agent_work")) {
+        const QJsonObject changed = event.value(QStringLiteral("panes")).toObject();
+        for (auto it = changed.constBegin(); it != changed.constEnd(); ++it) {
+            if (const QJsonObject work = it.value().toObject(); work.isEmpty()) m_agentWork.remove(it.key());
+            else m_agentWork.insert(it.key(), work);
+        }
         emit agentRowsChanged();
         return;
     }

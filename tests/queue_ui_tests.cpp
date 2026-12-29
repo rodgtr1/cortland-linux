@@ -3012,6 +3012,35 @@ private slots:
         }
     }
 
+    // A worker that runs tests itself says so on its row and in All, beside a
+    // fix's agent that runs the checks.
+    void rowsSayWhenAWorkerRunsTests_data() { allListsEveryRepository_data(); }
+    void rowsSayWhenAWorkerRunsTests() {
+        QFETCH(int, width);
+        using M = ManyRepos;
+        Everywhere e;
+        e.web = e.daemon.add("cortland-linux",
+            {M::item("qczcd", "Stop the remote helpers test timing out", "running", {{"task", "t1"}, {"pane", "p1"}, {"step", M::step("Running tests", 6)}}),
+             M::item("qread", "Shorter names", "running", {{"task", "t2"}, {"pane", "p2"}, {"step", M::step("Working", 12)}})});
+        const QJsonObject checks{{"state", "working"}, {"text", "Running the checks"},
+                                 {"since", QDateTime::currentDateTimeUtc().addSecs(-245).toString(Qt::ISODateWithMs)}};
+        e.daemon.addAccepted(e.web, "sswvc", "Import from CSV", {{"candidate", M::conflict()}, {"fix_pane", "p9"}, {"fix_agent", checks}});
+        e.open(width, 900);
+        // In the sidebar with its id, and the time in its tooltip, as any step's.
+        const bool wide = width >= 620;
+        const QString row = wide ? "queueStationStatus:" : "queueLooseStatus:";
+        QTRY_COMPARE(e.text(row + "qczcd"), QString("qczcd · Running tests") + (wide ? " · 6m" : ""));
+        QCOMPARE(e.text(row + "qread"), QString("qread · Working") + (wide ? " · 12m" : ""));
+        QCOMPARE(e.text("queueNextAgent:sswvc"), QString("An agent is fixing it · Running the checks · 4m"));
+        e.settle();
+        e.shot(QString("rows-tests-%1").arg(width));
+        e.config->setBool("queue", "all_repos", true);
+        QTRY_COMPARE(e.text("queueAllStatus:" + e.web + ":qczcd"), QString("Running tests · 6m"));
+        QCOMPARE(e.text("queueAllStatus:" + e.web + ":qread"), QString("Working · 12m"));
+        e.settle();
+        e.shot(QString("all-tests-%1").arg(width));
+    }
+
     // Its button, in a repository that isn't the focused one: that queue is
     // read again first, the action goes there, and only when it's still the
     // one shown. An update over someone else's push is confirmed in the drawer.

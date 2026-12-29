@@ -63,6 +63,7 @@ struct TimelineLive {
     bool waitsForWindow = false;  // … or for a window
     bool reviewWaitsForWindow = false;  // its review waits for a window to show its reviewer
     QJsonObject doing;            // what its worker is doing: {text, since} (agentactivity.h)
+    bool doingOnRow = false;      // that's tests or a build: `now` says it too
     qint64 ownWaitMs = 0;         // since when its worker's own checks wait for one; 0: they don't
     qint64 ownRunMs = 0;          // since when its worker's own checks run; 0: they don't
     QJsonObject progress;         // how far the checks that run are: {passed, failed, total}, {} when not known

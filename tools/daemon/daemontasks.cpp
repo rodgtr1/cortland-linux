@@ -227,6 +227,7 @@ void DaemonServer::pushTasksState() {
 }
 
 void DaemonServer::pushTaskChange(const taskboard::Task* changed, const QString& removedId) {
+    agentWorkSoon();  // whose worker a pane is
     if (!hasAttachedWindow()) return;
     QJsonObject parentOf;
     for (auto it = m_parentOf.cbegin(); it != m_parentOf.cend(); ++it) parentOf[it.key()] = it.value();

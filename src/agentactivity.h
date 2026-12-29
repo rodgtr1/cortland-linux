@@ -20,6 +20,9 @@ enum class Kind { Tests, Build, Read, Edit, Command, Tool, Thinking };
 QString kindName(Kind k);  // "tests", as sent
 std::optional<Kind> kindFromName(const QString& name);
 QString phrase(Kind k);    // "Running tests"
+// Whether a Tracker's `doing` is one that a queue item's row says too, not
+// only its drawer: tests and builds. The rest change too often.
+bool forRows(const QJsonObject& doing);
 
 // ---- In the hook ----
 

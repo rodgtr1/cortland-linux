@@ -440,15 +440,33 @@ Rectangle {
                     font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     elide: Text.ElideRight
                 }
-                // The live one-line status, then the task: once, on its lead
-                // (or on a worker that isn't compact).
+                // The live one-line status: what it's doing when it says
+                // ("Running tests · 6m"), else its state. Then the task: once,
+                // on its lead (or on a worker that isn't compact).
                 Text {
                     width: parent.width
                     text: rowItem.row.status
-                          + (rowItem.row.task && !rowItem.compact && !rowItem.row.kept ? "  ·  " + rowItem.row.task : "")
+                          + (rowItem.row.task && !rowItem.row.taskSaid && !rowItem.compact && !rowItem.row.kept ? "  ·  " + rowItem.row.task : "")
                     color: rowItem.tone
                     font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     elide: Text.ElideRight
+                }
+                // What it's for, when Cortland knows: "Fixing sswvc · <title>",
+                // "Leads qczcd · its worker is running tests · 6m".
+                Text {
+                    objectName: "workFor"
+                    visible: text.length > 0
+                    width: parent.width
+                    text: rowItem.row.workFor || ""
+                    textFormat: Text.PlainText
+                    color: appTheme.subtext0
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                    font.features: { "tnum": 1 }
+                    elide: Text.ElideRight
+                    HoverHandler { id: workForHover }
+                    ToolTip.visible: workForHover.hovered && truncated
+                    ToolTip.delay: 600
+                    ToolTip.text: text
                 }
                 // Repo and branch, and what it has cost; a worker keeps only
                 // its branch and cost.

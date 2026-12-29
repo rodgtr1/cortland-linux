@@ -181,6 +181,7 @@ struct DaemonSession {
     // What its agent is doing, as its hooks say; not kept over a takeover.
     agentactivity::Tracker activity;
     QJsonObject activityPushed;  // what the windows have
+    bool activityOnRow = false;  // tests or a build since then, which a row may have read already
     QJsonObject progressPushed;  // its checks' progress, likewise (checksProgressed)
     // An agent's status report, from its hooks.
     void agentToken(const QString& token);
@@ -466,12 +467,26 @@ private:
     // turn is over; else it asked something)}, or {state: "unknown"} when no
     // hook has said. {} once its program ended. Never the command.
     QJsonObject fixAgentNow(const DaemonSession* s) const;
-    // Something of this session changed: if it's a fix's agent, the windows
-    // hear, {kind: "queue_activity", root, unit, agent}, as noteActivity's do.
-    void fixSay(const DaemonSession* s);
+    // Something of this session changed: the windows hear what every agent is
+    // doing (agentWorkSoon) and, if it's a fix's, {kind: "queue_activity", root,
+    // unit, agent}, as noteActivity's do.
+    void agentChanged(const DaemonSession* s);
     void pushFix(const QString& root, const QString& unit);
     QSet<QString> m_fixesToPush;               // root and unit
     QHash<QString, QJsonObject> m_fixPushed;   // by those, what the windows have
+    // Its own checks, running or waiting for a slot, as {text, since}; {} for none.
+    QJsonObject ownChecksNow(const DaemonSession* s) const;
+    // What any pane's agent is doing, {text, since}: {} once its turn ended, it
+    // needs the person or it doesn't say. Never the command.
+    QJsonObject agentDoing(const DaemonSession* s) const;
+    // What the Agents panel and the tooltips say of a pane's agent (docs/cortlandd.md,
+    // `agent_work`): {doing?, for? {as, id, title?, more?}, worker?}. `worker` is
+    // a lead's worker's `doing`, once the lead's own turn is over.
+    QJsonObject agentWork(const DaemonSession* s) const;
+    // Tells the windows, within 200 ms, of the panes whose agentWork changed.
+    void agentWorkSoon();
+    bool m_agentWorkDue = false;
+    QHash<QString, QJsonObject> m_agentWorkTold;  // by pane, what the windows have
     // By item, what the queue's workers are doing.
     QHash<QString, QJsonObject> queueDoing(const QString& root) const;
     QSet<QString> m_activityToPush;
@@ -758,6 +773,8 @@ private:
         // from its files, and whether they're being read, or must be again
         // once they are (queueReadLed).
         QJsonArray led;
+        // Every unfinished item's title, read with them.
+        QHash<QString, QString> titles;
         bool ledReading = false;
         bool ledAgain = false;
         // Each unit's integration status, as queue_list or queue_show last
@@ -774,6 +791,7 @@ private:
         queue::Item item;  // whose branch it is
         QString mark;      // its commit's
         QString pane;      // the open one of the fix's agent
+        QString title;     // the unit's
     };
     struct Fixes {
         QHash<QString, FixWatch> branches;
@@ -1497,6 +1515,7 @@ private:
         QHash<QString, qint64> waits;          // an item's worker's own, in line since
         QHash<QString, qint64> runs;           // a worker's own (key), running since
         QHash<QString, QJsonObject> progress;  // a worker's checkout's (key), how far
+        QHash<QString, QJsonObject> doing;     // an item's worker's (queueDoing)
         static QString key(const QString& task, const QString& worker) { return task + QLatin1Char('/') + worker; }
         // After its waitsForSlot and waitsForWindow are set.
         void fill(queue::TimelineLive& live, const queue::Item& it) const;

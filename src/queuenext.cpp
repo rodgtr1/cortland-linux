@@ -543,6 +543,30 @@ QString stepName(const QJsonObject& now) {
 }
 }  // namespace
 
+QString doingText(const QJsonObject& doing, qint64 nowMs) {
+    const QString text = str(doing, "text");
+    const qint64 since = msOf(str(doing, "since"));
+    return text.isEmpty() || !since || nowMs - since < 60 * 1000 ? text : text + QStringLiteral(" · ") + stepTime(nowMs - since);
+}
+
+QString workForText(const QJsonObject& work, qint64 nowMs) {
+    const QJsonObject on = work.value(QStringLiteral("for")).toObject();
+    const QString as = str(on, "as"), id = str(on, "id"), title = str(on, "title");
+    QString out;
+    if (as == QLatin1String("fixing")) out = QStringLiteral("Fixing ");
+    else if (as == QLatin1String("working")) out = QStringLiteral("Working on ");
+    else if (as == QLatin1String("reviewing")) out = QStringLiteral("Reviewing ");
+    else if (as == QLatin1String("leads")) out = QStringLiteral("Leads ");
+    if (out.isEmpty() || id.isEmpty()) return {};
+    out += id;
+    if (const int more = on.value(QStringLiteral("more")).toInt(); more > 0) out += QStringLiteral(" and %1 more").arg(more);
+    if (QString doing = doingText(work.value(QStringLiteral("worker")).toObject(), nowMs); !doing.isEmpty()) {
+        doing[0] = doing[0].toLower();
+        return out + QStringLiteral(" · its worker is ") + doing;
+    }
+    return title.isEmpty() || title == id ? out : out + QStringLiteral(" · ") + title;
+}
+
 QString stepLine(const QJsonObject& now, qint64 nowMs) {
     if (now.isEmpty()) return {};
     QString out = stepName(now);

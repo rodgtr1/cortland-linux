@@ -8814,6 +8814,12 @@ private slots:
         t.live.ownRunMs = 0;
         QCOMPARE(says(t, 20), QString("Working · 20m"));
         QCOMPARE(step(t, 20)["doing"].toObject()["text"].toString(), QString("Running tests"));
+        // Tests it runs directly are said the same way.
+        t.live.doingOnRow = true;
+        QCOMPARE(says(t, 20), QString("Running tests · 9m (20m in all)"));
+        QCOMPARE(t.tell(20)["headline"].toString(), QString("Running tests · 20m so far"));
+        QCOMPARE(t.lines(20), (QStringList{"now Worker is working on it", "next Checks", "next Review"}));
+        QCOMPARE(step(t, 20)["since"].toString(), Told::iso(0));
 
         // The queue's own.
         t.live = {};
@@ -8946,6 +8952,38 @@ private slots:
             QVERIFY(!sent.isEmpty());
             QVERIFY2(!QJsonDocument(sent).toJson().contains("hunter2"), QJsonDocument(sent).toJson().constData());
         }
+    }
+
+    // The words the Agents panel and the tooltips have (cortlandd's agent_work).
+    void activity_saysWhatAnAgentIsFor() {
+        const QDateTime at = QDateTime::fromString("2026-12-29T10:00:00.000Z", Qt::ISODateWithMs);
+        const qint64 now = at.addSecs(6 * 60 + 5).toMSecsSinceEpoch();
+        const auto doing = [&](const char* text) { return QJsonObject{{"text", text}, {"since", at.toString(Qt::ISODateWithMs)}}; };
+        QCOMPARE(doingText(doing("Running tests"), now), QString("Running tests · 6m"));
+        QCOMPARE(doingText(doing("Running tests"), at.addSecs(59).toMSecsSinceEpoch()), QString("Running tests"));
+        QCOMPARE(doingText({}, now), QString());
+        const auto line = [&](const char* as, QJsonObject more = {}, const QJsonObject& worker = {}) {
+            more["as"] = as;
+            more["id"] = "qczcd";
+            QJsonObject work{{"doing", doing("Building")}, {"for", more}};
+            if (!worker.isEmpty()) work["worker"] = worker;
+            return workForText(work, now);
+        };
+        const QJsonObject titled{{"title", "Stop the timeout"}};
+        QCOMPARE(line("fixing", titled), QString("Fixing qczcd · Stop the timeout"));
+        QCOMPARE(line("working", titled), QString("Working on qczcd · Stop the timeout"));
+        QCOMPARE(line("reviewing", titled), QString("Reviewing qczcd · Stop the timeout"));
+        QCOMPARE(line("reviewing"), QString("Reviewing qczcd"));
+        QCOMPARE(line("leads", titled), QString("Leads qczcd · Stop the timeout"));
+        QCOMPARE(line("leads", titled, doing("Running tests")), QString("Leads qczcd · its worker is running tests · 6m"));
+        QCOMPARE(line("leads", {{"title", "Stop the timeout"}, {"more", 2}}), QString("Leads qczcd and 2 more · Stop the timeout"));
+        QCOMPARE(line("else", titled), QString());
+        QCOMPARE(workForText({{"doing", doing("Building")}}, now), QString());
+
+        using agentactivity::Kind;
+        for (const Kind k : {Kind::Tests, Kind::Build, Kind::Read, Kind::Edit, Kind::Command, Kind::Tool, Kind::Thinking})
+            QCOMPARE(agentactivity::forRows({{"text", agentactivity::phrase(k)}}), k == Kind::Tests || k == Kind::Build);
+        QVERIFY(!agentactivity::forRows({}));
     }
 
     // The line follows the tools, and goes when that can't be told.

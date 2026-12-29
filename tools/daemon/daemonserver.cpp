@@ -1900,6 +1900,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     s->closeProxy();
     dropChecks(s, true);
     onWorkerSessionExited(s, exitCode);
+    agentWorkSoon();
     resolveOutputWaitersOnClose(sessionId);
     if (s->meta.value(QStringLiteral("headless")).toBool()) {
         // No pane hears the exit: the windows' Agents inbox does.
@@ -1942,7 +1943,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
         s->pty = nullptr;
     }
     queueDrafterGone(s->paneId());
-    fixSay(s);
+    agentChanged(s);
     pruneExitedSessions();
     scheduleExitedPrune();
     updateIdleTimer();

@@ -1665,6 +1665,10 @@ else is `build` or `command`.
 finished, and a new hook has to be trusted by the person in `/hooks` first, so
 the helper sends no activity for it. Pi sends none either.
 
+cortlandd tells the windows of every pane's, with what the agent is for
+(`agent_work`, docs/cortlandd.md), and of a queue worker's as `queue_activity`
+too (§13).
+
 cortlandd keeps it per pane, in memory. The line goes when the tool ends, the
 turn ends, the agent needs the person, or its program exits. When an end was
 missed, the next tool takes its place and the older one isn't shown again.
@@ -3204,7 +3208,8 @@ When what an item's worker is doing changes (§7.6), attached windows get
 line goes. While its own `cortland-ctl verify` runs, `doing` is that run
 ("Running the checks", since it began), for any agent; a `queue` event goes out
 too when it begins, when it ends, and as each check of it, or of the queue's own
-run, ends. It isn't sent to `events` subscribers.
+run, ends; likewise when tests or a build the worker runs directly begin and end, as
+its `step` says those. `queue_activity` isn't sent to `events` subscribers.
 What a fix's agent is doing goes out the same way and at the same rate, as
 `{kind: "queue_activity", root, unit (the stack or loose item), agent}`: `agent`
 is an integration view's `fix_agent`, or `{}` once its pane closed. No `queue`

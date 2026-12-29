@@ -7,14 +7,15 @@ import QtQuick.Controls.Material
 // accent bar along its bottom; every tab shows its close button. A dot shows
 // the tab's agent state (yellow blinking while working, green when it needs
 // you, blue when done), ✗ a failed last command, ● unsaved edits, and a branch
-// glyph a linked worktree. The tooltip says how the active pane's last command
-// went. Drag to reorder; right-click for Rename, Continue in Fresh Session,
-// and Close.
+// glyph a linked worktree. The tooltip says what the active pane's agent is
+// doing and for what, and how the pane's last command went. Drag to reorder;
+// right-click for Rename, Continue in Fresh Session, and Close.
 Rectangle {
     id: strip
 
     // One entry per tab: { title, state, failed, lastCommand, unsaved,
-    // worktree, shortId }.
+    // worktree, shortId, work }. work: what the active pane's agent is doing
+    // and for what (Automation::agentLines).
     property var tabsInfo: []
     property int currentIndex: 0
 
@@ -152,9 +153,10 @@ Rectangle {
                 }
 
                 readonly property string lastCommand: info.lastCommand || ""
-                ToolTip.visible: tabHover.hovered && (title.truncated || lastCommand.length > 0)
+                readonly property string work: info.work || ""
+                ToolTip.visible: tabHover.hovered && (title.truncated || lastCommand.length > 0 || work.length > 0)
                 ToolTip.delay: 800
-                ToolTip.text: lastCommand.length > 0 ? title.text + "\n" + lastCommand : title.text
+                ToolTip.text: [title.text, work, lastCommand].filter(t => t.length > 0).join("\n")
                 HoverHandler { id: tabHover }
 
                 // Drag a tab along the strip to reorder; it swaps places as

@@ -365,7 +365,7 @@ void DaemonServer::connectSessionAgent(DaemonSession* session) {
         onSessionAgentStateChanged(sid);
         // What it was doing goes with its turn, or once it needs the person.
         DaemonSession* s = m_sessions.value(sid, nullptr);
-        fixSay(s);
+        agentChanged(s);
         if (!s || !s->agent || s->agent->state() == AgentStateDetector::Working) return;
         if (s->agent->state() == AgentStateDetector::Ready) {
             s->activity.asked();
@@ -1217,6 +1217,10 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
     snap[QStringLiteral("keptProofs")] = keptproof::toJson(m_keptProofs);
     // Which panes lead what in the queues (queuePushLed).
     snap[QStringLiteral("queueLeads")] = m_queueLedTold;
+    // What each agent is doing, and for what (agentWorkSoon).
+    QJsonObject work;
+    for (auto it = m_agentWorkTold.cbegin(); it != m_agentWorkTold.cend(); ++it) work[it.key()] = it.value();
+    snap[QStringLiteral("agentWork")] = work;
     return snap;
 }
 

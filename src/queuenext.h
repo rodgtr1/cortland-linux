@@ -75,6 +75,16 @@ QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
 // `commits`: it has some to accept, so a turn that ended isn't a wait.
 QJsonObject fixAgentLine(const QJsonObject& agent, bool commits);
 
+// What an agent is doing, wherever it's said: "Running tests · 6m", from
+// {text, since} (agentactivity.h); the time from a minute on. {} gives "".
+QString doingText(const QJsonObject& doing, qint64 nowMs);
+// What an agent's pane is for, from cortlandd's `agent_work` for it
+// (docs/cortlandd.md): "Fixing sswvc · <title>", "Working on …",
+// "Reviewing …" or "Leads …", or for a lead whose turn is over while its worker
+// is at it "Leads qczcd · its worker is running tests · 6m". "" when it's for
+// nothing Cortland knows.
+QString workForText(const QJsonObject& work, qint64 nowMs);
+
 // The view as text for a terminal: a heading line ("<title> (stack s…):
 // <headline>"), then PR, accepted, published, what remains, why, next and
 // evidence, one per line, indented. Ends with a newline.

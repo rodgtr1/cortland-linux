@@ -772,6 +772,12 @@ void Builder::running(qsizetype i) {
             now[QStringLiteral("doing")] = QJsonObject{{QStringLiteral("text"), m_nowText}, {QStringLiteral("since"), isoOf(m_since)}};
         } else if (!m_live.doing.isEmpty()) {
             now[QStringLiteral("doing")] = m_live.doing;
+            if (const qint64 since = msOf(str(m_live.doing, "since")); m_live.doingOnRow && since) {
+                // As with its own checks.
+                m_nowText = str(m_live.doing, "text");
+                m_since = since;
+                m_less = 0;
+            }
         }
         return;
     }
