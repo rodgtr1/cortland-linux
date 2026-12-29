@@ -163,7 +163,8 @@ needs from you, and its PR as last known.
   one alone, and the answer comes from what was read: no git, no `gh`. What
   git and GitHub say of accepted work and PRs is looked at apart, in the
   background and without the network, when work is accepted, a branch moves in a queue
-  that's in use, or a PR lookup finds something new; it's kept in the list. So
+  that's in use, a fix's agent commits, a PR lookup finds something new, or
+  `cortlandd` has just started; it's kept in the list. So
   work merged by hand in a repository nobody has open counts until its queue
   is next used.
 - **A folder that's gone** (deleted or moved) is forgotten. One that can't be
@@ -197,12 +198,18 @@ beside "Queue".
 
 - **An entry** is a title and one status line, with Answer… (a blocked one) or
   Review (anything else) only when it needs you: a review, a changed base,
-  accepted work that's ready for its PR, a proposed plan. A stack is one entry,
+  accepted work, a proposed plan. A stack is one entry,
   at the phase that needs you, else the one at work, with "2 of 5" after its
   title. `queue::overviewList` makes them from `queue_overview`.
 - **What isn't moving yet** (drafts, ready and waiting) is one line for each
   repository, "3 waiting · 1 draft", without the later phases of a stack that
   has an entry.
+- **Accepted work with no open PR** says and offers what its card does, from
+  the same `queue::nextStep`: "Conflict with main · 1 file" with Fix with an
+  agent, or Go to agent while that fix's agent is open; "1 new commit from your
+  fix" with Open PR. With nothing in its way, or while a conflict isn't known
+  yet, it says "Accepted, ready for a PR". Where its card has no button, Review
+  opens its drawer. `cortland-ctl queue list --all` says the same status.
 - **An open PR** the queue made is an entry too, "PR #37 · Release notes", with
   the headline and button its card has in its own repository's queue (both from
   `queue::nextStep`; "While a PR is open" lists them), and View PR. A stack

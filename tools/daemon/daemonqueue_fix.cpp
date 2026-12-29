@@ -443,11 +443,8 @@ QString DaemonServer::queueAcceptFix(const QString& root, const QString& id, int
     return {};
 }
 
-void DaemonServer::queueWatchFixes(const QString& root) {
-    QueueRunner& run = m_queues[root];
-    const QString qdir = queue::queueDir(root);
-    const QList<queue::Item> items = queue::loadItems(qdir);
-    run.fixBranches.clear();
+QHash<QString, DaemonServer::FixWatch> DaemonServer::queueFixesStarted(const QString& qdir, const QList<queue::Item>& items) {
+    QHash<QString, FixWatch> out;
     for (const queue::Item& it : items) {
         if (it.fixStarted.isEmpty() || it.state != queue::State::Done || it.branch.isEmpty()) continue;
         const QString unit = queue::unitIdOf(it, items);
@@ -460,25 +457,46 @@ void DaemonServer::queueWatchFixes(const QString& root) {
                 return r.id == unit && r.prDismissed == it.branch && r.prDismissedCommit == it.acceptedCommit;
             });
         }
-        if (!gone)
-            run.fixBranches.insert(it.branch, {unit, it, QString::fromUtf8(branchMark(root, it.branch)), queueFixPane(root, unit, it)});
+        if (!gone) out.insert(it.branch, {unit, it, {}, {}});
     }
+    return out;
+}
+
+bool DaemonServer::queueKeepFixes(const QString& root, QHash<QString, FixWatch> fixes) {
+    if (fixes.isEmpty() && !m_fixes.contains(root)) return false;
+    Fixes& kept = m_fixes[root];
+    bool moved = false, committed = false;
+    for (auto b = fixes.begin(); b != fixes.end(); ++b) {
+        b->mark = QString::fromUtf8(branchMark(root, b.key()));
+        b->pane = queueFixPane(root, b->unit, b->item);
+        const auto was = kept.branches.constFind(b.key());
+        if (was == kept.branches.cend()) continue;
+        committed = committed || was->mark != b->mark;
+        moved = moved || was->mark != b->mark || was->pane != b->pane;
+    }
+    kept.branches = fixes;
+    // Its next step is another one, in the list of every repository too.
+    if (committed) queueOverviewLook(root);
     queueFixWatchNext(root);
+    return moved;
+}
+
+void DaemonServer::queueWatchFixes(const QString& root) {
+    const QString qdir = queue::queueDir(root);
+    queueKeepFixes(root, queueFixesStarted(qdir, queue::loadItems(qdir)));
 }
 
 void DaemonServer::queueFixWatchNext(const QString& root) {
-    QueueRunner& run = m_queues[root];
-    if (run.fixWatching || run.fixBranches.isEmpty()) return;
-    run.fixWatching = true;
+    const auto f = m_fixes.find(root);
+    if (f == m_fixes.end() || f->watching || f->branches.isEmpty()) return;
+    f->watching = true;
     QTimer::singleShot(kQueueFixWatchMs, this, [this, root] {
-        QueueRunner& run = m_queues[root];
-        run.fixWatching = false;
+        const auto f = m_fixes.find(root);
+        if (f == m_fixes.end()) return;
+        f->watching = false;
         if (!m_config || !m_config->queueEnabled()) return;
-        bool moved = false;
-        for (auto b = run.fixBranches.cbegin(); b != run.fixBranches.cend(); ++b)
-            moved = moved || QString::fromUtf8(branchMark(root, b.key())) != b->mark || queueFixPane(root, b->unit, b->item) != b->pane;
-        if (!moved) return queueFixWatchNext(root);
-        queueWatchFixes(root);
+        if (!queueKeepFixes(root, f->branches)) return;
+        if (m_queues.contains(root)) queueWatchFixes(root);
         queueChanged(root);
     });
 }

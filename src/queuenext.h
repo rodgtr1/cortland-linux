@@ -94,6 +94,9 @@ QString overviewText(const QJsonObject& overview, qint64 nowMs);
 // a stack is one, at the phase that needs the person, else the one at work.
 // `id` is the item's, or the unit's of accepted work, or the plan's. `idle`:
 // "3 waiting · 1 draft", the items no entry stands for.
+// Accepted work with no open PR (action "review") has its card's headline, or
+// "Accepted, ready for a PR" with nothing in its way, and `next`, nextStep's,
+// when that has a button; `tip?`, as below.
 // An open PR's (action "pr") is "PR #37 · Release notes" with nextStep's
 // headline, and `next`, that step; `url`, the PR's; `tip?`, more about it. When
 // it can't be asked about now, the headline is the last known one, `checked`

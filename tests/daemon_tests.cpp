@@ -23959,6 +23959,21 @@ private:
                 if (n["id"].toString() == unit) return n["next"].toObject();
             return {};
         }
+        // A pane with the agent `unit`'s fix was started with, open until the
+        // file stop-<unit> is there; its id.
+        QString openFix(const QString& root, const QString& unit, const QString& dir) {
+            DaemonPty::setSocketPathOverride(m.rig.sock);
+            const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            queue::FixBrief b;
+            b.unit = unit;
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setSpawnMetadata(QJsonObject{{"paneId", pane}, {"cwd", dir}, {"argv", QJsonArray{"sh", queue::fixBrief(b)}}});
+            if (!pty->start("sh", {"-c", "while [ ! -e \"$1\" ]; do sleep 0.1; done", "sh", m.rig.dir.filePath("stop-" + unit)}, dir,
+                            {"CORTLAND_PANE_ID=" + pane}, 80, 24, 0, 0))
+                return {};
+            r.panes.push_back(std::move(pty));
+            return pane;
+        }
         // A new cortlandd, which reads the kept list: the others are on it
         // and nothing else of them was asked for.
         bool restart(double pace) {
@@ -24012,6 +24027,126 @@ private slots:
             for (const char* k : {"action", "label", "enabled", "expect_commit", "also", "update", "note", "pane"})
                 QCOMPARE(entry["next"][QLatin1String(k)], card[QLatin1String(k)]);
         }
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // Accepted work with no PR that conflicts with main: All says and offers
+    // what its card does, also as the fix's agent opens, commits and closes,
+    // which it hears of by itself. Answering runs no git.
+    void queueOverviewSaysAcceptedWorkAsItsCard() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        MergeRig& m = p.m;
+        auto same = [&] {
+            const QJsonObject card = prNext(m, "ssixt"), next = p.entry(m.root, "ssixt")["next"].toObject();
+            for (const char* k : {"action", "label", "enabled", "expect_commit", "pane"})
+                if (next[QLatin1String(k)] != card[QLatin1String(k)]) return false;
+            return !card.isEmpty();
+        };
+        QVERIFY(!prNext(m, "ssixt").isEmpty());  // the queue is in use
+        QTRY_COMPARE_WITH_TIMEOUT(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Open PR"), 15000);
+        QCOMPARE(p.status(m.root, "ssixt"), QString("Accepted, ready for a PR"));
+        QVERIFY(same());
+
+        p.r.elsewhere("main", "daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unready()));
+        m.rig.git({"fetch", "-q", "origin"});
+        QVERIFY(same());  // origin was asked just now: neither knows yet
+        // The card's Refresh finds it, and All hears of it.
+        QCOMPARE(queue::nextStep(p.r.view("ssixt", true))["headline"].toString(), QString("Conflict with main · 1 file"));
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(m.root, "ssixt"), QString("Conflict with main · 1 file"), 5000);
+        QCOMPARE(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Fix with an agent"));
+        QVERIFY(same());
+        QCOMPARE(p.overview()["needs_you"].toInt(), 1);
+
+        const QJsonObject first = p.r.startFix()["result"].toObject();
+        const QString dir = first["worktree"].toString();
+        QVERIFY(!dir.isEmpty());
+        EventsFollower events;
+        QVERIFY(events.follow(m.rig.ctrl, {{"action", "events"}, {"type", "queue"}, {"backlog", false}}));
+        qsizetype heard = -1;
+        auto quiet = [&] {
+            for (int i = 0; i < 6 && heard != events.lines().size(); ++i) {
+                heard = events.lines().size();
+                QTest::qWait(2500);  // longer than the watch's pace
+            }
+            return heard == events.lines().size();
+        };
+        QVERIFY(quiet());
+        const QString pane = p.openFix(m.root, "ssixt", dir);
+        QVERIFY(!pane.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(events.lines().size() > heard, 8000);
+        QJsonObject e = p.entry(m.root, "ssixt");
+        QCOMPARE(e["status"].toString(), QString("Conflict with main · 1 file"));
+        QCOMPARE(e["next"].toObject()["label"].toString(), QString("Go to agent"));
+        QCOMPARE(e["next"].toObject()["pane"].toString(), pane);
+        QVERIFY(same());
+        QCOMPARE(p.overview()["needs_you"].toInt(), 1);
+
+        QVERIFY(quiet());
+        const QStringList gits{"rev-parse", "for-each-ref", "merge-base", "merge-tree", "rev-list", "diff", "symbolic-ref", "ls-remote",
+                               "config", "log", "status", "show-ref", "fetch", "cat-file"};
+        QList<int> ran;
+        for (const QString& g : gits) ran << cortlandd::DaemonServer::queueGitRunsForTest(g);
+        for (int i = 0; i < 3; ++i) QCOMPARE(p.status(m.root, "ssixt"), QString("Conflict with main · 1 file"));
+        for (int i = 0; i < gits.size(); ++i) QCOMPARE(cortlandd::DaemonServer::queueGitRunsForTest(gits[i]), ran[i]);
+
+        const QString tip = p.r.commitIn(dir, "code.txt", "fixed\n");
+        QTRY_VERIFY_WITH_TIMEOUT(events.lines().size() > heard, 8000);
+        e = p.entry(m.root, "ssixt");
+        QCOMPARE(e["status"].toString(), QString("1 new commit from your fix"));
+        QCOMPARE(e["next"].toObject()["label"].toString(), QString("Open PR"));
+        QCOMPARE(e["next"].toObject()["expect_commit"].toString(), tip);
+        QVERIFY(same());
+
+        // Taken back, and its pane closed: a fix can be started again.
+        p.r.gitIn(dir, {"reset", "-q", "--hard", m.a});
+        QTRY_COMPARE_WITH_TIMEOUT(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Go to agent"), 8000);
+        QVERIFY(quiet());
+        m.rig.write("stop-ssixt", "");
+        QTRY_VERIFY_WITH_TIMEOUT(events.lines().size() > heard, 8000);
+        QCOMPARE(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Fix with an agent"));
+        QVERIFY(same());
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // The same in repositories nobody has opened since cortlandd started,
+    // where the fix's agent went on: with an open PR and without one.
+    void queueOverviewHasAFixsAgentWhereOnlyListed() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        const QString three = p.add("three", 9), four = p.add("four", 4);
+        const auto set = [](const QString& root, const QString& id, const std::function<void(queue::Item&)>& change) {
+            queue::Item it = queue::loadItem(queue::queueDir(root), id).value_or(queue::Item{});
+            change(it);
+            return queue::saveItem(queue::queueDir(root), it);
+        };
+        QVERIFY(set(three, "qpr9a", [](queue::Item& it) {
+            it.prUrl.clear();
+            it.prBranch.clear();
+            it.publishedCommit.clear();
+        }));
+        p.say(four, 4, {FakeGitHub::check("build", "SUCCESS")});
+        for (const auto& [root, unit] : {std::pair{three, "qpr9a"}, std::pair{four, "qpr4a"}}) {
+            QVERIFY(set(root, unit, [](queue::Item& it) { it.fixStarted = "2026-12-28T10:00:00Z"; }));
+            p.commit(QFileInfo(root).fileName(), root, "theirs\n", "Other work");
+            ManyPrs::git(root, {"push", "-q", "origin", "main"});
+        }
+        QVERIFY(p.restart(0.005));
+        for (const auto& [root, unit] : {std::pair{three, "qpr9a"}, std::pair{four, "qpr4a"}}) {
+            QTRY_COMPARE_WITH_TIMEOUT(p.status(root, unit), QString("Conflict with main · 1 file"), 15000);
+            QCOMPARE(p.entry(root, unit)["next"]["label"].toString(), QString("Fix with an agent"));
+            const QString pane = p.openFix(root, unit, root);
+            QVERIFY(!pane.isEmpty());
+            QTRY_COMPARE_WITH_TIMEOUT(p.entry(root, unit)["next"]["pane"].toString(), pane, 8000);
+            QCOMPARE(p.entry(root, unit)["next"]["label"].toString(), QString("Go to agent"));
+            QCOMPARE(p.status(root, unit), QString("Conflict with main · 1 file"));
+        }
+        // Its commit is noticed there too, and only then is it looked at again.
+        ManyPrs::git(three, {"checkout", "-q", p.branch(9)});
+        p.commit("three", three, "fixed\n", "Fix it");
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(three, "qpr9a"), QString("1 new commit from your fix"), 8000);
+        p.m.rig.write("stop-qpr4a", "");
+        QTRY_COMPARE_WITH_TIMEOUT(p.entry(four, "qpr4a")["next"]["label"].toString(), QString("Fix with an agent"), 8000);
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 

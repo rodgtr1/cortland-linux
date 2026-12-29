@@ -121,9 +121,10 @@ Rectangle {
                             readonly property color tone: all.toneOf(e.role)
                             readonly property string key: repo.root + ":" + e.id
                             readonly property real textX: all.px(24)
-                            // An open PR's: its next step, and what its own
-                            // repository's queue is doing about it, as its card says.
-                            readonly property var next: e.action === "pr" ? e.next : null
+                            // Accepted work's, on a PR or not: its next step, and
+                            // what its own repository's queue is doing about it, as
+                            // its card says.
+                            readonly property var next: e.next || null
                             readonly property var v: next ? all.host.openedView(repo.root) : null
                             readonly property string problem: !next ? "" : v ? v.prProblem(e.id, next)
                                 : [next.problem, (next.also || {}).problem, (next.update || {}).problem].filter(x => x).join("\n")
@@ -211,7 +212,7 @@ Rectangle {
                                         width: parent.width
                                         text: entry.e.status
                                         textFormat: Text.PlainText
-                                        // Whole, for a PR: "All checks passed" alone
+                                        // Whole, for accepted work: "All checks passed" alone
                                         // isn't "GitHub blocks the merge".
                                         wrapMode: entry.next ? Text.Wrap : Text.NoWrap
                                         maximumLineCount: entry.next ? 2 : 1

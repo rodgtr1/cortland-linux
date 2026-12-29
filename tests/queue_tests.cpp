@@ -9120,6 +9120,107 @@ private slots:
         QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});
     }
 
+    // Accepted work with no open PR in the list of every repository: what its
+    // card says and offers, and what it always said while that isn't known.
+    void overviewSaysAcceptedWorkAsItsCard() {
+        QTemporaryDir dir;
+        Item it = make("qrest", State::Done, {}, "queue/one");
+        it.title = "Release notes";
+        it.acceptedCommit = QString(40, 'a');
+        QVERIFY(createItem(dir.path(), it));
+        OverviewIn in;
+        in.items = loadItems(dir.path());
+        const OverviewUnit u = overviewUnits(dir.path(), in.items).first();
+        auto view = [&](const QJsonObject& candidate) {
+            QJsonObject v{{"unit", "qrest"}, {"kind", "loose"}, {"status", "not_published"}, {"next_action", "open_pr"}, {"reason", "It isn't on a PR yet"},
+                          {"accepted", QJsonObject{{"branch", "queue/one"}, {"commit", it.acceptedCommit}}}, {"base", QJsonObject{{"onto", "main"}}},
+                          {"evidence", QJsonObject{{"age_secs", 3}}}};
+            if (!candidate.isEmpty()) v["candidate"] = candidate;
+            return v;
+        };
+        QJsonObject repo;
+        QString pane, text;
+        auto entry = [&](const QJsonObject& v, bool gh = true) {
+            in.facts = {{"qrest", overviewFact(u, v, false, false)}};
+            repo = overviewRepo(dir.path(), in).json;
+            if (!pane.isEmpty()) {  // as cortlandd's answer has it
+                QJsonObject r = repo["ready"].toArray()[0].toObject(), i = r["integration"].toObject();
+                i["fix_pane"] = pane;
+                r["integration"] = i;
+                repo["ready"] = QJsonArray{r};
+            }
+            const QJsonObject all{{"repos", QJsonArray{repo}}, {"gh", gh}};
+            text = overviewText(all, 0);
+            return overviewList(all, 0)[0].toObject()["entries"].toArray()[0].toObject();
+        };
+        const QJsonObject clash{{"state", "conflict"}, {"headline", "Conflict with main · 1 file"}, {"action", "start_fix"}, {"label", "Fix with an agent"}};
+
+        QJsonObject e = entry(view(clash), false);  // needs no gh
+        QCOMPARE(e["status"].toString(), QString("Conflict with main · 1 file"));
+        QCOMPARE(e["role"].toString(), QString("blocked"));
+        QCOMPARE(e["next"].toObject()["label"].toString(), QString("Fix with an agent"));
+        QVERIFY(e["next"].toObject()["enabled"].toBool() && !e["next"].toObject().contains("merge"));
+        QVERIFY2(text.contains("Needs you: Conflict with main · 1 file\n"), qPrintable(text));
+        QCOMPARE(repo["needs_you"].toInt(), 1);
+        QVERIFY(!repo["ready"].toArray()[0].toObject()["integration"].toObject().contains("evidence"));
+
+        pane = "p1";
+        e = entry(view(clash));
+        QCOMPARE(e["status"].toString(), QString("Conflict with main · 1 file"));
+        QCOMPARE(e["next"].toObject()["label"].toString(), QString("Go to agent"));
+        QCOMPARE(e["next"].toObject()["pane"].toString(), pane);
+        QCOMPARE(repo["needs_you"].toInt(), 1);
+        pane.clear();
+
+        // Nothing in the way, and nobody can tell: the same words.
+        const QJsonObject unknown{{"state", "unknown"}, {"headline", "Can't tell whether it merges into main"}, {"action", "refresh"}, {"label", "Refresh"}};
+        for (const QJsonObject& c : {QJsonObject{{"state", "unchecked"}, {"headline", "Merges cleanly"}}, unknown, QJsonObject()}) {
+            e = entry(view(c));
+            QCOMPARE(e["status"].toString(), QString("Accepted, ready for a PR"));
+            QCOMPARE(e["role"].toString(), QString("needs"));
+            QCOMPARE(e["next"].toObject()["label"].toString(), QString("Open PR"));
+            QCOMPARE(e["next"].toObject()["expect_commit"].toString(), it.acceptedCommit);
+            QVERIFY2(text.contains("Needs you: Accepted, ready for a PR\n"), qPrintable(text));
+        }
+        // The fix's commits, and a card with no button.
+        QJsonObject v = view({});
+        v["status"] = "fix_commits";
+        v["fix"] = QJsonObject{{"tip", QString(40, 'b')}, {"text", "1 new commit from your fix"}};
+        e = entry(v);
+        QCOMPARE(e["status"].toString(), QString("1 new commit from your fix"));
+        QCOMPARE(e["next"].toObject()["expect_commit"].toString(), QString(40, 'b'));
+        v = view({});
+        v["status"] = "unknown";
+        v["next_action"] = "retry";
+        e = entry(v);
+        QCOMPARE(e["status"].toString(), QString("No record of what was accepted"));
+        QVERIFY(!e.contains("next"));
+        QCOMPARE(e["action"].toString(), QString("review"));
+
+        // An answer without the view, as from an older cortlandd.
+        entry(view(clash));
+        QJsonObject old = repo["ready"].toArray()[0].toObject();
+        old.remove("integration");
+        repo["ready"] = QJsonArray{old};
+        const QJsonObject all{{"repos", QJsonArray{repo}}};
+        e = overviewList(all, 0)[0].toObject()["entries"].toArray()[0].toObject();
+        QCOMPARE(e, (QJsonObject{{"id", "qrest"}, {"title", "Release notes"}, {"status", "Accepted, ready for a PR"}, {"role", "needs"}, {"action", "review"}}));
+        QVERIFY(overviewText(all, 0).contains("Needs you: " + old["text"].toString() + "\n"));
+
+        // Its PR closed: as its card. A view from before that isn't used.
+        in.items[0].prUrl = "https://github.com/a/b/pull/7";
+        const OverviewUnit on = overviewUnits(dir.path(), in.items).first();
+        auto ready = [&](const QString& status, const QString& state) {
+            in.facts = {{"qrest", overviewFact(on, {{"unit", "qrest"}, {"status", status}, {"next_action", "resolve"},
+                                                    {"pr", QJsonObject{{"url", on.prUrl}, {"number", 7}, {"state", state}}}}, false, false)}};
+            return overviewRepo(dir.path(), in).json;
+        };
+        QCOMPARE(overviewList({{"repos", QJsonArray{ready("closed", "CLOSED")}}}, 0)[0].toObject()["entries"].toArray()[0].toObject()["status"].toString(),
+                 QString("PR #7 was closed without merging"));
+        in.pr = [](const QString& url) { return QJsonObject{{"url", url}, {"number", 7}, {"state", "CLOSED"}}; };
+        QVERIFY(!ready("published", "OPEN")["ready"].toArray()[0].toObject().contains("integration"));
+    }
+
     // An open PR in the list of every repository: what its view says, kept
     // with its age while nobody can say more, and one entry for its stack.
     void overviewHasAnEntryPerOpenPr() {

@@ -752,20 +752,23 @@ private:
         // Each unit's integration status, as queue_list or queue_show last
         // read it (queueViewsRead).
         QHash<QString, QString> viewStatus;
-        // Fixes being started, by unit; and the branches with one started,
-        // each as last looked at (queueWatchFixes).
-        QSet<QString> fixStarting;
+        QSet<QString> fixStarting;  // units whose fix is being started
         QSet<QString> rerunning;  // units whose CI is being re-run (queueRerunCi)
         QSet<QString> branchUpdating;  // units whose PR's branch GitHub is asked to update (queueUpdateBranch)
-        struct FixWatch {
-            QString unit;
-            queue::Item item;  // whose branch it is
-            QString mark;      // its commit's
-            QString pane;      // the open one of the fix's agent
-        };
-        QHash<QString, FixWatch> fixBranches;
-        bool fixWatching = false;
     };
+    // The branches with a fix started, each as last looked at. Apart from
+    // m_queues: a repository that's only on the overview's list has them too.
+    struct FixWatch {
+        QString unit;
+        queue::Item item;  // whose branch it is
+        QString mark;      // its commit's
+        QString pane;      // the open one of the fix's agent
+    };
+    struct Fixes {
+        QHash<QString, FixWatch> branches;
+        bool watching = false;
+    };
+    QHash<QString, Fixes> m_fixes;  // root → its
     // The unit's integration view (queue_list, queue_show) with `publishing`
     // or `publish_error` from that, and `fix_pane`, its fix's agent's.
     QJsonObject withPublish(const QString& root, QJsonObject integration) const;
@@ -874,6 +877,9 @@ private:
     // agent's pane opening or closing, until their card is gone; and the next
     // look at them.
     void queueWatchFixes(const QString& root);
+    static QHash<QString, FixWatch> queueFixesStarted(const QString& qdir, const QList<queue::Item>& items);  // from its files alone
+    // Watches these, as they are now; whether one that was watched has moved.
+    bool queueKeepFixes(const QString& root, QHash<QString, FixWatch> fixes);
     void queueFixWatchNext(const QString& root);
     static constexpr int kQueueFixWatchMs = 2000;
     QTimer* m_prClock = nullptr;
@@ -1158,6 +1164,7 @@ private:
         bool tell = false;    // the windows haven't heard of this change
         bool looking = false;
         bool lookAgain = false;
+        bool looked = false;  // by this cortlandd
         bool unreadable = false;
         QJsonObject entry;    // queue::OverviewRepo's json; empty: nothing open
         QJsonObject facts;    // what git and GitHub last said (queue::overviewFact)
