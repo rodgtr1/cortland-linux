@@ -1942,6 +1942,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
         s->pty = nullptr;
     }
     queueDrafterGone(s->paneId());
+    fixSay(s);
     pruneExitedSessions();
     scheduleExitedPrune();
     updateIdleTimer();

@@ -13,7 +13,7 @@ namespace queue {
 // {status, headline, tone, reason, pr? {label ("PR #7"), url, branch?, onto?,
 //  state?}, onto?, remains: [{id, kind, title, in, why?, line}], action,
 //  label, enabled, note?, problem?, view_url?, expect_commit?, expect_base?,
-//  ci?, pane?, also?, update?}
+//  ci?, pane?, agent?, also?, update?}
 //
 // `action` is the one thing to do, never more (but for `also` and `update`):
 //   open_pr       Open PR (no PR yet): button "Open PR"
@@ -56,6 +56,8 @@ namespace queue {
 // `expect_commit` and `expect_base` are what an update must still find
 // (queue_stack_pr's expect_commit and expect_base): the accepted commit
 // (with a fix's commits, the tip shown, which it accepts) and the base the card showed, so it never publishes or aims elsewhere.
+// `agent`: while the fix's agent is open, and there's something to fix or
+// commits of it to accept, its line (fixAgentLine), {} when it has none.
 // `tone`: done, needs, blocked or sub, for the panel's colours.
 // `merge`: the view's `candidate` as it is (queuecandidate.h), when it has one:
 // whether the accepted commit merges into its target as both are now. Its
@@ -66,6 +68,12 @@ namespace queue {
 // accepted commit, or that with only its base merged in (the view's
 // `updated_head`). The headline says what they came to.
 QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
+
+// What a fix's agent is doing, in words, from the view's `fix_agent` (or a
+// queue_activity event's `agent`): {state (working | waiting | unknown), text,
+// tone (run | needs | sub), since?}, or {} when there's nothing to say.
+// `commits`: it has some to accept, so a turn that ended isn't a wait.
+QJsonObject fixAgentLine(const QJsonObject& agent, bool commits);
 
 // The view as text for a terminal: a heading line ("<title> (stack s…):
 // <headline>"), then PR, accepted, published, what remains, why, next and

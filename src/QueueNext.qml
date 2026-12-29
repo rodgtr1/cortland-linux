@@ -40,6 +40,9 @@ Column {
     // A card whose headline is the merge's conflict: said once, with the files
     // in its tooltip.
     readonly property bool saysConflict: card && (n.merge || {}).state === "conflict" && n.headline === n.merge.headline
+    // What its fix's agent is doing, under what it's fixing.
+    readonly property var agent: qv.agentLine((qv.model.fixes || {})[unit], next)
+    readonly property bool atWork: qv.agentAtWork(agent, next)
     // What a preview found, before Push to PR: always whole.
     readonly property bool previewed: !!n.label && !!qv.confirmPush && qv.confirmPush.stack === unit
     spacing: qv.px(4)
@@ -82,7 +85,7 @@ Column {
             objectName: "queueNextHeadline:" + box.unit
             width: parent.width - (ciDot.visible ? ciDot.width + headlineRow.spacing : 0)
             text: box.n.headline || ""
-            color: box.qv.toneOf(box.n.tone)
+            color: box.atWork ? box.qv.cText : box.qv.toneOf(box.n.tone)
             wrapMode: Text.WordWrap
             font.pixelSize: box.qv.px(12)
             font.weight: Font.Medium
@@ -93,6 +96,12 @@ Column {
                 : !(box.brief || box.plain) ? ""
                 : [box.n.reason || ""].concat((box.n.remains || []).map(r => "• " + r.line)).filter(x => x).join("\n")
         }
+    }
+    QueueAgentLine {
+        objectName: "queueNextAgent:" + box.unit
+        width: parent.width
+        qv: box.qv
+        line: box.agent
     }
     Text {
         objectName: "queueNextWhy:" + box.unit

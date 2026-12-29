@@ -54,6 +54,28 @@ Stopped stoppedText(const QList<QJsonObject>& stopped) {
 
 }  // namespace
 
+QJsonObject fixAgentLine(const QJsonObject& agent, bool commits) {
+    if (agent.isEmpty()) return {};
+    const QString state = str(agent, "state");
+    QJsonObject out{{QStringLiteral("state"), state}};
+    if (state == QLatin1String("working")) {
+        const QString doing = str(agent, "text");
+        QString text = commits ? QStringLiteral("The fix's agent is still working") : QStringLiteral("An agent is fixing it");
+        if (!doing.isEmpty() && !(commits && doing == QLatin1String("Working"))) text += QStringLiteral(" · ") + doing;
+        out[QStringLiteral("text")] = text;
+        out[QStringLiteral("tone")] = QStringLiteral("run");
+    } else if (state == QLatin1String("waiting")) {
+        if (commits && agent.value(QStringLiteral("ended")).toBool()) return {};
+        out[QStringLiteral("text")] = QStringLiteral("The fix's agent is waiting for you");
+        out[QStringLiteral("tone")] = QStringLiteral("needs");
+    } else {
+        return {{QStringLiteral("state"), QStringLiteral("unknown")}, {QStringLiteral("text"), QStringLiteral("An agent is open on this fix")},
+                {QStringLiteral("tone"), QStringLiteral("sub")}};
+    }
+    if (const QString since = str(agent, "since"); !since.isEmpty()) out[QStringLiteral("since")] = since;
+    return out;
+}
+
 QJsonObject nextStep(const QJsonObject& v, bool gh) {
     const QString status = str(v, "status");
     const QString next = str(v, "next_action");
@@ -271,6 +293,13 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
             merge[QStringLiteral("action")] = go;
             merge[QStringLiteral("label")] = goLabel;
             merge[QStringLiteral("pane")] = pane;
+        }
+        // Not once there's nothing for it to fix.
+        const bool fixing = action == go || str(merge, "action") == go;
+        if (fixing || status == QLatin1String("fix_commits")) {
+            QJsonObject agent = v.value(QStringLiteral("fix_agent")).toObject();
+            if (agent.isEmpty()) agent[QStringLiteral("state")] = QStringLiteral("unknown");  // an older cortlandd
+            out[QStringLiteral("agent")] = fixAgentLine(agent, !fixing);
         }
     }
     // A conflict needs no gh to be fixed; a failed check does.

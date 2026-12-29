@@ -94,6 +94,7 @@ QJsonObject timeline(const Item& it, const TimelineRecords& records, const Timel
 
 // The step going on while checks run, whoever started them.
 QString checksRunText();
+QString checksWaitText();  // "Waiting for a checks slot"
 // The first sentence of a text, without its markup, in one line of at most
 // `max` characters.
 QString firstSentence(const QString& text, int max = 180);

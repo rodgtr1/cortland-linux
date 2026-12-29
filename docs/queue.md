@@ -206,7 +206,8 @@ beside "Queue".
   has an entry.
 - **Accepted work with no open PR** says and offers what its card does, from
   the same `queue::nextStep`: "Conflict with main · 1 file" with Fix with an
-  agent, or Go to agent while that fix's agent is open; "1 new commit from your
+  agent, or Go to agent while that fix's agent is open, with what that agent is
+  doing under it ("Fix with an agent" below); "1 new commit from your
   fix" with Open PR. With nothing in its way, or while a conflict isn't known
   yet, it says "Accepted, ready for a PR". Where its card has no button, Review
   opens its drawer. `cortland-ctl queue list --all` says the same status.
@@ -757,6 +758,24 @@ somebody else pushed to the PR's branch: their commits are never built over.
 While the fix's agent is open and you haven't accepted its commits, the
 button reads **Go to agent** and goes to its tab; a request then answers with
 that pane instead of starting another.
+
+Under what it's fixing, the card, the drawer and All say what that agent is
+doing, and for how long (`queue::fixAgentLine`):
+
+    Conflict with main · 1 file
+    An agent is fixing it · Running the checks · 4m
+
+| line | when | Go to agent |
+|---|---|---|
+| `An agent is fixing it · Working` | its hooks say it's at work; with what they say of a tool in place of "Working", as a worker's line has it ("Running tests") | outlined |
+| `An agent is fixing it · Running the checks`, `… · Waiting for a checks slot` | its own `cortland-ctl verify` runs, or (with `--wait`) is in line | outlined |
+| `The fix's agent is waiting for you` | it asked something, or ended its turn with nothing committed | filled |
+| `An agent is open on this fix` | no hook has said what it's doing | filled |
+
+With commits ready the button is Open PR or Update PR, and the line stays while
+the agent isn't done: `The fix's agent is still working · Running tests`, or
+that it's waiting for you after a question. Once its turn ends there's no line.
+The commands it runs are never sent or kept.
 
 cortlandd then watches the branch (a look at its ref every 2 seconds, without
 git) and whether the agent's pane is open, until you accept the fix, the card

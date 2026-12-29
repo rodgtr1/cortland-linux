@@ -2534,6 +2534,40 @@ private slots:
         QJsonObject ready = fixView(a);
         ready["fix_pane"] = "p1";
         QCOMPARE(nextStep(ready)["label"].toString(), QString("Update PR"));
+
+        // What the agent is doing, under each of those.
+        const QString at = "2026-12-29T10:00:00.000Z";
+        const QJsonObject working{{"state", "working"}, {"text", "Working"}, {"since", at}},
+            checks{{"state", "working"}, {"text", "Running the checks"}, {"since", at}}, asked{{"state", "waiting"}, {"since", at}},
+            ended{{"state", "waiting"}, {"since", at}, {"ended", true}}, unknown{{"state", "unknown"}};
+        const QString open = "An agent is open on this fix", waits = "The fix's agent is waiting for you";
+        const auto line = [](QJsonObject v, const QJsonObject& agent) {
+            if (!agent.isEmpty()) v["fix_agent"] = agent;
+            const QJsonObject n = nextStep(v)["agent"].toObject();
+            return n["text"].toString() + "|" + n["tone"].toString() + "|" + n["since"].toString();
+        };
+        for (const bool conflict : {true, false}) {
+            const QJsonObject v = broken(conflict, "p1");
+            QCOMPARE(line(v, working), "An agent is fixing it · Working|run|" + at);
+            QCOMPARE(line(v, checks), "An agent is fixing it · Running the checks|run|" + at);
+            QCOMPARE(line(v, asked), waits + "|needs|" + at);
+            QCOMPARE(line(v, ended), waits + "|needs|" + at);
+            QCOMPARE(line(v, unknown), open + "|sub|");
+            QCOMPARE(line(v, {}), open + "|sub|");  // an older cortlandd
+            QVERIFY(!nextStep(broken(conflict, {})).contains("agent"));  // closed
+        }
+        QCOMPARE(line(ready, working), "The fix's agent is still working|run|" + at);
+        QCOMPARE(line(ready, checks), "The fix's agent is still working · Running the checks|run|" + at);
+        QCOMPARE(line(ready, asked), waits + "|needs|" + at);
+        QCOMPARE(line(ready, ended), QString("||"));
+        QCOMPARE(line(ready, unknown), open + "|sub|");
+        // Nothing left to fix: nothing to say of it.
+        QJsonObject fine = broken(false, "p1");
+        QJsonObject pr = fine["pr"].toObject();
+        pr["ci"] = QJsonObject{{"state", "pass"}, {"checks", QJsonArray{}}};
+        fine["pr"] = pr;
+        fine["fix_agent"] = working;
+        QVERIFY(!nextStep(fine).contains("agent"));
     }
 
     // ---- Checks GitHub stopped, and Re-run CI (docs/queue.md, "A check GitHub stopped") ----

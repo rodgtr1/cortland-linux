@@ -365,6 +365,7 @@ void DaemonServer::connectSessionAgent(DaemonSession* session) {
         onSessionAgentStateChanged(sid);
         // What it was doing goes with its turn, or once it needs the person.
         DaemonSession* s = m_sessions.value(sid, nullptr);
+        fixSay(s);
         if (!s || !s->agent || s->agent->state() == AgentStateDetector::Working) return;
         if (s->agent->state() == AgentStateDetector::Ready) {
             s->activity.asked();
@@ -2105,6 +2106,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         std::optional<queue::Item> workersItem;
         GateCall call;
         call.pane = paneId;
+        call.own = callerPaneId == paneId;
+        call.waits = wait && call.own;
         {
             const taskboard::Worker* w = nullptr;
             const taskboard::Task* t = taskOfWorkerConst(paneId, &w);
@@ -2115,8 +2118,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
                 if (workersItem && workersItem->workerId != w->id) workersItem.reset();
                 // The worker's own: its timeline says when they run, and with
                 // --wait it waits for them, so its time in line isn't running time.
-                if (workersItem && callerPaneId == paneId) {
-                    call.waits = wait;
+                if (workersItem && call.own) {
                     call.waiterRoot = queueRoot;
                     call.waiterItem = workersItem->id;
                     call.waiterTask = workersItem->task;
@@ -2128,7 +2130,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (wait) call.alive = [c] { return c && !c->closed() && !c->peerGone(); };
         // Stopped by its worker (or killed): nobody asks again by itself, so
         // the windows hear that it isn't at its checks any more.
-        if (wait && !call.waiterItem.isEmpty()) {
+        if (call.waits) {
             conn->watchForHangup();
             connect(conn, &IpcConnection::hungUp, this, [this, root = call.waiterRoot, item = call.waiterItem, sid = s->id] {
                 ownRunSay(root, item, sid);

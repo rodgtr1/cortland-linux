@@ -168,6 +168,7 @@ TimelineRecords timelineRecords(const QString& dir, const Item& it, const QList<
 // ---- Its words ----
 
 QString checksRunText() { return QStringLiteral("Running the checks"); }
+QString checksWaitText() { return QStringLiteral("Waiting for a checks slot"); }
 
 QString firstSentence(const QString& text, int max) {
     static const QRegularExpression fence(QStringLiteral("^\\s*(```|~~~)")), heading(QStringLiteral("^\\s*#")),
@@ -749,7 +750,7 @@ void Builder::running(qsizetype i) {
             // Its worker's own checks: what it did until then is the worker's.
             add("done", fixing ? QStringLiteral("Worker started on the fix") : QStringLiteral("Worker started work"),
                 m.from, waitsNow, waited);
-            current(QStringLiteral("Waiting for a checks slot"), QStringLiteral("Waiting for a checks slot"), waitsNow);
+            current(checksWaitText(), checksWaitText(), waitsNow);
             return;
         }
         QString words = QStringLiteral("Working");

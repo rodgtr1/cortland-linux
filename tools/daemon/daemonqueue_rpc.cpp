@@ -526,7 +526,10 @@ QJsonObject DaemonServer::withPublish(const QString& root, QJsonObject integrati
         const auto fix = fixes->branches.constFind(
             integration.value(QStringLiteral("accepted")).toObject().value(QStringLiteral("branch")).toString());
         if (fix != fixes->branches.cend() && fix->unit == unit)
-            if (const QString pane = queueFixPane(root, unit, fix->item); !pane.isEmpty()) integration[QStringLiteral("fix_pane")] = pane;
+            if (const QString pane = queueFixPane(root, unit, fix->item); !pane.isEmpty()) {
+                integration[QStringLiteral("fix_pane")] = pane;
+                integration[QStringLiteral("fix_agent")] = fixAgentNow(findSessionByPaneId(pane));
+            }
     }
     const auto q = m_queues.constFind(root);
     if (q == m_queues.cend()) return integration;

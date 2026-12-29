@@ -1712,6 +1712,7 @@ Rectangle {
                 Heading { text: integrationCol.integ && integrationCol.integ.kind === "stack"
                                 ? qsTr("Stack PR · %1").arg(integrationCol.integ.title) : qsTr("PR") }
                 QueueNext {
+                    id: integrationNext
                     width: parent.width
                     qv: drawer.v
                     unit: integrationCol.unit
@@ -1732,7 +1733,7 @@ Rectangle {
                                  && (unsure || (!!integrationCol.nx && !!integrationCol.nx.enabled))
                         text: drawer.v.prLabel(integrationCol.unit, integrationCol.nx ? integrationCol.nx.label : "",
                                                integrationCol.nx ? integrationCol.nx.action : "")
-                        primary: !!integrationCol.nx && integrationCol.nx.action !== "view_pr"
+                        primary: !!integrationCol.nx && integrationCol.nx.action !== "view_pr" && !integrationNext.atWork
                         onClicked: drawer.v.runNext(integrationCol.unit, integrationCol.nx)
                     }
                     QueueButton {

@@ -118,7 +118,10 @@ Rectangle {
                             id: entry
                             required property var modelData
                             readonly property var e: modelData
-                            readonly property color tone: all.toneOf(e.role)
+                            // What its fix's agent is doing, as its card says.
+                            readonly property var agent: all.qv.agentLine(((all.overview.fixes || {})[repo.root] || {})[e.id], e.next)
+                            readonly property bool atWork: all.qv.agentAtWork(agent, e.next)
+                            readonly property color tone: all.toneOf(atWork ? "running" : e.role)
                             readonly property string key: repo.root + ":" + e.id
                             readonly property real textX: all.px(24)
                             // Accepted work's, on a PR or not: its next step, and
@@ -135,7 +138,7 @@ Rectangle {
                             readonly property real buttonsWidth: (acts ? button.width : 0) + (views ? viewPr.width : 0)
                                                                  + (acts && views ? buttons.spacing : 0)
                             readonly property real beside: width - textX - buttonsWidth - all.px(14)
-                            readonly property bool stacked: (acts || views) && beside < Math.min(status.implicitWidth, all.px(90))
+                            readonly property bool stacked: (acts || views) && beside < Math.min(status.implicitWidth, all.px(agent ? 130 : 90))
                             function open(how) {
                                 // A plan's preview is in its repository's queue.
                                 if (e.action === "plan") all.host.showRepo(repo.root)
@@ -217,12 +220,19 @@ Rectangle {
                                         wrapMode: entry.next ? Text.Wrap : Text.NoWrap
                                         maximumLineCount: entry.next ? 2 : 1
                                         elide: Text.ElideRight
-                                        color: entry.e.action ? entry.tone : all.qv.cSub
+                                        color: entry.atWork ? all.qv.cText : entry.e.action ? entry.tone : all.qv.cSub
                                         font.pixelSize: all.px(all.narrow ? 11 : 12)
                                         HoverHandler { id: statusHover }
                                         ToolTip.visible: statusHover.hovered && (truncated || !!entry.e.tip)
                                         ToolTip.delay: 600
                                         ToolTip.text: [text, entry.e.tip || ""].filter(x => x).join("\n")
+                                    }
+                                    QueueAgentLine {
+                                        objectName: "queueAllAgent:" + entry.key
+                                        width: parent.width
+                                        qv: all.qv
+                                        line: entry.agent
+                                        size: all.narrow ? 11 : 12
                                     }
                                     Text {  // a PR nobody can ask about now: how old that is
                                         objectName: "queueAllChecked:" + entry.key
@@ -251,7 +261,7 @@ Rectangle {
                                         readonly property bool unsure: !!entry.v && entry.v.prPhase(entry.e.id) === "unsure"
                                         enabled: !entry.next || (!(entry.v && entry.v.prBusy(entry.e.id)) && (unsure || !!entry.next.enabled))
                                         // Filled for what there is to do: looking isn't.
-                                        primary: !entry.next || entry.next.action !== "view_pr"
+                                        primary: !entry.next || (entry.next.action !== "view_pr" && !entry.atWork)
                                         fill: entry.next ? all.qv.cNeeds : entry.tone
                                         text: entry.next ? (entry.v ? entry.v.prLabel(entry.e.id, entry.next.label, entry.next.action) : entry.next.label || "")
                                             : entry.e.action === "answer" ? qsTr("Answer…") : qsTr("Review")

@@ -3108,7 +3108,7 @@ record of origin), target {branch (the default branch), local? (this repository'
 head? (origin's, when known)}, remote_head? (with a PR and origin answering: its head branch's commit there, ""
 when origin has none), external_push? (origin's head isn't the published commit, or that with only the PR's base merged in), updated_head? (with status `published`: origin's head, when it's the accepted commit with only the PR's base merged in), evidence {state ("fresh" |
 "stale" | "missing" | "offline": the worst of origin's and, with a PR, GitHub's), origin, github?, checked_at?,
-age_secs?, error?, complete (fresh)}, fix? {tip, commits (how many), text ("1 new commit from your fix")} (commits on top of the accepted one, on a branch you started a fix on), fix_pane? (the open pane of the agent that fix was started with; a `queue` event follows when it opens or closes), publishing? (its PR is being opened or updated now), publish_error? (that failed after its caller hung up), items: [{id, kind ("phase" | "fix"), title, state, accepted_commit?, in
+age_secs?, error?, complete (fresh)}, fix? {tip, commits (how many), text ("1 new commit from your fix")} (commits on top of the accepted one, on a branch you started a fix on), fix_pane? (the open pane of the agent that fix was started with; a `queue` event follows when it opens or closes), fix_agent? (with `fix_pane`, what that agent is doing: {state: "working", text ("Working", "Running tests", "Running the checks", "Waiting for a checks slot"), since}, {state: "waiting", since, ended? (its turn is over; else it asked something)} or {state: "unknown"} when no hook has said; changes come as `queue_activity`), publishing? (its PR is being opened or updated now), publish_error? (that failed after its caller hung up), items: [{id, kind ("phase" | "fix"), title, state, accepted_commit?, in
 ("merged" | "other_branch" (in a PR merged into another branch than the default one) | "on_pr" | "published" (by the record, while origin isn't fresh) | "no" | "unknown" |
 "not_accepted"), why?}] (every phase and fix not dropped, fixes of fixes included, in the stack's order),
 outstanding: [the items not merged, on the PR or published]}`. A merged PR's answer is kept for good once it
@@ -3205,6 +3205,10 @@ line goes. While its own `cortland-ctl verify` runs, `doing` is that run
 ("Running the checks", since it began), for any agent; a `queue` event goes out
 too when it begins, when it ends, and as each check of it, or of the queue's own
 run, ends. It isn't sent to `events` subscribers.
+What a fix's agent is doing goes out the same way and at the same rate, as
+`{kind: "queue_activity", root, unit (the stack or loose item), agent}`: `agent`
+is an integration view's `fix_agent`, or `{}` once its pane closed. No `queue`
+event goes with it, so nothing is read again.
 While a merge check's command runs, its new last line of output goes to
 attached windows as `{kind: "queue_merge_line", root, unit, head, step_index,
 line}`, at most once a second per check and only when the line changed; the

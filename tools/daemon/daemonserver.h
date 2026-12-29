@@ -461,6 +461,17 @@ private:
     // What it does, as the windows are told: its own checks while they run.
     QJsonObject doingNow(const DaemonSession* s) const;
     void pushDoing(const QString& sid, const QString& root, const QString& id);
+    // What the agent of a fix (docs/queue.md, "Fix with an agent") is at:
+    // {state: "working", text, since}, {state: "waiting", since, ended? (its
+    // turn is over; else it asked something)}, or {state: "unknown"} when no
+    // hook has said. {} once its program ended. Never the command.
+    QJsonObject fixAgentNow(const DaemonSession* s) const;
+    // Something of this session changed: if it's a fix's agent, the windows
+    // hear, {kind: "queue_activity", root, unit, agent}, as noteActivity's do.
+    void fixSay(const DaemonSession* s);
+    void pushFix(const QString& root, const QString& unit);
+    QSet<QString> m_fixesToPush;               // root and unit
+    QHash<QString, QJsonObject> m_fixPushed;   // by those, what the windows have
     // By item, what the queue's workers are doing.
     QHash<QString, QJsonObject> queueDoing(const QString& root) const;
     QSet<QString> m_activityToPush;
@@ -770,7 +781,8 @@ private:
     };
     QHash<QString, Fixes> m_fixes;  // root → its
     // The unit's integration view (queue_list, queue_show) with `publishing`
-    // or `publish_error` from that, and `fix_pane`, its fix's agent's.
+    // or `publish_error` from that, and `fix_pane` and `fix_agent`, its fix's
+    // agent's pane and what it's at (fixAgentNow).
     QJsonObject withPublish(const QString& root, QJsonObject integration) const;
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
@@ -1378,9 +1390,12 @@ private:
         // `launch` needs no pane (a merge check: its work is accepted, so its
         // worker's is gone).
         bool paneless = false;
-        // Set for `verify` from a queue item's worker's own pane (OwnRun).
+        // `verify` from the pane whose checks they are (OwnRun).
+        bool own = false;
+        // … and that's a queue item's worker's.
         QString waiterRoot, waiterItem, waiterTask, waiterId;  // the queue, the item, its task and worker
         // … with --wait: its time in line isn't the item's running time (CheckWait).
+        // For any other pane's own it's kept too, for what a fix's agent does.
         bool waits = false;
         quint64 wait = 0;    // its CheckWait while it's in line (gateEnter)
         quint64 ownRun = 0;  // its OwnRun while its checks run
@@ -1433,9 +1448,10 @@ private:
     queue::CheckGate m_gate;
 
     // A queue item's worker in line for the permit (docs/queue.md, "Limits"):
-    // the time from sinceMs isn't out of the item's run clock yet.
+    // the time from sinceMs isn't out of the item's run clock yet. For any
+    // other pane's own, `item` is empty, and only what it does now is said.
     struct CheckWait {
-        QString root, item, task, worker;
+        QString root, item, task, worker, sid;  // sid: its pane's session
         qint64 sinceMs = 0;
         qint64 seenMs = 0;  // when its caller was last seen waiting
         std::function<bool()> alive;
@@ -1458,8 +1474,9 @@ private:
     // waits of those that went.
     void checkWaitsLook();
     // --- What the timeline says of the checks that run ---
-    // A queue item's worker's own `verify` whose checks run, with a permit or
-    // narrowed without one. In memory only: a run ends with its cortlandd.
+    // A pane's own `verify` whose checks run, with a permit or narrowed
+    // without one: a queue item's worker's, or (`item` empty) any other's,
+    // such as a fix's agent's. In memory only: a run ends with its cortlandd.
     struct OwnRun {
         QString root, item, task, worker, sid;  // sid: its pane's session
         qint64 sinceMs = 0;
@@ -1467,7 +1484,7 @@ private:
     };
     QHash<quint64, OwnRun> m_ownRuns;
     quint64 m_ownRunNext = 0;
-    // Its checks start (nothing for a call that isn't a worker's own), and end.
+    // Its checks start (nothing for a call that isn't its pane's own), and end.
     void ownRunBegin(GateCall& call, qint64 sinceMs);
     void ownRunEnd(const GateCall& call);
     // The windows hear that its words changed.

@@ -469,11 +469,15 @@ bool DaemonServer::queueKeepFixes(const QString& root, QHash<QString, FixWatch> 
     for (auto b = fixes.begin(); b != fixes.end(); ++b) {
         b->mark = QString::fromUtf8(branchMark(root, b.key()));
         b->pane = queueFixPane(root, b->unit, b->item);
+        if (!b->pane.isEmpty()) pushFix(root, b->unit);  // said only when it's news
         const auto was = kept.branches.constFind(b.key());
         if (was == kept.branches.cend()) continue;
         committed = committed || was->mark != b->mark;
         moved = moved || was->mark != b->mark || was->pane != b->pane;
     }
+    // Its pane closed, or that fix is over: its line goes.
+    for (auto was = kept.branches.cbegin(); was != kept.branches.cend(); ++was)
+        if (!was->pane.isEmpty() && fixes.value(was.key()).pane.isEmpty()) pushFix(root, was->unit);
     kept.branches = fixes;
     // Its next step is another one, in the list of every repository too.
     if (committed) queueOverviewLook(root);

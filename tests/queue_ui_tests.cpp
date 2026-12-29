@@ -2925,6 +2925,93 @@ private slots:
         e.shot(QString("card-conflict-%1").arg(width));
     }
 
+    // What a fix's agent is doing, under what it's fixing, in All, on the card
+    // and in the drawer. At work, nothing there asks for you; waiting, Go to
+    // agent is the filled button. It changes with no answer from cortlandd.
+    void aFixsAgentSaysWhatItIsDoing_data() { allListsEveryRepository_data(); }
+    void aFixsAgentSaysWhatItIsDoing() {
+        QFETCH(int, width);
+        using M = ManyRepos;
+        Everywhere e;
+        e.threeRepos();
+        const auto agent = [](const char* state, const char* text, int minutes, bool ended = false) {
+            QJsonObject o{{"state", state}};
+            if (*text) o["text"] = text;
+            if (minutes >= 0) o["since"] = QDateTime::currentDateTimeUtc().addSecs(-60 * minutes - 5).toString(Qt::ISODateWithMs);
+            if (ended) o["ended"] = true;
+            return o;
+        };
+        const QJsonObject working = agent("working", "Working", 12), checks = agent("working", "Running the checks", 4),
+                          waiting = agent("waiting", "", 3, true), unknown = agent("unknown", "", -1);
+        e.daemon.addAccepted(e.api, "simp1", "Import from CSV", {{"candidate", M::conflict()}, {"fix_pane", "p9"}, {"fix_agent", unknown}});
+        e.daemon.addPr(e.web, "qrel1", "Release notes", 37,
+                       {{"pr", M::pr(37, "app-tests", "FAILURE")}, {"fix_pane", "p8"}, {"fix_agent", checks}});
+        e.config->setBool("queue", "all_repos", true);
+        e.open(width, 900);
+        const QString imp = e.api + ":simp1", rel = e.web + ":qrel1";
+        const auto filled = [&](const QString& button) { return e.find(button)->property("primary").toBool(); };
+        const auto now = [&](const QJsonObject& a) { QueueEvents::instance()->notifyFix(e.api, "simp1", a); };
+
+        QTRY_COMPARE(e.text("queueAllAgent:" + rel), QString("An agent is fixing it · Running the checks · 4m"));
+        QCOMPARE(e.text("queueAllStatus:" + rel), QString("CI failed · app-tests"));
+        QCOMPARE(e.text("queueAllAgent:" + imp), QString("An agent is open on this fix"));
+        const int asked = e.daemon.overviews;
+        struct Say { QJsonObject agent; QString text, name; bool fills; };
+        const QList<Say> all{{working, "An agent is fixing it · Working · 12m", "working", false},
+                             {checks, "An agent is fixing it · Running the checks · 4m", "checks", false},
+                             {waiting, "The fix's agent is waiting for you · 3m", "waiting", true},
+                             {unknown, "An agent is open on this fix", "unknown", true}};
+        for (const Say& s : all) {
+            now(s.agent);
+            QTRY_COMPARE(e.text("queueAllAgent:" + imp), s.text);
+            QCOMPARE(e.text("queueAllStatus:" + imp), QString("Conflict with main · 1 file"));
+            QCOMPARE(e.text("queueAllAction:" + imp), QString("Go to agent"));
+            QCOMPARE(filled("queueAllAction:" + imp), s.fills);
+            QQuickItem* line = e.find("queueAllAgent:" + imp);
+            QVERIFY(line->mapToItem(e.host, QPointF(line->width(), 0)).x() <= width);
+            e.settle();
+            e.shot(QString("all-%1-%2").arg(s.name).arg(width));
+        }
+        now({});  // its pane closed
+        QTRY_VERIFY(!e.find("queueAllAgent:" + imp));
+        QCOMPARE(e.daemon.overviews, asked);
+
+        // Its card, then the drawer.
+        e.tap("queueAllRepo:" + e.api);
+        QTRY_VERIFY(!e.find("queueAllList"));
+        for (const Say& s : all) {
+            now(s.agent);
+            QTRY_COMPARE(e.text("queueNextAgent:simp1"), s.text);
+            QCOMPARE(e.text("queueNextHeadline:simp1"), QString("Conflict with main · 1 file"));
+            QCOMPARE(filled("queueStackPr:simp1"), s.fills);
+            e.settle();
+            e.shot(QString("card-%1-%2").arg(s.name).arg(width));
+        }
+        // Commits, while it's still at it, and after.
+        now(checks);
+        e.daemon.say(e.api, "simp1", {{"candidate", QJsonValue()}, {"status", "fix_commits"},
+                                      {"fix", QJsonObject{{"tip", "beef"}, {"commits", 1}, {"text", "1 new commit from your fix"}}}});
+        QTRY_COMPARE(e.text("queueNextAgent:simp1"), QString("The fix's agent is still working · Running the checks · 4m"));
+        QCOMPARE(e.text("queueNextHeadline:simp1"), QString("1 new commit from your fix"));
+        QCOMPARE(e.text("queueStackPr:simp1"), QString("Open PR"));
+        e.settle();
+        e.shot(QString("card-commits-%1").arg(width));
+        now(waiting);
+        QTRY_VERIFY(e.text("queueNextAgent:simp1").isEmpty());
+
+        QMetaObject::invokeMethod(e.panel, "openItem", Q_ARG(QVariant, e.web), Q_ARG(QVariant, "qrel1"), Q_ARG(QVariant, ""));
+        QTRY_VERIFY(e.drawer());
+        for (const Say& s : {all[1], all[2]}) {
+            QueueEvents::instance()->notifyFix(e.web, "qrel1", s.agent);
+            QTRY_VERIFY(e.find("queueDrawerNext"));
+            QTRY_COMPARE(e.text("queueDrawerNext"), QString("Go to agent"));
+            QTRY_COMPARE(filled("queueDrawerNext"), s.fills);
+            QTRY_COMPARE(e.text("queueNextAgent:qrel1"), s.text);
+            e.settle();
+            e.shot(QString("drawer-%1-%2").arg(s.name).arg(width));
+        }
+    }
+
     // Its button, in a repository that isn't the focused one: that queue is
     // read again first, the action goes there, and only when it's still the
     // one shown. An update over someone else's push is confirmed in the drawer.

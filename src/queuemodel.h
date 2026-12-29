@@ -14,6 +14,8 @@
 #include <functional>
 #include <memory>
 
+#include "queuenext.h"
+
 // The queue panel's data (docs/queue.md, phase 3): one repository's items,
 // shaped for the tracks view by queue::panelView, and its runner's status.
 // It talks to cortlandd over the control socket as the person (the window is
@@ -33,8 +35,9 @@ public:
     // `root` empty: every repository (cortlandd restarted, say).
     void notify(const QString& root, const QVariantList& renamed = {}) {
         // What its workers were doing, as the one before said it.
-        if (root.isEmpty() && !m_doing.isEmpty()) {
+        if (root.isEmpty() && !(m_doing.isEmpty() && m_fixes.isEmpty())) {
             m_doing.clear();
+            m_fixes.clear();
             emit doingChanged();
         }
         emit changed(root, renamed);
@@ -48,6 +51,18 @@ public:
         emit doingChanged();
     }
     QVariantMap doing(const QString& root) const { return m_doing.value(root); }
+    // What the agent of a unit's fix is at now (nextStep's `agent`, live), or
+    // {} once its pane closed. As above, it stands until the next.
+    void notifyFix(const QString& root, const QString& unit, const QJsonObject& agent) {
+        QVariantMap of = m_fixes.value(root).toMap();
+        of[unit] = QVariantMap{{QStringLiteral("fixing"), queue::fixAgentLine(agent, false).toVariantMap()},
+                               {QStringLiteral("commits"), queue::fixAgentLine(agent, true).toVariantMap()}};
+        m_fixes[root] = of;
+        emit doingChanged();
+    }
+    // By root, then unit: its line {fixing, commits}, while there's something
+    // to fix and once it has commits to accept.
+    QVariantMap fixes() const { return m_fixes; }
     // An item came to need you (blocked, stale, or stopped by a limit):
     // {id, title, state, kind?, reason, repo, pane?}, for the notification.
     void notifyNeeds(const QVariantMap& needs) { emit needsYou(needs); }
@@ -63,6 +78,7 @@ signals:
 
 private:
     QHash<QString, QVariantMap> m_doing;  // by root, then item
+    QVariantMap m_fixes;
 };
 
 class QueueModel : public QObject {
@@ -76,6 +92,8 @@ class QueueModel : public QObject {
     // {text, since}, or {} for one that no longer says. An item that isn't
     // here has its detail's (queue_show's timeline).
     Q_PROPERTY(QVariantMap doing READ doing NOTIFY doingChanged)
+    // What its fixes' agents are at, by unit, the same way (QueueEvents::fixes).
+    Q_PROPERTY(QVariantMap fixes READ fixes NOTIFY doingChanged)
     // Shown: refreshes only while true.
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     // Keeps `attention` live while not shown (the rail's Queue badge): on
@@ -139,6 +157,7 @@ public:
     int attention() const { return m_attention; }
     QString root() const { return m_root; }
     QVariantMap doing() const { return QueueEvents::instance()->doing(m_root); }
+    QVariantMap fixes() const { return QueueEvents::instance()->fixes().value(m_root).toMap(); }
     QString repoName() const;
     QString defaultBranch() const { return m_defaultBranch; }
     QVariantMap view() const { return m_view; }
@@ -317,6 +336,8 @@ class QueueOverview : public QObject {
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     // queue::overviewList.
     Q_PROPERTY(QVariantList repos READ repos NOTIFY reposChanged)
+    // QueueEvents::fixes, live: the rows stay as they are.
+    Q_PROPERTY(QVariantMap fixes READ fixes NOTIFY fixesChanged)
     Q_PROPERTY(int needsYou READ needsYou NOTIFY changed)
     // Answered once; what it said stays while a later one can't be had.
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
@@ -331,6 +352,7 @@ public:
     bool active() const { return m_active; }
     void setActive(bool on);
     QVariantList repos() const { return m_repos; }
+    QVariantMap fixes() const { return QueueEvents::instance()->fixes(); }
     int needsYou() const { return m_needsYou; }
     bool loaded() const { return m_loaded; }
     QString error() const { return m_error; }
@@ -340,6 +362,7 @@ public:
 signals:
     void activeChanged();
     void changed();
+    void fixesChanged();
     void reposChanged();  // only when what they say did: the rows are made anew
     void heldChanged();
 
