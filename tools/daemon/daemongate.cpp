@@ -132,7 +132,8 @@ void DaemonServer::narrowOr(GateCall call, const QString& base, const QString& w
             ownRunBegin(call, nowMs());
             auto answer = [this, call, full](const QJsonObject& resp) {
                 ownRunEnd(call);
-                if (resp.value(QStringLiteral("ok")).toBool()) return call.done(resp, 0);
+                // Handed over: nothing more starts here, the full checks neither.
+                if (resp.value(QStringLiteral("ok")).toBool() || m_handedOver) return call.done(resp, 0);
                 // It didn't run to an end. Nothing is known from it.
                 if (call.alive && !call.alive()) return;
                 full(resp.value(QStringLiteral("error")).toString());
@@ -174,6 +175,7 @@ void DaemonServer::gateGranted(const QList<quint64>& tickets) {
 }
 
 void DaemonServer::gateStart(quint64 id) {
+    if (m_handedOver) return;  // those in line are the new cortlandd's to run
     const auto tk = m_gate.ticket(id);
     if (!tk || !tk->granted()) return;
     const qint64 waited = qMax<qint64>(0, tk->grantedMs - tk->askedMs);
@@ -244,8 +246,8 @@ void DaemonServer::gateLaunch(quint64 id, const GateCall& call, qint64 waitedMs)
     // The window they run in went before it answered, and they're ours now (a
     // queue worker's): run here, under the same permit.
     auto orHere = [this, id, call, waitedMs, done](const QJsonObject& resp) {
-        if (!resp.value(QStringLiteral("ok")).toBool() && !m_shuttingDown && (!call.alive || call.alive()) &&
-            ownsChecks(findSessionByPaneId(call.pane)))
+        if (!resp.value(QStringLiteral("ok")).toBool() && !m_shuttingDown && !m_handedOver &&
+            (!call.alive || call.alive()) && ownsChecks(findSessionByPaneId(call.pane)))
             return gateLaunch(id, call, waitedMs);
         done(resp);
     };
@@ -444,7 +446,7 @@ void DaemonServer::ownRunEnd(const GateCall& call) {
 }
 
 void DaemonServer::ownRunSay(const QString& root, const QString& item, const QString& sid) {
-    if (m_shuttingDown) return;
+    if (m_shuttingDown || m_handedOver) return;  // after an upgrade, the new cortlandd says
     pushDoing(sid, root, item);
     queueChanged(root);
 }
@@ -486,7 +488,7 @@ void DaemonServer::ChecksNow::fill(queue::TimelineLive& live, const queue::Item&
 }
 
 void DaemonServer::checksProgressed() {
-    if (m_shuttingDown) return;
+    if (m_shuttingDown || m_handedOver) return;  // after an upgrade, the new cortlandd says
     QSet<QString> roots;
     for (DaemonSession* s : std::as_const(m_sessions)) {
         QString root;

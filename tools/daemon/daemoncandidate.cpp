@@ -344,8 +344,8 @@ void DaemonServer::queueCandidateStart(const QString& root, const QString& unit,
         queueCandidateState(root, unit, {});
         QString why;
         const QString outcome = queue::candidateOutcome(commit, resp, &why);
-        if (m_shuttingDown) {
-            // Stopped by close(), so it says nothing about the commits: no
+        if (m_shuttingDown || m_handedOver) {
+            // Stopped by close() or an upgrade, so it says nothing about the commits: no
             // result. Its checkout is left to the next start's sweep, as a
             // removal begun now could be cut off half-way.
             qInfo("queue %s: %s's merge check stopped: %s", qPrintable(root), qPrintable(unit), qPrintable(why));

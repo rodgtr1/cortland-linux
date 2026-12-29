@@ -1618,6 +1618,9 @@ private:
     std::function<void()> m_afterCommitHook;
     bool m_handoffInProgress = false;
     bool m_shuttingDown = false;  // close(): its sessions go, but their queue items wait for the next start
+    // A newer cortlandd has everything (HandoffCommit came): from here no
+    // checks are settled or started, as the queue's files are the new one's.
+    bool m_handedOver = false;
     bool m_takeoverNoOp = false;
     bool m_rejectWindowAttach = false;
     bool m_disableFsCapabilities = false;
